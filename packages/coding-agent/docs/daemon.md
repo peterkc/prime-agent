@@ -43,7 +43,8 @@ Both commands run in the root with `PWD` set to the root:
    A value that the starting shell changed after its own direnv load is set back to the repository's value.
 
 The daemon applies the result to its own environment. A null value unsets the name.
-Each command has a 10-second limit and 1 MiB of output. On macOS and Linux each runs in its own process group.
+Each command has a 10-second limit and a 1 MiB limit on standard output. The daemon discards direnv's error output.
+On macOS and Linux each command runs in its own process group.
 The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running.
 If a limit is reached, the daemon stops, or the socket lease is lost before direnv exits, the group gets SIGINT and then SIGKILL. Late output is ignored.
 On Windows only the direnv process is signalled.

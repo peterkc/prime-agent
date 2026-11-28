@@ -12,6 +12,7 @@ import { stat } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type Api, findEnvKeys, getLogger, type Model } from "@earendil-works/pi-ai";
+import { DAEMON_STARTUP_TIMEOUT_MS } from "../../cli/daemon-launch.js";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import {
 	appendRotatingLog,
@@ -1039,7 +1040,7 @@ export class AgentDaemon {
 			const childExited = waitForChildProcess(child);
 			void childExited.catch(() => undefined);
 			child.unref();
-			const deadline = Date.now() + 10_000;
+			const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
 			while (!this.shuttingDown && Date.now() < deadline) {
 				if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
 					await childExited;

@@ -187,6 +187,10 @@ it("applies a forced first export before listen and preserves protected names", 
 			["status", "--json"],
 			["export", "json"],
 		]);
+		expect(f.spawn.mock.calls.map(([, , opts]) => opts?.stdio)).toEqual([
+			["ignore", "pipe", "ignore"],
+			["ignore", "pipe", "ignore"],
+		]);
 		const { DIRENV_FILE, DIRENV_WATCHES, ...forced } = calls[0].env;
 		expect(DIRENV_WATCHES).toBe("shell-watches");
 		expect(DIRENV_FILE).toBe(join(f.root, ".envrc"));
@@ -337,6 +341,7 @@ it.each([
 	["status", "throw"],
 	["export", "throw"],
 	["status", "error event"],
+	["status", "EMFILE with no stdio"],
 ] as const)("keeps the launch environment when direnv %s fails to spawn (%s)", (stage, failure) =>
 	fixture(async (f) => {
 		const spawn = f.spawn.getMockImplementation()!;
@@ -344,6 +349,12 @@ it.each([
 		f.spawn.mockImplementation((cmd, args, opts) => {
 			if (args[0] !== stage) return spawn(cmd, args, opts);
 			if (failure === "throw") throw error;
+			if (failure === "EMFILE with no stdio") {
+				const child = new ChildProcess();
+				Object.assign(child, { stdout: undefined, stderr: undefined });
+				process.nextTick(() => child.emit("error", Object.assign(error, { code: "EMFILE" })));
+				return child;
+			}
 			return spawnActual(join(f.root, "missing-direnv"), args, opts);
 		});
 		const before = { ...process.env };
@@ -399,7 +410,7 @@ function mockExport(f: Fixture) {
 		pid: 1_000_000_000,
 		exitCode: null as number | null,
 		stdout: new PassThrough(),
-		stderr: new PassThrough(),
+		stderr: null,
 	});
 	const originalKill = process.kill.bind(process);
 	const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
@@ -429,13 +440,12 @@ function mockExport(f: Fixture) {
 	};
 }
 
-it.each([0, 1])("settles direnv exit %i after stdio grace while stderr stays open", (code) =>
+it.each([0, 1])("settles direnv exit %i after stdio grace while stdout stays open", (code) =>
 	fixture(async (f) => {
 		const listen = vi.spyOn(f.internals, "listen");
 		const { child, childKill, signalled, startup, exportStarted } = mockExport(f);
 		await exportStarted;
 		child.stdout.write('{"FIXTURE_REPO":"applied"}');
-		child.stdout.emit("end");
 		child.exitCode = code;
 		child.emit("exit", code);
 		await vi.advanceTimersByTimeAsync(99);

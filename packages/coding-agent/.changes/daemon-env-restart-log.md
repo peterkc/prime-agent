@@ -2,3 +2,4 @@
 - Fixed repository daemons started from a subfolder so they find their repository root.
 - Added a run log for `prime-agent restart` at `<agentDir>/logs/restart.jsonl`.
 - Changed `prime-agent restart` to stop at the first daemon that fails or cannot restore a session, and to print its status file and the failed session files to reopen with `prime-agent --resume`.
+- Increased the daemon start wait to 30 seconds for `prime-agent daemon start`, other commands that start a daemon, and replacement supervisor launches, so a repository daemon has time to load direnv before it listens.

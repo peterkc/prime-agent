@@ -45,7 +45,7 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 				cwd,
 				env: { ...env, PWD: cwd },
 				detached: process.platform !== "win32",
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["ignore", "pipe", "ignore"],
 			});
 		} catch {
 			done({ reason: "could not run command" });
@@ -58,7 +58,6 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 			settled = true;
 			clearTimeout(timer);
 			child.stdout?.destroy();
-			child.stderr?.destroy();
 			done(result);
 		}
 		function stop(reason: string) {
@@ -79,14 +78,16 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 		}
 		cancel = () => stop("cancelled");
 		const timer = setTimeout(() => stop("timed out"), COMMAND_LIMIT_MS);
-		for (const stream of [child.stdout, child.stderr]) {
-			stream?.on("data", (chunk: Buffer) => {
-				if (settled) return;
-				bytes += chunk.length;
-				if (bytes > MAX_OUTPUT_BYTES) stop("output limit exceeded");
-				else if (stream === child.stdout) chunks.push(chunk);
-			});
-		}
+		child.stdout?.on("data", (chunk: Buffer) => {
+			if (settled) return;
+			bytes += chunk.length;
+			if (bytes > MAX_OUTPUT_BYTES) stop("output limit exceeded");
+			else chunks.push(chunk);
+		});
+		// A failed spawn can leave stdio unset, so the waiter may not attach its error listener.
+		child.once("error", () => {
+			if (!settled) finish({ reason: "could not run command" });
+		});
 		void waitForChildProcess(child).then(
 			(code) => {
 				if (settled) return;
