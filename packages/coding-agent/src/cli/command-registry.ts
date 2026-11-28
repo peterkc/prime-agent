@@ -166,7 +166,7 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
 		usage: "restart [<daemon>...] [--force] [--json]",
 		summary: "Restart one, several or all reachable daemons",
 		description:
-			"Without names, restart all reachable daemons. Names accept a socket path, socket file name, or short name such as prime or default. Confirm once before restarting each daemon in order. Restarted daemons get the caller's environment. Run pa restart inside a repository to keep its environment.",
+			"Without names, restart all reachable daemons. Names accept a socket path, socket file name, or short name such as prime or default. Confirm once before restarting each daemon in order. Restarted daemons start from the caller's environment. A repository daemon then loads its root's allowed .envrc with direnv. Values a window sends still win. Each run is logged to <agentDir>/logs/restart.jsonl. The run stops at the first daemon that fails or cannot restore a session, prints its status file and failed session files, and exits 1. Reopen failed session files with prime-agent --resume.",
 		options: [
 			"--daemon-socket <path>  Restart only this daemon (cannot be combined with names)",
 			"--force  Skip confirmation",

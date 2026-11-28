@@ -23,6 +23,66 @@ It warns and continues if a folder cannot be ignored. Ignore rules do not affect
 With no repository daemon listening, `list` and `sessions` report no active agents without starting a daemon.
 `list --all` still requires a running daemon.
 
+## Daemon environment
+
+A repository daemon loads its root's direnv settings once when it starts.
+It loads them after the supervisor holds its socket lease and before it listens.
+A daemon without a known root, or a root without direnv, starts with the environment it was given, as before.
+
+The supervisor knows its root when its socket is that repository's socket.
+It checks its own folder first. If that folder is not the root, it finds the Git repository that contains the folder, the same way a window does.
+A daemon started from a subfolder therefore still finds its root.
+`prime-agent restart` runs each restart in the daemon's saved folder. Without a saved folder, it uses the root the live daemon reports when that folder exists, and otherwise the caller's folder.
+
+The load has two steps, both run in the root with the direnv found on the daemon's `PATH`:
+
+1. `direnv status --json` must report `<root>/.envrc` as the found file, with an allowed state.
+2. `direnv export json` runs as a forced first load. Its input is the daemon's environment without `DIRENV_FILE` and `DIRENV_WATCHES`.
+   direnv then reverts the changes the starting shell recorded in `DIRENV_DIFF`, evaluates the root's `.envrc`, and prints the difference.
+   A value that the starting shell changed after its own direnv load is set back to the repository's value.
+
+The daemon applies the result to its own environment. A null value unsets the name.
+Each command has a 10-second limit and 1 MiB of output. On macOS and Linux each runs in its own process group.
+When a command reaches a limit, or the daemon stops or loses its socket lease, the group gets SIGINT and then SIGKILL, and late output is ignored.
+On Windows only the direnv process is signalled.
+
+An `.envrc` cannot change these names. The daemon ignores them and logs their names, never their values:
+
+- `PRIME_AGENT_CODING_AGENT_DIR`, `PRIME_AGENT_SESSION_DIR` and `PRIME_AGENT_CODING_AGENT_SESSION_DIR`
+- every name that starts with `PRIME_AGENT_INTERNAL_` or `RLM_`
+- `HOME`, `TMPDIR`, `TMP` and `TEMP`
+
+Other `PRIME_AGENT_` settings, such as `PRIME_AGENT_TELEMETRY`, apply like any other name.
+direnv's own `DIRENV_*` names are applied as returned.
+
+Repository values are defaults for new sessions. Window values win for each name.
+A worker starts from the daemon's environment, then takes the values the window or parent session sends, then the fixed worker variables.
+So a name the window sends, such as `PATH` or a provider key, keeps the window's value. Every other name gets the repository value.
+
+The supervisor writes one line to the daemon's log, `<agentDir>/logs/<socket file name>.<hash>.log`, and to the shared diagnostic log, `<agentDir>/logs/agent.jsonl`:
+
+```text
+Repository environment: <result> (<time>ms); changed=[...] ignored=[...]
+```
+
+`changed` and `ignored` list names only. On success, `<result>` is `direnv loaded`, or `direnv pending approval` when `DIRENV_REQUIRED` is still set.
+In every other case the daemon applies nothing, starts normally, and logs one of these results:
+
+| Result | Meaning |
+| --- | --- |
+| `no known root` | The supervisor could not confirm its repository root. |
+| `DIRENV_DISABLE set` | `DIRENV_DISABLE` is `1` or `true`. |
+| `no .envrc in root` | The root itself has no `.envrc`. A file in a parent folder does not count. |
+| `direnv not found` | No `direnv` executable is on `PATH`. |
+| `status names another file` | direnv found a file other than `<root>/.envrc`. |
+| `file not allowed` | The `.envrc` is not allowed, or it is denied. Run `direnv allow` in the root, then restart the daemon. |
+| `invalid status`, `invalid export` | The command's output does not have the expected form. |
+| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out` or `output limit exceeded`. Nothing from a failed run is used. |
+| `cancelled` | A stop signal arrived, or the socket lease was lost, during the load. |
+
+A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
+If the supervisor loses its socket lease during the load, it ignores the result and does not listen.
+
 ## Process Topology
 
 ```mermaid
@@ -592,6 +652,49 @@ Update preparation is two-phase:
 3. Only after every prepare succeeds does it commit and stop workers.
 
 If preparation or manifest validation fails, prepared workers are released and all roots continue running.
+
+## prime-agent restart
+
+`prime-agent restart` restarts the selected daemons one at a time.
+Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.
+With `--json`, these lines go to stderr, and stdout lists only the daemons the run attempted.
+
+Each run appends JSON lines to `<agentDir>/logs/restart.jsonl`. Every line has `time`, `run` and `event`:
+
+| Event | Added fields |
+| --- | --- |
+| `run-start` | `cwd`, `binary`, `version` |
+| `target-start` | `daemon`, `socket`, `root` (or `null`), `statusFile` |
+| `target-result` | `daemon`, `phase`, `total`, `restored`, `resumed`, `failed`, `code` |
+| `run-end` | `outcome` |
+
+`statusFile` is the planned path. It does not prove that the file exists.
+The `code` of a `target-result` is one of:
+
+- `ok`: the restart completed and no session failed.
+- `skipped`: the daemon was not running.
+- `restore-failed`: the restart completed, but some sessions failed to restore.
+- `coordinator-failed`: the restart failed.
+- `launch-error`: the restart could not be launched.
+
+The `outcome` of a `run-end` is one of:
+
+- `complete`: every selected daemon restarted.
+- `stopped`: a daemon failed, and the run stopped.
+- `refused`: an option, a name or a selection was not valid, or the run could not confirm (`--json` without `--force`, or no terminal when a prompt is needed).
+- `declined`: the user answered no.
+- `empty`: no daemon was selected.
+- `error`: the prompt or another step failed.
+
+The log holds no environment values, no error text from other processes and no log excerpts.
+If a line cannot be written, the command prints one warning and continues. The file is not rotated.
+
+The run stops at the first daemon whose restart fails or that reports a session it could not restore.
+Later daemons are not touched. The command prints the status file of the failed daemon and each failed session file, and exits with code 1.
+To recover, read the status file, then reopen each failed session file with `prime-agent --resume`.
+There is no automatic rollback.
+When the command runs inside a session of the daemon it restarts, that daemon goes last.
+If the command stops with that daemon, the log keeps the lines already written and has no `run-end`; the coordinator's status file remains.
 
 ## Benchmarks
 
