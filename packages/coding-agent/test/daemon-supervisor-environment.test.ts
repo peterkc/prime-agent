@@ -1,0 +1,386 @@
+import { ChildProcess, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
+import { expect, it, type MockInstance, vi } from "vitest";
+import { repositorySocketPath } from "../src/cli/repository-daemon.js";
+import { getDaemonLogPath } from "../src/config.js";
+import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
+import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
+import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import * as childProcesses from "../src/utils/child-process.js";
+import { createDeferred } from "./suite/scheduling.js";
+
+const signals: NodeJS.Signals[] =
+	process.platform === "win32" ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"];
+const protectedNames = [
+	"HOME",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"PRIME_AGENT_CODING_AGENT_DIR",
+	"PRIME_AGENT_SESSION_DIR",
+	"PRIME_AGENT_CODING_AGENT_SESSION_DIR",
+	"PRIME_AGENT_INTERNAL_FIXTURE",
+	"RLM_FIXTURE",
+];
+const tracked = {
+	DIRENV_DIR: "new-dir",
+	DIRENV_FILE: "new-file",
+	DIRENV_DIFF: "new-diff",
+	DIRENV_WATCHES: "new-watches",
+};
+const fake = `
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(DIRENV_|CALLER_ONLY|FIXTURE_)/.test(name)));
+const pgid = process.platform === "win32" ? null : Number(execFileSync("ps", ["-p", String(process.pid), "-o", "pgid="], {encoding: "utf8"}).trim());
+fs.appendFileSync("calls", JSON.stringify({args, env, pid: process.pid, pgid, cwd: process.cwd()}) + "\\n");
+process.stdout.write(fs.readFileSync(args[0]));
+process.exitCode = fs.existsSync(args[0] + "-fails") ? 1 : 0;
+`;
+interface Fixture {
+	root: string;
+	socket: string;
+	log(): string;
+	start(): Promise<void>;
+	create(launchEnv?: Record<string, string>): Promise<NodeJS.ProcessEnv>;
+	internals: {
+		socketLease: DaemonSocketPathLease;
+		listen(): Promise<void>;
+		cleanupSupervisorResources(): Promise<void>;
+	};
+	spawn: MockInstance<typeof childProcesses.spawnHidden>;
+	calls(): Array<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string; pid: number; pgid: number }>;
+}
+
+async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "subfolder" | "unknown" = "root") {
+	const previous = process.env;
+	const cwd = process.cwd();
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "pa-env-")));
+	let supervisor: Fixture["internals"] | undefined;
+	try {
+		process.env = { ...previous };
+		for (const name of Object.keys(process.env)) if (name.startsWith("DIRENV_")) delete process.env[name];
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const executable = join(bin, process.platform === "win32" ? "direnv.exe" : "direnv");
+		writeFileSync(executable, `#!${process.execPath}\n${fake}`, { mode: 0o755 });
+		const file = join(root, ".envrc");
+		Object.assign(process.env, {
+			PRIME_AGENT_CODING_AGENT_DIR: root,
+			PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			PRIME_AGENT_SESSION_DIR: join(root, "sessions"),
+			PATH: `${bin}${delimiter}${previous.PATH}`,
+			CALLER_ONLY: "1",
+			FIXTURE_REPO: "window",
+			DIRENV_FILE: file,
+			DIRENV_DIFF: "shell-diff",
+			DIRENV_WATCHES: "shell-watches",
+		});
+		writeFileSync(file, "");
+		writeFileSync(join(root, "status"), JSON.stringify({ state: { foundRC: { path: file, allowed: 0 } } }));
+		writeFileSync(
+			join(root, "export"),
+			JSON.stringify({
+				FIXTURE_REPO: "1",
+				FIXTURE_ONLY_REPO: "1",
+				CALLER_ONLY: null,
+				PRIME_AGENT_TELEMETRY: "0",
+				...tracked,
+				...Object.fromEntries(protectedNames.map((name) => [name, join(root, "never-log-this")])),
+			}),
+		);
+		writeFileSync(join(root, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+		execFileSync("git", ["init", "--quiet", root]);
+		const sub = join(root, "sub");
+		mkdirSync(sub);
+		process.chdir(location === "subfolder" ? sub : root);
+		const socket = repositorySocketPath(location === "unknown" ? sub : root);
+		const logPath = getDaemonLogPath(socket);
+		const s = new DaemonSupervisor(socket, {
+			defaultSessionConfig: { cwd: root, agentDir: root, sessionDir: process.env.PRIME_AGENT_SESSION_DIR },
+			descriptorDir: join(root, "workers"),
+		});
+		supervisor = s as unknown as Fixture["internals"];
+		const original = childProcesses.spawnHidden;
+		let workerEnv: NodeJS.ProcessEnv | undefined;
+		const spawn = vi.spyOn(childProcesses, "spawnHidden").mockImplementation((command, args, options) => {
+			if (command === executable)
+				return process.platform === "win32"
+					? original(process.execPath, [executable, ...args], options)
+					: original(command, args, options);
+			if (args.includes("--daemon-socket")) {
+				workerEnv = options?.env;
+				throw new Error("captured worker launch");
+			}
+			throw new Error("unexpected child launch");
+		});
+		await run({
+			root,
+			socket,
+			log: () => readFileSync(logPath, "utf8"),
+			start: () => s.start(),
+			internals: supervisor,
+			spawn,
+			calls: () =>
+				existsSync(join(root, "calls"))
+					? readFileSync(join(root, "calls"), "utf8")
+							.trimEnd()
+							.split("\n")
+							.map((line) => JSON.parse(line))
+					: [],
+			async create(launchEnv) {
+				const client = new DaemonClient(socket);
+				try {
+					await client.connect();
+					await client.waitForHello();
+					workerEnv = undefined;
+					await client.request({ type: "create", noSession: true, launchEnv });
+					if (!workerEnv) throw new Error("worker spawn not observed");
+					return workerEnv;
+				} finally {
+					client.close();
+				}
+			},
+		});
+	} finally {
+		vi.useRealTimers();
+		await supervisor?.cleanupSupervisorResources();
+		vi.restoreAllMocks();
+		process.chdir(cwd);
+		process.env = previous;
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+it("applies a forced first export before listen and preserves protected names", () =>
+	fixture(async (f) => {
+		const startProtected = Object.fromEntries(protectedNames.map((name) => [name, process.env[name]]));
+		const logPath = getDaemonLogPath(f.socket),
+			socketDir = defaultDaemonSocketDir();
+		const listen = f.internals.listen.bind(f.internals);
+		vi.spyOn(f.internals, "listen").mockImplementation(() => {
+			expect(process.env).toMatchObject({ FIXTURE_REPO: "1", PRIME_AGENT_TELEMETRY: "0", ...tracked });
+			expect(process.env.CALLER_ONLY).toBeUndefined();
+			return listen();
+		});
+		const counts = signals.map((s) => process.listenerCount(s));
+		await f.start();
+		expect(signals.map((s) => process.listenerCount(s))).toEqual(counts.map((n) => n + 1));
+		const calls = f.calls();
+		expect(calls.map((c) => c.args)).toEqual([
+			["status", "--json"],
+			["export", "json"],
+		]);
+		const { DIRENV_FILE, DIRENV_WATCHES, ...forced } = calls[0].env;
+		expect(DIRENV_WATCHES).toBe("shell-watches");
+		expect(DIRENV_FILE).toBe(join(f.root, ".envrc"));
+		expect(calls[1].env).toStrictEqual(forced);
+		expect(calls[1].env.DIRENV_DIFF).toBe("shell-diff");
+		for (const name of protectedNames) {
+			expect(process.env[name]).toBe(startProtected[name]);
+			expect(f.log()).toContain(`"${name}"`);
+		}
+		expect(f.log()).not.toContain("never-log-this");
+		expect(getDaemonLogPath(f.socket)).toBe(logPath);
+		expect(defaultDaemonSocketDir()).toBe(socketDir);
+		expect((await f.create()).FIXTURE_REPO).toBe("1");
+	}));
+
+it("applies pending values to a new worker", () =>
+	fixture(async (f) => {
+		writeFileSync(
+			join(f.root, "export"),
+			JSON.stringify({ FIXTURE_REPO: "pending", DIRENV_REQUIRED: "approval-needed" }),
+		);
+		await f.start();
+		expect(f.log()).toContain("pending approval");
+		expect((await f.create()).FIXTURE_REPO).toBe("pending");
+	}));
+
+it("uses window and forwarded parent overrides and keeps other repository defaults", () =>
+	fixture(async (f) => {
+		await f.start();
+		for (const value of ["window", "parent"])
+			expect(await f.create({ FIXTURE_REPO: value })).toMatchObject({ FIXTURE_REPO: value, FIXTURE_ONLY_REPO: "1" });
+	}));
+
+it("loads from the containing Git root with isolated command process groups", () =>
+	fixture(async (f) => {
+		await f.start();
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		const calls = f.calls();
+		expect(calls.map((c) => c.cwd)).toEqual([f.root, f.root]);
+		for (const c of calls) expect(c.pgid).toBe(process.platform === "win32" ? null : c.pid);
+	}, "subfolder"));
+
+it("records a successful load when export has no changes", () =>
+	fixture(async (f) => {
+		writeFileSync(join(f.root, "export"), " \t\n");
+		const before = { ...process.env };
+		await f.start();
+		expect({ ...process.env }).toEqual(before);
+		expect(f.log()).toMatch(/direnv loaded .*changed=\[\] ignored=\[\]/);
+	}));
+
+it.each([
+	["unknown root", "no known root", 0],
+	["missing executable", "direnv not found", 0],
+	["disabled 1", "DIRENV_DISABLE", 0],
+	["disabled TRUE", "DIRENV_DISABLE", 0],
+	["missing .envrc", "no .envrc", 0],
+	["ancestor", "another file", 1],
+	["unapproved", "not allowed", 1],
+	["denied", "not allowed", 1],
+	["empty status", "status: invalid JSON", 1],
+	["status shape", "invalid status", 1],
+	["status failure", "status: unsuccessful exit", 1],
+	["export failure", "export: unsuccessful exit", 2],
+	["malformed JSON", "invalid JSON", 2],
+	["export shape", "invalid export", 2],
+	["export value", "invalid export", 2],
+	["invalid environment name", "invalid export", 2],
+	["oversized output", "output limit", 2],
+] as const)("keeps the launch environment on %s", (kind, reason, count) =>
+	fixture(
+		async (f) => {
+			const file = join(f.root, ".envrc");
+			switch (kind) {
+				case "missing executable":
+					process.env.PATH = process.env
+						.PATH!.split(delimiter)
+						.filter((dir) => !existsSync(join(dir, process.platform === "win32" ? "direnv.exe" : "direnv")))
+						.join(delimiter);
+					break;
+				case "disabled 1":
+				case "disabled TRUE":
+					process.env.DIRENV_DISABLE = kind.split(" ")[1];
+					break;
+				case "missing .envrc":
+					rmSync(file);
+					break;
+				case "ancestor":
+				case "denied":
+				case "unapproved":
+					writeFileSync(
+						join(f.root, "status"),
+						JSON.stringify({
+							state: {
+								foundRC: {
+									path: kind === "ancestor" ? join(dirname(f.root), ".envrc") : file,
+									allowed: kind === "denied" ? 2 : kind === "unapproved" ? 1 : 0,
+								},
+							},
+						}),
+					);
+					break;
+				case "empty status":
+					writeFileSync(join(f.root, "status"), "");
+					break;
+				case "status shape":
+					writeFileSync(join(f.root, "status"), "{}");
+					break;
+				case "status failure":
+				case "export failure":
+					writeFileSync(join(f.root, `${kind.split(" ")[0]}-fails`), "");
+					break;
+				case "malformed JSON":
+					writeFileSync(join(f.root, "export"), "{");
+					break;
+				case "export shape":
+					writeFileSync(join(f.root, "export"), "[]");
+					break;
+				case "invalid environment name":
+					writeFileSync(
+						join(f.root, "export"),
+						JSON.stringify({ FIXTURE_REPO: "partial", "not=a=name": "invalid" }),
+					);
+					break;
+				case "export value":
+					writeFileSync(join(f.root, "export"), JSON.stringify({ FIXTURE_REPO: "partial", BAD: 42 }));
+					break;
+				case "oversized output":
+					writeFileSync(join(f.root, "export"), JSON.stringify({ FIXTURE_REPO: "v".repeat(1024 * 1024) }));
+					break;
+			}
+			const before = { ...process.env };
+			await f.start();
+			expect({ ...process.env }).toEqual(before);
+			expect(f.log()).toContain(reason);
+			expect(f.calls()).toHaveLength(count);
+			expect(await f.create()).toMatchObject({
+				FIXTURE_REPO: "window",
+				CALLER_ONLY: "1",
+				DIRENV_DIFF: "shell-diff",
+			});
+		},
+		kind === "unknown root" ? "unknown" : "root",
+	),
+);
+
+it.each(["timeout", "lease", ...signals])("cancels a held export on %s", (why) =>
+	fixture(async (f) => {
+		const held = createDeferred();
+		const child = Object.assign(new ChildProcess(), {
+			pid: 1_000_000_000,
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+		});
+		const kill = vi.spyOn(process, "kill");
+		const originalKill = process.kill.bind(process);
+		kill.mockImplementation((pid, signal) => (Math.abs(pid) === child.pid ? true : originalKill(pid, signal)));
+		const childKill = vi.spyOn(child, "kill").mockReturnValue(true);
+		const spawn = f.spawn.getMockImplementation()!;
+		f.spawn.mockImplementation((cmd, args, opts) => {
+			if (args[0] !== "export") return spawn(cmd, args, opts);
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			held.resolve();
+			return child;
+		});
+		const before = signals.map((s) => process.listenerCount(s));
+		const listen = vi.spyOn(f.internals, "listen");
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+		const startup = f.start();
+		await Promise.race([
+			held.promise,
+			startup.then(() => {
+				throw new Error("started before export");
+			}),
+		]);
+		expect(existsSync(f.socket)).toBe(false);
+		if (why === "timeout") {
+			vi.advanceTimersByTime(9_999);
+			expect(kill.mock.calls.filter(([pid]) => Math.abs(pid) === child.pid)).toHaveLength(0);
+			vi.advanceTimersByTime(1);
+		} else if (why === "lease") f.internals.socketLease.recordCompromise(new Error("test lease lost"));
+		else process.emit(why as NodeJS.Signals, why as NodeJS.Signals);
+		vi.useRealTimers();
+		if (process.platform === "win32") expect(childKill.mock.calls).toEqual([["SIGINT"], ["SIGKILL"]]);
+		else
+			expect(kill.mock.calls.filter(([pid]) => Math.abs(pid) === child.pid)).toEqual([
+				[-child.pid, "SIGINT"],
+				[-child.pid, "SIGKILL"],
+			]);
+		if (why === "timeout") {
+			await startup;
+			expect(f.log()).toContain("export: timed out");
+			expect((await f.create()).FIXTURE_REPO).toBe("window");
+		} else {
+			await expect(startup).rejects.toThrow(
+				why === "lease" ? "lease was compromised" : `exit ${why === "SIGINT" ? 130 : why === "SIGHUP" ? 129 : 143}`,
+			);
+			expect(exit).toHaveBeenCalledTimes(why === "lease" ? 0 : 1);
+			expect(listen).not.toHaveBeenCalled();
+			expect(existsSync(f.socket)).toBe(false);
+			expect(signals.map((s) => process.listenerCount(s))).toEqual(before);
+		}
+		child.stdout.emit("data", Buffer.from('{"FIXTURE_REPO":"late"}'));
+		child.emit("close", 0);
+		expect(process.env.FIXTURE_REPO).toBe("window");
+	}),
+);
