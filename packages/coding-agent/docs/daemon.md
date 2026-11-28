@@ -34,7 +34,8 @@ It checks its own folder first. If that folder is not the root, it finds the Git
 A daemon started from a subfolder therefore still finds its root.
 `prime-agent restart` runs each restart in the daemon's saved folder. Without a saved folder, it uses the root the live daemon reports when that folder exists, and otherwise the caller's folder.
 
-The load has two steps, both run in the root with the direnv found on the daemon's `PATH`:
+The daemon searches only absolute entries on its `PATH` for direnv.
+Both commands run in the root with `PWD` set to the root:
 
 1. `direnv status --json` must report `<root>/.envrc` as the found file, with an allowed state.
 2. `direnv export json` runs as a forced first load. Its input is the daemon's environment without `DIRENV_FILE` and `DIRENV_WATCHES`.
@@ -43,7 +44,8 @@ The load has two steps, both run in the root with the direnv found on the daemon
 
 The daemon applies the result to its own environment. A null value unsets the name.
 Each command has a 10-second limit and 1 MiB of output. On macOS and Linux each runs in its own process group.
-When a command reaches a limit, or the daemon stops or loses its socket lease, the group gets SIGINT and then SIGKILL, and late output is ignored.
+The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running.
+If a limit is reached, the daemon stops, or the socket lease is lost before direnv exits, the group gets SIGINT and then SIGKILL. Late output is ignored.
 On Windows only the direnv process is signalled.
 
 An `.envrc` cannot change these names. The daemon ignores them and logs their names, never their values:
@@ -73,11 +75,11 @@ In every other case the daemon applies nothing, starts normally, and logs one of
 | `no known root` | The supervisor could not confirm its repository root. |
 | `DIRENV_DISABLE set` | `DIRENV_DISABLE` is `1` or `true`. |
 | `no .envrc in root` | The root itself has no `.envrc`. A file in a parent folder does not count. |
-| `direnv not found` | No `direnv` executable is on `PATH`. |
+| `direnv not found` | No `direnv` executable was found in an absolute `PATH` entry. |
 | `status names another file` | direnv found a file other than `<root>/.envrc`. |
 | `file not allowed` | The `.envrc` is not allowed, or it is denied. Run `direnv allow` in the root, then restart the daemon. |
 | `invalid status`, `invalid export` | The command's output does not have the expected form. |
-| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out` or `output limit exceeded`. Nothing from a failed run is used. |
+| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out`, `output limit exceeded` or `invalid JSON`. `invalid JSON` means the command exited successfully but did not return JSON, including empty status output. Nothing from a failed run is used. |
 | `cancelled` | A stop signal arrived, or the socket lease was lost, during the load. |
 
 A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
@@ -679,7 +681,7 @@ The `code` of a `target-result` is one of:
 
 The `outcome` of a `run-end` is one of:
 
-- `complete`: every selected daemon restarted.
+- `complete`: the run reached its end with no failed restart or restore. Daemons that were not running count as skipped.
 - `stopped`: a daemon failed, and the run stopped.
 - `refused`: an option, a name or a selection was not valid, or the run could not confirm (`--json` without `--force`, or no terminal when a prompt is needed).
 - `declined`: the user answered no.

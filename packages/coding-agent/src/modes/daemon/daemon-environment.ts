@@ -1,13 +1,14 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
-import { signalProcessGroupOrProcess, spawnHidden } from "../../utils/child-process.js";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../../config.js";
+import { spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 
 const COMMAND_LIMIT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const protectedNames = new Set([
-	"PRIME_AGENT_CODING_AGENT_DIR",
-	"PRIME_AGENT_SESSION_DIR",
-	"PRIME_AGENT_CODING_AGENT_SESSION_DIR",
+	ENV_AGENT_DIR,
+	ENV_SESSION_DIR,
+	ENV_LEGACY_SESSION_DIR,
 	"HOME",
 	"TMPDIR",
 	"TMP",
@@ -19,6 +20,7 @@ type Changes = { changes: Map<string, string | null>; ignored: string[] };
 
 function findDirenv(env: NodeJS.ProcessEnv): string | undefined {
 	for (const dir of env.PATH?.split(delimiter) ?? []) {
+		if (!isAbsolute(dir)) continue;
 		const path = resolve(dir, process.platform === "win32" ? "direnv.exe" : "direnv");
 		try {
 			accessSync(path, constants.X_OK);
@@ -37,12 +39,18 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
 	let cancel = () => {};
 	const result = new Promise<{ output: unknown } | Failure>((done) => {
-		const child = spawnHidden(command, args, {
-			cwd,
-			env,
-			detached: process.platform !== "win32",
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		let child: ReturnType<typeof spawnHidden>;
+		try {
+			child = spawnHidden(command, args, {
+				cwd,
+				env: { ...env, PWD: cwd },
+				detached: process.platform !== "win32",
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch {
+			done({ reason: "could not run command" });
+			return;
+		}
 		const chunks: Buffer[] = [];
 		let bytes = 0;
 		let settled = false;
@@ -55,10 +63,16 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 		}
 		function stop(reason: string) {
 			if (settled) return;
-			if (child.pid) {
+			if (child.pid && child.exitCode === null && child.signalCode === null) {
 				for (const signal of ["SIGINT", "SIGKILL"] as const) {
 					if (process.platform === "win32") child.kill(signal);
-					else signalProcessGroupOrProcess(child.pid, signal);
+					else {
+						try {
+							process.kill(-child.pid, signal);
+						} catch {
+							// The group may already be gone. Do not signal a reused PID.
+						}
+					}
 				}
 			}
 			finish({ reason });
@@ -73,24 +87,26 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 				else if (stream === child.stdout) chunks.push(chunk);
 			});
 		}
-		child.once("error", () => {
-			if (!settled) finish({ reason: "could not run command" });
-		});
-		child.once("close", (code) => {
-			if (settled) return;
-			if (code !== 0) return finish({ reason: "unsuccessful exit" });
-			try {
-				const stdout = Buffer.concat(chunks).toString("utf8");
-				finish({ output: args[0] === "export" && !stdout.trim() ? {} : JSON.parse(stdout) });
-			} catch {
-				finish({ reason: "invalid JSON" });
-			}
-		});
+		void waitForChildProcess(child).then(
+			(code) => {
+				if (settled) return;
+				if (code !== 0) return finish({ reason: "unsuccessful exit" });
+				try {
+					const stdout = Buffer.concat(chunks).toString("utf8");
+					finish({ output: args[0] === "export" && !stdout.trim() ? {} : JSON.parse(stdout) });
+				} catch {
+					finish({ reason: "invalid JSON" });
+				}
+			},
+			() => {
+				if (!settled) finish({ reason: "could not run command" });
+			},
+		);
 	});
 	return { result, cancel };
 }
 
-export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv, firstLoad: boolean) {
+export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
 	let active: ReturnType<typeof runDirenv> | undefined;
 	let cancelled = false;
 	async function read(): Promise<Changes | Failure> {
@@ -109,10 +125,8 @@ export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv, firs
 		if (data.state.foundRC.path !== file) return { reason: "status names another file" };
 		if (data.state.foundRC.allowed !== 0) return { reason: "file not allowed" };
 		const input = { ...env };
-		if (firstLoad) {
-			delete input.DIRENV_FILE;
-			delete input.DIRENV_WATCHES;
-		}
+		delete input.DIRENV_FILE;
+		delete input.DIRENV_WATCHES;
 		active = runDirenv(command, ["export", "json"], root, input);
 		const exported = await active.result;
 		if (cancelled) return { reason: "cancelled" };

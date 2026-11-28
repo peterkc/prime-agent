@@ -785,7 +785,6 @@ export class DaemonSupervisor {
 	private readonly signalCleanupHandlers: Array<() => void> = [];
 	private readonly repositoryRoot?: string;
 	private cancelEnvironmentLoad?: () => void;
-	private environmentLoad: "not loaded" | "loaded" | "pending approval" = "not loaded";
 	private readonly descriptorDir: string;
 	private readonly generation = randomUUID();
 	private meshFollowUpRevision = 0;
@@ -1018,7 +1017,7 @@ export class DaemonSupervisor {
 		const changed: string[] = [];
 		let ignored: string[] = [];
 		if (this.repositoryRoot) {
-			const load = loadDaemonEnvironment(this.repositoryRoot, process.env, true);
+			const load = loadDaemonEnvironment(this.repositoryRoot, process.env);
 			this.cancelEnvironmentLoad = load.cancel;
 			try {
 				const result = await load.result;
@@ -1032,8 +1031,7 @@ export class DaemonSupervisor {
 						changed.push(name);
 					}
 					ignored = result.ignored;
-					this.environmentLoad = process.env.DIRENV_REQUIRED ? "pending approval" : "loaded";
-					source = `direnv ${this.environmentLoad}`;
+					source = process.env.DIRENV_REQUIRED ? "direnv pending approval" : "direnv loaded";
 				}
 			} finally {
 				this.cancelEnvironmentLoad = undefined;

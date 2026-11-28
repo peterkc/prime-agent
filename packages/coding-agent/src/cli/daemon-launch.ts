@@ -32,7 +32,7 @@ import {
 import { repositoryDaemon, repositoryDaemonRoot } from "./repository-daemon.js";
 import { createCliSubprocessEnv, formatCurrentCliCommand } from "./subprocess-launch.js";
 
-const DAEMON_STARTUP_TIMEOUT_MS = 30_000;
+export const DAEMON_STARTUP_TIMEOUT_MS = 30_000;
 const DAEMON_STARTUP_LOG_TAIL_BYTES = 4 * 1024;
 const DAEMON_STARTUP_EXIT_GRACE_MS = 2_000;
 
