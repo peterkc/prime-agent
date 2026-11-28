@@ -8,6 +8,7 @@ import {
 	acquireDaemonUpdateRestartCoordinator,
 	type DaemonUpdateRestartStatus,
 	DaemonUpdateRestartStatusWriter,
+	launchDaemonUpdateRestartCoordinator,
 	waitForActiveDaemonUpdateRestartCoordinator,
 } from "../src/cli/daemon-update-restart.js";
 import {
@@ -966,6 +967,7 @@ describe("self-update daemon restart", () => {
 			const ensureIndex = mockState.calls.indexOf("ensure-daemon");
 			expect(spawnIndex).toBeGreaterThanOrEqual(0);
 			expect(launchIndex).toBeGreaterThan(spawnIndex);
+			expect(vi.mocked(launchDaemonUpdateRestartCoordinator).mock.lastCall?.[0]).not.toHaveProperty("statusPath");
 			expect(admissionIndex).toBeGreaterThan(launchIndex);
 			expect(prepareIndex).toBeGreaterThan(admissionIndex);
 			expect(fenceIndex).toBeGreaterThan(prepareIndex);

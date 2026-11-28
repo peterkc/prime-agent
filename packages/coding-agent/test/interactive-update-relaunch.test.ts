@@ -231,6 +231,7 @@ describe("interactive self-update relaunch", () => {
 				"execve",
 			]);
 			expect(updateMocks.spawnSync).toHaveBeenCalledTimes(1);
+			expect(updateMocks.launchCoordinator.mock.lastCall?.[0]).not.toHaveProperty("statusPath");
 			const updateArgs = updateMocks.spawnSync.mock.calls[0]?.[1];
 			expect(updateArgs).toEqual(
 				binary

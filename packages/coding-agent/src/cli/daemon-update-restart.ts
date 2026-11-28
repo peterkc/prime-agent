@@ -85,6 +85,7 @@ export interface LaunchDaemonUpdateRestartCoordinatorOptions {
 	cwd?: string;
 	originActiveSessionId?: string;
 	timeoutMs?: number;
+	statusPath?: string;
 }
 
 export interface AcquireDaemonUpdateRestartCoordinatorOptions {
@@ -511,10 +512,8 @@ export async function waitForActiveDaemonUpdateRestartCoordinator(
 	}
 }
 
-function createStatusPath(agentDir: string, socketPath: string, requestId: string): string {
-	const directory = resolve(agentDir, "update-restarts");
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	return resolve(directory, `${socketKey(socketPath).slice(0, 16)}-${requestId}.json`);
+export function createDaemonUpdateRestartStatusPath(agentDir: string, socketPath: string, requestId: string): string {
+	return resolve(agentDir, "update-restarts", `${socketKey(socketPath).slice(0, 16)}-${requestId}.json`);
 }
 
 function coordinatorEnvironment(agentDir: string): NodeJS.ProcessEnv {
@@ -535,10 +534,10 @@ function coordinatorEnvironment(agentDir: string): NodeJS.ProcessEnv {
 export async function launchDaemonUpdateRestartCoordinator(
 	options: LaunchDaemonUpdateRestartCoordinatorOptions,
 ): Promise<DaemonUpdateRestartStatus> {
-	const requestId = randomUUID();
 	const agentDir = resolve(options.agentDir);
 	const socketPath = resolveDaemonUpdateRestartSocketPath(options.socketPath);
-	const statusPath = createStatusPath(agentDir, socketPath, requestId);
+	const statusPath = options.statusPath ?? createDaemonUpdateRestartStatusPath(agentDir, socketPath, randomUUID());
+	mkdirSync(resolve(agentDir, "update-restarts"), { recursive: true, mode: 0o700 });
 	const inheritedOrigin = process.env[DAEMON_WORKER_ACTIVE_SESSION_ID_ENV];
 	const originActiveSessionId = options.originActiveSessionId ?? inheritedOrigin;
 	const launch = createUpdatedCliSubprocessLaunchSpec([

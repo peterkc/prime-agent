@@ -1,13 +1,30 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { readDaemonUpdateRestartStatus } from "../../../src/cli/daemon-update-restart.js";
-import { ENV_AGENT_DIR } from "../../../src/config.js";
+import { ChildProcess, spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	createDaemonUpdateRestartStatusPath,
+	DAEMON_UPDATE_RESTART_ORIGIN_FLAG,
+	DAEMON_UPDATE_RESTART_STATUS_FLAG,
+	type DaemonUpdateRestartStatus,
+	launchDaemonUpdateRestartCoordinator,
+	readDaemonUpdateRestartStatus,
+} from "../../../src/cli/daemon-update-restart.js";
+import { ENV_AGENT_DIR, SELF_UPDATE_INTERACTIVE_CHILD_ENV } from "../../../src/config.js";
+import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../../src/core/orphan-process-journal.js";
+import { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../../../src/core/session-lease.js";
 import { DaemonAgentConnection } from "../../../src/modes/agent-connection/daemon-agent-connection.js";
 import { DaemonClient } from "../../../src/modes/daemon/daemon-client.js";
 import type { DaemonResponse } from "../../../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../../../src/modes/daemon/daemon-session-list.js";
+import {
+	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_ROLE_ENV,
+	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
+	DAEMON_WORKER_TOKEN_ENV,
+} from "../../../src/modes/daemon/daemon-worker-protocol.js";
+import * as childProcess from "../../../src/utils/child-process.js";
 import { createHarness, type Harness } from "../harness.js";
 
 interface SupervisorHandle {
@@ -242,6 +259,71 @@ afterEach(async () => {
 });
 
 describe("update restart coordinator lifecycle (ENG-4606)", () => {
+	it.each(["automatic", "planned"])(
+		"launches with the original child environment and a %s status path",
+		async (kind) => {
+			const harness = await createHarness();
+			harnesses.push(harness);
+			const agentDir = join(harness.tempDir, "coordinator-agent");
+			const socketPath = join(harness.tempDir, "fixture.sock");
+			const plannedPath = createDaemonUpdateRestartStatusPath(agentDir, socketPath, "planned-request");
+			const internalNames = [
+				SELF_UPDATE_INTERACTIVE_CHILD_ENV,
+				DAEMON_WORKER_ROLE_ENV,
+				DAEMON_WORKER_TOKEN_ENV,
+				DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+				DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+				DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
+				ORPHAN_PROCESS_JOURNAL_ENV,
+				SESSION_LEASES_ENABLED_ENV,
+				SESSION_LEASE_OWNER_ID_ENV,
+			];
+			const status: DaemonUpdateRestartStatus = {
+				version: 1,
+				requestId: "fixture-result",
+				socketPath,
+				phase: "complete",
+				coordinator: { pid: process.pid },
+				counts: { total: 2, restored: 2, resumed: 1, failed: 0 },
+				startedAt: "2026-11-28T00:00:00.000Z",
+				updatedAt: "2026-11-28T00:00:00.000Z",
+			};
+			const spawnCoordinator = vi
+				.spyOn(childProcess, "spawnHidden")
+				.mockImplementation((_command, args, options) => {
+					const statusIndex = args.indexOf(DAEMON_UPDATE_RESTART_STATUS_FLAG);
+					const statusPath = args[statusIndex + 1];
+					if (statusIndex < 0 || !statusPath) throw new Error("Missing coordinator status argument");
+					expect(dirname(statusPath)).toBe(join(agentDir, "update-restarts"));
+					if (kind === "planned") expect(statusPath).toBe(plannedPath);
+					else expect(basename(statusPath)).toMatch(/^[a-f0-9]{16}-[a-f0-9-]{36}\.json$/);
+					const originIndex = args.indexOf(DAEMON_UPDATE_RESTART_ORIGIN_FLAG);
+					expect(originIndex).toBeGreaterThanOrEqual(0);
+					expect(args[originIndex + 1]).toBe("internal-fixture");
+					expect(options?.env).toMatchObject({ [ENV_AGENT_DIR]: agentDir, ENG_4606_ENV_MARKER: "inherited" });
+					for (const name of internalNames) expect(options?.env).not.toHaveProperty(name);
+					writeFileSync(statusPath, JSON.stringify(status));
+					return new ChildProcess();
+				});
+			vi.stubEnv("ENG_4606_ENV_MARKER", "inherited");
+			vi.stubEnv(ENV_AGENT_DIR, harness.tempDir);
+			for (const name of internalNames) vi.stubEnv(name, "internal-fixture");
+			try {
+				await expect(
+					launchDaemonUpdateRestartCoordinator({
+						agentDir,
+						socketPath,
+						...(kind === "planned" ? { statusPath: plannedPath } : {}),
+					}),
+				).resolves.toEqual(status);
+				expect(spawnCoordinator).toHaveBeenCalledTimes(1);
+			} finally {
+				spawnCoordinator.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		},
+	);
+
 	it("outlives a daemon-owned updater and restores the exact custom socket", async () => {
 		if (process.platform === "win32") {
 			return;
