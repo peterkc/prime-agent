@@ -147,10 +147,12 @@ Prime Agent ships these built-in extensions:
   SDK on that turn, not when it lists models. By default Prime looks for `claude`
   on `PATH`. To select another executable, set `claudePath` in the global agent
   folder's `claude-sdk.json`, for example `{"enabled":true,"claudePath":"/opt/bin/claude"}`.
-  The path must be absolute. Prime lists the models as available only if it finds
+  The path must be absolute. On Windows, Prime does not find `claude.exe` on `PATH`,
+  so set `claudePath`. Prime lists the models as available only if it finds
   the executable at registration. Project settings do not override this file.
   Displayed cost uses catalog rates. Claude Code writes transcripts under
-  `~/.claude/projects`, even if you start Prime with `--no-session`. Each resumed
+  `~/.claude/projects`, or under `$CLAUDE_CONFIG_DIR/projects` when that variable is
+  set, even if you start Prime with `--no-session`. Each resumed
   turn forks the Claude session (`forkSession`) and writes a full transcript copy.
 - **Observation-pack** archives text-only, successful tool results larger than
   10,240 UTF-8 bytes when compaction keeps them for a new context cycle. With
