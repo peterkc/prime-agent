@@ -32,9 +32,28 @@ A daemon without a known root, or a root without direnv, starts with the environ
 The supervisor knows its root when its socket is that repository's socket.
 It checks its own folder first. If that folder is not the root, it finds the Git repository that contains the folder, the same way a window does.
 A daemon started from a subfolder therefore still finds its root.
+The root lookup runs `git` through `PATH` before the `.envrc` allow check, just as windows run `git` through `PATH` before they launch a daemon.
 `prime-agent restart` runs each restart in the daemon's saved folder. Without a saved folder, it uses the root the live daemon reports when that folder exists, and otherwise the caller's folder.
 
-The daemon searches for direnv only in absolute `PATH` entries that resolve outside the repository root.
+The daemon does not search `PATH` for direnv. On Windows it does not load direnv, even if `PRIME_AGENT_DIRENV` is set.
+On macOS and Linux a non-empty `PRIME_AGENT_DIRENV` must point to an executable regular file by absolute path. The daemon follows symbolic links.
+If the path is invalid, the daemon logs `PRIME_AGENT_DIRENV invalid` and does not try other locations.
+Set this to the real direnv binary, not a mise or asdf shim that picks a version based on files in the current folder. With mise, use the path from `mise which direnv`.
+
+When `PRIME_AGENT_DIRENV` is unset or empty, the daemon takes the first executable regular file named `direnv` in these folders. It follows symbolic links here too.
+
+1. `/opt/homebrew/bin`
+2. `/usr/local/bin`
+3. `<account home>/.nix-profile/bin`
+4. `/etc/profiles/per-user/<account name>/bin`
+5. `/nix/var/nix/profiles/default/bin`
+6. `/run/current-system/sw/bin`
+7. `/usr/bin`
+
+The home and name come from the operating system account (`os.userInfo()`), not `HOME` or `USER`. If the account lookup fails, the daemon skips the two per-user folders.
+Trust the install folders and their link targets, as well as the environment that starts the daemon. Some of those folders are writable by your own account.
+A window, a restart from a session, or a replacement supervisor can pass on `PRIME_AGENT_DIRENV`. An allowed `.envrc` that sets it in a hooked shell can therefore choose the binary, including for other repositories restarted from that session.
+
 The load requires direnv 2.33.0 or later for `status --json`.
 Both commands run in the root with `PWD` set to the root:
 
@@ -48,13 +67,13 @@ Each command has a 10-second limit and a 1 MiB limit on standard output. The dae
 On macOS and Linux each command runs in its own process group.
 The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running with direnv 2.38.1 or later. Older versions can wait for them until the export times out.
 If a limit is reached, the daemon stops, or the socket lease is lost before direnv exits, the group gets SIGINT and then SIGKILL. Late output is ignored.
-On Windows only the direnv process is signalled.
 
-An `.envrc` cannot change these names. The daemon ignores them and logs their names, never their values:
+The daemon ignores changes to these names in the direnv export. It logs their names, never their values:
 
 - `PRIME_AGENT_CODING_AGENT_DIR`, `PRIME_AGENT_SESSION_DIR` and `PRIME_AGENT_CODING_AGENT_SESSION_DIR`
 - every name that starts with `PRIME_AGENT_INTERNAL_` or `RLM_`
 - `HOME`, `TMPDIR`, `TMP` and `TEMP`
+- `PRIME_AGENT_DIRENV`
 
 Other `PRIME_AGENT_` settings, such as `PRIME_AGENT_TELEMETRY`, apply like any other name.
 direnv's own `DIRENV_*` names are applied as returned.
@@ -76,9 +95,11 @@ In every other case the daemon applies nothing, starts normally, and logs one of
 | Result | Meaning |
 | --- | --- |
 | `no known root` | The supervisor could not confirm its repository root. |
+| `direnv not loaded on Windows` | With a known root, Windows skips direnv before checking `DIRENV_DISABLE`, `.envrc` or any executable. |
 | `DIRENV_DISABLE set` | `DIRENV_DISABLE` is `1` or `true`. |
 | `no .envrc in root` | The root itself has no `.envrc`. A file in a parent folder does not count. |
-| `direnv not found` | No `direnv` executable was found in an absolute `PATH` entry outside the repository root. |
+| `PRIME_AGENT_DIRENV invalid` | The non-empty setting did not name an executable regular file by absolute path. |
+| `direnv not found; set PRIME_AGENT_DIRENV` | The setting was unset or empty, and none of the install folders held an executable `direnv`. |
 | `status names another file` | direnv found a file other than `<root>/.envrc`. |
 | `file not allowed` | The `.envrc` is not allowed, or it is denied. Run `direnv allow` in the root, then restart the daemon. |
 | `invalid status`, `invalid export` | The command's output does not have the expected form. |
@@ -680,7 +701,7 @@ The `code` of a `target-result` is one of:
 - `skipped`: the daemon was not running.
 - `restore-failed`: the restart completed, but some sessions failed to restore.
 - `coordinator-failed`: the restart failed.
-- `launch-error`: the coordinator failed or stopped reporting before a final status. The daemon may already be stopped. Read the status file.
+- `launch-error`: the coordinator could not start, exited, or stopped reporting before a final status. The daemon may already be stopped. Read the status file if it exists.
 
 The `outcome` of a `run-end` is one of:
 

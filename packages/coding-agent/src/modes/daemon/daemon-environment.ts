@@ -1,10 +1,12 @@
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../../config.js";
 import { spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 
 const COMMAND_LIMIT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
+const DIRENV_SETTING = "PRIME_AGENT_DIRENV";
 const protectedNames = new Set([
 	ENV_AGENT_DIR,
 	ENV_SESSION_DIR,
@@ -13,32 +15,54 @@ const protectedNames = new Set([
 	"TMPDIR",
 	"TMP",
 	"TEMP",
+	DIRENV_SETTING,
 ]);
 
 type Failure = { reason: string };
 type Changes = { changes: Map<string, string | null>; ignored: string[] };
 
-function findDirenv(root: string, env: NodeJS.ProcessEnv): string | undefined {
-	let realRoot: string;
+export const direnvLookup: {
+	platform: NodeJS.Platform;
+	userInfo(): { homedir: string; username: string };
+	installFolders(): Iterable<string>;
+} = {
+	platform: process.platform,
+	userInfo: () => userInfo(),
+	installFolders: direnvInstallFolders,
+};
+
+function direnvInstallFolders(): string[] {
+	const folders = ["/opt/homebrew/bin", "/usr/local/bin"];
 	try {
-		realRoot = realpathSync(root);
+		const { homedir, username } = direnvLookup.userInfo();
+		folders.push(join(homedir, ".nix-profile", "bin"), join("/etc/profiles/per-user", username, "bin"));
 	} catch {
-		return undefined;
+		// No account entry: skip only the per-user folders.
 	}
-	for (const dir of env.PATH?.split(delimiter) ?? []) {
-		if (!isAbsolute(dir)) continue;
-		try {
-			const realDir = realpathSync(dir);
-			const rel = relative(realRoot, realDir);
-			if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) continue;
-			const path = join(realDir, process.platform === "win32" ? "direnv.exe" : "direnv");
-			accessSync(path, constants.X_OK);
-			if (statSync(path).isFile()) return path;
-		} catch {
-			// Try the next PATH entry.
-		}
+	return [...folders, "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin", "/usr/bin"];
+}
+
+function isExecutableFile(path: string): boolean {
+	try {
+		accessSync(path, constants.X_OK);
+		return statSync(path).isFile();
+	} catch {
+		return false;
 	}
-	return undefined;
+}
+
+function findDirenv(env: NodeJS.ProcessEnv): string | Failure {
+	const configured = env[DIRENV_SETTING];
+	if (configured) {
+		return isAbsolute(configured) && isExecutableFile(configured)
+			? configured
+			: { reason: "PRIME_AGENT_DIRENV invalid" };
+	}
+	for (const folder of direnvLookup.installFolders()) {
+		const path = join(folder, "direnv");
+		if (isExecutableFile(path)) return path;
+	}
+	return { reason: "direnv not found; set PRIME_AGENT_DIRENV" };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -53,7 +77,7 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 			child = spawnHidden(command, args, {
 				cwd,
 				env: { ...env, PWD: cwd },
-				detached: process.platform !== "win32",
+				detached: true,
 				stdio: ["ignore", "pipe", "ignore"],
 			});
 		} catch {
@@ -73,13 +97,10 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 			if (settled) return;
 			if (child.pid && child.exitCode === null && child.signalCode === null) {
 				for (const signal of ["SIGINT", "SIGKILL"] as const) {
-					if (process.platform === "win32") child.kill(signal);
-					else {
-						try {
-							process.kill(-child.pid, signal);
-						} catch {
-							// The group may already be gone. Do not signal a reused PID.
-						}
+					try {
+						process.kill(-child.pid, signal);
+					} catch {
+						// The group may already be gone. Do not signal a reused PID.
 					}
 				}
 			}
@@ -120,11 +141,12 @@ export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
 	let active: ReturnType<typeof runDirenv> | undefined;
 	let cancelled = false;
 	async function read(): Promise<Changes | Failure> {
+		if (direnvLookup.platform === "win32") return { reason: "direnv not loaded on Windows" };
 		if (/^(1|true)$/i.test(env.DIRENV_DISABLE ?? "")) return { reason: "DIRENV_DISABLE set" };
 		const file = join(root, ".envrc");
 		if (!existsSync(file)) return { reason: "no .envrc in root" };
-		const command = findDirenv(root, env);
-		if (!command) return { reason: "direnv not found" };
+		const command = findDirenv(env);
+		if (typeof command !== "string") return command;
 		active = runDirenv(command, ["status", "--json"], root, env);
 		const status = await active.result;
 		if (cancelled) return { reason: "cancelled" };
@@ -152,8 +174,7 @@ export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
 				(value !== null && (typeof value !== "string" || value.includes("\0")))
 			)
 				return { reason: "invalid export" };
-			const key = process.platform === "win32" ? name.toUpperCase() : name;
-			if (protectedNames.has(key) || key.startsWith("PRIME_AGENT_INTERNAL_") || key.startsWith("RLM_"))
+			if (protectedNames.has(name) || name.startsWith("PRIME_AGENT_INTERNAL_") || name.startsWith("RLM_"))
 				ignored.push(name);
 			else changes.set(name, value);
 		}

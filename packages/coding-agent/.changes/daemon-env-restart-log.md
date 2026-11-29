@@ -1,4 +1,4 @@
-- Added loading of the repository's allowed `.envrc` through direnv when a repository daemon starts. Values a window sends still win, and an `.envrc` cannot change Prime's folder, internal or temp-folder variables.
+- Added loading of the repository's allowed `.envrc` on macOS and Linux at daemon startup, using `PRIME_AGENT_DIRENV` or fixed install folders, not `PATH`. Window values still win. The daemon's export cannot change `PRIME_AGENT_DIRENV` or Prime's protected folder, internal or temp-folder variables.
 - Fixed repository daemons started from a subfolder so they find their repository root.
 - Added a run log for `prime-agent restart` at `<agentDir>/logs/restart.jsonl`.
 - Changed `prime-agent restart` to stop at the first daemon that fails or cannot restore a session, and to print its status file and the failed session files to reopen with `prime-agent --resume`.
