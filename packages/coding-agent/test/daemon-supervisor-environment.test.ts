@@ -743,6 +743,7 @@ it("applies a changed export only to new workers", () =>
 			expect(f.candidates).toHaveLength(1);
 			expect(f.internals.workers.get("resident")).toBe(resident);
 			expect(resident.descriptor.lifecycle).toBe("ready");
+			expect(residentEnv.FIXTURE_REPO).toBe("1");
 			expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
 			const newEnv = await f.create();
 			expect(newEnv).toMatchObject({ FIXTURE_REPO: "2", HOME: home });

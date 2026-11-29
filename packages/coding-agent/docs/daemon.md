@@ -121,7 +121,7 @@ If the watched files have not changed, direnv returns no changes and the daemon 
 A successful change applies to workers started after the check. Window and parent values still win.
 The daemon does not signal or restart running workers. Their tool shells and Python kernels keep their existing values.
 
-If the status check refuses the export, or the status command fails or times out, the daemon keeps its last good values, logs the refusal once until the reason changes, and keeps checking.
+If the status check refuses the export, or the status command fails or times out, the daemon keeps its last good values, logs each refusal reason once, until the reason changes or a check passes the status step, and keeps checking.
 If the export fails, times out, or would leave `DIRENV_REQUIRED` non-empty, the daemon discards the whole export, logs the reason, and stops watching.
 Fix the problem, then run `prime-agent restart` to load the environment and resume watching.
 If the start load fell back or left `DIRENV_REQUIRED` non-empty, the daemon does not watch. Restart after fixing the cause or allowing the required files.
