@@ -1,7 +1,11 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { afterAll, vi } from "vitest";
+import { afterAll, inject, vi } from "vitest";
+
+if (!process.env.PRIME_AGENT_KERNEL_VENV && !process.env.PRIME_AGENT_KERNEL_PYTHON) {
+	process.env.PRIME_AGENT_KERNEL_VENV = inject("kernelVenv");
+}
 
 // A run started from a daemon session inherits that session's daemon wiring and its real agent folder.
 // Drop the wiring, and give each test file its own empty agent folder. The names are literal: importing
@@ -13,10 +17,12 @@ delete process.env.PRIME_AGENT_SESSION_DIR;
 delete process.env.PRIME_AGENT_CODING_AGENT_SESSION_DIR; // legacy name, still read by getSessionDir()
 delete process.env.PRIME_AGENT_KERNEL_OWNER_PID;
 // Some tests supply their own agentDir. Keep host claude executables out of discovery in every directory.
-process.env.PATH = (process.env.PATH ?? "")
+const pathDirs = (process.env.PATH ?? "")
 	.split(delimiter)
-	.filter((dir) => isAbsolute(dir) && !existsSync(join(dir, "claude")))
-	.join(delimiter);
+	.filter((dir) => isAbsolute(dir) && !existsSync(join(dir, "claude")));
+const uvBin = inject("kernelUvBin");
+if (uvBin) pathDirs.unshift(uvBin);
+process.env.PATH = pathDirs.join(delimiter);
 const agentDir = mkdtempSync(join(tmpdir(), "prime-agent-test-home-"));
 process.env.PRIME_AGENT_CODING_AGENT_DIR = agentDir;
 afterAll(() => vi.dynamicImportSettled().then(() => rmSync(agentDir, { recursive: true, force: true })));

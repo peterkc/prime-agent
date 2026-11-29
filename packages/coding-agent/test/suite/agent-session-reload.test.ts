@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionBusyError } from "../../src/core/agent-session.js";
@@ -11,6 +11,7 @@ import { collectReloadInputs, digestReloadInputs, type ReloadLoadRecord } from "
 import { DefaultResourceLoader } from "../../src/core/resource-loader.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { useKernelPython } from "../helpers/kernel-bootstrap-timeout.js";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.js";
 
 const harnesses: Harness[] = [],
@@ -340,42 +341,40 @@ describe("AgentSession guarded reload", () => {
 			await reload;
 		}
 	});
-	it("TM-04 reports automatic reload, extension errors, and an unsaveable kernel value", async () => {
-		const python = resolve(__dirname, "../../../../prime-agent-runtime/.venv/bin/python");
-		vi.stubEnv(
-			"PRIME_AGENT_KERNEL_PYTHON",
-			existsSync(python) ? python : join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python"),
-		);
-		vi.stubEnv("PYTHONPATH", resolve(__dirname, "../../../../prime-agent-runtime/src"));
-		const root = mkdtempSync(join(tmpdir(), "reload-notice-"));
-		roots.push(root);
-		const loader = makeLoader(root, () => {
-			throw new Error("bad extension fixture");
+	describe("real kernel", () => {
+		useKernelPython();
+
+		it("TM-04 reports automatic reload, extension errors, and an unsaveable kernel value", async () => {
+			const root = mkdtempSync(join(tmpdir(), "reload-notice-"));
+			roots.push(root);
+			const loader = makeLoader(root, () => {
+				throw new Error("bad extension fixture");
+			});
+			await loader.reload();
+			const h = await createHarness({ resourceLoader: loader, persistSession: true });
+			harnesses.push(h);
+			const internals = h.session as unknown as KernelSession;
+			try {
+				const kernel = await internals._ipythonKernelProvisioner.ensure();
+				expect((await kernel.execute("kept = 42\ngen = (n for n in range(3))")).status).toBe("ok");
+				const snapshot = await kernel.snapshotState();
+				expect(snapshot!.skipped.map((value) => value.name)).toContain("gen");
+				expect(await h.session.autoReload({ changedAreas: ["skills", "context files"], isIdle: () => true })).toBe(
+					"reloaded",
+				);
+				await internals._ipythonKernelProvisioner.ensure();
+				const notices = h.session.messages.filter(
+					(m) => m.role === "custom" && m.customType === "runtime-auto-reload",
+				);
+				expect(notices).toHaveLength(1);
+				expect(getMessageText(notices[0])).toContain("skills, context files");
+				expect(getMessageText(notices[0])).toContain("Python kernel restarted");
+				expect(getMessageText(notices[0])).toContain("bad extension fixture");
+				const pending = h.session.getPendingNextTurnMessageSnapshots();
+				expect(pending.map(getMessageText).join("\n")).toContain("gen");
+			} finally {
+				await internals._ipythonKernelProvisioner.dispose();
+			}
 		});
-		await loader.reload();
-		const h = await createHarness({ resourceLoader: loader, persistSession: true });
-		harnesses.push(h);
-		const internals = h.session as unknown as KernelSession;
-		try {
-			const kernel = await internals._ipythonKernelProvisioner.ensure();
-			expect((await kernel.execute("kept = 42\ngen = (n for n in range(3))")).status).toBe("ok");
-			const snapshot = await kernel.snapshotState();
-			expect(snapshot!.skipped.map((value) => value.name)).toContain("gen");
-			expect(await h.session.autoReload({ changedAreas: ["skills", "context files"], isIdle: () => true })).toBe(
-				"reloaded",
-			);
-			await internals._ipythonKernelProvisioner.ensure();
-			const notices = h.session.messages.filter(
-				(m) => m.role === "custom" && m.customType === "runtime-auto-reload",
-			);
-			expect(notices).toHaveLength(1);
-			expect(getMessageText(notices[0])).toContain("skills, context files");
-			expect(getMessageText(notices[0])).toContain("Python kernel restarted");
-			expect(getMessageText(notices[0])).toContain("bad extension fixture");
-			const pending = h.session.getPendingNextTurnMessageSnapshots();
-			expect(pending.map(getMessageText).join("\n")).toContain("gen");
-		} finally {
-			await internals._ipythonKernelProvisioner.dispose();
-		}
 	});
 });

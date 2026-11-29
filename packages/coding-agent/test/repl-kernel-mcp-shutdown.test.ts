@@ -1,24 +1,9 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
-
-const runtimePython = resolve("../../prime-agent-runtime/.venv/bin/python");
-const fallbackPython = join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python");
-
-function resolveKernelPython(): string | null {
-	for (const python of [process.env.PRIME_AGENT_KERNEL_PYTHON, runtimePython, fallbackPython]) {
-		if (!python || !existsSync(python)) continue;
-		const check = spawnSync(python, ["-c", "import rlm.repl, mcp, rlm"], { encoding: "utf8" });
-		if (check.status === 0) return python;
-	}
-	return null;
-}
-
-const python = resolveKernelPython();
-const describeIfKernel = python ? describe : describe.skip;
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 const MCP_SERVER = `import asyncio, json, os, sys
 from pathlib import Path
@@ -56,7 +41,8 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
 	return !pidExists(pid);
 }
 
-describeIfKernel("real REPL kernel MCP shutdown", { tags: ["kernel-heavy"] }, () => {
+describe("real REPL kernel MCP shutdown", { tags: ["kernel-heavy"] }, () => {
+	const python = useKernelPython();
 	let dir = "";
 	let fixture = "";
 	let pidFile = "";
@@ -74,12 +60,12 @@ describeIfKernel("real REPL kernel MCP shutdown", { tags: ["kernel-heavy"] }, ()
 
 	it("closes a stdio MCP child on graceful shutdown", async () => {
 		let manager: ReplKernelManager | undefined = new ReplKernelManager({
-			python: python as string,
+			python: python(),
 			cwd: resolve("../../prime-agent-runtime"),
 			hostHandlers: {
 				"mcp.config": async () => ({
 					type: "stdio",
-					command: python as string,
+					command: python(),
 					args: [fixture, pidFile],
 				}),
 			},

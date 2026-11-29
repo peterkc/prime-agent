@@ -44,6 +44,7 @@ import type { ActiveSessionState } from "../src/modes/daemon/active-session-stat
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { waitForHeadlessCompletion } from "../src/modes/headless-completion.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 import { createHarness, getAssistantTexts, getMessageText, type Harness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
@@ -2749,25 +2750,28 @@ describe("AgentSession rlm recursion", () => {
 		await waitFor(() => parentRun.status === "done");
 	});
 
-	it("handles rlm calls from asyncio tasks after the scheduling cell is idle", async () => {
-		const prompts: string[] = [];
-		const manager = new ReplKernelManager({
-			cwd: tempDir,
-			hostHandlers: {
-				"rlm.run": createRlmRunHostHandler(async ({ prompt }) => {
-					prompts.push(prompt);
-					return {
-						rlm_child_id: "sub-detached",
-						name: "detached-worker",
-						session_dir: "/tmp/sub-detached",
-						model: "test/model",
-					};
-				}),
-			},
-		});
+	describe("real kernel", () => {
+		useKernelPython();
 
-		try {
-			const scheduled = await manager.execute(`
+		it("handles rlm calls from asyncio tasks after the scheduling cell is idle", async () => {
+			const prompts: string[] = [];
+			const manager = new ReplKernelManager({
+				cwd: tempDir,
+				hostHandlers: {
+					"rlm.run": createRlmRunHostHandler(async ({ prompt }) => {
+						prompts.push(prompt);
+						return {
+							rlm_child_id: "sub-detached",
+							name: "detached-worker",
+							session_dir: "/tmp/sub-detached",
+							model: "test/model",
+						};
+					}),
+				},
+			});
+
+			try {
+				const scheduled = await manager.execute(`
 import asyncio
 import rlm
 
@@ -2779,20 +2783,21 @@ _task = asyncio.create_task(_delayed_rlm())
 print("scheduled")
 `);
 
-			expect(scheduled.status).toBe("ok");
-			expect(scheduled.stdout.trim()).toBe("scheduled");
-			await waitFor(() => prompts.includes("detached child after idle"));
+				expect(scheduled.status).toBe("ok");
+				expect(scheduled.stdout.trim()).toBe("scheduled");
+				await waitFor(() => prompts.includes("detached child after idle"));
 
-			const finished = await manager.execute(`
+				const finished = await manager.execute(`
 _result = await _task
 print(_result.name)
 `);
 
-			expect(finished.status).toBe("ok");
-			expect(finished.stdout.trim()).toBe("detached-worker");
-		} finally {
-			await manager.shutdown({ snapshot: true, drainHostRequests: true });
-		}
+				expect(finished.status).toBe("ok");
+				expect(finished.stdout.trim()).toBe("detached-worker");
+			} finally {
+				await manager.shutdown({ snapshot: true, drainHostRequests: true });
+			}
+		});
 	});
 });
 

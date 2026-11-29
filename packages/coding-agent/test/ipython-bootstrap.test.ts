@@ -1,7 +1,6 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
 import {
@@ -9,6 +8,7 @@ import {
 	PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER,
 	parseUnavailablePythonSkills,
 } from "../src/core/tools/ipython.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 describe("RLM bootstrap", () => {
 	it("gives subagent registry operations the actionable missing-runtime fallback", () => {
@@ -64,27 +64,9 @@ describe("RLM bootstrap", () => {
 	});
 });
 
-/** Find a python with a current rlm runtime, or null to skip. */
-function resolveKernelPython(): string | null {
-	const candidates = [
-		process.env.PRIME_AGENT_KERNEL_PYTHON,
-		resolve(__dirname, "..", "..", "..", "prime-agent-runtime", ".venv", "bin", "python"),
-		join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python"),
-	].filter((p): p is string => Boolean(p));
-	for (const python of candidates) {
-		if (!existsSync(python)) continue;
-		const check = spawnSync(python, ["-c", "import rlm.repl, rlm; assert callable(rlm.emit)"], {
-			encoding: "utf8",
-		});
-		if (check.status === 0) return python;
-	}
-	return null;
-}
+describe("RLM bootstrap (real kernel)", () => {
+	const python = useKernelPython();
 
-const python = resolveKernelPython();
-const describeIfKernel = python ? describe : describe.skip;
-
-describeIfKernel("RLM bootstrap (real kernel)", () => {
 	const dir = mkdtempSync(join(tmpdir(), "prime-agent-bootstrap-"));
 
 	afterAll(() => {
@@ -92,7 +74,7 @@ describeIfKernel("RLM bootstrap (real kernel)", () => {
 	});
 
 	it("binds asyncio in the user namespace", async () => {
-		const manager = new ReplKernelManager({ python: python as string, cwd: dir });
+		const manager = new ReplKernelManager({ python: python(), cwd: dir });
 		try {
 			await manager.start();
 			const bootstrap = await manager.execute(buildRlmBootstrapCode());
@@ -119,7 +101,7 @@ describeIfKernel("RLM bootstrap (real kernel)", () => {
 		writeFileSync(join(secondDir, "same.txt"), "old");
 		const editSkillRoot = join(process.cwd(), "skills", "edit");
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python: python(),
 			cwd: dir,
 			env: { PYTHONPATH: join(editSkillRoot, "src") },
 		});

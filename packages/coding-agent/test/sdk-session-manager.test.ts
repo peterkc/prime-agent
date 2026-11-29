@@ -11,6 +11,7 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import type { Skill } from "../src/core/skills.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
 describe("createAgentSession session manager defaults", () => {
@@ -102,35 +103,39 @@ describe("createAgentSession session manager defaults", () => {
 		session.dispose();
 	});
 
-	it("derives cwd from an explicit sessionManager when cwd is omitted", async () => {
-		const model = getCodingAgentFixtureModel("anthropic", "claude-sonnet-4-5");
-		expect(model).toBeTruthy();
+	describe("real kernel", () => {
+		useKernelPython();
 
-		const sessionCwd = join(tempDir, "session-project");
-		mkdirSync(sessionCwd, { recursive: true });
-		const sessionManager = SessionManager.inMemory(sessionCwd);
-		const { session } = await createAgentSession({
-			agentDir,
-			model: model!,
-			sessionManager,
-			tools: ["ipython"],
-		});
+		it("derives cwd from an explicit sessionManager when cwd is omitted", async () => {
+			const model = getCodingAgentFixtureModel("anthropic", "claude-sonnet-4-5");
+			expect(model).toBeTruthy();
 
-		expect(session.sessionManager).toBe(sessionManager);
-		expect(session.systemPrompt).toContain(`Working directory: ${sessionCwd}`);
+			const sessionCwd = join(tempDir, "session-project");
+			mkdirSync(sessionCwd, { recursive: true });
+			const sessionManager = SessionManager.inMemory(sessionCwd);
+			const { session } = await createAgentSession({
+				agentDir,
+				model: model!,
+				sessionManager,
+				tools: ["ipython"],
+			});
 
-		const ipythonTool = session.agent.state.tools.find((tool) => tool.name === "ipython");
-		expect(ipythonTool).toBeTruthy();
-		const result = await ipythonTool!.execute("test", { code: "import os\nprint(os.getcwd())" });
-		const output = result.content
-			.filter((item): item is { type: "text"; text: string } => item.type === "text")
-			.map((item) => item.text)
-			.join("");
+			expect(session.sessionManager).toBe(sessionManager);
+			expect(session.systemPrompt).toContain(`Working directory: ${sessionCwd}`);
 
-		expect(realpathSync(output.trim())).toBe(realpathSync(sessionCwd));
+			const ipythonTool = session.agent.state.tools.find((tool) => tool.name === "ipython");
+			expect(ipythonTool).toBeTruthy();
+			const result = await ipythonTool!.execute("test", { code: "import os\nprint(os.getcwd())" });
+			const output = result.content
+				.filter((item): item is { type: "text"; text: string } => item.type === "text")
+				.map((item) => item.text)
+				.join("");
 
-		session.dispose();
-	}, 120_000);
+			expect(realpathSync(output.trim())).toBe(realpathSync(sessionCwd));
+
+			session.dispose();
+		}, 120_000);
+	});
 
 	describe("createAgentSession skills option wiring", () => {
 		const stubLoader = (skills: Skill[]): ResourceLoader => ({

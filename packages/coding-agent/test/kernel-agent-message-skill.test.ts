@@ -8,11 +8,13 @@ import {
 	type AgentSessionMessageController,
 	createAgentMessageHostHandlers,
 } from "../src/core/agent-messages.js";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import type { KernelSentAgentMessage } from "../src/core/kernel/index.js";
 import type { PythonSkillRuntimeInfo } from "../src/core/skills.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 /** Runtime info for a bundled Python skill, e.g. ("agent-message", "agent_message"). */
 function bundledSkill(name: string, importName: string): PythonSkillRuntimeInfo {
@@ -23,6 +25,8 @@ function bundledSkill(name: string, importName: string): PythonSkillRuntimeInfo 
 const bundledAgentMessageSkill = () => bundledSkill("agent-message", "agent_message");
 
 describe("agent-message skill over the kernel host bridge", () => {
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [bundledAgentMessageSkill()] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 
@@ -355,6 +359,8 @@ background_send = asyncio.create_task(send_later())`,
 });
 
 describe("rlm-heartbeat skill over the kernel host bridge", () => {
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [bundledSkill("rlm-heartbeat", "rlm_heartbeat")] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 
@@ -457,6 +463,8 @@ except RuntimeError as error:
 });
 
 describe("goal skill over the kernel host bridge", { tags: ["kernel-heavy"] }, () => {
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [bundledSkill("goal", "goal")] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 
