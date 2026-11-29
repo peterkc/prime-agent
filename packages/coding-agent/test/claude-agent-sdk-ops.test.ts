@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { getAgentDir } from "../src/config.js";
 import {
 	claudeCodeVersion,
 	claudeQueryLimit,
+	readClaudeLimits,
 	readClaudeVersion,
 	recordClaudeLimit,
 } from "../src/core/extensions/builtin/claude-agent-sdk-ops.js";
@@ -100,6 +101,19 @@ it("AC-28 warns once even when limits storage fails", () => {
 	expect(notify).toHaveBeenCalledTimes(1);
 });
 
+it("AC-28 stores the snapshot and can warn again after a notifier throws", () => {
+	const dir = fixture();
+	const info = { status: "allowed_warning", rateLimitType: "five_hour", resetsAt: 123 } as const;
+	const notify = vi.fn().mockImplementationOnce(() => {
+		throw Error("stale context");
+	});
+	expect(() => recordClaudeLimit(dir, "default", info, notify)).toThrow("stale context");
+	expect(readClaudeLimits(dir, "default").five_hour).toMatchObject(info);
+	recordClaudeLimit(dir, "default", info, notify);
+	recordClaudeLimit(dir, "default", info, notify);
+	expect(notify).toHaveBeenCalledTimes(2);
+});
+
 it.each(["{", "null"])("AC-27 replaces malformed limits data %s on the next event", (contents) => {
 	const dir = fixture();
 	const limits = join(dir, "claude-sdk", "limits");
@@ -146,29 +160,80 @@ it("AC-50 refuses unparsable --version output with a diagnostic", async () => {
 	});
 });
 
-it("AC-50 kills and joins a hanging --version at Meridian's deadline", async () => {
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const path = join(fixture(), "fake-claude");
-	writeFileSync(path, "#!/bin/sh\nexec /bin/sleep 600\n", { mode: 0o700 });
-	const probe = readClaudeVersion(path);
-	await vi.advanceTimersByTimeAsync(60_000);
-	expect(await probe).toEqual({ error: expect.stringMatching(/timed out.*60/i) });
+it.each([
+	["kills and joins a hanging --version", ">/dev/null 2>&1", "exec /bin/sleep 600"],
+	["finishes when a wrapper's grandchild holds stdout", "", "wait"],
+])("AC-50 %s at Meridian's deadline", async (_label, redirect, hang) => {
+	let probe: ReturnType<typeof readClaudeVersion> | undefined;
+	let pids: number[] = [];
+	try {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+		const dir = fixture();
+		const path = join(dir, "wrapper");
+		const ready = join(dir, "ready");
+		execFileSync("mkfifo", [ready]);
+		writeFileSync(path, `#!/bin/sh\n/bin/sleep 600 ${redirect} &\necho "$$ $!" > '${ready}'\n${hang}\n`, {
+			mode: 0o700,
+		});
+		probe = readClaudeVersion(path);
+		pids = (await readFile(ready, "utf8")).trim().split(" ").map(Number);
+		expect(pids).toHaveLength(2);
+		await vi.advanceTimersByTimeAsync(60_000);
+		const result = await probe;
+		for (const [index, pid] of pids.entries())
+			expect(() => process.kill(pid, 0), `${index === 0 ? "child" : "grandchild"} PID ${pid} still exists`).toThrow(
+				expect.objectContaining({ code: "ESRCH" }),
+			);
+		expect(result).toEqual({ error: "claude --version timed out after 60 seconds." });
+	} catch (error) {
+		if (pids.length)
+			console.error(
+				spawnSync("ps", ["-o", "pid,ppid,pgid,stat", "-p", pids.join(",")], { encoding: "utf8" }).stdout,
+			);
+		throw error;
+	} finally {
+		for (const pid of pids) {
+			if (!(pid > 1)) continue;
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch (error) {
+				expect(error).toMatchObject({ code: "ESRCH" });
+			}
+		}
+		await probe;
+	}
 });
 
-it("AC-50 finishes at the deadline when a wrapper's grandchild holds stdout", async () => {
+it("AC-50 warns at the two-second cleanup bound when a group still exists", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const dir = fixture();
-	const path = join(dir, "wrapper");
-	const ready = join(dir, "ready");
-	execFileSync("mkfifo", [ready]);
-	writeFileSync(path, `#!/bin/sh\n/bin/sleep 60 &\necho $! > '${ready}'\nwait\n`, { mode: 0o700 });
-	const probe = readClaudeVersion(path);
-	const pid = Number(await readFile(ready, "utf8"));
+	let markChecked!: () => void;
+	const checked = new Promise<void>((resolve) => {
+		markChecked = resolve;
+	});
+	const kill = process.kill.bind(process);
+	const group = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+		if (pid < 0 && signal === 0) {
+			markChecked();
+			throw Object.assign(Error("not permitted"), { code: "EPERM" });
+		}
+		return kill(pid, signal);
+	});
+	let probe: ReturnType<typeof readClaudeVersion> | undefined;
 	try {
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect(await Promise.race([probe, "still pending"])).toEqual({ error: expect.stringMatching(/timed out.*60/i) });
+		const path = join(fixture(), "fake-claude");
+		writeFileSync(path, "#!/bin/sh\nexec /bin/sleep 600\n", { mode: 0o700 });
+		probe = readClaudeVersion(path);
+		vi.advanceTimersByTime(60_000);
+		await Promise.race([probe, checked]);
+		await vi.advanceTimersByTimeAsync(1_999);
+		expect(await Promise.race([probe, "pending"])).toBe("pending");
+		await vi.advanceTimersByTimeAsync(1);
+		expect(await probe).toEqual({
+			error: "claude --version timed out after 60 seconds. Some Claude Code processes may still be running.",
+		});
 	} finally {
-		process.kill(pid, "SIGKILL");
+		group.mockRestore();
+		await vi.runAllTimersAsync();
 		await probe;
 	}
 });

@@ -339,6 +339,7 @@ export class ClaudeSdkProvider {
 					});
 				}
 			};
+			const fallbackModel = settings.fallbackModel === model.id ? undefined : settings.fallbackModel;
 			let point = resumePoint(model, context);
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
@@ -368,9 +369,7 @@ export class ClaudeSdkProvider {
 							: { cleanupPeriodDays: settings.transcriptRetentionDays }),
 					},
 					...(settings.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: settings.maxBudgetUsd }),
-					...(settings.fallbackModel && settings.fallbackModel !== model.id
-						? { fallbackModel: settings.fallbackModel }
-						: {}),
+					...(fallbackModel ? { fallbackModel } : {}),
 					...(debugFile ? { debug: true, debugFile } : {}),
 					verbatimPrompts: true,
 					maxTurns: 1,
@@ -499,7 +498,7 @@ export class ClaudeSdkProvider {
 							assistantUuid = m.uuid;
 							const answered = m.message?.model;
 							if (
-								settings.fallbackModel &&
+								fallbackModel &&
 								answered &&
 								answered !== model.id &&
 								!msg.diagnostics?.some(

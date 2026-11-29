@@ -1453,6 +1453,7 @@ it("AC-39 AC-53 passes the live budget to AgentSession and does not retry the bu
 
 it("AC-40 omits a fallback equal to the requested model", async () => {
 	const query = vi.fn(async function* (_args: Args) {
+		yield { type: "assistant", parent_tool_use_id: null, message: { model: "alternative" } };
 		yield* textTurn("end_turn");
 	});
 	const f = fixture(query);
@@ -1460,8 +1461,9 @@ it("AC-40 omits a fallback equal to the requested model", async () => {
 		join(f.dir, "claude-sdk.json"),
 		JSON.stringify({ enabled: true, claudePath: f.path, fallbackModel: model.id }),
 	);
-	await f.provider.streamSimple(model, context).result();
+	const answer = await f.provider.streamSimple(model, context).result();
 	expect(query.mock.calls[0][0].options).not.toHaveProperty("fallbackModel");
+	expect(answer.diagnostics).toBeUndefined();
 });
 
 it("AC-40 passes the configured fallback and diagnoses only the model that answered", async () => {

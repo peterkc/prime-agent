@@ -28,12 +28,13 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { execFile } from "node:child_process";
 import { accessSync, constants, mkdirSync, readFileSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 import { writeFileAtomicSync } from "../../../utils/atomic-file.js";
+import { processGroupExists, spawnHidden } from "../../../utils/child-process.js";
+import { killProcessTree } from "../../../utils/shell.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 
 export function claudeChildEnv(maxTokens?: number, configDir?: string) {
@@ -143,26 +144,61 @@ type ProbeResult = { readonly stdout: string } | { readonly error: string };
 function probe(path: string, args: string[], timeoutMs: number, configDir?: string): Promise<ProbeResult> {
 	return new Promise((resolve) => {
 		const command = `claude ${args.join(" ")}`;
-		const child = execFile(
-			path,
-			args,
-			{ env: claudeChildEnv(undefined, configDir), maxBuffer: 64 * 1024, killSignal: "SIGKILL" },
-			(error, stdout) => {
-				clearTimeout(timer);
-				if (error && !(args[0] === "auth" && error.code === 1))
-					resolve({
-						error: `${command} did not complete successfully (${error.code ?? error.signal ?? "unknown error"}).`,
-					});
-				else resolve({ stdout });
-			},
-		);
-		const timer = setTimeout(() => {
-			resolve({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` });
-			child.kill("SIGKILL");
-			child.stdin?.destroy();
+		const child = spawnHidden(path, args, { env: claudeChildEnv(undefined, configDir), detached: true });
+		const failed = (reason: string | number) => ({ error: `${command} did not complete successfully (${reason}).` });
+		let stopped = false;
+		function stop(error: { error: string }, timedOut = false) {
+			if (stopped) return;
+			stopped = true;
+			clearTimeout(timer);
+			const groupPid = timedOut && process.platform !== "win32" ? child.pid : undefined;
+			let check: NodeJS.Timeout | undefined;
+			let bound: NodeJS.Timeout | undefined;
+			function finish(stillRunning: boolean) {
+				clearTimeout(check);
+				clearTimeout(bound);
+				child.off("exit", onExit);
+				resolve(
+					stillRunning ? { error: `${error.error} Some Claude Code processes may still be running.` } : error,
+				);
+			}
+			function onExit() {
+				if (groupPid && processGroupExists(groupPid)) check = setTimeout(onExit, 20);
+				else finish(false);
+			}
+			if (child.pid) killProcessTree(child.pid);
+			if (groupPid) bound = setTimeout(() => finish(processGroupExists(groupPid)), 2_000);
 			child.stdout?.destroy();
 			child.stderr?.destroy();
-		}, timeoutMs);
+			// A wrapper can exit before its descendants close their pipes or get reaped.
+			if (child.exitCode !== null || child.signalCode !== null) onExit();
+			else child.once("exit", onExit);
+		}
+		const timer = setTimeout(
+			() => stop({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` }, true),
+			timeoutMs,
+		);
+		const stdout: Buffer[] = [];
+		for (const pipe of [child.stdout, child.stderr]) {
+			let bytes = 0;
+			pipe?.on("data", (chunk: Buffer) => {
+				bytes += chunk.length;
+				if (bytes > 64 * 1024) stop(failed("ERR_CHILD_PROCESS_STDIO_MAXBUFFER"));
+				else if (pipe === child.stdout) stdout.push(chunk);
+			});
+		}
+		function onError(error: NodeJS.ErrnoException) {
+			clearTimeout(timer);
+			resolve(failed(error.code ?? "unknown error"));
+		}
+		child.once("error", onError);
+		child.once("close", (code, signal) => {
+			child.off("error", onError);
+			clearTimeout(timer);
+			if (stopped) return;
+			if (code === 0 || (args[0] === "auth" && code === 1)) resolve({ stdout: Buffer.concat(stdout).toString() });
+			else resolve(failed(code ?? signal ?? "unknown error"));
+		});
 	});
 }
 
@@ -245,17 +281,24 @@ export function recordClaudeLimit(
 ): void {
 	const type = info.rateLimitType ?? unknown;
 	const seenAt = Date.now();
-	if (info.status === "allowed_warning" && notify) {
-		const key = JSON.stringify([agentDir, profile, type]);
-		const windowsWarned = warnings.get(key) ?? new Set<number | undefined>();
-		if (!windowsWarned.has(info.resetsAt)) {
-			windowsWarned.add(info.resetsAt);
-			warnings.set(key, windowsWarned);
-			notify(
-				`Claude SDK ${profile} ${type}: utilization ${shownUtilization(info.utilization)}, resets ${shownTime(info.resetsAt, 1000)}.`,
-			);
+	try {
+		if (info.status === "allowed_warning" && notify) {
+			const key = JSON.stringify([agentDir, profile, type]);
+			const windowsWarned = warnings.get(key) ?? new Set<number | undefined>();
+			if (!windowsWarned.has(info.resetsAt)) {
+				notify(
+					`Claude SDK ${profile} ${type}: utilization ${shownUtilization(info.utilization)}, resets ${shownTime(info.resetsAt, 1000)}.`,
+				);
+				windowsWarned.add(info.resetsAt);
+				warnings.set(key, windowsWarned);
+			}
 		}
+	} finally {
+		writeLimitSnapshot(agentDir, profile, type, { ...info, seenAt });
 	}
+}
+
+function writeLimitSnapshot(agentDir: string, profile: string, type: string, snapshot: LimitEntry) {
 	let windows: Record<string, LimitEntry>;
 	try {
 		windows = readClaudeLimits(agentDir, profile);
@@ -265,6 +308,6 @@ export function recordClaudeLimit(
 	}
 	const path = limitFile(agentDir, profile);
 	mkdirSync(join(agentDir, "claude-sdk", "limits"), { recursive: true, mode: 0o700 });
-	windows[type] = { ...info, seenAt };
+	windows[type] = snapshot;
 	writeFileAtomicSync(path, `${JSON.stringify(windows, null, 2)}\n`, { mode: 0o600 });
 }
