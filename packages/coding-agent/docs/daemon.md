@@ -25,7 +25,7 @@ With no repository daemon listening, `list` and `sessions` report no active agen
 
 ## Daemon environment
 
-A repository daemon loads its root's direnv settings once when it starts.
+A repository daemon loads its root's direnv settings when it starts.
 It loads them after the supervisor holds its socket lease and before it listens.
 A daemon without a known root, or a root without direnv, starts with the environment it was given, as before.
 
@@ -109,6 +109,23 @@ In every other case the daemon applies nothing, starts normally, and logs one of
 
 A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
 If the supervisor loses its socket lease during the load, it ignores the result and does not listen.
+
+### Changes after start
+
+If the start load succeeded and left no `DIRENV_REQUIRED` value, the daemon checks for changes every 15 seconds, regardless of `autoReload`.
+It skips a check if the previous one is still running.
+Each check uses the same direnv executable selected at start.
+It checks that the root's `.envrc` is still allowed, then asks direnv to export changes using the daemon's current environment.
+If the watched files have not changed, direnv returns no changes and the daemon keeps its current values.
+
+A successful change applies to workers started after the check. Window and parent values still win.
+The daemon does not signal or restart running workers. Their tool shells and Python kernels keep their existing values.
+
+If the status check refuses the export, the daemon keeps its last good values and logs the refusal once until the status changes.
+If the export fails, times out, or would leave `DIRENV_REQUIRED` non-empty, the daemon discards the whole export, logs the reason, and stops watching.
+Fix the problem, then run `prime-agent restart` to load the environment and resume watching.
+If the start load fell back or left `DIRENV_REQUIRED` non-empty, the daemon does not watch. Restart after fixing the cause or allowing the required files.
+Shutdown or loss of the socket lease also stops checks. The daemon cancels any direnv command in progress and ignores late output.
 
 ## Process Topology
 

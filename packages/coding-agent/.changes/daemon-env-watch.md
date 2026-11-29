@@ -1,0 +1,1 @@
+- Added direnv change checks for repository daemons so new sessions pick up environment changes without restarting running workers.

@@ -230,6 +230,7 @@ export function handshakeBudgetMs(deadline: number, now = Date.now()): number {
 	return remaining;
 }
 const ROSTER_WATCHDOG_INTERVAL_MS = 15_000;
+const ENVIRONMENT_WATCH_INTERVAL_MS = 15_000;
 const ROSTER_STALE_AFTER_MS = 3 * ROSTER_HEARTBEAT_INTERVAL_MS;
 const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	...DAEMON_DEFAULT_SERVER_CAPABILITIES,
@@ -785,6 +786,8 @@ export class DaemonSupervisor {
 	private readonly signalCleanupHandlers: Array<() => void> = [];
 	private readonly repositoryRoot?: string;
 	private cancelEnvironmentLoad?: () => void;
+	private environmentWatchTimer?: ReturnType<typeof setInterval>;
+	private lastEnvironmentRefusal?: string;
 	private readonly descriptorDir: string;
 	private readonly generation = randomUUID();
 	private meshFollowUpRevision = 0;
@@ -894,6 +897,7 @@ export class DaemonSupervisor {
 			this.loadWorkerDescriptors();
 			const workersToAdopt = [...this.workers.values()];
 
+			let direnvCommand: string | undefined;
 			let stopCode: number | undefined;
 			const removeStartHandlers = this.onStopSignals((code) => {
 				stopCode ??= code;
@@ -901,7 +905,7 @@ export class DaemonSupervisor {
 			});
 			try {
 				this.assertSocketLeaseHeld();
-				await this.loadStartEnvironment();
+				direnvCommand = await this.loadStartEnvironment();
 				this.assertSupervisorServing();
 				if (stopCode === undefined) {
 					this.server = createServer((socket) => this.handleConnection(socket));
@@ -995,12 +999,21 @@ export class DaemonSupervisor {
 			this.startupComplete = true;
 			this.log(`Prime Agent daemon supervisor ${this.generation} listening on ${this.socketPath}`);
 			this.markReady();
+			const root = this.repositoryRoot;
+			const command = direnvCommand;
 			setImmediate(() => {
-				if (!this.shuttingDown)
-					void this.mesh
-						?.reconcileDeletedChildren()
-						.then(() => this.mesh?.start())
-						.catch((error: unknown) => this.log(`Mesh home enrollment failed: ${redactMeshError(error)}`));
+				if (this.shuttingDown) return;
+				if (root && command) {
+					this.environmentWatchTimer = setInterval(
+						() => void this.checkEnvironment(root, command),
+						ENVIRONMENT_WATCH_INTERVAL_MS,
+					);
+					this.environmentWatchTimer.unref();
+				}
+				void this.mesh
+					?.reconcileDeletedChildren()
+					.then(() => this.mesh?.start())
+					.catch((error: unknown) => this.log(`Mesh home enrollment failed: ${redactMeshError(error)}`));
 			});
 		} catch (error) {
 			const startupError = error instanceof Error ? error : new Error(String(error));
@@ -1011,32 +1024,86 @@ export class DaemonSupervisor {
 		}
 	}
 
-	private async loadStartEnvironment(): Promise<void> {
+	private async loadStartEnvironment(): Promise<string | undefined> {
 		const started = Date.now();
-		let source = "no known root";
-		const changed: string[] = [];
-		let ignored: string[] = [];
-		if (this.repositoryRoot) {
-			const load = loadDaemonEnvironment(this.repositoryRoot, process.env);
-			this.cancelEnvironmentLoad = load.cancel;
-			try {
-				const result = await load.result;
-				if ("reason" in result) source = result.reason;
-				else {
-					this.assertSupervisorServing();
-					for (const [name, value] of result.changes) {
-						if (process.env[name] === (value ?? undefined)) continue;
-						if (value === null) delete process.env[name];
-						else process.env[name] = value;
-						changed.push(name);
-					}
-					ignored = result.ignored;
-					source = process.env.DIRENV_REQUIRED ? "direnv pending approval" : "direnv loaded";
-				}
-			} finally {
-				this.cancelEnvironmentLoad = undefined;
-			}
+		if (!this.repositoryRoot) {
+			this.logEnvironment("no known root", started);
+			return;
 		}
+		const load = loadDaemonEnvironment(this.repositoryRoot, process.env, { kind: "start" });
+		this.cancelEnvironmentLoad = load.cancel;
+		try {
+			const result = await load.result;
+			if ("reason" in result) {
+				this.logEnvironment(result.reason, started);
+				return;
+			}
+			this.assertSupervisorServing();
+			const changed = this.applyEnvironmentChanges(result.changes);
+			const pending = process.env.DIRENV_REQUIRED;
+			this.logEnvironment(pending ? "direnv pending approval" : "direnv loaded", started, changed, result.ignored);
+			return pending ? undefined : result.command;
+		} finally {
+			this.cancelEnvironmentLoad = undefined;
+		}
+	}
+
+	private async checkEnvironment(root: string, command: string): Promise<void> {
+		if (!this.environmentWatchTimer || this.cancelEnvironmentLoad) return;
+		const started = Date.now();
+		const load = loadDaemonEnvironment(root, process.env, { kind: "watch", command });
+		this.cancelEnvironmentLoad = load.cancel;
+		try {
+			const result = await load.result;
+			if (!this.environmentWatchTimer) return;
+			if ("reason" in result) {
+				if (result.stage === "export") {
+					this.stopEnvironmentWatch();
+					this.logEnvironment(`watch stopped: ${result.reason}`, started);
+				} else if (this.lastEnvironmentRefusal !== result.reason) {
+					this.lastEnvironmentRefusal = result.reason;
+					this.logEnvironment(`watch refused: ${result.reason}`, started);
+				}
+				return;
+			}
+			this.lastEnvironmentRefusal = undefined;
+			if (result.changes.size === 0 && result.ignored.length === 0) return;
+			const candidate = { ...process.env, ...Object.fromEntries(result.changes) };
+			if (candidate.DIRENV_REQUIRED) {
+				this.stopEnvironmentWatch();
+				this.logEnvironment("watch stopped: direnv pending approval", started, [], result.ignored);
+				return;
+			}
+			const changed = this.applyEnvironmentChanges(result.changes);
+			this.logEnvironment("watch applied", started, changed, result.ignored);
+		} finally {
+			this.cancelEnvironmentLoad = undefined;
+		}
+	}
+
+	private stopEnvironmentWatch(): void {
+		clearInterval(this.environmentWatchTimer);
+		this.environmentWatchTimer = undefined;
+		this.cancelEnvironmentLoad?.();
+	}
+
+	private applyEnvironmentChanges(changes: ReadonlyMap<string, string | null>): string[] {
+		const changed: string[] = [];
+		for (const [name, value] of changes) {
+			if (process.env[name] === (value ?? undefined)) continue;
+			if (value === null) delete process.env[name];
+			else process.env[name] = value;
+			changed.push(name);
+		}
+		return changed;
+	}
+
+	private logEnvironment(
+		source: string,
+		started: number,
+		changed: readonly string[] = [],
+		ignored: readonly string[] = [],
+	): void {
 		this.log(
 			`Repository environment: ${source} (${Date.now() - started}ms); changed=${JSON.stringify(changed)} ignored=${JSON.stringify(ignored)}`,
 		);
@@ -8267,7 +8334,7 @@ export class DaemonSupervisor {
 	private handleSocketLeaseCompromised(error: Error): void {
 		if (this.socketLeaseCompromise) return;
 		this.socketLeaseCompromise = error;
-		this.cancelEnvironmentLoad?.();
+		this.stopEnvironmentWatch();
 		this.shuttingDown = true;
 		this.fenceSupervisorSocket();
 		const message = `Daemon socket lease was compromised; relinquishing supervisor ownership: ${error.message}`;
@@ -8302,6 +8369,7 @@ export class DaemonSupervisor {
 
 	private async cleanupSupervisorResourcesOnce(): Promise<void> {
 		this.shuttingDown = true;
+		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
 		this.clearHeartbeatsChangedBroadcast();
@@ -8406,6 +8474,7 @@ export class DaemonSupervisor {
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
 		this.clearHeartbeatsChangedBroadcast();

@@ -19,7 +19,13 @@ const protectedNames = new Set([
 ]);
 
 type Failure = { reason: string };
-type Changes = { changes: Map<string, string | null>; ignored: string[] };
+interface Changes {
+	readonly changes: ReadonlyMap<string, string | null>;
+	readonly ignored: readonly string[];
+	readonly command: string;
+}
+type LoadFailure = Failure & { readonly stage: "status" | "export" };
+type LoadMode = { readonly kind: "start" } | { readonly kind: "watch"; readonly command: string };
 
 export const direnvLookup: {
 	platform: NodeJS.Platform;
@@ -144,33 +150,38 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 	return { result, cancel };
 }
 
-export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
+export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv, mode: LoadMode) {
 	let active: ReturnType<typeof runDirenv> | undefined;
 	let cancelled = false;
-	async function read(): Promise<Changes | Failure> {
+	const file = join(root, ".envrc");
+	function commandForStart(): string | Failure {
 		if (direnvLookup.platform === "win32") return { reason: "direnv not loaded on Windows" };
 		if (/^(1|true)$/i.test(env.DIRENV_DISABLE ?? "")) return { reason: "DIRENV_DISABLE set" };
-		const file = join(root, ".envrc");
 		if (!existsSync(file)) return { reason: "no .envrc in root" };
-		const command = findDirenv(env);
-		if (typeof command !== "string") return command;
+		return findDirenv(env);
+	}
+	async function read(): Promise<Changes | LoadFailure> {
+		const command = mode.kind === "start" ? commandForStart() : mode.command;
+		if (typeof command !== "string") return { stage: "status", ...command };
 		active = runDirenv(command, ["status", "--json"], root, env);
 		const status = await active.result;
-		if (cancelled) return { reason: "cancelled" };
-		if ("reason" in status) return { reason: `status: ${status.reason}` };
+		if (cancelled) return { stage: "status", reason: "cancelled" };
+		if ("reason" in status) return { stage: "status", reason: `status: ${status.reason}` };
 		const data = status.output;
 		if (!isObject(data) || !isObject(data.state) || !isObject(data.state.foundRC))
-			return { reason: "invalid status" };
-		if (data.state.foundRC.path !== file) return { reason: "status names another file" };
-		if (data.state.foundRC.allowed !== 0) return { reason: "file not allowed" };
+			return { stage: "status", reason: "invalid status" };
+		if (data.state.foundRC.path !== file) return { stage: "status", reason: "status names another file" };
+		if (data.state.foundRC.allowed !== 0) return { stage: "status", reason: "file not allowed" };
 		const input = { ...env };
-		delete input.DIRENV_FILE;
-		delete input.DIRENV_WATCHES;
+		if (mode.kind === "start") {
+			delete input.DIRENV_FILE;
+			delete input.DIRENV_WATCHES;
+		}
 		active = runDirenv(command, ["export", "json"], root, input);
 		const exported = await active.result;
-		if (cancelled) return { reason: "cancelled" };
-		if ("reason" in exported) return { reason: `export: ${exported.reason}` };
-		if (!isObject(exported.output)) return { reason: "invalid export" };
+		if (cancelled) return { stage: "export", reason: "cancelled" };
+		if ("reason" in exported) return { stage: "export", reason: `export: ${exported.reason}` };
+		if (!isObject(exported.output)) return { stage: "export", reason: "invalid export" };
 		const changes = new Map<string, string | null>();
 		const ignored: string[] = [];
 		for (const [name, value] of Object.entries(exported.output)) {
@@ -180,12 +191,12 @@ export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
 				name.includes("\0") ||
 				(value !== null && (typeof value !== "string" || value.includes("\0")))
 			)
-				return { reason: "invalid export" };
+				return { stage: "export", reason: "invalid export" };
 			if (protectedNames.has(name) || name.startsWith("PRIME_AGENT_INTERNAL_") || name.startsWith("RLM_"))
 				ignored.push(name);
 			else changes.set(name, value);
 		}
-		return { changes, ignored };
+		return { changes, ignored, command };
 	}
 	return {
 		result: read(),
