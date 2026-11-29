@@ -107,6 +107,7 @@ import {
 	redactMeshError,
 } from "./cotal/mesh-shared.js";
 import { DAEMON_CATALOG_ROLE_ENV, DaemonCatalogClient } from "./daemon-catalog-process.js";
+import { loadDaemonEnvironment } from "./daemon-environment.js";
 import {
 	DaemonSessionRecoveringError,
 	deserializeDaemonError,
@@ -783,6 +784,7 @@ export class DaemonSupervisor {
 	private readonly sessionInputPauses = new Map<string, SupervisorSessionInputPause>();
 	private readonly signalCleanupHandlers: Array<() => void> = [];
 	private readonly repositoryRoot?: string;
+	private cancelEnvironmentLoad?: () => void;
 	private readonly descriptorDir: string;
 	private readonly generation = randomUUID();
 	private meshFollowUpRevision = 0;
@@ -892,15 +894,30 @@ export class DaemonSupervisor {
 			this.loadWorkerDescriptors();
 			const workersToAdopt = [...this.workers.values()];
 
-			this.server = createServer((socket) => this.handleConnection(socket));
-			await this.listen();
-			this.assertSocketLeaseHeld();
-			this.socketIdentity = getDaemonSocketIdentity(this.socketPath);
-			if (process.platform !== "win32" && !this.socketIdentity) {
-				throw new Error(`Could not capture daemon socket identity: ${this.socketPath}`);
+			let stopCode: number | undefined;
+			const removeStartHandlers = this.onStopSignals((code) => {
+				stopCode ??= code;
+				this.cancelEnvironmentLoad?.();
+			});
+			try {
+				this.assertSocketLeaseHeld();
+				await this.loadStartEnvironment();
+				this.assertSupervisorServing();
+				if (stopCode === undefined) {
+					this.server = createServer((socket) => this.handleConnection(socket));
+					await this.listen();
+					this.assertSocketLeaseHeld();
+					this.socketIdentity = getDaemonSocketIdentity(this.socketPath);
+					if (process.platform !== "win32" && !this.socketIdentity) {
+						throw new Error(`Could not capture daemon socket identity: ${this.socketPath}`);
+					}
+					this.ownsSocketPath = true;
+					restrictDaemonSocketPath(this.socketPath);
+				}
+			} finally {
+				removeStartHandlers();
 			}
-			this.ownsSocketPath = true;
-			restrictDaemonSocketPath(this.socketPath);
+			if (stopCode !== undefined) return await this.shutdown(stopCode, false);
 
 			this.registerSignalHandlers();
 			const ownedSessionFiles = new Set(
@@ -992,6 +1009,37 @@ export class DaemonSupervisor {
 			this.rejectReady(startupError);
 			throw startupError;
 		}
+	}
+
+	private async loadStartEnvironment(): Promise<void> {
+		const started = Date.now();
+		let source = "no known root";
+		const changed: string[] = [];
+		let ignored: string[] = [];
+		if (this.repositoryRoot) {
+			const load = loadDaemonEnvironment(this.repositoryRoot, process.env);
+			this.cancelEnvironmentLoad = load.cancel;
+			try {
+				const result = await load.result;
+				if ("reason" in result) source = result.reason;
+				else {
+					this.assertSupervisorServing();
+					for (const [name, value] of result.changes) {
+						if (process.env[name] === (value ?? undefined)) continue;
+						if (value === null) delete process.env[name];
+						else process.env[name] = value;
+						changed.push(name);
+					}
+					ignored = result.ignored;
+					source = process.env.DIRENV_REQUIRED ? "direnv pending approval" : "direnv loaded";
+				}
+			} finally {
+				this.cancelEnvironmentLoad = undefined;
+			}
+		}
+		this.log(
+			`Repository environment: ${source} (${Date.now() - started}ms); changed=${JSON.stringify(changed)} ignored=${JSON.stringify(ignored)}`,
+		);
 	}
 
 	private listen(): Promise<void> {
@@ -8170,16 +8218,21 @@ export class DaemonSupervisor {
 		return accepted;
 	}
 
-	private registerSignalHandlers(): void {
+	private onStopSignals(stop: (code: number) => void): () => void {
 		const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
-		if (process.platform !== "win32") {
-			signals.push("SIGHUP");
-		}
-		for (const signal of signals) {
-			const handler = () => void this.shutdown(signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143, false);
+		if (process.platform !== "win32") signals.push("SIGHUP");
+		const removers = signals.map((signal) => {
+			const handler = () => stop(signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143);
 			process.on(signal, handler);
-			this.signalCleanupHandlers.push(() => process.off(signal, handler));
-		}
+			return () => process.off(signal, handler);
+		});
+		return () => {
+			for (const remove of removers) remove();
+		};
+	}
+
+	private registerSignalHandlers(): void {
+		this.signalCleanupHandlers.push(this.onStopSignals((code) => void this.shutdown(code, false)));
 		const exitHandler = () => this.cleanupSocket();
 		process.on("exit", exitHandler);
 		this.signalCleanupHandlers.push(() => process.off("exit", exitHandler));
@@ -8214,6 +8267,7 @@ export class DaemonSupervisor {
 	private handleSocketLeaseCompromised(error: Error): void {
 		if (this.socketLeaseCompromise) return;
 		this.socketLeaseCompromise = error;
+		this.cancelEnvironmentLoad?.();
 		this.shuttingDown = true;
 		this.fenceSupervisorSocket();
 		const message = `Daemon socket lease was compromised; relinquishing supervisor ownership: ${error.message}`;

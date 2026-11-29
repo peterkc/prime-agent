@@ -23,6 +23,93 @@ It warns and continues if a folder cannot be ignored. Ignore rules do not affect
 With no repository daemon listening, `list` and `sessions` report no active agents without starting a daemon.
 `list --all` still requires a running daemon.
 
+## Daemon environment
+
+A repository daemon loads its root's direnv settings once when it starts.
+It loads them after the supervisor holds its socket lease and before it listens.
+A daemon without a known root, or a root without direnv, starts with the environment it was given, as before.
+
+The supervisor knows its root when its socket is that repository's socket.
+It checks its own folder first. If that folder is not the root, it finds the Git repository that contains the folder, the same way a window does.
+A daemon started from a subfolder therefore still finds its root.
+The root lookup runs `git` through `PATH` before the `.envrc` allow check, just as windows run `git` through `PATH` before they launch a daemon.
+`prime-agent restart` runs each restart in the daemon's saved folder. Without a saved folder, it uses the root the live daemon reports when that folder exists, and otherwise the caller's folder.
+
+The daemon does not search `PATH` for direnv. On Windows it does not load direnv, even if `PRIME_AGENT_DIRENV` is set.
+On macOS and Linux a non-empty `PRIME_AGENT_DIRENV` must point to an executable regular file by absolute path. The daemon follows symbolic links.
+If the path is invalid, the daemon logs `PRIME_AGENT_DIRENV invalid` and does not try other locations.
+Set this to the real direnv binary, not a mise or asdf shim that picks a version based on files in the current folder. With mise, use the path from `mise which direnv`.
+
+When `PRIME_AGENT_DIRENV` is unset or empty, the daemon takes the first executable regular file named `direnv` in these folders. It follows symbolic links here too.
+
+1. `/opt/homebrew/bin`
+2. `/usr/local/bin`
+3. `<account home>/.nix-profile/bin`
+4. `/etc/profiles/per-user/<account name>/bin`
+5. `/nix/var/nix/profiles/default/bin`
+6. `/run/current-system/sw/bin`
+7. `/usr/bin`
+
+The per-user folders use the home and account name that the runtime's `os.userInfo()` reports. Node reads them from the operating system account. The Bun build of Prime Agent reads them from `HOME` and `USER`.
+The daemon skips any folder that is not an absolute path, such as one built from an empty or relative home. It skips `/etc/profiles/per-user/<account name>/bin` when the name is empty, is `.` or `..`, or contains a path separator. If the account lookup fails, the daemon skips both per-user folders.
+Trust the install folders and their link targets, as well as the environment that starts the daemon. Some of those folders are writable by your own account.
+A window, a restart from a session, or a replacement supervisor can pass on `PRIME_AGENT_DIRENV`. An allowed `.envrc` that sets it in a hooked shell can therefore choose the binary, including for other repositories restarted from that session.
+
+The load requires direnv 2.33.0 or later for `status --json`.
+Both commands run in the root with `PWD` set to the root:
+
+1. `direnv status --json` must report `<root>/.envrc` as the found file, with an allowed state.
+2. `direnv export json` runs as a forced first load. Its input is the daemon's environment without `DIRENV_FILE` and `DIRENV_WATCHES`.
+   direnv then reverts the changes the starting shell recorded in `DIRENV_DIFF`, evaluates the root's `.envrc`, and prints the difference.
+   A value that the starting shell changed after its own direnv load is set back to the repository's value.
+
+The daemon applies the result to its own environment. A null value unsets the name.
+Each command has a 10-second limit and a 1 MiB limit on standard output. The daemon discards direnv's error output.
+On macOS and Linux each command runs in its own process group.
+The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running with direnv 2.38.1 or later. Older versions can wait for them until the export times out.
+If a limit is reached, the daemon stops, or the socket lease is lost before direnv exits, the group gets SIGINT and then SIGKILL. Late output is ignored.
+
+The daemon ignores changes to these names in the direnv export. It logs their names, never their values:
+
+- `PRIME_AGENT_CODING_AGENT_DIR`, `PRIME_AGENT_SESSION_DIR` and `PRIME_AGENT_CODING_AGENT_SESSION_DIR`
+- every name that starts with `PRIME_AGENT_INTERNAL_` or `RLM_`
+- `HOME`, `TMPDIR`, `TMP` and `TEMP`
+- `PRIME_AGENT_DIRENV`
+
+Other `PRIME_AGENT_` settings, such as `PRIME_AGENT_TELEMETRY`, apply like any other name.
+direnv's own `DIRENV_*` names are applied as returned.
+
+Repository values are defaults for new sessions. Window values win for each name.
+A worker starts from the daemon's environment, then takes the values the window or parent session sends, then the fixed worker variables.
+So a name the window sends, such as `PATH` or a provider key, keeps the window's value. Every other name gets the repository value.
+
+The supervisor writes one line to the daemon's log, `<agentDir>/logs/<socket file name>.<hash>.log`, and to the shared diagnostic log, `<agentDir>/logs/agent.jsonl`:
+
+```text
+Repository environment: <result> (<time>ms); changed=[...] ignored=[...]
+```
+
+`changed` and `ignored` list names only. On success, `<result>` is `direnv loaded`, or `direnv pending approval` when `DIRENV_REQUIRED` is still set.
+direnv 2.38.1 added `require_allowed`, which can leave `DIRENV_REQUIRED` set.
+In every other case the daemon applies nothing, starts normally, and logs one of these results:
+
+| Result | Meaning |
+| --- | --- |
+| `no known root` | The supervisor could not confirm its repository root. |
+| `direnv not loaded on Windows` | With a known root, Windows skips direnv before checking `DIRENV_DISABLE`, `.envrc` or any executable. |
+| `DIRENV_DISABLE set` | `DIRENV_DISABLE` is `1` or `true`. |
+| `no .envrc in root` | The root itself has no `.envrc`. A file in a parent folder does not count. |
+| `PRIME_AGENT_DIRENV invalid` | The non-empty setting did not name an executable regular file by absolute path. |
+| `direnv not found; set PRIME_AGENT_DIRENV` | The setting was unset or empty, and none of the install folders held an executable `direnv`. |
+| `status names another file` | direnv found a file other than `<root>/.envrc`. |
+| `file not allowed` | The `.envrc` is not allowed, or it is denied. Run `direnv allow` in the root, then restart the daemon. |
+| `invalid status`, `invalid export` | The command's output does not have the expected form. |
+| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out`, `output limit exceeded` or `invalid JSON`. `invalid JSON` means the command exited successfully but did not return JSON, including empty status output. For `status: invalid JSON`, direnv may be too old. Nothing from a failed run is used. |
+| `cancelled` | A stop signal arrived, or the socket lease was lost, during the load. |
+
+A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
+If the supervisor loses its socket lease during the load, it ignores the result and does not listen.
+
 ## Process Topology
 
 ```mermaid
@@ -592,6 +679,49 @@ Update preparation is two-phase:
 3. Only after every prepare succeeds does it commit and stop workers.
 
 If preparation or manifest validation fails, prepared workers are released and all roots continue running.
+
+## prime-agent restart
+
+`prime-agent restart` restarts the selected daemons one at a time.
+Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.
+With `--json`, these lines go to stderr, and stdout lists only the daemons the run attempted.
+
+Each run appends JSON lines to `<agentDir>/logs/restart.jsonl`. Every line has `time`, `run` and `event`:
+
+| Event | Added fields |
+| --- | --- |
+| `run-start` | `cwd`, `binary`, `version` |
+| `target-start` | `daemon`, `socket`, `root` (or `null`), `statusFile` |
+| `target-result` | `daemon`, `phase`, `total`, `restored`, `resumed`, `failed`, `code` |
+| `run-end` | `outcome` |
+
+`statusFile` is the planned path. It does not prove that the file exists.
+The `code` of a `target-result` is one of:
+
+- `ok`: the restart completed and no session failed.
+- `skipped`: the daemon was not running.
+- `restore-failed`: the restart completed, but some sessions failed to restore.
+- `coordinator-failed`: the restart failed.
+- `launch-error`: the coordinator could not start, exited, or stopped reporting before a final status. The daemon may already be stopped. Read the status file if it exists.
+
+The `outcome` of a `run-end` is one of:
+
+- `complete`: the run reached its end with no failed restart or restore. Daemons that were not running count as skipped.
+- `stopped`: a daemon failed, and the run stopped.
+- `refused`: an option, a name or a selection was not valid, or the run could not confirm (`--json` without `--force`, or no terminal when a prompt is needed).
+- `declined`: the user answered no.
+- `empty`: no daemon was selected.
+- `error`: the prompt or another step failed.
+
+The log holds no environment values, no error text from other processes and no log excerpts.
+If a line cannot be written, the command prints one warning and continues. The file is not rotated.
+
+The run stops at the first daemon whose restart fails or that reports a session it could not restore.
+Later daemons are not touched. The command prints the status file of the failed daemon and each failed session file, and exits with code 1.
+To recover, read the status file, then reopen each failed session file with `prime-agent --resume`.
+There is no automatic rollback.
+When the command runs inside a session of the daemon it restarts, that daemon goes last.
+If the command stops with that daemon, the log keeps the lines already written and has no `run-end`; the coordinator's status file remains.
 
 ## Benchmarks
 

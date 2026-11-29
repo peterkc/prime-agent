@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import * as childProcesses from "../src/utils/child-process.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 interface Claim {
 	supervisorGeneration: string;
@@ -52,8 +53,8 @@ function setup() {
 		canConnectToSupervisor: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
 		log: vi.fn(),
 	}) as Launcher;
-	vi.spyOn(childProcesses, "spawnHidden").mockImplementation(() => startChild());
-	return { daemon: launcher, socketPath };
+	const spawnHidden = vi.spyOn(childProcesses, "spawnHidden").mockImplementation(() => startChild());
+	return { daemon: launcher, socketPath, spawnHidden };
 }
 
 function installClaim(daemon: Launcher, socketPath: string, child: ChildProcess) {
@@ -169,15 +170,45 @@ describe("supervisor replacement launch ownership", () => {
 		await launched;
 	});
 
-	it.each(["shutdown", "deadline"])("does not kill without an authenticated claim at %s", async (condition) => {
+	it("does not kill without an authenticated claim at shutdown", async () => {
 		const { daemon, socketPath } = setup();
 		const child = await begin(daemon, socketPath);
 		const kill = vi.spyOn(child, "kill");
-		if (condition === "shutdown") daemon.shuttingDown = true;
-		else vi.spyOn(Date, "now").mockReturnValue(Date.now() + 20_000);
+		daemon.shuttingDown = true;
 		await launched;
 		expect(kill).not.toHaveBeenCalled();
 		expect(child.signalCode).toBeNull();
 		expect(daemon.log).toHaveBeenCalledWith(expect.stringContaining("without a current authenticated supervisor"));
+	});
+
+	it("waits 30 seconds for an authenticated replacement supervisor without killing it", async () => {
+		const { daemon, socketPath, spawnHidden } = setup();
+		const spawned = createDeferred<ChildProcess>();
+		spawnHidden.mockImplementationOnce(() => {
+			const child = startChild();
+			spawned.resolve(child);
+			return child;
+		});
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		try {
+			launched = daemon.launchReplacementSupervisor(socketPath);
+			const child = await Promise.race([
+				spawned.promise,
+				launched.then(() => {
+					throw new Error("launch ended before spawn");
+				}),
+			]);
+			const kill = vi.spyOn(child, "kill");
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(daemon.log).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(daemon.log).toHaveBeenCalledWith(expect.stringContaining("without a current authenticated supervisor"));
+			expect(kill).not.toHaveBeenCalled();
+			expect(child.signalCode).toBeNull();
+		} finally {
+			daemon.shuttingDown = true;
+			await vi.runOnlyPendingTimersAsync();
+			vi.useRealTimers();
+		}
 	});
 });

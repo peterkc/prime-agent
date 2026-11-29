@@ -1,0 +1,669 @@
+import { ChildProcess, execFileSync } from "node:child_process";
+import type * as NodeFs from "node:fs";
+import {
+	accessSync,
+	constants,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, sep } from "node:path";
+import { PassThrough } from "node:stream";
+import { expect, it, type MockInstance, vi } from "vitest";
+import { repositorySocketPath } from "../src/cli/repository-daemon.js";
+import { getDaemonLogPath } from "../src/config.js";
+import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
+import { direnvLookup } from "../src/modes/daemon/daemon-environment.js";
+import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
+import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import * as childProcesses from "../src/utils/child-process.js";
+import { createDeferred } from "./suite/scheduling.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+	const fs = await importOriginal<typeof NodeFs>();
+	return { ...fs, accessSync: vi.fn(fs.accessSync) };
+});
+
+const spawnActual = childProcesses.spawnHidden;
+const defaultInstallFolders = direnvLookup.installFolders;
+
+const signals: NodeJS.Signals[] =
+	process.platform === "win32" ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"];
+const protectedNames = [
+	"HOME",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"PRIME_AGENT_CODING_AGENT_DIR",
+	"PRIME_AGENT_SESSION_DIR",
+	"PRIME_AGENT_CODING_AGENT_SESSION_DIR",
+	"PRIME_AGENT_INTERNAL_FIXTURE",
+	"RLM_FIXTURE",
+	"PRIME_AGENT_DIRENV",
+];
+const tracked = {
+	DIRENV_DIR: "new-dir",
+	DIRENV_FILE: "new-file",
+	DIRENV_DIFF: "new-diff",
+	DIRENV_WATCHES: "new-watches",
+};
+const fake = `
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(DIRENV_|CALLER_ONLY|FIXTURE_|PWD$)/.test(name)));
+const pgid = process.platform === "win32" ? null : Number(execFileSync("ps", ["-p", String(process.pid), "-o", "pgid="], {encoding: "utf8"}).trim());
+fs.appendFileSync("calls", JSON.stringify({args, env, pid: process.pid, pgid, cwd: process.cwd()}) + "\\n");
+process.stdout.write(fs.readFileSync(args[0]));
+process.exitCode = fs.existsSync(args[0] + "-fails") ? 1 : 0;
+`;
+interface Fixture {
+	bin: string;
+	executable: string;
+	installFolders: string[];
+	candidates: string[];
+	root: string;
+	socket: string;
+	log(): string;
+	start(): Promise<void>;
+	create(launchEnv?: Record<string, string>): Promise<NodeJS.ProcessEnv>;
+	internals: {
+		socketLease: DaemonSocketPathLease;
+		listen(): Promise<void>;
+		cleanupSupervisorResources(): Promise<void>;
+	};
+	spawn: MockInstance<typeof childProcesses.spawnHidden>;
+	calls(): Array<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string; pid: number; pgid: number }>;
+}
+
+async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "subfolder" | "unknown" = "root") {
+	const previous = process.env;
+	const previousLookup = { ...direnvLookup };
+	const cwd = process.cwd();
+	const temp = realpathSync(mkdtempSync(join(tmpdir(), "pa-env-")));
+	const root = join(temp, "repo");
+	let supervisor: Fixture["internals"] | undefined;
+	try {
+		process.env = { ...previous };
+		for (const name of Object.keys(process.env)) if (name.startsWith("DIRENV_")) delete process.env[name];
+		delete process.env.PRIME_AGENT_DIRENV;
+		mkdirSync(root);
+		const bin = join(temp, "bin");
+		mkdirSync(bin);
+		const executable = join(bin, "direnv");
+		writeFileSync(executable, `#!${process.execPath}\n${fake}`, { mode: 0o755 });
+		const installFolders = [join(temp, "install")];
+		mkdirSync(installFolders[0]);
+		symlinkSync(executable, join(installFolders[0], "direnv"), "file");
+		const candidates: string[] = [];
+		direnvLookup.platform = process.platform === "darwin" ? "darwin" : "linux";
+		direnvLookup.installFolders = function* () {
+			for (const folder of installFolders) {
+				candidates.push(join(folder, "direnv"));
+				yield folder;
+			}
+		};
+		const file = join(root, ".envrc");
+		Object.assign(process.env, {
+			PRIME_AGENT_CODING_AGENT_DIR: root,
+			PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			PRIME_AGENT_SESSION_DIR: join(root, "sessions"),
+			CALLER_ONLY: "1",
+			FIXTURE_REPO: "window",
+			DIRENV_FILE: file,
+			DIRENV_DIFF: "shell-diff",
+			DIRENV_WATCHES: "shell-watches",
+		});
+		writeFileSync(file, "");
+		writeFileSync(join(root, "status"), JSON.stringify({ state: { foundRC: { path: file, allowed: 0 } } }));
+		writeFileSync(
+			join(root, "export"),
+			JSON.stringify({
+				FIXTURE_REPO: "1",
+				FIXTURE_ONLY_REPO: "1",
+				CALLER_ONLY: null,
+				PRIME_AGENT_TELEMETRY: "0",
+				...tracked,
+				...Object.fromEntries(protectedNames.map((name) => [name, join(root, "never-log-this")])),
+			}),
+		);
+		writeFileSync(join(root, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+		execFileSync("git", ["init", "--quiet", root]);
+		const sub = join(root, "sub");
+		mkdirSync(sub);
+		process.chdir(location === "subfolder" ? sub : root);
+		const socket = repositorySocketPath(location === "unknown" ? sub : root);
+		const logPath = getDaemonLogPath(socket);
+		const s = new DaemonSupervisor(socket, {
+			defaultSessionConfig: { cwd: root, agentDir: root, sessionDir: process.env.PRIME_AGENT_SESSION_DIR },
+			descriptorDir: join(root, "workers"),
+		});
+		supervisor = s as unknown as Fixture["internals"];
+		let workerEnv: NodeJS.ProcessEnv | undefined;
+		const spawn = vi.spyOn(childProcesses, "spawnHidden").mockImplementation((command, args, options) => {
+			if (command.startsWith(`${temp}${sep}`) && basename(command) === "direnv")
+				return process.platform === "win32"
+					? spawnActual(process.execPath, [command, ...args], options)
+					: spawnActual(command, args, options);
+			if (args.includes("--daemon-socket")) {
+				workerEnv = options?.env;
+				throw new Error("captured worker launch");
+			}
+			throw new Error("unexpected child launch");
+		});
+		await run({
+			bin,
+			executable,
+			installFolders,
+			candidates,
+			root,
+			socket,
+			log: () => readFileSync(logPath, "utf8"),
+			start: () => s.start(),
+			internals: supervisor,
+			spawn,
+			calls: () =>
+				existsSync(join(root, "calls"))
+					? readFileSync(join(root, "calls"), "utf8")
+							.trimEnd()
+							.split("\n")
+							.map((line) => JSON.parse(line))
+					: [],
+			async create(launchEnv) {
+				const client = new DaemonClient(socket);
+				try {
+					await client.connect();
+					await client.waitForHello();
+					workerEnv = undefined;
+					await client.request({ type: "create", noSession: true, launchEnv });
+					if (!workerEnv) throw new Error("worker spawn not observed");
+					return workerEnv;
+				} finally {
+					client.close();
+				}
+			},
+		});
+	} finally {
+		vi.useRealTimers();
+		await supervisor?.cleanupSupervisorResources();
+		vi.restoreAllMocks();
+		process.chdir(cwd);
+		process.env = previous;
+		Object.assign(direnvLookup, previousLookup);
+		rmSync(temp, { recursive: true, force: true });
+	}
+}
+
+it("applies a forced first export before listen and preserves protected names", () =>
+	fixture(async (f) => {
+		process.env.PRIME_AGENT_DIRENV = f.executable;
+		const startProtected = Object.fromEntries(protectedNames.map((name) => [name, process.env[name]]));
+		const logPath = getDaemonLogPath(f.socket),
+			socketDir = defaultDaemonSocketDir();
+		const listen = f.internals.listen.bind(f.internals);
+		vi.spyOn(f.internals, "listen").mockImplementation(() => {
+			expect(process.env).toMatchObject({ FIXTURE_REPO: "1", PRIME_AGENT_TELEMETRY: "0", ...tracked });
+			expect(process.env.CALLER_ONLY).toBeUndefined();
+			return listen();
+		});
+		const counts = signals.map((s) => process.listenerCount(s));
+		await f.start();
+		expect(signals.map((s) => process.listenerCount(s))).toEqual(counts.map((n) => n + 1));
+		const calls = f.calls();
+		expect(calls.map((c) => c.args)).toEqual([
+			["status", "--json"],
+			["export", "json"],
+		]);
+		expect(f.spawn.mock.calls.map(([, , opts]) => opts?.stdio)).toEqual([
+			["ignore", "pipe", "ignore"],
+			["ignore", "pipe", "ignore"],
+		]);
+		const { DIRENV_FILE, DIRENV_WATCHES, ...forced } = calls[0].env;
+		expect(DIRENV_WATCHES).toBe("shell-watches");
+		expect(DIRENV_FILE).toBe(join(f.root, ".envrc"));
+		expect(calls[1].env).toStrictEqual(forced);
+		expect(calls[1].env.DIRENV_DIFF).toBe("shell-diff");
+		for (const name of protectedNames) {
+			expect(process.env[name]).toBe(startProtected[name]);
+			expect(f.log()).toContain(`"${name}"`);
+		}
+		expect(f.log()).not.toContain("never-log-this");
+		expect(getDaemonLogPath(f.socket)).toBe(logPath);
+		expect(defaultDaemonSocketDir()).toBe(socketDir);
+		expect((await f.create()).FIXTURE_REPO).toBe("1");
+	}));
+
+it("applies pending values to a new worker", () =>
+	fixture(async (f) => {
+		writeFileSync(
+			join(f.root, "export"),
+			JSON.stringify({ FIXTURE_REPO: "pending", DIRENV_REQUIRED: "approval-needed" }),
+		);
+		await f.start();
+		expect(f.log()).toContain("pending approval");
+		expect((await f.create()).FIXTURE_REPO).toBe("pending");
+	}));
+
+it("uses window and forwarded parent overrides and keeps other repository defaults", () =>
+	fixture(async (f) => {
+		await f.start();
+		for (const value of ["window", "parent"])
+			expect(await f.create({ FIXTURE_REPO: value })).toMatchObject({ FIXTURE_REPO: value, FIXTURE_ONLY_REPO: "1" });
+	}));
+
+it("loads from the containing Git root with isolated command process groups", () =>
+	fixture(async (f) => {
+		await f.start();
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		const calls = f.calls();
+		expect(calls.map((c) => c.cwd)).toEqual([f.root, f.root]);
+		for (const c of calls) expect(c.pgid).toBe(process.platform === "win32" ? null : c.pid);
+	}, "subfolder"));
+
+it("records a successful load when export has no changes", () =>
+	fixture(async (f) => {
+		writeFileSync(join(f.root, "export"), " \t\n");
+		const before = { ...process.env };
+		await f.start();
+		expect({ ...process.env }).toEqual(before);
+		expect(f.log()).toMatch(/direnv loaded .*changed=\[\] ignored=\[\]/);
+	}));
+
+it.each([
+	["unknown root", "no known root", 0],
+	["missing executable", "direnv not found; set PRIME_AGENT_DIRENV", 0],
+	["disabled 1", "DIRENV_DISABLE", 0],
+	["disabled TRUE", "DIRENV_DISABLE", 0],
+	["missing .envrc", "no .envrc", 0],
+	["ancestor", "another file", 1],
+	["unapproved", "not allowed", 1],
+	["denied", "not allowed", 1],
+	["empty status", "status: invalid JSON", 1],
+	["status shape", "invalid status", 1],
+	["status failure", "status: unsuccessful exit", 1],
+	["export failure", "export: unsuccessful exit", 2],
+	["malformed JSON", "invalid JSON", 2],
+	["export shape", "invalid export", 2],
+	["export value", "invalid export", 2],
+	["invalid environment name", "invalid export", 2],
+	["oversized output", "output limit", 2],
+] as const)("keeps the launch environment on %s", (kind, reason, count) =>
+	fixture(
+		async (f) => {
+			const file = join(f.root, ".envrc");
+			switch (kind) {
+				case "missing executable":
+					rmSync(join(f.installFolders[0], "direnv"));
+					break;
+				case "disabled 1":
+				case "disabled TRUE":
+					process.env.DIRENV_DISABLE = kind.split(" ")[1];
+					break;
+				case "missing .envrc":
+					rmSync(file);
+					break;
+				case "ancestor":
+				case "denied":
+				case "unapproved":
+					writeFileSync(
+						join(f.root, "status"),
+						JSON.stringify({
+							state: {
+								foundRC: {
+									path: kind === "ancestor" ? join(dirname(f.root), ".envrc") : file,
+									allowed: kind === "denied" ? 2 : kind === "unapproved" ? 1 : 0,
+								},
+							},
+						}),
+					);
+					break;
+				case "empty status":
+					writeFileSync(join(f.root, "status"), "");
+					break;
+				case "status shape":
+					writeFileSync(join(f.root, "status"), "{}");
+					break;
+				case "status failure":
+				case "export failure":
+					writeFileSync(join(f.root, `${kind.split(" ")[0]}-fails`), "");
+					break;
+				case "malformed JSON":
+					writeFileSync(join(f.root, "export"), "{");
+					break;
+				case "export shape":
+					writeFileSync(join(f.root, "export"), "[]");
+					break;
+				case "invalid environment name":
+					writeFileSync(
+						join(f.root, "export"),
+						JSON.stringify({ FIXTURE_REPO: "partial", "not=a=name": "invalid" }),
+					);
+					break;
+				case "export value":
+					writeFileSync(join(f.root, "export"), JSON.stringify({ FIXTURE_REPO: "partial", BAD: 42 }));
+					break;
+				case "oversized output":
+					writeFileSync(join(f.root, "export"), JSON.stringify({ FIXTURE_REPO: "v".repeat(1024 * 1024) }));
+					break;
+			}
+			const before = { ...process.env };
+			await f.start();
+			expect({ ...process.env }).toEqual(before);
+			expect(f.log()).toContain(reason);
+			expect(f.calls()).toHaveLength(count);
+			expect(await f.create()).toMatchObject({
+				FIXTURE_REPO: "window",
+				CALLER_ONLY: "1",
+				DIRENV_DIFF: "shell-diff",
+			});
+		},
+		kind === "unknown root" ? "unknown" : "root",
+	),
+);
+
+it.each([
+	["status", "throw"],
+	["export", "throw"],
+	["status", "error event"],
+	["status", "EMFILE with no stdio"],
+] as const)("keeps the launch environment when direnv %s fails to spawn (%s)", (stage, failure) =>
+	fixture(async (f) => {
+		const spawn = f.spawn.getMockImplementation()!;
+		const error = Object.assign(new Error("spawn failed"), { code: "E2BIG" });
+		f.spawn.mockImplementation((cmd, args, opts) => {
+			if (args[0] !== stage) return spawn(cmd, args, opts);
+			if (failure === "throw") throw error;
+			if (failure === "EMFILE with no stdio") {
+				const child = new ChildProcess();
+				Object.assign(child, { stdout: undefined, stderr: undefined });
+				process.nextTick(() => child.emit("error", Object.assign(error, { code: "EMFILE" })));
+				return child;
+			}
+			return spawnActual(join(f.root, "missing-direnv"), args, opts);
+		});
+		const before = { ...process.env };
+		await f.start();
+		expect({ ...process.env }).toEqual(before);
+		expect(f.log()).toContain(`Repository environment: ${stage}: could not run command`);
+		expect((await f.create()).FIXTURE_REPO).toBe("window");
+	}),
+);
+
+it.each([
+	["darwin", undefined],
+	["linux", ""],
+] as const)("loads the first executable install candidate on %s with setting %j", (platform, setting) =>
+	fixture(async (f) => {
+		direnvLookup.platform = platform;
+		if (setting !== undefined) process.env.PRIME_AGENT_DIRENV = setting;
+		const earlier = join(dirname(f.bin), "earlier");
+		mkdirSync(earlier);
+		writeFileSync(join(earlier, "direnv"), "", { mode: 0o644 });
+		const chosen = join(f.installFolders[0], "direnv");
+		f.installFolders.unshift(earlier);
+		f.installFolders.push(f.bin);
+		await f.start();
+		expect(f.candidates).toEqual([join(earlier, "direnv"), chosen]);
+		expect(f.spawn.mock.calls.map(([command, args]) => [command, args])).toEqual([
+			[chosen, ["status", "--json"]],
+			[chosen, ["export", "json"]],
+		]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+	}),
+);
+
+it("ignores direnv in PATH both outside and inside the root", () =>
+	fixture(async (f) => {
+		rmSync(join(f.installFolders[0], "direnv"));
+		copyFileSync(f.executable, join(f.root, "direnv"));
+		// These decoys must never run. Neither is in an install folder.
+		process.env.PATH = [f.bin, f.root, process.env.PATH].join(delimiter);
+		await f.start();
+		expect(f.candidates).toEqual([join(f.installFolders[0], "direnv")]);
+		expect(f.spawn).not.toHaveBeenCalled();
+		expect(f.log()).toContain("Repository environment: direnv not found; set PRIME_AGENT_DIRENV");
+	}));
+
+it("uses the explicit direnv without reading install folders", () =>
+	fixture(async (f) => {
+		process.env.PRIME_AGENT_DIRENV = f.executable;
+		await f.start();
+		expect(f.candidates).toEqual([]);
+		expect(f.spawn.mock.calls.map(([command]) => command)).toEqual([f.executable, f.executable]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+	}));
+
+it.each(["relative", "missing", "directory", "not executable"] as const)(
+	"rejects a %s PRIME_AGENT_DIRENV without reading install folders",
+	(kind) =>
+		fixture(async (f) => {
+			const nonExecutable = join(f.bin, "non-executable");
+			writeFileSync(nonExecutable, "", { mode: 0o644 });
+			process.env.PRIME_AGENT_DIRENV = {
+				relative: "../bin/direnv",
+				missing: join(f.bin, "missing"),
+				directory: f.bin,
+				"not executable": nonExecutable,
+			}[kind];
+			const before = { ...process.env };
+			await f.start();
+			expect(f.candidates).toEqual([]);
+			expect(f.spawn).not.toHaveBeenCalled();
+			expect({ ...process.env }).toEqual(before);
+			expect(f.log()).toContain("Repository environment: PRIME_AGENT_DIRENV invalid");
+		}),
+);
+
+it.each([
+	"account available",
+	"account unavailable",
+	"empty home",
+	"relative home",
+	"name with a slash",
+	"name ..",
+] as const)("uses the default install folders with %s", (kind) =>
+	fixture(async (f) => {
+		direnvLookup.installFolders = defaultInstallFolders;
+		process.env.HOME = join(f.bin, "decoy-home");
+		process.env.USER = "decoy-user";
+		const homedir = join(f.bin, "account-home");
+		const username = "account-user";
+		// Bun returns HOME and USER here, so unsafe values must not leave the fixed folders.
+		const account = {
+			"account available": { homedir, username },
+			"account unavailable": undefined,
+			"empty home": { homedir: "", username },
+			"relative home": { homedir: "relative-home", username },
+			"name with a slash": { homedir, username: "../../tmp/evil" },
+			"name ..": { homedir, username: ".." },
+		}[kind];
+		direnvLookup.userInfo = () => {
+			if (!account) throw new Error("no account entry");
+			return account;
+		};
+		const homeFolder = account && account.homedir === homedir ? [join(homedir, ".nix-profile", "bin")] : [];
+		const userFolder = account?.username === username ? ["/etc/profiles/per-user/account-user/bin"] : [];
+		const folders = [
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			...homeFolder,
+			...userFolder,
+			"/nix/var/nix/profiles/default/bin",
+			"/run/current-system/sw/bin",
+			"/usr/bin",
+		];
+		const mock = vi.mocked(accessSync);
+		const access = mock.getMockImplementation()!;
+		mock.mockImplementation((path, mode) => {
+			if (mode === constants.X_OK && typeof path === "string" && basename(path) === "direnv") {
+				f.candidates.push(path);
+				throw new Error("no fixture candidate");
+			}
+			return access(path, mode);
+		});
+		try {
+			await f.start();
+		} finally {
+			mock.mockReset();
+		}
+		expect(f.candidates).toEqual(folders.map((folder) => join(folder, "direnv")));
+		expect(f.spawn).not.toHaveBeenCalled();
+		expect(f.log()).toContain("Repository environment: direnv not found; set PRIME_AGENT_DIRENV");
+	}),
+);
+
+it.each(["unset", "invalid", "valid", "disabled", "missing .envrc", "unknown root"] as const)(
+	"does not check or run direnv on Windows (%s)",
+	(kind) =>
+		fixture(
+			async (f) => {
+				direnvLookup.platform = "win32";
+				if (kind === "invalid") process.env.PRIME_AGENT_DIRENV = "relative";
+				if (kind === "valid") process.env.PRIME_AGENT_DIRENV = f.executable;
+				if (kind === "disabled") process.env.DIRENV_DISABLE = "1";
+				if (kind === "missing .envrc") rmSync(join(f.root, ".envrc"));
+				const before = { ...process.env };
+				vi.mocked(accessSync).mockClear();
+				await f.start();
+				expect(f.candidates).toEqual([]);
+				expect(accessSync).not.toHaveBeenCalledWith(f.executable, constants.X_OK);
+				expect(f.spawn).not.toHaveBeenCalled();
+				expect({ ...process.env }).toEqual(before);
+				expect(f.log()).toContain(
+					`Repository environment: ${kind === "unknown root" ? "no known root" : "direnv not loaded on Windows"}`,
+				);
+			},
+			kind === "unknown root" ? "unknown" : "root",
+		),
+);
+
+it("sets PWD for both direnv commands without changing the symlinked launch PWD", () =>
+	fixture(async (f) => {
+		const link = join(f.root, "linked-root");
+		symlinkSync(f.root, link, "junction");
+		process.env.PWD = link;
+		await f.start();
+		expect(f.calls().map(({ env }) => env.PWD)).toEqual([f.root, f.root]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		expect(process.env.PWD).toBe(link);
+	}));
+
+function mockExport(f: Fixture) {
+	const held = createDeferred();
+	const child = Object.assign(new ChildProcess(), {
+		pid: 1_000_000_000,
+		exitCode: null as number | null,
+		stdout: new PassThrough(),
+		stderr: null,
+	});
+	const originalKill = process.kill.bind(process);
+	const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+		if (pid === -child.pid) throw Object.assign(new Error("no such process group"), { code: "ESRCH" });
+		return pid === child.pid ? true : originalKill(pid, signal);
+	});
+	const childKill = vi.spyOn(child, "kill").mockReturnValue(true);
+	const spawn = f.spawn.getMockImplementation()!;
+	f.spawn.mockImplementation((cmd, args, opts) => {
+		if (args[0] !== "export") return spawn(cmd, args, opts);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		held.resolve();
+		return child;
+	});
+	const startup = f.start();
+	return {
+		child,
+		childKill,
+		signalled: () => kill.mock.calls.filter(([pid]) => Math.abs(pid) === child.pid),
+		startup,
+		exportStarted: Promise.race([
+			held.promise,
+			startup.then(() => {
+				throw new Error("started before export");
+			}),
+		]),
+	};
+}
+
+it.each([0, 1])("settles direnv exit %i after stdio grace while stdout stays open", (code) =>
+	fixture(async (f) => {
+		const listen = vi.spyOn(f.internals, "listen");
+		const { child, childKill, signalled, startup, exportStarted } = mockExport(f);
+		await exportStarted;
+		child.stdout.write('{"FIXTURE_REPO":"applied"}');
+		child.exitCode = code;
+		child.emit("exit", code);
+		await vi.advanceTimersByTimeAsync(99);
+		expect(listen).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		try {
+			expect(listen).toHaveBeenCalledOnce();
+		} finally {
+			child.emit("close", code);
+			await startup;
+		}
+		expect(signalled()).toEqual([]);
+		expect(childKill).not.toHaveBeenCalled();
+		expect(f.log()).toContain(code === 0 ? "direnv loaded" : "export: unsuccessful exit");
+		expect(process.env.FIXTURE_REPO).toBe(code === 0 ? "applied" : "window");
+	}),
+);
+
+it.each(["timeout", "lease", "timeout after exit", "lease after exit", ...signals])(
+	"cancels a held export on %s",
+	(why) =>
+		fixture(async (f) => {
+			const before = signals.map((s) => process.listenerCount(s));
+			const listen = vi.spyOn(f.internals, "listen");
+			const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+			const { child, childKill, signalled, startup, exportStarted } = mockExport(f);
+			await exportStarted;
+			expect(existsSync(f.socket)).toBe(false);
+			const afterExit = why.endsWith(" after exit");
+			const timeout = why.startsWith("timeout");
+			const lease = why.startsWith("lease");
+			if (afterExit || timeout) vi.advanceTimersByTime(9_999);
+			if (afterExit) {
+				child.exitCode = 0;
+				child.emit("exit", 0);
+			}
+			if (timeout) {
+				expect(signalled()).toEqual([]);
+				vi.advanceTimersByTime(1);
+			} else if (lease) f.internals.socketLease.recordCompromise(new Error("test lease lost"));
+			else process.emit(why as NodeJS.Signals, why as NodeJS.Signals);
+			if (afterExit) {
+				expect(childKill).not.toHaveBeenCalled();
+				expect(signalled()).toEqual([]);
+			} else
+				expect(signalled()).toEqual([
+					[-child.pid, "SIGINT"],
+					[-child.pid, "SIGKILL"],
+				]);
+			child.emit("close", 0);
+			vi.useRealTimers();
+			if (timeout) {
+				await startup;
+				expect(f.log()).toContain("export: timed out");
+				expect((await f.create()).FIXTURE_REPO).toBe("window");
+			} else {
+				await expect(startup).rejects.toThrow(
+					lease ? "lease was compromised" : `exit ${why === "SIGINT" ? 130 : why === "SIGHUP" ? 129 : 143}`,
+				);
+				expect(exit).toHaveBeenCalledTimes(lease ? 0 : 1);
+				expect(listen).not.toHaveBeenCalled();
+				expect(existsSync(f.socket)).toBe(false);
+				expect(signals.map((s) => process.listenerCount(s))).toEqual(before);
+			}
+			child.stdout.emit("data", Buffer.from('{"FIXTURE_REPO":"late"}'));
+			expect(process.env.FIXTURE_REPO).toBe("window");
+		}),
+);

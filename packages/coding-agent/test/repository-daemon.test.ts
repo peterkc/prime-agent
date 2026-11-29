@@ -83,6 +83,7 @@ it.each([
 			expect(route).toMatchObject({ root, sessionDir: session });
 			expect(process.env.PRIME_AGENT_SESSION_DIR).toBe(session);
 			expect(repositoryDaemonRoot(route!.socketPath)).toBe(root);
+			if (kind === "subfolder") expect(repositoryRootForSocket(folder, route!.socketPath)).toBe(root);
 			expect(fs.existsSync(session) && fs.existsSync(join(dirname(session), "session-artifacts"))).toBe(true);
 			const sum = cp.execFileSync("cksum", { input: root, encoding: "utf8" }).split(" ")[0];
 			expect(route!.socketPath).toMatch(new RegExp(`-${sum}\\.sock$`));

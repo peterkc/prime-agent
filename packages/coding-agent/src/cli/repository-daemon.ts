@@ -65,7 +65,10 @@ export function repositoryDaemonRoot(socketPath: string): string | undefined {
 }
 
 export function repositoryRootForSocket(cwd: string, socketPath: string): string | undefined {
-	return normalizeSocketPath(repositorySocketPath(cwd)) === normalizeSocketPath(socketPath) ? cwd : undefined;
+	const socket = normalizeSocketPath(socketPath);
+	if (repositorySocketPath(cwd) === socket) return cwd;
+	const repository = resolveRepositoryDaemon(cwd);
+	return repository?.socketPath === socket ? repository.root : undefined;
 }
 
 export function repositorySocketPath(root: string): string {

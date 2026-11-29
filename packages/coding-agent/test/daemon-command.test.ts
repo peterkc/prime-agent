@@ -1,8 +1,10 @@
 import * as cp from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as timers from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { repositoryDaemon } from "../src/cli/repository-daemon.js";
 import type * as SessionHosts from "../src/cli/session-hosts.js";
@@ -10,6 +12,7 @@ import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
 import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
+import { normalizeSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import { RlmSpawnLedger, withPassiveRlmDescendantInfos } from "../src/modes/daemon/rlm-ledger.js";
 
 const daemonClientMock = vi.hoisted(() => {
@@ -181,6 +184,11 @@ const spawnMock = vi.hoisted(() => {
 });
 
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
+
+vi.mock("node:timers/promises", async (importOriginal) => {
+	const original = await importOriginal<typeof timers>();
+	return { ...original, setTimeout: vi.fn(original.setTimeout) };
+});
 
 vi.mock("node:child_process", async (importOriginal) => {
 	const original = (await importOriginal()) as Record<string, unknown>;
@@ -893,9 +901,32 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 		expect(consoleErrorMessages.join(" ")).toContain("Unknown sessions option: --bogus");
 	});
 
-	it("does not leak --goal/--goal-token-budget into daemon startup args", async () => {
-		// Force canConnectToDaemon to fail so runStart is exercised.
+	it("reports the startup timeout at 30 seconds when the daemon never listens", async () => {
+		const socket = join(tmpdir(), `pa-start-${randomUUID()}.sock`);
 		daemonClientMock.behavior.connectFails = true;
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const delay = vi.mocked(timers.setTimeout);
+		const original = delay.getMockImplementation()!;
+		delay.mockImplementation(async (ms, value) => {
+			vi.setSystemTime(Date.now() + ms!);
+			return value;
+		});
+		try {
+			const started = Date.now();
+			await handleDaemonCommand(["daemon", "--socket", socket, "start"]);
+			expect(Date.now() - started).toBe(30_000);
+			expect(consoleErrorMessages.join("\n")).toBe(
+				`Error: Timed out waiting for daemon to start on ${normalizeSocketPath(socket)}`,
+			);
+			expect(process.exitCode).toBe(1);
+		} finally {
+			delay.mockImplementation(original);
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not leak --goal/--goal-token-budget into daemon startup args", async () => {
+		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect").mockRejectedValueOnce(new Error("not started"));
 		spawnMock.calls.length = 0;
 
 		await handleDaemonCommand([

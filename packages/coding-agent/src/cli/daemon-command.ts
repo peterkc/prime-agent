@@ -36,6 +36,7 @@ import { deleteDaemonSavedSession, listDaemonSavedSessions } from "../modes/daem
 import { spawnHidden } from "../utils/child-process.js";
 import { isLocalPath } from "../utils/paths.js";
 import { isValidThinkingLevel } from "./args.js";
+import { DAEMON_STARTUP_TIMEOUT_MS } from "./daemon-launch.js";
 import { formatSessionListTable } from "./daemon-list-format.js";
 import { runPs, runReap } from "./daemon-ps.js";
 import { sessionPendingForDelete } from "./mesh-cotal.js";
@@ -917,7 +918,7 @@ export async function runStart(
 	});
 	child.unref();
 
-	const deadline = Date.now() + 10000;
+	const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
 	while (Date.now() < deadline) {
 		if (await canConnectToDaemon(parsed.socketPath, 250)) {
 			if (!options.quiet) console.log(`Daemon started on ${parsed.socketPath} (pid ${child.pid})`);
