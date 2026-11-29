@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionBusyError } from "../../src/core/agent-session.js";
@@ -341,12 +341,6 @@ describe("AgentSession guarded reload", () => {
 		}
 	});
 	it("TM-04 reports automatic reload, extension errors, and an unsaveable kernel value", async () => {
-		const python = resolve(__dirname, "../../../../prime-agent-runtime/.venv/bin/python");
-		vi.stubEnv(
-			"PRIME_AGENT_KERNEL_PYTHON",
-			existsSync(python) ? python : join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python"),
-		);
-		vi.stubEnv("PYTHONPATH", resolve(__dirname, "../../../../prime-agent-runtime/src"));
 		const root = mkdtempSync(join(tmpdir(), "reload-notice-"));
 		roots.push(root);
 		const loader = makeLoader(root, () => {

@@ -1,7 +1,11 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { afterAll, vi } from "vitest";
+import { afterAll, inject, vi } from "vitest";
+
+if (!process.env.PRIME_AGENT_KERNEL_VENV && !process.env.PRIME_AGENT_KERNEL_PYTHON) {
+	process.env.PRIME_AGENT_KERNEL_VENV = inject("kernelVenv");
+}
 
 // A run started from a daemon session inherits that session's daemon wiring and its real agent folder.
 // Drop the wiring, and give each test file its own empty agent folder. The names are literal: importing

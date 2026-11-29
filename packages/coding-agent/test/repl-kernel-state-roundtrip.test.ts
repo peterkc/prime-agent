@@ -1,37 +1,24 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
+import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
 
-function resolveReplPython(): string | null {
-	const candidates = [
-		process.env.PRIME_AGENT_KERNEL_PYTHON,
-		resolve(__dirname, "..", "..", "..", "prime-agent-runtime", ".venv", "bin", "python"),
-		join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python"),
-	].filter((p): p is string => Boolean(p));
-	for (const python of candidates) {
-		if (!existsSync(python)) continue;
-		const check = spawnSync(python, ["-c", "import rlm.repl, dill"], { encoding: "utf8" });
-		if (check.status === 0) return python;
-	}
-	return null;
-}
-
-const python = resolveReplPython();
-const describeIfKernel = python ? describe : describe.skip;
-
-describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags: ["kernel-heavy"] }, () => {
+describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kernel-heavy"] }, () => {
+	let python: string;
 	let dir = "";
 	let snapshotPath = "";
 	let manifestPath = "";
 
-	beforeAll(() => {
+	beforeAll(async () => {
+		python = await ensureKernelPython();
 		dir = mkdtempSync(join(tmpdir(), "prime-agent-repl-roundtrip-"));
 		snapshotPath = join(dir, "session.dill");
 		manifestPath = join(dir, "session.json");
-	});
+	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
 
 	afterAll(() => {
 		if (dir) rmSync(dir, { recursive: true, force: true });
@@ -39,7 +26,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 
 	function newManager(): ReplKernelManager {
 		return new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: dir,
 			snapshot: { path: snapshotPath, manifestPath },
 		});
@@ -79,7 +66,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 	it("treats a missing snapshot as an empty restore (clean start)", async () => {
 		const freshDir = mkdtempSync(join(tmpdir(), "prime-agent-repl-state-empty-"));
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: freshDir,
 			snapshot: { path: join(freshDir, "missing.dill"), manifestPath: join(freshDir, "missing.json") },
 		});
@@ -110,11 +97,11 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 			`with open(${JSON.stringify(ipythonArtifactPath)}, "wb") as fh:`,
 			"    dill.dump(payload, fh)",
 		].join("\n");
-		const build = spawnSync(python as string, ["-c", buildScript], { encoding: "utf8" });
+		const build = spawnSync(python, ["-c", buildScript], { encoding: "utf8" });
 		expect(build.status).toBe(0);
 
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: ipythonArtifactDir,
 			snapshot: { path: ipythonArtifactPath, manifestPath: join(ipythonArtifactDir, "kernel-state.json") },
 		});
@@ -132,7 +119,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 
 	it("lists live user-defined names, filtering internals and live handles", async () => {
 		const listDir = mkdtempSync(join(tmpdir(), "prime-agent-repl-state-list-"));
-		const manager = new ReplKernelManager({ python: python as string, cwd: listDir });
+		const manager = new ReplKernelManager({ python, cwd: listDir });
 		try {
 			expect(await manager.listNamespaceNames()).toBeNull();
 			await manager.execute("alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()");
@@ -149,7 +136,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 	it("prunes oversized variables via a compaction snapshot", async () => {
 		const boundedDir = mkdtempSync(join(tmpdir(), "prime-agent-repl-state-bounded-"));
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: boundedDir,
 			snapshot: {
 				path: join(boundedDir, "bounded.dill"),
@@ -179,7 +166,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 		const autoDir = mkdtempSync(join(tmpdir(), "prime-agent-repl-state-auto-"));
 		const autoPath = join(autoDir, "auto.dill");
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: autoDir,
 			snapshot: { path: autoPath, manifestPath: join(autoDir, "auto.json"), debounceMs: 50 },
 		});
@@ -198,7 +185,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 		await writer.shutdown({ snapshot: true, drainHostRequests: true });
 
 		const reader = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: dir,
 			snapshot: { path: snapshotPath, manifestPath, debounceMs: 50 },
 		});
@@ -239,7 +226,7 @@ describeIfKernel("repl kernel state snapshot round-trip (real runtime)", { tags:
 		const failDir = mkdtempSync(join(tmpdir(), "prime-agent-repl-restore-fail-"));
 		const failPath = join(failDir, "session.dill");
 		const manager = new ReplKernelManager({
-			python: python as string,
+			python,
 			cwd: failDir,
 			snapshot: { path: failPath, manifestPath: join(failDir, "session.json") },
 		});

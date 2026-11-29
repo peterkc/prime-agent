@@ -13,6 +13,7 @@ export default defineConfig({
 		environment: "node",
 		testTimeout: 30000,
 		env: { DO_NOT_TRACK: "1" },
+		globalSetup: ["./test/setup-kernel-venv.ts"],
 		setupFiles: ["./test/setup-env.ts"],
 		tags: [
 			{

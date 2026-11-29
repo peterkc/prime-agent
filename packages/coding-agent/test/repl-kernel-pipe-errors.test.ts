@@ -1,28 +1,19 @@
-import { type ChildProcess, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
+import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
 
-function resolveReplPython(): string | null {
-	const candidates = [
-		process.env.PRIME_AGENT_KERNEL_PYTHON,
-		resolve(__dirname, "..", "..", "..", "prime-agent-runtime", ".venv", "bin", "python"),
-		join(homedir(), ".prime", "agent", "kernel-venv", "bin", "python"),
-	].filter((p): p is string => Boolean(p));
-	for (const python of candidates) {
-		if (!existsSync(python)) continue;
-		const check = spawnSync(python, ["-c", "import rlm.repl, dill"], { encoding: "utf8" });
-		if (check.status === 0) return python;
-	}
-	return null;
-}
+describe("ReplKernelManager pipe errors (real runtime)", () => {
+	let python: string;
 
-const python = resolveReplPython();
-const describeIf = python ? describe : describe.skip;
+	beforeAll(async () => {
+		python = await ensureKernelPython();
+	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
 
-describeIf("ReplKernelManager pipe errors (real runtime)", () => {
 	let dir = "";
 	let manager: ReplKernelManager | undefined;
 
@@ -40,7 +31,7 @@ describeIf("ReplKernelManager pipe errors (real runtime)", () => {
 	});
 
 	it("absorbs kernel pipe write errors instead of crashing the host process", async () => {
-		manager = new ReplKernelManager({ python: python as string, cwd: dir });
+		manager = new ReplKernelManager({ python, cwd: dir });
 		const first = await manager.execute("x = 1");
 		expect(first.status).toBe("ok");
 
