@@ -83,7 +83,7 @@ Repository values are defaults for new sessions. Window values win for each name
 A worker starts from the daemon's environment, then takes the values the window or parent session sends, then the fixed worker variables.
 So a name the window sends, such as `PATH` or a provider key, keeps the window's value. Every other name gets the repository value.
 
-The supervisor writes one line to the daemon's log, `<agentDir>/logs/<socket file name>.<hash>.log`, and to the shared diagnostic log, `<agentDir>/logs/agent.jsonl`:
+At start, the supervisor writes one line to the daemon's log, `<agentDir>/logs/<socket file name>.<hash>.log`, and to the shared diagnostic log, `<agentDir>/logs/agent.jsonl`:
 
 ```text
 Repository environment: <result> (<time>ms); changed=[...] ignored=[...]
@@ -121,11 +121,21 @@ If the watched files have not changed, direnv returns no changes and the daemon 
 A successful change applies to workers started after the check. Window and parent values still win.
 The daemon does not signal or restart running workers. Their tool shells and Python kernels keep their existing values.
 
-If the status check refuses the export, the daemon keeps its last good values and logs the refusal once until the status changes.
+If the status check refuses the export, or the status command fails or times out, the daemon keeps its last good values, logs the refusal once until the reason changes, and keeps checking.
 If the export fails, times out, or would leave `DIRENV_REQUIRED` non-empty, the daemon discards the whole export, logs the reason, and stops watching.
 Fix the problem, then run `prime-agent restart` to load the environment and resume watching.
 If the start load fell back or left `DIRENV_REQUIRED` non-empty, the daemon does not watch. Restart after fixing the cause or allowing the required files.
 Shutdown or loss of the socket lease also stops checks. The daemon cancels any direnv command in progress and ignores late output.
+
+Checks log the same `Repository environment:` line with one of these results:
+
+| Result | Meaning |
+| --- | --- |
+| `watch applied` | The export returned names. `changed` lists the names that now differ, and `ignored` the protected names. |
+| `watch refused: <reason>` | The status check refused the export, failed or timed out. Checks continue. |
+| `watch stopped: <reason>` | The export failed, timed out or would leave `DIRENV_REQUIRED` non-empty. Checks stop until a restart. |
+
+A check with no change writes no line. A refusal that clears with no change also writes no line, so `watch refused: <reason>` can be the last line while checks run normally.
 
 ## Process Topology
 
