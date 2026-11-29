@@ -1451,6 +1451,19 @@ it("AC-39 AC-53 passes the live budget to AgentSession and does not retry the bu
 	}
 });
 
+it("AC-40 omits a fallback equal to the requested model", async () => {
+	const query = vi.fn(async function* (_args: Args) {
+		yield* textTurn("end_turn");
+	});
+	const f = fixture(query);
+	writeFileSync(
+		join(f.dir, "claude-sdk.json"),
+		JSON.stringify({ enabled: true, claudePath: f.path, fallbackModel: model.id }),
+	);
+	await f.provider.streamSimple(model, context).result();
+	expect(query.mock.calls[0][0].options).not.toHaveProperty("fallbackModel");
+});
+
 it("AC-40 passes the configured fallback and diagnoses only the model that answered", async () => {
 	let answering = "fixture";
 	const query = vi.fn(async function* (_args: Args) {
@@ -1516,6 +1529,28 @@ it("AC-50 preserves Claude's update refusal and marks it non-retryable", async (
 	expect(JSON.parse(readFileSync(join(f.dir, "claude-sdk", "limits", "default.json"), "utf8"))).toMatchObject({
 		five_hour: { status: "rejected", seenAt: expect.any(Number) },
 	});
+});
+
+it("AC-38 uses settings saved while a turn waits for a slot", async () => {
+	const gate = createDeferred();
+	const budgets: Array<number | undefined> = [];
+	const f = fixture(async function* ({ options }) {
+		budgets.push(options.maxBudgetUsd);
+		await gate.promise;
+		yield* textTurn("end_turn");
+	});
+	const file = join(f.dir, "claude-sdk.json");
+	const config = { enabled: true, claudePath: f.path, maxConcurrentQueries: 1 };
+	writeFileSync(file, JSON.stringify(config));
+	const first = f.provider.streamSimple(model, context).result();
+	const next = f.provider.streamSimple(model, context).result();
+	try {
+		writeFileSync(file, JSON.stringify({ ...config, maxBudgetUsd: 2 }));
+	} finally {
+		gate.resolve();
+		await Promise.all([first, next]);
+	}
+	expect(budgets).toEqual([undefined, 2]);
 });
 
 it("AC-52 holds the process-wide limit across sessions until the first query closes", async () => {

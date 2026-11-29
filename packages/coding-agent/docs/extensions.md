@@ -163,10 +163,16 @@ Prime Agent ships these built-in extensions:
 
   - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
     default is unlimited.
-  - `transcriptRetentionDays` sets Claude Code's transcript cleanup period. Prime
-    does not delete Claude transcripts.
-  - `maxBudgetUsd` sets a per-query limit in USD. `fallbackModel` lets Claude Code
-    use a different model if needed. Both are off unless set.
+  - `transcriptRetentionDays` overrides your Claude Code `cleanupPeriodDays`, even if
+    yours is longer. Claude Code applies it to all transcripts in `~/.claude` (or
+    `$CLAUDE_CONFIG_DIR`), including sessions started outside Prime. Prime does not
+    delete transcripts itself.
+  - `maxBudgetUsd` sets a per-query limit in USD. Both the budget and the fallback
+    model are off unless set.
+  - `fallbackModel` cannot take over on overload: Claude Code needs repeated HTTP 529s,
+    but Prime handles retries itself (`CLAUDE_CODE_MAX_RETRIES=0`). Other server errors,
+    a missing model, or a permission error can trigger fallback; Prime shows those
+    turns at the requested model's catalog rates.
   - `debugLogging` is off by default. When on, Claude Code writes debug output
     to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
 

@@ -171,6 +171,23 @@ it.each(settings)("AC-38 edits %s in the questionnaire and keeps other settings"
 	});
 });
 
+it.each([
+	["fallbackModel", "alternate"],
+	["maxBudgetUsd", 2],
+] as const)("AC-38 clears the custom %s override in the form", async (key, current) => {
+	const f = await fixture();
+	const original = JSON.parse(f.original);
+	writeFileSync(f.file, JSON.stringify({ ...original, [key]: current }));
+	await f.local(["Settings", "Edit all"], {
+		answer: (form) => ({
+			status: "submitted",
+			answers: { ...form.answers, [key]: { value: "(no response)", wasCustom: true } },
+		}),
+	});
+	await f.call();
+	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual(original);
+});
+
 it.each(settings)("AC-38 edits %s without questionnaire_ui through the daemon binding", async (key, input, stored) => {
 	const f = await fixture();
 	const choices = ["Settings", "Edit all", "Settings", "Edit one", key, "On"];

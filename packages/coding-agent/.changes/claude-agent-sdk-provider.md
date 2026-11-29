@@ -1,3 +1,5 @@
 - Added the opt-in `claude-sdk` provider to use Prime tools and Anthropic catalog models through an installed Claude Code CLI.
 - Added `missingAuthMessage` so providers can explain why they are unavailable instead of directing users to configure an API key.
-- Added `/claude-sdk` to manage Claude Code settings, check login and version, and see reported limits.
+- Added `/claude-sdk` to edit `claude-sdk.json`, check login and version, and see reported limits.
+- Added the `maxConcurrentQueries`, `transcriptRetentionDays`, `maxBudgetUsd`, `fallbackModel`, and `debugLogging` provider settings.
+- Added a quota warning when Claude Code reports that a limit is near.

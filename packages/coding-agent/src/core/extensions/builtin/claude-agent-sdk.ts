@@ -90,8 +90,16 @@ const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkPro
 const modelVersionRefusal =
 	/^Claude Code \d+\.\d+\.\d+ does not support this model; version \d+\.\d+\.\d+ or newer is required\. Run ['"]claude update['"]/;
 
-function resultError(text: string): Error {
-	return modelVersionRefusal.test(text) ? new StreamFailureError(text, { kind: "invalid_request" }) : Error(text);
+function readTurnSettings(agentDir: string) {
+	const settings = readClaudeSettings(agentDir);
+	if (!settings.enabled)
+		throw new StreamFailureError(
+			`claude-sdk is switched off in ${resolve(agentDir, "claude-sdk.json")}. Run /reload.`,
+			{
+				kind: "invalid_request",
+			},
+		);
+	return settings;
 }
 
 function closeSession(id: string) {
@@ -307,17 +315,14 @@ export class ClaudeSdkProvider {
 		try {
 			if (options?.signal?.aborted) ctrl.abort();
 			ctrl.signal.throwIfAborted();
-			const settings = readClaudeSettings(this.agentDir);
-			if (!settings.enabled)
-				throw new StreamFailureError(
-					`claude-sdk is switched off in ${resolve(this.agentDir, "claude-sdk.json")}. Run /reload.`,
-					{
-						kind: "invalid_request",
-					},
-				);
-			const path = resolveClaudeExecutable(settings.claudePath);
+			let settings = readTurnSettings(this.agentDir);
 			const slot = claudeQueryLimit.acquire(settings.maxConcurrentQueries, ctrl.signal);
-			releaseSlot = typeof slot === "function" ? slot : await slot;
+			if (typeof slot === "function") releaseSlot = slot;
+			else {
+				releaseSlot = await slot;
+				settings = readTurnSettings(this.agentDir);
+			}
+			const path = resolveClaudeExecutable(settings.claudePath);
 			const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 			if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 			const tools = aliasPrimeTools(context.tools ?? []);
@@ -363,7 +368,9 @@ export class ClaudeSdkProvider {
 							: { cleanupPeriodDays: settings.transcriptRetentionDays }),
 					},
 					...(settings.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: settings.maxBudgetUsd }),
-					...(settings.fallbackModel === undefined ? {} : { fallbackModel: settings.fallbackModel }),
+					...(settings.fallbackModel && settings.fallbackModel !== model.id
+						? { fallbackModel: settings.fallbackModel }
+						: {}),
 					...(debugFile ? { debug: true, debugFile } : {}),
 					verbatimPrompts: true,
 					maxTurns: 1,
@@ -437,7 +444,7 @@ export class ClaudeSdkProvider {
 							if (m.type === "rate_limit_event") recordLimit(m.rate_limit_info);
 							if (m.type === "result" && m.subtype !== "success") {
 								if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
-								if (m.errors.length) throw resultError(m.errors.join("; "));
+								if (m.errors.length) throw Error(m.errors.join("; "));
 							}
 						}
 						throw error;
@@ -516,7 +523,7 @@ export class ClaudeSdkProvider {
 							if (m.subtype === "error_max_turns" && captured.size) {
 								limitAfterTools = true;
 							} else if (m.subtype !== "success" || m.is_error) {
-								throw resultError(m.subtype === "success" ? m.result : m.errors.join("; ") || m.subtype);
+								throw Error(m.subtype === "success" ? m.result : m.errors.join("; ") || m.subtype);
 							} else if (m.stop_reason === "max_tokens") {
 								msg.stopReason = "length";
 							}
@@ -651,7 +658,7 @@ export class ClaudeSdkProvider {
 			msg.stopReason = ctrl.signal.aborted ? "aborted" : "error";
 			const failure =
 				error instanceof Error && !(error instanceof StreamFailureError) && modelVersionRefusal.test(error.message)
-					? resultError(error.message)
+					? new StreamFailureError(error.message, { kind: "invalid_request" })
 					: error;
 			msg.errorMessage = formatStreamFailureMessage(failure);
 			recordStreamFailure(model, msg, failure);

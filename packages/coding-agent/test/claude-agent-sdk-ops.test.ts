@@ -1,4 +1,6 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, expect, it, vi } from "vitest";
@@ -88,6 +90,27 @@ it("AC-28 warns once for each profile, limit type and reset window", () => {
 	]);
 });
 
+it("AC-28 warns once even when limits storage fails", () => {
+	const dir = fixture();
+	writeFileSync(join(dir, "claude-sdk"), "not a directory");
+	const notify = vi.fn();
+	for (let i = 0; i < 2; i++) {
+		expect(() => recordClaudeLimit(dir, "default", { status: "allowed_warning" }, notify)).toThrow();
+	}
+	expect(notify).toHaveBeenCalledTimes(1);
+});
+
+it.each(["{", "null"])("AC-27 replaces malformed limits data %s on the next event", (contents) => {
+	const dir = fixture();
+	const limits = join(dir, "claude-sdk", "limits");
+	mkdirSync(limits, { recursive: true });
+	const file = join(limits, "default.json");
+	writeFileSync(file, contents);
+	const event = { status: "allowed", rateLimitType: "five_hour" } as const;
+	recordClaudeLimit(dir, "default", event);
+	expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ five_hour: { ...event, seenAt: expect.any(Number) } });
+});
+
 function versionFixture(version: string) {
 	const dir = fixture();
 	const path = join(dir, "fake-claude");
@@ -130,6 +153,24 @@ it("AC-50 kills and joins a hanging --version at Meridian's deadline", async () 
 	const probe = readClaudeVersion(path);
 	await vi.advanceTimersByTimeAsync(60_000);
 	expect(await probe).toEqual({ error: expect.stringMatching(/timed out.*60/i) });
+});
+
+it("AC-50 finishes at the deadline when a wrapper's grandchild holds stdout", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const dir = fixture();
+	const path = join(dir, "wrapper");
+	const ready = join(dir, "ready");
+	execFileSync("mkfifo", [ready]);
+	writeFileSync(path, `#!/bin/sh\n/bin/sleep 60 &\necho $! > '${ready}'\nwait\n`, { mode: 0o700 });
+	const probe = readClaudeVersion(path);
+	const pid = Number(await readFile(ready, "utf8"));
+	try {
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(await Promise.race([probe, "still pending"])).toEqual({ error: expect.stringMatching(/timed out.*60/i) });
+	} finally {
+		process.kill(pid, "SIGKILL");
+		await probe;
+	}
 });
 
 it("AC-50 keeps the version target aligned with the pinned local SDK metadata", () => {

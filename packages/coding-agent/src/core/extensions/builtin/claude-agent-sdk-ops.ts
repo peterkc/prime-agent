@@ -142,16 +142,14 @@ const versions = new Map<string, { readonly at: number; readonly version: string
 type ProbeResult = { readonly stdout: string } | { readonly error: string };
 function probe(path: string, args: string[], timeoutMs: number, configDir?: string): Promise<ProbeResult> {
 	return new Promise((resolve) => {
-		let timedOut = false;
+		const command = `claude ${args.join(" ")}`;
 		const child = execFile(
 			path,
 			args,
 			{ env: claudeChildEnv(undefined, configDir), maxBuffer: 64 * 1024, killSignal: "SIGKILL" },
 			(error, stdout) => {
 				clearTimeout(timer);
-				const command = `claude ${args.join(" ")}`;
-				if (timedOut) resolve({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` });
-				else if (error && !(args[0] === "auth" && error.code === 1))
+				if (error && !(args[0] === "auth" && error.code === 1))
 					resolve({
 						error: `${command} did not complete successfully (${error.code ?? error.signal ?? "unknown error"}).`,
 					});
@@ -159,8 +157,11 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 			},
 		);
 		const timer = setTimeout(() => {
-			timedOut = true;
+			resolve({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` });
 			child.kill("SIGKILL");
+			child.stdin?.destroy();
+			child.stdout?.destroy();
+			child.stderr?.destroy();
 		}, timeoutMs);
 	});
 }
@@ -215,7 +216,8 @@ export function readClaudeLimits(agentDir: string, profile: string): Record<stri
 	const path = limitFile(agentDir, profile);
 	try {
 		const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!value || typeof value !== "object" || Array.isArray(value)) throw Error(`Invalid limits file: ${path}`);
+		if (!value || typeof value !== "object" || Array.isArray(value))
+			throw new SyntaxError(`Invalid limits file: ${path}`);
 		return value as Record<string, LimitEntry>;
 	} catch (error) {
 		if (error instanceof Error && "code" in error && error.code === "ENOENT") return {};
@@ -243,18 +245,26 @@ export function recordClaudeLimit(
 ): void {
 	const type = info.rateLimitType ?? unknown;
 	const seenAt = Date.now();
-	const windows = readClaudeLimits(agentDir, profile);
+	if (info.status === "allowed_warning" && notify) {
+		const key = JSON.stringify([agentDir, profile, type]);
+		const windowsWarned = warnings.get(key) ?? new Set<number | undefined>();
+		if (!windowsWarned.has(info.resetsAt)) {
+			windowsWarned.add(info.resetsAt);
+			warnings.set(key, windowsWarned);
+			notify(
+				`Claude SDK ${profile} ${type}: utilization ${shownUtilization(info.utilization)}, resets ${shownTime(info.resetsAt, 1000)}.`,
+			);
+		}
+	}
+	let windows: Record<string, LimitEntry>;
+	try {
+		windows = readClaudeLimits(agentDir, profile);
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) throw error;
+		windows = {};
+	}
 	const path = limitFile(agentDir, profile);
 	mkdirSync(join(agentDir, "claude-sdk", "limits"), { recursive: true, mode: 0o700 });
 	windows[type] = { ...info, seenAt };
 	writeFileAtomicSync(path, `${JSON.stringify(windows, null, 2)}\n`, { mode: 0o600 });
-	if (info.status !== "allowed_warning" || !notify) return;
-	const key = JSON.stringify([agentDir, profile, type]);
-	const windowsWarned = warnings.get(key) ?? new Set<number | undefined>();
-	if (windowsWarned.has(info.resetsAt)) return;
-	windowsWarned.add(info.resetsAt);
-	warnings.set(key, windowsWarned);
-	notify(
-		`Claude SDK ${profile} ${type}: utilization ${shownUtilization(info.utilization)}, resets ${shownTime(info.resetsAt, 1000)}.`,
-	);
 }

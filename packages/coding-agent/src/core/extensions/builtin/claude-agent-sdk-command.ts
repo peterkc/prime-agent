@@ -28,11 +28,17 @@ type Setting = (typeof keys)[number];
 const editAll = "Edit all settings";
 const editOne = "Edit one setting";
 
+function settingPrompt(key: Setting): string {
+	return key === "transcriptRetentionDays"
+		? `Set ${key} for all Claude Code transcripts in this config folder`
+		: `Set ${key}`;
+}
+
 function formFor(settings: ClaudeSettings): QuestionnaireForm {
 	const questions = keys.map((id) => ({
 		id,
 		label: id,
-		prompt: `Set ${id}${id === "debugLogging" ? "." : " (use Default to remove the override)."}`,
+		prompt: `${settingPrompt(id)}${id === "debugLogging" ? "." : " (use Default to remove the override)."}`,
 		options:
 			id === "debugLogging"
 				? [
@@ -96,7 +102,9 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 		if (result.status !== "submitted") return;
 		for (const key of keys) {
 			const answer = result.answers[key];
-			if (answer && answer.value !== form.answers[key].value) applyAnswer(patch, key, answer.value);
+			if (!answer) continue;
+			const value = answer.wasCustom && answer.value === "(no response)" ? "" : answer.value;
+			if (value !== form.answers[key].value) applyAnswer(patch, key, value);
 		}
 	} else if (choice === editOne) {
 		const selected = await ui.select("Choose a Claude SDK setting", labels);
@@ -107,7 +115,7 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 				? await ui
 						.select("debugLogging", ["On", "Off"])
 						.then((choice) => (choice === undefined ? undefined : String(choice === "On")))
-				: await ui.input(`Set ${key} (blank uses the default)`, String(settings[key] ?? ""));
+				: await ui.input(`${settingPrompt(key)} (blank uses the default)`, String(settings[key] ?? ""));
 		if (value === undefined) return;
 		applyAnswer(patch, key, value);
 	} else return;
