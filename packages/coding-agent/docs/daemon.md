@@ -50,7 +50,8 @@ When `PRIME_AGENT_DIRENV` is unset or empty, the daemon takes the first executab
 6. `/run/current-system/sw/bin`
 7. `/usr/bin`
 
-The home and name come from the operating system account (`os.userInfo()`), not `HOME` or `USER`. If the account lookup fails, the daemon skips the two per-user folders.
+The per-user folders use the home and account name that the runtime's `os.userInfo()` reports. Node reads them from the operating system account. The Bun build of Prime Agent reads them from `HOME` and `USER`.
+The daemon skips any folder that is not an absolute path, such as one built from an empty or relative home. It skips `/etc/profiles/per-user/<account name>/bin` when the name is empty, is `.` or `..`, or contains a path separator. If the account lookup fails, the daemon skips both per-user folders.
 Trust the install folders and their link targets, as well as the environment that starts the daemon. Some of those folders are writable by your own account.
 A window, a restart from a session, or a replacement supervisor can pass on `PRIME_AGENT_DIRENV`. An allowed `.envrc` that sets it in a hooked shell can therefore choose the binary, including for other repositories restarted from that session.
 

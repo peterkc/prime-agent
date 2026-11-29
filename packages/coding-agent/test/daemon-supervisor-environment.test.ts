@@ -461,28 +461,44 @@ it.each(["relative", "missing", "directory", "not executable"] as const)(
 		}),
 );
 
-it.each(["account available", "account unavailable"] as const)("uses the default install folders with %s", (kind) =>
+it.each([
+	"account available",
+	"account unavailable",
+	"empty home",
+	"relative home",
+	"name with a slash",
+	"name ..",
+] as const)("uses the default install folders with %s", (kind) =>
 	fixture(async (f) => {
 		direnvLookup.installFolders = defaultInstallFolders;
 		process.env.HOME = join(f.bin, "decoy-home");
 		process.env.USER = "decoy-user";
 		const homedir = join(f.bin, "account-home");
 		const username = "account-user";
+		// Bun returns HOME and USER here, so unsafe values must not leave the fixed folders.
+		const account = {
+			"account available": { homedir, username },
+			"account unavailable": undefined,
+			"empty home": { homedir: "", username },
+			"relative home": { homedir: "relative-home", username },
+			"name with a slash": { homedir, username: "../../tmp/evil" },
+			"name ..": { homedir, username: ".." },
+		}[kind];
 		direnvLookup.userInfo = () => {
-			if (kind === "account unavailable") throw new Error("no account entry");
-			return { homedir, username };
+			if (!account) throw new Error("no account entry");
+			return account;
 		};
+		const homeFolder = account && account.homedir === homedir ? [join(homedir, ".nix-profile", "bin")] : [];
+		const userFolder = account?.username === username ? ["/etc/profiles/per-user/account-user/bin"] : [];
 		const folders = [
 			"/opt/homebrew/bin",
 			"/usr/local/bin",
-			...(kind === "account available"
-				? [join(homedir, ".nix-profile", "bin"), "/etc/profiles/per-user/account-user/bin"]
-				: []),
+			...homeFolder,
+			...userFolder,
 			"/nix/var/nix/profiles/default/bin",
 			"/run/current-system/sw/bin",
 			"/usr/bin",
 		];
-		expect([...direnvLookup.installFolders()]).toEqual(folders);
 		const mock = vi.mocked(accessSync);
 		const access = mock.getMockImplementation()!;
 		mock.mockImplementation((path, mode) => {

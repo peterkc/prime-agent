@@ -35,11 +35,17 @@ function direnvInstallFolders(): string[] {
 	const folders = ["/opt/homebrew/bin", "/usr/local/bin"];
 	try {
 		const { homedir, username } = direnvLookup.userInfo();
-		folders.push(join(homedir, ".nix-profile", "bin"), join("/etc/profiles/per-user", username, "bin"));
+		folders.push(join(homedir, ".nix-profile", "bin"));
+		if (isPlainName(username)) folders.push(join("/etc/profiles/per-user", username, "bin"));
 	} catch {
 		// No account entry: skip only the per-user folders.
 	}
 	return [...folders, "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin", "/usr/bin"];
+}
+
+// Bun reads the account from HOME and USER, so the name may hold a path.
+function isPlainName(name: string): boolean {
+	return name !== "" && name !== "." && name !== ".." && !/[/\\]/.test(name);
 }
 
 function isExecutableFile(path: string): boolean {
@@ -59,6 +65,7 @@ function findDirenv(env: NodeJS.ProcessEnv): string | Failure {
 			: { reason: "PRIME_AGENT_DIRENV invalid" };
 	}
 	for (const folder of direnvLookup.installFolders()) {
+		if (!isAbsolute(folder)) continue;
 		const path = join(folder, "direnv");
 		if (isExecutableFile(path)) return path;
 	}
