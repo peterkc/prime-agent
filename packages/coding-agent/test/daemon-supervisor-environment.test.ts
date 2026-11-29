@@ -78,6 +78,8 @@ interface Fixture {
 		socketLease: DaemonSocketPathLease;
 		listen(): Promise<void>;
 		cleanupSupervisorResources(): Promise<void>;
+		shutdown(exitCode: number, stopWorkers: boolean): Promise<never>;
+		workers: Map<string, { descriptor: { pid: number; lifecycle: string }; launchEnv: NodeJS.ProcessEnv }>;
 	};
 	spawn: MockInstance<typeof childProcesses.spawnHidden>;
 	calls(): Array<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string; pid: number; pgid: number }>;
@@ -191,13 +193,16 @@ async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "s
 			},
 		});
 	} finally {
-		vi.useRealTimers();
-		await supervisor?.cleanupSupervisorResources();
-		vi.restoreAllMocks();
-		process.chdir(cwd);
-		process.env = previous;
-		Object.assign(direnvLookup, previousLookup);
-		rmSync(temp, { recursive: true, force: true });
+		try {
+			await supervisor?.cleanupSupervisorResources();
+		} finally {
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+			process.chdir(cwd);
+			process.env = previous;
+			Object.assign(direnvLookup, previousLookup);
+			rmSync(temp, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -666,4 +671,227 @@ it.each(["timeout", "lease", "timeout after exit", "lease after exit", ...signal
 			child.stdout.emit("data", Buffer.from('{"FIXTURE_REPO":"late"}'));
 			expect(process.env.FIXTURE_REPO).toBe("window");
 		}),
+);
+
+const WATCH_PERIOD = 15_000;
+const WATCH_CHILD_PID = 1_000_000_000;
+
+function watchClock() {
+	vi.useFakeTimers({
+		toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"],
+	});
+	return { intervals: vi.spyOn(globalThis, "setInterval"), clears: vi.spyOn(globalThis, "clearInterval") };
+}
+
+async function startWatch(f: Fixture) {
+	const clock = watchClock();
+	await f.start();
+	const startupIntervals = clock.intervals.mock.calls.length;
+	await vi.advanceTimersByTimeAsync(0);
+	const watch = clock.intervals.mock.results.slice(startupIntervals);
+	expect(watch).toHaveLength(1);
+	expect(clock.intervals.mock.calls[startupIntervals]?.[1]).toBe(WATCH_PERIOD);
+	return { clears: clock.clears, timer: watch[0].value };
+}
+
+// Keep the real load/parser/cancel path, but deliver pipe output without waiting on a child clock.
+function mockWatchCommands(f: Fixture, gates: Partial<Record<"status" | "export", Promise<void>>> = {}) {
+	const spawn = f.spawn.getMockImplementation()!;
+	f.spawn.mockClear();
+	f.spawn.mockImplementation((cmd, args, opts) => {
+		const stage = args[0];
+		if (stage !== "status" && stage !== "export") return spawn(cmd, args, opts);
+		const child = Object.assign(new ChildProcess(), {
+			pid: WATCH_CHILD_PID,
+			stdout: new PassThrough(),
+			stderr: null,
+		});
+		function finish() {
+			child.stdout.emit("data", readFileSync(join(f.root, stage)));
+			child.emit("close", existsSync(join(f.root, `${stage}-fails`)) ? 1 : 0);
+		}
+		const gate = gates[stage];
+		if (gate) void gate.then(finish);
+		else queueMicrotask(finish);
+		return child;
+	});
+	return () => f.spawn.mock.calls.map(([, args]) => args[0]);
+}
+
+it("applies a changed export only to new workers", () =>
+	fixture(async (f) => {
+		await startWatch(f);
+		const residentEnv = await f.create();
+		const resident = { descriptor: { pid: WATCH_CHILD_PID - 1, lifecycle: "ready" }, launchEnv: residentEnv };
+		f.internals.workers.set("resident", resident);
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		const calls = mockWatchCommands(f);
+		writeFileSync(
+			join(f.root, "export"),
+			JSON.stringify({ FIXTURE_REPO: "2", FIXTURE_ONLY_REPO: null, HOME: "decoy-home" }),
+		);
+		const home = process.env.HOME;
+		try {
+			await vi.advanceTimersByTimeAsync(WATCH_PERIOD - 1);
+			expect(calls()).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(calls()).toEqual(["status", "export"]);
+			const inputs = f.spawn.mock.calls.map(([, , opts]) => opts?.env);
+			expect(inputs[0]).toMatchObject({ FIXTURE_REPO: "1", ...tracked });
+			expect(inputs[1]).toEqual(inputs[0]);
+			expect(f.spawn.mock.calls.map(([command]) => command)).toEqual([f.candidates[0], f.candidates[0]]);
+			expect(f.candidates).toHaveLength(1);
+			expect(f.internals.workers.get("resident")).toBe(resident);
+			expect(resident.descriptor.lifecycle).toBe("ready");
+			expect(residentEnv.FIXTURE_REPO).toBe("1");
+			expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+			const newEnv = await f.create();
+			expect(newEnv).toMatchObject({ FIXTURE_REPO: "2", HOME: home });
+			expect(newEnv.FIXTURE_ONLY_REPO).toBeUndefined();
+			expect(f.log()).toContain('changed=["FIXTURE_REPO","FIXTURE_ONLY_REPO"] ignored=["HOME"]');
+		} finally {
+			f.internals.workers.delete("resident");
+		}
+	}));
+
+it("does not change the environment on an empty watch export", () =>
+	fixture(async (f) => {
+		await startWatch(f);
+		const calls = mockWatchCommands(f);
+		writeFileSync(join(f.root, "export"), "");
+		const before = { ...process.env };
+		const log = f.log();
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "export"]);
+		expect(process.env).toEqual(before);
+		expect(f.log()).toBe(log);
+	}));
+
+it("deduplicates a refused watch status until it is allowed again", () =>
+	fixture(async (f) => {
+		await startWatch(f);
+		const calls = mockWatchCommands(f);
+		const path = join(f.root, "status");
+		const allowed = readFileSync(path);
+		const ancestor = JSON.stringify({ state: { foundRC: { path: join(dirname(f.root), ".envrc"), allowed: 0 } } });
+		writeFileSync(path, ancestor);
+		writeFileSync(join(f.root, "export"), '{"FIXTURE_REPO":"2"}');
+		await vi.advanceTimersByTimeAsync(2 * WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "status"]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		expect(f.log().match(/status names another file/g)).toHaveLength(1);
+		writeFileSync(path, allowed);
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD);
+		expect(process.env.FIXTURE_REPO).toBe("2");
+		writeFileSync(path, ancestor);
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "status", "status", "export", "status"]);
+		expect(f.log().match(/status names another file/g)).toHaveLength(2);
+	}));
+
+it("skips a tick while an environment check is in flight", () =>
+	fixture(async (f) => {
+		await startWatch(f);
+		const status = createDeferred();
+		const exported = createDeferred();
+		const calls = mockWatchCommands(f, { status: status.promise, export: exported.promise });
+		writeFileSync(join(f.root, "export"), '{"FIXTURE_REPO":"2"}');
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD + 9_000);
+		expect(calls()).toEqual(["status"]);
+		status.resolve();
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD - 9_000);
+		expect(calls()).toEqual(["status", "export"]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		exported.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(process.env.FIXTURE_REPO).toBe("2");
+	}));
+
+it.each([
+	["failed export", "export: unsuccessful exit"],
+	["timed-out export", "export: timed out"],
+	["pending approval", "direnv pending approval"],
+] as const)("keeps the last good environment and stops watching after %s", (kind, reason) =>
+	fixture(async (f) => {
+		writeFileSync(join(f.root, "export"), '{"FIXTURE_REPO":"2"}');
+		const { clears, timer } = await startWatch(f);
+		const exported = createDeferred();
+		const timeout = kind === "timed-out export";
+		const calls = mockWatchCommands(f, timeout ? { export: exported.promise } : {});
+		vi.spyOn(process, "kill").mockReturnValue(true);
+		writeFileSync(
+			join(f.root, "export"),
+			JSON.stringify({ FIXTURE_REPO: "bad", ...(kind === "pending approval" && { DIRENV_REQUIRED: "needed" }) }),
+		);
+		if (kind === "failed export") writeFileSync(join(f.root, "export-fails"), "");
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "export"]);
+		if (timeout) {
+			await vi.advanceTimersByTimeAsync(10_000);
+			exported.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+		}
+		await vi.advanceTimersByTimeAsync(2 * WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "export"]);
+		expect(clears).toHaveBeenCalledWith(timer);
+		expect(f.log().split(reason)).toHaveLength(2);
+		expect(process.env.DIRENV_REQUIRED).toBeUndefined();
+		expect((await f.create()).FIXTURE_REPO).toBe("2");
+	}),
+);
+
+it.each([
+	["fallback", 0, 1, "DIRENV_DISABLE set"],
+	["pending start", 2, 1, "direnv pending approval"],
+	["failed start", 2, 0, "direnv loaded"],
+	["unknown root", 0, 1, "no known root"],
+] as const)("starts no environment timer after %s", (kind, initialCalls, initialIntervals, source) =>
+	fixture(
+		async (f) => {
+			const { intervals } = watchClock();
+			if (kind === "fallback") process.env.DIRENV_DISABLE = "1";
+			if (kind === "pending start") writeFileSync(join(f.root, "export"), '{"DIRENV_REQUIRED":"needed"}');
+			if (kind === "failed start") {
+				vi.spyOn(f.internals, "listen").mockRejectedValueOnce(new Error("test listen failure"));
+				await expect(f.start()).rejects.toThrow("test listen failure");
+			} else await f.start();
+			expect(f.log()).toContain(`Repository environment: ${source}`);
+			await vi.advanceTimersByTimeAsync(2 * WATCH_PERIOD);
+			expect(f.spawn).toHaveBeenCalledTimes(initialCalls);
+			expect(intervals).toHaveBeenCalledTimes(initialIntervals);
+		},
+		kind === "unknown root" ? "unknown" : "root",
+	),
+);
+
+it.each(["shutdown", "lease loss"] as const)("cancels an in-flight environment check on %s", (kind) =>
+	fixture(async (f) => {
+		const { clears, timer } = await startWatch(f);
+		const exported = createDeferred();
+		const calls = mockWatchCommands(f, { export: exported.promise });
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		writeFileSync(join(f.root, "export"), '{"FIXTURE_REPO":"late"}');
+		await vi.advanceTimersByTimeAsync(WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "export"]);
+		const log = f.log();
+		if (kind === "shutdown") {
+			vi.spyOn(process, "exit").mockImplementation(() => {
+				throw new Error("test exit");
+			});
+			await expect(f.internals.shutdown(0, false)).rejects.toThrow("test exit");
+		} else {
+			f.internals.socketLease.recordCompromise(new Error("test lease lost"));
+			await f.internals.cleanupSupervisorResources();
+		}
+		expect(clears).toHaveBeenCalledWith(timer);
+		expect(kill.mock.calls.filter(([pid]) => Math.abs(pid) === WATCH_CHILD_PID)).toEqual([
+			[-WATCH_CHILD_PID, "SIGINT"],
+			[-WATCH_CHILD_PID, "SIGKILL"],
+		]);
+		exported.resolve();
+		await vi.advanceTimersByTimeAsync(2 * WATCH_PERIOD);
+		expect(calls()).toEqual(["status", "export"]);
+		expect(process.env.FIXTURE_REPO).toBe("1");
+		expect(f.log().slice(log.length)).not.toContain("Repository environment");
+	}),
 );
