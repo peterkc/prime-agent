@@ -1,5 +1,5 @@
-import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../../config.js";
 import { spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 
@@ -18,11 +18,20 @@ const protectedNames = new Set([
 type Failure = { reason: string };
 type Changes = { changes: Map<string, string | null>; ignored: string[] };
 
-function findDirenv(env: NodeJS.ProcessEnv): string | undefined {
+function findDirenv(root: string, env: NodeJS.ProcessEnv): string | undefined {
+	let realRoot: string;
+	try {
+		realRoot = realpathSync(root);
+	} catch {
+		return undefined;
+	}
 	for (const dir of env.PATH?.split(delimiter) ?? []) {
 		if (!isAbsolute(dir)) continue;
-		const path = resolve(dir, process.platform === "win32" ? "direnv.exe" : "direnv");
 		try {
+			const realDir = realpathSync(dir);
+			const rel = relative(realRoot, realDir);
+			if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) continue;
+			const path = join(realDir, process.platform === "win32" ? "direnv.exe" : "direnv");
 			accessSync(path, constants.X_OK);
 			if (statSync(path).isFile()) return path;
 		} catch {
@@ -114,7 +123,7 @@ export function loadDaemonEnvironment(root: string, env: NodeJS.ProcessEnv) {
 		if (/^(1|true)$/i.test(env.DIRENV_DISABLE ?? "")) return { reason: "DIRENV_DISABLE set" };
 		const file = join(root, ".envrc");
 		if (!existsSync(file)) return { reason: "no .envrc in root" };
-		const command = findDirenv(env);
+		const command = findDirenv(root, env);
 		if (!command) return { reason: "direnv not found" };
 		active = runDirenv(command, ["status", "--json"], root, env);
 		const status = await active.result;

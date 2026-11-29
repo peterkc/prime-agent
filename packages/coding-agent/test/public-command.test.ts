@@ -480,7 +480,7 @@ describe("public command routing", () => {
 		expect(formatTopLevelHelp()).toContain("restart");
 		expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining("restart [<daemon>...] [--force] [--json]"));
 		expect(mocks.restartCalls).toEqual([]);
-		const details = /socket path.*socket file name.*short name.*caller.s environment.*pa restart/;
+		const details = /socket path.*socket file name.*short name.*restart\.jsonl.*stops at the first daemon that fails/;
 		expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(details));
 	});
 

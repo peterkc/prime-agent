@@ -8402,7 +8402,6 @@ export class DaemonSupervisor {
 		forceWorkers = false,
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
-		this.cancelEnvironmentLoad?.();
 		if (this.shuttingDown) {
 			process.exit(exitCode);
 		}

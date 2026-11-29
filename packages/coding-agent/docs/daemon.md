@@ -34,7 +34,8 @@ It checks its own folder first. If that folder is not the root, it finds the Git
 A daemon started from a subfolder therefore still finds its root.
 `prime-agent restart` runs each restart in the daemon's saved folder. Without a saved folder, it uses the root the live daemon reports when that folder exists, and otherwise the caller's folder.
 
-The daemon searches only absolute entries on its `PATH` for direnv.
+The daemon searches for direnv only in absolute `PATH` entries that resolve outside the repository root.
+The load requires direnv 2.33.0 or later for `status --json`.
 Both commands run in the root with `PWD` set to the root:
 
 1. `direnv status --json` must report `<root>/.envrc` as the found file, with an allowed state.
@@ -45,7 +46,7 @@ Both commands run in the root with `PWD` set to the root:
 The daemon applies the result to its own environment. A null value unsets the name.
 Each command has a 10-second limit and a 1 MiB limit on standard output. The daemon discards direnv's error output.
 On macOS and Linux each command runs in its own process group.
-The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running.
+The load waits for direnv to exit, not for processes that `.envrc` leaves running. Those processes keep running with direnv 2.38.1 or later. Older versions can wait for them until the export times out.
 If a limit is reached, the daemon stops, or the socket lease is lost before direnv exits, the group gets SIGINT and then SIGKILL. Late output is ignored.
 On Windows only the direnv process is signalled.
 
@@ -69,6 +70,7 @@ Repository environment: <result> (<time>ms); changed=[...] ignored=[...]
 ```
 
 `changed` and `ignored` list names only. On success, `<result>` is `direnv loaded`, or `direnv pending approval` when `DIRENV_REQUIRED` is still set.
+direnv 2.38.1 added `require_allowed`, which can leave `DIRENV_REQUIRED` set.
 In every other case the daemon applies nothing, starts normally, and logs one of these results:
 
 | Result | Meaning |
@@ -76,11 +78,11 @@ In every other case the daemon applies nothing, starts normally, and logs one of
 | `no known root` | The supervisor could not confirm its repository root. |
 | `DIRENV_DISABLE set` | `DIRENV_DISABLE` is `1` or `true`. |
 | `no .envrc in root` | The root itself has no `.envrc`. A file in a parent folder does not count. |
-| `direnv not found` | No `direnv` executable was found in an absolute `PATH` entry. |
+| `direnv not found` | No `direnv` executable was found in an absolute `PATH` entry outside the repository root. |
 | `status names another file` | direnv found a file other than `<root>/.envrc`. |
 | `file not allowed` | The `.envrc` is not allowed, or it is denied. Run `direnv allow` in the root, then restart the daemon. |
 | `invalid status`, `invalid export` | The command's output does not have the expected form. |
-| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out`, `output limit exceeded` or `invalid JSON`. `invalid JSON` means the command exited successfully but did not return JSON, including empty status output. Nothing from a failed run is used. |
+| `status: <reason>`, `export: <reason>` | The command failed: `could not run command`, `unsuccessful exit`, `timed out`, `output limit exceeded` or `invalid JSON`. `invalid JSON` means the command exited successfully but did not return JSON, including empty status output. For `status: invalid JSON`, direnv may be too old. Nothing from a failed run is used. |
 | `cancelled` | A stop signal arrived, or the socket lease was lost, during the load. |
 
 A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
@@ -678,7 +680,7 @@ The `code` of a `target-result` is one of:
 - `skipped`: the daemon was not running.
 - `restore-failed`: the restart completed, but some sessions failed to restore.
 - `coordinator-failed`: the restart failed.
-- `launch-error`: the restart could not be launched.
+- `launch-error`: the coordinator failed or stopped reporting before a final status. The daemon may already be stopped. Read the status file.
 
 The `outcome` of a `run-end` is one of:
 

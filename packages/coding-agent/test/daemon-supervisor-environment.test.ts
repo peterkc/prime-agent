@@ -55,6 +55,7 @@ process.stdout.write(fs.readFileSync(args[0]));
 process.exitCode = fs.existsSync(args[0] + "-fails") ? 1 : 0;
 `;
 interface Fixture {
+	bin: string;
 	root: string;
 	socket: string;
 	log(): string;
@@ -72,12 +73,14 @@ interface Fixture {
 async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "subfolder" | "unknown" = "root") {
 	const previous = process.env;
 	const cwd = process.cwd();
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "pa-env-")));
+	const temp = realpathSync(mkdtempSync(join(tmpdir(), "pa-env-")));
+	const root = join(temp, "repo");
 	let supervisor: Fixture["internals"] | undefined;
 	try {
 		process.env = { ...previous };
 		for (const name of Object.keys(process.env)) if (name.startsWith("DIRENV_")) delete process.env[name];
-		const bin = join(root, "bin");
+		mkdirSync(root);
+		const bin = join(temp, "bin");
 		mkdirSync(bin);
 		const executable = join(bin, direnvName);
 		writeFileSync(executable, `#!${process.execPath}\n${fake}`, { mode: 0o755 });
@@ -131,6 +134,7 @@ async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "s
 			throw new Error("unexpected child launch");
 		});
 		await run({
+			bin,
 			root,
 			socket,
 			log: () => readFileSync(logPath, "utf8"),
@@ -164,7 +168,7 @@ async function fixture(run: (f: Fixture) => Promise<void>, location: "root" | "s
 		vi.restoreAllMocks();
 		process.chdir(cwd);
 		process.env = previous;
-		rmSync(root, { recursive: true, force: true });
+		rmSync(temp, { recursive: true, force: true });
 	}
 }
 
@@ -369,10 +373,11 @@ it.each(["no absolute match", "absolute match after relative entries"])(
 	"searches only absolute PATH entries (%s)",
 	(match) =>
 		fixture(async (f) => {
-			const executable = join(f.root, "bin", direnvName);
+			const executable = join(f.bin, direnvName);
+			symlinkSync(f.bin, join(f.root, "bin"), "junction");
 			copyFileSync(executable, join(f.root, direnvName));
 			const entries = ["", ".", "bin"];
-			if (match === "absolute match after relative entries") entries.push(join(f.root, "bin"));
+			if (match === "absolute match after relative entries") entries.push(f.bin);
 			// The fake direnv uses ps to inspect its process group.
 			process.env.PATH = [
 				...entries,
@@ -391,6 +396,27 @@ it.each(["no absolute match", "absolute match after relative entries"])(
 				expect(process.env.FIXTURE_REPO).toBe("1");
 			}
 		}),
+);
+
+it.each(["outside match", "repository entries only"])("rejects repository PATH entries (%s)", (match) =>
+	fixture(async (f) => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const repoBin = join(f.root, "bin");
+		mkdirSync(repoBin);
+		const executable = join(f.bin, direnvName);
+		copyFileSync(executable, join(repoBin, direnvName));
+		const alias = join(f.bin, "linked-bin");
+		symlinkSync(repoBin, alias, "junction");
+		process.env.PATH = [repoBin, alias, ...(match === "outside match" ? [process.env.PATH] : [])].join(delimiter);
+		await f.start();
+		if (match === "outside match") {
+			expect(f.spawn.mock.calls.map(([command]) => command)).toEqual([executable, executable]);
+			expect(process.env.FIXTURE_REPO).toBe("1");
+		} else {
+			expect(f.spawn).not.toHaveBeenCalled();
+			expect(f.log()).toContain("Repository environment: direnv not found");
+		}
+	}),
 );
 
 it("sets PWD for both direnv commands without changing the symlinked launch PWD", () =>
