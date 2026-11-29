@@ -153,6 +153,23 @@ Prime Agent ships these built-in extensions:
   Set `idleTimeoutSeconds` in the same file to change how long Prime waits for
   SDK activity. The default is 300 seconds. Keepalives do not reset the timeout.
   Project settings do not override this file. Displayed cost uses catalog rates.
+
+  Run `/claude-sdk` to check the default profile's login state, edit settings,
+  and see the limits that Claude Code reported. The Limits view does not fetch
+  quota data. Settings shows the installed Claude Code version and the version
+  the SDK targets. Choose **Edit one setting** if your client cannot show the form.
+  Changes apply on the next query. If Prime registered the provider as unavailable,
+  run `/reload` after correcting the settings.
+
+  - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
+    default is unlimited.
+  - `transcriptRetentionDays` sets Claude Code's transcript cleanup period. Prime
+    does not delete Claude transcripts.
+  - `maxBudgetUsd` sets a per-query limit in USD. `fallbackModel` lets Claude Code
+    use a different model if needed. Both are off unless set.
+  - `debugLogging` is off by default. When on, Claude Code writes debug output
+    to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
+
   Claude Code writes transcripts under `~/.claude/projects`, or under
   `$CLAUDE_CONFIG_DIR/projects` when that variable is set, even if you start
   Prime with `--no-session`. Each resumed turn forks the Claude session

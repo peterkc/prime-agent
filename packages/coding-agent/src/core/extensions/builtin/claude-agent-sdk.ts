@@ -27,13 +27,20 @@
  * SOFTWARE.
  */
 import { createHash } from "node:crypto";
-import { accessSync, constants, statSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { delimiter, resolve } from "node:path";
-import type { Options, SDKMessage, SDKUserMessage, query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
+import { join, resolve } from "node:path";
+import type {
+	Options,
+	SDKMessage,
+	SDKRateLimitInfo,
+	SDKUserMessage,
+	query as sdkQuery,
+} from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
+	appendAssistantMessageDiagnostic,
 	type Context,
 	calculateCost,
 	classifyStreamFailure,
@@ -50,14 +57,22 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import type { ExtensionFactory } from "../types.js";
+import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
 import { readClaudeSettings } from "./claude-agent-sdk-config.js";
+import {
+	claudeChildEnv,
+	claudeQueryLimit,
+	recordClaudeLimit,
+	resolveClaudeExecutable,
+} from "./claude-agent-sdk-ops.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 import { aliasPrimeTools, primeMcpPrefix, repairToolInput } from "./claude-agent-sdk-tool-input.js";
 
-type Query = (args: {
-	options: Options;
-	prompt: AsyncIterable<SDKUserMessage>;
-}) => AsyncIterable<SDKMessage> & { initializationResult(): Promise<{ claude_code_version?: string }>; close?(): void };
+type Query = (args: { options: Options; prompt: AsyncIterable<SDKUserMessage> }) => AsyncIterable<SDKMessage> & {
+	initializationResult(): Promise<{ claude_code_version?: string }>;
+	close?(): void;
+	return?(): Promise<IteratorResult<SDKMessage, void>>;
+};
 const defaultQuery: Query = (args) => {
 	// FR-1: load only on the first turn; Bun's bundler needs a literal require.
 	const sdk: { query: typeof sdkQuery } =
@@ -66,7 +81,18 @@ const defaultQuery: Query = (args) => {
 			: createRequire(import.meta.url)("@anthropic-ai/claude-agent-sdk");
 	return sdk.query(args);
 };
-const sessions = new Map<string, { provider: ClaudeSdkProvider; running: Set<AbortController> }>();
+interface SessionWork {
+	readonly running: Set<AbortController>;
+	notify?: (text: string) => void;
+}
+const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkProvider }>();
+
+const modelVersionRefusal =
+	/^Claude Code \d+\.\d+\.\d+ does not support this model; version \d+\.\d+\.\d+ or newer is required\. Run ['"]claude update['"]/;
+
+function resultError(text: string): Error {
+	return modelVersionRefusal.test(text) ? new StreamFailureError(text, { kind: "invalid_request" }) : Error(text);
+}
 
 function closeSession(id: string) {
 	const entry = sessions.get(id);
@@ -79,50 +105,13 @@ registerSessionResourceCleanup((id) => {
 	else for (const key of sessions.keys()) closeSession(key);
 });
 
-function childEnv(maxTokens: number) {
-	const env: Record<string, string | undefined> = {
-		DISABLE_AUTO_COMPACT: "1",
-		CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: "1",
-		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-		DISABLE_TELEMETRY: "1",
-		DISABLE_ERROR_REPORTING: "1",
-		DISABLE_FEEDBACK_COMMAND: "1",
-		CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
-		DISABLE_AUTOUPDATER: "1",
-		CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
-		CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
-		ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-		CLAUDE_CODE_MAX_RETRIES: "0",
-		CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens),
-	};
-	for (const key of Object.keys(process.env))
-		if (
-			/^(?:PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TERM|LANG|LC_.*|TZ|HTTPS?_PROXY|NO_PROXY|https?_proxy|no_proxy|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|CLAUDE_CONFIG_DIR)$/.test(
-				key,
-			)
-		)
-			env[key] = process.env[key];
-	return env;
+function budgetError(maxBudgetUsd: number | undefined): StreamFailureError {
+	return new StreamFailureError(
+		`Claude stopped at the query budget${maxBudgetUsd === undefined ? "" : ` ($${maxBudgetUsd})`}.`,
+		{ kind: "permission" },
+	);
 }
-function executable(configured?: string) {
-	const candidates = configured
-		? [configured]
-		: (process.env.PATH ?? "")
-				.split(delimiter)
-				.filter(Boolean)
-				.map((p) => resolve(p, "claude"));
-	for (const path of candidates) {
-		try {
-			accessSync(path, constants.X_OK);
-			if (statSync(path).isFile()) return path;
-		} catch {
-			/* Try the next PATH entry. */
-		}
-	}
-	throw new StreamFailureError("Cannot find the claude executable. Check PATH or the claudePath setting.", {
-		kind: "invalid_request",
-	});
-}
+
 function primeServer(tools: ReturnType<typeof aliasPrimeTools>) {
 	const server = new McpServer({ name: "prime", version: "1" }, { capabilities: { tools: {} } });
 	server.server.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -230,11 +219,14 @@ export class ClaudeSdkProvider {
 		try {
 			const settings = readClaudeSettings(this.agentDir);
 			if (!settings.enabled) return;
-			executable(settings.claudePath);
+			resolveClaudeExecutable(settings.claudePath);
 		} catch (error) {
 			missingAuthMessage = error instanceof Error ? error.message : String(error);
 		}
-		const owner = { provider: this, running: new Set<AbortController>() };
+		const owner: SessionWork & { readonly provider: ClaudeSdkProvider } = {
+			provider: this,
+			running: new Set<AbortController>(),
+		};
 		let ownerId: string | undefined;
 		pi.registerProvider("claude-sdk", {
 			api: "claude-agent-sdk",
@@ -246,10 +238,12 @@ export class ClaudeSdkProvider {
 			streamSimple: (model, context, options) => {
 				const id = options?.sessionId;
 				const session = (id ? sessions.get(id) : undefined) ?? owner;
-				return session.provider.streamSimple(model, context, options, session.running);
+				return session.provider.streamSimple(model, context, options, session);
 			},
 		});
+		registerClaudeSdkCommand(pi, this.agentDir, !!missingAuthMessage);
 		pi.on("session_start", (_event, ctx) => {
+			owner.notify = (text) => ctx.ui.notify(text, "warning");
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});
@@ -263,10 +257,10 @@ export class ClaudeSdkProvider {
 		model: Model<string>,
 		context: Context,
 		options?: SimpleStreamOptions,
-		running?: Set<AbortController>,
+		session?: SessionWork,
 	): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
-		void this.run(stream, model, context, options, running);
+		void this.run(stream, model, context, options, session);
 		return stream;
 	};
 	private async run(
@@ -274,7 +268,7 @@ export class ClaudeSdkProvider {
 		model: Model<string>,
 		context: Context,
 		options?: SimpleStreamOptions,
-		running?: Set<AbortController>,
+		session?: SessionWork,
 	) {
 		const msg: AssistantMessage = {
 			role: "assistant",
@@ -305,10 +299,11 @@ export class ClaudeSdkProvider {
 			hold = undefined;
 			releaseHold = undefined;
 		};
-		running?.add(ctrl);
+		session?.running.add(ctrl);
 		options?.signal?.addEventListener("abort", abort, { once: true });
 		ctrl.signal.addEventListener("abort", release, { once: true });
 		let server: McpServer | undefined;
+		let releaseSlot: (() => void) | undefined;
 		try {
 			if (options?.signal?.aborted) ctrl.abort();
 			ctrl.signal.throwIfAborted();
@@ -320,10 +315,25 @@ export class ClaudeSdkProvider {
 						kind: "invalid_request",
 					},
 				);
-			const path = executable(settings.claudePath);
+			const path = resolveClaudeExecutable(settings.claudePath);
+			const slot = claudeQueryLimit.acquire(settings.maxConcurrentQueries, ctrl.signal);
+			releaseSlot = typeof slot === "function" ? slot : await slot;
+			const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
+			if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 			const tools = aliasPrimeTools(context.tools ?? []);
 			const maxTokens = options?.maxTokens ?? model.maxTokens;
 			const capped = (message: string) => /Claude's response exceeded the \d+ output token maximum\./.test(message);
+			const recordLimit = (info: SDKRateLimitInfo) => {
+				try {
+					recordClaudeLimit(this.agentDir, "default", info, session?.notify);
+				} catch (error) {
+					appendAssistantMessageDiagnostic(msg, {
+						type: "claude_sdk_limits_error",
+						error: { message: formatStreamFailureMessage(error) },
+						timestamp: Date.now(),
+					});
+				}
+			};
 			let point = resumePoint(model, context);
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
@@ -346,11 +356,19 @@ export class ClaudeSdkProvider {
 					tools: [],
 					settingSources: [],
 					strictMcpConfig: true,
-					settings: { disableClaudeAiConnectors: true },
+					settings: {
+						disableClaudeAiConnectors: true,
+						...(settings.transcriptRetentionDays === undefined
+							? {}
+							: { cleanupPeriodDays: settings.transcriptRetentionDays }),
+					},
+					...(settings.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: settings.maxBudgetUsd }),
+					...(settings.fallbackModel === undefined ? {} : { fallbackModel: settings.fallbackModel }),
+					...(debugFile ? { debug: true, debugFile } : {}),
 					verbatimPrompts: true,
 					maxTurns: 1,
 					includePartialMessages: true,
-					env: childEnv(maxTokens),
+					env: claudeChildEnv(maxTokens),
 					abortController: attempt,
 					mcpServers: { prime: { type: "sdk", name: "prime", instance: server } },
 					hooks: {
@@ -415,9 +433,12 @@ export class ClaudeSdkProvider {
 						// An idle timeout aborted the attempt; there is no startup result to read.
 						if (attempt.signal.aborted) throw error;
 						// The CLI can emit a startup failure result before the SDK rejects its control response.
-						for await (const m of query) {
-							if (m.type === "result" && m.subtype !== "success" && m.errors.length)
-								throw Error(m.errors.join("; "));
+						for await (const m of guardClaudeStream(query, settings.idleTimeoutSeconds, abortIdleAttempt)) {
+							if (m.type === "rate_limit_event") recordLimit(m.rate_limit_info);
+							if (m.type === "result" && m.subtype !== "success") {
+								if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
+								if (m.errors.length) throw resultError(m.errors.join("; "));
+							}
 						}
 						throw error;
 					}
@@ -463,19 +484,39 @@ export class ClaudeSdkProvider {
 								error === "authentication_failed"
 									? "Claude is not logged in. Run claude auth login."
 									: text || formatStreamFailureMessage(Error(error)),
-								{ kind, providerErrorType: error },
+								{ kind: modelVersionRefusal.test(text) ? "invalid_request" : kind, providerErrorType: error },
 							);
 						}
 						if (m.type === "assistant" && !m.parent_tool_use_id) {
 							sessionId = m.session_id;
 							assistantUuid = m.uuid;
+							const answered = m.message?.model;
+							if (
+								settings.fallbackModel &&
+								answered &&
+								answered !== model.id &&
+								!msg.diagnostics?.some(
+									(entry) => entry.type === "claude_sdk_fallback_model" && entry.details?.model === answered,
+								)
+							) {
+								appendAssistantMessageDiagnostic(msg, {
+									type: "claude_sdk_fallback_model",
+									details: { model: answered },
+									timestamp: Date.now(),
+								});
+							}
+						}
+						if (m.type === "rate_limit_event") {
+							recordLimit(m.rate_limit_info);
+							continue;
 						}
 						if (m.type === "result") {
 							release();
+							if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
 							if (m.subtype === "error_max_turns" && captured.size) {
 								limitAfterTools = true;
 							} else if (m.subtype !== "success" || m.is_error) {
-								throw Error(m.subtype === "success" ? m.result : m.errors.join("; ") || m.subtype);
+								throw resultError(m.subtype === "success" ? m.result : m.errors.join("; ") || m.subtype);
 							} else if (m.stop_reason === "max_tokens") {
 								msg.stopReason = "length";
 							}
@@ -555,7 +596,6 @@ export class ClaudeSdkProvider {
 					}
 				} catch (error) {
 					allowPrompt(false);
-					query?.close?.();
 					const message = error instanceof Error ? error.message : String(error);
 					if (attempt.signal.aborted) throw error;
 					if (capped(message)) {
@@ -577,6 +617,9 @@ export class ClaudeSdkProvider {
 					} else if (!limitAfterTools) throw error;
 				} finally {
 					ctrl.signal.removeEventListener("abort", abortAttempt);
+					query?.close?.();
+					// The SDK iterator is separate from the Query. Join the Query's cleanup before releasing its permit.
+					await query?.return?.();
 				}
 				ctrl.signal.throwIfAborted();
 				if (!completed) throw Error("Claude query ended without a result");
@@ -606,16 +649,24 @@ export class ClaudeSdkProvider {
 			}
 		} catch (error) {
 			msg.stopReason = ctrl.signal.aborted ? "aborted" : "error";
-			msg.errorMessage = formatStreamFailureMessage(error);
-			recordStreamFailure(model, msg, error);
+			const failure =
+				error instanceof Error && !(error instanceof StreamFailureError) && modelVersionRefusal.test(error.message)
+					? resultError(error.message)
+					: error;
+			msg.errorMessage = formatStreamFailureMessage(failure);
+			recordStreamFailure(model, msg, failure);
 			stream.push({ type: "error", reason: msg.stopReason, error: msg });
 		} finally {
 			release();
-			running?.delete(ctrl);
+			session?.running.delete(ctrl);
 			options?.signal?.removeEventListener("abort", abort);
 			ctrl.signal.removeEventListener("abort", release);
 			stream.end();
-			await server?.close();
+			try {
+				await server?.close();
+			} finally {
+				releaseSlot?.();
+			}
 		}
 	}
 }

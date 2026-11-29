@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HookInput, Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -1308,4 +1308,271 @@ it.each(["long and colliding names"])("AC-23 aliases %s and replays the original
 			text: JSON.stringify({ type: "toolCall", id: `alias-${i}`, name, arguments: {} }),
 		})),
 	]);
+});
+
+it("AC-22 aborts an idle startup drain after initialization rejects", async () => {
+	vi.useFakeTimers();
+	const closed = vi.fn();
+	const started = createDeferred();
+	const query = vi.fn(({ options }: Args) => {
+		const iterator = {
+			next: () => {
+				started.resolve();
+				return new Promise<IteratorResult<unknown>>((resolve) => {
+					options.abortController?.signal.addEventListener("abort", () =>
+						resolve({ done: true, value: undefined }),
+					);
+				});
+			},
+			return: async () => ({ done: true as const, value: undefined }),
+		};
+		return { [Symbol.asyncIterator]: () => iterator, close: closed };
+	});
+	const f = fixture(query, async () => {
+		throw Error("initialization failed");
+	});
+	writeFileSync(
+		join(f.dir, "claude-sdk.json"),
+		JSON.stringify({ enabled: true, claudePath: f.path, idleTimeoutSeconds: 2 }),
+	);
+	const abort = new AbortController();
+	const response = f.provider.streamSimple(model, context, { signal: abort.signal }).result();
+	try {
+		await started.promise;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(query.mock.calls[0][0].options.abortController?.signal.aborted).toBe(true);
+		expect((await response).errorMessage).toMatch(/timed out after 2 seconds/);
+		expect(query).toHaveBeenCalledTimes(1);
+		expect(closed).toHaveBeenCalled();
+	} finally {
+		abort.abort();
+		await response;
+		vi.useRealTimers();
+	}
+});
+
+it("AC-22 checkpoints a completed text-only max_tokens result", async () => {
+	const f = fixture(async function* () {
+		yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "first part" } });
+		yield { type: "assistant", session_id: sourceSession, uuid: checkpointAt };
+		yield result("max_tokens");
+	});
+	const msg = await f.provider.streamSimple(model, context).result();
+	expect(msg).toMatchObject({ stopReason: "length", content: [{ type: "text", text: "first part" }] });
+	expect(msg.responseId).toMatch(`${sourceSession}.${checkpointAt}.`);
+});
+
+it("AC-26 passes cleanupPeriodDays only when configured and leaves transcripts alone", async () => {
+	const query = vi.fn(async function* (_args: Args) {
+		yield* textTurn("end_turn");
+	});
+	const f = fixture(query);
+	const marker = join(f.dir, "old-transcript.jsonl");
+	writeFileSync(marker, "keep me");
+	for (const transcriptRetentionDays of [14, undefined]) {
+		writeFileSync(
+			join(f.dir, "claude-sdk.json"),
+			JSON.stringify({ enabled: true, claudePath: f.path, transcriptRetentionDays }),
+		);
+		await f.provider.streamSimple(model, context).result();
+	}
+	expect(query.mock.calls[0][0].options.settings).toHaveProperty("cleanupPeriodDays", 14);
+	expect(query.mock.calls[1][0].options.settings).not.toHaveProperty("cleanupPeriodDays");
+	expect(readFileSync(marker, "utf8")).toBe("keep me");
+});
+
+it("AC-27 records the latest SDK limit event per window in the agent folder", async () => {
+	const f = fixture(async function* () {
+		for (const [rateLimitType, utilization] of [
+			["five_hour", 0.85],
+			["seven_day", 0.5],
+			["five_hour", 0.88],
+		]) {
+			yield {
+				type: "rate_limit_event",
+				rate_limit_info: { status: "allowed", rateLimitType, utilization, resetsAt: 2_000_000_000 },
+			};
+		}
+		yield* textTurn("end_turn");
+	});
+	await f.provider.streamSimple(model, context).result();
+	const windows: unknown = JSON.parse(readFileSync(join(f.dir, "claude-sdk", "limits", "default.json"), "utf8"));
+	expect(windows).toEqual({
+		five_hour: {
+			status: "allowed",
+			rateLimitType: "five_hour",
+			utilization: 0.88,
+			resetsAt: 2_000_000_000,
+			seenAt: expect.any(Number),
+		},
+		seven_day: {
+			status: "allowed",
+			rateLimitType: "seven_day",
+			utilization: 0.5,
+			resetsAt: 2_000_000_000,
+			seenAt: expect.any(Number),
+		},
+	});
+});
+
+it("AC-39 AC-53 passes the live budget to AgentSession and does not retry the budget error", async () => {
+	const query = vi.fn(async function* ({ options }: Args) {
+		if (options.maxBudgetUsd === undefined) yield* textTurn("end_turn");
+		else yield { type: "result", subtype: "error_max_budget_usd", is_error: true, errors: [] };
+	});
+	const f = fixture(query);
+	const h = await createHarness({
+		settings: {
+			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, provider: { waitForUsage: { enabled: true } } },
+		},
+		extensionFactories: [f.provider.extension],
+	});
+	try {
+		await h.session.bindExtensions({});
+		const selected = h.session.modelRegistry.getAll().find((m) => m.provider === "claude-sdk");
+		if (!selected) throw Error("no claude-sdk model");
+		await h.session.setModel(selected);
+		await h.session.prompt("without the budget");
+		expect(query.mock.calls[0][0].options).not.toHaveProperty("maxBudgetUsd");
+		writeFileSync(
+			join(f.dir, "claude-sdk.json"),
+			JSON.stringify({ enabled: true, claudePath: f.path, maxBudgetUsd: 0.5 }),
+		);
+		await h.session.prompt("with the budget");
+		const msg = h.session.agent.state.messages.at(-1);
+		if (msg?.role !== "assistant") throw Error("missing assistant message");
+		expect(query.mock.calls[1][0].options.maxBudgetUsd).toBe(0.5);
+		expect(msg.errorMessage).toMatch(/budget.*0\.5/i);
+		expect(providerStreamFailureDetails(msg)?.kind).toBe("permission");
+		expect(query).toHaveBeenCalledTimes(2);
+		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+	} finally {
+		h.cleanup();
+	}
+});
+
+it("AC-40 passes the configured fallback and diagnoses only the model that answered", async () => {
+	let answering = "fixture";
+	const query = vi.fn(async function* (_args: Args) {
+		yield { type: "assistant", parent_tool_use_id: "subquery", message: { model: "internal" } };
+		yield { type: "assistant", parent_tool_use_id: null, message: { model: answering } };
+		yield* textTurn("end_turn");
+		yield { ...result(), modelUsage: { [model.id]: usage, alternative: usage } };
+	});
+	const f = fixture(query);
+	const file = join(f.dir, "claude-sdk.json");
+	writeFileSync(file, JSON.stringify({ enabled: true, claudePath: f.path, fallbackModel: "alternative" }));
+	const mixed = await f.provider.streamSimple(model, context).result();
+	expect(query.mock.calls[0][0].options).toHaveProperty("fallbackModel", "alternative");
+	expect(mixed.diagnostics).toBeUndefined();
+	answering = "alternative";
+	const fallback = await f.provider.streamSimple(model, context).result();
+	expect(fallback.diagnostics).toContainEqual(
+		expect.objectContaining({ type: "claude_sdk_fallback_model", details: { model: answering } }),
+	);
+	writeFileSync(file, JSON.stringify({ enabled: true, claudePath: f.path }));
+	const off = await f.provider.streamSimple(model, context).result();
+	expect(query.mock.calls[2][0].options).not.toHaveProperty("fallbackModel");
+	expect(off.diagnostics).toBeUndefined();
+});
+
+it("AC-41 routes opt-in debug output to the log without passing dropped env values", async () => {
+	vi.stubEnv("ANTHROPIC_API_KEY", "fixture-secret-not-for-child");
+	const query = vi.fn(async function* ({ options }: Args) {
+		if (options.debugFile) writeFileSync(options.debugFile, `debug output\n${options.env?.ANTHROPIC_API_KEY ?? ""}`);
+		yield* textTurn("end_turn");
+	});
+	const f = fixture(query);
+	const log = join(f.dir, "claude-sdk", "debug.log");
+	await f.provider.streamSimple(model, context).result();
+	expect(query.mock.calls[0][0].options).not.toHaveProperty("debugFile");
+	expect(existsSync(log)).toBe(false);
+	writeFileSync(
+		join(f.dir, "claude-sdk.json"),
+		JSON.stringify({ enabled: true, claudePath: f.path, debugLogging: true }),
+	);
+	const msg = await f.provider.streamSimple(model, context).result();
+	const options = query.mock.calls[1][0].options;
+	expect(options.debug).toBe(true);
+	expect(options.debugFile).toBe(log);
+	expect(readFileSync(log, "utf8")).toBe("debug output\n");
+	expect(msg.content).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining("debug output") }));
+});
+
+it("AC-50 preserves Claude's update refusal and marks it non-retryable", async () => {
+	const text =
+		"Claude Code 2.1.198 does not support this model; version 2.1.251 or newer is required. Run 'claude update'";
+	const query = vi.fn(async function* (_args: Args) {
+		yield { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } };
+		yield { type: "result", subtype: "error_during_execution", is_error: true, errors: [text] };
+	});
+	const f = fixture(query, async () => {
+		throw Error("initialization rejected");
+	});
+	const message = await f.provider.streamSimple(model, context).result();
+	expect(message.errorMessage).toBe(text);
+	expect(providerStreamFailureDetails(message)?.kind).toBe("invalid_request");
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(JSON.parse(readFileSync(join(f.dir, "claude-sdk", "limits", "default.json"), "utf8"))).toMatchObject({
+		five_hour: { status: "rejected", seenAt: expect.any(Number) },
+	});
+});
+
+it("AC-52 holds the process-wide limit across sessions until the first query closes", async () => {
+	const closing = createDeferred();
+	const closed = createDeferred();
+	const paths: string[] = [];
+	const generate: Fake = ({ options }) => {
+		paths.push(String(options.pathToClaudeCodeExecutable));
+		const first = paths.length === 1;
+		return {
+			async *[Symbol.asyncIterator]() {
+				yield* textTurn("end_turn");
+			},
+			async return() {
+				if (first) {
+					closing.resolve();
+					await closed.promise;
+				}
+				return { done: true, value: undefined };
+			},
+		};
+	};
+	const a = fixture(generate);
+	const b = fixture(generate);
+	for (const f of [a, b])
+		writeFileSync(
+			join(f.dir, "claude-sdk.json"),
+			JSON.stringify({ enabled: true, claudePath: f.path, maxConcurrentQueries: 1 }),
+		);
+	const ha = await createHarness({ extensionFactories: [a.provider.extension] });
+	const hb = await createHarness({ extensionFactories: [b.provider.extension] });
+	const tasks: Promise<unknown>[] = [];
+	try {
+		await ha.session.bindExtensions({});
+		await hb.session.bindExtensions({});
+		const handler = getApiProvider(model.api)!.streamSimple;
+		const first = handler(model, context, { sessionId: ha.session.sessionId }).result();
+		tasks.push(first);
+		// If the query is published before cleanup, fail rather than waiting on an unreachable signal.
+		const opening = await Promise.race([closing.promise.then(() => "closing"), first.then(() => "published")]);
+		expect(opening).toBe("closing");
+		const abort = new AbortController();
+		const queued = handler(model, context, { sessionId: hb.session.sessionId, signal: abort.signal }).result();
+		tasks.push(queued);
+		const next = handler(model, context, { sessionId: hb.session.sessionId }).result();
+		tasks.push(next);
+		expect(paths).toEqual([a.path]);
+		abort.abort();
+		expect((await queued).stopReason).toBe("aborted");
+		expect(paths).toEqual([a.path]);
+		closed.resolve();
+		await Promise.all(tasks);
+		expect(paths).toEqual([a.path, b.path]);
+	} finally {
+		closed.resolve();
+		await Promise.all(tasks);
+		ha.cleanup();
+		hb.cleanup();
+	}
 });
