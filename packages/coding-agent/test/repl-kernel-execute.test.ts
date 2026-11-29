@@ -1,8 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
 	ATTACHMENT_DISPLAY_MIME,
@@ -10,14 +9,10 @@ import {
 	type HostRequestHandlers,
 	ReplKernelManager,
 } from "../src/core/kernel/index.js";
-import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 describe("ReplKernelManager execute (real runtime)", () => {
-	let python: string;
-
-	beforeAll(async () => {
-		python = await ensureKernelPython();
-	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
+	const python = useKernelPython();
 
 	let dir = "";
 	let manager: ReplKernelManager | undefined;
@@ -36,7 +31,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	});
 
 	it("streams stdout/stderr, returns results, and persists state across cells", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const chunks: { name: string; text: string }[] = [];
 		const first = await manager.execute("import sys\nx = 21\nprint('to-out')\nsys.stderr.write('to-err\\n')", {
 			onStream: (chunk, name) => chunks.push({ name, text: chunk }),
@@ -52,7 +47,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	}, 30_000);
 
 	it("reports cell errors with a clean traceback", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const r = await manager.execute("def boom():\n    raise ValueError('nope')\nboom()");
 		expect(r.status).toBe("error");
 		expect(r.error?.ename).toBe("ValueError");
@@ -61,7 +56,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	}, 30_000);
 
 	it("parses emitted display payloads into diffs, attachments, and sent messages", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const code = [
 			"from rlm import emit",
 			`emit({${JSON.stringify(DIFF_DISPLAY_MIME)}: {"path": "/tmp/f.py", "old_str": "a", "new_str": "b", "start_line": 3}})`,
@@ -90,7 +85,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 				throw new Error("handler exploded");
 			},
 		};
-		manager = new ReplKernelManager({ python, cwd: dir, hostHandlers });
+		manager = new ReplKernelManager({ python: python(), cwd: dir, hostHandlers });
 
 		const ok = await manager.execute(
 			"import rlm\nreply = await rlm.host_request('test.echo', {'value': 7})\nreply['echoed']",
@@ -131,7 +126,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 				};
 			},
 		};
-		manager = new ReplKernelManager({ python, cwd: dir, hostHandlers });
+		manager = new ReplKernelManager({ python: python(), cwd: dir, hostHandlers });
 
 		const spawned = await manager.execute(
 			"import rlm\nhandle = await rlm.spawn('child work', name='worker')\nhandle.name",
@@ -153,7 +148,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	}, 30_000);
 
 	it("dispose sends the protocol shutdown so live bash children die with the kernel", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const r = await manager.execute("from rlm import bash\nh = bash('sleep 600')\nh.pid");
 		expect(r.status).toBe("ok");
 		const pid = Number(r.result);
@@ -173,7 +168,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	}, 30_000);
 
 	it("surfaces unattributed background output separately from cell stdout", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const first = await manager.execute(
 			[
 				"import threading, time",

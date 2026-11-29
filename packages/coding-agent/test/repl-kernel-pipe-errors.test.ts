@@ -2,17 +2,12 @@ import type { ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
-import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 describe("ReplKernelManager pipe errors (real runtime)", () => {
-	let python: string;
-
-	beforeAll(async () => {
-		python = await ensureKernelPython();
-	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
+	const python = useKernelPython();
 
 	let dir = "";
 	let manager: ReplKernelManager | undefined;
@@ -31,7 +26,7 @@ describe("ReplKernelManager pipe errors (real runtime)", () => {
 	});
 
 	it("absorbs kernel pipe write errors instead of crashing the host process", async () => {
-		manager = new ReplKernelManager({ python, cwd: dir });
+		manager = new ReplKernelManager({ python: python(), cwd: dir });
 		const first = await manager.execute("x = 1");
 		expect(first.status).toBe("ok");
 

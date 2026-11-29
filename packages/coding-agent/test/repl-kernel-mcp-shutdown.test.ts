@@ -2,9 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
-import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 const MCP_SERVER = `import asyncio, json, os, sys
 from pathlib import Path
@@ -43,18 +42,17 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
 }
 
 describe("real REPL kernel MCP shutdown", { tags: ["kernel-heavy"] }, () => {
-	let python: string;
+	const python = useKernelPython();
 	let dir = "";
 	let fixture = "";
 	let pidFile = "";
 
-	beforeAll(async () => {
-		python = await ensureKernelPython();
+	beforeAll(() => {
 		dir = mkdtempSync(join(tmpdir(), "prime-agent-repl-mcp-shutdown-"));
 		fixture = join(dir, "stdio_server.py");
 		pidFile = join(dir, "stdio.pid");
 		writeFileSync(fixture, MCP_SERVER);
-	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
+	});
 
 	afterAll(() => {
 		if (dir) rmSync(dir, { recursive: true, force: true });
@@ -62,12 +60,12 @@ describe("real REPL kernel MCP shutdown", { tags: ["kernel-heavy"] }, () => {
 
 	it("closes a stdio MCP child on graceful shutdown", async () => {
 		let manager: ReplKernelManager | undefined = new ReplKernelManager({
-			python,
+			python: python(),
 			cwd: resolve("../../prime-agent-runtime"),
 			hostHandlers: {
 				"mcp.config": async () => ({
 					type: "stdio",
-					command: python,
+					command: python(),
 					args: [fixture, pidFile],
 				}),
 			},

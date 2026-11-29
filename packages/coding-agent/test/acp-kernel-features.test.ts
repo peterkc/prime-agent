@@ -3,12 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getBundledSkillsDir } from "../src/config.js";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import type { KernelClient } from "../src/core/kernel/index.js";
 import type { PythonSkillRuntimeInfo } from "../src/core/skills.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import { acpUpdatesForSessionEvent } from "../src/modes/acp/acp-events.js";
 import { PRIME_AGENT_META_NAMESPACE } from "../src/modes/acp/acp-meta.js";
 import type { AgentConnectionSessionEvent } from "../src/modes/agent-connection/types.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 /**
  * Real-kernel verification for ACP mode.
@@ -43,6 +45,8 @@ function toolEndEvent(toolCallId: string, output: string, isError = false): Agen
 }
 
 describe("ACP mode over a real Python kernel", () => {
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [AGENT_MESSAGE_SKILL] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 

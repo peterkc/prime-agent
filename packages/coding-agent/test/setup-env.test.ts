@@ -17,9 +17,13 @@ function runSetupFiles(dir: string, overrides: NodeJS.ProcessEnv = {}) {
 			join(dir, `${name}.test.ts`),
 			`import { existsSync, writeFileSync } from "node:fs";
 			import { homedir } from "node:os";
-			import { dirname } from "node:path";
+			import { delimiter, dirname, join } from "node:path";
 			it("records the worker environment", () => {
+				const paths = (process.env.PATH ?? "").split(delimiter);
+				const uvPath = paths.map(dir => join(dir, process.platform === "win32" ? "uv.exe" : "uv")).find(existsSync);
 				writeFileSync(${JSON.stringify(join(dir, name))}, JSON.stringify({
+					uvVisible: Boolean(uvPath),
+					claudeVisible: paths.some(dir => existsSync(join(dir, "claude"))),
 					home: homedir(),
 					agent: process.env.PRIME_AGENT_CODING_AGENT_DIR,
 					venv: process.env.PRIME_AGENT_KERNEL_VENV,
@@ -48,9 +52,15 @@ function runSetupFiles(dir: string, overrides: NodeJS.ProcessEnv = {}) {
 	});
 	expect(child.status, `${child.error ?? ""}\n${child.stdout}\n${child.stderr}`).toBe(0);
 	return ["first", "second"].map((name) => {
-		const env: { home: string; agent: string; venv?: string; python?: string; rootExists: boolean } = JSON.parse(
-			readFileSync(join(dir, name), "utf8"),
-		);
+		const env: {
+			home: string;
+			agent: string;
+			venv?: string;
+			python?: string;
+			rootExists: boolean;
+			uvVisible: boolean;
+			claudeVisible: boolean;
+		} = JSON.parse(readFileSync(join(dir, name), "utf8"));
 		expect(env.home).toBe(home);
 		expect(dirname(env.agent)).toBe(dir);
 		expect(existsSync(env.agent)).toBe(false);
@@ -88,6 +98,24 @@ describe("coding-agent test setup (pi-hid6k)", () => {
 				);
 			}
 			expect(existsSync(override)).toBe(true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.each([true, false])("keeps Claude hidden and finds uv only when present (%s)", (withUv) => {
+		const dir = mkdtempSync(join(tmpdir(), "kernel-env-test-"));
+		try {
+			const bin = join(dir, "bin");
+			mkdirSync(bin);
+			writeFileSync(join(bin, "claude"), "fixture", { mode: 0o755 });
+			writeFileSync(join(bin, "node"), "fixture", { mode: 0o755 });
+			if (withUv)
+				writeFileSync(join(bin, process.platform === "win32" ? "uv.exe" : "uv"), "fixture", { mode: 0o755 });
+			for (const env of runSetupFiles(dir, { PATH: bin })) {
+				expect(env.uvVisible).toBe(withUv);
+				expect(env.claudeVisible).toBe(false);
+			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

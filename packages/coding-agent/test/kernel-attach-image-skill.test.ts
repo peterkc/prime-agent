@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getBundledSkillsDir } from "../src/config.js";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import type { PythonSkillRuntimeInfo } from "../src/core/skills.js";
 import { IpythonKernelProvisioner, imageBlocksFromAttachments } from "../src/core/tools/ipython.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
@@ -19,6 +21,8 @@ function bundledAttachImageSkill(): PythonSkillRuntimeInfo {
 }
 
 describe("attach-image skill over the kernel host bridge", () => {
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [bundledAttachImageSkill()] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 
@@ -275,6 +279,16 @@ print("done")
 });
 
 describe("agent-observe skill over the kernel host bridge", () => {
+	const packagePath = join(getBundledSkillsDir(), "agent-observe");
+	const skill: PythonSkillRuntimeInfo = {
+		name: "agent-observe",
+		importName: "agent_observe",
+		packagePath,
+		pyprojectPath: join(packagePath, "pyproject.toml"),
+	};
+
+	useKernelPython(() => ensureKernelPython({ pythonSkills: [skill] }));
+
 	let tempDir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 
@@ -293,13 +307,6 @@ describe("agent-observe skill over the kernel host bridge", () => {
 		const requests: Array<{ type: string; payload: Record<string, unknown> }> = [];
 		const record = (type: string, payload: Record<string, unknown>) => {
 			requests.push({ type, payload });
-		};
-		const packagePath = join(getBundledSkillsDir(), "agent-observe");
-		const skill: PythonSkillRuntimeInfo = {
-			name: "agent-observe",
-			importName: "agent_observe",
-			packagePath,
-			pyprojectPath: join(packagePath, "pyproject.toml"),
 		};
 		provisioner = new IpythonKernelProvisioner(tempDir, {
 			pythonSkills: [skill],

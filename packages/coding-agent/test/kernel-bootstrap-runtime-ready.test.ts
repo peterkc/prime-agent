@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { beforeAll, describe, expect, it } from "vitest";
-import { ensureKernelPython, RUNTIME_READY_CHECK } from "../src/core/kernel/bootstrap.js";
-import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.js";
+import { describe, expect, it } from "vitest";
+import { RUNTIME_READY_CHECK } from "../src/core/kernel/bootstrap.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 /**
  * The ready check is the gate that decides whether a cached kernel venv can be
@@ -11,14 +11,10 @@ import { KERNEL_BOOTSTRAP_TIMEOUT_MS } from "./helpers/kernel-bootstrap-timeout.
  * missing method in-process.
  */
 describe("kernel bootstrap runtime ready check", () => {
-	let python: string;
-
-	beforeAll(async () => {
-		python = await ensureKernelPython();
-	}, KERNEL_BOOTSTRAP_TIMEOUT_MS);
+	const python = useKernelPython();
 
 	it("accepts the current runtime", () => {
-		const result = spawnSync(python, ["-c", RUNTIME_READY_CHECK], {
+		const result = spawnSync(python(), ["-c", RUNTIME_READY_CHECK], {
 			encoding: "utf8",
 			timeout: 30_000,
 		});
@@ -35,7 +31,7 @@ describe("kernel bootstrap runtime ready check", () => {
 				`delattr(mcp, ${JSON.stringify(method)})`,
 				'exec(os.environ["PRIME_AGENT_TEST_READY_CHECK"])',
 			].join("; ");
-			const result = spawnSync(python, ["-c", source], {
+			const result = spawnSync(python(), ["-c", source], {
 				encoding: "utf8",
 				timeout: 30_000,
 				env: { ...process.env, PRIME_AGENT_TEST_READY_CHECK: RUNTIME_READY_CHECK },

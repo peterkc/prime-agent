@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getBundledSkillsDir } from "../src/config.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createDecisionApiHostHandler } from "../src/core/decision-api.js";
+import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
 import type { HostRequestHandler } from "../src/core/kernel/shared.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 const MODEL = "typesafe-test/decision-model";
 const REPLY = {
@@ -27,6 +29,18 @@ loop = decision_api.Loop(lambda: {"ball": "left"}, acted.append, actions,
 `;
 
 describe("decision-api skill over the kernel host bridge", { tags: ["kernel-heavy"] }, () => {
+	const packagePath = join(getBundledSkillsDir(), "decision-api");
+	const pythonSkills = [
+		{
+			name: "decision-api",
+			importName: "decision_api",
+			packagePath,
+			pyprojectPath: join(packagePath, "pyproject.toml"),
+		},
+	];
+
+	useKernelPython(() => ensureKernelPython({ pythonSkills }));
+
 	let dir: string;
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let handler: HostRequestHandler;
@@ -38,16 +52,8 @@ describe("decision-api skill over the kernel host bridge", { tags: ["kernel-heav
 		return REPLY;
 	}
 	async function execute(code: string) {
-		const packagePath = join(getBundledSkillsDir(), "decision-api");
 		provisioner = new IpythonKernelProvisioner(dir, {
-			pythonSkills: [
-				{
-					name: "decision-api",
-					importName: "decision_api",
-					packagePath,
-					pyprojectPath: join(packagePath, "pyproject.toml"),
-				},
-			],
+			pythonSkills,
 			hostHandlers: { "decision_api.decide": handler },
 		});
 		const manager = await provisioner.ensure();
