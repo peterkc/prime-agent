@@ -200,7 +200,6 @@ describe("input and output", () => {
 			onStdout: () => {
 				if (stalled) return;
 				stalled = true;
-				// test-policy: allow wall-clock-timer -- upstream pi b48c675a91: stalls the client beyond the exit grace to reproduce output loss
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
 			},
 		});
@@ -209,7 +208,6 @@ describe("input and output", () => {
 		await flood.exited.catch(() => {});
 		expect(stalled).toBe(true);
 		expect(stdout.bytes().length).toBe(96 * 1024);
-		// test-policy: allow explicit-test-timeout -- upstream pi b48c675a91: bounds the stalled-link regression without changing its assertions
 	}, 30_000);
 
 	it("refuses input after stdin was closed while the program keeps running", async () => {

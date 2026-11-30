@@ -38,16 +38,6 @@ New fork-only files are not changes to pi-owned files.
 - **Removal condition:** Remove the appended checks when pi supplies equivalent
   checks, or the fork owner retires the corresponding policy or guard.
 
-## Allow the inherited daemon test paths
-
-- **Files:** `packages/env/test/process.test.ts`, `packages/env/test/build-daemon.ts`
-- **Reason:** Name the policy exceptions for the inherited stalled-link test's
-  timer and failure timeout, and for the setup override that selects a prebuilt
-  daemon without skipping tests. The test and setup behavior are unchanged.
-- **Kind:** required integration
-- **Removal condition:** Remove each annotation when the corresponding pi code
-  no longer uses the exception or the fork policy no longer requires it.
-
 ## Baseten test after the live catalog dropped GLM-5.2-Fast
 
 - **Files:** `packages/ai/test/baseten-models.test.ts`
