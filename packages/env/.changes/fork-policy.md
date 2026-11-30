@@ -1,0 +1,1 @@
+- Documented the test-policy exceptions for the inherited daemon regression and prebuilt-daemon override.
