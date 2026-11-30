@@ -5,7 +5,8 @@ carry only the differences the fork needs. Every PR that adds or changes a carri
 difference must update its entry in the same PR.
 
 Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
-`required integration` or `intentional difference`) and **removal condition**.
+`required integration`, `intentional difference` or `upstream backport`) and
+**removal condition**.
 New fork-only files are not changes to pi-owned files.
 
 ## Fork development rules
@@ -46,3 +47,14 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove each annotation when the corresponding pi code
   no longer uses the exception or the fork policy no longer requires it.
+
+## Baseten test after the live catalog dropped GLM-5.2-Fast
+
+- **Files:** `packages/ai/test/baseten-models.test.ts`
+- **Reason:** `npm run hydrate:model-data` builds the catalog from live sources,
+  which no longer list `zai-org/GLM-5.2-Fast`, so the v1.7.0 test fails the type
+  check in `npm run check` and Fork CI. Carries upstream pi commit
+  `1ee6281d5679e8cc27233d5ef06f976b800ba487` unchanged.
+- **Kind:** upstream backport
+- **Removal condition:** Remove when `next` moves to a pi release that contains
+  `1ee6281d5679e8cc27233d5ef06f976b800ba487`.
