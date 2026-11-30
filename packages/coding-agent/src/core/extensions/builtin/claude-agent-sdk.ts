@@ -83,7 +83,7 @@ const defaultQuery: Query = (args) => {
 };
 interface SessionWork {
 	readonly running: Set<AbortController>;
-	notify?: (text: string) => void;
+	getNotify?: () => ((text: string) => void) | undefined;
 }
 const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkProvider }>();
 
@@ -251,7 +251,7 @@ export class ClaudeSdkProvider {
 		});
 		registerClaudeSdkCommand(pi, this.agentDir, !!missingAuthMessage);
 		pi.on("session_start", (_event, ctx) => {
-			owner.notify = (text) => ctx.ui.notify(text, "warning");
+			owner.getNotify = () => (ctx.hasUI ? (text) => ctx.ui.notify(text, "warning") : undefined);
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});
@@ -330,7 +330,7 @@ export class ClaudeSdkProvider {
 			const capped = (message: string) => /Claude's response exceeded the \d+ output token maximum\./.test(message);
 			const recordLimit = (info: SDKRateLimitInfo) => {
 				try {
-					recordClaudeLimit(this.agentDir, "default", info, session?.notify);
+					recordClaudeLimit(this.agentDir, "default", info, session?.getNotify?.());
 				} catch (error) {
 					appendAssistantMessageDiagnostic(msg, {
 						type: "claude_sdk_limits_error",

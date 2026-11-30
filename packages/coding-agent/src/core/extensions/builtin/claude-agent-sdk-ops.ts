@@ -144,7 +144,11 @@ type ProbeResult = { readonly stdout: string } | { readonly error: string };
 function probe(path: string, args: string[], timeoutMs: number, configDir?: string): Promise<ProbeResult> {
 	return new Promise((resolve) => {
 		const command = `claude ${args.join(" ")}`;
-		const child = spawnHidden(path, args, { env: claudeChildEnv(undefined, configDir), detached: true });
+		const child = spawnHidden(path, args, {
+			env: claudeChildEnv(undefined, configDir),
+			detached: true,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 		if (child.pid) trackDetachedChildPid(child.pid);
 		let settled = false;
 		function complete(result: ProbeResult) {

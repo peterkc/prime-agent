@@ -157,6 +157,15 @@ it("AC-50 caches each executable's version for ten minutes under the restricted 
 	expect(readFileSync(b.starts, "utf8")).toBe("--version:\n");
 });
 
+it("AC-50 reads the version from a wrapper that waits for stdin EOF", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+	const path = join(fixture(), "wrapper");
+	writeFileSync(path, "#!/bin/sh\ncat >/dev/null\necho 2.1.330\n", { mode: 0o700 });
+	const probe = readClaudeVersion(path);
+	vi.advanceTimersByTime(58_000);
+	expect(await probe).toEqual({ version: "2.1.330" });
+});
+
 it("AC-50 refuses unparsable --version output with a diagnostic", async () => {
 	const f = versionFixture("NOT A VERSION");
 	expect(await readClaudeVersion(f.path)).toEqual({

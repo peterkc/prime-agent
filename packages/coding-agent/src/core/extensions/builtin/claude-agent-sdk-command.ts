@@ -79,6 +79,10 @@ function applyAnswer(patch: ClaudeSettingsPatch, key: Setting, value: string) {
 		case "maxBudgetUsd":
 			patch[key] = value.trim() ? Number(value) : undefined;
 			return;
+		default: {
+			const unhandled: never = key;
+			throw Error(`Unknown Claude setting: ${unhandled}`);
+		}
 	}
 }
 

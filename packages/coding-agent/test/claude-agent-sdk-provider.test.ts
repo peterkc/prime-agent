@@ -1415,6 +1415,35 @@ it("AC-27 records the latest SDK limit event per window in the agent folder", as
 	});
 });
 
+it("FR-27 leaves a headless session's warning window available to a UI session", async () => {
+	const f = fixture(async function* () {
+		yield {
+			type: "rate_limit_event",
+			rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", resetsAt: 2_000_000_000 },
+		};
+		yield* textTurn("end_turn");
+	});
+	const headless = await createHarness({ extensionFactories: [f.provider.extension] });
+	const interactive = await createHarness({ extensionFactories: [f.provider.extension] });
+	try {
+		await headless.session.bindExtensions({});
+		await interactive.session.bindExtensions({});
+		const runner = interactive.session.extensionRunner;
+		const notify = vi.fn();
+		runner.setUIContext({ ...runner.getUIContext(), notify });
+		const handler = getApiProvider(model.api)!.streamSimple;
+		const turn = (sessionId: string) => handler(model, context, { sessionId }).result();
+		expect((await turn(headless.session.sessionId)).stopReason).toBe("stop");
+		expect(notify).not.toHaveBeenCalled();
+		await turn(interactive.session.sessionId);
+		await turn(interactive.session.sessionId);
+		expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("default five_hour"), "warning");
+	} finally {
+		headless.cleanup();
+		interactive.cleanup();
+	}
+});
+
 it("AC-39 AC-53 passes the live budget to AgentSession and does not retry the budget error", async () => {
 	const query = vi.fn(async function* ({ options }: Args) {
 		if (options.maxBudgetUsd === undefined) yield* textTurn("end_turn");
@@ -1531,6 +1560,22 @@ it("AC-50 preserves Claude's update refusal and marks it non-retryable", async (
 	expect(JSON.parse(readFileSync(join(f.dir, "claude-sdk", "limits", "default.json"), "utf8"))).toMatchObject({
 		five_hour: { status: "rejected", seenAt: expect.any(Number) },
 	});
+});
+
+it("FR-24 releases the only query slot after a failed turn", async () => {
+	let starts = 0;
+	const f = fixture(async function* () {
+		if (++starts === 1) throw Error("fixture query failed");
+		yield* textTurn("end_turn");
+	});
+	writeFileSync(
+		join(f.dir, "claude-sdk.json"),
+		JSON.stringify({ enabled: true, claudePath: f.path, maxConcurrentQueries: 1 }),
+	);
+	const turn = () => f.provider.streamSimple(model, context).result();
+	expect(await turn()).toMatchObject({ stopReason: "error", errorMessage: "fixture query failed" });
+	expect((await turn()).stopReason).toBe("stop");
+	expect(starts).toBe(2);
 });
 
 it("AC-38 uses settings saved while a turn waits for a slot", async () => {
