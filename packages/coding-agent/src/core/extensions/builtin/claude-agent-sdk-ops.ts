@@ -187,8 +187,10 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 			child.stdout?.destroy();
 			child.stderr?.destroy();
 			// A wrapper can exit before its descendants close their pipes or get reaped.
-			if (exited()) onExit();
-			else child.once("exit", onExit);
+			// On Windows there is no group to check; an exited leader with open pipes means a writer is still alive.
+			if (!exited()) child.once("exit", onExit);
+			else if (groupPid) onExit();
+			else finish(true);
 		}
 		const timer = setTimeout(
 			() => stop({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` }),

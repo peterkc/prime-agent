@@ -279,7 +279,6 @@ it.each(["close", "error", "timeout"])("AC-50 tracks the probe until %s and untr
 
 it.each([
 	["win32", "timeout"],
-	["win32", "overflow"],
 	["linux", "overflow"],
 ] as const)("AC-50 bounds %s %s without an exit event", async (platform, reason) => {
 	await withProbe(async (child) => {
@@ -315,6 +314,21 @@ it("AC-50 signals only the group after the probe leader exits", async () => {
 		vi.advanceTimersByTime(60_000);
 		expect(await probe).toEqual({ error: "claude --version timed out after 60 seconds." });
 		expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([[-child.pid, "SIGKILL"]]);
+	});
+});
+
+it("AC-50 reports a possible survivor when a Windows probe leader exited before the stop", async () => {
+	await withProbe(async (child) => {
+		vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+		const tree = vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		const probe = readClaudeVersion("/fake-claude");
+		Object.defineProperty(child, "exitCode", { value: 0, configurable: true });
+		child.emit("exit", 0);
+		vi.advanceTimersByTime(60_000);
+		expect(await probe).toEqual({
+			error: "claude --version timed out after 60 seconds. Some Claude Code processes may still be running.",
+		});
+		expect(tree).not.toHaveBeenCalled();
 	});
 });
 
