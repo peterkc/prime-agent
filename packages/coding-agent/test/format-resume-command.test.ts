@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR } from "../src/config.ts";
+import { APP_NAME, ENV_AGENT_DIR, getAgentDir } from "../src/config.ts";
 import type { SessionManager } from "../src/core/session-manager.ts";
 import { formatResumeCommand, getProgramResumeCommand } from "../src/modes/interactive/interactive-mode.ts";
 
@@ -133,7 +133,7 @@ describe("formatResumeCommand", () => {
 
 	it("leaves out an agent dir that names the default one", () => {
 		setStdoutIsTTY(true);
-		process.env[ENV_AGENT_DIR] = join(homedir(), CONFIG_DIR_NAME, "agent");
+		process.env[ENV_AGENT_DIR] = getAgentDir();
 		const sessionFile = createTempFile();
 		const sessionManager = createSessionManager({ sessionFile, sessionId: "test-session" });
 

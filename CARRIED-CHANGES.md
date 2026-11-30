@@ -9,6 +9,313 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 **removal condition**.
 New fork-only files are not changes to pi-owned files.
 
+## Change #0: Prime identity
+
+- **Files:**
+  - `CARRIED-CHANGES.md`
+  - `packages/coding-agent/package.json`
+  - `packages/coding-agent/src/config.ts`
+  - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/src/cli/auth-command.ts`
+  - `packages/coding-agent/src/extensions/mcp/cli.ts`
+  - `packages/coding-agent/src/extensions/mcp/index.ts`
+  - `packages/coding-agent/test/auth-login.test.ts`
+  - `packages/coding-agent/test/auth-logout.test.ts`
+  - `packages/coding-agent/test/config.test.ts`
+  - `packages/coding-agent/test/credential-print.test.ts`
+  - `packages/coding-agent/test/first-time-setup.test.ts`
+  - `packages/coding-agent/test/format-resume-command.test.ts`
+  - `packages/coding-agent/test/interactive-mode-bug-report-hint.test.ts`
+  - `packages/coding-agent/test/mcp-command.test.ts`
+  - `packages/coding-agent/test/mcp-extension.test.ts`
+  - `packages/coding-agent/test/mcp-oauth-refresh.test.ts`
+  - `packages/coding-agent/test/package-command-paths.test.ts`
+  - `packages/coding-agent/test/package-manager.test.ts`
+  - `packages/coding-agent/test/program-status-reporter.test.ts`
+  - `packages/coding-agent/test/resource-loader.test.ts`
+  - `packages/coding-agent/test/rpc.test.ts`
+  - `packages/coding-agent/test/session-file-invalid.test.ts`
+  - `packages/coding-agent/test/session-manager/file-operations.test.ts`
+  - `packages/coding-agent/test/settings-manager-bug.test.ts`
+  - `packages/coding-agent/test/settings-manager.test.ts`
+  - `packages/coding-agent/test/startup-ui-program-status.test.ts`
+  - `packages/coding-agent/test/stdout-cleanliness.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-mcp-oauth.test.ts`
+  - `packages/coding-agent/test/suite/regressions/2781-skill-collision-precedence.test.ts`
+  - `packages/coding-agent/test/suite/regressions/2791-fswatch-error-crash.test.ts`
+  - `packages/coding-agent/test/suite/regressions/8337-utf8-bom-parsing.test.ts`
+  - `packages/coding-agent/test/fixtures/subagent-child.mjs`
+  - `packages/coding-agent/test/suite/regressions/8261-subagent-project-trust.test.ts`
+  - `packages/coding-agent/test/utilities.ts`
+  - `packages/coding-agent/test/theme-export.test.ts`
+  - `packages/coding-agent/test/theme-picker.test.ts`
+  - `packages/coding-agent/test/trust-manager.test.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/test/deleted-cwd.test.ts`
+  - `packages/evals/src/harness.ts`
+  - `packages/evals/src/docker.ts`
+  - `packages/evals/docker/entrypoint.ts`
+  - `packages/evals/test/harness.test.ts`
+  - `scripts/smoke-test-codemode-binary.mjs`
+  - `scripts/profile-coding-agent-node.mjs`
+  - `scripts/coding-agent-smoke.mjs`
+- **Reason:** Give the coding agent the Prime name and keep both user and project
+  configuration in `.prime/agent`. Normalize the product name for environment
+  variables and export the identity names for integrations. Tests follow the
+  configured folders, variable names and product-name text. Credential test helpers
+  resolve their folder through `getAgentDir()`. Test-only config mocks retain pi's
+  official setup, OAuth and managed-update branch coverage; separate rows assert
+  Prime's existing setup and OAuth safeguards. The managed npm fixture creates the
+  executable from the real package bin manifest (`pi`), not from `APP_NAME`.
+  These test mocks change no production setup, OAuth or managed-update code. The
+  subagent fixture publishes its PID
+  only after installing its SIGTERM handler and emitting its partial message, so
+  the lifecycle test's readiness signal means both are ready. Identity regression
+  rows use exact variable names to check the public contract, including the old
+  name's absence of effect. The eval harness, container bootstrap and smoke/profile
+  scripts follow the configured identity too. Plain-Node scripts derive the same
+  variable name from the tested manifest through the fork-only
+  `scripts/agent-dir-env.mjs`; the profiler keeps its non-isolated default.
+- **Credential removal fix:** The harness captures the container
+  marker and host path before environment isolation. It removes a credential only
+  for a marked container whose path is the entrypoint's bootstrap copy destination
+  and whose sandbox IDs are configured. A host run with sandbox IDs alone never
+  removes its source file. Source, bootstrap copy and session folder stay distinct.
+  This part could go to pi as a separate fix. Remove it when pi adopts the same
+  marker-bound removal condition.
+- **CLI folder check:** Refuse before auth dispatch, settings or migrations when the
+  project configuration folder resolves to the user agent folder, including case-only
+  aliases and symlinks of existing folders, and existing symlink ancestors of
+  not-yet-created folders. Startup session
+  selection also applies the check before `--name` or runtime setup. The runtime
+  factory repeats the check before loading the selected cwd as a project. The
+  comparison uses the configured agent folder, including an agent-dir override.
+  SDK callers passing their own cwd and agent folder are not covered.
+- **Recorded in-session limit:** Switching to a session whose project configuration
+  folder resolves to the user agent folder refuses after the current session is
+  torn down. Interactive `/resume` and `/import` report a fatal runtime error,
+  record it as a crash report and exit. RPC `switch_session` is left with a disposed
+  session. A print-mode extension command calling `ctx.switchSession` reports an
+  extension error but still finishes with exit code 0 after teardown. `/import`
+  also leaves its copied session file behind. None of these paths reads or writes
+  the user agent folder as project configuration. A check before teardown in
+  `packages/coding-agent/src/core/agent-session-runtime.ts` would remove this limit.
+  It is not carried, to keep the guard in `packages/coding-agent/src/main.ts`.
+- **Recorded exceptions and stage-2 limits:** Stage 2 is the follow-up change that
+  finishes the identity rename on `next`.
+  - The startup check misses a case-only alias of a not-yet-created folder on a
+    case-insensitive volume, and a dangling symlink at the project folder. Auth,
+    package, config and MCP commands, migrations and settings can run before the
+    later session-selection check. Once the session manager creates the folder,
+    session selection refuses before loading it as project configuration. Stage 2
+    must harden comparisons for these missing paths.
+  - These tests use no `.pi` configuration paths, with two exceptions. Display-only
+    exception: `.pi` paths in
+    `test/interactive-mode-status.test.ts` and
+    `test/tool-execution-component.test.ts` are supplied display text, not config
+    discovery paths. These fixtures do not access those paths.
+  - Caller-supplied tilde-expansion exception to that rule:
+    `test/skills.test.ts:375-389` passes explicit `~/.pi/agent/skills` paths to
+    compare tilde expansion with the absolute path. It accesses that caller-supplied
+    path, not config-folder resolution; checks use a disposable `HOME`.
+  - Test-only official-distribution mocks deliberately supply `pi` and `.pi` to
+    exercise pi's guarded branches. Prime behavior has separate assertions.
+  - Managed self-update is not reachable for Prime on `next` with
+    the current package manifest: verification looks for `prime-agent`, the real
+    bin is `pi`, and the managed marker/release service still names pi.dev. The
+    managed-update rows exercise pi's official identity, not a fictional Prime
+    install. Stage 2 must resolve this before use.
+  - Help/UI still shows the extra `agent` segment, producing
+    `~/.prime/agent/agent`: `src/cli/args.ts:415,462`,
+    `src/package-manager-cli.ts:313`, `src/extensions/mcp/cli.ts:43` and
+    `src/modes/interactive/components/config-selector.ts:206`.
+  - MCP empty-state hints and auth credential help now use the configured folders.
+    Docs that name `PI_` variables still describe pi; stage 2 owns those corrections.
+  - Known unconverted identity consumers remain follow-ups for stage 2:
+    `.github/workflows/issue-analysis.yml`, `apps/p2`,
+    `scripts/cost.ts`, `scripts/stats.ts`, `scripts/tool-stats.ts`,
+    `scripts/session-transcripts.ts`, `scripts/edit-tool-stats.mjs`,
+    `scripts/read-tool-stats.mjs`, `scripts/session-context-stats.mjs` and
+    `packages/evals/evals/prompt-templates.docs.eval.ts`.
+  - Docker evals now select `~/.prime/agent/auth.json` by default and bind-mount it
+    read-only, as pi's Docker design does. Stage 1 runs no Docker or paid eval.
+  - Without `piConfig`, the folder fallback is `~/.pi` on this branch, not
+    fork/main's `~/.prime/agent`. `next` always ships `piConfig`; changing that
+    fallback was not carried in this change.
+- **Follow-only rows:** Paths below are relative to `packages/coding-agent/test`
+  except the eval harness. The assertions keep their earlier behavior.
+  - `auth-login.test.ts`: The shared usage string reads `APP_NAME` for the argument-validation rows.
+    - `requires an interactive terminal after checking the arguments`
+    - `signs in with an account in the browser without asking for a method`
+    - `lists several other sign-in methods`
+    - `reports providers configured outside pi`
+    - `Ctrl+C during the catalog refresh skips it and keeps the login`
+  - `auth-logout.test.ts`: Uses `APP_NAME`.
+    - `requires exactly one provider`
+  - `credential-print.test.ts`: Uses `APP_NAME`.
+    - `reports unknown auth options like package commands`
+  - `first-time-setup.test.ts`: The existing `shouldRunFirstTimeSetup` rows use official-distribution config through a test-only mock. The separate Prime row is behavior coverage.
+  - `format-resume-command.test.ts`: Uses `ENV_AGENT_DIR`, `getAgentDir()`.
+    - `leaves out an agent dir that names the default one` — sets `ENV_AGENT_DIR` from `getAgentDir()` after clearing the override.
+  - `interactive-mode-bug-report-hint.test.ts`: Uses `APP_NAME`.
+    - `identifies extensions with frames in a crash stack`
+  - `mcp-command.test.ts`: Uses `APP_NAME`, `CONFIG_DIR_NAME`.
+    - `sends the token of the provider named by auth.provider`
+    - `adds HTTP servers and keeps other content of the file`
+    - `adds and removes project servers`
+  - `mcp-extension.test.ts`: Shared MCP config fixtures use `CONFIG_DIR_NAME` for project `mcp.json`.
+    - `lets project entries override enabled and exposure of global servers`
+    - `reads and edits mcp.json files that start with a UTF-8 BOM`
+  - `mcp-oauth-refresh.test.ts`: Existing OAuth refresh and client registration rows use the official-distribution config mock. The separate Prime dynamic registration row is behavior coverage.
+  - `package-command-paths.test.ts`: The shared managed-update fixture keeps pi’s official identity under a test-only mock and uses the manifest’s actual `bin` key. The project and command rows use `CONFIG_DIR_NAME` and `APP_NAME` respectively.
+    - `skips untrusted project package settings`
+    - `uses remembered project trust for list`
+    - `overrides remembered trust for list with --no-approve`
+    - `approves project trust for list with --approve`
+    - `uses default project trust for list`
+    - `uses project_trust extensions for package commands`
+    - `does not prompt or ask extensions for project trust during update`
+    - `uses saved project trust during update`
+    - `lets trust.json override default project trust`
+    - `blocks local package changes when project is untrusted`
+    - `allows local package install to initialize fresh project settings`
+    - `shows install subcommand help`
+    - `warns about a stale provider login during update --models and keeps the refresh successful`
+    - `shows a friendly error for unknown install options`
+    - `shows a friendly error for missing install source`
+    - `allows explicit self-update checks when automatic version checks are disabled`
+    - `updates installer-managed Pi through a staged immutable release`
+    - `rejects a concurrent managed update`
+    - `rejects forced managed reinstalls`
+    - `runs PI_SELF_UPDATE_COMMAND instead of the managed update and the selfUpdateCommand setting`
+    - `runs the global selfUpdateCommand setting only when a newer release exists`
+    - `warns when the pi on PATH does not report the new version`
+    - `keeps the managed release active when its update fails`
+    - `keeps npm self-updates non-managed when the managed environment is inherited`
+    - `uses the current package name when the update check omits packageName`
+    - `prints a pnpm metadata hint when self-update fails`
+    - `fails self-update when renamed npm package installation fails`
+  - `package-manager.test.ts`: Uses `CONFIG_DIR_NAME`.
+    - `should resolve project paths relative to .pi`
+    - `should resolve symlinked user and project resources once`
+    - `should auto-discover project prompts with overrides`
+    - `should use the project .pi dir as baseDir for project .pi skills`
+    - `should keep ~/.agents/skills user-scoped when cwd is under home in a non-git directory`
+    - `should not apply parent .gitignore to .pi auto-discovery`
+    - `should update git package dependencies without auto-installing peers`
+    - `should disable peer installation through wrapped pnpm when updating git dependencies`
+    - `should store project local packages relative to .pi settings base`
+    - `should resolve autoload-disabled package entries as positive-only without a global package`
+    - `should update npm range packages using the configured spec`
+    - `should skip project npm update when installed version matches latest`
+    - `should skip npm updates when the installed version is newer than the registry version`
+    - `should batch npm updates per scope and run git updates in parallel while skipping pinned npm and current packages`
+    - `should not run npm view during resolve for installed unpinned packages`
+    - `should reinstall pinned npm packages when installed version does not match`
+    - `should report updates for installed unpinned npm packages`
+    - `should not report npm updates when the installed version is newer than the registry version`
+    - `should skip pinned packages when checking for updates`
+  - `program-status-reporter.test.ts`: Uses `APP_NAME`.
+    - `reports idle, working during a run, and done once it settles`
+  - `resource-loader.test.ts`: Uses `APP_NAME`, `CONFIG_DIR_NAME`.
+    - `should not treat a project manifest as the owner of a project extension`
+    - `should warn and keep loading when a configured package cannot be installed`
+    - `should point temporary extension sources at the source instead of pi remove`
+    - `should point project extension packages at pi remove --local`
+    - `should prefer project resources over user on name collisions`
+    - `should load symlinked user and project extensions once`
+    - `should load user extensions before trust and reuse them after trust resolves`
+    - `should keep both extensions loaded when command names collide`
+    - `should discover SYSTEM.md from cwd/.pi`
+    - `should skip project resources that require trust when project is not trusted`
+    - `should discover APPEND_SYSTEM.md`
+    - `exposes discovered project SYSTEM.md as the system prompt source`
+    - `exposes discovered APPEND_SYSTEM.md as an append system prompt source`
+    - `should skip disabledBuiltinExtensions even when settings or -e enable them`
+    - `should load built-in extensions after file extensions with and without trust resolution`
+    - `should apply project built-in extension overrides after trust resolves`
+  - `rpc.test.ts`: All 18 existing RPC rows pass the child agent override through `ENV_AGENT_DIR`. These live-provider rows require credentials and were skipped by their unchanged upstream gate in the isolated suite. The offline RPC profiler probe verifies the child env binding.
+    - `should get state`
+    - `should save messages to session file`
+    - `should handle manual compaction`
+    - `should execute bash command`
+    - `should add bash output to context`
+    - `should include bash output in LLM context`
+    - `should set and get thinking level`
+    - `should cycle thinking level`
+    - `should get available thinking levels`
+    - `should get available models`
+    - `should get session stats`
+    - `should create new session`
+    - `should export to HTML`
+    - `should get last assistant text`
+    - `should get session entries with since cursor`
+    - `should get session tree`
+    - `should retain pre-compaction entries in get_entries`
+    - `should set and get session name`
+  - `session-file-invalid.test.ts`: Uses `APP_NAME`.
+    - `prints a friendly error and preserves non-session file content`
+  - `session-manager/file-operations.test.ts`: Uses `APP_NAME`.
+    - `throws and preserves non-empty file without valid header`
+    - `throws and preserves non-session JSONL files`
+  - `settings-manager-bug.test.ts`: Shared project folder creation uses `CONFIG_DIR_NAME`.
+    - `should preserve external project settings changes when updating unrelated project field`
+    - `should let in-memory project changes override external changes for the same project field`
+  - `settings-manager.test.ts`: Shared project folder creation and row fixtures use `CONFIG_DIR_NAME`.
+    - `creates one global device ID and reuses it in later processes`
+    - `writes only the toggled notice to global settings` — seeds project settings under `CONFIG_DIR_NAME`.
+    - `should collect and clear load errors via drainErrors`
+    - `should skip project settings when project is not trusted`
+    - `should reload project settings after trust changes to true`
+    - `should fail project settings writes when project is not trusted`
+    - `should read default project trust from global settings only`
+    - `should not create .pi folder when only reading project settings`
+    - `should create .pi folder when writing project settings`
+    - `should use merged global and project settings`
+    - `defaults to idle and ignores project settings`
+    - `loads global defaults and lets project settings replace them`
+    - `layers project modifiers on top of the global selection`
+    - `applies project modifiers to the built-in defaults without a global setting`
+    - `should return project sessionDir, overriding global`
+  - `startup-ui-program-status.test.ts`: Uses `APP_NAME`, `CONFIG_DIR_NAME`.
+    - `reports a selector as blocked on the first line of its title until it is answered` — expects `app: APP_NAME`.
+    - `reports a project trust confirm as a permission request` — expects `app: APP_NAME`.
+    - `reports the project trust prompt as a permission request` — seeds settings under `CONFIG_DIR_NAME` and expects `app: APP_NAME`.
+    - `reports the kind an extension passes to a project trust select` — expects `app: APP_NAME`.
+    - `reports first-time setup as a permission request` — expects `app: APP_NAME`.
+    - `reports an input as blocked on its title` — expects `app: APP_NAME`.
+  - `stdout-cleanliness.test.ts`: Both rows’ CLI fixture uses `CONFIG_DIR_NAME` for project configuration.
+    - `prints plain --help to stdout when stdout is redirected`
+    - `keeps stdout empty for --mode json --help while routing trusted startup chatter to stderr`
+  - `suite/agent-session-mcp-oauth.test.ts`: Uses `APP_NAME`.
+    - `registers with the configured client name`
+  - `suite/regressions/2781-skill-collision-precedence.test.ts`: The four collision precedence rows use `CONFIG_DIR_NAME` for project skills and settings.
+    - `user auto-discovered skill should override package skill with same name`
+    - `project auto-discovered skill should override package skill with same name`
+    - `project skill should override user skill which should override package skill`
+    - `collision diagnostics should report package skill as loser when user skill wins`
+  - `suite/regressions/2791-fswatch-error-crash.test.ts`: Uses `ENV_AGENT_DIR`.
+    - `process should survive an error event on the theme FSWatcher`
+  - `suite/regressions/8261-subagent-project-trust.test.ts`: Both trust rows build their agents fixture with `CONFIG_DIR_NAME` and use it in the public API mock.
+    - `skips per-call confirmation for trusted projects`
+    - `keeps confirmation for untrusted interactive projects`
+  - `suite/regressions/8337-utf8-bom-parsing.test.ts`: Uses `CONFIG_DIR_NAME`.
+    - `loads frontmatter and settings with a leading BOM`
+  - `theme-export.test.ts`: The three export rows set `ENV_AGENT_DIR` and place theme fixtures under `getAgentDir()`.
+    - `resolves export variable references using the same syntax as colors`
+    - `converts OKHSL export colors to hex because CSS does not support them`
+    - `resolves recursive vars and converts 256-color export values to hex`
+  - `theme-picker.test.ts`: The custom theme row sets `ENV_AGENT_DIR` in shared setup and uses `getAgentDir()` to find themes.
+    - `uses custom theme content names instead of file names`
+  - `trust-manager.test.ts`: Uses `CONFIG_DIR_NAME`.
+    - `detects trust-requiring project resources`
+  - `utilities.ts`: Shared test credential and fixture paths follow `getAgentDir()`.
+  - `packages/evals/test/harness.test.ts`: The environment isolation row checks `ENV_AGENT_DIR`.
+    - `removes runner metadata and restores the process environment`
+- **Kind:** intentional difference
+- **Removal condition:** Remove when pi offers separate product-identity and folder
+  settings that preserve both Prime configuration folders and normalized names.
+
 ## Fork development rules
 
 - **Files:** `AGENTS.md`
