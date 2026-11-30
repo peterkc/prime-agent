@@ -14,7 +14,8 @@ New fork-only files are not changes to pi-owned files.
 - **Files:** `AGENTS.md`
 - **Reason:** Keep the fork's Testing Policy, seven-day dependency age with the
   approved exemptions, per-package `.changes` fragments and no-autonomous-merge
-  rule alongside pi's current development instructions. Delete pi's rule to put
+  rule alongside pi's current development instructions. Use pi's pinned model
+  catalog for local and CI checks. Delete pi's rule to put
   the issue number in a comment next to a regression test; the fork rule puts it
   in the test name.
 - **Kind:** intentional difference
@@ -39,14 +40,3 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove the appended checks when pi supplies equivalent
   checks, or the fork owner retires the corresponding policy or guard.
-
-## Baseten test after the live catalog dropped GLM-5.2-Fast
-
-- **Files:** `packages/ai/test/baseten-models.test.ts`
-- **Reason:** `npm run hydrate:model-data` builds the catalog from live sources,
-  which no longer list `zai-org/GLM-5.2-Fast`, so the v1.7.0 test fails the type
-  check in `npm run check` and Fork CI. Carries upstream pi commit
-  `1ee6281d5679e8cc27233d5ef06f976b800ba487` unchanged.
-- **Kind:** upstream backport
-- **Removal condition:** Remove when `next` moves to a pi release that contains
-  `1ee6281d5679e8cc27233d5ef06f976b800ba487`.
