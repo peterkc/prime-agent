@@ -14,7 +14,9 @@ New fork-only files are not changes to pi-owned files.
 - **Files:** `AGENTS.md`
 - **Reason:** Keep the fork's Testing Policy, seven-day dependency age with the
   approved exemptions, per-package `.changes` fragments and no-autonomous-merge
-  rule alongside pi's current development instructions.
+  rule alongside pi's current development instructions. Delete pi's rule to put
+  the issue number in a comment next to a regression test; the fork rule puts it
+  in the test name.
 - **Kind:** intentional difference
 - **Removal condition:** Remove each fork rule when pi adopts it or the fork owner
   explicitly retires it. Fragment folding remains the fork release owner's work.
