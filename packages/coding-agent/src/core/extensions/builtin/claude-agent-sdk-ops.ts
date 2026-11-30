@@ -34,7 +34,7 @@ import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 import { writeFileAtomicSync } from "../../../utils/atomic-file.js";
 import { processGroupExists, spawnHidden } from "../../../utils/child-process.js";
-import { killProcessTree } from "../../../utils/shell.js";
+import { killProcessTree, trackDetachedChildPid, untrackDetachedChildPid } from "../../../utils/shell.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 
 export function claudeChildEnv(maxTokens?: number, configDir?: string) {
@@ -145,20 +145,28 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 	return new Promise((resolve) => {
 		const command = `claude ${args.join(" ")}`;
 		const child = spawnHidden(path, args, { env: claudeChildEnv(undefined, configDir), detached: true });
+		if (child.pid) trackDetachedChildPid(child.pid);
+		let settled = false;
+		function complete(result: ProbeResult) {
+			if (settled) return;
+			settled = true;
+			if (child.pid) untrackDetachedChildPid(child.pid);
+			resolve(result);
+		}
 		const failed = (reason: string | number) => ({ error: `${command} did not complete successfully (${reason}).` });
 		let stopped = false;
-		function stop(error: { error: string }, timedOut = false) {
+		function stop(error: { error: string }) {
 			if (stopped) return;
 			stopped = true;
 			clearTimeout(timer);
-			const groupPid = timedOut && process.platform !== "win32" ? child.pid : undefined;
+			const groupPid = process.platform !== "win32" ? child.pid : undefined;
+			const exited = () => child.exitCode !== null || child.signalCode !== null;
 			let check: NodeJS.Timeout | undefined;
-			let bound: NodeJS.Timeout | undefined;
 			function finish(stillRunning: boolean) {
 				clearTimeout(check);
 				clearTimeout(bound);
 				child.off("exit", onExit);
-				resolve(
+				complete(
 					stillRunning ? { error: `${error.error} Some Claude Code processes may still be running.` } : error,
 				);
 			}
@@ -166,16 +174,24 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 				if (groupPid && processGroupExists(groupPid)) check = setTimeout(onExit, 20);
 				else finish(false);
 			}
-			if (child.pid) killProcessTree(child.pid);
-			if (groupPid) bound = setTimeout(() => finish(processGroupExists(groupPid)), 2_000);
+			if (!exited()) {
+				if (child.pid) killProcessTree(child.pid);
+			} else if (groupPid) {
+				try {
+					process.kill(-groupPid, "SIGKILL");
+				} catch {
+					// The group may already be gone. Never fall back to the former leader's PID.
+				}
+			}
+			const bound = setTimeout(() => finish(groupPid ? processGroupExists(groupPid) : !exited()), 2_000);
 			child.stdout?.destroy();
 			child.stderr?.destroy();
 			// A wrapper can exit before its descendants close their pipes or get reaped.
-			if (child.exitCode !== null || child.signalCode !== null) onExit();
+			if (exited()) onExit();
 			else child.once("exit", onExit);
 		}
 		const timer = setTimeout(
-			() => stop({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` }, true),
+			() => stop({ error: `${command} timed out after ${timeoutMs / 1000} seconds.` }),
 			timeoutMs,
 		);
 		const stdout: Buffer[] = [];
@@ -189,15 +205,15 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 		}
 		function onError(error: NodeJS.ErrnoException) {
 			clearTimeout(timer);
-			resolve(failed(error.code ?? "unknown error"));
+			if (!stopped) complete(failed(error.code ?? "unknown error"));
 		}
 		child.once("error", onError);
 		child.once("close", (code, signal) => {
 			child.off("error", onError);
 			clearTimeout(timer);
 			if (stopped) return;
-			if (code === 0 || (args[0] === "auth" && code === 1)) resolve({ stdout: Buffer.concat(stdout).toString() });
-			else resolve(failed(code ?? signal ?? "unknown error"));
+			if (code === 0 || (args[0] === "auth" && code === 1)) complete({ stdout: Buffer.concat(stdout).toString() });
+			else complete(failed(code ?? signal ?? "unknown error"));
 		});
 	});
 }

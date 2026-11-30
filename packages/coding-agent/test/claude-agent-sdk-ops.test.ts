@@ -1,7 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { getAgentDir } from "../src/config.js";
@@ -12,6 +13,9 @@ import {
 	readClaudeVersion,
 	recordClaudeLimit,
 } from "../src/core/extensions/builtin/claude-agent-sdk-ops.js";
+
+import * as processes from "../src/utils/child-process.js";
+import * as shell from "../src/utils/shell.js";
 
 function fixture() {
 	return mkdtempSync(join(getAgentDir(), "ops-"));
@@ -236,6 +240,82 @@ it("AC-50 warns at the two-second cleanup bound when a group still exists", asyn
 		await vi.runAllTimersAsync();
 		await probe;
 	}
+});
+
+async function withProbe(run: (child: ChildProcess & { stdout: PassThrough; pid: number }) => Promise<void>) {
+	const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), pid: 2_000_000_000 });
+	try {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.spyOn(processes, "spawnHidden").mockReturnValue(child);
+		vi.spyOn(shell, "trackDetachedChildPid").mockImplementation(() => {});
+		vi.spyOn(shell, "untrackDetachedChildPid").mockImplementation(() => {});
+		await run(child);
+	} finally {
+		child.stdout.destroy();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	}
+}
+
+it.each(["close", "error", "timeout"])("AC-50 tracks the probe until %s and untracks once", async (end) => {
+	await withProbe(async (child) => {
+		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
+		const probe = readClaudeVersion("/fake-claude");
+		expect(shell.trackDetachedChildPid).toHaveBeenCalledExactlyOnceWith(child.pid);
+		expect(shell.untrackDetachedChildPid).not.toHaveBeenCalled();
+		if (end === "timeout") {
+			vi.advanceTimersByTime(60_000);
+			expect(shell.untrackDetachedChildPid).not.toHaveBeenCalled();
+			child.emit("exit", null, "SIGKILL");
+		} else if (end === "error") child.emit("error", Error("spawn failed"));
+		else child.emit("close", 0);
+		await probe;
+		expect(shell.untrackDetachedChildPid).toHaveBeenCalledExactlyOnceWith(child.pid);
+		child.emit("close", 1);
+		expect(shell.untrackDetachedChildPid).toHaveBeenCalledTimes(1);
+	});
+});
+
+it.each([
+	["win32", "timeout"],
+	["win32", "overflow"],
+	["linux", "overflow"],
+] as const)("AC-50 bounds %s %s without an exit event", async (platform, reason) => {
+	await withProbe(async (child) => {
+		vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		const group = vi.spyOn(processes, "processGroupExists").mockReturnValue(true);
+		const probe = readClaudeVersion("/fake-claude");
+		if (reason === "timeout") vi.advanceTimersByTime(60_000);
+		else child.stdout.write(Buffer.alloc(64 * 1024 + 1));
+		await vi.advanceTimersByTimeAsync(1_999);
+		expect(await Promise.race([probe, "pending"])).toBe("pending");
+		await vi.advanceTimersByTimeAsync(1);
+		const message =
+			reason === "timeout"
+				? "timed out after 60 seconds"
+				: "did not complete successfully (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)";
+		expect(await Promise.race([probe, "pending"])).toEqual({
+			error: `claude --version ${message}. Some Claude Code processes may still be running.`,
+		});
+		if (platform === "win32") expect(group).not.toHaveBeenCalled();
+	});
+});
+
+it("AC-50 signals only the group after the probe leader exits", async () => {
+	await withProbe(async (child) => {
+		vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+		const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw Object.assign(Error("no such process"), { code: "ESRCH" });
+		});
+		const probe = readClaudeVersion("/fake-claude");
+		Object.defineProperty(child, "exitCode", { value: 0, configurable: true });
+		child.emit("exit", 0);
+		vi.advanceTimersByTime(60_000);
+		expect(await probe).toEqual({ error: "claude --version timed out after 60 seconds." });
+		expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([[-child.pid, "SIGKILL"]]);
+	});
 });
 
 it("AC-50 keeps the version target aligned with the pinned local SDK metadata", () => {
