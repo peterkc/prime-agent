@@ -126,9 +126,15 @@ New fork-only files are not changes to pi-owned files.
     managed-update rows exercise pi's official identity, not a fictional Prime
     install. Stage 2 must resolve this before use.
   - Help/UI still shows the extra `agent` segment, producing
-    `~/.prime/agent/agent`: `src/cli/args.ts:415,462`,
-    `src/package-manager-cli.ts:313`, `src/extensions/mcp/cli.ts:43` and
-    `src/modes/interactive/components/config-selector.ts:206`.
+    `~/.prime/agent/agent`, in strings that contain `~/${CONFIG_DIR_NAME}/agent`:
+    the `--export` example and the agent-dir variable line in `src/cli/args.ts`,
+    the global settings help in `src/package-manager-cli.ts`, the MCP help in
+    `src/extensions/mcp/cli.ts` and the settings path in
+    `src/modes/interactive/components/config-selector.ts`.
+  - Comments and docs still say `--agent-dir` sets `PI_CODING_AGENT_DIR` and the
+    default is `~/.pi/agent`: the `getAgentDir()` comments in `src/config.ts`,
+    `src/cli/agent-dir-arg.ts`, `docs/cli.md`, `docs/environment-variables.md`
+    and `docs/terminal-setup.md`. Stage 2 owns those corrections.
   - MCP empty-state hints and auth credential help now use the configured folders.
     Docs that name `PI_` variables still describe pi; stage 2 owns those corrections.
   - Known unconverted identity consumers remain follow-ups for stage 2:

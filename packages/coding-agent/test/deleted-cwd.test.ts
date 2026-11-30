@@ -124,6 +124,35 @@ describe("startup with the project and user configuration in the same folder", (
 		});
 	}
 
+	test("refuses auth help when --agent-dir selects the project configuration folder", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-config-collision-"));
+		try {
+			const projectDir = join(root, "project");
+			const agentDir = join(projectDir, CONFIG_DIR_NAME);
+			mkdirSync(agentDir, { recursive: true });
+			vi.stubEnv("HOME", root);
+			vi.stubEnv(ENV_AGENT_DIR, undefined);
+			vi.spyOn(process, "cwd").mockReturnValue(projectDir);
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+			vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				throw new Error(`process.exit(${code})`);
+			}) as typeof process.exit);
+
+			await expect.soft(main(["--agent-dir", agentDir, "auth", "--help"])).rejects.toThrow("process.exit(1)");
+			expect
+				.soft(stderr)
+				.toHaveBeenCalledWith(
+					expect.stringContaining("The project configuration folder is also your user agent folder"),
+				);
+			expect(stdout).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test.each(["cleared", "explicit"] as const)(
 		"refuses a HOME session resumed from a project with %s agent override before HOME settings or migrations",
 		async (override) => {
