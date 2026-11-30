@@ -33,7 +33,6 @@ beforeEach(() => {
 		join(root, "packages/ai/src/models.generated.ts"),
 		'import { TEST_PROVIDER_CLASSIFIER_MODELS, TEST_PROVIDER_IMAGE_MODELS, TEST_PROVIDER_MODELS } from "./providers/test-provider.models.ts";\n',
 	);
-	writeFileSync(join(root, "packages/ai/src/providers/test-provider.models.ts"), "");
 });
 afterEach(() => {
 	mock.restoreAll();
