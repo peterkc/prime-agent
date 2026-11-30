@@ -251,7 +251,14 @@ export class ClaudeSdkProvider {
 		});
 		registerClaudeSdkCommand(pi, this.agentDir, !!missingAuthMessage);
 		pi.on("session_start", (_event, ctx) => {
-			owner.getNotify = () => (ctx.hasUI ? (text) => ctx.ui.notify(text, "warning") : undefined);
+			owner.getNotify = () => {
+				try {
+					return ctx.hasUI ? (text) => ctx.ui.notify(text, "warning") : undefined;
+				} catch {
+					// A stale ctx (session replaced or disposed) has no UI to warn; the snapshot is still recorded.
+					return undefined;
+				}
+			};
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});

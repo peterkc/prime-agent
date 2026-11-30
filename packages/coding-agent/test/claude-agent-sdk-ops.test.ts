@@ -162,7 +162,7 @@ it("AC-50 reads the version from a wrapper that waits for stdin EOF", async () =
 	const path = join(fixture(), "wrapper");
 	writeFileSync(path, "#!/bin/sh\ncat >/dev/null\necho 2.1.330\n", { mode: 0o700 });
 	const probe = readClaudeVersion(path);
-	vi.advanceTimersByTime(58_000);
+	vi.advanceTimersByTime(40_000);
 	expect(await probe).toEqual({ version: "2.1.330" });
 });
 

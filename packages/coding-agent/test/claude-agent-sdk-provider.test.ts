@@ -1415,6 +1415,29 @@ it("AC-27 records the latest SDK limit event per window in the agent folder", as
 	});
 });
 
+it("FR-26 keeps the limits snapshot when the fallback owner's session is stale", async () => {
+	const f = fixture(async function* () {
+		yield {
+			type: "rate_limit_event",
+			rate_limit_info: { status: "allowed", rateLimitType: "five_hour", resetsAt: 2_000_000_000 },
+		};
+		yield* textTurn("end_turn");
+	});
+	const h = await createHarness({ extensionFactories: [f.provider.extension] });
+	try {
+		await h.session.bindExtensions({});
+		h.session.extensionRunner.invalidate();
+		const result = await getApiProvider(model.api)!.streamSimple(model, context, {}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(JSON.parse(readFileSync(join(f.dir, "claude-sdk", "limits", "default.json"), "utf8"))).toHaveProperty(
+			"five_hour.status",
+			"allowed",
+		);
+	} finally {
+		h.cleanup();
+	}
+});
+
 it("FR-27 leaves a headless session's warning window available to a UI session", async () => {
 	const f = fixture(async function* () {
 		yield {
