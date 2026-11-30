@@ -1,1 +1,0 @@
-- Removed the Baseten test check for `zai-org/GLM-5.2-Fast`, which the live model listing dropped (upstream pi `1ee6281d5679e8cc27233d5ef06f976b800ba487`).
