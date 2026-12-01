@@ -682,7 +682,7 @@ export function buildSessionContext(
 							? "[goal: continuation]"
 							: type === BEADS_CONTEXT_CUSTOM_TYPE
 								? "[beads-context: superseded]"
-								: "[python-state: superseded by the notice after the compaction]";
+								: "[python-state: superseded]";
 					retainedMessages.push(
 						createCustomMessage(STATE_PLACEHOLDER_CUSTOM_TYPE, stub, false, undefined, entry.timestamp),
 					);

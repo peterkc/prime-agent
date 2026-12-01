@@ -1,3 +1,3 @@
 - Changed Python state notices to show counts, a bounded scratch index, and how to list all names.
-- Removed stale Python, goal, and Beads notices from the context kept across compaction.
-- Changed context on the first reload after upgrade: a session already in a compaction cycle may drop notices sent earlier in that cycle. This costs one provider cache miss per session on direct routes. Meridian keeps the old content.
+- Replaced stale Python, goal, and Beads notices in the context kept across compaction with one-line placeholders, and omitted restored Python state notices.
+- Changed context on the first reload after upgrade so a session already in a compaction cycle may drop notices sent earlier in that cycle, which costs one cache miss on direct provider routes.

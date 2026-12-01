@@ -706,13 +706,13 @@ describe("AgentSession compaction", () => {
 		for (const request of requests) {
 			const view = request.messages.map(getMessageText);
 			expect(view.slice(1, 12)).toEqual([
-				"[python-state: superseded by the notice after the compaction]",
+				"[python-state: superseded]",
 				"[goal: continuation]",
 				"[beads-context: superseded]",
 				"marker:primary",
 				"resumed",
 				"marker:goal2",
-				"[python-state: superseded by the notice after the compaction]",
+				"[python-state: superseded]",
 				"marker:beads2",
 				"before compaction",
 				"reply",
@@ -789,10 +789,7 @@ describe("AgentSession compaction", () => {
 		await h.session.prompt("inspect");
 		expect(messages.slice(1, 5).map((m) => [m.role, getMessageText(m).split("\n")[0]])).toEqual([
 			["assistant", "A"],
-			[
-				"user",
-				kind === "goal" ? "[goal: continuation]" : "[python-state: superseded by the notice after the compaction]",
-			],
+			["user", kind === "goal" ? "[goal: continuation]" : "[python-state: superseded]"],
 			["assistant", "B"],
 			["user", kind === "goal" ? "goal two" : "[python-state]"],
 		]);
