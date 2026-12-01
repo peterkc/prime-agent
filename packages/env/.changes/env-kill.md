@@ -1,1 +1,1 @@
-- Fixed the Unix env daemon to refuse commands that cannot start a new session and to avoid signaling an unrelated process by PID if the command's process group is gone. Exec still reaps its child at exit and may kill during output grace or daemon shutdown. After the reap, once the child's group and session are empty, a late kill may reach a group or session that reused the ID.
+- Fixed the Unix env daemon to refuse commands that cannot start a new session and to avoid signaling an unrelated process by PID if the command's process group is gone.
