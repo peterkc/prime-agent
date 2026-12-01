@@ -2452,6 +2452,23 @@ it.each(["five minute", "mixed tier", "off", "disabled before due", "moved", "di
 	},
 );
 
+it("AC-35 schedules no beat for an RLM child session", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const header = h.session.sessionManager.getHeader();
+		if (!header) throw Error("missing header");
+		header.rlmDepth = 1;
+		await endKeepaliveTurn(h, id);
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(0);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
 it.each([
 	["agent_start", false],
 	["turn_start", false],

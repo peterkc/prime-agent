@@ -227,7 +227,8 @@ Prime Agent ships these built-in extensions:
   - `cacheKeepalive` is off by default. When on, Prime can send up to three paid
     requests on the session's profile, 55 minutes apart while the session is idle,
     after a turn that wrote only the one-hour cache tier. These requests do not
-    change the saved conversation.
+    change the saved conversation. Subagent sessions send none, and pinning or
+    unpinning a profile or switching models cancels the pending requests.
 
   Claude Code writes transcripts under `projects/` in the selected profile's
   `config_dir`. For a folderless profile it uses `$CLAUDE_CONFIG_DIR/projects`

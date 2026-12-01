@@ -269,7 +269,9 @@ export class ClaudeSdkProvider {
 		pi.on("session_compact", cancelKeepalive);
 		pi.on("session_before_tree", cancelKeepalive);
 		pi.on("session_tree", cancelKeepalive);
-		pi.on("agent_end", ({ messages }) => {
+		pi.on("agent_end", ({ messages }, ctx) => {
+			// FR-34: RLM child sessions (depth above 0) keep no cache warm; only sessions the user works in do.
+			if ((ctx.sessionManager.getHeader()?.rlmDepth ?? 0) > 0) return;
 			for (let i = messages.length - 1; i >= 0; i--) {
 				const message = messages[i];
 				if (message.role === "assistant") {
