@@ -5,7 +5,7 @@ const previous = config.readClaudeSettings(dir);
 process.once("message", async () => {
 	try {
 		if (key === "assign") {
-			await config.assignClaudeProfile(dir, "shared");
+			await config.selectClaudeProfile(dir, "shared");
 		} else if (key === "pin") await config.pinClaudeProfile(dir, "shared", serialized);
 		else await config.saveClaudeSettings(dir, { [key]: JSON.parse(serialized) });
 	} catch (error) {

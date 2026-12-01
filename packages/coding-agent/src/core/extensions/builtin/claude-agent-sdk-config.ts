@@ -162,13 +162,14 @@ async function withRecord<T>(
 		return work(record, (next) => writeJson(path, next));
 	});
 }
-export function assignClaudeProfile(agentDir: string, id: string) {
-	return withRecord(agentDir, id, (record, save) => {
+export function selectClaudeProfile(agentDir: string, id?: string) {
+	function select(record?: ProfileRecord, save?: (record: ProfileRecord) => void) {
 		const settings = readTurnSettings(agentDir);
 		const selected = selectProfile(settings, record);
-		if (selected.profile.name !== record?.profile) save({ profile: selected.profile.name, pinned: false });
+		if (selected.profile.name !== record?.profile) save?.({ profile: selected.profile.name, pinned: false });
 		return { ...selected, settings };
-	});
+	}
+	return id ? withRecord(agentDir, id, select) : select();
 }
 export async function pinClaudeProfile(agentDir: string, id: string, name: string) {
 	function check() {

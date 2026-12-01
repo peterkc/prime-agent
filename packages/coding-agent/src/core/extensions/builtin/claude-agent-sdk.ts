@@ -58,14 +58,14 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import type { ExtensionFactory } from "../types.js";
 import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
-import { assignClaudeProfile, readClaudeSettings, readTurnSettings } from "./claude-agent-sdk-config.js";
+import { readClaudeSettings, readTurnSettings, selectClaudeProfile } from "./claude-agent-sdk-config.js";
 import {
 	claudeChildEnv,
 	claudeQueryLimit,
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
-import { loginError, selectProfile } from "./claude-agent-sdk-profiles.js";
+import { loginError } from "./claude-agent-sdk-profiles.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 import { aliasPrimeTools, primeMcpPrefix, repairToolInput } from "./claude-agent-sdk-tool-input.js";
 
@@ -312,12 +312,12 @@ export class ClaudeSdkProvider {
 		try {
 			if (options?.signal?.aborted) ctrl.abort();
 			ctrl.signal.throwIfAborted();
-			let settings = readTurnSettings(this.agentDir);
-			const slot = claudeQueryLimit.acquire(settings.maxConcurrentQueries, ctrl.signal);
+			const { maxConcurrentQueries } = readTurnSettings(this.agentDir);
+			const slot = claudeQueryLimit.acquire(maxConcurrentQueries, ctrl.signal);
 			if (typeof slot === "function") releaseSlot = slot;
 			else {
 				releaseSlot = await slot;
-				settings = readTurnSettings(this.agentDir);
+				readTurnSettings(this.agentDir);
 			}
 			const tools = aliasPrimeTools(context.tools ?? []);
 			const maxTokens = options?.maxTokens ?? model.maxTokens;
@@ -337,13 +337,8 @@ export class ClaudeSdkProvider {
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
-				if (replay && !options?.sessionId) settings = readTurnSettings(this.agentDir);
-				const selection = options?.sessionId
-					? await assignClaudeProfile(this.agentDir, options.sessionId)
-					: { ...selectProfile(settings), settings };
+				const { profile, removed, settings } = await selectClaudeProfile(this.agentDir, options?.sessionId);
 				ctrl.signal.throwIfAborted();
-				const { profile, removed } = selection;
-				settings = selection.settings;
 				const path = resolveClaudeExecutable(settings.claudePath);
 				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });

@@ -1891,6 +1891,23 @@ it.each(["unmarked", "named", "removed", "resume miss"])("AC-16 AC-36 checkpoint
 	expect(JSON.stringify(prompts.at(-1))).toContain("answer 1");
 	expect(JSON.stringify(prompts.at(-1))).toContain("Hello");
 });
+it.each([
+	[undefined, "/two"],
+	[profileSession, "/one"],
+] as const)("L4-G10 uses updated settings on replay for session ID %s", async (sessionId, replayFolder) => {
+	const { history } = await checkpointFixture("one");
+	const f = profileFixture(async function* ({ options }) {
+		if (options.resume) {
+			configure(f, { profiles: pair, active: "two", transcriptRetentionDays: 17 });
+			throw Error("No conversation found with session ID missing");
+		}
+		yield* normalTurn();
+	});
+	const msg = await f.provider.streamSimple(model, history, { sessionId }).result();
+	expect(msg.stopReason).toBe("stop");
+	expect(f.folders()).toEqual(["/one", replayFolder]);
+	expect(f.query.mock.calls[1][0].options.settings).toMatchObject({ cleanupPeriodDays: 17 });
+});
 it("L4-G4 keeps the removed-profile diagnostic when a resume miss triggers replay", async () => {
 	const { history } = await checkpointFixture("one");
 	const f = profileFixture(async function* ({ options }) {
