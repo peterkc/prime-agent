@@ -33,6 +33,7 @@ event.
 | `snapshot` | `{"type":"snapshot","id":str,"path":str,"manifest_path":str,"max_bytes"?:int,"max_variable_bytes"?:int,"prune_oversized"?:bool}` |
 | `restore` | `{"type":"restore","id":str,"path":str}` |
 | `list_names` | `{"type":"list_names","id":str}` |
+| `read_scratch_index` | `{"type":"read_scratch_index","id":str}` |
 | `shutdown` | `{"type":"shutdown","id"?:str}` |
 
 Requests other than `interrupt` and `host_reply` run strictly in order, one at
@@ -74,7 +75,8 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
 - `{"event":"done","id":str,"status":"ok"|"error"}` — exactly one per id'd
   request, always after all of that request's other events. A snapshot `done`
   adds `saved`, `skipped`, `pruned`, `bytes`; a restore `done` adds `restored`,
-  `failed`; a `list_names` `done` adds `names`; a failed snapshot/restore adds
+  `failed`; `list_names` adds `names`; `read_scratch_index` adds `entries`,
+  `total`, and `index_status`. A failed snapshot or restore adds
   `reason`. Restoring a missing file reports `status:"ok"` with empty
   `restored`/`failed` lists and `reason:"snapshot not found"`.
 
@@ -177,6 +179,14 @@ fail with `status:"error"` and a `reason`.
 
 `list_names` replies with `done` carrying `names`: the sorted user-defined
 top-level names under the same filter the snapshot applies.
+
+`read_scratch_index` reads the top-level `scratch_index` without calling user
+code. It accepts only a built-in `dict` with built-in `str` keys and values,
+not subclasses. `entries` contains the first 20 `[name, purpose]` pairs at
+most, with each string cut to 120 characters. `total` is the number of entries
+before truncation. `index_status` is `ok` for a valid dict (including an empty one),
+`absent` when the name is not defined, and `ignored` for any other value.
+Both `absent` and `ignored` return `entries: []` and `total: 0`.
 
 ## Shutdown
 

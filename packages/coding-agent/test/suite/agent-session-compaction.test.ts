@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AgentMessage, ShouldStopAfterTurnContext } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
+	type Context,
 	fauxAssistantMessage,
 	fauxToolCall,
 	type Model,
@@ -19,11 +20,13 @@ import type { AgentSession } from "../../src/core/agent-session.js";
 import { AgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { collectEntriesForBranchSummary } from "../../src/core/compaction/branch-summarization.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
+import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { convertToLlm } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
+import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { assistantMsg, userMsg } from "../utilities.js";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.js";
 import { createDeferred } from "./scheduling.js";
@@ -493,6 +496,305 @@ describe("AgentSession compaction", () => {
 			expect(readFileSync(path).equals(sourceBytes)).toBe(true);
 		},
 	);
+	it("pi-rm4rb.1: bounds live and restored kernel notices in the next request", async () => {
+		const h = await createHarness({
+			extensionFactories: [extensionCompaction()],
+			settings: { compaction: { keepRecentTokens: 1 } },
+		});
+		harnesses.push(h);
+		const names = Array.from({ length: 5000 }, (_, i) => `live_${i}`);
+		const lost = Array.from({ length: 30 }, (_, i) => `lost_${i}`);
+		const entries: [string, string][] = Array.from({ length: 20 }, (_, i) => [`index_${i}`, "purpose".repeat(40)]);
+		entries[0] = ["index_0", "a\nb\u2028c"];
+		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(lost);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue(names);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue({
+			status: "ok",
+			entries,
+			total: 25,
+		});
+		h.setResponses([fauxAssistantMessage("seed reply"), fauxAssistantMessage("kept reply")]);
+		await h.session.prompt("seed");
+		await h.session.prompt("keep");
+		await h.session.compact();
+		(h.session as unknown as { _onIpythonStateRestored(r: RestoreResult): void })._onIpythonStateRestored({
+			restored: names,
+			failed: lost.map((name) => ({ name, reason: "missing" })),
+			path: "snapshot",
+		});
+		let notices: string[] = [];
+		h.setResponses([
+			(context) => {
+				notices = context.messages.map(getMessageText).filter((s) => s.startsWith("[python-state"));
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await h.session.prompt("inspect");
+		expect(notices).toHaveLength(2);
+		const [live, restored] = notices;
+		expect(live).toMatch(/^\[python-state\]\n\n/);
+		expect(live).toContain("5000 names are defined.");
+		expect(restored).toMatch(/^\[python-state-restored\]\n\n/);
+		expect(restored).toContain("5000 names were restored.");
+		for (const text of notices) {
+			expect(text.length).toBeLessThanOrEqual(3000);
+			expect(text.match(/lost_\d+/g)).toEqual(lost.slice(0, 20));
+			expect(text).toContain("and 10 more");
+			expect(text).not.toContain("live_");
+			expect(text.split("\n").at(-1)).toMatch(/dir\(\).*ipython/);
+		}
+		expect(live.split("\n").filter((l) => l.startsWith("index_"))).toEqual([
+			"index_0: a b c",
+			...entries.slice(1).map(([k, v]) => `${k}: ${v}`.slice(0, 120)),
+		]);
+		expect(live).toContain("and 5 more");
+		expect(restored).not.toContain("scratch_index");
+		expect(
+			h.sessionManager
+				.getEntries()
+				.filter(
+					(e) => e.type === "custom_message" && ["ipython_state", "ipython_state_restored"].includes(e.customType),
+				)
+				.map((e) => e.type === "custom_message" && [e.customType, e.display]),
+		).toEqual([
+			["ipython_state", false],
+			["ipython_state_restored", true],
+		]);
+	});
+
+	it.each([
+		"empty",
+		"listing timeout",
+		"stopped",
+		"stops during read",
+		"index failure",
+		"ignored index",
+		"over budget",
+	])("pi-rm4rb.1: live notice for %s", async (mode) => {
+		const h = await createHarness();
+		harnesses.push(h);
+		const pruned = mode === "over budget" ? ["tooBig".repeat(700)] : ["removed_input"];
+		let running = mode !== "stopped";
+		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockImplementation(() => running);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(pruned);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockImplementation(async () =>
+			mode === "listing timeout"
+				? await new Promise<string[] | null>(() => {})
+				: mode === "empty"
+					? []
+					: ["survivor"],
+		);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockImplementation(async () => {
+			if (mode === "stops during read") running = false;
+			return mode === "index failure"
+				? null
+				: {
+						status: mode === "ignored index" ? "ignored" : "ok",
+						entries: mode === "over budget" ? [["key", "purpose"]] : [],
+						total: Number(mode === "over budget"),
+					};
+		});
+		vi.useFakeTimers();
+		const sync = (
+			h.session as unknown as { _syncKernelStateAfterCompaction(): Promise<void> }
+		)._syncKernelStateAfterCompaction();
+		await vi.advanceTimersByTimeAsync(5000);
+		await sync;
+		const blocks = h.session.messages
+			.filter((m) => m.role === "custom" && m.customType === "ipython_state")
+			.map(getMessageText);
+		if (mode === "stopped" || mode === "stops during read") expect(blocks).toEqual([]);
+		else {
+			expect(blocks).toHaveLength(1);
+			const [text] = blocks;
+			expect(text).toMatch(/dir\(\).*ipython/);
+			expect(text.length).toBeLessThanOrEqual(3000);
+			if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
+			if (mode === "listing timeout") {
+				expect(text).toMatch(/name listing is unavailable/i);
+				expect(text).toContain("removed_input");
+				expect(text).not.toMatch(/survivor|names are defined|scratch_index/);
+			}
+			if (mode === "ignored index")
+				expect(text).toContain("scratch_index was ignored: it must be a plain dict of str to str.");
+			if (mode === "index failure") {
+				expect(text).toContain("1 names are defined.");
+				expect(text).toMatch(/scratch_index is unavailable/);
+			}
+			if (mode === "over budget") {
+				expect(text.match(/and 1 more/g)).toHaveLength(2);
+				expect(text).not.toMatch(/tooBig|purpose/);
+			}
+		}
+	});
+
+	it("pi-rm4rb.1: filters only the kept tail, preserves request prefixes and rebuilds the same request", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const fixedPrompt: ExtensionFactory = (pi) => {
+			pi.on("before_agent_start", () => ({ systemPrompt: "fixed prompt" }));
+		};
+		let firstKept = "";
+		const h = await createHarness({
+			persistSession: true,
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				fixedPrompt,
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "fixed summary",
+							firstKeptEntryId: firstKept,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(h);
+		h.setResponses([fauxAssistantMessage("seed reply")]);
+		await h.session.prompt("seed");
+		const requests: Context[] = [];
+		const capture = (context: Context) => {
+			requests.push(JSON.parse(JSON.stringify(context)));
+			return fauxAssistantMessage("reply");
+		};
+		const addBlock = async (type: string, marker: string) => {
+			await h.session.sendCustomMessage({ customType: type, content: `marker:${marker}`, display: false });
+			return h.sessionManager.getLeafId()!;
+		};
+		const markers = (context: Context) =>
+			context.messages.map(getMessageText).filter((text) => text.startsWith("marker:"));
+		firstKept = await addBlock("ipython_state", "live1");
+		await addBlock("goal_context", "goal1");
+		await addBlock("prime-beads-context/v1", "beads1");
+		await h.session.sendCustomMessage(
+			{ customType: "ipython_state_restored", content: "marker:restored", display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		h.setResponses([fauxAssistantMessage("resumed")]);
+		await h.session.prompt("marker:primary");
+		await addBlock("goal_context", "goal2");
+		await addBlock("ipython_state", "live2");
+		await addBlock("prime-beads-context/v1", "beads2");
+		h.setResponses([capture]);
+		await h.session.prompt("before compaction");
+		expect(markers(requests.pop()!)).toEqual([
+			"marker:live1",
+			"marker:goal1",
+			"marker:beads1",
+			"marker:restored",
+			"marker:primary",
+			"marker:goal2",
+			"marker:live2",
+			"marker:beads2",
+		]);
+		await h.session.compact();
+		const post = await addBlock("prime-beads-context/v1", "post");
+		h.setResponses([capture, capture, capture]);
+		await h.session.prompt("first");
+		await h.session.prompt("second");
+		// Replay the same next input on a cold copy of this exact request boundary.
+		const file = join(h.tempDir, "replay.jsonl");
+		fs.copyFileSync(h.sessionManager.getSessionFile()!, file);
+		await h.session.prompt("third");
+		const reopened = await createHarness({ existingSessionFile: file, extensionFactories: [fixedPrompt] });
+		harnesses.push(reopened);
+		reopened.setResponses([capture]);
+		await reopened.session.prompt("third");
+		expect(requests).toHaveLength(4);
+		for (const request of requests) {
+			const view = request.messages.map(getMessageText);
+			expect(view.slice(1, 12)).toEqual([
+				"[python-state: superseded]",
+				"[goal: continuation]",
+				"[beads-context: superseded]",
+				"marker:primary",
+				"resumed",
+				"marker:goal2",
+				"[python-state: superseded]",
+				"marker:beads2",
+				"before compaction",
+				"reply",
+				"marker:post",
+			]);
+			expect(
+				request.messages.some((m, i) => m.role === "assistant" && request.messages[i - 1]?.role === "assistant"),
+			).toBe(false);
+		}
+		const retainedStubs = h.session.messages.filter(
+			(m) => m.role === "custom" && m.customType === "compaction_state_placeholder",
+		);
+		expect(retainedStubs).toHaveLength(4);
+		expect(retainedStubs.every((m) => m.role === "custom" && !m.display)).toBe(true);
+		expect(
+			h.sessionManager
+				.getEntries()
+				.some((e) => e.type === "custom_message" && e.customType === "compaction_state_placeholder"),
+		).toBe(false);
+		for (let i = 1; i < 3; i++)
+			expect(requests[i].messages.slice(0, requests[i - 1].messages.length)).toEqual(requests[i - 1].messages);
+		expect(requests[3]).toEqual(requests[2]);
+		firstKept = post;
+		await addBlock("ipython_state", "laterLive");
+		await addBlock("prime-beads-context/v1", "laterBeads");
+		await h.session.compact();
+		expect(h.session.messages.map(getMessageText).filter((text) => text.startsWith("marker:"))).toEqual([
+			"marker:laterBeads",
+		]);
+	});
+
+	it.each(["goal", "python"])("pi-rm4rb.1: %s stub separates two assistant replies", async (kind) => {
+		let kept = "";
+		const h = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (e) => ({
+						compaction: { summary: "fixed", firstKeptEntryId: kept, tokensBefore: e.preparation.tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(h);
+		h.setResponses([fauxAssistantMessage("seed"), fauxAssistantMessage("A"), fauxAssistantMessage("B")]);
+		await h.session.prompt("old");
+		await h.session.prompt("keep");
+		kept = h.sessionManager.getLeafId()!;
+		if (kind === "goal")
+			await h.session.sendCustomMessage({ customType: "goal_context", content: "goal one", display: false });
+		else {
+			vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue([]);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue([]);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue({
+				status: "absent",
+				entries: [],
+				total: 0,
+			});
+			await h.session.compact();
+		}
+		await h.session.agent.continue();
+		await h.session.waitForIdle();
+		if (kind === "goal")
+			await h.session.sendCustomMessage({ customType: "goal_context", content: "goal two", display: false });
+		await h.session.compact();
+		let messages: Context["messages"] = [];
+		h.setResponses([
+			(context) => {
+				messages = context.messages;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await h.session.prompt("inspect");
+		expect(messages.slice(1, 5).map((m) => [m.role, getMessageText(m).split("\n")[0]])).toEqual([
+			["assistant", "A"],
+			["user", kind === "goal" ? "[goal: continuation]" : "[python-state: superseded]"],
+			["assistant", "B"],
+			["user", kind === "goal" ? "goal two" : "[python-state]"],
+		]);
+		expect(messages.some((m, i) => m.role === "assistant" && messages[i - 1]?.role === "assistant")).toBe(false);
+	});
 	it("manually compacts using an extension-provided summary", async () => {
 		const harness = await createHarness({
 			settings: { compaction: { keepRecentTokens: 1 } },

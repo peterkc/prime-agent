@@ -54,6 +54,7 @@ import {
 	parseSentAgentMessage,
 	RESTORE_EXECUTION_TIMEOUT_MS,
 	raceStartupWithAbort,
+	type ScratchIndex,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "./shared.js";
 import {
@@ -1727,6 +1728,33 @@ export class ReplKernelManager {
 			return asStringArray(r.doneFields.names);
 		} catch (error) {
 			this.appendKernelDiagnostic(`namespace listing error: ${errorMessage(error)}`);
+			return null;
+		}
+	}
+
+	async readScratchIndex(signal?: AbortSignal): Promise<ScratchIndex | null> {
+		if (!this.isRunning) return null;
+		try {
+			const r = await this.enqueueRequest({ type: "read_scratch_index" }, "", { internal: true, signal });
+			if (r.status !== "ok" || !r.doneFields) throw new Error(r.error?.evalue ?? r.stderr);
+			const { entries, total, index_status: status } = r.doneFields;
+			if (
+				(status !== "ok" && status !== "absent" && status !== "ignored") ||
+				(status !== "ok" && total !== 0) ||
+				!Array.isArray(entries) ||
+				typeof total !== "number" ||
+				!Number.isSafeInteger(total) ||
+				total < 0 ||
+				entries.length !== Math.min(20, total) ||
+				!entries.every(
+					(e): e is [string, string] =>
+						Array.isArray(e) && e.length === 2 && typeof e[0] === "string" && typeof e[1] === "string",
+				)
+			)
+				throw new Error("invalid scratch_index response");
+			return { entries, total, status };
+		} catch (error) {
+			this.appendKernelDiagnostic(`scratch_index read failed: ${errorMessage(error)}`);
 			return null;
 		}
 	}

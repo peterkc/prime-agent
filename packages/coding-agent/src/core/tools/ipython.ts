@@ -17,6 +17,7 @@ import {
 	type KernelDiffDisplay,
 	type KernelSentAgentMessage,
 	ReplKernelManager,
+	type ScratchIndex,
 } from "../kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
@@ -403,6 +404,11 @@ export class IpythonKernelProvisioner {
 	async listNamespaceNames(signal?: AbortSignal): Promise<string[] | null> {
 		const m = this.startedManager ?? (await this.managerPromise?.catch(() => undefined));
 		return (await m?.listNamespaceNames(signal)) ?? null;
+	}
+
+	async readScratchIndex(signal?: AbortSignal): Promise<ScratchIndex | null> {
+		const m = this.startedManager ?? (await this.managerPromise?.catch(() => undefined));
+		return (await m?.readScratchIndex(signal)) ?? null;
 	}
 
 	/** Dispose the kernel owned by this provisioner, including one still starting up. */

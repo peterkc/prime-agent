@@ -283,6 +283,12 @@ export interface KernelShutdownOptions {
 	drainHostRequests?: boolean;
 }
 
+export interface ScratchIndex {
+	readonly status: "ok" | "absent" | "ignored";
+	readonly entries: readonly [string, string][];
+	readonly total: number;
+}
+
 /** Public surface every kernel client exposes to the provisioner and session layer. */
 export interface KernelClient {
 	readonly ownerSessionId: string | undefined;
@@ -300,6 +306,7 @@ export interface KernelClient {
 	pruneOversizedVariables(): Promise<SnapshotResult | null>;
 	restoreState(): Promise<RestoreResult | null>;
 	listNamespaceNames(signal?: AbortSignal): Promise<string[] | null>;
+	readScratchIndex(signal?: AbortSignal): Promise<ScratchIndex | null>;
 }
 
 // One registry serves every client kind; two parallel registries would

@@ -192,7 +192,7 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { HostRequestHandlers, KernelSentAgentMessage } from "./kernel/index.js";
+import type { HostRequestHandlers, KernelSentAgentMessage, ScratchIndex } from "./kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -219,6 +219,7 @@ import {
 	type HarnessDigestDetails,
 	HEARTBEAT_PROMPT_CUSTOM_TYPE,
 	HEARTBEAT_PROMPT_PREVIEW_LABEL,
+	IPYTHON_STATE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 	isSessionSlashCommandMessage,
 	PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE,
@@ -1155,6 +1156,56 @@ interface RlmSubagentModelSelection {
 }
 
 const KERNEL_STATE_LISTING_TIMEOUT_MS = 5000;
+
+async function readKernelNoticeField<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), KERNEL_STATE_LISTING_TIMEOUT_MS);
+	timer.unref();
+	try {
+		// A queued request may still be waiting for its slot when it is aborted.
+		const deadline = new Promise<null>((resolve) =>
+			abort.signal.addEventListener("abort", () => resolve(null), { once: true }),
+		);
+		return await Promise.race([read(abort.signal), deadline]).catch(() => null);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function kernelNotice(
+	header: string,
+	description: string,
+	listLabel: string,
+	names: readonly string[],
+	index?: ScratchIndex | null,
+): string {
+	const shown = names.slice(0, 20).map((name) => name.slice(0, 3001));
+	const entries =
+		index?.entries
+			.slice(0, 20)
+			.map(([name, purpose]) =>
+				`${name.slice(0, 118)}: ${purpose}`.slice(0, 120).replace(/[\r\n\u2028\u2029]/g, " "),
+			) ?? [];
+	for (;;) {
+		const lines = [header, "", description];
+		if (names.length) {
+			const omitted = names.length - shown.length;
+			lines.push(`${listLabel}: ${[...shown, ...(omitted ? [`and ${omitted} more`] : [])].join(", ")}.`);
+		}
+		if (index === null) lines.push("The scratch_index is unavailable.");
+		else if (index?.status === "ignored")
+			lines.push("scratch_index was ignored: it must be a plain dict of str to str.");
+		else if (index?.total) {
+			lines.push("scratch_index:", ...entries);
+			if (index.total > entries.length) lines.push(`and ${index.total - entries.length} more`);
+		}
+		lines.push("Run dir() in ipython for the full list of names.");
+		const content = lines.join("\n");
+		if (content.length <= 3000) return content;
+		if (entries.length) entries.pop();
+		else shown.pop();
+	}
+}
 
 /**
  * No-model sentinel for a tombstoned run-less deletion: mirrors the agent core's
@@ -9065,34 +9116,26 @@ export class AgentSession {
 		const provisioner = this._ipythonKernelProvisioner;
 		if (!provisioner?.hasRunningKernel) return;
 		const pruned = await provisioner.pruneOversizedVariables().catch(() => null);
-		const abort = new AbortController();
-		const timer = setTimeout(() => abort.abort(), KERNEL_STATE_LISTING_TIMEOUT_MS);
-		if (typeof timer === "object" && "unref" in timer) timer.unref();
-		let names: string[] | null;
-		try {
-			names = await provisioner.listNamespaceNames(abort.signal).catch(() => null);
-		} finally {
-			clearTimeout(timer);
-		}
-		if (names === null && !provisioner.hasRunningKernel) return;
+		const names = await readKernelNoticeField((signal) => provisioner.listNamespaceNames(signal));
+		const index =
+			names === null ? undefined : await readKernelNoticeField((signal) => provisioner.readScratchIndex(signal));
+		if (!provisioner.hasRunningKernel) return;
 		const detail =
 			names === null
-				? ""
-				: names.length > 0
-					? ` These names are still defined: ${names.join(", ")}.`
-					: " You have not defined any names yet.";
-		const prunedDetail =
-			pruned && pruned.length > 0
-				? ` Variables above the per-variable snapshot limit were removed: ${pruned.join(", ")}.`
-				: "";
-		const content = [
+				? "The name listing is unavailable."
+				: names.length
+					? `${names.length} names are defined.`
+					: "You have not defined any names yet.";
+		const content = kernelNotice(
 			"[python-state]",
-			"",
-			`Your Python kernel persisted through compaction; its remaining variables, imports, and helpers are still available.${prunedDetail}${detail}`,
-		].join("\n");
+			`Your Python kernel persisted through compaction. ${detail}`,
+			"Variables above the per-variable snapshot limit were removed",
+			pruned ?? [],
+			index,
+		);
 		const message = {
 			role: "custom" as const,
-			customType: "ipython_state",
+			customType: IPYTHON_STATE_CUSTOM_TYPE,
 			content,
 			display: false,
 			timestamp: Date.now(),
@@ -9139,25 +9182,19 @@ export class AgentSession {
 	}
 
 	private _onIpythonStateRestored(result: RestoreResult): void {
-		const lines = ["[python-state-restored]", ""];
-		if (result.restored.length > 0) {
-			lines.push(
-				`Your Python kernel state was revived from your previous session. These names are available again: ${result.restored.join(", ")}.`,
-			);
-		} else {
-			lines.push(
-				"Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.",
-			);
-		}
-		if (result.failed.length > 0) {
-			lines.push(
-				`These could not be restored and must be recreated if needed: ${result.failed.map((f) => f.name).join(", ")}.`,
-			);
-		}
+		const description = result.restored.length
+			? `Your Python kernel state was revived from your previous session. ${result.restored.length} names were restored.`
+			: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
+		const content = kernelNotice(
+			"[python-state-restored]",
+			description,
+			"These could not be restored and must be recreated if needed",
+			result.failed.map((failure) => failure.name),
+		);
 		void this.sendCustomMessage(
 			{
 				customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
-				content: lines.join("\n"),
+				content,
 				display: true,
 				details: { restored: result.restored.length > 0 },
 			},

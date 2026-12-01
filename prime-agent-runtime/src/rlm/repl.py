@@ -1182,6 +1182,34 @@ async def _handle_list_names(req: dict[str, Any], ns: dict[str, Any]) -> None:
     _send({"event": "done", "id": req["id"], "status": "ok", "names": _list_names(ns)})
 
 
+async def _handle_read_scratch_index(
+    req: dict[str, Any], ns: dict[str, Any]
+) -> None:
+    # Exact built-ins only: namespace keys and subclasses can have hooks.
+    missing = object()
+    index = next(
+        (v for k, v in ns.items() if type(k) is str and k == "scratch_index"),
+        missing,
+    )
+    index_status = "absent" if index is missing else "ignored"
+    entries = []
+    total = 0
+    if type(index) is dict:
+        for key, value in index.items():
+            if type(key) is not str or type(value) is not str:
+                entries = []
+                break
+            if len(entries) < 20:
+                entries.append((key[:120], value[:120]))
+        else:
+            index_status = "ok"
+            total = len(index)
+    _send({
+        "event": "done", "id": req["id"], "status": "ok",
+        "entries": entries, "total": total, "index_status": index_status,
+    })
+
+
 async def _handle_request(
     handler: Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]],
     req: dict[str, Any],
@@ -1231,6 +1259,8 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
             await _handle_request(_handle_state, req, ns)
         elif rtype == "list_names":
             await _handle_request(_handle_list_names, req, ns)
+        elif rtype == "read_scratch_index":
+            await _handle_request(_handle_read_scratch_index, req, ns)
 
 
 _REQUIRED_FIELDS = {
@@ -1238,6 +1268,7 @@ _REQUIRED_FIELDS = {
     "snapshot": ("id", "path", "manifest_path"),
     "restore": ("id", "path"),
     "list_names": ("id",),
+    "read_scratch_index": ("id",),
     "shutdown": (),
 }
 
