@@ -1979,7 +1979,7 @@ describe("AgentSession queue regressions", () => {
 			fauxAssistantMessage("original turn complete"),
 			(context) => {
 				providerSawRestoreContext = context.messages.some((message) =>
-					getMessageText(message).includes("These names are available again: alpha, beta."),
+					getMessageText(message).includes("2 names were restored."),
 				);
 				return fauxAssistantMessage("queued turn complete");
 			},

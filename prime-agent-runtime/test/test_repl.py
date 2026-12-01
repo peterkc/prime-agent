@@ -1310,6 +1310,24 @@ class ReplTest(unittest.TestCase):
         events = self.repl.execute("ok", "'alive'")
         self.assertEqual(one(events, "result")["text"], "'alive'")
 
+    def test_read_scratch_index(self):
+        for value, total in (
+            ("{str(i): 'x' * 150 for i in range(25)}", 25),
+            ("[]", 0),
+            ("{**{str(i): 'ok' for i in range(25)}, 'bad': 1}", 0),
+            ("{1: 'not a name'}", 0),
+        ):
+            with self.subTest(value=value):
+                result = self.repl.execute("set", f"scratch_index = {value}")
+                self.assertEqual(one(result, "done")["status"], "ok")
+                self.repl.send({"type": "read_scratch_index", "id": "idx"})
+                done = one(self.repl.until_done("idx"), "done")
+                self.assertEqual(done["status"], "ok")
+                self.assertEqual(done["total"], total)
+                self.assertEqual(done["entries"], [
+                    [str(i), "x" * 120] for i in range(min(20, total))
+                ])
+
     def test_list_names(self):
         self.repl.execute("ln1", "alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()\nglobals()[1] = 2")
         self.repl.send({"type": "list_names", "id": "ln2"})

@@ -1,0 +1,2 @@
+- Changed Python state notices to show counts, a bounded scratch index, and how to list all names.
+- Removed stale Python, goal, and Beads notices from the context kept across compaction.

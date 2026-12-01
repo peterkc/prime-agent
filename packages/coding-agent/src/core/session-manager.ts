@@ -26,13 +26,17 @@ import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file
 import { isProcessAlive } from "../utils/child-process.js";
 import { readBytesSync, readLinesAsBuffers } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
+import { GOAL_CONTEXT_CUSTOM_TYPE } from "./goals.js";
 import {
 	type BashExecutionMessage,
+	BEADS_CONTEXT_CUSTOM_TYPE,
 	type CustomMessage,
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	HARNESS_DIGEST_CUSTOM_TYPE,
+	IPYTHON_STATE_CUSTOM_TYPE,
+	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "./messages.js";
 import {
 	acquireSessionLease,
@@ -664,16 +668,21 @@ export function buildSessionContext(
 		// The context remains summary-first for the model; retainedMessageCount records
 		// the exact chronological presentation boundary for clients.
 		const retainedMessages: AgentMessage[] = [];
-		let foundFirstKept = false;
-		for (let i = 0; i < compactionIdx; i++) {
+		const firstKept = path.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
+		const seen = new Set<string>();
+		for (let i = compactionIdx - 1; firstKept >= 0 && i >= firstKept; i--) {
 			const entry = path[i];
-			if (entry.id === compaction.firstKeptEntryId) {
-				foundFirstKept = true;
+			if (entry.type === "custom_message") {
+				const type = entry.customType;
+				if (type === IPYTHON_STATE_CUSTOM_TYPE || type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
+				if (type === GOAL_CONTEXT_CUSTOM_TYPE || type === BEADS_CONTEXT_CUSTOM_TYPE) {
+					if (seen.has(type)) continue;
+					seen.add(type);
+				}
 			}
-			if (foundFirstKept) {
-				appendMessage(entry, retainedMessages);
-			}
+			appendMessage(entry, retainedMessages);
 		}
+		retainedMessages.reverse();
 
 		messages.push(
 			createCompactionSummaryMessage(

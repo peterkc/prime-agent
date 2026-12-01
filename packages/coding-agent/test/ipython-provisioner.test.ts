@@ -90,6 +90,10 @@ emit({ event: "ready", protocol: 3, python: process.version });
 const input = readline.createInterface({ input: process.stdin });
 input.on("line", (line) => {
 	const request = JSON.parse(line);
+	if (request.type === "read_scratch_index") {
+		emit({ event: "done", id: request.id, status: "ok", entries: [["rows", "input data"]], total: 1 });
+		return;
+	}
 	if (request.type === "restore") {
 		emit({ event: "done", id: request.id, status: "ok", restored: [], failed: [] });
 		return;
@@ -278,9 +282,20 @@ describe("IpythonKernelProvisioner", () => {
 		expect(countRuns()).toBe(1);
 	});
 
+	it("reads bounded scratch_index entries over the kernel protocol", async () => {
+		const manager = new ReplKernelManager({ cwd: tempDir, python: writeFakeReplRuntime(join(tempDir, "snapshot")) });
+		try {
+			await manager.start();
+			expect(await manager.readScratchIndex()).toEqual({ entries: [["rows", "input data"]], total: 1 });
+		} finally {
+			await manager.shutdown({ snapshot: false });
+		}
+	});
+
 	it("namespace maintenance returns null when no kernel is running", async () => {
 		const provisioner = new IpythonKernelProvisioner(tempDir, {});
 		expect(await provisioner.listNamespaceNames()).toBeNull();
+		expect(await provisioner.readScratchIndex()).toBeNull();
 		expect(await provisioner.pruneOversizedVariables()).toBeNull();
 	});
 
