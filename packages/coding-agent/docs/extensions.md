@@ -161,6 +161,14 @@ Prime Agent ships these built-in extensions:
   Changes apply on the next query. If Prime registered the provider as unavailable,
   run `/reload` after correcting the settings.
 
+  When Claude Code reports that a limit is near, Prime shows one warning per limit
+  window for the whole Prime process. A session without a UI, such as a subagent or
+  a print-mode run, leaves that warning for the next session that has one. A daemon
+  session with no attached client still counts as having shown it: the warning goes
+  to no client and is dropped, so an attached session may not see a warning that
+  such a session received first. Daemon-hosted subagents can be such sessions. The
+  Limits view in `/claude-sdk` is the reliable record of the reported limits.
+
   - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
     default is unlimited.
   - `transcriptRetentionDays` overrides your Claude Code `cleanupPeriodDays`, even if
