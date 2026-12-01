@@ -317,6 +317,7 @@ export class ClaudeSdkProvider {
 			if (typeof slot === "function") releaseSlot = slot;
 			else {
 				releaseSlot = await slot;
+				// Refusal check only: a file broken while this turn waited fails here, before any start.
 				readTurnSettings(this.agentDir);
 			}
 			const tools = aliasPrimeTools(context.tools ?? []);

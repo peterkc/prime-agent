@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { resolve } from "node:path";
 import type { QuestionnaireForm } from "../../tools/questionnaire.js";
 import type { ExtensionAPI, ExtensionUIContext } from "../types.js";
 import {
@@ -20,7 +20,7 @@ import {
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
 
-import { listedProfiles, loginCommand, parseProfiles, validateNewName } from "./claude-agent-sdk-profiles.js";
+import { claudeConfigDir, listedProfiles, loginCommand, parseProfiles } from "./claude-agent-sdk-profiles.js";
 
 const keys = [
 	"claudePath",
@@ -37,7 +37,7 @@ const editOne = "Edit one setting";
 
 function settingPrompt(key: Setting): string {
 	return key === "transcriptRetentionDays"
-		? `Set ${key} for all Claude Code transcripts in this config folder`
+		? `Set ${key} for all Claude Code transcripts in each profile's config folder`
 		: `Set ${key}`;
 }
 
@@ -168,8 +168,8 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 	if (choice === add) {
 		const name = await ui.input("New Claude profile name");
 		if (name === undefined) return;
-		validateNewName(name, profiles);
-		const folder = join(agentDir, "claude-sdk", "profiles", name);
+		const folder = resolve(agentDir, "claude-sdk", "profiles", name);
+		parseProfiles({ profiles: [...profiles, { name, config_dir: folder }] });
 		const first = settings.profiles ? "" : `Keep default without a config folder first, then add ${name}. `;
 		const question = existsSync(folder) ? `Keep the existing folder ${folder} and its login?` : `Create ${folder}?`;
 		if (!(await ui.confirm(`Add ${name}?`, first + question))) return;
@@ -198,7 +198,7 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 		case undefined:
 			return;
 		case "Show login command":
-			ui.notify(loginCommand(profile.config_dir ?? process.env.CLAUDE_CONFIG_DIR), "info");
+			ui.notify(loginCommand(claudeConfigDir(profile)), "info");
 			return;
 		case "Log out":
 			if (await ui.confirm(`Log out ${name}?`, "Run claude auth logout for this profile?")) {

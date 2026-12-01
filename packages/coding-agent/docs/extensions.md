@@ -174,7 +174,10 @@ Prime Agent ships these built-in extensions:
   With no list, Prime uses one profile named `default`. At most one listed profile can omit
   `config_dir`; it inherits `CLAUDE_CONFIG_DIR`, or uses Claude Code's default folder.
   A configured `config_dir` must be absolute. A relative path, including `~/...`, makes the file invalid.
-  No two profiles can use the same normalized folder path, ignoring ASCII letter case.
+  No two profiles can use the same folder, comparing normalized paths without regard to ASCII
+  letter case. For the profile without `config_dir`, that folder is the inherited
+  `CLAUDE_CONFIG_DIR`, or `~/.claude` when it is unset. It depends on the environment of the
+  Prime process, so the daemon and a terminal can see different defaults.
   Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
 
   In **Profiles**, add a profile and choose **Show login command**. Run the command in another

@@ -1,10 +1,20 @@
-import { expect, it } from "vitest";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { claudeChildEnv } from "../src/core/extensions/builtin/claude-agent-sdk-ops.js";
 import {
+	type ClaudeProfile,
+	claudeConfigDir,
 	listedProfiles,
+	loginCommand,
 	parseProfiles,
 	selectProfile,
 } from "../src/core/extensions/builtin/claude-agent-sdk-profiles.js";
 import { pair } from "./helpers/claude-sdk-profile.js";
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
 
 it.each([
 	["implicit", {}, ["default"], "default"],
@@ -28,4 +38,24 @@ it.each([
 			],
 		}),
 	).toThrow(/config_dir.*first.*second/);
+});
+
+it.each([
+	["inherited", "/Inherited/Claude", "/inherited/claude/"],
+	["default", undefined, join(homedir(), ".CLAUDE")],
+])("L4-R2-1 rejects a config_dir equal to the %s folder of the folderless profile", (_, inherited, configured) => {
+	vi.stubEnv("CLAUDE_CONFIG_DIR", inherited);
+	expect(() => parseProfiles({ profiles: [{ name: "plain" }, { name: "work", config_dir: configured }] })).toThrow(
+		/config_dir.*plain.*work/,
+	);
+});
+it.each<[string, ClaudeProfile, string | undefined]>([
+	["configured", { name: "work", config_dir: "/work" }, "/inherited"],
+	["folderless inherited", { name: "plain" }, "/inherited"],
+	["folderless default", { name: "plain" }, undefined],
+])("L4-R2-1 login command, logout and query share the %s folder", (_, profile, inherited) => {
+	vi.stubEnv("CLAUDE_CONFIG_DIR", inherited);
+	const folder = claudeConfigDir(profile);
+	expect(claudeChildEnv(undefined, profile.config_dir).CLAUDE_CONFIG_DIR).toBe(folder);
+	expect(loginCommand(folder)).toBe(folder ? `CLAUDE_CONFIG_DIR=${folder} claude auth login` : "claude auth login");
 });

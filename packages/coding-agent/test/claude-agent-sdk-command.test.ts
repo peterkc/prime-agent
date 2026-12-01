@@ -402,6 +402,18 @@ it("L4-G2 refuses add when the locked reread finds the folder claimed by another
 	expect(existsSync(folder)).toBe(false);
 	expect(existsSync(f.log)).toBe(false);
 });
+it("L4-R2-1 refuses add before the confirmation when another profile uses the folder", async () => {
+	const f = await commandProfiles();
+	const folder = join(f.dir, "claude-sdk/profiles/Third");
+	configure(f, { profiles: [...f.profiles, { name: "already", config_dir: folder }] });
+	const original = readFileSync(f.file, "utf8");
+	const ui = await f.local(["Profiles", "Add profile"], { input: "Third" });
+	await f.call();
+	expect(ui.confirm).not.toHaveBeenCalled();
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/config_dir.*already.*Third/), "error");
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(folder)).toBe(false);
+});
 it.each([undefined, "/inherited"])("AC-42 first add keeps default login with inherited %s", async (parent) => {
 	const f = await commandProfiles();
 	configure(f, {});

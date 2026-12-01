@@ -24,7 +24,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { isAbsolute, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 
 export interface ClaudeProfile {
@@ -61,16 +62,15 @@ export function parseProfiles(value: Record<string, unknown>): ProfileSettings {
 			const folder = "config_dir" in entry ? entry.config_dir : undefined;
 			if (folder !== undefined && (typeof folder !== "string" || !folder.trim() || folder.includes("\0")))
 				throw Error(`expected a config_dir for ${name}`);
-			if (folder !== undefined) {
-				if (!isAbsolute(folder)) throw Error(`expected an absolute config_dir for ${name}`);
-				const key = resolve(folder).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-				const owner = folders.get(key);
-				if (owner !== undefined) throw Error(`config_dir is shared by profiles ${owner} and ${name}`);
-				folders.set(key, name);
-			} else if (profiles.some((p) => !p.config_dir)) {
+			if (folder !== undefined && !isAbsolute(folder)) throw Error(`expected an absolute config_dir for ${name}`);
+			if (folder === undefined && profiles.some((p) => !p.config_dir))
 				throw Error("only one profile can use the default config folder");
-			}
-			profiles.push({ name, config_dir: folder });
+			const profile = { name, config_dir: folder };
+			const key = claudeFolderKey(profile);
+			const owner = folders.get(key);
+			if (owner !== undefined) throw Error(`config_dir is shared by profiles ${owner} and ${name}`);
+			folders.set(key, name);
+			profiles.push(profile);
 		}
 	}
 	const active = value.active;
@@ -93,6 +93,15 @@ export function selectProfile(
 			kind: "invalid_request",
 		});
 	return { profile: profiles.find((p) => p.name === settings.active) ?? profiles[0], removed: record?.profile };
+}
+/** The CLAUDE_CONFIG_DIR value claude sees for a profile: its config_dir, else the one Prime inherited. */
+export function claudeConfigDir(profile: ClaudeProfile): string | undefined {
+	return profile.config_dir ?? process.env.CLAUDE_CONFIG_DIR;
+}
+/** The folder claude uses for a profile, with ASCII letters folded. Compares paths only; reads no files. */
+function claudeFolderKey(profile: ClaudeProfile) {
+	const folder = resolve(claudeConfigDir(profile) ?? join(homedir(), ".claude"));
+	return folder.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 export function loginCommand(folder?: string) {
 	if (folder === undefined) return "claude auth login";
