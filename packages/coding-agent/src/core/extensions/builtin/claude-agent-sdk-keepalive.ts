@@ -114,6 +114,7 @@ export async function runCacheBeat(
 	agentDir: string,
 	options: Options,
 	profile: string,
+	matchesSession: () => boolean,
 	createServer: () => McpServer,
 	signal: AbortSignal,
 	expiresAt: number,
@@ -212,7 +213,7 @@ export async function runCacheBeat(
 		if ((comparePackageVersions(init.claude_code_version ?? "", minimumClaudeCodeVersion) ?? -1) < 0)
 			throw Error("Unsupported Claude Code version");
 		controller.signal.throwIfAborted();
-		if (!eligibleSettings()) return;
+		if (!eligibleSettings() || !matchesSession()) return;
 		allowPrompt(true);
 		for await (const message of guardClaudeStream(active, seconds, abort)) {
 			controller.signal.throwIfAborted();

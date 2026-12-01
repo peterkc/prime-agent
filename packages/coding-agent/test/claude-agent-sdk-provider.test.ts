@@ -1130,24 +1130,33 @@ it.each(["no output", "thinking with empty text"])("AC-22 rejects an empty turn 
 	expect(calls).toBe(1);
 });
 
-it("AC-34 recovery reports the last query's tokens and both queries' cost", async () => {
+it.each([false, true])("AC-34 recovery usage with early failure=%s", async (fails) => {
 	const f = fixture(async function* ({ options }) {
-		if (options.resume) yield* textTurn("end_turn");
-		else {
+		if (options.resume) {
+			if (fails) throw Error("recovery failed before usage");
+			yield* textTurn("end_turn");
+		} else {
 			yield raw("message_start", { message: { usage: { ...usage, input_tokens: 19 } } });
 			yield { ...result(), session_id: sourceSession };
 		}
 	});
 	configure(f, { emptyTurnRecovery: true });
 	const reply = await f.provider.streamSimple(model, context).result();
-	expect(reply.stopReason).toBe("stop");
-	expect(reply.usage).toMatchObject({ input: 11, output: 7, cacheRead: 5, cacheWrite: 3, totalTokens: 26 });
+	expect(reply.stopReason).toBe(fails ? "error" : "stop");
+	if (fails) expect(reply.errorMessage).toContain("recovery failed before usage");
+	expect(reply.usage).toMatchObject({
+		input: fails ? 19 : 11,
+		output: 7,
+		cacheRead: 5,
+		cacheWrite: 3,
+		totalTokens: fails ? 34 : 26,
+	});
 	const combined = calculateCost(model, {
 		...reply.usage,
-		input: 30,
-		output: 14,
-		cacheRead: 10,
-		cacheWrite: 6,
+		input: fails ? 19 : 30,
+		output: fails ? 7 : 14,
+		cacheRead: fails ? 5 : 10,
+		cacheWrite: fails ? 3 : 6,
 		cost: { ...reply.usage.cost },
 	});
 	for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const)
@@ -2217,6 +2226,7 @@ function keepaliveFixture(
 	tier = oneHourUsage,
 	gate?: ReturnType<typeof createDeferred<void>>,
 	closeGate?: ReturnType<typeof createDeferred<void>>,
+	holdTurn?: () => Promise<void>,
 ) {
 	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
 	const init = vi.fn(async () => ({ claude_code_version: "2.1.248" }));
@@ -2238,6 +2248,7 @@ function keepaliveFixture(
 			}
 			yield raw("message_start", { message: { usage: tier } });
 			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "real answer" } });
+			if (holdTurn) await holdTurn();
 			yield raw("content_block_stop", { index: 0 });
 			yield {
 				type: "assistant",
@@ -2269,12 +2280,15 @@ async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
 	seedRecord(f.dir, id, "two", true);
 	h.session.agent.sessionId = id;
 	await h.session.bindExtensions({});
+	await h.session.setModel(h.session.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
 	return { h, id };
 }
 async function endKeepaliveTurn(h: Awaited<ReturnType<typeof openKeepalive>>["h"], sessionId?: string) {
 	await h.session.extensionRunner.emit({ type: "agent_start", continuation: false });
 	await h.session.extensionRunner.emit({ type: "turn_start", timestamp: Date.now(), turnIndex: 0 });
-	const reply = await getApiProvider(model.api)!.streamSimple(model, context, { sessionId }).result();
+	const reply = await getApiProvider(model.api)!
+		.streamSimple(h.session.model ?? model, context, { sessionId, reasoning: h.session.thinkingLevel })
+		.result();
 	expect(reply.stopReason).toBe("stop");
 	await h.session.extensionRunner.emit({ type: "agent_end", messages: [reply] });
 	return reply;
@@ -2285,8 +2299,7 @@ it("AC-35 schedules three serialized read-only beats from the latest start, reta
 	const { h, id } = await openKeepalive(f);
 	try {
 		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-		const selected = h.session.modelRegistry.getAll().find((model) => model.provider === "claude-sdk")!;
-		await h.session.setModel(selected);
+		const selected = h.session.model!;
 		const before = Date.now();
 		await h.session.prompt("real turn");
 		const sessionFile = h.session.sessionManager.getSessionFile()!;
@@ -2324,7 +2337,9 @@ it("AC-35 schedules the final message after a delayed turn_start", async () => {
 	const { h, id } = await openKeepalive(f);
 	try {
 		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-		const result = getApiProvider(model.api)!.streamSimple(model, context, { sessionId: id }).result();
+		const result = getApiProvider(model.api)!
+			.streamSimple(h.session.model!, context, { sessionId: id, reasoning: h.session.thinkingLevel })
+			.result();
 		const runner = h.session.extensionRunner;
 		await runner.emit({ type: "turn_start", turnIndex: 1, timestamp: Date.now() });
 		await runner.emit({ type: "agent_end", messages: [await result] });
@@ -2396,6 +2411,74 @@ it.each(["pin", "Profiles pin", "unpin", "model switch"])("AC-35 cancels the pen
 	}
 });
 
+it.each([
+	["pin", "streaming"],
+	["unpin", "streaming"],
+	["model switch", "streaming"],
+	["thinking level", "streaming"],
+	["thinking level", "idle"],
+] as const)("AC-35 sends no beat prompt after changing %s while %s", async (change, phase) => {
+	const reached = createDeferred();
+	const init = createDeferred<string>();
+	const release = createDeferred();
+	const f = keepaliveFixture(oneHourUsage, undefined, undefined, async () => {
+		reached.resolve();
+		await release.promise;
+	});
+	const { h, id } = await openKeepalive(f);
+	let turn: Promise<void> | undefined;
+	try {
+		h.session.setThinkingLevel("off");
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		turn = h.session.prompt("real turn");
+		await reached.promise;
+		if (phase === "idle") {
+			release.resolve();
+			await turn;
+			f.init.mockImplementationOnce(async () => ({ claude_code_version: await init.promise }));
+			await vi.advanceTimersByTimeAsync(beatInterval);
+			expect(f.beats).toHaveLength(1);
+		}
+		if (change === "pin") await h.session.prompt("/claude-sdk pin one");
+		else if (change === "unpin") {
+			const runner = h.session.extensionRunner;
+			const select = vi
+				.fn()
+				.mockResolvedValueOnce("Profiles")
+				.mockResolvedValueOnce("two")
+				.mockResolvedValueOnce("Unpin this session");
+			runner.setUIContext({ ...runner.getUIContext(), select });
+			await h.session.prompt("/claude-sdk");
+		} else if (change === "model switch") {
+			const other = h.getModel();
+			await h.session.setModel(other);
+			expect(h.session.model?.id).toBe(other.id);
+		} else {
+			h.session.setThinkingLevel("high");
+			expect(h.session.thinkingLevel).toBe("high");
+		}
+		const saved = readFileSync(recordPath(f.dir, id), "utf8");
+		if (change === "pin") expect(record(f.dir, id)).toEqual({ profile: "one", pinned: true });
+		if (change === "unpin") expect(record(f.dir, id)).toEqual({ profile: "two", pinned: false });
+		release.resolve();
+		init.resolve("2.1.248");
+		await turn;
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect((await Promise.all(f.beats.map((beat) => beat.prompt))).flat()).toEqual([]);
+		expect(f.beats).toHaveLength(1);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(saved);
+	} finally {
+		release.resolve();
+		init.resolve("2.1.248");
+		try {
+			await turn;
+		} finally {
+			h.cleanup();
+			vi.useRealTimers();
+		}
+	}
+});
+
 it("AC-35 the second idle session waits until the first beat closes", async () => {
 	const gate = createDeferred();
 	const a = keepaliveFixture(oneHourUsage, undefined, gate),
@@ -2452,14 +2535,19 @@ it.each(["five minute", "mixed tier", "off", "disabled before due", "moved", "di
 	},
 );
 
-it("AC-35 schedules no beat for an RLM child session", async () => {
+const keepaliveHeaderCases = ["RLM child session", "parent without depth", "missing header"];
+it.each(keepaliveHeaderCases)("AC-35 schedules no beat for %s", async (kind) => {
 	const f = keepaliveFixture();
 	const { h, id } = await openKeepalive(f);
 	try {
 		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
 		const header = h.session.sessionManager.getHeader();
 		if (!header) throw Error("missing header");
-		header.rlmDepth = 1;
+		if (kind === "missing header") vi.spyOn(h.session.sessionManager, "getHeader").mockReturnValueOnce(null);
+		else if (kind === "parent without depth") {
+			header.parentSession = "parent.jsonl";
+			delete header.rlmDepth;
+		} else header.rlmDepth = 1;
 		await endKeepaliveTurn(h, id);
 		await vi.advanceTimersByTimeAsync(4 * beatInterval);
 		expect(f.beats).toHaveLength(0);

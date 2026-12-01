@@ -41,6 +41,8 @@ import {
 	createAssistantMessageEventStream,
 	formatStreamFailureMessage,
 	type Model,
+	type ModelThinkingLevel,
+	modelsAreEqual,
 	recordStreamFailure,
 	registerSessionResourceCleanup,
 	type SimpleStreamOptions,
@@ -52,7 +54,12 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import type { ExtensionFactory } from "../types.js";
 import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
-import { readClaudeSettings, readTurnSettings, selectClaudeProfile } from "./claude-agent-sdk-config.js";
+import {
+	readClaudeProfileRecord,
+	readClaudeSettings,
+	readTurnSettings,
+	selectClaudeProfile,
+} from "./claude-agent-sdk-config.js";
 import {
 	ClaudeCacheKeepalive,
 	type ClaudeQuery,
@@ -81,6 +88,7 @@ const defaultQuery: ClaudeQuery = (args) => {
 interface SessionWork {
 	readonly running: Set<AbortController>;
 	readonly keepalive: ClaudeCacheKeepalive;
+	getSelection?: () => { readonly model: Model<string> | undefined; readonly level: ModelThinkingLevel };
 	getNotify?: () => ((text: string) => void) | undefined;
 }
 const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkProvider }>();
@@ -259,6 +267,7 @@ export class ClaudeSdkProvider {
 					return undefined;
 				}
 			};
+			owner.getSelection = () => ({ model: ctx.model, level: pi.getThinkingLevel() });
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});
@@ -271,7 +280,8 @@ export class ClaudeSdkProvider {
 		pi.on("session_tree", cancelKeepalive);
 		pi.on("agent_end", ({ messages }, ctx) => {
 			// FR-34: RLM child sessions (depth above 0) keep no cache warm; only sessions the user works in do.
-			if ((ctx.sessionManager.getHeader()?.rlmDepth ?? 0) > 0) return;
+			const header = ctx.sessionManager.getHeader();
+			if (!header || (header.rlmDepth ?? (header.parentSession ? 1 : 0)) !== 0) return;
 			for (let i = messages.length - 1; i >= 0; i--) {
 				const message = messages[i];
 				if (message.role === "assistant") {
@@ -323,8 +333,8 @@ export class ClaudeSdkProvider {
 		};
 		const ctrl = new AbortController(),
 			abort = () => ctrl.abort();
-		const keepalive =
-			options?.sessionId && sessions.get(options.sessionId) === session ? session?.keepalive : undefined;
+		const primeSessionId = options?.sessionId;
+		const keepalive = primeSessionId && sessions.get(primeSessionId) === session ? session?.keepalive : undefined;
 		const indices = new Map<number, number>();
 		const captured = new Map<string, ToolCall>();
 		const toolOrder = new Map<string, number>();
@@ -367,15 +377,25 @@ export class ClaudeSdkProvider {
 			};
 			let secondQuery:
 				| "replay"
-				| { readonly resume: string; readonly profile: ClaudeProfile; readonly configDir?: string }
+				| {
+						readonly resume: string;
+						readonly profile: ClaudeProfile;
+						readonly pinned: boolean;
+						readonly configDir?: string;
+				  }
 				| undefined;
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
 				const recovery = secondQuery && secondQuery !== "replay" ? secondQuery : undefined;
-				const { profile, removed, settings } = recovery
-					? { profile: recovery.profile, removed: undefined, settings: readTurnSettings(this.agentDir) }
-					: await selectClaudeProfile(this.agentDir, options?.sessionId);
+				const { profile, pinned, removed, settings } = recovery
+					? {
+							profile: recovery.profile,
+							pinned: recovery.pinned,
+							removed: undefined,
+							settings: readTurnSettings(this.agentDir),
+						}
+					: await selectClaudeProfile(this.agentDir, primeSessionId);
 				ctrl.signal.throwIfAborted();
 				if (
 					recovery &&
@@ -387,7 +407,6 @@ export class ClaudeSdkProvider {
 					throw emptyTurnError();
 				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
 				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-				if (recovery) Object.assign(msg.usage, attemptUsage, { totalTokens: 0 });
 				const path = resolveClaudeExecutable(settings.claudePath);
 				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
@@ -752,7 +771,7 @@ export class ClaudeSdkProvider {
 							release();
 							await server.close();
 							indices.clear();
-							secondQuery = { resume: sessionId, profile, configDir: sdkOptions.env?.CLAUDE_CONFIG_DIR };
+							secondQuery = { resume: sessionId, profile, pinned, configDir: sdkOptions.env?.CLAUDE_CONFIG_DIR };
 							continue;
 						}
 						throw emptyTurnError();
@@ -769,13 +788,25 @@ export class ClaudeSdkProvider {
 				}
 				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid)) {
 					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}.${profile.name}`;
-					if (keepalive && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
+					if (primeSessionId && keepalive && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
 						const { abortController: _abort, hooks: _hooks, mcpServers: _servers, ...shape } = sdkOptions;
 						const beatOptions = {
 							...shape,
 							model: answeredModel,
 							resume: sessionId,
 							resumeSessionAt: assistantUuid,
+						};
+						const matchesSession = () => {
+							const record = readClaudeProfileRecord(this.agentDir, primeSessionId);
+							const current = session?.getSelection?.();
+							return (
+								record?.profile === profile.name &&
+								record.pinned === pinned &&
+								current?.model?.api === model.api &&
+								modelsAreEqual(current.model, model) &&
+								answeredModel === model.id &&
+								current.level === (level ?? "off")
+							);
 						};
 						keepalive.candidates.set(msg, {
 							startedAt,
@@ -785,6 +816,7 @@ export class ClaudeSdkProvider {
 									this.agentDir,
 									beatOptions,
 									profile.name,
+									matchesSession,
 									() => primeServer(tools),
 									signal,
 									expiresAt,

@@ -225,10 +225,11 @@ Prime Agent ships these built-in extensions:
   - `emptyTurnRecovery` is off by default. When on, an otherwise empty turn can
     make one extra query on the same session to ask Claude to answer again.
   - `cacheKeepalive` is off by default. When on, Prime can send up to three paid
-    requests on the session's profile, 55 minutes apart while the session is idle,
-    after a turn that wrote only the one-hour cache tier. These requests do not
-    change the saved conversation. Subagent sessions send none, and pinning or
-    unpinning a profile or switching models cancels the pending requests.
+    requests, 55 minutes apart while the session is idle, after a turn that wrote
+    only the one-hour cache tier. Prime sends a request only if the session's
+    profile, pin status, model, and thinking settings still match the turn that
+    armed it. These requests do not change the saved conversation. Sessions
+    without a session header and sessions identified as subagents send none.
 
   Claude Code writes transcripts under `projects/` in the selected profile's
   `config_dir`. For a folderless profile it uses `$CLAUDE_CONFIG_DIR/projects`
