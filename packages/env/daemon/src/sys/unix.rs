@@ -304,7 +304,9 @@ pub fn configure(
     unsafe {
         command.pre_exec(|| {
             // A new session, so a kill reaches every descendant; default signal handling and an empty mask, as libuv sets.
-            libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             for signal in 1..32 {
                 if signal != libc::SIGKILL && signal != libc::SIGSTOP {
                     libc::signal(signal, libc::SIG_DFL);
@@ -343,17 +345,14 @@ pub fn on_exit_signal(on_signal: impl FnOnce(i32) + Send + 'static) {
     });
 }
 
-/// Kill the command's session: its process group (or the process if the group is gone), then every other group in the
-/// session. Commands start in a session of their own (`setsid`), and a shell with job control puts each background job
-/// in a group of its own, so a terminal's `sleep 9 &` is reached too; only what left the session (`setsid`) is not.
-/// Call it only while `pid` is not reaped: until then it names no other process, and no other session has its id.
+/// Kill the command's process group, then scan its session for jobs in other groups.
+/// `pid` is the PID of a command started in its own session (`setsid`). Its group may already be gone.
+/// After the process, group and session are gone, their ID may be reused.
 pub fn kill_tree(pid: u32) {
     let pid = pid as i32;
     // SAFETY: plain signal delivery.
     unsafe {
-        if libc::kill(-pid, libc::SIGKILL) != 0 {
-            libc::kill(pid, libc::SIGKILL);
-        }
+        libc::kill(-pid, libc::SIGKILL);
     }
     // A member may fork while the others are killed: again until none is found, or only the same ones (killed, not
     // reaped yet).
@@ -515,8 +514,71 @@ pub fn path_identity(_path: &str, metadata: &Metadata, _follow: bool) -> (u64, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn pr117_failed_setsid_refuses_the_child() {
+        let (mut stdout, writer) = io::pipe().unwrap();
+        let mut command = Command::new("/bin/sh");
+        // Rust applies process_group before pre_exec; setsid refuses a group leader.
+        command.process_group(0).stdout(writer);
+        configure(
+            &mut command,
+            &["-c".into(), "printf ran".into()],
+            &Map::new(),
+            true,
+        );
+        let status = command.status();
+        drop(command);
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        assert_eq!(
+            status.map_err(|error| error.raw_os_error()),
+            Err(Some(libc::EPERM)),
+            "expected a spawn error; child output: {output:?}"
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn pr117_kill_without_a_group_does_not_signal_the_bare_pid() {
+        let (mut socket, child_socket) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"if read -r question && [ "$question" = ping ]; then printf pong; fi"#,
+            ])
+            .stdin(Stdio::from(OwnedFd::from(
+                child_socket.try_clone().unwrap(),
+            )))
+            .stdout(Stdio::from(OwnedFd::from(child_socket)))
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        // SAFETY: process queries on our unreaped child.
+        let (pgid, sid) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+        if pgid > 0 && pgid != pid && sid > 0 && sid != pid {
+            kill_tree(child.id());
+        }
+        let mut reply = [0; 4];
+        let exchange = socket
+            .write_all(b"ping\n")
+            .and_then(|_| socket.read_exact(&mut reply));
+        if exchange.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(pgid > 0 && pgid != pid && sid > 0 && sid != pid);
+        exchange.expect("the child did not answer after kill_tree");
+        assert_eq!(&reply, b"pong");
+        assert!(status.success());
+    }
 
     #[test]
     fn ending_a_group_kills_what_the_program_left_running() {

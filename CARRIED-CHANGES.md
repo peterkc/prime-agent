@@ -353,3 +353,14 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove the appended checks when pi supplies equivalent
   checks, or the fork owner retires the corresponding policy or guard.
+
+## Unix env daemon child termination
+
+- **Files:** `packages/env/daemon/src/sys/unix.rs`, `packages/env/daemon/src/exec.rs` (tests only)
+- **Reason:** Refuse commands that cannot start a new Unix session. If group
+  delivery fails, scan the session without signaling a bare PID that may have
+  been reused. Keep pi's session-wide kill and reap at exec exit. The tests
+  cover both fixes and preserve exec's late kill and normal exit behavior.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove when pi checks `setsid` and drops the bare-PID
+  fallback while preserving the session scan.
