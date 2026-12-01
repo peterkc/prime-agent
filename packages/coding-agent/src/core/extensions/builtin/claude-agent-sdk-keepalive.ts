@@ -124,6 +124,16 @@ export async function runCacheBeat(
 	const versionAccepted = new Promise<boolean>((resolve) => {
 		allowPrompt = resolve;
 	});
+	function eligibleSettings() {
+		const current = readClaudeSettings(agentDir);
+		if (!current.enabled || !current.cacheKeepalive || Date.now() >= expiresAt) return;
+		if (
+			listedProfiles(current).some(
+				(p) => p.name === profile && claudeConfigDir(p) === options.env?.CLAUDE_CONFIG_DIR,
+			)
+		)
+			return current;
+	}
 	const report = (error: unknown) => {
 		if (!signal.aborted)
 			log.warn("Claude SDK cache keepalive failed", {
@@ -138,14 +148,8 @@ export async function runCacheBeat(
 		if (!settings.enabled || !settings.cacheKeepalive || Date.now() >= expiresAt) return;
 		releaseQuery = await claudeQueryLimit.acquire(settings.maxConcurrentQueries, signal);
 		signal.throwIfAborted();
-		const current = readClaudeSettings(agentDir);
-		if (!current.enabled || !current.cacheKeepalive || Date.now() >= expiresAt) return;
-		if (
-			!listedProfiles(current).some(
-				(p) => p.name === profile && claudeConfigDir(p) === options.env?.CLAUDE_CONFIG_DIR,
-			)
-		)
-			return;
+		const current = eligibleSettings();
+		if (!current) return;
 		const path = resolveClaudeExecutable(current.claudePath);
 		const debugFile = current.debugLogging ? join(agentDir, "claude-sdk", "debug.log") : undefined;
 		if (debugFile) mkdirSync(join(agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
@@ -203,6 +207,7 @@ export async function runCacheBeat(
 		if ((comparePackageVersions(init.claude_code_version ?? "", "2.1.248") ?? -1) < 0)
 			throw Error("Unsupported Claude Code version");
 		controller.signal.throwIfAborted();
+		if (!eligibleSettings()) return;
 		allowPrompt(true);
 		for await (const message of guardClaudeStream(active, seconds, abort)) {
 			controller.signal.throwIfAborted();

@@ -1130,10 +1130,35 @@ it.each(["no output", "thinking with empty text"])("AC-22 rejects an empty turn 
 	expect(calls).toBe(1);
 });
 
+it("AC-34 recovery reports the last query's tokens and both queries' cost", async () => {
+	const f = fixture(async function* ({ options }) {
+		if (options.resume) yield* textTurn("end_turn");
+		else {
+			yield raw("message_start", { message: { usage: { ...usage, input_tokens: 19 } } });
+			yield { ...result(), session_id: sourceSession };
+		}
+	});
+	configure(f, { emptyTurnRecovery: true });
+	const reply = await f.provider.streamSimple(model, context).result();
+	expect(reply.stopReason).toBe("stop");
+	expect(reply.usage).toMatchObject({ input: 11, output: 7, cacheRead: 5, cacheWrite: 3, totalTokens: 26 });
+	const combined = calculateCost(model, {
+		...reply.usage,
+		input: 30,
+		output: 14,
+		cacheRead: 10,
+		cacheWrite: 6,
+		cost: { ...reply.usage.cost },
+	});
+	for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const)
+		expect(reply.usage.cost[key]).toBeCloseTo(combined[key], 12);
+});
+
 it.each([
 	["empty", true, 2, "stop"],
 	["thinking", true, 2, "stop"],
 	["twice empty", true, 2, "error"],
+	["profile folder changed", true, 1, "error"],
 	["resume fallback", true, 2, "error"],
 	["rejected limit", true, 1, "error"],
 	["output cap", true, 1, "length"],
@@ -1170,6 +1195,8 @@ it.each([
 			yield { type: "assistant", session_id: sourceSession, uuid: checkpointAt };
 			yield { ...result(scenario === "output cap" ? "max_tokens" : "end_turn"), session_id: sourceSession };
 		} finally {
+			if (scenario === "profile folder changed")
+				configure(f, { emptyTurnRecovery: true, profiles: [{ name: "default", config_dir: "/changed" }] });
 			closed.push(attempt);
 		}
 	});
@@ -2191,11 +2218,11 @@ function keepaliveFixture(
 	gate?: ReturnType<typeof createDeferred<void>>,
 	closeGate?: ReturnType<typeof createDeferred<void>>,
 ) {
-	const beats: Array<{ at: number; options: Options; prompt: SDKUserMessage[] }> = [];
-	const generate: Fake = ({ options, prompt }) =>
+	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
+	const init = vi.fn(async () => ({ claude_code_version: "2.1.248" }));
+	const generate: Fake = ({ options }) =>
 		(async function* () {
 			if (options.persistSession === false) {
-				beats.push({ at: Date.now(), options, prompt: await collectPrompt(prompt) });
 				if (gate) {
 					await Promise.race([
 						gate.promise,
@@ -2221,6 +2248,8 @@ function keepaliveFixture(
 			yield { ...result(), usage: tier, session_id: sourceSession };
 		})();
 	const f = fixture((args) => {
+		if (args.options.persistSession === false)
+			beats.push({ at: Date.now(), options: args.options, prompt: collectPrompt(args.prompt) });
 		const stream = generate(args);
 		if (!closeGate || args.options.persistSession !== false) return stream;
 		return {
@@ -2230,9 +2259,9 @@ function keepaliveFixture(
 				return { done: true, value: undefined };
 			},
 		};
-	});
+	}, init);
 	configure(f, { cacheKeepalive: true, profiles: pair });
-	return { ...f, beats };
+	return { ...f, beats, init };
 }
 async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
 	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
@@ -2278,12 +2307,89 @@ it("AC-35 schedules three serialized read-only beats from the latest start, reta
 				model: selected.id,
 				env: { CLAUDE_CONFIG_DIR: "/two" },
 			});
-			expect(prompt.map((m) => m.message.content)).toEqual([[{ type: "text", text: "Reply with OK." }]]);
+			expect((await prompt).map((m) => m.message.content)).toEqual([[{ type: "text", text: "Reply with OK." }]]);
 		}
 		await vi.advanceTimersByTimeAsync(4 * beatInterval);
 		expect(f.beats).toHaveLength(3);
 		expect(readFileSync(sessionFile, "utf8")).toBe(history);
 		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(profile);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-35 schedules the final message after a delayed turn_start", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const result = getApiProvider(model.api)!.streamSimple(model, context, { sessionId: id }).result();
+		const runner = h.session.extensionRunner;
+		await runner.emit({ type: "turn_start", turnIndex: 1, timestamp: Date.now() });
+		await runner.emit({ type: "agent_end", messages: [await result] });
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-35 sends no prompt when keepalive is disabled during beat init", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	const init = createDeferred<void>();
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		f.init.mockImplementationOnce(async () => {
+			await init.promise;
+			return { claude_code_version: "2.1.248" };
+		});
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+		configure(f, { cacheKeepalive: false, profiles: pair });
+		init.resolve();
+		expect(await f.beats[0].prompt).toEqual([]);
+	} finally {
+		init.resolve();
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["pin", "Profiles pin", "unpin", "model switch"])("AC-35 cancels the pending beat after %s", async (action) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		const runner = h.session.extensionRunner;
+		if (action === "model switch") {
+			await runner.emit({
+				type: "model_select",
+				previousModel: model,
+				model: { ...model, id: "other" },
+				source: "set",
+				persisted: false,
+			});
+		} else {
+			const select = vi
+				.fn()
+				.mockResolvedValueOnce("Profiles")
+				.mockResolvedValueOnce("one")
+				.mockResolvedValueOnce(action === "unpin" ? "Unpin this session" : "Pin to this session");
+			runner.setUIContext({ ...runner.getUIContext(), select, confirm: async () => true });
+			await h.session.prompt(action === "pin" ? "/claude-sdk pin one" : "/claude-sdk");
+			expect(record(f.dir, id)).toEqual(
+				action === "unpin" ? { profile: "two", pinned: false } : { profile: "one", pinned: true },
+			);
+		}
+		const saved = readFileSync(recordPath(f.dir, id), "utf8");
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(0);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(saved);
 	} finally {
 		h.cleanup();
 		vi.useRealTimers();
@@ -2314,7 +2420,7 @@ it("AC-35 the second idle session waits until the first beat closes", async () =
 	}
 });
 
-it.each(["five minute", "mixed tier", "off", "disabled before due", "anonymous", "unknown"] as const)(
+it.each(["five minute", "mixed tier", "off", "disabled before due", "moved", "disposed", "anonymous", "unknown"])(
 	"AC-35 AC-45 AC-52 schedules no beat for %s",
 	async (scenario) => {
 		const f = keepaliveFixture(
@@ -2334,6 +2440,9 @@ it.each(["five minute", "mixed tier", "off", "disabled before due", "anonymous",
 			if (scenario === "off") configure(f, { cacheKeepalive: false, profiles: pair });
 			await endKeepaliveTurn(h, scenario === "anonymous" ? undefined : scenario === "unknown" ? "inline-child" : id);
 			if (scenario === "disabled before due") configure(f, { cacheKeepalive: false, profiles: pair });
+			if (scenario === "moved")
+				configure(f, { cacheKeepalive: true, profiles: [pair[0], { name: "two", config_dir: "/changed" }] });
+			if (scenario === "disposed") h.session.dispose();
 			await vi.advanceTimersByTimeAsync(4 * beatInterval);
 			expect(f.beats).toHaveLength(0);
 		} finally {

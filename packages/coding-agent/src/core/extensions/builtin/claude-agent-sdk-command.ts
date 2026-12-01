@@ -147,7 +147,7 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 	);
 }
 
-async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string) {
+async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string, cancelKeepalive: () => void) {
 	const settings = readClaudeSettings(agentDir);
 	const profiles = listedProfiles(settings);
 	const add = "Add profile",
@@ -212,11 +212,14 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 			}
 			return;
 		case "Pin to this session":
-			if (await ui.confirm(`Pin ${name}?`, "Use this profile for this session?"))
+			if (await ui.confirm(`Pin ${name}?`, "Use this profile for this session?")) {
 				await pinClaudeProfile(agentDir, id, name);
+				cancelKeepalive();
+			}
 			return;
 		case "Unpin this session":
 			await unpinClaudeProfile(agentDir, id);
+			cancelKeepalive();
 			return;
 		case "Remove":
 			if (profiles.length === 1) throw Error("Cannot remove the last Claude profile.");
@@ -254,7 +257,12 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 	});
 }
 
-export function registerClaudeSdkCommand(pi: ExtensionAPI, agentDir: string, unavailable: boolean): void {
+export function registerClaudeSdkCommand(
+	pi: ExtensionAPI,
+	agentDir: string,
+	unavailable: boolean,
+	cancelKeepalive: () => void,
+): void {
 	pi.registerCommand("claude-sdk", {
 		description: "Show Claude SDK profiles, settings and reported limits",
 		handler: async (args, { ui, sessionManager }) => {
@@ -264,12 +272,13 @@ export function registerClaudeSdkCommand(pi: ExtensionAPI, agentDir: string, una
 					const match = /^pin\s+(\S+)$/.exec(args.trim());
 					if (!match) throw Error("Usage: /claude-sdk pin <name>");
 					await pinClaudeProfile(agentDir, id, match[1]);
+					cancelKeepalive();
 					ui.notify(`Pinned ${match[1]} to this session.`, "info");
 					return;
 				}
 				const choice = await ui.select("Claude SDK", ["Profiles", "Settings", "Limits"]);
 				if (choice === "Settings") await openSettings(ui, agentDir, unavailable);
-				else if (choice === "Profiles") await openProfiles(ui, agentDir, id);
+				else if (choice === "Profiles") await openProfiles(ui, agentDir, id, cancelKeepalive);
 				else if (choice === "Limits") {
 					const sections = listedProfiles(readClaudeSettings(agentDir)).map((p) => {
 						const windows = Object.values(readClaudeLimits(agentDir, p.name));

@@ -247,7 +247,8 @@ export class ClaudeSdkProvider {
 				return session.provider.streamSimple(model, context, options, session);
 			},
 		});
-		registerClaudeSdkCommand(pi, this.agentDir, !!missingAuthMessage);
+		const cancelKeepalive = () => owner.keepalive.cancel();
+		registerClaudeSdkCommand(pi, this.agentDir, !!missingAuthMessage, cancelKeepalive);
 		pi.on("session_start", (_event, ctx) => {
 			owner.getNotify = () => {
 				try {
@@ -260,7 +261,7 @@ export class ClaudeSdkProvider {
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});
-		const cancelKeepalive = () => owner.keepalive.cancel();
+		pi.on("model_select", cancelKeepalive);
 		pi.on("agent_start", cancelKeepalive);
 		pi.on("turn_start", cancelKeepalive);
 		pi.on("session_before_compact", cancelKeepalive);
@@ -319,8 +320,8 @@ export class ClaudeSdkProvider {
 		};
 		const ctrl = new AbortController(),
 			abort = () => ctrl.abort();
-		const candidates =
-			options?.sessionId && sessions.get(options.sessionId) === session ? session?.keepalive.candidates : undefined;
+		const keepalive =
+			options?.sessionId && sessions.get(options.sessionId) === session ? session?.keepalive : undefined;
 		const indices = new Map<number, number>();
 		const captured = new Map<string, ToolCall>();
 		const toolOrder = new Map<string, number>();
@@ -381,8 +382,9 @@ export class ClaudeSdkProvider {
 						))
 				)
 					throw emptyTurnError();
-				const previousUsage = recovery ? { ...msg.usage } : undefined;
+				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
 				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+				if (recovery) Object.assign(msg.usage, attemptUsage, { totalTokens: 0 });
 				const path = resolveClaudeExecutable(settings.claudePath);
 				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
@@ -645,13 +647,14 @@ export class ClaudeSdkProvider {
 							attemptUsage.output = usage.output_tokens ?? attemptUsage.output;
 							attemptUsage.cacheRead = usage.cache_read_input_tokens ?? attemptUsage.cacheRead;
 							attemptUsage.cacheWrite = usage.cache_creation_input_tokens ?? attemptUsage.cacheWrite;
-							msg.usage.input = attemptUsage.input + (previousUsage?.input ?? 0);
-							msg.usage.output = attemptUsage.output + (previousUsage?.output ?? 0);
-							msg.usage.cacheRead = attemptUsage.cacheRead + (previousUsage?.cacheRead ?? 0);
-							msg.usage.cacheWrite = attemptUsage.cacheWrite + (previousUsage?.cacheWrite ?? 0);
+							Object.assign(msg.usage, attemptUsage);
 							msg.usage.totalTokens =
 								msg.usage.input + msg.usage.output + msg.usage.cacheRead + msg.usage.cacheWrite;
 							calculateCost(model, msg.usage);
+							if (previousCost) {
+								for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const)
+									msg.usage.cost[key] += previousCost[key];
+							}
 						}
 
 						if (ev.type === "message_start") {
@@ -763,7 +766,7 @@ export class ClaudeSdkProvider {
 				}
 				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid)) {
 					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}.${profile.name}`;
-					if (candidates && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
+					if (keepalive && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
 						const { abortController: _abort, hooks: _hooks, mcpServers: _servers, ...shape } = sdkOptions;
 						const beatOptions = {
 							...shape,
@@ -771,7 +774,7 @@ export class ClaudeSdkProvider {
 							resume: sessionId,
 							resumeSessionAt: assistantUuid,
 						};
-						candidates.set(msg, {
+						keepalive.candidates.set(msg, {
 							startedAt,
 							beat: (signal, expiresAt) =>
 								runCacheBeat(
