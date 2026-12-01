@@ -359,8 +359,11 @@ New fork-only files are not changes to pi-owned files.
 - **Files:** `packages/env/daemon/src/sys/unix.rs`, `packages/env/daemon/src/exec.rs` (tests only)
 - **Reason:** Refuse commands that cannot start a new Unix session. If group
   delivery fails, scan the session without signaling a bare PID that may have
-  been reused. Keep pi's session-wide kill and reap at exec exit. The tests
-  cover both fixes and preserve exec's late kill and normal exit behavior.
+  been reused. Keep pi's session-wide kill. Exec reaps its child at exit and
+  may still kill during output grace or daemon shutdown. After the reap, once
+  the child's group and session are empty, a late kill may reach a group or
+  session that reused the ID. The tests cover both fixes and preserve exec's
+  late kill and normal exit behavior.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi checks `setsid` and drops the bare-PID
   fallback while preserving the session scan.

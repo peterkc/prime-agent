@@ -345,9 +345,11 @@ pub fn on_exit_signal(on_signal: impl FnOnce(i32) + Send + 'static) {
     });
 }
 
-/// Kill the command's process group, then scan its session for jobs in other groups.
-/// `pid` is the PID of a command started in its own session (`setsid`). Its group may already be gone.
-/// After the process, group and session are gone, their ID may be reused.
+/// Kill the command's session: its process group, then every other group in the
+/// session. Commands start in a session of their own (`setsid`), and a shell with job control puts each background job
+/// in a group of its own, so a terminal's `sleep 9 &` is reached too; only what left the session (`setsid`) is not.
+/// Exec may call this after reaping the child (during output grace or daemon shutdown); once the child's group and
+/// session are empty, a late kill may reach a group or session that reused the ID.
 pub fn kill_tree(pid: u32) {
     let pid = pid as i32;
     // SAFETY: plain signal delivery.

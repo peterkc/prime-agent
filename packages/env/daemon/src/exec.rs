@@ -653,9 +653,9 @@ mod tests {
             // the test closes its end, even when exec no longer reads stdout or stderr.
             let script = format!(
                 r#"set -m
-                (exec 3<>/dev/tcp/127.0.0.1/$1 || exit
-                 printf 'connected\n' >&2
-                 {job}) &
+                exec 3<>/dev/tcp/127.0.0.1/$1 || exit
+                printf 'connected\n' >&2
+                ({job}) &
                 {parent}
                 exit 23"#,
             );
@@ -724,20 +724,30 @@ mod tests {
         fn pr117_exec_kill_during_output_grace_ends_the_background_job() {
             exec_with_job(
                 // Keep the connection alive even if exec stops reading its output without killing the job.
-                "trap '' PIPE; exec 4>&2; while printf 'tick\\n' >&4 2>/dev/null; do :; done; read -r ignored <&3",
-                r#"printf '%s %s\n' "$$" "$!""#,
+                "trap '' PIPE; exec 4>&2; while printf '!\\n' >&4 2>/dev/null; do :; done; read -r ignored <&3",
+                r#"printf '%s %s\n' "$$" "$!"; read -r go <&3"#,
                 |control, mut frames, mut job, mut stdout| {
+                    let deadline = Instant::now() + Duration::from_secs(3);
                     let mut next = || {
+                        assert!(
+                            Instant::now() < deadline,
+                            "exec did not reach the kill point"
+                        );
                         read_frame(&mut frames)
                             .unwrap()
                             .expect("exec settled before kill")
                     };
-                    while !stdout.ends_with(b"\n") {
+                    let mut ticking = false;
+                    while !stdout.ends_with(b"\n") || !ticking {
                         let frame = next();
                         if frame.json["stream"] == "stdout" {
                             stdout.extend(frame.payload);
+                        } else if frame.json["stream"] == "stderr" {
+                            ticking |= frame.payload.contains(&b'!');
                         }
                     }
+                    // Start the exit grace only after the job is producing output.
+                    job.write_all(b"go\n").unwrap();
                     let mut pids = std::str::from_utf8(&stdout).unwrap().split_whitespace();
                     let pid: i32 = pids.next().unwrap().parse().unwrap();
                     let job_pid: i32 = pids.next().unwrap().parse().unwrap();
@@ -745,16 +755,15 @@ mod tests {
                     while !reaped(pid) {
                         next();
                     }
-                    // SAFETY: queries only. Signal 0 checks the original group without delivering a signal.
-                    let (sid, pgid, original_group) = unsafe {
-                        (
-                            libc::getsid(job_pid),
-                            libc::getpgid(job_pid),
-                            libc::kill(-pid, 0),
-                        )
-                    };
+                    // Reaping and removal of the empty original group need not be simultaneous.
+                    // SAFETY: signal 0 queries the group without delivering a signal.
+                    while unsafe { libc::kill(-pid, 0) } == 0 {
+                        next();
+                    }
                     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-                    assert_eq!((sid, pgid, original_group), (pid, job_pid, -1));
+                    // SAFETY: queries only; the running job has its own group in the original session.
+                    let (sid, pgid) = unsafe { (libc::getsid(job_pid), libc::getpgid(job_pid)) };
+                    assert_eq!((sid, pgid), (pid, job_pid));
                     assert_ne!(job_pid, pid);
 
                     // Reaping can precede the waiter's send. Queue the known status, then an output marker
@@ -770,7 +779,18 @@ mod tests {
                     }
                     while next().payload != marker {}
                     control.cancel(true);
-                    assert_eq!(job.read(&mut [0]).expect("background job did not end"), 0);
+                    let ended = job.read(&mut [0]);
+                    if ended.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        )
+                    }) {
+                        // SAFETY: the job owns the still-open connection and its own group. Stop its
+                        // ticks before failing, so the scoped exec thread cannot wait forever.
+                        unsafe { libc::kill(-job_pid, libc::SIGKILL) };
+                    }
+                    assert_eq!(ended.expect("background job did not end"), 0);
                 },
             );
         }
