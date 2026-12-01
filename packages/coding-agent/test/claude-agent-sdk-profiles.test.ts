@@ -29,7 +29,7 @@ it.each([
 	["ASCII case", "/x/profiles/B", "/x/profiles/b"],
 	["trailing slash", "/x/p/b/", "/x/p/b"],
 	["parent segment", "/x/p/old/../b", "/x/p/b"],
-])("L4-G2 rejects folders that differ only by %s", (_, first, second) => {
+])("FR-39 rejects profile folders that differ only by %s", (_, first, second) => {
 	expect(() =>
 		parseProfiles({
 			profiles: [
@@ -43,7 +43,7 @@ it.each([
 it.each([
 	["inherited", "/Inherited/Claude", "/inherited/claude/"],
 	["default", undefined, join(homedir(), ".CLAUDE")],
-])("L4-R2-1 rejects a config_dir equal to the %s folder of the folderless profile", (_, inherited, configured) => {
+])("FR-39 rejects a config_dir equal to the %s folder of the folderless profile", (_, inherited, configured) => {
 	vi.stubEnv("CLAUDE_CONFIG_DIR", inherited);
 	expect(() => parseProfiles({ profiles: [{ name: "plain" }, { name: "work", config_dir: configured }] })).toThrow(
 		/config_dir.*plain.*work/,
@@ -53,7 +53,7 @@ it.each<[string, ClaudeProfile, string | undefined]>([
 	["configured", { name: "work", config_dir: "/work" }, "/inherited"],
 	["folderless inherited", { name: "plain" }, "/inherited"],
 	["folderless default", { name: "plain" }, undefined],
-])("L4-R2-1 login command, logout and query share the %s folder", (_, profile, inherited) => {
+])("FR-16 FR-39 use one folder for the login command, logout and query of a %s profile", (_, profile, inherited) => {
 	vi.stubEnv("CLAUDE_CONFIG_DIR", inherited);
 	const folder = claudeConfigDir(profile);
 	expect(claudeChildEnv(undefined, profile.config_dir).CLAUDE_CONFIG_DIR).toBe(folder);

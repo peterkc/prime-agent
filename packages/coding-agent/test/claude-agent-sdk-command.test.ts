@@ -386,7 +386,7 @@ it("AC-42 adds, moves and removes profiles without deleting their folders", asyn
 	expect(f.state().profiles.at(-1)).toEqual({ name: "Third", config_dir: folder });
 	expect(existsSync(f.log)).toBe(false);
 });
-it("L4-G2 refuses add when the locked reread finds the folder claimed by another profile", async () => {
+it("AC-42 refuses add when the locked reread finds the folder claimed by another profile", async () => {
 	const f = await commandProfiles();
 	const folder = join(f.dir, "claude-sdk/profiles/Third");
 	const ui = await f.local(["Profiles", "Add profile"], { input: "Third" });
@@ -402,7 +402,7 @@ it("L4-G2 refuses add when the locked reread finds the folder claimed by another
 	expect(existsSync(folder)).toBe(false);
 	expect(existsSync(f.log)).toBe(false);
 });
-it("L4-R2-1 refuses add before the confirmation when another profile uses the folder", async () => {
+it("AC-42 refuses add before the confirmation when another profile uses the folder", async () => {
 	const f = await commandProfiles();
 	const folder = join(f.dir, "claude-sdk/profiles/Third");
 	configure(f, { profiles: [...f.profiles, { name: "already", config_dir: folder }] });

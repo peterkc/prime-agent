@@ -1740,7 +1740,7 @@ it.each([
 	...["rel/dir", "~/x", "./x"].map(
 		(config_dir) =>
 			[
-				`config_dir '${config_dir}' (L4-G1)`,
+				`config_dir '${config_dir}'`,
 				{ profiles: [{ name: "relative", config_dir }] },
 				/absolute config_dir.*relative/,
 			] as const,
@@ -1895,7 +1895,7 @@ it.each(["unmarked", "named", "removed", "resume miss"])("AC-16 AC-36 checkpoint
 it.each([
 	[undefined, "/two"],
 	[profileSession, "/one"],
-] as const)("L4-G10 uses updated settings on replay for session ID %s", async (sessionId, replayFolder) => {
+] as const)("FR-14 uses updated settings on replay for session ID %s", async (sessionId, replayFolder) => {
 	const { history } = await checkpointFixture("one");
 	const f = profileFixture(async function* ({ options }) {
 		if (options.resume) {
@@ -1909,7 +1909,7 @@ it.each([
 	expect(f.folders()).toEqual(["/one", replayFolder]);
 	expect(f.query.mock.calls[1][0].options.settings).toMatchObject({ cleanupPeriodDays: 17 });
 });
-it("L4-G4 keeps the removed-profile diagnostic when a resume miss triggers replay", async () => {
+it("FR-14 keeps the removed-profile diagnostic when a resume miss triggers replay", async () => {
 	const { history } = await checkpointFixture("one");
 	const f = profileFixture(async function* ({ options }) {
 		if (options.resume) throw Error("No conversation found with session ID missing");
