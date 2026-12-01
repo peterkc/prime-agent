@@ -20,7 +20,7 @@ import {
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
 
-import { listedProfiles, loginCommand, validateNewName } from "./claude-agent-sdk-profiles.js";
+import { listedProfiles, loginCommand, parseProfiles, validateNewName } from "./claude-agent-sdk-profiles.js";
 
 const keys = [
 	"claudePath",
@@ -174,10 +174,10 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 		const question = existsSync(folder) ? `Keep the existing folder ${folder} and its login?` : `Create ${folder}?`;
 		if (!(await ui.confirm(`Add ${name}?`, first + question))) return;
 		await saveClaudeSettings(agentDir, (current) => {
-			const entries = listedProfiles(current);
-			validateNewName(name, entries);
+			const profiles = [...listedProfiles(current), { name, config_dir: folder }];
+			parseProfiles({ profiles });
 			mkdirSync(folder, { recursive: true, mode: 0o700 });
-			return { profiles: [...entries, { name, config_dir: folder }] };
+			return { profiles };
 		});
 		return;
 	}

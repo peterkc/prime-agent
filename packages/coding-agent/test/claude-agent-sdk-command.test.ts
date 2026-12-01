@@ -386,6 +386,22 @@ it("AC-42 adds, moves and removes profiles without deleting their folders", asyn
 	expect(f.state().profiles.at(-1)).toEqual({ name: "Third", config_dir: folder });
 	expect(existsSync(f.log)).toBe(false);
 });
+it("L4-G2 refuses add when the locked reread finds the folder claimed by another profile", async () => {
+	const f = await commandProfiles();
+	const folder = join(f.dir, "claude-sdk/profiles/Third");
+	const ui = await f.local(["Profiles", "Add profile"], { input: "Third" });
+	let original = "";
+	ui.confirm.mockImplementationOnce(async () => {
+		configure(f, { profiles: [...f.profiles, { name: "already", config_dir: folder }] });
+		original = readFileSync(f.file, "utf8");
+		return true;
+	});
+	await f.call();
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/config_dir.*already.*Third/), "error");
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(folder)).toBe(false);
+	expect(existsSync(f.log)).toBe(false);
+});
 it.each([undefined, "/inherited"])("AC-42 first add keeps default login with inherited %s", async (parent) => {
 	const f = await commandProfiles();
 	configure(f, {});

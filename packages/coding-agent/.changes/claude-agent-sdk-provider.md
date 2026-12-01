@@ -4,3 +4,4 @@
 - Added the `maxConcurrentQueries`, `transcriptRetentionDays`, `maxBudgetUsd`, `fallbackModel`, and `debugLogging` provider settings.
 - Added a quota warning when Claude Code reports that a limit is near.
 - Added ordered Claude SDK profiles, a default for new sessions, and manual session pins. A rejected rate limit now reports the affected profile without switching logins.
+- Disabled Claude Code's own API retries (`CLAUDE_CODE_MAX_RETRIES=0`) and non-streaming fallback (`CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`) so Prime handles failed requests.

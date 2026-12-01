@@ -169,8 +169,12 @@ Prime Agent ships these built-in extensions:
 
   New sessions start on `active`, or on the first listed profile when `active` is absent.
   A session keeps its stored profile across edits, compaction, reloads and restarts.
+  A fork, clone or subagent gets its own session ID and starts on the default profile,
+  not the parent's stored or pinned profile.
   With no list, Prime uses one profile named `default`. At most one listed profile can omit
   `config_dir`; it inherits `CLAUDE_CONFIG_DIR`, or uses Claude Code's default folder.
+  A configured `config_dir` must be absolute. A relative path, including `~/...`, makes the file invalid.
+  No two profiles can use the same normalized folder path, ignoring ASCII letter case.
   Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
 
   In **Profiles**, add a profile and choose **Show login command**. Run the command in another
@@ -201,20 +205,22 @@ Prime Agent ships these built-in extensions:
   - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
     default is unlimited.
   - `transcriptRetentionDays` overrides your Claude Code `cleanupPeriodDays`, even if
-    yours is longer. Claude Code applies it to all transcripts in `~/.claude` (or
-    `$CLAUDE_CONFIG_DIR`), including sessions started outside Prime. Prime does not
-    delete transcripts itself.
+    yours is longer. Claude Code applies it to all transcripts in each profile's
+    config folder, including sessions started outside Prime. Prime does not delete
+    transcripts itself.
   - `maxBudgetUsd` sets a per-query limit in USD. Both the budget and the fallback
     model are off unless set.
   - `fallbackModel` cannot take over on overload: Claude Code needs repeated HTTP 529s,
-    but Prime handles retries itself (`CLAUDE_CODE_MAX_RETRIES=0`). Other server errors,
-    a missing model, or a permission error can trigger fallback; Prime shows those
+    but Prime handles retries itself. It sets `CLAUDE_CODE_MAX_RETRIES=0` and
+    `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`. Other server errors, a missing
+    model, or a permission error can trigger fallback; Prime shows those
     turns at the requested model's catalog rates.
   - `debugLogging` is off by default. When on, Claude Code writes debug output
     to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
 
-  Claude Code writes transcripts under `~/.claude/projects`, or under
-  `$CLAUDE_CONFIG_DIR/projects` when that variable is set, even if you start
+  Claude Code writes transcripts under `projects/` in the selected profile's
+  `config_dir`. For a folderless profile it uses `$CLAUDE_CONFIG_DIR/projects`
+  if inherited, or `~/.claude/projects` otherwise. This applies even if you start
   Prime with `--no-session`. Each resumed turn forks the Claude session
   (`forkSession`) and writes a full transcript copy.
 - **Observation-pack** archives text-only, successful tool results larger than

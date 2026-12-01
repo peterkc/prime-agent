@@ -669,7 +669,7 @@ export class ClaudeSdkProvider {
 						await server.close();
 						replay = true;
 						toolOrder.clear();
-						msg.diagnostics = [{ type: "claude_sdk_resume_fallback", timestamp: Date.now() }];
+						appendAssistantMessageDiagnostic(msg, { type: "claude_sdk_resume_fallback", timestamp: Date.now() });
 						continue;
 					} else if (!limitAfterTools) throw error;
 				} finally {

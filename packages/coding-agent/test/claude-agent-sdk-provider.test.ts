@@ -1736,11 +1736,20 @@ it.each([
 	...["a/b", "one", "ONE", ""].map(
 		(name) => [`name '${name}'`, { profiles: [pair[0], { name, config_dir: "/another" }] }] as const,
 	),
-] as const)("AC-15 AC-42 refuses invalid %s before assigning or starting", async (_, keys) => {
+	...["rel/dir", "~/x", "./x"].map(
+		(config_dir) =>
+			[
+				`config_dir '${config_dir}' (L4-G1)`,
+				{ profiles: [{ name: "relative", config_dir }] },
+				/absolute config_dir.*relative/,
+			] as const,
+	),
+] as const)("AC-15 AC-42 refuses invalid %s before assigning or starting", async (_, keys, error?: RegExp) => {
 	const f = profileFixture();
 	configure(f, keys);
 	const msg = await f.turn();
 	expect(msg.errorMessage).toContain(join(f.dir, "claude-sdk.json"));
+	if (error) expect(msg.errorMessage).toMatch(error);
 	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
 	expect(f.query).not.toHaveBeenCalled();
 	expect(existsSync(recordPath(f.dir, profileSession))).toBe(false);
@@ -1881,6 +1890,20 @@ it.each(["unmarked", "named", "removed", "resume miss"])("AC-16 AC-36 checkpoint
 	expect(f.query.mock.calls.at(-1)?.[0].options.resume).toBeUndefined();
 	expect(JSON.stringify(prompts.at(-1))).toContain("answer 1");
 	expect(JSON.stringify(prompts.at(-1))).toContain("Hello");
+});
+it("L4-G4 keeps the removed-profile diagnostic when a resume miss triggers replay", async () => {
+	const { history } = await checkpointFixture("one");
+	const f = profileFixture(async function* ({ options }) {
+		if (options.resume) throw Error("No conversation found with session ID missing");
+		yield* normalTurn();
+	});
+	seedRecord(f.dir, profileSession, "gone");
+	const msg = await f.turn(profileSession, history);
+	expect(msg.stopReason).toBe("stop");
+	expect(msg.diagnostics).toEqual([
+		expect.objectContaining({ type: "claude_sdk_profile_removed", details: { removed: "gone", profile: "one" } }),
+		expect.objectContaining({ type: "claude_sdk_resume_fallback" }),
+	]);
 });
 it("AC-16 AC-43 AC-44 keeps stored choices across provider restart and ignored routing keys", async () => {
 	const f = profileFixture();

@@ -24,6 +24,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+import { isAbsolute, resolve } from "node:path";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 
 export interface ClaudeProfile {
@@ -52,6 +53,7 @@ export function parseProfiles(value: Record<string, unknown>): ProfileSettings {
 	if (value.profiles !== undefined) {
 		if (!Array.isArray(value.profiles) || !value.profiles.length) throw Error("expected a nonempty profiles list");
 		profiles = [];
+		const folders = new Map<string, string>();
 		for (const entry of value.profiles as unknown[]) {
 			if (!entry || typeof entry !== "object" || !("name" in entry)) throw Error("expected a named profile");
 			const name = entry.name;
@@ -59,8 +61,15 @@ export function parseProfiles(value: Record<string, unknown>): ProfileSettings {
 			const folder = "config_dir" in entry ? entry.config_dir : undefined;
 			if (folder !== undefined && (typeof folder !== "string" || !folder.trim() || folder.includes("\0")))
 				throw Error(`expected a config_dir for ${name}`);
-			if (!folder && profiles.some((p) => !p.config_dir))
+			if (folder !== undefined) {
+				if (!isAbsolute(folder)) throw Error(`expected an absolute config_dir for ${name}`);
+				const key = resolve(folder).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+				const owner = folders.get(key);
+				if (owner !== undefined) throw Error(`config_dir is shared by profiles ${owner} and ${name}`);
+				folders.set(key, name);
+			} else if (profiles.some((p) => !p.config_dir)) {
 				throw Error("only one profile can use the default config folder");
+			}
 			profiles.push({ name, config_dir: folder });
 		}
 	}
