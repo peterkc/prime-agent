@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type AuthType, type CredentialStore, InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.ts";
 
 function authOptions(runtime: ModelRuntime, type?: AuthType) {
 	return runtime
@@ -177,11 +181,23 @@ describe("ModelRuntime auth options", () => {
 	});
 
 	it("resolves configured auth from request-scoped environment overrides", async () => {
-		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		const dir = mkdtempSync(join(tmpdir(), "pi-request-env-"));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const modelsPath = join(dir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: { "request-env-provider": { headers: { "x-request-value": "$REQUEST_SCOPED_HEADER" } } },
+			}),
+		);
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath,
+			modelsStore: new InMemoryCodingAgentModelsStore(),
+		});
 		runtime.registerProvider("request-env-provider", {
 			baseUrl: "https://example.test/v1",
 			apiKey: "$REQUEST_SCOPED_API_KEY",
-			headers: { "x-request-value": "$REQUEST_SCOPED_HEADER" },
 			api: "openai-completions",
 			models: [testModel("request-env-model")],
 		});

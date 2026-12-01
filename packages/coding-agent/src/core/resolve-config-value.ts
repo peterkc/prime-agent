@@ -268,15 +268,21 @@ export function resolveHeaders(
 	return Object.keys(resolved).length > 0 ? resolved : undefined;
 }
 
+/** Bare strings are config references. Registered header values have already been supplied literally. */
+export type RequestHeaderValue = string | { readonly literal: string };
+
 export function resolveHeadersOrThrow(
-	headers: Record<string, string> | undefined,
+	headers: Record<string, RequestHeaderValue> | undefined,
 	description: string,
 	env?: Record<string, string>,
 ): Record<string, string> | undefined {
 	if (!headers) return undefined;
 	const resolved: Record<string, string> = {};
 	for (const [key, value] of Object.entries(headers)) {
-		resolved[key] = resolveConfigValueOrThrow(value, `${description} header "${key}"`, env);
+		resolved[key] =
+			typeof value === "string"
+				? resolveConfigValueOrThrow(value, `${description} header "${key}"`, env)
+				: value.literal;
 	}
 	return Object.keys(resolved).length > 0 ? resolved : undefined;
 }

@@ -34,6 +34,7 @@ import {
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
 	isConfigValueConfigured,
+	type RequestHeaderValue,
 	resolveConfigValueOrThrow,
 	resolveHeadersOrThrow,
 } from "./resolve-config-value.ts";
@@ -399,12 +400,16 @@ function configuredApiKey(
 	return extension?.apiKey ?? config?.apiKey;
 }
 
-function configuredHeaders(
+function literalHeaderValues(headers: Record<string, string> | undefined): Record<string, RequestHeaderValue> {
+	return Object.fromEntries(Object.entries(headers ?? {}).map(([key, literal]) => [key, { literal }]));
+}
+
+function providerHeaderValues(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
-): Record<string, string> | undefined {
+): Record<string, RequestHeaderValue> | undefined {
 	if (!config?.headers && !extension?.headers) return undefined;
-	return { ...config?.headers, ...extension?.headers };
+	return { ...config?.headers, ...literalHeaderValues(extension?.headers) };
 }
 
 async function configContextEnv(
@@ -432,7 +437,7 @@ function composeApiKeyAuth(
 	const oauth = extension?.oauth ?? base?.auth.oauth;
 	// OAuth-only providers get no fabricated API-key login method.
 	if (!inherited && rawKey === undefined && oauth) return undefined;
-	const rawHeaders = configuredHeaders(config, extension);
+	const rawHeaders = providerHeaderValues(config, extension);
 	const authHeader = extension?.authHeader ?? config?.authHeader ?? false;
 	return {
 		name: inherited?.name ?? "API key",
@@ -480,7 +485,8 @@ function composeApiKeyAuth(
 			}
 			if (!result) return undefined;
 			const explicitEnv = { ...(input.credential?.env ?? {}), ...(result.env ?? {}) };
-			const headerEnv = await configContextEnv(Object.values(rawHeaders ?? {}), input.ctx, explicitEnv);
+			const references = Object.values(rawHeaders ?? {}).filter((value) => typeof value === "string");
+			const headerEnv = await configContextEnv(references, input.ctx, explicitEnv);
 			const headers = resolveHeadersOrThrow(rawHeaders, `provider "${providerId}"`, headerEnv);
 			return { ...result, auth: withConfiguredAuth(result.auth, headers, authHeader) };
 		},
@@ -495,7 +501,7 @@ function composeOAuthAuth(
 ): OAuthAuth | undefined {
 	const oauth = extension?.oauth ? adaptOAuth(extension.oauth) : base?.auth.oauth;
 	if (!oauth) return undefined;
-	const rawHeaders = configuredHeaders(config, extension);
+	const rawHeaders = providerHeaderValues(config, extension);
 	const authHeader = extension?.authHeader ?? config?.authHeader ?? false;
 	return {
 		...oauth,
@@ -516,7 +522,7 @@ function rawModelHeaders(
 	model: AnyModel,
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
-): Record<string, string> | undefined {
+): Record<string, RequestHeaderValue> | undefined {
 	// models.json definitions and overrides are chat-only. Extension definitions
 	// are matched by operation and id so colliding models cannot share headers.
 	const chatDefinition = isModelType(model, "chat")
@@ -528,7 +534,7 @@ function rawModelHeaders(
 	const headers = {
 		...(isModelType(model, "chat") ? config?.modelOverrides?.[model.id]?.headers : undefined),
 		...chatDefinition?.headers,
-		...extensionModel?.headers,
+		...literalHeaderValues(extensionModel?.headers),
 	};
 	return Object.keys(headers).length > 0 ? headers : undefined;
 }
@@ -721,7 +727,7 @@ export function resolveCompatibilityRequestConfig(
 	extension: ProviderConfigInput | undefined,
 ): CompatibilityRequestConfig {
 	const configured = resolveHeadersOrThrow(
-		{ ...configuredHeaders(config, extension), ...rawModelHeaders(model, config, extension) },
+		{ ...providerHeaderValues(config, extension), ...rawModelHeaders(model, config, extension) },
 		`model "${model.provider}/${model.id}"`,
 	);
 	return {

@@ -1,0 +1,1 @@
+- Fixed extension-registered provider and model headers to send values as written without environment interpolation or command execution. Headers in `models.json` still resolve references.

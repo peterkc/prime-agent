@@ -29,6 +29,8 @@ Prefer a complete provider for new integrations that own more than static endpoi
 
 Registering only `baseUrl` or `headers` for an existing provider preserves its built-in models. Supplying `models` in the legacy form replaces that provider's models across chat, image, and classifier operations. An omitted `type` means `"chat"`; image and classifier models require explicit discriminants and implementations keyed by their `api` values through the `images` and `classifiers` fields.
 
+Provider and model headers registered by an extension are sent as written. To use an environment variable, read it in the extension before registering the header. Headers in `models.json` still support environment interpolation and leading `!` commands.
+
 ### Redirect an existing provider
 
 Register only the fields that should change. This keeps the provider's built-in catalog, authentication, API implementation, and compatibility settings:
@@ -40,7 +42,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerProvider("anthropic", {
     baseUrl: "https://gateway.example.com/anthropic",
     headers: {
-      "X-Gateway-Key": "$GATEWAY_API_KEY",
+      "X-Gateway-Key": process.env.GATEWAY_API_KEY ?? "",
     },
   });
 }
