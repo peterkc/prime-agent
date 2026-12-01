@@ -181,8 +181,10 @@ Prime Agent ships these built-in extensions:
   Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
 
   In **Profiles**, add a profile and choose **Show login command**. Run the command in another
-  terminal: `CLAUDE_CONFIG_DIR=<folder> claude auth login` for a configured folder, or `claude auth login`
-  for the default folder with no override. Prime does not run login or read files in the login folder.
+  terminal: `CLAUDE_CONFIG_DIR=<folder> claude auth login` for a configured folder. For the profile
+  without `config_dir` it is `CLAUDE_CONFIG_DIR=<inherited> claude auth login` when Prime inherited
+  `CLAUDE_CONFIG_DIR`, or `claude auth login` otherwise. Prime does not run login or read files in the
+  login folder.
   Select a profile to pin it to this session, or type `/claude-sdk pin <name>`. A changed profile starts
   a new Claude Code conversation with the session history. Unpinning keeps the stored profile.
   Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps

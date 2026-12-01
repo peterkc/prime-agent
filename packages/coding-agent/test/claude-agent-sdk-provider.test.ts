@@ -797,6 +797,7 @@ it.each(["sessions"])("isolates %s under the last handler, including compaction"
 		await started[0].promise;
 		const closing = handler(model, context, { sessionId: hb.session.sessionId });
 		await started[1].promise;
+		hold = false;
 		expect(paths.slice(-2)).toEqual([a.path, b.path]);
 		const aId = ha.session.sessionId;
 		const bId = hb.session.sessionId;
@@ -805,14 +806,14 @@ it.each(["sessions"])("isolates %s under the last handler, including compaction"
 		release.resolve();
 		expect((await stream.result()).stopReason).toBe("stop");
 		expect((await closing.result()).stopReason).toBe("aborted");
-		await handler(model, context).result();
+		expect((await handler(model, context).result()).stopReason).toBe("stop");
 		expect(paths.at(-1)).toBe(b.path);
 		ha.session.modelRegistry.refresh();
 		const aHandler = getApiProvider(model.api)!.streamSimple;
-		await aHandler(model, context, { sessionId: bId }).result();
+		expect((await aHandler(model, context, { sessionId: bId }).result()).stopReason).toBe("stop");
 		expect(paths.at(-1)).toBe(a.path);
 		ha.session.dispose();
-		await handler(model, context, { sessionId: aId }).result();
+		expect((await handler(model, context, { sessionId: aId }).result()).stopReason).toBe("stop");
 		expect(paths.at(-1)).toBe(b.path);
 	} finally {
 		release.resolve();
