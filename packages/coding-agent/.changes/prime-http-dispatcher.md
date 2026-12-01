@@ -1,0 +1,1 @@
+- Added an SDK export to configure the HTTP dispatcher before starting a custom CLI.
