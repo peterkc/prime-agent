@@ -25,6 +25,8 @@ export interface ClaudeSettings extends ProfileSettings {
 	readonly maxBudgetUsd?: number;
 	readonly fallbackModel?: string;
 	readonly debugLogging?: boolean;
+	readonly emptyTurnRecovery?: boolean;
+	readonly cacheKeepalive?: boolean;
 }
 
 export type ClaudeSettingsPatch = {
@@ -35,7 +37,7 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	const enabled = "enabled" in value ? value.enabled : false;
 	if (typeof enabled !== "boolean") throw Error("expected a boolean enabled");
 	if (!enabled) return { enabled, idleTimeoutSeconds: defaultIdleTimeoutSeconds };
-	const { claudePath, fallbackModel, debugLogging } = value;
+	const { claudePath, fallbackModel, debugLogging, emptyTurnRecovery, cacheKeepalive } = value;
 	if (claudePath !== undefined && (typeof claudePath !== "string" || !claudePath.trim()))
 		throw Error("expected a nonempty claudePath");
 	if (claudePath !== undefined && !isAbsolute(claudePath)) throw Error("expected an absolute claudePath");
@@ -56,6 +58,10 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	if (fallbackModel !== undefined && (typeof fallbackModel !== "string" || !fallbackModel.trim()))
 		throw Error("expected a nonempty fallbackModel");
 	if (debugLogging !== undefined && typeof debugLogging !== "boolean") throw Error("expected a boolean debugLogging");
+	if (emptyTurnRecovery !== undefined && typeof emptyTurnRecovery !== "boolean")
+		throw Error("expected a boolean emptyTurnRecovery");
+	if (cacheKeepalive !== undefined && typeof cacheKeepalive !== "boolean")
+		throw Error("expected a boolean cacheKeepalive");
 	return {
 		...parseProfiles(value),
 		enabled,
@@ -63,6 +69,8 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 		idleTimeoutSeconds,
 		fallbackModel,
 		debugLogging,
+		emptyTurnRecovery,
+		cacheKeepalive,
 		maxConcurrentQueries: positiveNumber("maxConcurrentQueries", true),
 		transcriptRetentionDays: positiveNumber("transcriptRetentionDays", true),
 		maxBudgetUsd: positiveNumber("maxBudgetUsd"),

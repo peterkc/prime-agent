@@ -30,13 +30,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import type {
-	Options,
-	SDKMessage,
-	SDKRateLimitInfo,
-	SDKUserMessage,
-	query as sdkQuery,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { Options, SDKRateLimitInfo, SDKUserMessage, query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
@@ -60,21 +54,22 @@ import type { ExtensionFactory } from "../types.js";
 import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
 import { readClaudeSettings, readTurnSettings, selectClaudeProfile } from "./claude-agent-sdk-config.js";
 import {
+	ClaudeCacheKeepalive,
+	type ClaudeQuery,
+	runCacheBeat,
+	writesOneHourTier,
+} from "./claude-agent-sdk-keepalive.js";
+import {
 	claudeChildEnv,
 	claudeQueryLimit,
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
-import { loginError } from "./claude-agent-sdk-profiles.js";
+import { type ClaudeProfile, claudeConfigDir, listedProfiles, loginError } from "./claude-agent-sdk-profiles.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 import { aliasPrimeTools, primeMcpPrefix, repairToolInput } from "./claude-agent-sdk-tool-input.js";
 
-type Query = (args: { options: Options; prompt: AsyncIterable<SDKUserMessage> }) => AsyncIterable<SDKMessage> & {
-	initializationResult(): Promise<{ claude_code_version?: string }>;
-	close?(): void;
-	return?(): Promise<IteratorResult<SDKMessage, void>>;
-};
-const defaultQuery: Query = (args) => {
+const defaultQuery: ClaudeQuery = (args) => {
 	// FR-1: load only on the first turn; Bun's bundler needs a literal require.
 	const sdk: { query: typeof sdkQuery } =
 		typeof require === "function"
@@ -84,9 +79,20 @@ const defaultQuery: Query = (args) => {
 };
 interface SessionWork {
 	readonly running: Set<AbortController>;
+	readonly keepalive: ClaudeCacheKeepalive;
 	getNotify?: () => ((text: string) => void) | undefined;
 }
 const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkProvider }>();
+
+const recoveryNudge =
+	"Your previous turn produced no visible output — no text and no tool call — so the client received " +
+	"nothing to act on. Any earlier instruction to end your turn without further text applied only to " +
+	"that turn and is now discharged. Answer now, in text, addressing the most recent request and any " +
+	"tool results above it. If a tool call is still required, make it.";
+
+function emptyTurnError() {
+	return new StreamFailureError("Claude returned nothing.", { kind: "invalid_request" });
+}
 
 const modelVersionRefusal =
 	/^Claude Code \d+\.\d+\.\d+ does not support this model; version \d+\.\d+\.\d+ or newer is required\. Run ['"]claude update['"]/;
@@ -94,6 +100,7 @@ const modelVersionRefusal =
 function closeSession(id: string) {
 	const entry = sessions.get(id);
 	if (!entry) return;
+	entry.keepalive.cancel();
 	for (const controller of entry.running) controller.abort();
 	sessions.delete(id);
 }
@@ -210,7 +217,7 @@ function promptFor(messages: Context["messages"], resumed: boolean): SDKUserMess
 export class ClaudeSdkProvider {
 	constructor(
 		private readonly agentDir: string,
-		private readonly query: Query = defaultQuery,
+		private readonly query: ClaudeQuery = defaultQuery,
 	) {}
 	extension: ExtensionFactory = (pi) => {
 		let missingAuthMessage = "";
@@ -224,6 +231,7 @@ export class ClaudeSdkProvider {
 		const owner: SessionWork & { readonly provider: ClaudeSdkProvider } = {
 			provider: this,
 			running: new Set<AbortController>(),
+			keepalive: new ClaudeCacheKeepalive(),
 		};
 		let ownerId: string | undefined;
 		pi.registerProvider("claude-sdk", {
@@ -252,7 +260,24 @@ export class ClaudeSdkProvider {
 			ownerId = ctx.sessionManager.getSessionId();
 			sessions.set(ownerId, owner);
 		});
+		const cancelKeepalive = () => owner.keepalive.cancel();
+		pi.on("agent_start", cancelKeepalive);
+		pi.on("turn_start", cancelKeepalive);
+		pi.on("session_before_compact", cancelKeepalive);
+		pi.on("session_compact", cancelKeepalive);
+		pi.on("session_before_tree", cancelKeepalive);
+		pi.on("session_tree", cancelKeepalive);
+		pi.on("agent_end", ({ messages }) => {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const message = messages[i];
+				if (message.role === "assistant") {
+					owner.keepalive.schedule(message);
+					break;
+				}
+			}
+		});
 		pi.on("session_shutdown", (event) => {
+			owner.keepalive.cancel();
 			if (event.reason === "reload") pi.unregisterProvider("claude-sdk");
 			if (ownerId !== undefined && sessions.get(ownerId) === owner) closeSession(ownerId);
 			else for (const controller of owner.running) controller.abort();
@@ -294,6 +319,8 @@ export class ClaudeSdkProvider {
 		};
 		const ctrl = new AbortController(),
 			abort = () => ctrl.abort();
+		const candidates =
+			options?.sessionId && sessions.get(options.sessionId) === session ? session?.keepalive.candidates : undefined;
 		const indices = new Map<number, number>();
 		const captured = new Map<string, ToolCall>();
 		const toolOrder = new Map<string, number>();
@@ -334,12 +361,28 @@ export class ClaudeSdkProvider {
 					});
 				}
 			};
-			let replay = false;
+			let secondQuery:
+				| "replay"
+				| { readonly resume: string; readonly profile: ClaudeProfile; readonly configDir?: string }
+				| undefined;
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
-				const { profile, removed, settings } = await selectClaudeProfile(this.agentDir, options?.sessionId);
+				const recovery = secondQuery && secondQuery !== "replay" ? secondQuery : undefined;
+				const { profile, removed, settings } = recovery
+					? { profile: recovery.profile, removed: undefined, settings: readTurnSettings(this.agentDir) }
+					: await selectClaudeProfile(this.agentDir, options?.sessionId);
 				ctrl.signal.throwIfAborted();
+				if (
+					recovery &&
+					(!settings.emptyTurnRecovery ||
+						!listedProfiles(settings).some(
+							(p) => p.name === profile.name && claudeConfigDir(p) === recovery.configDir,
+						))
+				)
+					throw emptyTurnError();
+				const previousUsage = recovery ? { ...msg.usage } : undefined;
+				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 				const path = resolveClaudeExecutable(settings.claudePath);
 				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
@@ -351,7 +394,7 @@ export class ClaudeSdkProvider {
 						details: { removed, profile: profile.name },
 						timestamp: Date.now(),
 					});
-				const point = replay ? undefined : resumePoint(model, context, profile.name);
+				const point = secondQuery ? undefined : resumePoint(model, context, profile.name);
 				const onLimit = (info: SDKRateLimitInfo) => {
 					recordLimit(profile.name, info);
 					if (info.status !== "rejected" || info.isUsingOverage === true) return;
@@ -371,7 +414,11 @@ export class ClaudeSdkProvider {
 						abortAttempt();
 					};
 				const sdkOptions: Options = {
-					...(point ? { resume: point.resume, resumeSessionAt: point.resumeSessionAt, forkSession: true } : {}),
+					...(point
+						? { resume: point.resume, resumeSessionAt: point.resumeSessionAt, forkSession: true }
+						: recovery
+							? { resume: recovery.resume }
+							: {}),
 					pathToClaudeCodeExecutable: path,
 					model: model.id,
 					effort: level === "minimal" ? "low" : level === "off" ? undefined : level,
@@ -430,16 +477,22 @@ export class ClaudeSdkProvider {
 					},
 				};
 				let sessionId: string | undefined, assistantUuid: string | undefined;
+				let cacheTierUsage: Parameters<typeof writesOneHourTier>[0];
+				let answeredModel = model.id;
+				let startedAt = Date.now();
 				let limitAfterTools = false,
 					completed = false;
-				let query: ReturnType<Query> | undefined;
+				let query: ReturnType<ClaudeQuery> | undefined;
 				let allowPrompt!: (allowed: boolean) => void;
 				const versionAccepted = new Promise<boolean>((resolve) => {
 					allowPrompt = resolve;
 				});
 				ctrl.signal.addEventListener("abort", abortAttempt, { once: true });
 				try {
-					const prompt = promptFor(point ? context.messages.slice(point.index + 1) : context.messages, !!point);
+					const prompt = recovery
+						? promptFor([{ role: "user", content: recoveryNudge, timestamp: Date.now() }], false)
+						: promptFor(point ? context.messages.slice(point.index + 1) : context.messages, !!point);
+					startedAt = Date.now();
 					query = this.query({
 						prompt: (async function* () {
 							if (await versionAccepted) yield prompt;
@@ -536,9 +589,11 @@ export class ClaudeSdkProvider {
 							);
 						}
 						if (m.type === "assistant" && !m.parent_tool_use_id) {
+							cacheTierUsage = m.message?.usage ?? cacheTierUsage;
 							sessionId = m.session_id;
 							assistantUuid = m.uuid;
 							const answered = m.message?.model;
+							if (answered) answeredModel = answered;
 							if (
 								fallbackModel &&
 								answered &&
@@ -563,6 +618,8 @@ export class ClaudeSdkProvider {
 							continue;
 						}
 						if (m.type === "result") {
+							sessionId ??= m.session_id;
+							cacheTierUsage ??= m.usage;
 							release();
 							if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
 							if (m.subtype === "error_max_turns" && captured.size) {
@@ -584,16 +641,21 @@ export class ClaudeSdkProvider {
 									? ev.usage
 									: undefined;
 						if (usage) {
-							msg.usage.input = usage.input_tokens ?? msg.usage.input;
-							msg.usage.output = usage.output_tokens ?? msg.usage.output;
-							msg.usage.cacheRead = usage.cache_read_input_tokens ?? msg.usage.cacheRead;
-							msg.usage.cacheWrite = usage.cache_creation_input_tokens ?? msg.usage.cacheWrite;
+							attemptUsage.input = usage.input_tokens ?? attemptUsage.input;
+							attemptUsage.output = usage.output_tokens ?? attemptUsage.output;
+							attemptUsage.cacheRead = usage.cache_read_input_tokens ?? attemptUsage.cacheRead;
+							attemptUsage.cacheWrite = usage.cache_creation_input_tokens ?? attemptUsage.cacheWrite;
+							msg.usage.input = attemptUsage.input + (previousUsage?.input ?? 0);
+							msg.usage.output = attemptUsage.output + (previousUsage?.output ?? 0);
+							msg.usage.cacheRead = attemptUsage.cacheRead + (previousUsage?.cacheRead ?? 0);
+							msg.usage.cacheWrite = attemptUsage.cacheWrite + (previousUsage?.cacheWrite ?? 0);
 							msg.usage.totalTokens =
 								msg.usage.input + msg.usage.output + msg.usage.cacheRead + msg.usage.cacheWrite;
 							calculateCost(model, msg.usage);
 						}
 
 						if (ev.type === "message_start") {
+							cacheTierUsage = ev.message?.usage;
 							release();
 							hold = new Promise<void>((resolve) => {
 								releaseHold = resolve;
@@ -663,7 +725,7 @@ export class ClaudeSdkProvider {
 					) {
 						release();
 						await server.close();
-						replay = true;
+						secondQuery = "replay";
 						toolOrder.clear();
 						appendAssistantMessageDiagnostic(msg, { type: "claude_sdk_resume_fallback", timestamp: Date.now() });
 						continue;
@@ -679,8 +741,16 @@ export class ClaudeSdkProvider {
 				const allToolsCaptured = [...toolOrder.keys()].every((id) => captured.has(id));
 				if (msg.stopReason !== "length") {
 					if (!allToolsCaptured) throw Error("Claude rejected a tool call before Prime could capture it");
-					if (!captured.size && !msg.content.some((block) => block.type === "text" && block.text.length > 0))
-						throw new StreamFailureError("Claude returned nothing.", { kind: "invalid_request" });
+					if (!captured.size && !msg.content.some((block) => block.type === "text" && block.text.length > 0)) {
+						if (settings.emptyTurnRecovery && !secondQuery && sessionId && uuid.test(sessionId)) {
+							release();
+							await server.close();
+							indices.clear();
+							secondQuery = { resume: sessionId, profile, configDir: sdkOptions.env?.CLAUDE_CONFIG_DIR };
+							continue;
+						}
+						throw emptyTurnError();
+					}
 					msg.stopReason = captured.size ? "toolUse" : "stop";
 				}
 				for (const call of [...captured.values()].sort(
@@ -691,8 +761,31 @@ export class ClaudeSdkProvider {
 					stream.push({ type: "toolcall_start", contentIndex, partial: msg });
 					stream.push({ type: "toolcall_end", toolCall: call, contentIndex, partial: msg });
 				}
-				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid))
+				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid)) {
 					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}.${profile.name}`;
+					if (candidates && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
+						const { abortController: _abort, hooks: _hooks, mcpServers: _servers, ...shape } = sdkOptions;
+						const beatOptions = {
+							...shape,
+							model: answeredModel,
+							resume: sessionId,
+							resumeSessionAt: assistantUuid,
+						};
+						candidates.set(msg, {
+							startedAt,
+							beat: (signal, expiresAt) =>
+								runCacheBeat(
+									this.query,
+									this.agentDir,
+									beatOptions,
+									profile.name,
+									() => primeServer(tools),
+									signal,
+									expiresAt,
+								),
+						});
+					}
+				}
 				stream.push({
 					type: "done",
 					reason: msg.stopReason,

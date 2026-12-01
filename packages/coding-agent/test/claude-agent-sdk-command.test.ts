@@ -160,7 +160,11 @@ it.each(settings)("AC-38 edits %s in the questionnaire and keeps other settings"
 	const f = await fixture();
 	const ui = await f.local(["Settings", "Edit all"], {
 		answer: (form) => {
-			expect(form.questions.map((question) => question.id)).toEqual(settings.map(([name]) => name));
+			expect(form.questions.map((question) => question.id)).toEqual([
+				...settings.map(([name]) => name),
+				"emptyTurnRecovery",
+				"cacheKeepalive",
+			]);
 			const value = input === "<second>" ? f.secondPath : input;
 			return {
 				status: "submitted",
@@ -497,7 +501,11 @@ it("AC-44 Settings keeps unmanaged routing keys and offers no profile control", 
 	configure(f, { profiles: pair, ...extras });
 	const ui = await f.local(["Settings", "Edit one", "idleTimeoutSeconds"], { input: "2" });
 	await f.call();
-	expect(ui.select.mock.calls[2][1]).toEqual(settings.map(([key]) => expect.stringMatching(new RegExp(`^${key}:`))));
+	expect(ui.select.mock.calls[2][1]).toEqual([
+		...settings.map(([key]) => expect.stringMatching(new RegExp(`^${key}:`))),
+		"emptyTurnRecovery: false",
+		"cacheKeepalive: false",
+	]);
 	expect(f.state()).toMatchObject({ ...extras, profiles: pair, idleTimeoutSeconds: 2 });
 	await f.call("pin two");
 	expect(record(f.dir, f.id).profile).toBe("two");
@@ -569,4 +577,34 @@ exec /bin/sleep 600
 		}
 		await call;
 	}
+});
+
+it.each([
+	["emptyTurnRecovery", true],
+	["emptyTurnRecovery", false],
+	["cacheKeepalive", true],
+	["cacheKeepalive", false],
+] as const)("AC-45 edits %s to %s through the form and edit-one controls", async (key, value) => {
+	const f = await fixture();
+	configure(f, { [key]: !value, kept: 17 });
+	const before = JSON.parse(readFileSync(f.file, "utf8"));
+	await f.local(["Settings", "Edit all"], {
+		answer: (form) => {
+			const question = form.questions.find((question) => question.id === key);
+			expect(question?.options).toEqual([
+				{ value: "true", label: "On" },
+				{ value: "false", label: "Off" },
+			]);
+			expect(form.answers[key]).toEqual({ value: String(!value), wasCustom: false });
+			return {
+				status: "submitted",
+				answers: { ...form.answers, [key]: { value: String(value), wasCustom: false } },
+			};
+		},
+	});
+	await f.call();
+	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual({ ...before, [key]: value });
+	await f.local(["Settings", "Edit one", key, value ? "Off" : "On"]);
+	await f.call();
+	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual(before);
 });

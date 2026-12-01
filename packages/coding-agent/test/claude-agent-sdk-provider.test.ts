@@ -1130,6 +1130,76 @@ it.each(["no output", "thinking with empty text"])("AC-22 rejects an empty turn 
 	expect(calls).toBe(1);
 });
 
+it.each([
+	["empty", true, 2, "stop"],
+	["thinking", true, 2, "stop"],
+	["twice empty", true, 2, "error"],
+	["resume fallback", true, 2, "error"],
+	["rejected limit", true, 1, "error"],
+	["output cap", true, 1, "length"],
+	["empty", false, 1, "error"],
+] as const)("AC-34 AC-45 recovery after %s with opt-in %s", async (scenario, enabled, count, stopReason) => {
+	const calls: Options[] = [];
+	const prompts: SDKUserMessage[][] = [];
+	const closed: number[] = [];
+	const f = fixture(async function* ({ options, prompt }) {
+		calls.push(options);
+		const attempt = calls.length;
+		prompts.push(await collectPrompt(prompt));
+		try {
+			if (scenario === "resume fallback" && attempt === 1) {
+				yield {
+					type: "result",
+					subtype: "error_during_execution",
+					errors: ["No conversation found with session ID"],
+				};
+				return;
+			}
+			if (scenario === "rejected limit") {
+				yield rejected();
+				return;
+			}
+			if (scenario === "thinking" && attempt === 1) {
+				yield raw("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "prior" } });
+				yield raw("content_block_stop", { index: 0 });
+			}
+			if (attempt === 2 && stopReason === "stop") {
+				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "answer" } });
+				yield raw("content_block_stop", { index: 0 });
+			}
+			yield { type: "assistant", session_id: sourceSession, uuid: checkpointAt };
+			yield { ...result(scenario === "output cap" ? "max_tokens" : "end_turn"), session_id: sourceSession };
+		} finally {
+			closed.push(attempt);
+		}
+	});
+	configure(f, { emptyTurnRecovery: !enabled });
+	configure(f, { emptyTurnRecovery: enabled });
+	const history = scenario === "resume fallback" ? (await checkpointFixture()).history : context;
+	const reply = await f.provider.streamSimple(model, history).result();
+	expect(reply.stopReason).toBe(stopReason);
+	expect(calls).toHaveLength(count);
+	expect(closed).toEqual(count === 2 ? [1, 2] : [1]);
+	if (stopReason === "stop") {
+		expect(calls[1].resume).toBe(sourceSession);
+		expect(prompts[1][0].message.content).toEqual([
+			{
+				type: "text",
+				text: expect.stringContaining("Your previous turn produced no visible output"),
+			},
+		]);
+		expect(reply.content).toEqual([
+			...(scenario === "thinking" ? [{ type: "thinking", thinking: "prior" }] : []),
+			{ type: "text", text: "answer" },
+		]);
+	} else if (scenario === "rejected limit") {
+		expect(providerStreamFailureDetails(reply)?.kind).toBe("rate_limit");
+	} else if (stopReason === "error") {
+		expect(reply.errorMessage).toBe("Claude returned nothing.");
+		expect(providerStreamFailureDetails(reply)?.kind).toBe("invalid_request");
+	}
+});
+
 it.each(["keepalives"])("AC-22 aborts and closes a query stalled on %s", async () => {
 	vi.useFakeTimers();
 	const waitForClose = createDeferred();
@@ -2111,5 +2181,223 @@ it("AC-37 separates warnings and blocking snapshots by session profile", async (
 	} finally {
 		ha.cleanup();
 		hb.cleanup();
+	}
+});
+
+const beatInterval = 55 * 60_000;
+const oneHourUsage = { ...usage, cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 0 } };
+function keepaliveFixture(
+	tier = oneHourUsage,
+	gate?: ReturnType<typeof createDeferred<void>>,
+	closeGate?: ReturnType<typeof createDeferred<void>>,
+) {
+	const beats: Array<{ at: number; options: Options; prompt: SDKUserMessage[] }> = [];
+	const generate: Fake = ({ options, prompt }) =>
+		(async function* () {
+			if (options.persistSession === false) {
+				beats.push({ at: Date.now(), options, prompt: await collectPrompt(prompt) });
+				if (gate) {
+					await Promise.race([
+						gate.promise,
+						new Promise<void>((resolve) => {
+							options.abortController?.signal.addEventListener("abort", () => resolve(), { once: true });
+						}),
+					]);
+				}
+				yield raw("message_start", {
+					message: { usage: { ...usage, cache_creation_input_tokens: 0, cache_read_input_tokens: 5 } },
+				});
+				return;
+			}
+			yield raw("message_start", { message: { usage: tier } });
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "real answer" } });
+			yield raw("content_block_stop", { index: 0 });
+			yield {
+				type: "assistant",
+				session_id: sourceSession,
+				uuid: checkpointAt,
+				message: { model: options.model, usage: tier },
+			};
+			yield { ...result(), usage: tier, session_id: sourceSession };
+		})();
+	const f = fixture((args) => {
+		const stream = generate(args);
+		if (!closeGate || args.options.persistSession !== false) return stream;
+		return {
+			[Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+			async return() {
+				await closeGate.promise;
+				return { done: true, value: undefined };
+			},
+		};
+	});
+	configure(f, { cacheKeepalive: true, profiles: pair });
+	return { ...f, beats };
+}
+async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
+	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
+	const id = h.session.sessionId;
+	seedRecord(f.dir, id, "two", true);
+	h.session.agent.sessionId = id;
+	await h.session.bindExtensions({});
+	return { h, id };
+}
+async function endKeepaliveTurn(h: Awaited<ReturnType<typeof openKeepalive>>["h"], sessionId?: string) {
+	await h.session.extensionRunner.emit({ type: "agent_start", continuation: false });
+	await h.session.extensionRunner.emit({ type: "turn_start", timestamp: Date.now(), turnIndex: 0 });
+	const reply = await getApiProvider(model.api)!.streamSimple(model, context, { sessionId }).result();
+	expect(reply.stopReason).toBe("stop");
+	await h.session.extensionRunner.emit({ type: "agent_end", messages: [reply] });
+	return reply;
+}
+
+it("AC-35 schedules three serialized read-only beats from the latest start, retaining history and profile", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const selected = h.session.modelRegistry.getAll().find((model) => model.provider === "claude-sdk")!;
+		await h.session.setModel(selected);
+		const before = Date.now();
+		await h.session.prompt("real turn");
+		const sessionFile = h.session.sessionManager.getSessionFile()!;
+		const history = readFileSync(sessionFile, "utf8");
+		expect(history).toContain("real answer");
+		const profile = readFileSync(recordPath(f.dir, id), "utf8");
+		await vi.advanceTimersByTimeAsync(beatInterval - 1);
+		expect(f.beats).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(1 + 2 * beatInterval);
+		expect(f.beats.map((beat) => beat.at - before)).toEqual([beatInterval, 2 * beatInterval, 3 * beatInterval]);
+		for (const { options, prompt } of f.beats) {
+			expect(options).toMatchObject({
+				resume: sourceSession,
+				resumeSessionAt: checkpointAt,
+				forkSession: true,
+				persistSession: false,
+				maxTurns: 1,
+				model: selected.id,
+				env: { CLAUDE_CONFIG_DIR: "/two" },
+			});
+			expect(prompt.map((m) => m.message.content)).toEqual([[{ type: "text", text: "Reply with OK." }]]);
+		}
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(3);
+		expect(readFileSync(sessionFile, "utf8")).toBe(history);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(profile);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-35 the second idle session waits until the first beat closes", async () => {
+	const gate = createDeferred();
+	const a = keepaliveFixture(oneHourUsage, undefined, gate),
+		b = keepaliveFixture();
+	const ha = await openKeepalive(a),
+		hb = await openKeepalive(b);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(ha.h, ha.id);
+		await endKeepaliveTurn(hb.h, hb.id);
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(a.beats).toHaveLength(1);
+		expect(b.beats).toHaveLength(0);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(b.beats).toHaveLength(1);
+	} finally {
+		gate.resolve();
+		ha.h.cleanup();
+		hb.h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["five minute", "mixed tier", "off", "disabled before due", "anonymous", "unknown"] as const)(
+	"AC-35 AC-45 AC-52 schedules no beat for %s",
+	async (scenario) => {
+		const f = keepaliveFixture(
+			scenario === "five minute" || scenario === "mixed tier"
+				? {
+						...usage,
+						cache_creation: {
+							ephemeral_1h_input_tokens: scenario === "mixed tier" ? 3 : 0,
+							ephemeral_5m_input_tokens: 3,
+						},
+					}
+				: oneHourUsage,
+		);
+		const { h, id } = await openKeepalive(f);
+		try {
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			if (scenario === "off") configure(f, { cacheKeepalive: false, profiles: pair });
+			await endKeepaliveTurn(h, scenario === "anonymous" ? undefined : scenario === "unknown" ? "inline-child" : id);
+			if (scenario === "disabled before due") configure(f, { cacheKeepalive: false, profiles: pair });
+			await vi.advanceTimersByTimeAsync(4 * beatInterval);
+			expect(f.beats).toHaveLength(0);
+		} finally {
+			h.cleanup();
+			vi.useRealTimers();
+		}
+	},
+);
+
+it.each([
+	["agent_start", false],
+	["turn_start", false],
+	["session_compact", false],
+	["session_tree", false],
+	["session_shutdown", false],
+	["turn_start", true],
+	["session_shutdown", true],
+] as const)("AC-35 cancels at %s while running=%s", async (event, running) => {
+	const gate = createDeferred();
+	const f = keepaliveFixture(oneHourUsage, gate);
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		if (running) {
+			await vi.advanceTimersByTimeAsync(beatInterval);
+			expect(f.beats).toHaveLength(1);
+		}
+		const runner = h.session.extensionRunner;
+		switch (event) {
+			case "agent_start":
+				await runner.emit({ type: event, continuation: false });
+				break;
+			case "turn_start":
+				await runner.emit({ type: event, turnIndex: 1, timestamp: Date.now() });
+				break;
+			case "session_compact":
+				await runner.emit({
+					type: event,
+					compactionEntry: {
+						type: "compaction",
+						id: "compact",
+						parentId: null,
+						timestamp: "",
+						summary: "",
+						firstKeptEntryId: "",
+						tokensBefore: 0,
+					},
+					fromExtension: false,
+				});
+				break;
+			case "session_tree":
+				await runner.emit({ type: event, newLeafId: null, oldLeafId: null });
+				break;
+			case "session_shutdown":
+				await runner.emit({ type: event, reason: "fork" });
+				break;
+		}
+		if (running) expect(f.beats[0].options.abortController?.signal.aborted).toBe(true);
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(running ? 1 : 0);
+	} finally {
+		gate.resolve();
+		h.cleanup();
+		vi.useRealTimers();
 	}
 });

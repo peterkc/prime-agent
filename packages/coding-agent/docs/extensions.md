@@ -222,6 +222,12 @@ Prime Agent ships these built-in extensions:
     turns at the requested model's catalog rates.
   - `debugLogging` is off by default. When on, Claude Code writes debug output
     to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
+  - `emptyTurnRecovery` is off by default. When on, an otherwise empty turn can
+    make one extra query on the same session to ask Claude to answer again.
+  - `cacheKeepalive` is off by default. When on, Prime can send up to three paid
+    requests on the session's profile, 55 minutes apart while the session is idle,
+    after a turn that wrote only the one-hour cache tier. These requests do not
+    change the saved conversation.
 
   Claude Code writes transcripts under `projects/` in the selected profile's
   `config_dir`. For a folderless profile it uses `$CLAUDE_CONFIG_DIR/projects`
