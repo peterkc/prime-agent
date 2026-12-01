@@ -385,3 +385,22 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi sends extension-registered provider and
   model headers literally and still resolves references in configured headers.
+
+## Git package checkout boundaries (fork #91)
+
+- **Files:** `packages/coding-agent/src/core/package-manager.ts`,
+  `packages/coding-agent/test/package-manager.test.ts`,
+  `packages/coding-agent/test/git-update.test.ts`
+- **Reason:** Carry fork #91 (`845596f927`) onto pi v1.7.0. Refuse Git package
+  operations on an enclosing or external checkout. Keep unowned folders in
+  place, remove only the link for a symlinked package folder, and keep refs
+  separate from Git options and paths.
+- **Existing tests:** The two existing-checkout install rows now use owned
+  fixtures and expect `--` on reset. The update rows for npm peer settings,
+  missing dependencies, cleaning failure and wrapped pnpm now answer the
+  ownership probe. In `git-update.test.ts`, “should refresh cached temporary git
+  sources when resolving” only gains an ownership-probe answer. Its fetch and
+  fresh-file assertions, and all other existing assertions, stay the same.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove when pi enforces the same checkout ownership,
+  Git ref and symlink-removal rules.

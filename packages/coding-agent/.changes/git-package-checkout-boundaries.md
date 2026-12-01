@@ -1,0 +1,1 @@
+- Fixed Git package commands that could modify an enclosing or external checkout ([#91](https://github.com/peterkc/prime-agent/pull/91)).
