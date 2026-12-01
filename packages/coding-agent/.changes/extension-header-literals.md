@@ -1,1 +1,1 @@
-- Fixed extension-registered provider and model headers to send values as written without environment interpolation or command execution. Headers in `models.json` still resolve references.
+- Fixed extension-registered provider and model headers to send values as written without environment interpolation or command execution. Headers in `models.json` still resolve references. Extensions that used `$NAME` or `!command` in a header must read the value themselves before they register it.

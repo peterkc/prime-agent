@@ -404,7 +404,7 @@ function literalHeaderValues(headers: Record<string, string> | undefined): Recor
 	return Object.fromEntries(Object.entries(headers ?? {}).map(([key, literal]) => [key, { literal }]));
 }
 
-function providerHeaderValues(
+function configuredHeaders(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
 ): Record<string, RequestHeaderValue> | undefined {
@@ -437,7 +437,7 @@ function composeApiKeyAuth(
 	const oauth = extension?.oauth ?? base?.auth.oauth;
 	// OAuth-only providers get no fabricated API-key login method.
 	if (!inherited && rawKey === undefined && oauth) return undefined;
-	const rawHeaders = providerHeaderValues(config, extension);
+	const rawHeaders = configuredHeaders(config, extension);
 	const authHeader = extension?.authHeader ?? config?.authHeader ?? false;
 	return {
 		name: inherited?.name ?? "API key",
@@ -501,7 +501,7 @@ function composeOAuthAuth(
 ): OAuthAuth | undefined {
 	const oauth = extension?.oauth ? adaptOAuth(extension.oauth) : base?.auth.oauth;
 	if (!oauth) return undefined;
-	const rawHeaders = providerHeaderValues(config, extension);
+	const rawHeaders = configuredHeaders(config, extension);
 	const authHeader = extension?.authHeader ?? config?.authHeader ?? false;
 	return {
 		...oauth,
@@ -727,7 +727,7 @@ export function resolveCompatibilityRequestConfig(
 	extension: ProviderConfigInput | undefined,
 ): CompatibilityRequestConfig {
 	const configured = resolveHeadersOrThrow(
-		{ ...providerHeaderValues(config, extension), ...rawModelHeaders(model, config, extension) },
+		{ ...configuredHeaders(config, extension), ...rawModelHeaders(model, config, extension) },
 		`model "${model.provider}/${model.id}"`,
 	);
 	return {

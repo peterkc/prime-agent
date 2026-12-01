@@ -377,8 +377,9 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/docs/custom-provider.md`
   - `packages/coding-agent/docs/extensions.md`
 - **Reason:** Send provider and model header values from extension registrations
-  as written. Only headers from configuration files resolve environment and
-  command references. The changed upstream row, “resolves configured auth from
+  as written. Provider and model headers from `models.json` still resolve
+  environment and command references, and MCP server headers that extensions
+  register keep their resolution. The changed upstream row, “resolves configured auth from
   request-scoped environment overrides,” follows this rule by getting its header
   from `models.json`. Its API key still comes from the extension registration.
 - **Kind:** upstreamable hook
