@@ -1,1 +1,1 @@
-- Fixed Git package commands that could modify an enclosing or external checkout ([#91](https://github.com/peterkc/prime-agent/pull/91)).
+- Fixed Git package commands that could modify an enclosing or external checkout, and rejected Git package refs that start with `-`; a refused removal now leaves the folder in place and removes its settings entry ([#91](https://github.com/peterkc/prime-agent/pull/91)).

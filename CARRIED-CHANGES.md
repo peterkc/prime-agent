@@ -395,8 +395,8 @@ New fork-only files are not changes to pi-owned files.
   operations on an enclosing or external checkout. Keep unowned folders in
   place, remove only the link for a symlinked package folder, and keep refs
   separate from Git options and paths.
-- **Existing tests:** The two existing-checkout install rows now use owned
-  fixtures and expect `--` on reset. The update rows for npm peer settings,
+- **Existing tests:** The two existing-checkout install rows now answer the
+  ownership probe and expect `--` on reset. The update rows for npm peer settings,
   missing dependencies, cleaning failure and wrapped pnpm now answer the
   ownership probe. In `git-update.test.ts`, “should refresh cached temporary git
   sources when resolving” only gains an ownership-probe answer. Its fetch and
