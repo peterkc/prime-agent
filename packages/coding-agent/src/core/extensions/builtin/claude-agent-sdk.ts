@@ -40,6 +40,7 @@ import {
 	classifyStreamFailure,
 	createAssistantMessageEventStream,
 	formatStreamFailureMessage,
+	getLogger,
 	type Model,
 	type ModelThinkingLevel,
 	modelsAreEqual,
@@ -788,7 +789,9 @@ export class ClaudeSdkProvider {
 				}
 				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid)) {
 					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}.${profile.name}`;
-					if (primeSessionId && keepalive && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage)) {
+					const eligible =
+						primeSessionId && keepalive && settings.cacheKeepalive && writesOneHourTier(cacheTierUsage);
+					if (eligible && (!fallbackModel || answeredModel === model.id)) {
 						const { abortController: _abort, hooks: _hooks, mcpServers: _servers, ...shape } = sdkOptions;
 						const beatOptions = {
 							...shape,
@@ -804,7 +807,6 @@ export class ClaudeSdkProvider {
 								record.pinned === pinned &&
 								current?.model?.api === model.api &&
 								modelsAreEqual(current.model, model) &&
-								answeredModel === model.id &&
 								current.level === (level ?? "off")
 							);
 						};
@@ -822,6 +824,11 @@ export class ClaudeSdkProvider {
 									expiresAt,
 								),
 						});
+					} else if (eligible) {
+						getLogger("claude-sdk.keepalive").info(
+							"Skipping cache keepalive: a different model answered with fallback configured",
+							{ selectedModel: model.id, answeredModel },
+						);
 					}
 				}
 				stream.push({

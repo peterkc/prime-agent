@@ -10,6 +10,7 @@ import {
 	isContextOverflow,
 	type Model,
 	resetApiProviders,
+	setLogSink,
 } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -2228,6 +2229,7 @@ function keepaliveFixture(
 	closeGate?: ReturnType<typeof createDeferred<void>>,
 	holdTurn?: () => Promise<void>,
 ) {
+	const answerModel = vi.fn((requested: Options["model"]) => requested);
 	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
 	const init = vi.fn(async () => ({ claude_code_version: "2.1.248" }));
 	const generate: Fake = ({ options }) =>
@@ -2254,7 +2256,7 @@ function keepaliveFixture(
 				type: "assistant",
 				session_id: sourceSession,
 				uuid: checkpointAt,
-				message: { model: options.model, usage: tier },
+				message: { model: answerModel(options.model), usage: tier },
 			};
 			yield { ...result(), usage: tier, session_id: sourceSession };
 		})();
@@ -2272,7 +2274,7 @@ function keepaliveFixture(
 		};
 	}, init);
 	configure(f, { cacheKeepalive: true, profiles: pair });
-	return { ...f, beats, init };
+	return { ...f, beats, init, answerModel };
 }
 async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
 	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
@@ -2327,6 +2329,40 @@ it("AC-35 schedules three serialized read-only beats from the latest start, reta
 		expect(readFileSync(sessionFile, "utf8")).toBe(history);
 		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(profile);
 	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each([
+	["fallback answers", "alternative", "alternative", false],
+	["selected answers with fallback", "alternative", undefined, true],
+	["snapshot answers without fallback", undefined, "claude-snapshot-20261201", true],
+] as const)("AC-35 keepalive when %s", async (_scenario, fallbackModel, answer, shouldSend) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	const skipped: string[] = [];
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		configure(f, { cacheKeepalive: true, profiles: pair, fallbackModel });
+		const answered = answer ?? h.session.model!.id;
+		f.answerModel.mockReturnValue(answered);
+		setLogSink((entry) => {
+			if (entry.component === "claude-sdk.keepalive") skipped.push(entry.msg);
+		});
+		await endKeepaliveTurn(h, id);
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		if (!shouldSend) {
+			expect(f.beats).toHaveLength(0);
+			expect(skipped).toEqual(["Skipping cache keepalive: a different model answered with fallback configured"]);
+		} else {
+			expect(f.beats).toHaveLength(1);
+			expect(await f.beats[0].prompt).toHaveLength(1);
+			expect(f.beats[0].options.model).toBe(answered);
+			expect(skipped).toEqual([]);
+		}
+	} finally {
+		setLogSink(undefined);
 		h.cleanup();
 		vi.useRealTimers();
 	}
@@ -2415,6 +2451,7 @@ it.each([
 	["pin", "streaming"],
 	["unpin", "streaming"],
 	["model switch", "streaming"],
+	["claude-sdk model", "streaming"],
 	["thinking level", "streaming"],
 	["thinking level", "idle"],
 ] as const)("AC-35 sends no beat prompt after changing %s while %s", async (change, phase) => {
@@ -2449,10 +2486,13 @@ it.each([
 				.mockResolvedValueOnce("Unpin this session");
 			runner.setUIContext({ ...runner.getUIContext(), select });
 			await h.session.prompt("/claude-sdk");
-		} else if (change === "model switch") {
-			const other = h.getModel();
+		} else if (change === "claude-sdk model" || change === "model switch") {
+			const selected = h.session.model!;
+			const level = h.session.thinkingLevel;
+			const other = change === "claude-sdk model" ? { ...selected, id: `${selected.id}-other` } : h.getModel();
 			await h.session.setModel(other);
 			expect(h.session.model?.id).toBe(other.id);
+			if (change === "claude-sdk model") expect(h.session.thinkingLevel).toBe(level);
 		} else {
 			h.session.setThinkingLevel("high");
 			expect(h.session.thinkingLevel).toBe("high");
