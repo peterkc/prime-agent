@@ -218,7 +218,8 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 			child.off("error", onError);
 			clearTimeout(timer);
 			if (stopped) return;
-			if (code === 0 || (args[0] === "auth" && code === 1)) complete({ stdout: Buffer.concat(stdout).toString() });
+			if (code === 0 || (args[0] === "auth" && args[1] === "status" && code === 1))
+				complete({ stdout: Buffer.concat(stdout).toString() });
 			else complete(failed(code ?? signal ?? "unknown error"));
 		});
 	});
@@ -264,6 +265,11 @@ export async function readClaudeAuthStatus(
 		// Do not surface auth output; it can contain account details.
 	}
 	return { error: "claude auth status did not report a login state." };
+}
+
+export async function logoutClaudeProfile(path: string, configDir?: string) {
+	const answer = await probe(path, ["auth", "logout"], authTimeoutMs, configDir);
+	if ("error" in answer) throw Error(answer.error);
 }
 
 type LimitEntry = SDKRateLimitInfo & { readonly seenAt: number };

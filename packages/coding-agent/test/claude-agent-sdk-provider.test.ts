@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HookInput, Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { HookInput, Options, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AssistantMessageEvent,
 	type Context,
@@ -24,6 +24,7 @@ import { resolveCliModel } from "../src/core/model-resolver.js";
 import { providerStreamFailureDetails } from "../src/core/provider-retry.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { configure, pair, record, recordPath, seedRecord } from "./helpers/claude-sdk-profile.js";
 import { createHarness } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
 
@@ -752,11 +753,16 @@ it.each(["unbound after inline child disposal", "bound after an in-memory fork"]
 it.each(["sessions"])("isolates %s under the last handler, including compaction", async () => {
 	const release = createDeferred();
 	const paths: string[] = [];
+	const started = [createDeferred(), createDeferred()];
+	let held = 0;
 	let hold = false;
 	const generate: Fake = ({ options }) => {
 		paths.push(String(options.pathToClaudeCodeExecutable));
 		return (async function* () {
-			if (hold) await release.promise;
+			if (hold) {
+				started[held++].resolve();
+				await release.promise;
+			}
 			yield* textTurn("end_turn");
 		})();
 	};
@@ -787,7 +793,9 @@ it.each(["sessions"])("isolates %s under the last handler, including compaction"
 		expect(paths.slice(-2)).toEqual([b.path, b.path]);
 		hold = true;
 		const stream = handler(model, context, { sessionId: ha.session.sessionId });
+		await started[0].promise;
 		const closing = handler(model, context, { sessionId: hb.session.sessionId });
+		await started[1].promise;
 		expect(paths.slice(-2)).toEqual([a.path, b.path]);
 		const aId = ha.session.sessionId;
 		const bId = hb.session.sessionId;
@@ -835,7 +843,7 @@ const initial: Context = {
 	tools,
 	messages: [{ role: "user", content: [{ type: "text", text: "Hello" }, picture], timestamp: 0 }],
 };
-async function checkpointFixture() {
+async function checkpointFixture(profile = "default") {
 	const f = fixture(async function* ({ options }) {
 		for (const call of toolCalls) {
 			await options.hooks?.PreToolUse?.[0].hooks[0](
@@ -855,6 +863,7 @@ async function checkpointFixture() {
 		}
 		yield result();
 	});
+	if (profile !== "default") configure(f, { profiles: pair });
 	const checkpoint = await f.provider.streamSimple(model, initial).result();
 	expect(checkpoint.stopReason).toBe("toolUse");
 	// This projection is built from the input fixtures, not the provider serializer.
@@ -873,7 +882,7 @@ async function checkpointFixture() {
 			]),
 		)
 		.digest("hex");
-	expect(checkpoint.responseId).toBe(`${sourceSession}.${checkpointAt}.${hash}`);
+	expect(checkpoint.responseId).toBe(`${sourceSession}.${checkpointAt}.${hash}.${profile}`);
 	return {
 		checkpoint,
 		history: { ...initial, messages: [...initial.messages, checkpoint, ...toolResults] },
@@ -1677,6 +1686,371 @@ it("AC-52 holds the process-wide limit across sessions until the first query clo
 	} finally {
 		closed.resolve();
 		await Promise.all(tasks);
+		ha.cleanup();
+		hb.cleanup();
+	}
+});
+
+const profileSession = "session-A";
+const normalTurn = () => textTurn("end_turn");
+function profileFixture(
+	generate: Fake = async function* () {
+		yield* normalTurn();
+	},
+	init?: () => Promise<{ claude_code_version?: string }>,
+) {
+	const query = vi.fn(generate);
+	const f = fixture(query, init);
+	configure(f, { profiles: pair });
+	const turn = (sessionId = profileSession, history = context, id = model.id) =>
+		f.provider.streamSimple({ ...model, id }, history, { sessionId }).result();
+	return { ...f, query, turn, folders: () => query.mock.calls.map(([args]) => args.options.env?.CLAUDE_CONFIG_DIR) };
+}
+const selectionCases = [
+	["implicit", {}, "default", undefined],
+	["first", { profiles: pair }, "one", "/one"],
+	["active", { profiles: pair, active: "two" }, "two", "/two"],
+	["folderless", { profiles: [{ name: "login" }, pair[1]] }, "login", undefined],
+] as const;
+it.each(
+	selectionCases.flatMap(([name, keys, expected, folder]) =>
+		[undefined, "/inherited"].map((parent) => ({ name, keys, expected, folder, parent })),
+	),
+)("AC-15 AC-21 $name with parent=$parent", async ({ keys, expected, folder, parent }) => {
+	vi.stubEnv("CLAUDE_CONFIG_DIR", parent);
+	for (const key of ["CLAUDE_UNRELATED", "ANTHROPIC_UNRELATED"]) vi.stubEnv(key, "sentinel");
+	const f = profileFixture();
+	configure(f, keys);
+	expect((await f.turn()).stopReason).toBe("stop");
+	expect(f.folders()).toEqual([folder ?? parent]);
+	const env = f.query.mock.calls[0][0].options.env;
+	expect(env).toMatchObject({ ...quietEnvironment, DISABLE_AUTO_COMPACT: "1" });
+	expect(Object.values(env ?? {})).not.toContain("sentinel");
+	expect(record(f.dir, profileSession)).toEqual({ profile: expected, pinned: false });
+});
+it.each([
+	["unlisted active", { profiles: pair, active: "gone" }],
+	["empty list", { profiles: [] }],
+	["two folderless", { profiles: [{ name: "x" }, { name: "y" }] }],
+	...["a/b", "one", "ONE", ""].map(
+		(name) => [`name '${name}'`, { profiles: [pair[0], { name, config_dir: "/another" }] }] as const,
+	),
+] as const)("AC-15 AC-42 refuses invalid %s before assigning or starting", async (_, keys) => {
+	const f = profileFixture();
+	configure(f, keys);
+	const msg = await f.turn();
+	expect(msg.errorMessage).toContain(join(f.dir, "claude-sdk.json"));
+	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
+	expect(f.query).not.toHaveBeenCalled();
+	expect(existsSync(recordPath(f.dir, profileSession))).toBe(false);
+});
+const rejected = (info: Partial<SDKRateLimitInfo> = {}) => ({
+	type: "rate_limit_event",
+	rate_limit_info: { status: "rejected", ...info },
+});
+const blockingCases = [
+	"five_hour",
+	"seven_day",
+	"seven_day_sonnet",
+	"seven_day_opus",
+	"overage",
+	"seven_day_overage_included",
+] as const;
+it.each([
+	...blockingCases.map((type) => ({ scenario: type, info: { rateLimitType: type } })),
+	...[
+		"no type",
+		"future reset",
+		"past reset",
+		"after text",
+		"startup drain",
+		"SDK error",
+		"pinned limit",
+		"login",
+		"pinned login",
+	].map((scenario) => ({ scenario, info: {} })),
+])("AC-17 AC-37 AC-42 $scenario leaves this session on its profile", async ({ scenario, info }) => {
+	const pinned = scenario.startsWith("pinned"),
+		login = scenario.includes("login");
+	const reset = Math.ceil(Date.now() / 1000) + (scenario === "past reset" ? -120 : 120);
+	const hasReset = ["future reset", "past reset", "pinned limit"].includes(scenario);
+	let fail = true;
+	const f = profileFixture(
+		async function* () {
+			if (fail) {
+				if (scenario === "after text")
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+				if (scenario === "SDK error" || login)
+					yield {
+						type: "assistant",
+						error: login ? "authentication_failed" : "rate_limit",
+						message: { content: [{ type: "text", text: "SDK rejection" }] },
+					};
+				else yield rejected({ ...info, ...(hasReset ? { resetsAt: reset } : {}) });
+				return;
+			}
+			yield* normalTurn();
+		},
+		async () => {
+			if (fail && scenario === "startup drain") throw Error("init rejected");
+			return { claude_code_version: "2.1.248" };
+		},
+	);
+	seedRecord(f.dir, profileSession, "one", pinned);
+	const id =
+		scenario === "seven_day_opus" ? "claude-opus" : scenario === "seven_day_sonnet" ? "claude-sonnet" : model.id;
+	const msg = await f.turn(profileSession, context, id);
+	expect(f.folders()).toEqual(["/one"]);
+	expect(record(f.dir, profileSession)).toEqual({ profile: "one", pinned });
+	const details = providerStreamFailureDetails(msg);
+	expect(details?.kind).toBe(login ? "permission" : "rate_limit");
+	if (login)
+		expect(msg.errorMessage).toBe(
+			"Claude is not logged in for profile one. Run CLAUDE_CONFIG_DIR=/one claude auth login.",
+		);
+	else if (scenario === "SDK error") expect(msg.errorMessage).toBe("SDK rejection");
+	else {
+		expect(msg.errorMessage).toContain("one");
+		if (hasReset && scenario !== "past reset") {
+			expect(msg.errorMessage).toContain(new Date(reset * 1000).toISOString());
+			expect(details?.retryAfterMs).toBeGreaterThan(0);
+		} else {
+			expect(details?.retryAfterMs).toBeUndefined();
+			expect(msg.errorMessage).not.toContain(new Date(reset * 1000).toISOString());
+		}
+	}
+	fail = false;
+	await f.turn();
+	await f.turn("new");
+	expect(f.folders()).toEqual(["/one", "/one", "/one"]);
+	expect(record(f.dir, "new").profile).toBe("one");
+});
+it("AC-37 records a rejected event on allowed overage without stopping the turn", async () => {
+	const f = profileFixture(async function* () {
+		yield rejected({ isUsingOverage: true, overageStatus: "allowed" });
+		yield* normalTurn();
+	});
+	seedRecord(f.dir, profileSession, "one");
+	expect((await f.turn()).stopReason).toBe("stop");
+	expect(f.folders()).toEqual(["/one"]);
+	expect(record(f.dir, profileSession)).toEqual({ profile: "one", pinned: false });
+	expect(JSON.parse(readFileSync(join(f.dir, "claude-sdk/limits/one.json"), "utf8")).unknown).toMatchObject({
+		isUsingOverage: true,
+		status: "rejected",
+	});
+});
+
+it.each(["unmarked", "named", "removed", "resume miss"])("AC-16 AC-36 checkpoint on %s profile", async (scenario) => {
+	const { checkpoint, history } = await checkpointFixture(scenario === "unmarked" ? "default" : "one");
+	if (scenario === "unmarked") checkpoint.responseId = checkpoint.responseId!.split(".").slice(0, 3).join(".");
+	const prompts: SDKUserMessage[][] = [];
+	const f = profileFixture(async function* ({ prompt, options }) {
+		prompts.push(await collectPrompt(prompt));
+		if (scenario === "resume miss") {
+			if (options.resume) throw Error("No conversation found with session ID missing");
+			yield rejected();
+			return;
+		}
+		yield* normalTurn();
+	});
+	configure(f, {
+		profiles: scenario === "unmarked" ? [{ name: "default" }, pair[1]] : scenario === "removed" ? [pair[1]] : pair,
+	});
+	seedRecord(f.dir, profileSession, scenario === "unmarked" ? "default" : "one");
+	const msg = await f.turn(profileSession, history);
+	if (scenario === "resume miss") {
+		expect(f.folders()).toEqual(["/one", "/one"]);
+		expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([sourceSession, undefined]);
+		expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+		expect(msg.errorMessage).toContain("one");
+		expect(record(f.dir, profileSession)).toEqual({ profile: "one", pinned: false });
+		return;
+	}
+	if (scenario === "removed") {
+		expect(JSON.stringify(msg.diagnostics)).toContain("one");
+		expect(record(f.dir, profileSession)).toEqual({ profile: "two", pinned: false });
+	} else {
+		expect(f.query.mock.calls[0][0].options.resume).toBe(sourceSession);
+		seedRecord(f.dir, profileSession, "two", true);
+		await f.turn(profileSession, history);
+	}
+	expect(f.folders()).toEqual(
+		scenario === "removed" ? ["/two"] : [scenario === "unmarked" ? undefined : "/one", "/two"],
+	);
+	expect(f.query.mock.calls.at(-1)?.[0].options.resume).toBeUndefined();
+	expect(JSON.stringify(prompts.at(-1))).toContain("answer 1");
+	expect(JSON.stringify(prompts.at(-1))).toContain("Hello");
+});
+it("AC-16 AC-43 AC-44 keeps stored choices across provider restart and ignored routing keys", async () => {
+	const f = profileFixture();
+	await f.turn();
+	seedRecord(f.dir, "pinned", "one", true);
+	configure(f, {
+		profiles: [...pair].reverse(),
+		active: "two",
+		routing: "failover",
+		failback: true,
+		reserve_percent: 100,
+	});
+	const folders: Array<string | undefined> = [];
+	const restarted = new ClaudeSdkProvider(f.dir, ({ options }) =>
+		Object.assign(
+			(async function* () {
+				folders.push(options.env?.CLAUDE_CONFIG_DIR);
+				yield* normalTurn();
+			})() as AsyncIterable<SDKMessage>,
+			{ initializationResult: async () => ({ claude_code_version: "2.1.325" }) },
+		),
+	);
+	for (const sessionId of [profileSession, "pinned", "new"])
+		await restarted.streamSimple(model, context, { sessionId }).result();
+	expect(folders).toEqual(["/one", "/one", "/two"]);
+	expect(record(f.dir, profileSession)).toEqual({ profile: "one", pinned: false });
+	expect(record(f.dir, "new").profile).toBe("two");
+});
+it.each(["future reset", "no reset", "removed pin"])(
+	"AC-53 AC-42 AgentSession uses native retry: %s",
+	async (scenario) => {
+		let starts = 0;
+		const f = profileFixture(async function* () {
+			if (++starts === 1) {
+				yield rejected(scenario === "future reset" ? { resetsAt: Math.ceil(Date.now() / 1000) + 1 } : {});
+				return;
+			}
+			yield* normalTurn();
+		});
+		const h = await createHarness({
+			settings: {
+				retry: { enabled: true, maxRetries: 1, provider: { waitForUsage: { enabled: true, baseDelayMs: 1 } } },
+			},
+			extensionFactories: [f.provider.extension],
+		});
+		try {
+			const session = h.session;
+			session.agent.sessionId = session.sessionId;
+			await session.bindExtensions({});
+			await session.setModel(session.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+			const original = f.provider.streamSimple;
+			const calls: number[] = [];
+			vi.spyOn(f.provider, "streamSimple").mockImplementation((...args) => {
+				calls.push(f.query.mock.calls.length);
+				return original(...args);
+			});
+			const removed = scenario === "removed pin";
+			seedRecord(f.dir, session.sessionId, removed ? "gone" : "one", removed);
+			const failures: Array<ReturnType<typeof providerStreamFailureDetails>> = [];
+			const unsub = session.subscribe((event) => {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "error"
+				)
+					failures.push(providerStreamFailureDetails(event.message));
+			});
+			await session.prompt("question");
+			unsub();
+			expect(calls).toEqual(removed ? [0] : [0, 1]);
+			expect(failures).toHaveLength(1);
+			expect(failures[0]?.kind).toBe(removed ? "invalid_request" : "rate_limit");
+			if (scenario === "future reset") expect(failures[0]?.retryAfterMs).toBeGreaterThan(0);
+			else expect(failures[0]?.retryAfterMs).toBeUndefined();
+			expect(h.eventsOfType("auto_retry_start").map((e) => e.reason)).toEqual(removed ? [] : ["usage"]);
+			expect(f.folders()).toEqual(removed ? [] : ["/one", "/one"]);
+			expect(record(f.dir, session.sessionId)).toEqual({ profile: removed ? "gone" : "one", pinned: removed });
+			if (removed) {
+				const msg = session.agent.state.messages.at(-1);
+				expect(msg?.role === "assistant" && msg.errorMessage).toContain("gone");
+			}
+		} finally {
+			h.cleanup();
+		}
+	},
+);
+it("FR-48 layer-4 AC-52 isolates compaction, anonymous and unknown calls and rate limits", async () => {
+	let reject = false;
+	const a = profileFixture(async function* () {
+			if (reject) yield rejected();
+			else yield* normalTurn();
+		}),
+		b = profileFixture();
+	const ha = await createHarness({
+		settings: { compaction: { keepRecentTokens: 1 } },
+		extensionFactories: [a.provider.extension],
+	});
+	const hb = await createHarness({ extensionFactories: [b.provider.extension] });
+	try {
+		const id = ha.session.sessionId;
+		ha.session.agent.sessionId = id;
+		seedRecord(a.dir, id, "two");
+		await ha.session.bindExtensions({});
+		await hb.session.bindExtensions({});
+		await ha.session.setModel(ha.session.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+		await ha.session.prompt("first");
+		await ha.session.prompt("second");
+		const before = a.query.mock.calls.length;
+		await ha.session.compact();
+		expect(a.query.mock.calls.length).toBeGreaterThan(before);
+		expect(new Set(a.folders())).toEqual(new Set(["/two"]));
+		expect(record(a.dir, id)).toEqual({ profile: "two", pinned: false });
+		const handler = getApiProvider(model.api)!.streamSimple;
+		reject = true;
+		const count = a.query.mock.calls.length;
+		const msg = await handler(model, context, { sessionId: id }).result();
+		expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+		expect(a.folders().slice(count)).toEqual(["/two"]);
+		expect(record(a.dir, id)).toEqual({ profile: "two", pinned: false });
+		await handler(model, context).result();
+		expect(existsSync(join(b.dir, "claude-sdk/profiles-by-session"))).toBe(false);
+		for (const sessionId of [hb.session.sessionId, "unknown/child"]) {
+			await handler(model, context, { sessionId }).result();
+			expect(record(b.dir, sessionId).profile).toBe("one");
+		}
+		expect(b.folders()).toEqual(["/one", "/one", "/one"]);
+	} finally {
+		ha.cleanup();
+		hb.cleanup();
+	}
+});
+it("AC-37 separates warnings and blocking snapshots by session profile", async () => {
+	let status: SDKRateLimitInfo["status"] = "allowed_warning";
+	const f = profileFixture(async function* () {
+		yield { type: "rate_limit_event", rate_limit_info: { status, rateLimitType: "five_hour", resetsAt: 2000000000 } };
+		yield* normalTurn();
+	});
+	const ha = await createHarness({ extensionFactories: [f.provider.extension] }),
+		hb = await createHarness({ extensionFactories: [f.provider.extension] });
+	try {
+		await ha.session.bindExtensions({});
+		await hb.session.bindExtensions({});
+		const handler = getApiProvider(model.api)!.streamSimple;
+		for (const [h, profile] of [
+			[ha, "one"],
+			[hb, "two"],
+		] as const) {
+			const id = h.session.sessionId;
+			seedRecord(f.dir, id, profile);
+			const notify = vi.fn();
+			const runner = h.session.extensionRunner;
+			runner.setUIContext({ ...runner.getUIContext(), notify });
+			const turn = () => handler(model, context, { sessionId: id }).result();
+			status = "allowed_warning";
+			expect((await turn()).stopReason).toBe("stop");
+			expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(profile), "warning");
+			status = "rejected";
+			const count = f.folders().length;
+			const msg = await turn();
+			expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+			expect(msg.errorMessage).toContain(profile);
+			expect(f.folders().slice(count)).toEqual([`/${profile}`]);
+			expect(record(f.dir, id)).toEqual({ profile, pinned: false });
+			expect(
+				JSON.parse(readFileSync(join(f.dir, `claude-sdk/limits/${profile}.json`), "utf8")).five_hour.status,
+			).toBe("rejected");
+			status = "allowed";
+			await turn();
+			expect(f.folders().at(-1)).toBe(`/${profile}`);
+		}
+	} finally {
 		ha.cleanup();
 		hb.cleanup();
 	}

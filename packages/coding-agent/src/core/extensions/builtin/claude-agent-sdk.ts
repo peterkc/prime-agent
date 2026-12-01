@@ -29,7 +29,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type {
 	Options,
 	SDKMessage,
@@ -58,13 +58,14 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import type { ExtensionFactory } from "../types.js";
 import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
-import { readClaudeSettings } from "./claude-agent-sdk-config.js";
+import { assignClaudeProfile, readClaudeSettings, readTurnSettings } from "./claude-agent-sdk-config.js";
 import {
 	claudeChildEnv,
 	claudeQueryLimit,
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
+import { loginError, selectProfile } from "./claude-agent-sdk-profiles.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 import { aliasPrimeTools, primeMcpPrefix, repairToolInput } from "./claude-agent-sdk-tool-input.js";
 
@@ -89,18 +90,6 @@ const sessions = new Map<string, SessionWork & { readonly provider: ClaudeSdkPro
 
 const modelVersionRefusal =
 	/^Claude Code \d+\.\d+\.\d+ does not support this model; version \d+\.\d+\.\d+ or newer is required\. Run ['"]claude update['"]/;
-
-function readTurnSettings(agentDir: string) {
-	const settings = readClaudeSettings(agentDir);
-	if (!settings.enabled)
-		throw new StreamFailureError(
-			`claude-sdk is switched off in ${resolve(agentDir, "claude-sdk.json")}. Run /reload.`,
-			{
-				kind: "invalid_request",
-			},
-		);
-	return settings;
-}
 
 function closeSession(id: string) {
 	const entry = sessions.get(id);
@@ -153,7 +142,7 @@ function historyHash(model: Model<string>, context: Context, messages: Context["
 		)
 		.digest("hex");
 }
-function resumePoint(model: Model<string>, context: Context) {
+function resumePoint(model: Model<string>, context: Context, profile: string) {
 	let index = context.messages.length - 1;
 	while (index >= 0 && context.messages[index].role !== "assistant") index--;
 	const m = context.messages[index];
@@ -175,7 +164,8 @@ function resumePoint(model: Model<string>, context: Context) {
 	if (matched !== calls.length) return;
 	const parts = m.responseId.split(".");
 	if (
-		parts.length === 3 &&
+		(parts.length === 3 || parts.length === 4) &&
+		(parts[3] ?? "default") === profile &&
 		uuid.test(parts[0]) &&
 		uuid.test(parts[1]) &&
 		parts[2] === historyHash(model, context, context.messages.slice(0, index + 1))
@@ -329,15 +319,12 @@ export class ClaudeSdkProvider {
 				releaseSlot = await slot;
 				settings = readTurnSettings(this.agentDir);
 			}
-			const path = resolveClaudeExecutable(settings.claudePath);
-			const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
-			if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 			const tools = aliasPrimeTools(context.tools ?? []);
 			const maxTokens = options?.maxTokens ?? model.maxTokens;
 			const capped = (message: string) => /Claude's response exceeded the \d+ output token maximum\./.test(message);
-			const recordLimit = (info: SDKRateLimitInfo) => {
+			const recordLimit = (profile: string, info: SDKRateLimitInfo) => {
 				try {
-					recordClaudeLimit(this.agentDir, "default", info, session?.getNotify?.());
+					recordClaudeLimit(this.agentDir, profile, info, session?.getNotify?.());
 				} catch (error) {
 					appendAssistantMessageDiagnostic(msg, {
 						type: "claude_sdk_limits_error",
@@ -346,11 +333,39 @@ export class ClaudeSdkProvider {
 					});
 				}
 			};
-			const fallbackModel = settings.fallbackModel === model.id ? undefined : settings.fallbackModel;
-			let point = resumePoint(model, context);
+			let replay = false;
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
+				if (replay && !options?.sessionId) settings = readTurnSettings(this.agentDir);
+				const selection = options?.sessionId
+					? await assignClaudeProfile(this.agentDir, options.sessionId)
+					: { ...selectProfile(settings), settings };
+				ctrl.signal.throwIfAborted();
+				const { profile, removed } = selection;
+				settings = selection.settings;
+				const path = resolveClaudeExecutable(settings.claudePath);
+				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
+				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
+				const fallbackModel = settings.fallbackModel === model.id ? undefined : settings.fallbackModel;
+
+				if (removed)
+					appendAssistantMessageDiagnostic(msg, {
+						type: "claude_sdk_profile_removed",
+						details: { removed, profile: profile.name },
+						timestamp: Date.now(),
+					});
+				const point = replay ? undefined : resumePoint(model, context, profile.name);
+				const onLimit = (info: SDKRateLimitInfo) => {
+					recordLimit(profile.name, info);
+					if (info.status !== "rejected" || info.isUsingOverage === true) return;
+					const reset = new Date((info.resetsAt ?? NaN) * 1000);
+					const delay = reset.getTime() - Date.now();
+					return new StreamFailureError(
+						`Claude rate limit reached for profile ${profile.name}.${delay > 0 ? ` Resets at ${reset.toISOString()}.` : ""}`,
+						{ kind: "rate_limit", ...(delay > 0 ? { retryAfterMs: delay } : {}) },
+					);
+				};
 				server = primeServer(tools);
 				const level = options?.reasoning;
 				const attempt = new AbortController(),
@@ -381,7 +396,7 @@ export class ClaudeSdkProvider {
 					verbatimPrompts: true,
 					maxTurns: 1,
 					includePartialMessages: true,
-					env: claudeChildEnv(maxTokens),
+					env: claudeChildEnv(maxTokens, profile.config_dir),
 					abortController: attempt,
 					mcpServers: { prime: { type: "sdk", name: "prime", instance: server } },
 					hooks: {
@@ -446,14 +461,38 @@ export class ClaudeSdkProvider {
 						// An idle timeout aborted the attempt; there is no startup result to read.
 						if (attempt.signal.aborted) throw error;
 						// The CLI can emit a startup failure result before the SDK rejects its control response.
-						for await (const m of guardClaudeStream(query, settings.idleTimeoutSeconds, abortIdleAttempt)) {
-							if (m.type === "rate_limit_event") recordLimit(m.rate_limit_info);
-							if (m.type === "result" && m.subtype !== "success") {
-								if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
-								if (m.errors.length) throw Error(m.errors.join("; "));
+						let rejection: StreamFailureError | undefined;
+						let startupError = error;
+						try {
+							for await (const m of guardClaudeStream(query, settings.idleTimeoutSeconds, abortIdleAttempt)) {
+								if (m.type === "rate_limit_event") rejection = onLimit(m.rate_limit_info) ?? rejection;
+								if (m.type === "assistant" && m.error === "authentication_failed")
+									throw new StreamFailureError(loginError(profile), {
+										kind: "permission",
+										providerErrorType: m.error,
+									});
+								if (m.type === "result" && m.subtype !== "success") {
+									if (m.subtype === "error_max_budget_usd") throw budgetError(settings.maxBudgetUsd);
+									if (m.errors.length) {
+										startupError = Error(m.errors.join("; "));
+										break;
+									}
+								}
 							}
+						} catch (drainError) {
+							startupError = drainError;
 						}
-						throw error;
+						if (
+							startupError instanceof StreamFailureError ||
+							(startupError instanceof Error && modelVersionRefusal.test(startupError.message))
+						)
+							throw startupError;
+						if (
+							startupError instanceof Error &&
+							/^(?:not logged in|Claude is not logged in)\b/i.test(startupError.message)
+						)
+							throw new StreamFailureError(loginError(profile), { kind: "permission" });
+						throw rejection ?? startupError;
 					}
 					if ((comparePackageVersions(version ?? "", "2.1.248") ?? -1) < 0)
 						throw new StreamFailureError(
@@ -495,7 +534,7 @@ export class ClaudeSdkProvider {
 								.join("\n");
 							throw new StreamFailureError(
 								error === "authentication_failed"
-									? "Claude is not logged in. Run claude auth login."
+									? loginError(profile)
 									: text || formatStreamFailureMessage(Error(error)),
 								{ kind: modelVersionRefusal.test(text) ? "invalid_request" : kind, providerErrorType: error },
 							);
@@ -520,7 +559,11 @@ export class ClaudeSdkProvider {
 							}
 						}
 						if (m.type === "rate_limit_event") {
-							recordLimit(m.rate_limit_info);
+							const rejection = onLimit(m.rate_limit_info);
+							if (rejection) {
+								release();
+								throw rejection;
+							}
 							continue;
 						}
 						if (m.type === "result") {
@@ -611,6 +654,7 @@ export class ClaudeSdkProvider {
 					allowPrompt(false);
 					const message = error instanceof Error ? error.message : String(error);
 					if (attempt.signal.aborted) throw error;
+					if (error instanceof StreamFailureError && error.info.kind === "rate_limit") throw error;
 					if (capped(message)) {
 						assistantUuid = undefined;
 						msg.stopReason = "length";
@@ -623,7 +667,7 @@ export class ClaudeSdkProvider {
 					) {
 						release();
 						await server.close();
-						point = undefined;
+						replay = true;
 						toolOrder.clear();
 						msg.diagnostics = [{ type: "claude_sdk_resume_fallback", timestamp: Date.now() }];
 						continue;
@@ -652,7 +696,7 @@ export class ClaudeSdkProvider {
 					stream.push({ type: "toolcall_end", toolCall: call, contentIndex, partial: msg });
 				}
 				if (allToolsCaptured && sessionId && assistantUuid && uuid.test(sessionId) && uuid.test(assistantUuid))
-					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}`;
+					msg.responseId = `${sessionId}.${assistantUuid}.${historyHash(model, context, [...context.messages, msg])}.${profile.name}`;
 				stream.push({
 					type: "done",
 					reason: msg.stopReason,

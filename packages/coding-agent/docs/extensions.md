@@ -154,15 +154,40 @@ Prime Agent ships these built-in extensions:
   SDK activity. The default is 300 seconds. Keepalives do not reset the timeout.
   Project settings do not override this file. Displayed cost uses catalog rates.
 
-  Run `/claude-sdk` to check the default profile's login state, edit settings,
+  Run `/claude-sdk` to manage profiles, check their login states, edit settings,
   and see the limits that Claude Code reported. The Limits view does not fetch
   quota data. Settings shows the installed Claude Code version and the version
   the SDK targets. Choose **Edit one setting** if your client cannot show the form.
   Changes apply on the next query. If Prime registered the provider as unavailable,
   run `/reload` after correcting the settings.
 
+  Set `profiles` in `claude-sdk.json` to an ordered list, for example:
+
+  ```json
+  {"enabled":true,"profiles":[{"name":"default"},{"name":"work","config_dir":"/path/to/work"}],"active":"work"}
+  ```
+
+  New sessions start on `active`, or on the first listed profile when `active` is absent.
+  A session keeps its stored profile across edits, compaction, reloads and restarts.
+  With no list, Prime uses one profile named `default`. At most one listed profile can omit
+  `config_dir`; it inherits `CLAUDE_CONFIG_DIR`, or uses Claude Code's default folder.
+  Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
+
+  In **Profiles**, add a profile and choose **Show login command**. Run the command in another
+  terminal: `CLAUDE_CONFIG_DIR=<folder> claude auth login` for a configured folder, or `claude auth login`
+  for the default folder with no override. Prime does not run login or read files in the login folder.
+  Select a profile to pin it to this session, or type `/claude-sdk pin <name>`. A changed profile starts
+  a new Claude Code conversation with the session history. Unpinning keeps the stored profile.
+  Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps
+  its folder and login. A session pinned to a removed profile stops until you change or clear its pin;
+  an unpinned session whose stored profile was removed takes the current default.
+
+  A rejected rate limit ends the turn on its own profile. Prime reports the reset time if Claude Code
+  supplies a future one. The provider never switches profiles in response to usage or a limit.
+  A native Prime retry is a new provider call. An event reporting paid overage in use does not stop a turn.
+
   When Claude Code reports that a limit is near, Prime shows one warning per limit
-  window in each Prime process. In the daemon, each active root session tree runs in
+  window per profile in each Prime process. In the daemon, each active root session tree runs in
   its own worker process, and `/new`, resume or fork keep that worker; a worker
   restart can show the warning again. The first session in the process that receives
   the report uses the warning up. Outside the daemon, a session without a UI leaves

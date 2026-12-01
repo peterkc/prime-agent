@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { getAgentDir } from "../src/config.js";
 import { readClaudeSettings } from "../src/core/extensions/builtin/claude-agent-sdk-config.js";
+import { configure, pair, record } from "./helpers/claude-sdk-profile.js";
 
 it.each(["global only", "malformed", "relative", "~/claude"])("reads claudePath: %s", (mode) => {
 	const agentDir = getAgentDir();
@@ -64,36 +65,42 @@ it("AC-54 reads the budget only from the global agent-folder file", () => {
 	}
 });
 
+function writer(dir: string, args: string[]) {
+	const worker = new URL(
+		args[0] === "query" ? "./helpers/claude-sdk-delayed-query.ts" : "./helpers/claude-sdk-settings-writer.ts",
+		import.meta.url,
+	);
+
+	const child = fork(worker, [dir, ...args], {
+		execArgv: ["--import", "tsx"],
+		stdio: ["ignore", "ignore", "pipe", "ipc"],
+	});
+	let stderr = "";
+	child.stderr?.on("data", (chunk) => {
+		stderr += chunk;
+	});
+	const closed = new Promise<number | null>((resolve) => {
+		child.once("close", resolve);
+	});
+	const ready = Promise.race([
+		new Promise((resolve) => {
+			child.once("message", resolve);
+		}),
+		closed.then(() => {
+			throw Error(`Writer exited before reading settings: ${stderr}`);
+		}),
+	]);
+	return { child, ready, closed, stderr: () => stderr };
+}
+
 it("AC-38 merges independently staged edits from two Prime processes", async () => {
 	const dir = mkdtempSync(join(getAgentDir(), "sdk-config-"));
 	const path = join(dir, "claude-sdk.json");
 	writeFileSync(path, JSON.stringify({ enabled: true, kept: 17 }));
-	const worker = new URL("./helpers/claude-sdk-settings-writer.ts", import.meta.url);
 	const writers = [
 		["maxBudgetUsd", "0.5"],
 		["debugLogging", "true"],
-	].map((args) => {
-		const child = fork(worker, [dir, ...args], {
-			execArgv: ["--import", "tsx"],
-			stdio: ["ignore", "ignore", "pipe", "ipc"],
-		});
-		let stderr = "";
-		child.stderr?.on("data", (chunk) => {
-			stderr += chunk;
-		});
-		const closed = new Promise<number | null>((resolve) => {
-			child.once("close", resolve);
-		});
-		const ready = Promise.race([
-			new Promise((resolve) => {
-				child.once("message", resolve);
-			}),
-			closed.then(() => {
-				throw Error(`Writer exited before reading settings: ${stderr}`);
-			}),
-		]);
-		return { child, ready, closed, stderr: () => stderr };
-	});
+	].map((args) => writer(dir, args));
 	try {
 		const originals = await Promise.all(writers.map(({ ready }) => ready));
 		expect(originals).toEqual([
@@ -116,3 +123,35 @@ it("AC-38 merges independently staged edits from two Prime processes", async () 
 		await Promise.all(writers.map(({ closed }) => closed));
 	}
 });
+
+it.each(["pin", "assign", "pin newly added profile"])(
+	"AC-42 honors the earlier %s from another writer at the locked reread",
+	async (mode) => {
+		const dir = mkdtempSync(join(getAgentDir(), "writers-"));
+		const f = { dir, path: join(dir, "fixture") };
+		writeFileSync(f.path, "fixture", { mode: 0o700 });
+		configure(f, { profiles: mode === "pin newly added profile" ? [pair[0]] : pair, active: "one" });
+		const delayed = writer(f.dir, ["query"]);
+		let winner: ReturnType<typeof writer> | undefined;
+		try {
+			expect(await delayed.ready).toBe("before-lock");
+			configure(f, { profiles: pair, active: "two" });
+			winner = writer(f.dir, [mode.startsWith("pin") ? "pin" : "assign", "two"]);
+			expect(await winner.ready).toMatchObject({ active: "two" });
+			winner.child.send("save");
+			expect(await winner.closed, winner.stderr()).toBe(0);
+			const selected = Promise.race([
+				new Promise((resolve) => delayed.child.once("message", resolve)),
+				delayed.closed.then(() => "no query"),
+			]);
+			delayed.child.send("save");
+			expect(await delayed.closed, delayed.stderr()).toBe(0);
+			expect(await selected).toBe("/two");
+			expect(record(f.dir, "shared")).toEqual({ profile: "two", pinned: mode.startsWith("pin") });
+		} finally {
+			delayed.child.kill();
+			winner?.child.kill();
+			await Promise.all([delayed.closed, winner?.closed]);
+		}
+	},
+);
