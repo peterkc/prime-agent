@@ -633,6 +633,203 @@ pub fn run(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use crate::frame::read_frame;
+        use std::io::{self, Read};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        use std::os::unix::{net::UnixStream, process::ExitStatusExt};
+
+        fn exec_with_job(
+            job: &str,
+            parent: &str,
+            check: impl FnOnce(&Control, UnixStream, TcpStream, Vec<u8>),
+        ) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port().to_string();
+            // The parent opens fd 3, and the background job inherits it. The loopback connection
+            // outlives exec's output pipes and closes when both processes are gone.
+            let script = format!(
+                r#"set -m
+                exec 3<>/dev/tcp/127.0.0.1/$1 || exit
+                printf 'connected\n' >&2
+                ({job}) &
+                {parent}
+                exit 23"#,
+            );
+            let (mut frames, mut writer) = UnixStream::pair().unwrap();
+            frames
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let tmpdir = sys::tmpdir();
+            let control = Control::default();
+            let output = Arc::new(Output::default());
+            thread::scope(|scope| {
+                let writer = {
+                    let output = output.clone();
+                    scope.spawn(move || output.run(&mut writer))
+                };
+                let exec = scope.spawn(|| {
+                    let request = ExecRequest::from_json(&json!({
+                        "argv": ["/bin/bash", "-c", script, "exec-test", port],
+                        "cwd": tmpdir,
+                        "timeoutMs": 5000,
+                    }))
+                    .unwrap();
+                    let result = run(1, request, &tmpdir, &output, &control, &Groups::default());
+                    output.close();
+                    result
+                });
+                let mut stdout = Vec::new();
+                loop {
+                    let frame = read_frame(&mut frames)
+                        .unwrap()
+                        .expect("parent did not connect");
+                    if frame.json["stream"] == "stderr" {
+                        break;
+                    }
+                    stdout.extend(frame.payload);
+                }
+                let (job, _) = listener.accept().unwrap();
+                job.set_nonblocking(false).unwrap();
+                job.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                check(&control, frames, job, stdout);
+                assert_eq!(exec.join().unwrap().unwrap(), json!({ "exitCode": 23 }));
+                writer.join().unwrap();
+            });
+        }
+
+        fn reaped(pid: i32) -> bool {
+            // SAFETY: waitid writes to one valid siginfo_t. WNOWAIT leaves reaping to exec.
+            let waited = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if waited < 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+                return true;
+            }
+            false
+        }
+
+        struct JobGroup(Option<i32>);
+
+        impl Drop for JobGroup {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // SAFETY: armed only for the test's own background job's process group.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+            }
+        }
+
+        #[test]
+        fn pr117_exec_kill_during_output_grace_ends_the_background_job() {
+            exec_with_job(
+                // Keep the connection alive even if exec stops reading its output without killing the job.
+                "trap '' PIPE; exec 4>&2; while printf '!\\n' >&4 2>/dev/null; do :; done; read -r ignored <&3",
+                r#"printf '%s %s\n' "$$" "$!"; read -r go <&3"#,
+                |control, mut frames, mut job, mut stdout| {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut next = || {
+                        assert!(
+                            Instant::now() < deadline,
+                            "exec did not reach the kill point"
+                        );
+                        read_frame(&mut frames).unwrap().expect(
+                            "exec settled before kill: output grace lapsed or kill path is broken",
+                        )
+                    };
+                    let mut ticking = false;
+                    while !stdout.ends_with(b"\n") || !ticking {
+                        let frame = next();
+                        if frame.json["stream"] == "stdout" {
+                            stdout.extend(frame.payload);
+                        } else if frame.json["stream"] == "stderr" {
+                            ticking |= frame.payload.contains(&b'!');
+                        }
+                    }
+                    let mut pids = std::str::from_utf8(&stdout).unwrap().split_whitespace();
+                    let pid: i32 = pids.next().unwrap().parse().unwrap();
+                    let job_pid: i32 = pids.next().unwrap().parse().unwrap();
+                    assert_ne!(job_pid, pid);
+                    // SAFETY: query only. Arm cleanup once the owned job leads its own group.
+                    assert_eq!(unsafe { libc::getpgid(job_pid) }, job_pid);
+                    let mut job_group = JobGroup(Some(job_pid));
+                    // Start the exit grace only after the job is producing output. Ticks pace the
+                    // bounded reap and ESRCH waits and keep exec in its grace. This timing dependence
+                    // can cause a spurious failure, never a false pass: the grace is under test.
+                    job.write_all(b"go\n").unwrap();
+                    // Recheck on real output events until the actual waiter has reaped the child.
+                    while !reaped(pid) {
+                        next();
+                    }
+                    // Reaping and removal of the empty original group need not be simultaneous.
+                    // SAFETY: signal 0 queries the group without delivering a signal.
+                    while unsafe { libc::kill(-pid, 0) } == 0 {
+                        next();
+                    }
+                    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                    // SAFETY: query only; the running job remains in the original session.
+                    assert_eq!(unsafe { libc::getsid(job_pid) }, pid);
+
+                    // Reaping can precede the waiter's send. Queue the known exit so the FIFO channel
+                    // delivers Exit before the following Kill.
+                    {
+                        let sender = control.sender.lock().unwrap();
+                        let sender = sender.as_ref().unwrap();
+                        sender
+                            .send(Message::Exit(ExitStatus::from_raw(23 << 8)))
+                            .unwrap();
+                    }
+                    control.cancel(true);
+                    let ended = job.read(&mut [0]);
+                    if ended.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        )
+                    }) {
+                        // SAFETY: the job owns the still-open connection and its own group. Stop its
+                        // ticks before failing, so the scoped exec thread cannot wait forever.
+                        unsafe { libc::kill(-job_pid, libc::SIGKILL) };
+                        job_group.0 = None;
+                    }
+                    assert_eq!(ended.expect("background job did not end"), 0);
+                    job_group.0 = None;
+                },
+            );
+        }
+
+        #[test]
+        fn pr117_exec_normal_exit_leaves_the_background_job_running() {
+            exec_with_job(
+                r#"if read -r line <&3; then printf '%s\n' "$line" >&3; fi"#,
+                "printf 'parent\\n'",
+                |_, mut frames, mut job, mut stdout| {
+                    while let Some(frame) = read_frame(&mut frames).unwrap() {
+                        if frame.json["stream"] == "stdout" {
+                            stdout.extend(frame.payload);
+                        }
+                    }
+                    assert_eq!(stdout, b"parent\n");
+                    job.write_all(b"ping\n").unwrap();
+                    let mut reply = Vec::new();
+                    job.read_to_end(&mut reply).unwrap();
+                    assert_eq!(reply, b"ping\n");
+                },
+            );
+        }
+    }
+
     #[test]
     fn a_registration_never_touches_a_later_one_with_the_same_pid() {
         // A pid no process has (above Linux's largest), so a wrong kill signals nothing.

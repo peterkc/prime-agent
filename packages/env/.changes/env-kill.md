@@ -1,0 +1,1 @@
+- Fixed the Unix env daemon to refuse commands that cannot start a new session and to avoid signaling an unrelated process by PID if the command's process group is gone.
