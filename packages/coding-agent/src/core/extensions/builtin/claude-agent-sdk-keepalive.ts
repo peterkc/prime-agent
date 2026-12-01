@@ -32,7 +32,12 @@ import { type AssistantMessage, getLogger } from "@earendil-works/pi-ai";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import { readClaudeSettings } from "./claude-agent-sdk-config.js";
-import { claudeBeatLimit, claudeQueryLimit, resolveClaudeExecutable } from "./claude-agent-sdk-ops.js";
+import {
+	claudeBeatLimit,
+	claudeQueryLimit,
+	minimumClaudeCodeVersion,
+	resolveClaudeExecutable,
+} from "./claude-agent-sdk-ops.js";
 import { claudeConfigDir, listedProfiles } from "./claude-agent-sdk-profiles.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 
@@ -204,7 +209,7 @@ export async function runCacheBeat(
 			})(),
 		});
 		const init = await guardClaudeInit(active.initializationResult(), seconds, abort);
-		if ((comparePackageVersions(init.claude_code_version ?? "", "2.1.248") ?? -1) < 0)
+		if ((comparePackageVersions(init.claude_code_version ?? "", minimumClaudeCodeVersion) ?? -1) < 0)
 			throw Error("Unsupported Claude Code version");
 		controller.signal.throwIfAborted();
 		if (!eligibleSettings()) return;

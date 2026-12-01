@@ -62,6 +62,7 @@ import {
 import {
 	claudeChildEnv,
 	claudeQueryLimit,
+	minimumClaudeCodeVersion,
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
@@ -545,9 +546,9 @@ export class ClaudeSdkProvider {
 							throw new StreamFailureError(loginError(profile), { kind: "permission" });
 						throw rejection ?? startupError;
 					}
-					if ((comparePackageVersions(version ?? "", "2.1.248") ?? -1) < 0)
+					if ((comparePackageVersions(version ?? "", minimumClaudeCodeVersion) ?? -1) < 0)
 						throw new StreamFailureError(
-							`Claude Code 2.1.248 or later is required for verbatim prompts (${version ? `reported: ${version}` : "Prime cannot confirm the version"})`,
+							`Claude Code ${minimumClaudeCodeVersion} or later is required for verbatim prompts (${version ? `reported: ${version}` : "Prime cannot confirm the version"})`,
 							{ kind: "invalid_request" },
 						);
 					ctrl.signal.throwIfAborted();
