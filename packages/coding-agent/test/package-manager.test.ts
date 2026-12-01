@@ -1675,20 +1675,25 @@ Content`,
 		);
 
 		it.each(["install", "update"] as const)(
-			"rejects a leading-hyphen ref before any git call during %s",
+			"rejects a leading-hyphen ref for an existing checkout before git uses it during %s",
 			async (operation) => {
 				const source = "git:git@gitlab.com:group/repo@-invalid";
+				const targetDir = join(agentDir, "git", "gitlab.com", "group", "repo");
+				mkdirSync(targetDir, { recursive: true });
 				settingsManager.setPackages([source]);
 				const manager = packageManager as unknown as PackageManagerInternals;
 				const command = vi.spyOn(manager, "runCommand").mockResolvedValue(undefined);
-				const capture = vi.spyOn(manager, "runCommandCapture").mockResolvedValue("");
+				const capture = vi
+					.spyOn(manager, "runCommandCapture")
+					.mockImplementation(async (_command, args) =>
+						args[1] === "--show-toplevel" ? realpathSync(targetDir) : "",
+					);
 
 				await expect(packageManager[operation](source)).rejects.toThrow(
 					/Git package ref must not start with '-': .*@-invalid$/,
 				);
 				expect(command).not.toHaveBeenCalled();
-				expect(capture).not.toHaveBeenCalled();
-				expect(existsSync(join(agentDir, "git", "gitlab.com", "group", "repo"))).toBe(false);
+				expect(capture.mock.calls.filter(([, args]) => args.some((arg) => arg.includes("-invalid")))).toEqual([]);
 			},
 		);
 

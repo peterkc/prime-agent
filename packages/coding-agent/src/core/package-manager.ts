@@ -2312,7 +2312,6 @@ export class DefaultPackageManager implements PackageManager {
 	private async removeGit(source: GitSource, scope: SourceScope): Promise<string | undefined> {
 		const targetDir = this.getGitInstallPath(source, scope);
 		const entry = lstatSync(targetDir, { throwIfNoEntry: false });
-		if (!entry && !existsSync(dirname(targetDir))) return;
 		try {
 			if (entry && !entry.isSymbolicLink()) {
 				await this.assertGitPackageTarget(targetDir, scope);
