@@ -162,13 +162,16 @@ Prime Agent ships these built-in extensions:
   run `/reload` after correcting the settings.
 
   When Claude Code reports that a limit is near, Prime shows one warning per limit
-  window in each root session tree (in the daemon, each tree runs in its own worker
-  process). The first session in the tree that receives the report uses the warning
-  up. In the daemon, every session counts as able to show it, including subagents,
-  print, JSON and ACP runs, and sessions with no attached client. If no attached
-  client of that session shows extension notifications, the warning is dropped, so
-  you may not see it in another session. The Limits view in `/claude-sdk` shows the
-  latest values Claude Code reported for each limit type.
+  window in each Prime process. In the daemon, each active root session tree runs in
+  its own worker process, and `/new`, resume or fork keep that worker; a worker
+  restart can show the warning again. The first session in the process that receives
+  the report uses the warning up. Outside the daemon, a session without a UI leaves
+  the warning for the next session that has one. In the daemon, every session counts
+  as having a UI, including subagents, print, JSON and ACP runs, and sessions with no
+  attached client. Print, JSON and ACP clients do not show extension notifications,
+  so a warning sent to them is dropped. The warning shows only when the first session
+  in the worker to receive the report has an attached TUI or RPC client. The Limits
+  view in `/claude-sdk` shows the last recorded values for each limit type.
 
   - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
     default is unlimited.
