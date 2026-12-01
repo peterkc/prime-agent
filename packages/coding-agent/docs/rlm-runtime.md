@@ -90,7 +90,7 @@ The manager owns the child process and a bounded stderr tail. Shutdown sends a `
 Requests flow to the runtime on stdin and events return on stdout, one JSON object per line:
 
 ```text
-requests  execute, interrupt, host_reply, snapshot, restore, list_names, shutdown
+requests  execute, interrupt, host_reply, snapshot, restore, list_names, read_scratch_index, shutdown
 events    ready, stdout, stderr, result, display, host_request, error, done
 ```
 

@@ -505,6 +505,7 @@ describe("AgentSession compaction", () => {
 		const names = Array.from({ length: 5000 }, (_, i) => `live_${i}`);
 		const lost = Array.from({ length: 30 }, (_, i) => `lost_${i}`);
 		const entries: [string, string][] = Array.from({ length: 20 }, (_, i) => [`index_${i}`, "purpose".repeat(40)]);
+		entries[0] = ["index_0", "a\nb\u2028c"];
 		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(lost);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue(names);
@@ -539,9 +540,10 @@ describe("AgentSession compaction", () => {
 			expect(text).not.toContain("live_");
 			expect(text.split("\n").at(-1)).toMatch(/dir\(\).*ipython/);
 		}
-		expect(live.split("\n").filter((l) => l.startsWith("index_"))).toEqual(
-			entries.map(([k, v]) => `${k}: ${v}`.slice(0, 120)),
-		);
+		expect(live.split("\n").filter((l) => l.startsWith("index_"))).toEqual([
+			"index_0: a b c",
+			...entries.slice(1).map(([k, v]) => `${k}: ${v}`.slice(0, 120)),
+		]);
 		expect(live).toContain("and 5 more");
 		expect(restored).not.toContain("scratch_index");
 		expect(
@@ -557,14 +559,15 @@ describe("AgentSession compaction", () => {
 		]);
 	});
 
-	it.each(["empty", "listing timeout", "stopped", "index failure", "over budget"])(
+	it.each(["empty", "listing timeout", "stopped", "stops during read", "index failure", "over budget"])(
 		"pi-rm4rb.1: live notice for %s",
 		async (mode) => {
 			const h = await createHarness();
 			harnesses.push(h);
-			const longNames = ["tooBig".repeat(700)];
-			vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(mode !== "stopped");
-			vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(longNames);
+			const pruned = mode === "over budget" ? ["tooBig".repeat(700)] : ["removed_input"];
+			let running = mode !== "stopped";
+			vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockImplementation(() => running);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(pruned);
 			vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockImplementation(async () =>
 				mode === "listing timeout"
 					? await new Promise<string[] | null>(() => {})
@@ -572,11 +575,12 @@ describe("AgentSession compaction", () => {
 						? []
 						: ["survivor"],
 			);
-			vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue(
-				mode === "index failure"
+			vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockImplementation(async () => {
+				if (mode === "stops during read") running = false;
+				return mode === "index failure"
 					? null
-					: { entries: mode === "over budget" ? [["key", "purpose"]] : [], total: Number(mode === "over budget") },
-			);
+					: { entries: mode === "over budget" ? [["key", "purpose"]] : [], total: Number(mode === "over budget") };
+			});
 			vi.useFakeTimers();
 			const sync = (
 				h.session as unknown as { _syncKernelStateAfterCompaction(): Promise<void> }
@@ -586,7 +590,7 @@ describe("AgentSession compaction", () => {
 			const blocks = h.session.messages
 				.filter((m) => m.role === "custom" && m.customType === "ipython_state")
 				.map(getMessageText);
-			if (mode === "stopped") expect(blocks).toEqual([]);
+			if (mode === "stopped" || mode === "stops during read") expect(blocks).toEqual([]);
 			else {
 				expect(blocks).toHaveLength(1);
 				const [text] = blocks;
@@ -595,7 +599,8 @@ describe("AgentSession compaction", () => {
 				if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
 				if (mode === "listing timeout") {
 					expect(text).toMatch(/name listing is unavailable/i);
-					expect(text).not.toMatch(/tooBig|survivor|names are defined|scratch_index/);
+					expect(text).toContain("removed_input");
+					expect(text).not.toMatch(/survivor|names are defined|scratch_index/);
 				}
 				if (mode === "index failure") {
 					expect(text).toContain("1 names are defined.");

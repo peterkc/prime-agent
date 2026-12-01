@@ -1316,6 +1316,9 @@ class ReplTest(unittest.TestCase):
             ("[]", 0),
             ("{**{str(i): 'ok' for i in range(25)}, 'bad': 1}", 0),
             ("{1: 'not a name'}", 0),
+            ("type('Index', (dict,), {})({'x': 'purpose'})", 0),
+            ("{type('Name', (str,), {})('x'): 'purpose'}", 0),
+            ("{'x': type('Purpose', (str,), {})('purpose')}", 0),
         ):
             with self.subTest(value=value):
                 result = self.repl.execute("set", f"scratch_index = {value}")
@@ -1327,6 +1330,21 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(done["entries"], [
                     [str(i), "x" * 120] for i in range(min(20, total))
                 ])
+
+    def test_read_scratch_index_ignores_non_string_namespace_keys(self):
+        import rlm.repl as repl
+
+        key = mock.MagicMock()
+        ns = mock.MagicMock(spec=dict)
+        ns.items.return_value = [(key, {"bad": "ignored"})]
+        ns.get.return_value = None
+        with mock.patch.object(repl, "_send") as send:
+            asyncio.run(repl._handle_read_scratch_index({"id": "idx"}, ns))
+        self.assertEqual(send.call_args.args[0]["entries"], [])
+        self.assertEqual(send.call_args.args[0]["total"], 0)
+        key.__eq__.assert_not_called()
+        key.__hash__.assert_not_called()
+        ns.get.assert_not_called()  # A hash lookup could call a key's hooks.
 
     def test_list_names(self):
         self.repl.execute("ln1", "alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()\nglobals()[1] = 2")

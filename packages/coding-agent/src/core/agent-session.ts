@@ -9128,7 +9128,7 @@ export class AgentSession {
 			"[python-state]",
 			`Your Python kernel persisted through compaction. ${detail}`,
 			"Variables above the per-variable snapshot limit were removed",
-			names === null ? [] : (pruned ?? []),
+			pruned ?? [],
 			index,
 		);
 		const message = {
