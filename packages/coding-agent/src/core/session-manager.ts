@@ -37,6 +37,7 @@ import {
 	HARNESS_DIGEST_CUSTOM_TYPE,
 	IPYTHON_STATE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+	STATE_PLACEHOLDER_CUSTOM_TYPE,
 } from "./messages.js";
 import {
 	acquireSessionLease,
@@ -674,11 +675,20 @@ export function buildSessionContext(
 			const entry = path[i];
 			if (entry.type === "custom_message") {
 				const type = entry.customType;
-				if (type === IPYTHON_STATE_CUSTOM_TYPE || type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
-				if (type === GOAL_CONTEXT_CUSTOM_TYPE || type === BEADS_CONTEXT_CUSTOM_TYPE) {
-					if (seen.has(type)) continue;
-					seen.add(type);
+				if (type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
+				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
+					const stub =
+						type === GOAL_CONTEXT_CUSTOM_TYPE
+							? "[goal: continuation]"
+							: type === BEADS_CONTEXT_CUSTOM_TYPE
+								? "[beads-context: superseded]"
+								: "[python-state: superseded by the notice after the compaction]";
+					retainedMessages.push(
+						createCustomMessage(STATE_PLACEHOLDER_CUSTOM_TYPE, stub, false, undefined, entry.timestamp),
+					);
+					continue;
 				}
+				if (type === GOAL_CONTEXT_CUSTOM_TYPE || type === BEADS_CONTEXT_CUSTOM_TYPE) seen.add(type);
 			}
 			appendMessage(entry, retainedMessages);
 		}

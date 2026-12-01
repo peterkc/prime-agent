@@ -75,8 +75,8 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
 - `{"event":"done","id":str,"status":"ok"|"error"}` — exactly one per id'd
   request, always after all of that request's other events. A snapshot `done`
   adds `saved`, `skipped`, `pruned`, `bytes`; a restore `done` adds `restored`,
-  `failed`; `list_names` adds `names`; `read_scratch_index` adds `entries` and
-  `total`. A failed snapshot or restore adds
+  `failed`; `list_names` adds `names`; `read_scratch_index` adds `entries`,
+  `total`, and `index_status`. A failed snapshot or restore adds
   `reason`. Restoring a missing file reports `status:"ok"` with empty
   `restored`/`failed` lists and `reason:"snapshot not found"`.
 
@@ -184,8 +184,9 @@ top-level names under the same filter the snapshot applies.
 code. It accepts only a built-in `dict` with built-in `str` keys and values,
 not subclasses. `entries` contains the first 20 `[name, purpose]` pairs at
 most, with each string cut to 120 characters. `total` is the number of entries
-before truncation. A missing or invalid index returns `entries: []` and
-`total: 0`.
+before truncation. `index_status` is `ok` for a valid dict (including an empty one),
+`absent` when the name is not defined, and `ignored` for any other value.
+Both `absent` and `ignored` return `entries: []` and `total: 0`.
 
 ## Shutdown
 

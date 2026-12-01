@@ -1193,6 +1193,8 @@ function kernelNotice(
 			lines.push(`${listLabel}: ${[...shown, ...(omitted ? [`and ${omitted} more`] : [])].join(", ")}.`);
 		}
 		if (index === null) lines.push("The scratch_index is unavailable.");
+		else if (index?.status === "ignored")
+			lines.push("scratch_index was ignored: it must be a plain dict of str to str.");
 		else if (index?.total) {
 			lines.push("scratch_index:", ...entries);
 			if (index.total > entries.length) lines.push(`and ${index.total - entries.length} more`);

@@ -411,7 +411,7 @@ Entries form a tree:
 2. Extracts current model and thinking level settings
 3. If a `CompactionEntry` is on the path:
    - Emits the summary first
-   - Then messages from `firstKeptEntryId` to compaction. This range excludes `ipython_state` and `ipython_state_restored` and keeps only the newest `goal_context` and the newest `prime-beads-context/v1` message.
+   - Then messages from `firstKeptEntryId` to compaction. This range keeps only the newest goal and Beads messages. It replaces older `goal_context` and `prime-beads-context/v1` entries and all `ipython_state` entries with one-line user messages in their original positions. It omits each `ipython_state_restored` prefix but keeps the prompt that follows it.
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
 

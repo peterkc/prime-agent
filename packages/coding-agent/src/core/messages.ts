@@ -38,6 +38,7 @@ export const BRANCH_SUMMARY_SUFFIX = `</summary>`;
 
 export const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
 export const HEARTBEAT_PROMPT_PREVIEW_LABEL = "Heartbeat prompt";
+export const STATE_PLACEHOLDER_CUSTOM_TYPE = "compaction_state_placeholder";
 export const BEADS_CONTEXT_CUSTOM_TYPE = "prime-beads-context/v1";
 export const IPYTHON_STATE_CUSTOM_TYPE = "ipython_state";
 export const IPYTHON_STATE_RESTORED_CUSTOM_TYPE = "ipython_state_restored";

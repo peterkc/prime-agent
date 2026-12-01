@@ -1737,8 +1737,10 @@ export class ReplKernelManager {
 		try {
 			const r = await this.enqueueRequest({ type: "read_scratch_index" }, "", { internal: true, signal });
 			if (r.status !== "ok" || !r.doneFields) throw new Error(r.error?.evalue ?? r.stderr);
-			const { entries, total } = r.doneFields;
+			const { entries, total, index_status: status } = r.doneFields;
 			if (
+				(status !== "ok" && status !== "absent" && status !== "ignored") ||
+				(status !== "ok" && total !== 0) ||
 				!Array.isArray(entries) ||
 				typeof total !== "number" ||
 				!Number.isSafeInteger(total) ||
@@ -1750,7 +1752,7 @@ export class ReplKernelManager {
 				)
 			)
 				throw new Error("invalid scratch_index response");
-			return { entries, total };
+			return { entries, total, status };
 		} catch (error) {
 			this.appendKernelDiagnostic(`scratch_index read failed: ${errorMessage(error)}`);
 			return null;

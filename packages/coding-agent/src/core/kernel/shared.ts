@@ -284,6 +284,7 @@ export interface KernelShutdownOptions {
 }
 
 export interface ScratchIndex {
+	readonly status: "ok" | "absent" | "ignored";
 	readonly entries: readonly [string, string][];
 	readonly total: number;
 }

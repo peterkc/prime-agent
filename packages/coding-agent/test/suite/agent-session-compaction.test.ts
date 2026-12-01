@@ -509,7 +509,11 @@ describe("AgentSession compaction", () => {
 		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(lost);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue(names);
-		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue({ entries, total: 25 });
+		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue({
+			status: "ok",
+			entries,
+			total: 25,
+		});
 		h.setResponses([fauxAssistantMessage("seed reply"), fauxAssistantMessage("kept reply")]);
 		await h.session.prompt("seed");
 		await h.session.prompt("keep");
@@ -559,60 +563,71 @@ describe("AgentSession compaction", () => {
 		]);
 	});
 
-	it.each(["empty", "listing timeout", "stopped", "stops during read", "index failure", "over budget"])(
-		"pi-rm4rb.1: live notice for %s",
-		async (mode) => {
-			const h = await createHarness();
-			harnesses.push(h);
-			const pruned = mode === "over budget" ? ["tooBig".repeat(700)] : ["removed_input"];
-			let running = mode !== "stopped";
-			vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockImplementation(() => running);
-			vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(pruned);
-			vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockImplementation(async () =>
-				mode === "listing timeout"
-					? await new Promise<string[] | null>(() => {})
-					: mode === "empty"
-						? []
-						: ["survivor"],
-			);
-			vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockImplementation(async () => {
-				if (mode === "stops during read") running = false;
-				return mode === "index failure"
-					? null
-					: { entries: mode === "over budget" ? [["key", "purpose"]] : [], total: Number(mode === "over budget") };
-			});
-			vi.useFakeTimers();
-			const sync = (
-				h.session as unknown as { _syncKernelStateAfterCompaction(): Promise<void> }
-			)._syncKernelStateAfterCompaction();
-			await vi.advanceTimersByTimeAsync(5000);
-			await sync;
-			const blocks = h.session.messages
-				.filter((m) => m.role === "custom" && m.customType === "ipython_state")
-				.map(getMessageText);
-			if (mode === "stopped" || mode === "stops during read") expect(blocks).toEqual([]);
-			else {
-				expect(blocks).toHaveLength(1);
-				const [text] = blocks;
-				expect(text).toMatch(/dir\(\).*ipython/);
-				expect(text.length).toBeLessThanOrEqual(3000);
-				if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
-				if (mode === "listing timeout") {
-					expect(text).toMatch(/name listing is unavailable/i);
-					expect(text).toContain("removed_input");
-					expect(text).not.toMatch(/survivor|names are defined|scratch_index/);
-				}
-				if (mode === "index failure") {
-					expect(text).toContain("1 names are defined.");
-					expect(text).toMatch(/scratch_index is unavailable/);
-				}
-				if (mode === "over budget") {
-					expect(text.match(/and 1 more/g)).toHaveLength(2);
-					expect(text).not.toMatch(/tooBig|purpose/);
-				}
+	it.each([
+		"empty",
+		"listing timeout",
+		"stopped",
+		"stops during read",
+		"index failure",
+		"ignored index",
+		"over budget",
+	])("pi-rm4rb.1: live notice for %s", async (mode) => {
+		const h = await createHarness();
+		harnesses.push(h);
+		const pruned = mode === "over budget" ? ["tooBig".repeat(700)] : ["removed_input"];
+		let running = mode !== "stopped";
+		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockImplementation(() => running);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(pruned);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockImplementation(async () =>
+			mode === "listing timeout"
+				? await new Promise<string[] | null>(() => {})
+				: mode === "empty"
+					? []
+					: ["survivor"],
+		);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockImplementation(async () => {
+			if (mode === "stops during read") running = false;
+			return mode === "index failure"
+				? null
+				: {
+						status: mode === "ignored index" ? "ignored" : "ok",
+						entries: mode === "over budget" ? [["key", "purpose"]] : [],
+						total: Number(mode === "over budget"),
+					};
+		});
+		vi.useFakeTimers();
+		const sync = (
+			h.session as unknown as { _syncKernelStateAfterCompaction(): Promise<void> }
+		)._syncKernelStateAfterCompaction();
+		await vi.advanceTimersByTimeAsync(5000);
+		await sync;
+		const blocks = h.session.messages
+			.filter((m) => m.role === "custom" && m.customType === "ipython_state")
+			.map(getMessageText);
+		if (mode === "stopped" || mode === "stops during read") expect(blocks).toEqual([]);
+		else {
+			expect(blocks).toHaveLength(1);
+			const [text] = blocks;
+			expect(text).toMatch(/dir\(\).*ipython/);
+			expect(text.length).toBeLessThanOrEqual(3000);
+			if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
+			if (mode === "listing timeout") {
+				expect(text).toMatch(/name listing is unavailable/i);
+				expect(text).toContain("removed_input");
+				expect(text).not.toMatch(/survivor|names are defined|scratch_index/);
 			}
-		},
-	);
+			if (mode === "ignored index")
+				expect(text).toContain("scratch_index was ignored: it must be a plain dict of str to str.");
+			if (mode === "index failure") {
+				expect(text).toContain("1 names are defined.");
+				expect(text).toMatch(/scratch_index is unavailable/);
+			}
+			if (mode === "over budget") {
+				expect(text.match(/and 1 more/g)).toHaveLength(2);
+				expect(text).not.toMatch(/tooBig|purpose/);
+			}
+		}
+	});
 
 	it("pi-rm4rb.1: filters only the kept tail, preserves request prefixes and rebuilds the same request", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
@@ -653,7 +668,12 @@ describe("AgentSession compaction", () => {
 		firstKept = await addBlock("ipython_state", "live1");
 		await addBlock("goal_context", "goal1");
 		await addBlock("prime-beads-context/v1", "beads1");
-		await addBlock("ipython_state_restored", "restored");
+		await h.session.sendCustomMessage(
+			{ customType: "ipython_state_restored", content: "marker:restored", display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		h.setResponses([fauxAssistantMessage("resumed")]);
+		await h.session.prompt("marker:primary");
 		await addBlock("goal_context", "goal2");
 		await addBlock("ipython_state", "live2");
 		await addBlock("prime-beads-context/v1", "beads2");
@@ -664,6 +684,7 @@ describe("AgentSession compaction", () => {
 			"marker:goal1",
 			"marker:beads1",
 			"marker:restored",
+			"marker:primary",
 			"marker:goal2",
 			"marker:live2",
 			"marker:beads2",
@@ -682,8 +703,35 @@ describe("AgentSession compaction", () => {
 		reopened.setResponses([capture]);
 		await reopened.session.prompt("third");
 		expect(requests).toHaveLength(4);
-		for (const request of requests)
-			expect(markers(request)).toEqual(["marker:goal2", "marker:beads2", "marker:post"]);
+		for (const request of requests) {
+			const view = request.messages.map(getMessageText);
+			expect(view.slice(1, 12)).toEqual([
+				"[python-state: superseded by the notice after the compaction]",
+				"[goal: continuation]",
+				"[beads-context: superseded]",
+				"marker:primary",
+				"resumed",
+				"marker:goal2",
+				"[python-state: superseded by the notice after the compaction]",
+				"marker:beads2",
+				"before compaction",
+				"reply",
+				"marker:post",
+			]);
+			expect(
+				request.messages.some((m, i) => m.role === "assistant" && request.messages[i - 1]?.role === "assistant"),
+			).toBe(false);
+		}
+		const retainedStubs = h.session.messages.filter(
+			(m) => m.role === "custom" && m.customType === "compaction_state_placeholder",
+		);
+		expect(retainedStubs).toHaveLength(4);
+		expect(retainedStubs.every((m) => m.role === "custom" && !m.display)).toBe(true);
+		expect(
+			h.sessionManager
+				.getEntries()
+				.some((e) => e.type === "custom_message" && e.customType === "compaction_state_placeholder"),
+		).toBe(false);
 		for (let i = 1; i < 3; i++)
 			expect(requests[i].messages.slice(0, requests[i - 1].messages.length)).toEqual(requests[i - 1].messages);
 		expect(requests[3]).toEqual(requests[2]);
@@ -696,6 +744,60 @@ describe("AgentSession compaction", () => {
 		]);
 	});
 
+	it.each(["goal", "python"])("pi-rm4rb.1: %s stub separates two assistant replies", async (kind) => {
+		let kept = "";
+		const h = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (e) => ({
+						compaction: { summary: "fixed", firstKeptEntryId: kept, tokensBefore: e.preparation.tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(h);
+		h.setResponses([fauxAssistantMessage("seed"), fauxAssistantMessage("A"), fauxAssistantMessage("B")]);
+		await h.session.prompt("old");
+		await h.session.prompt("keep");
+		kept = h.sessionManager.getLeafId()!;
+		if (kind === "goal")
+			await h.session.sendCustomMessage({ customType: "goal_context", content: "goal one", display: false });
+		else {
+			vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue([]);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue([]);
+			vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockResolvedValue({
+				status: "absent",
+				entries: [],
+				total: 0,
+			});
+			await h.session.compact();
+		}
+		await h.session.agent.continue();
+		await h.session.waitForIdle();
+		if (kind === "goal")
+			await h.session.sendCustomMessage({ customType: "goal_context", content: "goal two", display: false });
+		await h.session.compact();
+		let messages: Context["messages"] = [];
+		h.setResponses([
+			(context) => {
+				messages = context.messages;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await h.session.prompt("inspect");
+		expect(messages.slice(1, 5).map((m) => [m.role, getMessageText(m).split("\n")[0]])).toEqual([
+			["assistant", "A"],
+			[
+				"user",
+				kind === "goal" ? "[goal: continuation]" : "[python-state: superseded by the notice after the compaction]",
+			],
+			["assistant", "B"],
+			["user", kind === "goal" ? "goal two" : "[python-state]"],
+		]);
+		expect(messages.some((m, i) => m.role === "assistant" && messages[i - 1]?.role === "assistant")).toBe(false);
+	});
 	it("manually compacts using an extension-provided summary", async () => {
 		const harness = await createHarness({
 			settings: { compaction: { keepRecentTokens: 1 } },

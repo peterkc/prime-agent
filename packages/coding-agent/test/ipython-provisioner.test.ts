@@ -91,7 +91,7 @@ const input = readline.createInterface({ input: process.stdin });
 input.on("line", (line) => {
 	const request = JSON.parse(line);
 	if (request.type === "read_scratch_index") {
-		emit({ event: "done", id: request.id, status: "ok", entries: [["rows", "input data"]], total: 1 });
+		emit({ event: "done", id: request.id, status: "ok", index_status: "ok", entries: [["rows", "input data"]], total: 1 });
 		return;
 	}
 	if (request.type === "restore") {
@@ -286,7 +286,11 @@ describe("IpythonKernelProvisioner", () => {
 		const manager = new ReplKernelManager({ cwd: tempDir, python: writeFakeReplRuntime(join(tempDir, "snapshot")) });
 		try {
 			await manager.start();
-			expect(await manager.readScratchIndex()).toEqual({ entries: [["rows", "input data"]], total: 1 });
+			expect(await manager.readScratchIndex()).toEqual({
+				status: "ok",
+				entries: [["rows", "input data"]],
+				total: 1,
+			});
 		} finally {
 			await manager.shutdown({ snapshot: false });
 		}

@@ -1311,14 +1311,16 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(events, "result")["text"], "'alive'")
 
     def test_read_scratch_index(self):
-        for value, total in (
-            ("{str(i): 'x' * 150 for i in range(25)}", 25),
-            ("[]", 0),
-            ("{**{str(i): 'ok' for i in range(25)}, 'bad': 1}", 0),
-            ("{1: 'not a name'}", 0),
-            ("type('Index', (dict,), {})({'x': 'purpose'})", 0),
-            ("{type('Name', (str,), {})('x'): 'purpose'}", 0),
-            ("{'x': type('Purpose', (str,), {})('purpose')}", 0),
+        for value, total, status in (
+            ("{str(i): 'x' * 150 for i in range(25)}", 25, "ok"),
+            ("{}", 0, "ok"),
+            ("None", 0, "ignored"),
+            ("[]", 0, "ignored"),
+            ("{**{str(i): 'ok' for i in range(25)}, 'bad': 1}", 0, "ignored"),
+            ("{1: 'not a name'}", 0, "ignored"),
+            ("type('Index', (dict,), {})({'x': 'purpose'})", 0, "ignored"),
+            ("{type('Name', (str,), {})('x'): 'purpose'}", 0, "ignored"),
+            ("{'x': type('Purpose', (str,), {})('purpose')}", 0, "ignored"),
         ):
             with self.subTest(value=value):
                 result = self.repl.execute("set", f"scratch_index = {value}")
@@ -1326,6 +1328,7 @@ class ReplTest(unittest.TestCase):
                 self.repl.send({"type": "read_scratch_index", "id": "idx"})
                 done = one(self.repl.until_done("idx"), "done")
                 self.assertEqual(done["status"], "ok")
+                self.assertEqual(done["index_status"], status)
                 self.assertEqual(done["total"], total)
                 self.assertEqual(done["entries"], [
                     [str(i), "x" * 120] for i in range(min(20, total))
@@ -1342,6 +1345,7 @@ class ReplTest(unittest.TestCase):
             asyncio.run(repl._handle_read_scratch_index({"id": "idx"}, ns))
         self.assertEqual(send.call_args.args[0]["entries"], [])
         self.assertEqual(send.call_args.args[0]["total"], 0)
+        self.assertEqual(send.call_args.args[0]["index_status"], "absent")
         key.__eq__.assert_not_called()
         key.__hash__.assert_not_called()
         ns.get.assert_not_called()  # A hash lookup could call a key's hooks.

@@ -1186,10 +1186,12 @@ async def _handle_read_scratch_index(
     req: dict[str, Any], ns: dict[str, Any]
 ) -> None:
     # Exact built-ins only: namespace keys and subclasses can have hooks.
+    missing = object()
     index = next(
         (v for k, v in ns.items() if type(k) is str and k == "scratch_index"),
-        None,
+        missing,
     )
+    index_status = "absent" if index is missing else "ignored"
     entries = []
     total = 0
     if type(index) is dict:
@@ -1200,10 +1202,11 @@ async def _handle_read_scratch_index(
             if len(entries) < 20:
                 entries.append((key[:120], value[:120]))
         else:
+            index_status = "ok"
             total = len(index)
     _send({
         "event": "done", "id": req["id"], "status": "ok",
-        "entries": entries, "total": total,
+        "entries": entries, "total": total, "index_status": index_status,
     })
 
 
