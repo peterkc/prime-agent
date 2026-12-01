@@ -39,3 +39,10 @@ await compact.run("keep the failing test names and the migration checklist")
   Check `await compact.status()` when unsure.
 - One request per turn is enough; calling `run` again before the turn ends
   only updates the instructions.
+- After a compaction the kernel notice shows a count of names, not the full
+  list. Record kernel data you rely on in one top-level dict named
+  `scratch_index` that maps each name to a one-line purpose (strings only),
+  for example `scratch_index["failures"] = "parsed failures from the last test
+  run"`. The notice lists up to 20 entries; run `dir()` for the full list.
+- Keep kernel data rebuildable from files or tools. Keep approvals, decisions
+  and shared state in Beads or files, never only in the kernel.

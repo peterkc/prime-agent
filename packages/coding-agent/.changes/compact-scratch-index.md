@@ -1,0 +1,1 @@
+- Added a compact skill rule to describe kernel working data in a `scratch_index` dict and to keep approvals and decisions in Beads or files.
