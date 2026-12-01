@@ -51,6 +51,7 @@ export function claudeChildEnv(maxTokens?: number, configDir?: string) {
 		CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
 		ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 		CLAUDE_CODE_MAX_RETRIES: "0",
+		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
 	};
 	for (const key of Object.keys(process.env))
 		if (

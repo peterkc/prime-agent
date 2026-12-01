@@ -372,6 +372,7 @@ const quietEnvironment = {
 	CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
 	ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 	CLAUDE_CODE_MAX_RETRIES: "0",
+	CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
 };
 it.each(["allowlist"])("restricts the child environment by %s", async () => {
 	for (const key of [
