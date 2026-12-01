@@ -1,0 +1,3 @@
+- Fixed Git package commands that could modify an enclosing or external checkout ([#91](https://github.com/peterkc/prime-agent/pull/91)).
+- Changed Git package install and update to reject refs that start with `-` ([#91](https://github.com/peterkc/prime-agent/pull/91)).
+- Changed Git package removal to leave a refused folder in place and still remove its settings entry ([#91](https://github.com/peterkc/prime-agent/pull/91)).

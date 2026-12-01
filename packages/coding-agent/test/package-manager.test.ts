@@ -1,12 +1,40 @@
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { DefaultPackageManager, type ProgressEvent, type ResolvedResource } from "../src/core/package-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import type { GitSource } from "../src/utils/git.ts";
+
+function runFixtureGit(cwd: string, args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function commitFixture(cwd: string, content: string): void {
+	writeFileSync(join(cwd, "tracked"), content);
+	runFixtureGit(cwd, ["add", "tracked"]);
+	runFixtureGit(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", content]);
+}
+
+function createFixtureRepo(cwd: string): void {
+	mkdirSync(cwd, { recursive: true });
+	runFixtureGit(cwd, ["init", "-b", "main"]);
+	commitFixture(cwd, "initial");
+}
 
 function normalizeForMatch(value: string): string {
 	return value.replace(/\\/g, "/");
@@ -27,6 +55,7 @@ class MockSpawnedProcess extends EventEmitter {
 }
 
 interface PackageManagerInternals {
+	installGit(source: GitSource, scope: "user" | "project"): Promise<void>;
 	runCommand(command: string, args: string[], options?: { cwd?: string }): Promise<void>;
 	getPackageManagerName(): string;
 	getGitDependencyInstallArgs(): string[];
@@ -1000,6 +1029,7 @@ Content`,
 
 			const managerWithInternals = packageManager as unknown as PackageManagerInternals;
 			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) => {
+				if (args[0] === "rev-parse" && args[1] === "--show-toplevel") return realpathSync(targetDir);
 				if (args[0] === "rev-parse" && args[1] === "HEAD") {
 					return "old-head";
 				}
@@ -1013,7 +1043,7 @@ Content`,
 			await packageManager.install(source);
 
 			expect(runCommandSpy).toHaveBeenCalledWith("git", ["fetch", "origin", "v2"], { cwd: targetDir });
-			expect(runCommandSpy).toHaveBeenCalledWith("git", ["reset", "--hard", "FETCH_HEAD^{commit}"], {
+			expect(runCommandSpy).toHaveBeenCalledWith("git", ["reset", "--hard", "FETCH_HEAD^{commit}", "--"], {
 				cwd: targetDir,
 			});
 			expect(runCommandSpy).toHaveBeenCalledWith("git", ["clean", "-fdx"], { cwd: targetDir });
@@ -1039,6 +1069,7 @@ Content`,
 				fetchArgs,
 			});
 			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) => {
+				if (args[0] === "rev-parse" && args[1] === "--show-toplevel") return realpathSync(targetDir);
 				if (args[0] === "rev-parse" && args[1] === "HEAD") {
 					return "old-head";
 				}
@@ -1052,7 +1083,7 @@ Content`,
 			await packageManager.install(source);
 
 			expect(runCommandSpy).toHaveBeenCalledWith("git", fetchArgs, { cwd: targetDir });
-			expect(runCommandSpy).toHaveBeenCalledWith("git", ["reset", "--hard", "origin/HEAD^{commit}"], {
+			expect(runCommandSpy).toHaveBeenCalledWith("git", ["reset", "--hard", "origin/HEAD^{commit}", "--"], {
 				cwd: targetDir,
 			});
 			expect(runCommandSpy).toHaveBeenCalledWith("git", ["clean", "-fdx"], { cwd: targetDir });
@@ -1157,6 +1188,7 @@ Content`,
 
 			vi.spyOn(packageManager as any, "runCommandCapture").mockImplementation(async (...callArgs: unknown[]) => {
 				const [_command, args] = callArgs as [string, string[]];
+				if (args[0] === "rev-parse" && args[1] === "--show-toplevel") return realpathSync(targetDir);
 				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "@{upstream}") {
 					return "origin/main";
 				}
@@ -1198,7 +1230,9 @@ Content`,
 				head: "current-head",
 				fetchArgs,
 			});
-			vi.spyOn(managerWithInternals, "runCommandCapture").mockResolvedValue("current-head");
+			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) =>
+				args[1] === "--show-toplevel" ? realpathSync(targetDir) : "current-head",
+			);
 			const runCommandSpy = vi.spyOn(managerWithInternals, "runCommand").mockResolvedValue(undefined);
 
 			await packageManager.update(source);
@@ -1231,9 +1265,10 @@ Content`,
 				head: "new-head",
 				fetchArgs,
 			});
-			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) =>
-				args[1] === "HEAD" ? "old-head" : "new-head",
-			);
+			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) => {
+				if (args[1] === "--show-toplevel") return realpathSync(targetDir);
+				return args[1] === "HEAD" ? "old-head" : "new-head";
+			});
 			const runCommandSpy = vi
 				.spyOn(managerWithInternals, "runCommand")
 				.mockImplementation(async (_command, args) => {
@@ -1269,6 +1304,7 @@ Content`,
 
 			vi.spyOn(packageManager as any, "runCommandCapture").mockImplementation(async (...callArgs: unknown[]) => {
 				const [_command, args] = callArgs as [string, string[]];
+				if (args[0] === "rev-parse" && args[1] === "--show-toplevel") return realpathSync(targetDir);
 				if (args[0] === "rev-parse" && args[1] === "--abbrev-ref" && args[2] === "@{upstream}") {
 					return "origin/main";
 				}
@@ -1572,6 +1608,251 @@ Content`,
 			if (process.platform !== "win32") {
 				expect(statSync(tempRoot).mode & 0o777).toBe(0o700);
 			}
+		});
+	});
+
+	describe("git checkout boundaries (#91)", () => {
+		it.each(["update", "install", "removeAndPersist", "checkForAvailableUpdates"] as const)(
+			"preserves a non-repository target during %s",
+			async (operation) => {
+				const remote = join(tempDir, "remote");
+				const enclosing = join(tempDir, "enclosing");
+				createFixtureRepo(remote);
+				runFixtureGit(tempDir, ["clone", remote, enclosing]);
+				agentDir = join(enclosing, "agent");
+				packageManager = new DefaultPackageManager({ cwd: enclosing, agentDir, settingsManager });
+				const source = "git:git@gitlab.com:group/subgroup";
+				const target = join(agentDir, "git", "gitlab.com", "group", "subgroup");
+				mkdirSync(target, { recursive: true });
+				const child = join(target, "repo");
+				runFixtureGit(tempDir, ["clone", remote, child]);
+				writeFileSync(join(child, "tracked"), "child edits");
+				writeFileSync(join(child, "untracked"), "child untracked");
+				writeFileSync(join(enclosing, "tracked"), "enclosing edits");
+				writeFileSync(join(enclosing, "untracked"), "enclosing untracked");
+				const healthySource = "git:git@gitlab.com:group/healthy";
+				const healthy = join(agentDir, "git", "gitlab.com", "group", "healthy");
+				runFixtureGit(tempDir, ["clone", remote, healthy]);
+				const beforeHead = runFixtureGit(enclosing, ["rev-parse", "HEAD"]);
+				const beforeStatus = runFixtureGit(enclosing, ["status", "--porcelain", "--untracked-files=all"]);
+				commitFixture(remote, "remote update");
+				settingsManager.setPackages(operation === "checkForAvailableUpdates" ? [source, healthySource] : [source]);
+				const manager = packageManager as unknown as PackageManagerInternals;
+				const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected write command"));
+				const capture = vi.spyOn(manager, "runCommandCapture");
+				const events: ProgressEvent[] = [];
+				packageManager.setProgressCallback((event) => events.push(event));
+
+				if (operation === "checkForAvailableUpdates") {
+					expect(await packageManager.checkForAvailableUpdates()).toEqual([
+						{ source: healthySource, displayName: "gitlab.com/group/healthy", type: "git", scope: "user" },
+					]);
+					expect(
+						capture.mock.calls.filter(([, args, options]) => args[0] === "ls-remote" && options?.cwd === target),
+					).toEqual([]);
+				} else if (operation === "removeAndPersist") {
+					expect(await packageManager.removeAndPersist(source)).toBe(true);
+					expect(settingsManager.getGlobalSettings().packages).toEqual([]);
+					expect(events).toContainEqual({
+						type: "progress",
+						action: "remove",
+						source,
+						message: expect.stringContaining(`Left folder in place: ${target}`),
+					});
+				} else {
+					await expect(packageManager[operation](source)).rejects.toThrow(`not a repository top level: ${target}`);
+				}
+
+				expect(command).not.toHaveBeenCalled();
+				expect(runFixtureGit(enclosing, ["rev-parse", "HEAD"])).toBe(beforeHead);
+				expect(runFixtureGit(enclosing, ["status", "--porcelain", "--untracked-files=all"])).toBe(beforeStatus);
+				expect(readFileSync(join(enclosing, "tracked"), "utf8")).toBe("enclosing edits");
+				expect(readFileSync(join(enclosing, "untracked"), "utf8")).toBe("enclosing untracked");
+				expect(readFileSync(join(child, "tracked"), "utf8")).toBe("child edits");
+				expect(readFileSync(join(child, "untracked"), "utf8")).toBe("child untracked");
+				expect(runFixtureGit(child, ["rev-parse", "HEAD"])).toBe(beforeHead);
+			},
+		);
+
+		it.each(["install", "update"] as const)(
+			"rejects a leading-hyphen ref for an existing checkout before git uses it during %s",
+			async (operation) => {
+				const source = "git:git@gitlab.com:group/repo@-invalid";
+				const targetDir = join(agentDir, "git", "gitlab.com", "group", "repo");
+				mkdirSync(targetDir, { recursive: true });
+				settingsManager.setPackages([source]);
+				const manager = packageManager as unknown as PackageManagerInternals;
+				const command = vi.spyOn(manager, "runCommand").mockResolvedValue(undefined);
+				const capture = vi
+					.spyOn(manager, "runCommandCapture")
+					.mockImplementation(async (_command, args) =>
+						args[1] === "--show-toplevel" ? realpathSync(targetDir) : "",
+					);
+
+				await expect(packageManager[operation](source)).rejects.toThrow(
+					/Git package ref must not start with '-': .*@-invalid$/,
+				);
+				expect(command).not.toHaveBeenCalled();
+				expect(capture.mock.calls.filter(([, args]) => args.some((arg) => arg.includes("-invalid")))).toEqual([]);
+			},
+		);
+
+		it("removes a settings entry with a leading-hyphen ref", async () => {
+			const source = "git:git@gitlab.com:group/repo@-invalid";
+			settingsManager.setPackages([source]);
+
+			expect(await packageManager.removeAndPersist(source)).toBe(true);
+
+			expect(settingsManager.getGlobalSettings().packages).toEqual([]);
+		});
+
+		it("cleans nothing outside the install root when removing a missing package through a host symlink", async () => {
+			const external = join(tempDir, "external");
+			const marker = join(external, "group", ".repo.pi-update-incomplete");
+			mkdirSync(dirname(marker), { recursive: true });
+			writeFileSync(marker, "");
+			const root = join(agentDir, "git");
+			mkdirSync(root, { recursive: true });
+			symlinkSync(external, join(root, "gitlab.com"), process.platform === "win32" ? "junction" : "dir");
+			const source = "git:git@gitlab.com:group/repo";
+			settingsManager.setPackages([source]);
+
+			expect(await packageManager.removeAndPersist(source)).toBe(true);
+
+			expect(settingsManager.getGlobalSettings().packages).toEqual([]);
+			expect(existsSync(marker)).toBe(true);
+		});
+
+		it("leaves an external checkout in place when removing through a host symlink", async () => {
+			const external = join(tempDir, "external");
+			const target = join(external, "group", "repo");
+			createFixtureRepo(target);
+			const root = join(agentDir, "git");
+			mkdirSync(root, { recursive: true });
+			symlinkSync(external, join(root, "gitlab.com"), process.platform === "win32" ? "junction" : "dir");
+			const source = "git:git@gitlab.com:group/repo";
+			settingsManager.setPackages([source]);
+			const events: ProgressEvent[] = [];
+			packageManager.setProgressCallback((event) => events.push(event));
+
+			expect(await packageManager.removeAndPersist(source)).toBe(true);
+
+			expect(settingsManager.getGlobalSettings().packages).toEqual([]);
+			expect(events).toContainEqual({
+				type: "progress",
+				action: "remove",
+				source,
+				message: expect.stringContaining(`Left folder in place: ${join(root, "gitlab.com", "group", "repo")}`),
+			});
+			expect(readFileSync(join(target, "tracked"), "utf8")).toBe("initial");
+			expect(runFixtureGit(target, ["status", "--porcelain"])).toBe("");
+		});
+
+		it("refuses updating an external checkout but removes only its symlink leaf", async () => {
+			const remote = join(tempDir, "remote");
+			const external = join(tempDir, "external");
+			createFixtureRepo(remote);
+			runFixtureGit(tempDir, ["clone", remote, external]);
+			const source = "git:git@gitlab.com:group/repo";
+			const target = join(agentDir, "git", "gitlab.com", "group", "repo");
+			mkdirSync(dirname(target), { recursive: true });
+			symlinkSync(external, target, process.platform === "win32" ? "junction" : "dir");
+			settingsManager.setPackages([source]);
+			commitFixture(remote, "remote update");
+			writeFileSync(join(external, "tracked"), "external edits");
+			writeFileSync(join(external, "untracked"), "external untracked");
+			const before = runFixtureGit(external, ["status", "--porcelain", "--untracked-files=all"]);
+			const beforeHead = runFixtureGit(external, ["rev-parse", "HEAD"]);
+			const manager = packageManager as unknown as PackageManagerInternals;
+			const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected write command"));
+			const capture = vi.spyOn(manager, "runCommandCapture");
+
+			await expect(packageManager.update(source)).rejects.toThrow(`outside package install root: ${target}`);
+			expect(command).not.toHaveBeenCalled();
+			expect(await packageManager.checkForAvailableUpdates()).toEqual([]);
+			expect(capture.mock.calls.filter(([, args]) => args[0] === "ls-remote")).toEqual([]);
+			expect(await packageManager.removeAndPersist(source)).toBe(true);
+
+			expect(existsSync(target)).toBe(false);
+			expect(existsSync(join(agentDir, "git", "gitlab.com"))).toBe(false);
+			expect(settingsManager.getGlobalSettings().packages).toEqual([]);
+			expect(readFileSync(join(external, "tracked"), "utf8")).toBe("external edits");
+			expect(readFileSync(join(external, "untracked"), "utf8")).toBe("external untracked");
+			expect(runFixtureGit(external, ["status", "--porcelain", "--untracked-files=all"])).toBe(before);
+			expect(runFixtureGit(external, ["rev-parse", "HEAD"])).toBe(beforeHead);
+		});
+
+		it("installs and updates a pinned branch whose name is also a tracked path", async () => {
+			const remote = join(tempDir, "remote");
+			createFixtureRepo(remote);
+			writeFileSync(join(remote, "release"), "tracked path");
+			writeFileSync(join(remote, "FETCH_HEAD^{commit}"), "reset target path");
+			runFixtureGit(remote, ["add", "release", "FETCH_HEAD^{commit}"]);
+			commitFixture(remote, "main");
+			runFixtureGit(remote, ["checkout", "-b", "release"]);
+			commitFixture(remote, "release branch");
+			runFixtureGit(remote, ["checkout", "main", "--"]);
+			const manager = packageManager as unknown as PackageManagerInternals;
+			const command = vi.spyOn(manager, "runCommand");
+			await manager.installGit(
+				{ type: "git", repo: remote, host: "gitlab.com", path: "group/repo", ref: "release", pinned: true },
+				"user",
+			);
+			const target = join(agentDir, "git", "gitlab.com", "group", "repo");
+			expect(runFixtureGit(target, ["branch", "--show-current"])).toBe("release");
+			expect(readFileSync(join(target, "tracked"), "utf8")).toBe("release branch");
+			runFixtureGit(remote, ["checkout", "release", "--"]);
+			commitFixture(remote, "release update");
+			const source = "git:git@gitlab.com:group/repo@release";
+			settingsManager.setPackages([source]);
+
+			await packageManager.update(source);
+
+			expect(runFixtureGit(target, ["branch", "--show-current"])).toBe("release");
+			expect(readFileSync(join(target, "tracked"), "utf8")).toBe("release update");
+			expect(readFileSync(join(target, "release"), "utf8")).toBe("tracked path");
+			expect(command.mock.calls.filter(([, args]) => args[0] === "checkout" || args[0] === "reset")).toEqual([
+				["git", ["checkout", "release", "--"], { cwd: target }],
+				["git", ["reset", "--hard", "FETCH_HEAD^{commit}", "--"], { cwd: target }],
+			]);
+		});
+
+		it.each(["user", "project"] as const)("updates and removes %s via an alias", async (scope) => {
+			const remote = join(tempDir, "remote");
+			createFixtureRepo(remote);
+			const root = scope === "project" ? join(tempDir, CONFIG_DIR_NAME, "git") : join(agentDir, "git");
+			const host = join(root, "actual-host");
+			mkdirSync(join(host, "group"), { recursive: true });
+			symlinkSync(host, join(root, "gitlab.com"), process.platform === "win32" ? "junction" : "dir");
+			const target = join(root, "gitlab.com", "group", "repo");
+			const manager = packageManager as unknown as PackageManagerInternals;
+			await manager.installGit(
+				{ type: "git", repo: remote, host: "gitlab.com", path: "group/repo", ref: "main", pinned: true },
+				scope,
+			);
+			const source = "git:git@gitlab.com:group/repo";
+			if (scope === "project") settingsManager.setProjectPackages([source]);
+			else settingsManager.setPackages([source]);
+			commitFixture(remote, "remote update");
+			writeFileSync(join(target, "tracked"), "local edits");
+			writeFileSync(join(target, "untracked"), "remove me");
+
+			expect(await packageManager.checkForAvailableUpdates()).toEqual([
+				{ source, displayName: "gitlab.com/group/repo", type: "git", scope },
+			]);
+			await packageManager.update(source);
+			expect(readFileSync(join(target, "tracked"), "utf8")).toBe("remote update");
+			expect(existsSync(join(target, "untracked"))).toBe(false);
+			expect(await packageManager.checkForAvailableUpdates()).toEqual([]);
+			writeFileSync(join(target, "untracked"), "preserve on no-op");
+			await packageManager.update(source);
+			expect(readFileSync(join(target, "untracked"), "utf8")).toBe("preserve on no-op");
+			expect(await packageManager.removeAndPersist(source, { local: scope === "project" })).toBe(true);
+			expect(existsSync(target)).toBe(false);
+			const settings =
+				scope === "project" ? settingsManager.getProjectSettings() : settingsManager.getGlobalSettings();
+			expect(settings.packages).toEqual([]);
+			await packageManager.remove(source);
 		});
 	});
 

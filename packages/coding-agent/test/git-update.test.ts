@@ -323,6 +323,9 @@ describe("DefaultPackageManager git update", () => {
 				}
 			};
 			managerWithInternals.runCommandCapture = async (_command, args) => {
+				if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+					return cachedDir;
+				}
 				if (args[0] === "rev-parse" && args[1] === "HEAD") {
 					return "local-head";
 				}

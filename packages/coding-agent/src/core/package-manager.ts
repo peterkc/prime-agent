@@ -4,12 +4,14 @@ import {
 	chmodSync,
 	existsSync,
 	globSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -1175,7 +1177,10 @@ export class DefaultPackageManager implements PackageManager {
 				return;
 			}
 			if (parsed.type === "git") {
-				await this.removeGit(parsed, scope);
+				const message = await this.removeGit(parsed, scope);
+				if (message) {
+					this.emitProgress({ type: "progress", action: "remove", source, message });
+				}
 				return;
 			}
 			if (parsed.type === "local") {
@@ -1442,7 +1447,7 @@ export class DefaultPackageManager implements PackageManager {
 				if (!existsSync(installedPath)) {
 					return undefined;
 				}
-				const hasUpdate = await this.gitHasAvailableUpdate(installedPath);
+				const hasUpdate = await this.gitHasAvailableUpdate(installedPath, entry.scope);
 				if (!hasUpdate) {
 					return undefined;
 				}
@@ -1771,12 +1776,13 @@ export class DefaultPackageManager implements PackageManager {
 		throw new Error("Unexpected response from npm view");
 	}
 
-	private async gitHasAvailableUpdate(installedPath: string): Promise<boolean> {
+	private async gitHasAvailableUpdate(installedPath: string, scope: InstalledSourceScope): Promise<boolean> {
 		if (isOfflineModeEnabled()) {
 			return false;
 		}
 
 		try {
+			await this.assertGitPackageTarget(installedPath, scope);
 			const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
 				cwd: installedPath,
 				timeoutMs: NETWORK_TIMEOUT_MS,
@@ -2101,9 +2107,17 @@ export class DefaultPackageManager implements PackageManager {
 		await this.runNpmCommand(args);
 	}
 
+	private assertGitRef(source: GitSource): void {
+		if (source.ref?.startsWith("-")) {
+			throw new Error(`Git package ref must not start with '-': ${source.repo}@${source.ref}`);
+		}
+	}
+
 	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
+		this.assertGitRef(source);
 		const targetDir = this.getGitInstallPath(source, scope);
-		if (existsSync(targetDir)) {
+		if (lstatSync(targetDir, { throwIfNoEntry: false })) {
+			await this.assertGitPackageTarget(targetDir, scope);
 			if (source.ref) {
 				await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
 				return;
@@ -2122,7 +2136,7 @@ export class DefaultPackageManager implements PackageManager {
 		try {
 			await this.runCommand("git", ["clone", source.repo, targetDir]);
 			if (source.ref) {
-				await this.runCommand("git", ["checkout", source.ref], { cwd: targetDir });
+				await this.runCommand("git", ["checkout", source.ref, "--"], { cwd: targetDir });
 			}
 			const packageJsonPath = join(targetDir, "package.json");
 			if (existsSync(packageJsonPath)) {
@@ -2136,12 +2150,14 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
+		this.assertGitRef(source);
 		const targetDir = this.getGitInstallPath(source, scope);
 		if (!existsSync(targetDir)) {
 			await this.installGit(source, scope);
 			return;
 		}
 
+		await this.assertGitPackageTarget(targetDir, scope);
 		if (source.ref) {
 			await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
 			return;
@@ -2237,7 +2253,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 
 		writeFileSync(markerPath, "", "utf-8");
-		await this.runCommand("git", ["reset", "--hard", commitRef], { cwd: targetDir });
+		await this.runCommand("git", ["reset", "--hard", commitRef, "--"], { cwd: targetDir });
 		await this.cleanAndInstallGitDependencies(targetDir, markerPath);
 	}
 
@@ -2265,9 +2281,55 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
-	private async removeGit(source: GitSource, scope: SourceScope): Promise<void> {
+	private assertGitPackagePath(targetDir: string, scope: SourceScope, realTarget: string): void {
+		const root = this.getGitInstallRoot(scope) ?? getExtensionTempFolder(this.agentDir);
+		if (!isPathInside(realpathSync.native(root), realTarget)) {
+			throw new Error(`Refusing to use path outside package install root: ${targetDir}`);
+		}
+	}
+
+	private async assertGitPackageTarget(targetDir: string, scope: SourceScope): Promise<void> {
+		const realTarget = realpathSync.native(targetDir);
+		this.assertGitPackagePath(targetDir, scope, realTarget);
+
+		const message = `Refusing to use git package path that is not a repository top level: ${targetDir}`;
+		let topLevel: string;
+		try {
+			topLevel = realpathSync.native(
+				await this.runCommandCapture("git", ["rev-parse", "--show-toplevel"], {
+					cwd: targetDir,
+					timeoutMs: NETWORK_TIMEOUT_MS,
+				}),
+			);
+		} catch (error) {
+			throw new Error(message, { cause: error });
+		}
+		if (topLevel !== realTarget) {
+			throw new Error(message);
+		}
+	}
+
+	private async removeGit(source: GitSource, scope: SourceScope): Promise<string | undefined> {
 		const targetDir = this.getGitInstallPath(source, scope);
-		rmSync(targetDir, { recursive: true, force: true });
+		const entry = lstatSync(targetDir, { throwIfNoEntry: false });
+		try {
+			if (entry && !entry.isSymbolicLink()) {
+				await this.assertGitPackageTarget(targetDir, scope);
+			} else {
+				// Validate the entry's location, not a link's destination. An ancestor could also be a link.
+				const location = join(realpathSync.native(dirname(targetDir)), basename(targetDir));
+				this.assertGitPackagePath(targetDir, scope, location);
+			}
+		} catch (error) {
+			if (!entry) return;
+			const reason = error instanceof Error ? error.message : String(error);
+			return `Left folder in place: ${targetDir}. ${reason}`;
+		}
+		if (entry?.isSymbolicLink()) {
+			unlinkSync(targetDir);
+		} else {
+			rmSync(targetDir, { recursive: true, force: true });
+		}
 		rmSync(this.getGitUpdateMarkerPath(targetDir), { force: true });
 		this.pruneEmptyGitParents(targetDir, this.getGitInstallRoot(scope));
 	}
