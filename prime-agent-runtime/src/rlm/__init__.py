@@ -533,7 +533,10 @@ class _ToolsNamespace:
         return result["tools"]
 
     async def call(self, name: str, args: dict[str, Any] | None = None) -> str:
-        """Call a tool and return its text, or raise RuntimeError on failure."""
+        """Call a tool and return only its text, raising RuntimeError on host failure.
+
+        Invalid JSON arguments raise TypeError or ValueError before sending.
+        """
         payload = {"name": name, "args": {} if args is None else args}
         result = await host_request("tool.call", payload)
         return result["text"]

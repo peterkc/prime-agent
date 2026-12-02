@@ -268,7 +268,7 @@ import json
 import rlm as module
 print(json.dumps(await rlm.tools.list()))
 print(json.dumps([await rlm.tools.call("echo", {"value": "direct"}), await module.tools.echo(value="attribute"), await rlm.tools["my-tool"](value="item")]))
-for name, args in [("excluded", {"value": "x"}), ("inactive", {}), ("unknown", {}), ("ipython", {}), ("codemode", {}), ("echo", {}), ("blocked", {"value": "x"}), ("fail", {"value": "x"})]:
+for name, args in [("excluded", {"value": "x"}), ("inactive", {}), ("unknown", {}), ("ipython", {}), ("codemode", {}), ("echo", {}), ("", {}), ("echo", [1]), ("blocked", {"value": "x"}), ("fail", {"value": "x"})]:
     try:
         print("UNEXPECTED SUCCESS", await rlm.tools.call(name, args))
     except RuntimeError as e:
@@ -288,10 +288,25 @@ for name, args in [("excluded", {"value": "x"}), ("inactive", {}), ("unknown", {
 		expect(lines.slice(2).join("\n")).not.toContain("UNEXPECTED SUCCESS");
 		for (const name of ["excluded", "inactive", "unknown", "ipython", "codemode"])
 			expect(lines.slice(2).join("\n")).toContain(`${name} Tool "${name}"`);
+		expect(text(result)).toContain("Tool name must be a non-empty string");
+		expect(text(result)).toContain("echo Tool arguments must be an object");
 		expect(text(result)).toContain("echo Validation");
 		expect(text(result)).toContain("blocked permission denied");
 		expect(text(result)).toContain("fail tool exploded");
 		expect(executed).toEqual(["echo", "echo", "my-tool", "fail"]);
+		await ipython.execute("spawn-detached", {
+			code: `
+import asyncio
+release = asyncio.Event()
+async def detached_call():
+    await release.wait()
+    return await rlm.tools.echo(value="must not run")
+detached = asyncio.create_task(detached_call())
+`,
+		});
+		const stale = await ipython.execute("wait-detached", { code: "release.set()\nawait detached" });
+		expect(stale.isError).toBe(true);
+		expect(text(stale)).toContain("require their originating cell to be active");
 		vi.spyOn(settings, "getCodemodeExcludeTools").mockReturnValue(["echo"]);
 		const changed = await ipython.execute("python-next", {
 			code: `await rlm.tools.call("echo", {"value":"now excluded"})`,
@@ -383,6 +398,73 @@ for name, args in [("mcp_list_tools_faux", {}), ("mcp_call_faux", {"tool": "x", 
 		} finally {
 			controller.abort();
 		}
+	});
+
+	it.each([false, true])("Python serializes sequential calls (abort=%s)", async (abort) => {
+		const queued = deferred<void>();
+		const release = deferred<void>();
+		const executed: string[] = [];
+		const { session } = await makeSession((pi) => {
+			pi.registerTool(
+				stub(
+					"serial",
+					async (_id, args) => {
+						executed.push(args.value);
+						if (args.value === "first") await release.promise;
+						return reply(args.value);
+					},
+					true,
+				),
+			);
+			pi.registerTool(
+				stub("marker", async () => {
+					queued.resolve();
+					return reply("marker");
+				}),
+			);
+		});
+		session.setActiveToolsByName(["ipython", "serial", "marker"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const controller = new AbortController();
+		const pending = ipython.execute(
+			"serial",
+			{
+				code: `
+import asyncio
+print(await asyncio.gather(rlm.tools.serial(value="first"),
+                           rlm.tools.serial(value="second"),
+                           rlm.tools.marker(value="after")))
+`,
+			},
+			controller.signal,
+		);
+		try {
+			await queued.promise; // The later parallel request was admitted past both sequential requests.
+			expect(executed).toEqual(["first"]);
+			if (abort) controller.abort();
+			release.resolve();
+			const result = await pending;
+			expect(result.isError).toBe(abort);
+			if (!abort) expect(text(result)).toContain("['first', 'second', 'marker']");
+			expect(executed).toEqual(abort ? ["first"] : ["first", "second"]);
+		} finally {
+			controller.abort();
+			release.resolve();
+			await pending;
+		}
+	});
+
+	it("Python forwards a terminating nested result to the ipython result", async () => {
+		const { session } = await makeSession((pi) => {
+			pi.registerTool(stub("defer", async () => ({ ...reply("deferred"), terminate: true })));
+		});
+		session.setActiveToolsByName(["ipython", "defer"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const deferredResult = await ipython.execute("defer", { code: 'print(await rlm.tools.defer(value="x"))' });
+		expect(text(deferredResult).trim()).toBe("deferred");
+		expect(deferredResult.terminate).toBe(true);
+		const next = await ipython.execute("next", { code: 'print("next cell")' });
+		expect(next.terminate).toBeUndefined();
 	});
 
 	it("TM-24 masks nested returns before a codemode script can inspect them", async () => {

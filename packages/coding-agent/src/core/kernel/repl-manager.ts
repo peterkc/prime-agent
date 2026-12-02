@@ -124,6 +124,8 @@ interface ActiveExecution {
 	started: number;
 	maxChars: number;
 	opts: ExecuteOptions;
+	toolCalls: AbortController;
+	terminate?: true;
 	stdout: string;
 	stderr: string;
 	stdoutTruncated: boolean;
@@ -889,7 +891,7 @@ export class ReplKernelManager {
 			return;
 		}
 		if (type === "host_request") {
-			if (typeof event.id === "string") this.startHostRequest(event.id, event.data);
+			if (typeof event.id === "string") this.startHostRequest(event.id, event.data, event.cellId);
 			return;
 		}
 
@@ -1089,6 +1091,7 @@ export class ReplKernelManager {
 			started,
 			maxChars,
 			opts,
+			toolCalls: new AbortController(),
 			stdout: "",
 			stderr: "",
 			stdoutTruncated: false,
@@ -1122,6 +1125,7 @@ export class ReplKernelManager {
 			this.resolveExecution(execution, { clearActive: false });
 		};
 		const onAbort = () => {
+			execution.toolCalls.abort();
 			void this.interrupt().catch(() => undefined);
 			clearAbortTimer();
 			abortTimer = globalThis.setTimeout(forceAbort, KERNEL_ABORT_GRACE_MS);
@@ -1149,6 +1153,7 @@ export class ReplKernelManager {
 			} catch (error) {
 				if (this.activeExecution === execution) {
 					this.activeExecution = undefined;
+					execution.toolCalls.abort();
 				}
 				throw error instanceof Error ? error : new Error(String(error));
 			}
@@ -1193,6 +1198,7 @@ export class ReplKernelManager {
 	}
 
 	private resolveExecution(execution: ActiveExecution, options: { clearActive: boolean }): void {
+		execution.toolCalls.abort();
 		const didClearActive = options.clearActive && this.activeExecution === execution;
 		if (options.clearActive && this.activeExecution === execution) {
 			this.activeExecution = undefined;
@@ -1233,6 +1239,7 @@ export class ReplKernelManager {
 				status,
 				durationMs: Date.now() - execution.started,
 				doneFields: execution.doneFields,
+				...(execution.terminate ? { terminate: true } : {}),
 			});
 		}
 		if (didClearActive) {
@@ -1275,6 +1282,7 @@ export class ReplKernelManager {
 			return;
 		}
 		this.activeExecution = undefined;
+		execution.toolCalls.abort();
 		execution.reject(error);
 		this.notifyActiveExecutionIdle();
 	}
@@ -1337,7 +1345,7 @@ export class ReplKernelManager {
 		}
 	}
 
-	private startHostRequest(requestId: string, data: unknown): void {
+	private startHostRequest(requestId: string, data: unknown, cellId: unknown): void {
 		if (this.handledHostRequestIds.has(requestId)) {
 			return;
 		}
@@ -1348,9 +1356,11 @@ export class ReplKernelManager {
 			this.handledHostRequestIds.delete(oldest);
 		}
 
+		const generation = this.startGeneration;
 		const task = (async () => {
 			try {
-				const result = await this.handleHostRequest(data);
+				const result = await this.handleHostRequest(data, cellId);
+				if (this.startStale(generation)) return;
 				try {
 					await this.writeLine({ type: "host_reply", id: requestId, data: { status: "ok", result } });
 				} catch (replyError) {
@@ -1359,6 +1369,7 @@ export class ReplKernelManager {
 					);
 				}
 			} catch (error) {
+				if (this.startStale(generation)) return;
 				this.appendKernelDiagnostic(`host request failed for ${requestId}: ${errorMessage(error)}`);
 				try {
 					await this.writeLine({
@@ -1379,7 +1390,7 @@ export class ReplKernelManager {
 		});
 	}
 
-	private async handleHostRequest(data: unknown): Promise<Record<string, unknown>> {
+	private async handleHostRequest(data: unknown, cellId: unknown): Promise<Record<string, unknown>> {
 		if (!isRecord(data)) {
 			throw new Error("host request payload must be an object");
 		}
@@ -1395,7 +1406,17 @@ export class ReplKernelManager {
 		// the in-flight execution; detached spawns (asyncio.create_task) fire after
 		// the scheduling cell goes idle, so fall back to that last cell's source.
 		const cellSourceCode = capCellSourceCode(this.activeExecution?.code ?? this.lastCellCode);
-		return handler({ ...data, cellSourceCode }, this.activeExecution?.opts.signal);
+		const active = this.activeExecution;
+		const cell =
+			active && active.requestId === cellId && !active.opts.internal && !this.teardownInFlight
+				? {
+						signal: active.toolCalls.signal,
+						terminate: () => {
+							if (!active.toolCalls.signal.aborted) active.terminate = true;
+						},
+					}
+				: undefined;
+		return handler({ ...data, cellSourceCode }, cell);
 	}
 
 	private async interrupt(): Promise<void> {
@@ -1502,6 +1523,7 @@ export class ReplKernelManager {
 	}
 
 	private async performShutdown(opts: KernelShutdownOptions): Promise<boolean> {
+		this.activeExecution?.toolCalls.abort();
 		if (this.state === "shutdown") {
 			liveKernels.delete(this);
 			if (this.gracefulShutdownGeneration === this.startGeneration) return false;
@@ -1585,6 +1607,7 @@ export class ReplKernelManager {
 		this.executionQueue = new Promise<void>((r) => {
 			resolveNext = r;
 		});
+		this.activeExecution?.toolCalls.abort();
 		await prev;
 
 		try {

@@ -143,8 +143,10 @@ strings; the dict is forwarded verbatim as the event's `data`.
 ## Host bridge
 
 `await rlm.repl.host_request(data)` ships a `host_request` event with a
-runtime-minted id and awaits the matching `host_reply`, returning its `data`
-dict verbatim. Replies are routed on the reader thread like `interrupt` —
+runtime-minted id and an optional `cellId`, then awaits the matching
+`host_reply` and returns its `data` dict verbatim. The runtime takes `cellId`
+from the initiating cell's context; tasks retain that id after a cell ends.
+The host uses it to scope native tool calls to the originating cell. Replies are routed on the reader thread like `interrupt` —
 never through the request queue, since the awaiting cell is itself the
 in-flight execute. Replies for unknown ids, or for a request whose awaiting
 cell was cancelled, are dropped. `rlm.repl.is_active()` reports whether the

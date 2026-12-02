@@ -36,6 +36,27 @@ describe("kernel bootstrap runtime ready check", () => {
 		expect(result.stderr).toContain("AssertionError");
 	});
 
+	it.each(["list", "call"])("rejects a runtime missing the actual tools.%s method", (method) => {
+		const result = spawnSync(
+			python(),
+			[
+				"-c",
+				[
+					"import os, rlm",
+					`delattr(type(rlm.tools), ${JSON.stringify(method)})`,
+					'exec(os.environ["PRIME_AGENT_TEST_READY_CHECK"])',
+				].join("; "),
+			],
+			{
+				encoding: "utf8",
+				timeout: 30_000,
+				env: { ...process.env, PRIME_AGENT_TEST_READY_CHECK: RUNTIME_READY_CHECK },
+			},
+		);
+		expect(result.status).not.toBe(0);
+		expect(result.stderr).toContain("AssertionError");
+	});
+
 	it("rejects a runtime missing any MCP discovery method", () => {
 		for (const method of ["list_plugins", "search_plugins", "list_connections", "search_tools", "describe_tool"]) {
 			// Simulate an old runtime: delete one discovery method from the

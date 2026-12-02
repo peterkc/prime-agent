@@ -26,10 +26,11 @@ export class KernelBusyAfterInterruptError extends Error {
 /**
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
+ * Cell context is only available while the originating user cell is active.
  */
 export type HostRequestHandler = (
 	payload: Record<string, unknown>,
-	signal?: AbortSignal,
+	cell?: { readonly signal: AbortSignal; readonly terminate: () => void },
 ) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */
@@ -148,6 +149,7 @@ export interface ExecuteResult {
 	sentAgentMessages?: KernelSentAgentMessage[];
 	/** Output that arrived without this cell's id (user threads, other cells' leftovers, raw fd writes). */
 	backgroundOutput?: string;
+	terminate?: true;
 	status: "ok" | "error" | "aborted";
 	error?: { ename: string; evalue: string; traceback: string[] };
 	durationMs: number;

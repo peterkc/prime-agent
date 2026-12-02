@@ -258,7 +258,7 @@ export interface Settings {
 	quietStartup?: boolean;
 	codemode?: boolean;
 	codemodeOpenAPI?: readonly CodemodeOpenAPIEntry[];
-	codemodeExcludeTools?: string[]; // Tool names that codemode scripts cannot call, such as tools that need their own turn
+	codemodeExcludeTools?: string[]; // Tool names excluded from codemode and rlm.tools, even when codemode is off
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
 	mcpServers?: Record<string, McpServerConfig>; // User-declared MCP servers (name → config); built-ins are in the ai/mcp catalog

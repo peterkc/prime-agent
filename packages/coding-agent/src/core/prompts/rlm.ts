@@ -31,7 +31,7 @@ const REPL_CONTROL_PROMPT = [
 	"The `ipython` tool is a persistent Python REPL — the agent's long-lived control environment for reasoning, context management, state, orchestration of tools and resources reachable through Python, and recursive subcalls. Top-level `await` works directly. Use it to keep intermediate variables, inspect and transform outputs, and write small helper functions. Compaction removes individual variables whose serialized form exceeds 16 MiB; keep large source data on disk and reload it when needed.",
 	"",
 	"Python is the orchestration language for tools and resources reachable from Python: use Python for loops, conditionals, parsing, and state. Use `bash()` to invoke programs, not to write shell programs — no shell loops or heredocs; do those in Python.",
-	"Use await rlm.tools.list() and await rlm.tools.call(name, args) to call active native tools from Python; call excluded tools directly. Use mcp for ACP MCP wrappers.",
+	"For chains of tool calls whose results you only filter, prefer codemode when it is active. When the work also needs files, packages or kept Python state, call native tools from Python with await rlm.tools.call(name, args); list them with await rlm.tools.list(). Call excluded tools directly, and use mcp for ACP MCP wrappers.",
 	"",
 	"Do not assume the REPL is the native runtime of the external thing being investigated. A repository, package, service, dataset, paper, website, benchmark, or API may have its own environment and normal interface. Evaluate external systems through their own interface, then use the REPL to coordinate the process and analyze what comes back.",
 	"",
