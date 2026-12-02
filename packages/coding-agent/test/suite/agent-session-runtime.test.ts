@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +25,7 @@ import {
 } from "../../src/core/semantic-edges.js";
 import { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SessionManager } from "../../src/core/session-manager.js";
+import { readSessionHeaderLineSync } from "../../src/core/session-rotation-state.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import type {
@@ -456,6 +457,42 @@ describe("AgentSessionRuntime characterization", () => {
 		const retainedSession = { disposeAsync: disposeRetained } as unknown as AgentSession;
 		await runtime.deleteRlmSubagentRuntime("retained-child", retainedSession);
 		expect(disposeRetained).toHaveBeenCalledOnce();
+	});
+
+	it.each([false, true])("persists the runtime-created child header (inMemory=%s)", async (inMemory) => {
+		const { runtime, faux, tempDir } = await createRuntimeForTest(() => {}, { inMemory });
+		const parent = runtime.session;
+		expect(parent.rlmDepth).toBe(0);
+		expect(Boolean(parent.sessionFile)).toBe(!inMemory);
+		const sessionDir = join(tempDir, "depth-child");
+		const { session: child } = await runtime.createRlmSubagentRuntime({
+			parentSession: parent,
+			id: "depth-child",
+			prompt: "persist my tree position",
+			sessionName: "depth-worker",
+			sessionDir,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			serviceTier: null,
+			scopedModels: [],
+			activeToolNames: [],
+			customTools: [],
+			includeGoals: false,
+			includeCompactSkill: false,
+			rlmDepth: 1,
+			rlmMaxDepth: 2,
+			rlmParentNodeId: "depth-child",
+		});
+		if (!child.sessionFile) throw new Error("Missing persisted child session path");
+
+		const header = JSON.parse(readSessionHeaderLineSync(child.sessionFile) ?? "{}");
+		expect(header).toMatchObject({ id: child.sessionId, rlmDepth: 1 });
+		expect(header.parentSession).toBe(parent.sessionFile);
+		expect(child.rlmDepth).toBe(header.rlmDepth);
+		const sessionFiles = readdirSync(sessionDir).filter(
+			(name) => name.endsWith(".jsonl") && name !== SEMANTIC_EDGES_LEDGER_FILENAME,
+		);
+		expect(sessionFiles).toEqual([basename(child.sessionFile)]);
 	});
 
 	it("publishes in-process RLM sessions before create resolves and rejects cancelled startup", async () => {

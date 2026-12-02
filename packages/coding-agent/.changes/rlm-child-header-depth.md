@@ -1,0 +1,1 @@
+- Fixed RLM subagents of a parent without a session file recording depth 0 in their session header, so they were treated as top-level sessions.
