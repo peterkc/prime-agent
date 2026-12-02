@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import sys
 import types
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from .bash import BashHandle, BashResult, bash
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
@@ -525,7 +526,35 @@ class _HarnessProxy:
 _harness_state = _HarnessProxy()
 
 
+class _ToolsNamespace:
+    async def list(self) -> builtins.list[dict[str, Any]]:
+        """Return the active tools callable from this kernel."""
+        result = await host_request("tool.list")
+        return result["tools"]
+
+    async def call(self, name: str, args: dict[str, Any] | None = None) -> str:
+        """Call a tool and return its text, or raise RuntimeError on failure."""
+        payload = {"name": name, "args": {} if args is None else args}
+        result = await host_request("tool.call", payload)
+        return result["text"]
+
+    def __getitem__(self, name: str) -> Callable[..., Awaitable[str]]:
+        async def invoke(**args: Any) -> str:
+            return await self.call(name, args)
+
+        return invoke
+
+    def __getattr__(self, name: str) -> Callable[..., Awaitable[str]]:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self[name]
+
+
+tools = _ToolsNamespace()
+
+
 class _RLMNamespace:
+    tools = tools
     harness = _harness_state
     get_harness_state = staticmethod(get_harness_state)
 
@@ -611,6 +640,7 @@ __all__ = [
     "progress_note",
     "rlm",
     "spawn",
+    "tools",
 ]
 
 # Lazily re-export the generic MCP error type. Kept lazy so `import rlm` never

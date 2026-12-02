@@ -696,7 +696,7 @@ export function createIpythonToolDefinition(
 		promptGuidelines: [
 			"Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
 			"Orchestrate tools and resources reachable through Python in ipython.",
-			"Call typed tools that Python cannot reach directly.",
+			"Use await rlm.tools.list() and await rlm.tools.call(name, args) to call active native tools from Python; call excluded tools directly. Use mcp for ACP MCP wrappers.",
 			"Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel.",
 		],
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.

@@ -192,7 +192,7 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { HostRequestHandlers, KernelSentAgentMessage, ScratchIndex } from "./kernel/index.js";
+import { type HostRequestHandlers, isRecord, type KernelSentAgentMessage, type ScratchIndex } from "./kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -367,7 +367,7 @@ import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
-import { codemodeCallableTools } from "./tools/codemode.js";
+import { codemodeCallableTools, resultText } from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
 import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
@@ -11541,7 +11541,35 @@ export class AgentSession {
 	}
 
 	private _createKernelHostHandlers(): HostRequestHandlers {
+		const kernelToolNames = () => new Set(["ipython", "codemode", ...this._acpMcpTools.map((tool) => tool.name)]);
+		const callableTools = () => {
+			const excluded = kernelToolNames();
+			return codemodeCallableTools(this.agent.state.tools, this.settingsManager.getCodemodeExcludeTools()).filter(
+				(tool) => !excluded.has(tool.name),
+			);
+		};
 		const handlers: HostRequestHandlers = {
+			"tool.list": async () => ({
+				tools: callableTools().map(({ name, description, parameters }) => ({ name, description, parameters })),
+			}),
+			"tool.call": async (payload, signal) => {
+				const { name, args } = payload;
+				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
+				if (!isRecord(args)) throw new Error("Tool arguments must be an object");
+				if (kernelToolNames().has(name)) {
+					const hint = this._acpMcpTools.some((tool) => tool.name === name)
+						? "; use mcp.list_tools or mcp.call_tool in Python"
+						: "";
+					throw new Error(`Tool "${name}" cannot be called from Python${hint}`);
+				}
+				if (!callableTools().some((tool) => tool.name === name)) {
+					throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
+				}
+				const outcome = await this.runNestedToolCall(randomUUID(), name, args, signal);
+				const text = resultText(outcome.result);
+				if (outcome.isError) throw new Error(text || `Tool "${name}" failed`);
+				return { text };
+			},
 			"decision_api.decide": createDecisionApiHostHandler({
 				getReference: () => this.settingsManager.getDecisionApiSystemOneModel(),
 				modelRegistry: this._modelRegistry,

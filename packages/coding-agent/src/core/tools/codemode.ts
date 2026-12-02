@@ -96,7 +96,7 @@ function cut(text: string, length: number): string {
 	return text.length > length ? `${text.slice(0, length - 3)}...` : text;
 }
 
-function resultText(result: AgentToolResult<unknown>): string {
+export function resultText(result: AgentToolResult<unknown>): string {
 	return result.content
 		.filter((block): block is TextContent => block.type === "text")
 		.map((block) => block.text)

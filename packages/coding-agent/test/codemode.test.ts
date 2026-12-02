@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { ExtensionFactory } from "../src/core/extensions/types.js";
+import type { McpManager } from "../src/core/mcp/mcp-manager.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -133,7 +134,11 @@ describe("codemode", () => {
 		return result;
 	}
 
-	async function makeSession(factory?: ExtensionFactory, settings = SettingsManager.inMemory()) {
+	async function makeSession(
+		factory?: ExtensionFactory,
+		settings = SettingsManager.inMemory(),
+		mcpManager?: McpManager,
+	) {
 		const extensionsResult = await createTestExtensionsResult(factory ? [factory] : [], dir);
 		const resourceLoader = createTestResourceLoader({ extensionsResult });
 		const model = getCodingAgentFixtureModel("anthropic", "claude-sonnet-4-5");
@@ -153,6 +158,7 @@ describe("codemode", () => {
 			modelRegistry,
 			resourceLoader,
 			includeGoals: false,
+			mcpManager,
 		});
 		sessions.push(session);
 		return { session, resourceLoader, settingsManager: settings, modelRegistry, authStorage, model };
@@ -226,6 +232,157 @@ describe("codemode", () => {
 		for (const call of calls) expect(call.durationMs).toBeGreaterThanOrEqual(0);
 		expect(session.agent.state.messages).toEqual(before);
 		expect(session.sessionManager.getEntries().filter((entry) => entry.type === "message")).toEqual([]);
+	});
+
+	it("Python calls native tools through validation and hooks and discovers the current callable set", async () => {
+		const executed: string[] = [];
+		const settings = SettingsManager.inMemory({ codemodeExcludeTools: ["excluded"] });
+		const { session } = await makeSession((pi) => {
+			for (const name of ["echo", "my-tool", "excluded", "inactive", "fail", "blocked"])
+				pi.registerTool(
+					stub(name, async (_id, args) => {
+						executed.push(name);
+						if (name === "fail") throw new Error("tool exploded");
+						return reply(args.value);
+					}),
+				);
+			pi.on("tool_call", (event) =>
+				event.toolName === "blocked" ? { block: true, reason: "permission denied" } : undefined,
+			);
+			pi.on("tool_result", (event) =>
+				event.toolName === "echo"
+					? {
+							content: [
+								{ type: "text", text: "hook" },
+								{ type: "text", text: "changed" },
+							],
+						}
+					: undefined,
+			);
+		}, settings);
+		session.setActiveToolsByName(["ipython", "codemode", "echo", "my-tool", "excluded", "fail", "blocked"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const result = await ipython.execute("python", {
+			code: `
+import json
+import rlm as module
+print(json.dumps(await rlm.tools.list()))
+print(json.dumps([await rlm.tools.call("echo", {"value": "direct"}), await module.tools.echo(value="attribute"), await rlm.tools["my-tool"](value="item")]))
+for name, args in [("excluded", {"value": "x"}), ("inactive", {}), ("unknown", {}), ("ipython", {}), ("codemode", {}), ("echo", {}), ("blocked", {"value": "x"}), ("fail", {"value": "x"})]:
+    try:
+        print("UNEXPECTED SUCCESS", await rlm.tools.call(name, args))
+    except RuntimeError as e:
+        print(name, str(e))
+`,
+		});
+		expect(result.isError, text(result)).toBe(false);
+		const lines = text(result).split("\n");
+		expect(JSON.parse(lines[0])).toEqual(
+			["echo", "my-tool", "fail", "blocked"].map((name) => ({
+				name,
+				description: `Stub ${name}`,
+				parameters: stubSchema,
+			})),
+		);
+		expect(JSON.parse(lines[1])).toEqual(["hook\nchanged", "hook\nchanged", "item"]);
+		expect(lines.slice(2).join("\n")).not.toContain("UNEXPECTED SUCCESS");
+		for (const name of ["excluded", "inactive", "unknown", "ipython", "codemode"])
+			expect(lines.slice(2).join("\n")).toContain(`${name} Tool "${name}"`);
+		expect(text(result)).toContain("echo Validation");
+		expect(text(result)).toContain("blocked permission denied");
+		expect(text(result)).toContain("fail tool exploded");
+		expect(executed).toEqual(["echo", "echo", "my-tool", "fail"]);
+		vi.spyOn(settings, "getCodemodeExcludeTools").mockReturnValue(["echo"]);
+		const changed = await ipython.execute("python-next", {
+			code: `await rlm.tools.call("echo", {"value":"now excluded"})`,
+		});
+		expect(changed.isError).toBe(true);
+		expect(text(changed)).toContain('Tool "echo" is excluded');
+		expect(executed).toEqual(["echo", "echo", "my-tool", "fail"]);
+	});
+
+	it("Python refuses both ACP MCP wrapper tools without executing either", async () => {
+		const mcpManager = {
+			getAcpServers: () => [{ name: "faux", type: "http", url: "https://faux.invalid", headers: {} }],
+			getEnabledPersistentGenericServers: () => [],
+			hostHandlers: () => ({}),
+		} as unknown as McpManager;
+		const { session } = await makeSession(undefined, SettingsManager.inMemory(), mcpManager);
+		const names = ["mcp_list_tools_faux", "mcp_call_faux"];
+		session.setActiveToolsByName(["ipython", ...names]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const executions = names.map((name) =>
+			vi
+				.spyOn(session.agent.state.tools.find((tool) => tool.name === name)!, "execute")
+				.mockResolvedValue(reply("bad")),
+		);
+		const result = await ipython.execute("python", {
+			code: `
+print(await rlm.tools.list())
+for name, args in [("mcp_list_tools_faux", {}), ("mcp_call_faux", {"tool": "x", "arguments": {}})]:
+    try:
+        print("UNEXPECTED SUCCESS", await rlm.tools.call(name, args))
+    except RuntimeError as e:
+        print(str(e))
+`,
+		});
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result).split("\n").slice(0, 3)).toEqual([
+			"[]",
+			...names.map(
+				(name) => `Tool "${name}" cannot be called from Python; use mcp.list_tools or mcp.call_tool in Python`,
+			),
+		]);
+		for (const execution of executions) expect(execution).not.toHaveBeenCalled();
+	});
+
+	it("Python gathers independent native calls and a user stop aborts a running tool", async () => {
+		const started = deferred<void>();
+		const aborted = deferred<void>();
+		const both = deferred<void>();
+		let active = 0;
+		const { session } = await makeSession((pi) => {
+			pi.registerTool(
+				stub("echo", async (_id, args) => {
+					if (++active === 2) both.resolve();
+					await both.promise;
+					return reply(args.value);
+				}),
+			);
+			pi.registerTool(
+				stub("block", async (_id, _args, signal) => {
+					await new Promise<void>((resolve) => {
+						signal?.addEventListener(
+							"abort",
+							() => {
+								aborted.resolve();
+								resolve();
+							},
+							{ once: true },
+						);
+						started.resolve();
+					});
+					return reply("aborted");
+				}),
+			);
+		});
+		session.setActiveToolsByName(["ipython", "echo", "block"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const gathered = await ipython.execute("python", {
+			code: `import asyncio\nprint(await asyncio.gather(rlm.tools.echo(value="a"), rlm.tools.echo(value="b")))`,
+		});
+		expect(gathered.isError, text(gathered)).toBe(false);
+		expect(text(gathered)).toContain("['a', 'b']");
+		const controller = new AbortController();
+		try {
+			const pending = ipython.execute("abort", { code: `await rlm.tools.block(value="wait")` }, controller.signal);
+			await started.promise;
+			controller.abort();
+			await aborted.promise;
+			expect((await pending).isError).toBe(true);
+		} finally {
+			controller.abort();
+		}
 	});
 
 	it("TM-24 masks nested returns before a codemode script can inspect them", async () => {

@@ -1395,7 +1395,7 @@ export class ReplKernelManager {
 		// the in-flight execution; detached spawns (asyncio.create_task) fire after
 		// the scheduling cell goes idle, so fall back to that last cell's source.
 		const cellSourceCode = capCellSourceCode(this.activeExecution?.code ?? this.lastCellCode);
-		return handler({ ...data, cellSourceCode });
+		return handler({ ...data, cellSourceCode }, this.activeExecution?.opts.signal);
 	}
 
 	private async interrupt(): Promise<void> {

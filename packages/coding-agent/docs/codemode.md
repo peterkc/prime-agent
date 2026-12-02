@@ -29,6 +29,14 @@ An explicit CLI `--tools` or SDK tool list decides alone. For example, `--tools 
 Use `Promise.allSettled` for independent calls. Sequential tools, including `ipython`, share one queue per script.
 Python skills and MCP servers remain available through `ipython`, not as direct script tools.
 
+Python cells can also list and call active native tools: `await rlm.tools.list()`
+returns names, descriptions and parameter schemas; `await rlm.tools.call(name, args)`
+returns text or raises `RuntimeError`. Use `await rlm.tools.echo(value="hi")` or
+`await rlm.tools["my-tool"](value="hi")` for keyword arguments. The same
+`codemodeExcludeTools` setting applies. `ipython`, `codemode`, and ACP MCP wrappers
+are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
+MCP from Python. Configured OpenAPI tools remain codemode-only.
+
 ## Exact model-visible definition
 
 Name: `codemode`. Schema:
@@ -91,7 +99,7 @@ Ipython:
 [
   "Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
   "Orchestrate tools and resources reachable through Python in ipython.",
-  "Call typed tools that Python cannot reach directly.",
+  "Use await rlm.tools.list() and await rlm.tools.call(name, args) to call active native tools from Python; call excluded tools directly. Use mcp for ACP MCP wrappers.",
   "Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel."
 ]
 ```
