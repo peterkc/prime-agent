@@ -53,6 +53,26 @@ describe("isContextOverflow", () => {
 		expect(isContextOverflow(createErrorMessage(errorMessage), 262144)).toBe(false);
 	});
 
+	it.each([
+		[{ kind: "auth" }, "context_length_exceeded", false],
+		[{ kind: "permission" }, "context_length_exceeded", false],
+		[{ kind: "rate_limit" }, "context_length_exceeded", false],
+		[{ kind: "overloaded" }, "context_length_exceeded", false],
+		[{ kind: "refusal" }, "context_length_exceeded", false],
+		[{ kind: "safety" }, "context_length_exceeded", false],
+		[{ kind: "invalid_request" }, "prompt is too long: 213462 tokens > 200000 maximum", true],
+		[{ kind: "server_error" }, "context_length_exceeded", true],
+		[{ kind: "malformed_response" }, "context_length_exceeded", true],
+		[{ kind: "unknown", status: 413 }, '413 {"error":{"type":"request_too_large"}}', true],
+		[undefined, "context_length_exceeded", true],
+	] as const)("classifies overflow for failure %j with %s as %s", (failure, errorMessage, expected) => {
+		const message = createErrorMessage(errorMessage);
+		if (failure) {
+			message.diagnostics = [{ type: "provider_stream_failure", timestamp: message.timestamp, details: failure }];
+		}
+		expect(isContextOverflow(message)).toBe(expected);
+	});
+
 	it.each(["stop", "aborted"] as const)("ignores context error text with stopReason=%s", (stopReason) => {
 		expect(isContextOverflow({ ...createErrorMessage(litellmError), stopReason }, 262144)).toBe(false);
 	});
@@ -106,6 +126,11 @@ describe("isContextOverflow", () => {
 			timestamp: Date.now(),
 		};
 	}
+
+	it("detects silent overflow after a normal stop", () => {
+		const message = createLengthStopMessage(99, 2, 1);
+		expect(isContextOverflow({ ...message, stopReason: "stop" }, 100)).toBe(true);
+	});
 
 	it("detects Xiaomi-style overflow (length stop with zero output and filled context)", () => {
 		const message = createLengthStopMessage(58, 1048512, 0);

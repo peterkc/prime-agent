@@ -1,4 +1,5 @@
 import type { AssistantMessage } from "../types.js";
+import { getStreamFailureKind } from "./stream-failure.js";
 
 /**
  * Regex patterns to detect context overflow errors from different providers.
@@ -52,6 +53,15 @@ const OVERFLOW_PATTERNS = [
 	/token limit exceeded/i, // Generic fallback
 	/^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i, // Cerebras: 400/413 with no body
 ];
+
+const NON_OVERFLOW_FAILURE_KINDS = new Set<string>([
+	"auth",
+	"permission",
+	"rate_limit",
+	"overloaded",
+	"refusal",
+	"safety",
+]);
 
 /**
  * Patterns that indicate non-overflow errors (e.g. rate limiting, server errors).
@@ -119,6 +129,9 @@ const NON_OVERFLOW_PATTERNS = [
  */
 export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
 	if (message.stopReason === "error" && message.errorMessage) {
+		const kind = getStreamFailureKind(message);
+		if (kind !== undefined && NON_OVERFLOW_FAILURE_KINDS.has(kind)) return false;
+
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
 		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!));
 		if (!isNonOverflow && OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!))) {

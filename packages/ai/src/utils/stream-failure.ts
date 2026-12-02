@@ -236,6 +236,12 @@ export function formatStreamFailureMessage(error: unknown): string {
 
 const log = getLogger("ai.provider");
 
+export function getStreamFailureKind(message: AssistantMessage): string | undefined {
+	const failure = message.diagnostics?.find((diagnostic) => diagnostic.type === "provider_stream_failure");
+	const kind = failure?.details?.kind;
+	return typeof kind === "string" ? kind : undefined;
+}
+
 /**
  * Record a terminal stream failure on the message (structured diagnostic that
  * persists to session JSONL) and emit one structured log line. Call from the

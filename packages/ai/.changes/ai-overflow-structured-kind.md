@@ -1,0 +1,1 @@
+- Fixed context compaction being triggered by overflow text in provider errors with an unrelated failure kind.
