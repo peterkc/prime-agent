@@ -115,6 +115,7 @@ function capCellSourceCode(code: string | undefined): string | undefined {
 /** ExecuteResult plus the raw fields of the request's `done` event (state ops). */
 interface InternalExecuteResult extends ExecuteResult {
 	doneFields?: Record<string, unknown>;
+	snapshotWriteSkipped?: true;
 }
 
 type RestoreAttempt = { kind: "restored"; result: RestoreResult } | { kind: "rejected" | "unconfirmed" };
@@ -1078,6 +1079,16 @@ export class ReplKernelManager {
 		if (this.activeExecution) {
 			throw new Error("Kernel already has an active execution");
 		}
+		// Repair can block writes while a snapshot waits on the queue or re-bootstrap.
+		if (requestFields.type === "snapshot" && !this.canWriteSnapshot()) {
+			return {
+				stdout: "",
+				stderr: "",
+				status: "aborted",
+				durationMs: Date.now() - started,
+				snapshotWriteSkipped: true,
+			};
+		}
 
 		const result = createDeferred<InternalExecuteResult>();
 		const execution: ActiveExecution = {
@@ -1630,6 +1641,16 @@ export class ReplKernelManager {
 		return this.captureSnapshot({ executionTimeoutMs: SNAPSHOT_EXECUTION_TIMEOUT_MS, pruneOversized: true });
 	}
 
+	private canWriteSnapshot(): boolean {
+		const cfg = this.options.snapshot;
+		if (!cfg || this.pendingRestore) return false;
+		if (this.snapshotWriteBlocked) {
+			if (lstatSync(cfg.path, { throwIfNoEntry: false })) return false;
+			this.snapshotWriteBlocked = false;
+		}
+		return true;
+	}
+
 	private async captureSnapshot(
 		options: { executionTimeoutMs?: number; pruneOversized?: boolean; final?: boolean } = {},
 	): Promise<SnapshotResult | null> {
@@ -1640,10 +1661,7 @@ export class ReplKernelManager {
 			return null;
 		}
 		try {
-			if (this.snapshotWriteBlocked) {
-				if (lstatSync(cfg.path, { throwIfNoEntry: false })) return null;
-				this.snapshotWriteBlocked = false;
-			}
+			if (!this.canWriteSnapshot()) return null;
 			const r = await this.enqueueRequest(
 				{
 					type: "snapshot",
@@ -1657,6 +1675,7 @@ export class ReplKernelManager {
 				{ internal: true },
 				options.executionTimeoutMs,
 			);
+			if (r.snapshotWriteSkipped) return null;
 			if (r.status !== "ok" || !r.doneFields) {
 				throw new Error(
 					`State snapshot ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,

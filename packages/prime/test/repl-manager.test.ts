@@ -1,4 +1,5 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +42,7 @@ it("pi-d9imw: keeps the previous snapshot after a failed retry and bootstrap-onl
 
 async function withSnapshotKernel(
 	verify: (manager: ReplKernelManager, path: string, manifestPath: string) => Promise<void>,
+	bootstrapCode?: string,
 ): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), "prime-repl-"));
 	const path = join(dir, "kernel-state.dill");
@@ -49,6 +51,7 @@ async function withSnapshotKernel(
 		python,
 		cwd: dir,
 		orphanJournalParent: dir,
+		bootstrapCode,
 		snapshot: { path, manifestPath, debounceMs: 60_000 },
 	});
 	try {
@@ -96,6 +99,76 @@ it.each(["timeout", "unsent"] as const)(
 			await manager.shutdown({ snapshot: true });
 			expect(readFileSync(path)).toEqual(saved);
 		});
+	},
+);
+
+it.each(["repair restore times out", "lazy reprovision cannot send restore"] as const)(
+	"pi-d9imw: a queued snapshot keeps the previous bytes when %s",
+	async (failure) => {
+		await withSnapshotKernel(async (manager, path) => {
+			const wire = manager as unknown as {
+				child: ChildProcess;
+				executionQueue: Promise<unknown>;
+				writeLine(request: Record<string, unknown>): Promise<void>;
+			};
+			const saved = Buffer.from("previous snapshot at protocol repair");
+			writeFileSync(path, saved);
+			const cellEntered = Promise.withResolvers<void>();
+			const cell = manager
+				.execute("import asyncio\nprint('ready')\nawait asyncio.Event().wait()", {
+					onStream: () => cellEntered.resolve(),
+				})
+				.catch((error: unknown) => error);
+			await cellEntered.promise;
+
+			const restoreEntered = Promise.withResolvers<void>();
+			const lazy = failure === "lazy reprovision cannot send restore";
+			const write = wire.writeLine;
+			const stub = vi.spyOn(wire, "writeLine").mockImplementation(function (this: typeof wire, request) {
+				if (request.type !== "restore") return write.call(this, request);
+				restoreEntered.resolve();
+				if (lazy) return Promise.reject(new Error("injected restore send failure"));
+				// Accept the write without a reply so the repair's deadline expires.
+				return Promise.resolve();
+			});
+			const start = vi.spyOn(manager, "start");
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				const cellSlot = wire.executionQueue;
+				const snapshot = manager.snapshotState();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(wire.executionQueue).not.toBe(cellSlot);
+				const repairStart = Promise.withResolvers<void>();
+				if (lazy) start.mockReturnValueOnce(repairStart.promise);
+				wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+				expect(await cell).toEqual(
+					expect.objectContaining({ message: expect.stringContaining("Kernel protocol error") }),
+				);
+				if (lazy) {
+					// Let the queued snapshot join the repair before its start fails.
+					await vi.advanceTimersByTimeAsync(0);
+					repairStart.reject(new Error("injected repair start failure"));
+				}
+				expect(await Promise.race([restoreEntered.promise.then(() => "restore"), snapshot])).toBe("restore");
+				if (!lazy) {
+					await vi.advanceTimersToNextTimerAsync(); // restore deadline
+					await vi.advanceTimersToNextTimerAsync(); // interrupt grace
+				}
+				const result = await snapshot;
+				expect(readFileSync(path)).toEqual(saved);
+				expect(result).toBeNull();
+			} finally {
+				start.mockRestore();
+				stub.mockRestore();
+				vi.useRealTimers();
+			}
+
+			expect((await manager.execute("repaired")).result).toBe("True");
+			const backup = `${path}.moved`;
+			renameSync(path, backup);
+			expect((await manager.snapshotState())?.saved).toEqual(["repaired"]);
+			expect(readFileSync(backup)).toEqual(saved);
+		}, "repaired = True");
 	},
 );
 
