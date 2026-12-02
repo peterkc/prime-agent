@@ -1,0 +1,3 @@
+- Changed the Prime runtime build to use pinned uv in Fork CI and a pinned Hatchling backend.
+- Changed the supported Python range to exclude Python 3.15 and later until dill supports snapshots on those versions.
+- Fixed the root test runner to stop with setup instructions when the Prime runtime is not ready.
