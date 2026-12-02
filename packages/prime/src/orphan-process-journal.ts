@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { win32 } from "node:path";
+import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, join, win32 } from "node:path";
 import { execFileSyncHidden, spawnSyncHidden } from "./utils/child-process.ts";
 
 export const ORPHAN_PROCESS_JOURNAL_ENV = "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL";
@@ -10,7 +10,7 @@ interface OrphanProcessRecord {
 	ownerPid: number;
 	/** Set on records written by a kernel (e.g. bash() children) so the host can reap per kernel. */
 	kernelPid?: number;
-	processStartId?: string;
+	processStartId?: unknown;
 	active: boolean;
 	recordedAt: string;
 }
@@ -20,6 +20,37 @@ export interface ActiveOrphanProcess {
 	kernelPid?: number;
 	/** Missing on identity-free records from old journals (kernels no longer write pid-only records). */
 	processStartId?: string;
+}
+
+function parseProcessRecord(line: string): OrphanProcessRecord | undefined {
+	try {
+		const record = JSON.parse(line) as Partial<OrphanProcessRecord> | null;
+		if (
+			record?.version === 1 &&
+			typeof record.pid === "number" &&
+			Number.isInteger(record.pid) &&
+			record.pid > 0 &&
+			record.pid <= 0x7fff_ffff &&
+			typeof record.ownerPid === "number" &&
+			Number.isInteger(record.ownerPid) &&
+			record.ownerPid > 0 &&
+			record.ownerPid <= 0x7fff_ffff &&
+			typeof record.active === "boolean" &&
+			typeof record.recordedAt === "string"
+		) {
+			return {
+				...record,
+				version: 1,
+				pid: record.pid,
+				ownerPid: record.ownerPid,
+				active: record.active,
+				recordedAt: record.recordedAt,
+			};
+		}
+	} catch {
+		// A crash can truncate the final append.
+	}
+	return undefined;
 }
 
 export function readActiveOrphanProcesses(path: string, ownerPid: number): ActiveOrphanProcess[] {
@@ -37,21 +68,8 @@ export function readActiveOrphanProcesses(path: string, ownerPid: number): Activ
 		if (!line) {
 			continue;
 		}
-		try {
-			const record = JSON.parse(line) as Partial<OrphanProcessRecord>;
-			if (
-				record.version === 1 &&
-				Number.isInteger(record.pid) &&
-				(record.pid ?? 0) > 0 &&
-				record.ownerPid === ownerPid &&
-				typeof record.active === "boolean" &&
-				typeof record.recordedAt === "string"
-			) {
-				latest.set(record.pid!, record as OrphanProcessRecord);
-			}
-		} catch {
-			// A crash can truncate only the final append.
-		}
+		const record = parseProcessRecord(line);
+		if (record?.ownerPid === ownerPid) latest.set(record.pid, record);
 	}
 	// Pid-only actives (no processStartId) still surface from old journals;
 	// reapers decide per-platform.
@@ -65,6 +83,78 @@ export function readActiveOrphanProcesses(path: string, ownerPid: number): Activ
 			...(Number.isInteger(record.kernelPid) ? { kernelPid: record.kernelPid } : {}),
 			...(typeof record.processStartId === "string" ? { processStartId: record.processStartId } : {}),
 		}));
+}
+
+function reapStaleJournal(dir: string): void {
+	try {
+		const path = join(dir, "processes.jsonl");
+		const folder = lstatSync(dir);
+		const file = lstatSync(path);
+		if (!folder.isDirectory() || !file.isFile()) return;
+		if (process.getuid) {
+			const uid = process.getuid();
+			if (folder.uid !== uid || file.uid !== uid || ((folder.mode | file.mode) & 0o022) !== 0) return;
+		}
+		let ownerPid: number | undefined;
+		const latest = new Map<number, OrphanProcessRecord>();
+		for (const line of readFileSync(path, "utf8").split("\n")) {
+			if (!line) continue;
+			const record = parseProcessRecord(line);
+			if (!record || (ownerPid !== undefined && record.ownerPid !== ownerPid)) return;
+			ownerPid = record.ownerPid;
+			latest.set(record.pid, record);
+		}
+		if (ownerPid === undefined || !isOwnerDead(ownerPid)) return;
+
+		// Prove the whole journal before signaling any group. A legacy PID-only entry is not proof.
+		const active = [...latest.values()].filter((record) => record.active);
+		if (
+			active.some(
+				({ pid, processStartId }) =>
+					typeof processStartId !== "string" || !processStartId || getProcessStartId(pid) !== processStartId,
+			)
+		)
+			return;
+		let allSignaled = true;
+		for (const { pid } of active) {
+			if (!killOrphanGroup(pid)) allSignaled = false;
+		}
+		if (allSignaled) rmSync(dir, { recursive: true });
+	} catch {
+		// An unreadable or concurrently removed journal is not proof of ownership.
+	}
+}
+
+function isOwnerDead(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+function journalDirectories(path: string): string[] {
+	try {
+		const stat = lstatSync(path);
+		if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0))) {
+			return [];
+		}
+		return readdirSync(path, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory())
+			.map((entry) => join(path, entry.name));
+	} catch {
+		return [];
+	}
+}
+
+export function reapStaleKernelJournals(agentDir: string): void {
+	const parents = [join(agentDir, "kernel-journals"), ...journalDirectories(join(agentDir, "session-artifacts"))];
+	for (const parent of parents) {
+		for (const dir of journalDirectories(parent)) {
+			if (/^prime-kernel-[A-Za-z0-9]{6}$/.test(basename(dir))) reapStaleJournal(dir);
+		}
+	}
 }
 
 function isOrphanProcessIdentityCurrent(orphan: ActiveOrphanProcess): boolean {
@@ -103,35 +193,34 @@ export function reapKernelOrphanProcesses(kernelPid: number, path: string): void
 		if (!shouldReapOrphanProcess(orphan)) {
 			continue;
 		}
-		killOrphanProcess(orphan.pid);
+		if (!killOrphanGroup(orphan.pid) && process.platform !== "win32") {
+			try {
+				process.kill(orphan.pid, "SIGKILL");
+			} catch {
+				// The orphan may already have exited.
+			}
+		}
 	}
 }
 
-// Hardened cross-platform tree kill for journaled orphans: absolute System32
-// taskkill /T on win32 (a bare name could resolve a planted CWD taskkill.exe),
-// process-group then pid SIGKILL elsewhere.
-function killOrphanProcess(pid: number): void {
+// Stale journals may only signal a group, never fall back to a bare PID on POSIX.
+function killOrphanGroup(pid: number): boolean {
 	if (process.platform === "win32") {
 		// In-kernel bash() kill paths use taskkill /T; the reaper must kill the same tree, not just the shell pid.
-		spawnSyncHidden(
-			win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-			["/F", "/T", "/PID", String(pid)],
-			{
+		const root = process.env.SystemRoot ?? "C:\\Windows";
+		if (!/^[a-z]:[\\/]/i.test(root)) return false;
+		return (
+			spawnSyncHidden(win32.join(root, "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(pid)], {
 				stdio: "ignore",
 				timeout: 10_000,
 				env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" },
-			},
+			}).status === 0
 		);
-		return;
 	}
 	try {
-		process.kill(-pid, "SIGKILL");
+		return process.kill(-pid, "SIGKILL");
 	} catch {
-		try {
-			process.kill(pid, "SIGKILL");
-		} catch {
-			// The orphan may already have exited.
-		}
+		return false;
 	}
 }
 
@@ -182,7 +271,7 @@ export function getPsProcessStartId(pid: number, query: ProcessQuery = runProces
 	}
 	try {
 		// `lstart` is rendered in the subprocess timezone and locale, so pin both for a durable identity.
-		const startTime = query("ps", ["-p", String(pid), "-o", "lstart="], {
+		const startTime = query("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
 			env: { ...process.env, LC_ALL: "C", LC_TIME: "C", LANG: "C", TZ: "UTC" },
 		}).trim();
 		return startTime ? `ps:${startTime}` : undefined;

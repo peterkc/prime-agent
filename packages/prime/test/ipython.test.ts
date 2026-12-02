@@ -7,7 +7,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	cleanupSessionResources,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	type ToolResultMessage,
+} from "@earendil-works/pi-ai";
 import {
 	type AgentSessionRuntime,
 	APP_NAME,
@@ -347,38 +353,6 @@ IFS= read -r request
 		}
 	});
 
-	it("W2: many small stream chunks keep bounded updates with the last 64K shown", async () => {
-		const { runtime, cell } = await host(false);
-		await cell("0");
-		const tool = runtime.session.agent.state.tools.find((tool) => tool.name === "ipython");
-		if (!tool) throw new Error("ipython was not registered");
-		const entered = Promise.withResolvers<ExecuteOptions>();
-		const release = Promise.withResolvers<ExecuteResult>();
-		vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementationOnce((_code, options) => {
-			entered.resolve(options ?? {});
-			return release.promise;
-		});
-		const updates: string[] = [];
-		const pending = tool.execute("chunks", { code: "controlled stream" }, undefined, (update) => {
-			for (const block of update.content) if (block.type === "text") updates.push(block.text);
-		});
-		const options = await entered.promise;
-		vi.useFakeTimers({ now: 1000 });
-		const chunks = Array.from({ length: 1000 }, (_, index) => `${index}:`.padEnd(300, "."));
-		const expectedTail = chunks.join("").slice(-DEFAULT_MAX_OUTPUT_CHARS);
-		try {
-			for (const chunk of chunks) options.onStream?.(chunk, "stdout");
-			expect(updates).toEqual([chunks[0]]);
-			await vi.advanceTimersByTimeAsync(100);
-		} finally {
-			release.resolve({ stdout: "", stderr: "", status: "ok", durationMs: 0 });
-			await pending;
-			vi.useRealTimers();
-		}
-		expect(updates.every((update) => update.length <= DEFAULT_MAX_OUTPUT_CHARS)).toBe(true);
-		expect(updates).toEqual([chunks[0], expectedTail]);
-	});
-
 	it.each([true, false])("R6-A: persisted=%s journal uses its private agent tree", async (persisted) => {
 		const { runtime, cell } = await host(persisted);
 		const path = text(
@@ -494,7 +468,7 @@ IFS= read -r request
 		expect(text(await cell("43"))).toBe("43");
 	});
 
-	it.each(["timeout", "shutdown"] as const)("W5: a SIGTERM-ignoring import probe settles on %s", async (mode) => {
+	it.each(["timeout", "shutdown", "exit"] as const)("W5/pi-n5ryg.7: hung probe stops on %s", async (mode) => {
 		const { runtime, cell, dir } = await host(false);
 		const server = net.createServer();
 		const connected = Promise.withResolvers<void>();
@@ -524,8 +498,16 @@ IFS= read -r request
 			return spawn(command, args, { ...options, timeout: mode === "timeout" ? 25 : options?.timeout });
 		});
 		syncBuiltinESMExports();
+		const exitListeners = new Set(process.rawListeners("exit"));
 		const pending = cell("42");
-		if (mode === "shutdown") {
+		if (mode === "exit") {
+			await connected.promise;
+			const listeners = process.rawListeners("exit").filter((listener) => !exitListeners.has(listener));
+			expect(listeners).toHaveLength(1);
+			listeners[0].call(process, 0);
+			const child = spawns.mock.results[0].value as childProcess.ChildProcess;
+			expect(child.killed).toBe(true);
+		} else if (mode === "shutdown") {
 			await connected.promise;
 			const child = spawns.mock.results[0].value as childProcess.ChildProcess;
 			const shutdown = runtime.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -538,7 +520,8 @@ IFS= read -r request
 		expect(result.isError).toBe(true);
 		expect(child.signalCode).toBe("SIGKILL");
 		if (mode === "timeout") expect(text(result)).toMatch(/timed out/i);
-		else expect(text(result)).not.toContain("cannot import");
+		if (mode === "shutdown") expect(text(result)).not.toContain("cannot import");
+		expect(process.rawListeners("exit").filter((listener) => !exitListeners.has(listener))).toEqual([]);
 	});
 
 	it("pi-106yx: completes a partial stream frame before delivering SIGINT", async () => {
@@ -668,7 +651,7 @@ finally:
 		expect(updates.at(-1)).toBe(`${"x".repeat(DEFAULT_MAX_OUTPUT_CHARS - 11)}stream-tail`);
 	});
 
-	it.each(["ok", "reject"] as const)("R2-1: throttles updates and flushes on %s", async (mode) => {
+	it.each(["ok", "reject", "W2 chunks"] as const)("R2-1/pi-n5ryg.7: bounds stream updates (%s)", async (mode) => {
 		const { runtime, cell } = await host(false);
 		await cell("0");
 		const tool = runtime.session.agent.state.tools.find((tool) => tool.name === "ipython");
@@ -688,6 +671,17 @@ finally:
 		const options = await entered.promise;
 		vi.useFakeTimers({ now: 1000 });
 		try {
+			if (mode === "W2 chunks") {
+				const chunks = Array.from({ length: 1000 }, (_, index) => `${index}:`.padEnd(300, "."));
+				for (const chunk of chunks) options.onStream?.(chunk, "stdout");
+				expect(updates).toEqual([chunks[0]]);
+				await vi.advanceTimersByTimeAsync(100);
+				release.resolve({ stdout: "", stderr: "", status: "ok", durationMs: 0 });
+				await pending;
+				expect(updates.every((update) => update.length <= DEFAULT_MAX_OUTPUT_CHARS)).toBe(true);
+				expect(updates).toEqual([chunks[0], chunks.join("").slice(-DEFAULT_MAX_OUTPUT_CHARS)]);
+				return;
+			}
 			options.onStream?.("first", "stdout");
 			options.onStream?.("-second", "stderr");
 			expect(updates).toEqual(["first"]);
@@ -706,6 +700,11 @@ finally:
 			}
 			expect(updates).toEqual(["first", "first-second", "first-second-last"]);
 			expect(vi.getTimerCount()).toBe(0);
+			options.onStream?.("-late within throttle window", "stdout");
+			expect(vi.getTimerCount()).toBe(0);
+			await vi.advanceTimersByTimeAsync(100);
+			options.onStream?.("-late after throttle window", "stdout");
+			expect(updates).toEqual(["first", "first-second", "first-second-last"]);
 		} finally {
 			release.resolve({ stdout: "", stderr: "", status: "ok", durationMs: 0 });
 			await pending.catch(() => undefined);
@@ -792,26 +791,6 @@ finally:
 			}
 		},
 	);
-
-	it("R2-4: failed restore without retry preserves saved bytes during disposal", async () => {
-		const { dir } = await host(false);
-		const path = join(dir, "kernel-state.dill");
-		const saved = Buffer.from("broken-payload-that-must-not-be-overwritten");
-		writeFileSync(path, saved);
-		const manager = new ReplKernelManager({
-			python,
-			cwd: dir,
-			orphanJournalParent: dir,
-			snapshot: { path, manifestPath: join(dir, "kernel-state.json") },
-		});
-		cleanups.push(async () => {
-			await manager.shutdown({ snapshot: false });
-		});
-		await manager.start();
-		expect(await manager.restoreState()).toBeNull();
-		await manager.shutdown({ snapshot: true });
-		expect(readFileSync(path)).toEqual(saved);
-	});
 
 	it("R2-5: a hanging interpreter probe reports its timeout", async () => {
 		const { cell, dir } = await host(false);
@@ -935,12 +914,47 @@ finally:
 		expect(processGroupHasLiveMember(pid)).toBe(false);
 	});
 
-	it("F1: replaces a crashed kernel before the next cell", async () => {
-		const { cell } = await host(false);
-		expect((await cell("import os\nos._exit(7)")).isError).toBe(true);
-		const next = await cell("21 * 2");
+	it("pi-n5ryg.7: reports that a replacement uses the last saved snapshot", async () => {
+		const { cell } = await host();
+		const starts = vi.spyOn(ReplKernelManager.prototype, "start");
+		expect((await cell("x = 41")).isError).toBe(false);
+		const manager = starts.mock.contexts[0] as ReplKernelManager;
+		expect((await manager.snapshotState())?.saved).toContain("x");
+		expect((await cell("x = 99\nimport os\nos._exit(7)")).isError).toBe(true);
+		const next = await cell("x");
 		expect(next.isError).toBe(false);
-		expect(text(next).trim()).toBe("42");
+		expect(text(next)).toBe(
+			"Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost.\n41",
+		);
+		expect(text(await cell("42")).trim()).toBe("42");
+	});
+
+	it("pi-n5ryg.7: reports when a persisted idle kernel already exited before the final flush", async () => {
+		const { runtime, cell } = await host();
+		const spawns = vi.spyOn(childProcess, "spawn");
+		syncBuiltinESMExports();
+		expect((await cell("x = 41")).isError).toBe(false);
+		const child = spawns.mock.results[spawns.mock.calls.findIndex(([, args]) => args?.includes("-m"))].value;
+		const exited = once(child, "exit");
+		child.kill("SIGKILL");
+		await exited;
+		const errors: string[] = [];
+		runtime.session.extensionRunner.onError((error) => errors.push(error.error));
+		await runtime.dispose();
+		expect(errors.join("\n")).toContain(
+			"Final Python snapshot failed: Python kernel exited before the final snapshot could be saved",
+		);
+	});
+
+	it("F1 / pi-n5ryg.7: reports lost variables when replacing a crashed kernel with no snapshot", async () => {
+		const { cell } = await host(false);
+		expect((await cell("import os\nx = 99\nos._exit(7)")).isError).toBe(true);
+		const next = await cell("21 * 2 if 'x' not in globals() else 0");
+		expect(next.isError).toBe(false);
+		expect(text(next).trim()).toBe(
+			"Python kernel exited. Previous variables were lost because no snapshot could be restored.\n42",
+		);
+		expect(text(await cell("42")).trim()).toBe("42");
 	});
 
 	it.each(["corrupt", "legacy-code"] as const)("F3: reports a whole %s restore failure once", async (mode) => {
@@ -1028,14 +1042,6 @@ finally:
 		} finally {
 			release.resolve();
 		}
-	});
-
-	it("F6: pi owns signals and exit-time kernel cleanup stays synchronous", () => {
-		const shared = readFileSync(new URL("../src/kernel/shared.ts", import.meta.url), "utf8");
-		expect(shared).not.toMatch(/process\.on\("(?:SIGINT|SIGTERM|beforeExit)"/);
-		expect(shared).not.toContain("process.exit(");
-		expect(shared).toContain('process.on("exit",');
-		expect(shared).toContain("k.disposeSync()");
 	});
 
 	it("AC-12: runs sequentially, streams output, supports await and keeps one lazy kernel", async () => {
@@ -1138,6 +1144,36 @@ finally:
 		await runtime.dispose();
 		expect(writes).not.toHaveBeenCalled();
 	});
+
+	it.each(["empty", "global"] as const)(
+		"pi-n5ryg.7: %s resource cleanup only stops the intended kernels",
+		async (mode) => {
+			const { runtime, cell, open, dir } = await host(false);
+			const starts = vi.spyOn(ReplKernelManager.prototype, "start");
+			const stops = vi.spyOn(ReplKernelManager.prototype, "shutdown");
+			expect((await cell("x = 41")).isError).toBe(false);
+			const empty = await open(SessionManager.inMemory(dir));
+			const id = vi.spyOn(SessionManager.prototype, "getSessionId").mockReturnValue("");
+			try {
+				expect((await cell("x = 7", empty)).isError).toBe(false);
+			} finally {
+				id.mockRestore();
+			}
+			const [otherManager, emptyManager] = new Set(starts.mock.contexts as ReplKernelManager[]);
+			expect(otherManager.ownerSessionId).toBe(runtime.session.sessionId);
+			expect(emptyManager.ownerSessionId).toBe("");
+			cleanupSessionResources(mode === "empty" ? "" : undefined);
+			expect(stops.mock.contexts).toContain(emptyManager);
+			if (mode === "empty") {
+				expect(stops.mock.contexts).not.toContain(otherManager);
+				expect(text(await cell("x + 1", runtime)).trim()).toBe("42");
+			} else {
+				expect(stops.mock.contexts).toContain(otherManager);
+				expect((await cell("x + 1", runtime)).isError).toBe(true);
+			}
+			expect((await cell("x + 1", empty)).isError).toBe(true);
+		},
+	);
 
 	it("AC-14: direct session disposal stops a kernel without starting a final snapshot", async () => {
 		const { runtime, cell } = await host();

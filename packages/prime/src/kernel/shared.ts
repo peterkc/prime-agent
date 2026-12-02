@@ -48,6 +48,7 @@ export interface KernelSnapshotConfig {
 export interface KernelManagerOptions {
 	/** Private, non-temporary parent for new per-kernel orphan journal directories. */
 	orphanJournalParent: string;
+	orphanJournalAgentDir?: string;
 	/** Python interpreter with the kernel runtime available. */
 	python?: string;
 	cwd?: string;
@@ -308,7 +309,7 @@ let signalHandlersInstalled = false;
 
 registerSessionResourceCleanup((sessionId) => {
 	for (const k of liveKernels) {
-		if (!sessionId || k.ownerSessionId === sessionId) {
+		if (sessionId === undefined || k.ownerSessionId === sessionId) {
 			// Direct session disposal must stop idle kernels without racing the extension's final flush.
 			if (!k.isShuttingDown) void k.shutdown({ snapshot: false });
 		}

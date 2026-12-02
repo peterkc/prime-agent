@@ -15,3 +15,8 @@ If you set `PRIME_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prim
 Setup installs the Python runtime from the installed `prime-agent` package in editable mode, so the environment points to that package's runtime files. After updating `prime-agent`, rerun `prime-agent kernel setup` to sync its runtime and dependencies. An older runtime can still start without an error if its protocol version matches.
 
 To use an existing compatible Python interpreter instead, set `PRIME_AGENT_KERNEL_PYTHON`.
+
+## Python kernel limits
+
+- **Shared session ID:** If two runtimes use the same persisted session ID, closing either one stops the other runtime's Python kernel without a final snapshot. The other runtime's `ipython` tool refuses calls until you reload it. Plan 2b addresses this limit.
+- **External SIGINT:** Sending `SIGINT` to the Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush. Plan 2b addresses the `SIGINT` limit.
