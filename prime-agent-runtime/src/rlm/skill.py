@@ -13,7 +13,7 @@ import tyro
 
 async def run_cli(func: Callable[..., Any], prog: str | None = None) -> None:
     """Parse CLI arguments for a skill function and print a non-None result."""
-    result = tyro.cli(func, prog=prog)
+    result = tyro.cli(func, prog=prog)  # ty: ignore[invalid-type-form] -- tyro accepts functions as CLI targets.
     if inspect.isawaitable(result):
         result = await result
     if result is not None:

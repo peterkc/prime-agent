@@ -52,7 +52,7 @@ async def send(
             if receiver_role is None:
                 raise ValueError("receiver_name is required when receiver_role is omitted")
             raise ValueError("receiver_name is required for sibling and child messages")
-        payload = {"message": message, "receiver_name": receiver_name}
+        payload: dict[str, Any] = {"message": message, "receiver_name": receiver_name}
         if receiver_role is not None:
             payload["receiver_role"] = receiver_role
     if can_wait is not None:

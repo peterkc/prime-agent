@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal, cast
 
 from rlm import host_request
 
@@ -158,7 +158,7 @@ class Loop:
         self.max_steps: int | None = None
         self.history_size = 20
         self.on_step: Callable[..., Any] | None = None
-        self.on_error: str | Callable[..., Any] = "stop"
+        self.on_error: Literal["stop", "skip"] | Callable[..., Any] = "stop"
         for name, value in settings.items():
             if not hasattr(self, name):
                 raise TypeError(f"Loop has no setting {name!r}")
@@ -286,13 +286,13 @@ class Loop:
                     self.goal,
                     history,
                 )
-                decision = dict(choice) if isinstance(choice, dict) else {"action": choice}
+                decision: dict[str, Any] = dict(choice) if isinstance(choice, dict) else {"action": choice}
                 decision.setdefault(
                     "latency_ms",
                     round((time.perf_counter() - started) * 1000, 1),
                 )
             else:
-                decision = await self._decide(observation, actions, history)
+                decision = await self._decide(observation, cast(dict[str, str], actions), history)
         except Exception as error:
             self._record_error("system1", error)
             if self.on_error == "stop":

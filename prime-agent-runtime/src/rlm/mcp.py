@@ -23,8 +23,8 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
-from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, TextIO, TypeVar, cast
 
 from . import host_request
 from .mcp_base import (
@@ -321,7 +321,7 @@ class _Generation:
         self._diagnostic_private_values = _private_config_values(self.config) + (os.getcwd(),)
         self._stderr = _StderrTail()
         params = StdioServerParameters(command=command, args=args, cwd=cwd, env=env)
-        return await self.stack.enter_async_context(stdio_client(params, errlog=self._stderr))
+        return await self.stack.enter_async_context(stdio_client(params, errlog=cast(TextIO, self._stderr)))
 
     async def discover(self) -> None:
         """Fetch the complete tool inventory, following tools/list cursors.
@@ -560,7 +560,7 @@ class _Registry:
 _registry = _Registry()
 
 
-async def _dispatch(operation: Callable[[], Awaitable[_T]], *, timeout: float | None = None) -> _T:
+async def _dispatch(operation: Callable[[], Coroutine[Any, Any, _T]], *, timeout: float | None = None) -> _T:
     current = asyncio.get_running_loop()
     owner = _registry.bind_owner()
     if current is owner:

@@ -9,6 +9,7 @@ Execution still belongs to Prime Agent's TypeScript host and the existing
 
 from __future__ import annotations
 
+import builtins
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
-from typing import Any, Literal
+from typing import Any, Literal, Never, overload
 
 HarnessKind = Literal["prompt", "memory", "skill", "subagent"]
 HarnessScope = Literal["local", "global"]
@@ -132,6 +133,14 @@ def _resolve_global_flag(global_: bool = False, extra: dict[str, Any] | None = N
     return bool(global_)
 
 
+@overload
+def _strip_scope_prefix(id: str, global_: bool) -> tuple[str, bool]: ...
+
+
+@overload
+def _strip_scope_prefix(id: None, global_: bool) -> tuple[None, bool]: ...
+
+
 def _strip_scope_prefix(id: str | None, global_: bool) -> tuple[str | None, bool]:
     # overview() displays entries as [local:id]/[global:id]; accept those ids
     # verbatim. A global: prefix routes to the global store unless the caller
@@ -206,7 +215,7 @@ def _validate_python_skill_reference(reference: dict[str, Any] | None, entry_nam
     # suffix keeps the historical message text greppable.
     prefix = f"skill entry {entry_name!r} rejected: " if entry_name else ""
 
-    def reject(message: str) -> None:
+    def reject(message: str) -> Never:
         raise ValueError(f"{prefix}{message}")
 
     if not isinstance(reference, dict):
@@ -640,7 +649,9 @@ class HarnessState:
         self.save()
         return True
 
-    def list(self, kind: HarnessKind | None = None, *, global_: bool = False, **kwargs: Any) -> list[HarnessEntry]:
+    def list(
+        self, kind: HarnessKind | None = None, *, global_: bool = False, **kwargs: Any
+    ) -> builtins.list[HarnessEntry]:
         if target := self._global_target(global_, kwargs):
             return target.list(kind)
         self._sync_from_disk()
@@ -900,7 +911,7 @@ class HarnessState:
     def record_refinement(
         self,
         trigger: str,
-        changes: list[str] | str,
+        changes: builtins.list[str] | str,
         *,
         evidence: str = "",
         outcome: str = "",
@@ -936,7 +947,7 @@ class HarnessState:
         *,
         failing_component: str = "",
         next_step: str = "",
-    ) -> list[str]:
+    ) -> builtins.list[str]:
         target = f" for {failing_component}" if failing_component else ""
         plan = [
             f"Diagnose the repeated failure or opportunity{target}: {observation}",
@@ -1004,7 +1015,7 @@ class HarnessState:
         *,
         global_: bool = False,
         **kwargs: Any,
-    ) -> list[HarnessEntry]:
+    ) -> builtins.list[HarnessEntry]:
         """Return harness entries ranked by weighted term overlap with *query*.
 
         Terms are scored against an entry's title, content, path, and id;

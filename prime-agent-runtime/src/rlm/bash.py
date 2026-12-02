@@ -15,9 +15,12 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from . import _winjob
+
+if TYPE_CHECKING:
+    import asyncio
 
 # Boot-lean imports: asyncio, secrets, shutil, datetime, selectors, struct,
 # fcntl/termios, and atexit load on first use below so `import rlm` (and with

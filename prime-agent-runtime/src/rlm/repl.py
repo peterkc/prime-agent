@@ -25,9 +25,12 @@ import traceback
 import types
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .bash import _kill_live_handles
+
+if TYPE_CHECKING:
+    import asyncio
 
 PROTOCOL_VERSION = 3
 
@@ -359,11 +362,11 @@ class _TaggedWriter(io.TextIOBase):
         return self._buffer
 
     @property
-    def encoding(self) -> str:
+    def encoding(self) -> str:  # ty: ignore[incompatible-property-override] -- This stream has a fixed encoding.
         return "utf-8"
 
     @property
-    def errors(self) -> str:
+    def errors(self) -> str:  # ty: ignore[incompatible-property-override] -- Its error policy is also read-only.
         return "replace"
 
 
@@ -443,7 +446,7 @@ def _request_interrupt(target: str | None) -> None:
     # (sync-blocked cells and the finishing repr/drain cannot be broken there;
     # best-effort parity).
     if hasattr(signal, "pthread_kill"):
-        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        signal.pthread_kill(cast(int, threading.main_thread().ident), signal.SIGINT)
         if _loop is not None:
             # Wake the selector so a cancel scheduled by the handler runs promptly.
             _loop.call_soon_threadsafe(lambda: None)
@@ -561,7 +564,7 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     tree = ast.parse(code, filename)
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
-        trailing = ast.Expression(tree.body.pop().value)
+        trailing = ast.Expression(cast(ast.Expr, tree.body.pop()).value)
     flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
     codes: list[types.CodeType] = []
     if tree.body:
@@ -1011,7 +1014,7 @@ def _revive_with_live_globals(
     # functions lack the attribute entirely, hence the getattr guard.
     params = getattr(value, "__type_params__", None)
     if params is not None:
-        rebound.__type_params__ = params
+        setattr(rebound, "__type_params__", params)
     return rebound
 
 
@@ -1027,7 +1030,7 @@ def _restore_state(ns: dict[str, Any], path: str, committed: list[dict[str, Any]
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
     try:
-        import dill
+        import dill  # noqa: F401 -- Preserve the availability check and its error response.
     except Exception as err:  # noqa: BLE001
         return {"error": f"dill unavailable: {err}"}
     try:
@@ -1150,6 +1153,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
         )
         _send({"event": "done", "id": rid, "status": "error", "reason": reason})
         return
+    result = cast(dict[str, Any], result)  # Successful snapshot operations return a mapping.
     if "error" in result:
         _send({"event": "done", "id": rid, "status": "error", "reason": result["error"]})
         return
@@ -1362,7 +1366,7 @@ def _wait_owner_windows(owner: int) -> None:
 
     SYNCHRONIZE = 0x00100000
     INFINITE = 0xFFFFFFFF
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # ty: ignore[missing-attribute] -- Windows-only waiter.
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
