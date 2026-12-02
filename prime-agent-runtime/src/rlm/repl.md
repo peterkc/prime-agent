@@ -64,7 +64,7 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   `ValueError` in the calling cell. `id` rides task
   context: an asyncio task spawned by a cell keeps that cell's id even after
   the cell finishes; user threads emit `null`.
-- `{"event":"host_request","id":str,"data":{...}}` — one typed request from
+- `{"event":"host_request","id":str,"cellId":str|null,"data":{...}}` — one typed request from
   runtime code to the host; the host answers with a `host_reply` request
   carrying the same id. `data` is subject to the same encoding cap as a
   `display` payload: `host_request()` raises `ValueError` in the calling cell

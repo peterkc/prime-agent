@@ -351,7 +351,7 @@ export function createCodemodeToolDefinition(
 		label: "codemode",
 		description: CODEMODE_DESCRIPTION,
 		promptGuidelines: [
-			"Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython, which can call the same tools through rlm.tools.",
+			"Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython and call native tools through rlm.tools.",
 			"Filter large results before returning them to the model.",
 			"Use Promise.allSettled for independent calls; chain dependent calls with await.",
 			"For one tool call, call the tool directly.",

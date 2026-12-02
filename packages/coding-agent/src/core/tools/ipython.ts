@@ -695,8 +695,8 @@ export function createIpythonToolDefinition(
 		promptSnippet: "ipython - persistent Python REPL for code, state, and bash() orchestration",
 		promptGuidelines: [
 			"Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
-			"Orchestrate tools and resources reachable through Python in ipython.",
-			"When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly.",
+			"Orchestrate tools and resources reachable through Python in ipython when the work also needs files, packages or kept Python state.",
+			"When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly. Use mcp for ACP MCP wrappers.",
 			"Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel.",
 		],
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.

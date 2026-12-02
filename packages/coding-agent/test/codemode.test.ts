@@ -401,6 +401,7 @@ for name, args in [("mcp_list_tools_faux", {}), ("mcp_call_faux", {"tool": "x", 
 	});
 
 	it.each([false, true])("Python serializes sequential calls (abort=%s)", async (abort) => {
+		const started = deferred<void>();
 		const queued = deferred<void>();
 		const release = deferred<void>();
 		const executed: string[] = [];
@@ -410,7 +411,10 @@ for name, args in [("mcp_list_tools_faux", {}), ("mcp_call_faux", {"tool": "x", 
 					"serial",
 					async (_id, args) => {
 						executed.push(args.value);
-						if (args.value === "first") await release.promise;
+						if (args.value === "first") {
+							started.resolve();
+							await release.promise;
+						}
 						return reply(args.value);
 					},
 					true,
@@ -439,7 +443,8 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 			controller.signal,
 		);
 		try {
-			await queued.promise; // The later parallel request was admitted past both sequential requests.
+			// The first call started and the later marker passed both sequential requests.
+			await Promise.all([started.promise, queued.promise]);
 			expect(executed).toEqual(["first"]);
 			if (abort) controller.abort();
 			release.resolve();
@@ -657,7 +662,8 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 			const prompt = session.agent.state.systemPrompt;
 			const lines = active.flatMap((name) => tools.find((t) => t.name === name)?.promptGuidelines ?? []);
 			expect(prompt.split("# Additional Guidance\n\n")[1] ?? "").toBe(lines.map((t) => `- ${t}`).join("\n"));
-			if (active.includes("ipython")) expect(prompt).toContain("reachable from Python: use Python");
+			if (active.includes("ipython"))
+				expect(prompt).toContain("orchestrate tools and resources in Python: use Python");
 		}
 	});
 

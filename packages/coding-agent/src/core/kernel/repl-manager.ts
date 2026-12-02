@@ -1607,7 +1607,6 @@ export class ReplKernelManager {
 		this.executionQueue = new Promise<void>((r) => {
 			resolveNext = r;
 		});
-		this.activeExecution?.toolCalls.abort();
 		await prev;
 
 		try {

@@ -40,7 +40,8 @@ Use `await rlm.tools.echo(value="hi")` or `await rlm.tools["my-tool"](value="hi"
 for keyword arguments. Use item access or `.call()` for names `list`, `call`, or
 names starting with `_`. Parallel tools can run together with `asyncio.gather`.
 Sequential tool calls wait for earlier sequential calls. Tool calls are cancelled
-when their cell ends, stops, or the kernel shuts down.
+when their cell ends, stops, or the kernel shuts down. Asyncio tasks that outlive
+their cell and threads cannot call tools through `rlm.tools`.
 `ipython`, `codemode`, and ACP MCP wrappers
 are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
 MCP from Python. Configured OpenAPI tools remain codemode-only.
@@ -88,7 +89,7 @@ Codemode:
 <!-- codemode-guidelines:start -->
 ```json
 [
-  "Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython, which can call the same tools through rlm.tools.",
+  "Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython and call native tools through rlm.tools.",
   "Filter large results before returning them to the model.",
   "Use Promise.allSettled for independent calls; chain dependent calls with await.",
   "For one tool call, call the tool directly.",
@@ -106,8 +107,8 @@ Ipython:
 ```json
 [
   "Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
-  "Orchestrate tools and resources reachable through Python in ipython.",
-  "When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly.",
+  "Orchestrate tools and resources reachable through Python in ipython when the work also needs files, packages or kept Python state.",
+  "When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly. Use mcp for ACP MCP wrappers.",
   "Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel."
 ]
 ```
