@@ -94,9 +94,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             asyncio=SimpleNamespace(get_running_loop=lambda: loop),
             __builtins__={**vars(__import__("builtins")), "__import__": isolated_import},
         )
-        schedule = FunctionType(
-            bash_module.BashHandle._schedule_background_completion_notice.__code__, namespace
-        )
+        schedule = FunctionType(bash_module.BashHandle._schedule_background_completion_notice.__code__, namespace)
         handle = mock.Mock(_pid=42)
         with self.assertRaises(RuntimeError) as caught:
             schedule(handle)
@@ -179,9 +177,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["DEBIAN_FRONTEND"], "noninteractive")
 
     async def test_spawned_shell_receives_non_interactive_env(self):
-        handle = bash(
-            'echo "$GIT_EDITOR|$GIT_SEQUENCE_EDITOR|$GIT_TERMINAL_PROMPTS|$GIT_ASKPASS|$SSH_ASKPASS_REQUIRE"'
-        )
+        handle = bash('echo "$GIT_EDITOR|$GIT_SEQUENCE_EDITOR|$GIT_TERMINAL_PROMPTS|$GIT_ASKPASS|$SSH_ASKPASS_REQUIRE"')
         result = await handle
         self.assertEqual(result.exit_code, 0)
         self.assertIn("true|true|0|true|never", result.output)
@@ -274,9 +270,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             release.wait(10)
             return output
 
-        with mock.patch.object(
-            bash_module.BashHandle, "_wait_for_completion", held_completion
-        ):
+        with mock.patch.object(bash_module.BashHandle, "_wait_for_completion", held_completion):
             # Background job keeps the shell alive in `wait` after status 0 is delivered.
             handle = bash("sleep 30 & true")
             try:
@@ -389,19 +383,13 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             completed = mock.Mock(returncode=0)
             with mock.patch.object(bash_module, "_IS_POSIX", False):
                 with mock.patch.object(handle._proc, "kill") as proc_kill:
-                    patched_run = mock.patch.object(
-                        bash_module.subprocess, "run", return_value=completed
-                    )
+                    patched_run = mock.patch.object(bash_module.subprocess, "run", return_value=completed)
                     with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
                         with patched_run as run:
                             handle.kill()
                     taskkill = os.path.join(r"C:\WinTest", "System32", "taskkill.exe")
-                    self.assertEqual(
-                        run.call_args.args[0], [taskkill, "/PID", str(handle.pid), "/T", "/F"]
-                    )
-                    self.assertEqual(
-                        run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1"
-                    )
+                    self.assertEqual(run.call_args.args[0], [taskkill, "/PID", str(handle.pid), "/T", "/F"])
+                    self.assertEqual(run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1")
                     proc_kill.assert_not_called()
                     # No SystemRoot in the env falls back to C:\Windows.
                     with mock.patch.dict(os.environ):
@@ -469,9 +457,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         completed = mock.Mock(stdout="638000000000000000\n")
         with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
             with mock.patch.object(bash_module.os, "name", "nt"):
-                with mock.patch.object(
-                    bash_module.subprocess, "run", return_value=completed
-                ) as run:
+                with mock.patch.object(bash_module.subprocess, "run", return_value=completed) as run:
                     self.assertEqual(bash_module._process_start_id(1234), "win:638000000000000000")
         argv = run.call_args.args[0]
         self.assertEqual(
@@ -620,9 +606,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         # the same repo-controlled-PATH hole the host-side resolution closed.
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             # rlm.bash imports shutil lazily, so patch the stdlib module itself.
-            with mock.patch.object(
-                shutil, "which", return_value=r"C:\evil\bash.exe"
-            ) as which:
+            with mock.patch.object(shutil, "which", return_value=r"C:\evil\bash.exe") as which:
                 with self.assertRaisesRegex(RuntimeError, "PRIME_AGENT_BASH_SHELL"):
                     bash_module._shell()
                 which.assert_not_called()
@@ -673,9 +657,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         # rlm.bash imports secrets lazily, so patch the stdlib module itself.
         with mock.patch.object(secrets, "token_hex", return_value=token):
             result = await asyncio.wait_for(bash(command), timeout=5)
-        actual_marker = (
-            bash_module._COMPLETION_PREFIX + token.encode() + bash_module._COMPLETION_SUFFIX
-        )
+        actual_marker = bash_module._COMPLETION_PREFIX + token.encode() + bash_module._COMPLETION_SUFFIX
         self.assertIn(raw_lookalike, result.output)
         self.assertIn("after-sentinel-lookalike", result.output)
         self.assertNotIn(actual_marker.decode(), result.output)
@@ -683,9 +665,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
     async def test_user_alias_cannot_replace_completion_emitter(self):
         if os.path.basename(bash_module._shell()) != "bash":
             self.skipTest("bash alias expansion semantics")
-        handle = bash(
-            "shopt -s expand_aliases; alias command='printf alias-expanded'; sleep 30 &"
-        )
+        handle = bash("shopt -s expand_aliases; alias command='printf alias-expanded'; sleep 30 &")
         try:
             result = await asyncio.wait_for(handle, timeout=5)
             self.assertEqual(result.exit_code, 0)
@@ -708,9 +688,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await _poll_group_dead(handle.pid)
 
     async def test_shell_killed_before_sentinel_finalizes_from_exit(self):
-        result = await asyncio.wait_for(
-            bash("printf output-before-shell-kill; kill -KILL $$"), timeout=5
-        )
+        result = await asyncio.wait_for(bash("printf output-before-shell-kill; kill -KILL $$"), timeout=5)
         self.assertEqual(result.exit_code, -signal.SIGKILL)
         self.assertIn("output-before-shell-kill", result.output)
 
@@ -736,9 +714,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 with mock.patch.object(bash_module, "_IS_POSIX", False):
                     with mock.patch.object(bash_module._winjob, "spawn_in_job", _win_spawn()):
                         with mock.patch.object(bash_module._winjob, "create_job", return_value=7):
-                            with mock.patch.object(
-                                bash_module._winjob, "terminate", return_value=True
-                            ):
+                            with mock.patch.object(bash_module._winjob, "terminate", return_value=True):
                                 with mock.patch.object(bash_module._winjob, "close"):
                                     handle = bash("echo hi")
                                     await asyncio.wait_for(handle, timeout=5)
@@ -826,16 +802,10 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_SHELL": "/bin/sh"}))
         with mock.patch.object(bash_module, "_IS_POSIX", False):
-            with mock.patch.object(
-                bash_module._winjob, "spawn_in_job", _win_spawn(spawned, resume=False)
-            ):
+            with mock.patch.object(bash_module._winjob, "spawn_in_job", _win_spawn(spawned, resume=False)):
                 with mock.patch.object(bash_module, "_record_journal", journal):
-                    with mock.patch.object(
-                        bash_module._winjob, "create_job", return_value=sentinel
-                    ):
-                        with mock.patch.object(
-                            bash_module._winjob, "terminate", side_effect=terminate
-                        ) as term:
+                    with mock.patch.object(bash_module._winjob, "create_job", return_value=sentinel):
+                        with mock.patch.object(bash_module._winjob, "terminate", side_effect=terminate) as term:
                             with mock.patch.object(bash_module._winjob, "close") as close:
                                 with self.assertRaisesRegex(RuntimeError, "job containment"):
                                     bash("sleep 30")
@@ -863,12 +833,8 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             with mock.patch.object(bash_module._winjob, "spawn_in_job", _win_spawn(spawned)):
                 with mock.patch.object(bash_module, "_record_journal", journal):
-                    with mock.patch.object(
-                        bash_module._winjob, "create_job", return_value=sentinel
-                    ):
-                        with mock.patch.object(
-                            bash_module._winjob, "terminate", side_effect=terminate
-                        ) as term:
+                    with mock.patch.object(bash_module._winjob, "create_job", return_value=sentinel):
+                        with mock.patch.object(bash_module._winjob, "terminate", side_effect=terminate) as term:
                             with mock.patch.object(bash_module._winjob, "close") as close:
                                 with self.assertRaisesRegex(RuntimeError, "journal enrollment"):
                                     bash("sleep 30")
@@ -894,9 +860,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             with mock.patch.object(bash_module._winjob, "spawn_in_job", spawn):
                 with mock.patch.object(bash_module, "_record_journal", journal):
-                    with mock.patch.object(
-                        bash_module._winjob, "create_job", return_value=sentinel
-                    ):
+                    with mock.patch.object(bash_module._winjob, "create_job", return_value=sentinel):
                         with mock.patch.object(bash_module._winjob, "close") as close:
                             with self.assertRaises(OSError):
                                 bash("sleep 30")
@@ -935,7 +899,8 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 with mock.patch.object(bash_module._winjob, "create_job", return_value=777):
                     with mock.patch.object(bash_module._winjob, "terminate", terminate):
                         with mock.patch.object(
-                            bash_module._winjob, "close",
+                            bash_module._winjob,
+                            "close",
                             side_effect=lambda job: order.append("job-close"),
                         ):
                             with mock.patch.object(bash_module, "_taskkill_tree", taskkill):
@@ -944,9 +909,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                                 ready.set()
                                 await asyncio.wait_for(handle, timeout=5)
                                 self.assertTrue(await asyncio.to_thread(closed_done.wait, 5))
-        self.assertEqual(
-            order, ["terminate", "job-close", ("taskkill", False), ("proc-close", True)]
-        )
+        self.assertEqual(order, ["terminate", "job-close", ("taskkill", False), ("proc-close", True)])
 
     async def test_windows_kill_blocked_during_watch_reap_never_taskkills_after_close(self):
         # kill() blocked on the reap lock must become a no-op, never a raw-pid taskkill.
@@ -965,17 +928,13 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             with mock.patch.object(bash_module._winjob, "spawn_in_job", spawn):
                 with mock.patch.object(bash_module._winjob, "create_job", return_value=778):
-                    with mock.patch.object(
-                        bash_module._winjob, "terminate", side_effect=terminate
-                    ) as term:
+                    with mock.patch.object(bash_module._winjob, "terminate", side_effect=terminate) as term:
                         with mock.patch.object(bash_module._winjob, "close"):
                             with mock.patch.object(bash_module, "_taskkill_tree") as taskkill:
                                 handle = bash("echo hi")
                                 await asyncio.wait_for(handle, timeout=5)
                                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-                                fut = asyncio.get_running_loop().run_in_executor(
-                                    None, handle.kill
-                                )
+                                fut = asyncio.get_running_loop().run_in_executor(None, handle.kill)
                                 await asyncio.sleep(0.2)
                                 self.assertFalse(fut.done())  # blocked on the reap lock
                                 taskkill.assert_not_called()
@@ -1056,34 +1015,25 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             with mock.patch.object(bash_module._winjob, "spawn_in_job", spawn):
                 with mock.patch.object(bash_module._winjob, "create_job", return_value=900):
-                    with mock.patch.object(
-                        bash_module._winjob, "terminate", side_effect=terminate
-                    ) as term:
+                    with mock.patch.object(bash_module._winjob, "terminate", side_effect=terminate) as term:
                         with mock.patch.object(
-                            bash_module._winjob, "close",
+                            bash_module._winjob,
+                            "close",
                             side_effect=lambda job: order.append("abort-jobclose"),
                         ):
                             with mock.patch.object(bash_module, "_record_journal", journal):
-                                with mock.patch.object(
-                                    bash_module, "_taskkill_tree", side_effect=taskkill
-                                ):
-                                    ctor = loop.run_in_executor(
-                                        None, lambda: bash("echo hi")
-                                    )
+                                with mock.patch.object(bash_module, "_taskkill_tree", side_effect=taskkill):
+                                    ctor = loop.run_in_executor(None, lambda: bash("echo hi"))
                                     self.assertTrue(await asyncio.to_thread(entered.wait, 5))
                                     # Phase 1: abort holds _kill_lock -> the killer blocks.
-                                    killer = loop.run_in_executor(
-                                        None, bash_module._kill_live_handles
-                                    )
+                                    killer = loop.run_in_executor(None, bash_module._kill_live_handles)
                                     await asyncio.sleep(0.2)
                                     self.assertFalse(killer.done())
                                     self.assertFalse(tk_entered.is_set())
                                     # Phase 2: abort parks at stdout; the killer takes the
                                     # lock and blocks inside taskkill while holding it.
                                     release_term.set()
-                                    self.assertTrue(
-                                        await asyncio.to_thread(tk_entered.wait, 5)
-                                    )
+                                    self.assertTrue(await asyncio.to_thread(tk_entered.wait, 5))
                                     stdout_release.set()
                                     # Abort finishes stdout/wait but must block on the
                                     # lock: close cannot run while taskkill is in flight.
@@ -1145,9 +1095,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(bash_module, "_IS_POSIX", False):
                 with mock.patch.object(bash_module._winjob, "terminate", return_value=False):
                     with mock.patch.object(bash_module._winjob, "close") as close:
-                        with mock.patch.object(
-                            bash_module, "_taskkill_tree", return_value=True
-                        ) as taskkill:
+                        with mock.patch.object(bash_module, "_taskkill_tree", return_value=True) as taskkill:
                             handle.kill()  # failed terminate must not strand the tree
                             taskkill.assert_called_once_with(handle._pid)
                             taskkill.reset_mock()
@@ -1178,9 +1126,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(bash_module, "_IS_POSIX", False):
                 with mock.patch.object(bash_module._winjob, "terminate", return_value=False):
                     with mock.patch.object(bash_module._winjob, "close"):
-                        with mock.patch.object(
-                            bash_module, "_taskkill_tree", return_value=False
-                        ):
+                        with mock.patch.object(bash_module, "_taskkill_tree", return_value=False):
                             self.assertFalse(handle._reap_group())
                             self.assertIsNone(handle._job)
         finally:
@@ -1203,37 +1149,36 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             ("linux", 0, 0, None, "proc:987", None),
         ]
         for platform, seconds, copied, stdout, expected, reported in cases:
-            with self.subTest(platform=platform, seconds=seconds,
-                              copied=copied, stdout=stdout, reported=reported):
+            with self.subTest(platform=platform, seconds=seconds, copied=copied, stdout=stdout, reported=reported):
+
                 def query(pid, flavor, arg, buffer, size):
                     if copied is None:
                         raise OSError("libproc unavailable")
-                    payload = struct.pack("=4I104xQ8x", 0, 0, 0,
-                                          reported or pid, seconds)
+                    payload = struct.pack("=4I104xQ8x", 0, 0, 0, reported or pid, seconds)
                     ctypes.memmove(buffer, payload, len(payload))
                     return copied
 
-                native = SimpleNamespace(
-                    proc_pidinfo=mock.Mock(side_effect=query)
-                )
-                proc_stat = mock.mock_open(
-                    read_data="1234 (name with ) parens) " + "0 " * 19 + "987"
-                )
+                native = SimpleNamespace(proc_pidinfo=mock.Mock(side_effect=query))
+                proc_stat = mock.mock_open(read_data="1234 (name with ) parens) " + "0 " * 19 + "987")
                 if platform == "darwin":
                     proc_stat.side_effect = FileNotFoundError
                 with (
                     mock.patch.object(bash_module.sys, "platform", platform),
                     mock.patch("ctypes.CDLL", return_value=native),
                     mock.patch("builtins.open", proc_stat),
-                    mock.patch.dict(os.environ, {
-                        "TZ": "America/Los_Angeles", "LANG": "en_US.UTF-8",
-                        "LC_ALL": "en_US.UTF-8",
-                    }),
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "TZ": "America/Los_Angeles",
+                            "LANG": "en_US.UTF-8",
+                            "LC_ALL": "en_US.UTF-8",
+                        },
+                    ),
                     mock.patch.object(
-                        bash_module.subprocess, "run",
+                        bash_module.subprocess,
+                        "run",
                         return_value=SimpleNamespace(stdout=stdout),
-                        side_effect=PermissionError if stdout is None
-                        else None,
+                        side_effect=PermissionError if stdout is None else None,
                     ) as run,
                 ):
                     time.tzset()

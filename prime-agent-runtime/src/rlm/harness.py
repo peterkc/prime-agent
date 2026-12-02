@@ -311,9 +311,13 @@ def _validate_refinement_event(trigger: Any, changes: Any, *, evidence: Any, out
             f"refinement event rejected: changes must be a string or a list of strings, got {_type_name(changes)}"
         )
     if not isinstance(evidence, str):
-        raise ValueError(f"refinement event rejected: evidence must be a string when provided, got {_type_name(evidence)}")
+        raise ValueError(
+            f"refinement event rejected: evidence must be a string when provided, got {_type_name(evidence)}"
+        )
     if not isinstance(outcome, str):
-        raise ValueError(f"refinement event rejected: outcome must be a string when provided, got {_type_name(outcome)}")
+        raise ValueError(
+            f"refinement event rejected: outcome must be a string when provided, got {_type_name(outcome)}"
+        )
 
 
 class HarnessState:
@@ -333,9 +337,7 @@ class HarnessState:
             self.file_path: Path | None = None
         else:
             self.file_path = (
-                Path(file_path).expanduser().resolve()
-                if file_path
-                else _state_file(global_=(scope == "global"))
+                Path(file_path).expanduser().resolve() if file_path else _state_file(global_=(scope == "global"))
             )
         self.scope: HarnessScope = scope
         # When set, local mutations raise instead of vanishing into a volatile
@@ -441,9 +443,7 @@ class HarnessState:
             for raw_event in raw_refinements:
                 if isinstance(raw_event, dict):
                     event_data = {key: value for key, value in raw_event.items() if key in _REFINEMENT_FIELDS}
-                    if not isinstance(event_data.get("id"), str) or not isinstance(
-                        event_data.get("trigger"), str
-                    ):
+                    if not isinstance(event_data.get("id"), str) or not isinstance(event_data.get("trigger"), str):
                         continue
                     changes = event_data.get("changes")
                     if isinstance(changes, str):
@@ -1037,11 +1037,7 @@ class HarnessState:
             for term in terms:
                 if term in title or term in content or term in path_and_id:
                     matches[term] += 1
-        term_idf = {
-            term: math.log(1 + len(entries) / count)
-            for term, count in matches.items()
-            if count > 0
-        }
+        term_idf = {term: math.log(1 + len(entries) / count) for term, count in matches.items() if count > 0}
 
         def score(entry: HarnessEntry) -> float:
             title = entry.title.lower()
@@ -1049,9 +1045,7 @@ class HarnessState:
             path_and_id = f"{entry.path} {entry.id}".lower()
             total = 0.0
             for term, idf in term_idf.items():
-                fields = (1 if term in title else 0) + (1 if term in content else 0) + (
-                    1 if term in path_and_id else 0
-                )
+                fields = (1 if term in title else 0) + (1 if term in content else 0) + (1 if term in path_and_id else 0)
                 if fields:
                     total += idf * (1 + (fields - 1) * 0.5)
             return total
@@ -1078,9 +1072,7 @@ class HarnessState:
         }
 
 
-def get_harness_state(
-    state_dir: str | Path | None = None, *, global_: bool = False, **kwargs: Any
-) -> HarnessState:
+def get_harness_state(state_dir: str | Path | None = None, *, global_: bool = False, **kwargs: Any) -> HarnessState:
     """Return the cached local harness state, or global when requested."""
     global_ = _resolve_global_flag(global_, kwargs)
     file_path = _state_file(state_dir, global_=global_)

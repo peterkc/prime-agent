@@ -38,32 +38,54 @@ _INFINITE = 0xFFFFFFFF
 
 class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("PerProcessUserTimeLimit", _INT64), ("PerJobUserTimeLimit", _INT64),
-        ("LimitFlags", _DWORD), ("MinimumWorkingSetSize", _SIZE_T),
-        ("MaximumWorkingSetSize", _SIZE_T), ("ActiveProcessLimit", _DWORD),
-        ("Affinity", _SIZE_T), ("PriorityClass", _DWORD), ("SchedulingClass", _DWORD)]
+        ("PerProcessUserTimeLimit", _INT64),
+        ("PerJobUserTimeLimit", _INT64),
+        ("LimitFlags", _DWORD),
+        ("MinimumWorkingSetSize", _SIZE_T),
+        ("MaximumWorkingSetSize", _SIZE_T),
+        ("ActiveProcessLimit", _DWORD),
+        ("Affinity", _SIZE_T),
+        ("PriorityClass", _DWORD),
+        ("SchedulingClass", _DWORD),
+    ]
 
 
 class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_uint64) for name in (
-        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+    _fields_ = [
+        (name, ctypes.c_uint64)
+        for name in (
+            "ReadOperationCount",
+            "WriteOperationCount",
+            "OtherOperationCount",
+            "ReadTransferCount",
+            "WriteTransferCount",
+            "OtherTransferCount",
+        )
+    ]
 
 
 class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-        ("IoInfo", _IO_COUNTERS), ("ProcessMemoryLimit", _SIZE_T),
-        ("JobMemoryLimit", _SIZE_T), ("PeakProcessMemoryUsed", _SIZE_T),
-        ("PeakJobMemoryUsed", _SIZE_T)]
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", _SIZE_T),
+        ("JobMemoryLimit", _SIZE_T),
+        ("PeakProcessMemoryUsed", _SIZE_T),
+        ("PeakJobMemoryUsed", _SIZE_T),
+    ]
 
 
 class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
     _fields_ = [
-        ("TotalUserTime", _INT64), ("TotalKernelTime", _INT64),
-        ("ThisPeriodTotalUserTime", _INT64), ("ThisPeriodTotalKernelTime", _INT64),
-        ("TotalPageFaultCount", _DWORD), ("TotalProcesses", _DWORD),
-        ("ActiveProcesses", _DWORD), ("TotalTerminatedProcesses", _DWORD)]
+        ("TotalUserTime", _INT64),
+        ("TotalKernelTime", _INT64),
+        ("ThisPeriodTotalUserTime", _INT64),
+        ("ThisPeriodTotalKernelTime", _INT64),
+        ("TotalPageFaultCount", _DWORD),
+        ("TotalProcesses", _DWORD),
+        ("ActiveProcesses", _DWORD),
+        ("TotalTerminatedProcesses", _DWORD),
+    ]
 
 
 # Fixed-width Win64 ABI types on every host: wintypes.DWORD is 8-byte c_ulong on LP64 POSIX.
@@ -72,13 +94,25 @@ _DWORD32, _WORD16, _PTR, _WSTR = ctypes.c_uint32, ctypes.c_uint16, ctypes.c_void
 
 class _STARTUPINFOW(ctypes.Structure):
     _fields_ = [
-        ("cb", _DWORD32), ("lpReserved", _WSTR), ("lpDesktop", _WSTR),
-        ("lpTitle", _WSTR), ("dwX", _DWORD32), ("dwY", _DWORD32),
-        ("dwXSize", _DWORD32), ("dwYSize", _DWORD32), ("dwXCountChars", _DWORD32),
-        ("dwYCountChars", _DWORD32), ("dwFillAttribute", _DWORD32), ("dwFlags", _DWORD32),
-        ("wShowWindow", _WORD16), ("cbReserved2", _WORD16),
-        ("lpReserved2", _PTR), ("hStdInput", _PTR),
-        ("hStdOutput", _PTR), ("hStdError", _PTR)]
+        ("cb", _DWORD32),
+        ("lpReserved", _WSTR),
+        ("lpDesktop", _WSTR),
+        ("lpTitle", _WSTR),
+        ("dwX", _DWORD32),
+        ("dwY", _DWORD32),
+        ("dwXSize", _DWORD32),
+        ("dwYSize", _DWORD32),
+        ("dwXCountChars", _DWORD32),
+        ("dwYCountChars", _DWORD32),
+        ("dwFillAttribute", _DWORD32),
+        ("dwFlags", _DWORD32),
+        ("wShowWindow", _WORD16),
+        ("cbReserved2", _WORD16),
+        ("lpReserved2", _PTR),
+        ("hStdInput", _PTR),
+        ("hStdOutput", _PTR),
+        ("hStdError", _PTR),
+    ]
 
 
 class _STARTUPINFOEXW(ctypes.Structure):
@@ -86,9 +120,7 @@ class _STARTUPINFOEXW(ctypes.Structure):
 
 
 class _PROCESS_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("hProcess", _PTR), ("hThread", _PTR),
-        ("dwProcessId", _DWORD32), ("dwThreadId", _DWORD32)]
+    _fields_ = [("hProcess", _PTR), ("hThread", _PTR), ("dwProcessId", _DWORD32), ("dwThreadId", _DWORD32)]
 
 
 _kernel32_cache: ctypes.WinDLL | None = None  # type: ignore[name-defined]
@@ -155,7 +187,8 @@ def create_job() -> int | None:
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not k32.SetInformationJobObject(
-            job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)):
+            job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+        ):
             k32.CloseHandle(job)
             return None
         return job
@@ -282,8 +315,7 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
         read_handle, write_handle = int(read_out.value or 0), int(write_out.value or 0)
         if not k32.SetHandleInformation(write_handle, _HANDLE_FLAG_INHERIT, _HANDLE_FLAG_INHERIT):
             raise OSError(f"SetHandleInformation failed: {_last_error()}")
-        nul = k32.CreateFileW(
-            "NUL", _GENERIC_READ, _FILE_SHARE_READ_WRITE, None, _OPEN_EXISTING, 0, None)
+        nul = k32.CreateFileW("NUL", _GENERIC_READ, _FILE_SHARE_READ_WRITE, None, _OPEN_EXISTING, 0, None)
         if not nul or nul == _INVALID_HANDLE_VALUE:
             raise OSError(f"CreateFileW(NUL) failed: {_last_error()}")
         nul_handle = int(nul)
@@ -300,14 +332,20 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
         attr_list = buffer
         jobs = (wintypes.HANDLE * 1)(job)
         if not k32.UpdateProcThreadAttribute(
-            attr_list, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST, ctypes.byref(jobs),
-            ctypes.sizeof(jobs), None, None):
+            attr_list, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST, ctypes.byref(jobs), ctypes.sizeof(jobs), None, None
+        ):
             raise OSError(f"UpdateProcThreadAttribute failed: {_last_error()}")
         # HANDLE_LIST blocks concurrent spawns' handle leaks; both arrays outlive CreateProcessW.
         inheritable = (wintypes.HANDLE * 2)(write_handle, nul_handle)
         if not k32.UpdateProcThreadAttribute(
-            attr_list, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST, ctypes.byref(inheritable),
-            ctypes.sizeof(inheritable), None, None):
+            attr_list,
+            0,
+            _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            ctypes.byref(inheritable),
+            ctypes.sizeof(inheritable),
+            None,
+            None,
+        ):
             raise OSError(f"UpdateProcThreadAttribute failed: {_last_error()}")
         startup = _STARTUPINFOEXW()
         startup.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -319,21 +357,20 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
         cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
         # Sorted case-insensitively per CreateProcessW; the implicit terminator is the second NUL.
         env_block = ctypes.create_unicode_buffer(
-            "\0".join(
-                f"{key}={value}" for key, value in sorted(env.items(), key=lambda kv: kv[0].upper())
-            ) + "\0")
+            "\0".join(f"{key}={value}" for key, value in sorted(env.items(), key=lambda kv: kv[0].upper())) + "\0"
+        )
         info = _PROCESS_INFORMATION()
         flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_SUSPENDED | _CREATE_UNICODE_ENVIRONMENT
         if not k32.CreateProcessW(
-            None, cmdline, None, None, True, flags, env_block, cwd,
-            ctypes.byref(startup), ctypes.byref(info)):
+            None, cmdline, None, None, True, flags, env_block, cwd, ctypes.byref(startup), ctypes.byref(info)
+        ):
             raise OSError(f"CreateProcessW failed: {_last_error()}")
         try:
             # _open_reader consumes the read handle on every path: drop it at the call.
             reader_handle, read_handle = read_handle, None
             proc = JobProcess(
-                int(info.hProcess or 0), int(info.hThread or 0), int(info.dwProcessId),
-                _open_reader(reader_handle))
+                int(info.hProcess or 0), int(info.hThread or 0), int(info.dwProcessId), _open_reader(reader_handle)
+            )
         except BaseException:
             # No JobProcess owns these yet; the caller's kill-on-close job reaps the child.
             for handle in (info.hProcess, info.hThread):

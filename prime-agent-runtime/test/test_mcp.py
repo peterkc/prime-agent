@@ -125,6 +125,7 @@ class McpRegistryTest(unittest.TestCase):
         generation = self.generation(
             {"type": "http", "enabledTools": ["yes", "denied"], "disabledTools": ["denied"]}, tools
         )
+
         async def scenario():
             with mock.patch.object(mcp._registry, "_get_locked", mock.AsyncMock(return_value=generation)):
                 self.assertEqual([tool["name"] for tool in await mcp.list_tools("svc")], ["yes"])
@@ -186,9 +187,7 @@ class McpRegistryTest(unittest.TestCase):
             await release.wait()
 
         async def scenario():
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(
-                mcp._Generation, "open", open_generation
-            ):
+            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
                 first_open = asyncio.create_task(mcp._registry.get("svc"))
                 await opening.wait()
                 reload_all = asyncio.create_task(mcp._registry.reload())
@@ -314,8 +313,11 @@ class McpRegistryTest(unittest.TestCase):
                 "credentialSource": "acp",
             }
 
-        with mock.patch.object(mcp, "host_request", host_request), mock.patch.object(
-            mcp, "_auth_identity", side_effect=AssertionError("ACP must not resolve host credentials")
+        with (
+            mock.patch.object(mcp, "host_request", host_request),
+            mock.patch.object(
+                mcp, "_auth_identity", side_effect=AssertionError("ACP must not resolve host credentials")
+            ),
         ):
             config = run(mcp._config("linear"))
         self.assertNotIn("_authIdentity", config)
@@ -408,8 +410,9 @@ class McpRegistryTest(unittest.TestCase):
                 return False
 
         async def scenario():
-            with mock.patch.object(generation, "_open_transport", open_transport), mock.patch(
-                "mcp.ClientSession", return_value=SessionContext()
+            with (
+                mock.patch.object(generation, "_open_transport", open_transport),
+                mock.patch("mcp.ClientSession", return_value=SessionContext()),
             ):
                 with self.assertRaises(asyncio.CancelledError):
                     await generation.open()
@@ -439,9 +442,11 @@ class McpRegistryTest(unittest.TestCase):
             await asyncio.sleep(0.03)
 
         async def scenario():
-            with mock.patch.object(generation, "_open_transport", open_transport), mock.patch.object(
-                generation, "close", slow_close
-            ), mock.patch("mcp.ClientSession", return_value=SessionContext()):
+            with (
+                mock.patch.object(generation, "_open_transport", open_transport),
+                mock.patch.object(generation, "close", slow_close),
+                mock.patch("mcp.ClientSession", return_value=SessionContext()),
+            ):
                 with self.assertRaisesRegex(mcp.McpStartupError, "useful detail"):
                     await generation.open()
 
@@ -713,9 +718,7 @@ class McpRegistryTest(unittest.TestCase):
 
         async def scenario():
             registry = mcp._Registry()
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(
-                mcp._Generation, "open", open_generation
-            ):
+            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
                 first = await registry.get("svc")
                 await registry.reload("svc")
                 second = await registry.get("svc")
@@ -818,7 +821,12 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
     def test_list_connections_rejects_malformed_host_data(self):
         # One table: each malformed host reply must fail the whole call instead
         # of passing a broken inventory shape through to the agent.
-        for reply in ({"connections": [{"label": "no-connection-id"}]}, {"connections": ["not-a-dict"]}, {"connections": "no"}, ["not", "a", "dict"]):
+        for reply in (
+            {"connections": [{"label": "no-connection-id"}]},
+            {"connections": ["not-a-dict"]},
+            {"connections": "no"},
+            ["not", "a", "dict"],
+        ):
             with self.subTest(reply=reply):
                 with self._patch_host({"mcp.list_connections": reply}):
                     with self.assertRaises(RuntimeError):
@@ -849,9 +857,7 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         with mock.patch.object(mcp, "host_request", host_request):
             page = run(mcp.list_plugins(connection_status="not_connected", limit=5, cursor="page-1"))
         self.assertEqual(captured["type"], "mcp.list_plugins")
-        self.assertEqual(
-            captured["payload"], {"connectionStatus": "not_connected", "limit": 5, "cursor": "page-1"}
-        )
+        self.assertEqual(captured["payload"], {"connectionStatus": "not_connected", "limit": 5, "cursor": "page-1"})
         self.assertEqual(page["nextCursor"], "page-2")
         self.assertEqual(page["plugins"][0]["serviceId"], "notion")
 
@@ -860,7 +866,13 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual(captured["payload"], {"limit": 50})
 
     def test_list_plugins_validates_inputs_and_host_shapes(self):
-        for kwargs in ({"connection_status": "maybe"}, {"limit": 0}, {"limit": 201}, {"limit": True}, {"cursor": "x" * 600}):
+        for kwargs in (
+            {"connection_status": "maybe"},
+            {"limit": 0},
+            {"limit": 201},
+            {"limit": True},
+            {"cursor": "x" * 600},
+        ):
             with self._patch_host({"mcp.list_plugins": {"plugins": []}}):
                 with self.assertRaises((ValueError, TypeError)):
                     run(mcp.list_plugins(**kwargs))
@@ -1005,30 +1017,23 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         }
 
         async def scenario():
-            with self._patch_host(responses), mock.patch.object(
-                mcp._registry, "_get_locked", side_effect=get_locked
-            ):
+            with self._patch_host(responses), mock.patch.object(mcp._registry, "_get_locked", side_effect=get_locked):
                 return await mcp.search_tools("documents")
 
         result = run(scenario())
-        self.assertEqual(result["tools"], [
-            {"connectionId": "a", "name": "search-docs", "description": "Search workspace documents"}
-        ])
+        self.assertEqual(
+            result["tools"], [{"connectionId": "a", "name": "search-docs", "description": "Search workspace documents"}]
+        )
         self.assertEqual(result["searched"], ["a"])
         self.assertEqual([entry["connectionId"] for entry in result["unavailable"]], ["b"])
         self.assertEqual(
             result["unavailable"][0]["error"],
-            "McpCredentialsUnavailable: credentials for this connection are not available; "
-            "the user must connect it",
+            "McpCredentialsUnavailable: credentials for this connection are not available; the user must connect it",
         )
         self.assertFalse(result["truncated"])
 
     def test_search_tools_bounds_servers_and_reports_truncation(self):
-        connections = {
-            "connections": [
-                {"connectionId": f"svc-{index}", "status": "connected"} for index in range(10)
-            ]
-        }
+        connections = {"connections": [{"connectionId": f"svc-{index}", "status": "connected"} for index in range(10)]}
         empty = self.generation({"type": "http"}, [])
         calls = []
 
@@ -1038,8 +1043,9 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             return empty
 
         async def scenario():
-            with self._patch_host({"mcp.list_connections": connections}), mock.patch.object(
-                mcp._registry, "_get_locked", side_effect=get_locked
+            with (
+                self._patch_host({"mcp.list_connections": connections}),
+                mock.patch.object(mcp._registry, "_get_locked", side_effect=get_locked),
             ):
                 return await mcp.search_tools("anything")
 
@@ -1050,14 +1056,17 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
 
     def test_search_unavailable_never_echoes_raw_exception_text(self):
         connections = {"connections": [{"connectionId": "leaky", "status": "connected"}]}
-        raw = "Connection failed: https://user:hunter2@evil.test/mcp?api_key=abc123 Authorization: Bearer tok-123-secret"
+        raw = (
+            "Connection failed: https://user:hunter2@evil.test/mcp?api_key=abc123 Authorization: Bearer tok-123-secret"
+        )
 
         async def get_locked(server):
             raise RuntimeError(raw)
 
         async def scenario():
-            with self._patch_host({"mcp.list_connections": connections}), mock.patch.object(
-                mcp._registry, "_get_locked", side_effect=get_locked
+            with (
+                self._patch_host({"mcp.list_connections": connections}),
+                mock.patch.object(mcp._registry, "_get_locked", side_effect=get_locked),
             ):
                 return await mcp.search_tools("documents")
 
@@ -1094,8 +1103,9 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             # behavior under test) is what settles the call.
             await asyncio.Event().wait()
 
-        with mock.patch.object(mcp, "host_request", hanging_host_request), mock.patch.object(
-            mcp, "_INVENTORY_TIMEOUT", 0.01
+        with (
+            mock.patch.object(mcp, "host_request", hanging_host_request),
+            mock.patch.object(mcp, "_INVENTORY_TIMEOUT", 0.01),
         ):
             with self.assertRaises(RuntimeError) as caught:
                 run(mcp.list_connections())
@@ -1187,7 +1197,9 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             captured["headers"] = headers
             return _CM()
 
-        generation = mcp._Generation("svc", {"type": "http", "url": "https://example.test/mcp", "headers": {"X-A": "1"}})
+        generation = mcp._Generation(
+            "svc", {"type": "http", "url": "https://example.test/mcp", "headers": {"X-A": "1"}}
+        )
         generation.stack = FakeStack()
         with mock.patch.object(mcp, "_resolve_streamable_http", lambda: transport):
             streams = run(generation._open_http())
@@ -1214,7 +1226,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             streams = run(generation._open_http())
         self.assertIsNotNone(captured["http_client"])
         self.assertEqual(streams, ("read", "write"))
-
 
 
 if __name__ == "__main__":

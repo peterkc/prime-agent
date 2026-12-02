@@ -31,12 +31,8 @@ class WinJobTest(unittest.TestCase):
         args = self.k32.SetInformationJobObject.call_args.args
         self.assertEqual(args[0], 314)
         self.assertEqual(args[1], 9)  # JobObjectExtendedLimitInformation
-        info = ctypes.cast(
-            args[2], ctypes.POINTER(_winjob._JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
-        ).contents
-        self.assertEqual(
-            info.BasicLimitInformation.LimitFlags, _winjob.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        )
+        info = ctypes.cast(args[2], ctypes.POINTER(_winjob._JOBOBJECT_EXTENDED_LIMIT_INFORMATION)).contents
+        self.assertEqual(info.BasicLimitInformation.LimitFlags, _winjob.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
         self.assertEqual(info.BasicLimitInformation.LimitFlags, 0x2000)
         self.assertEqual(args[3], ctypes.sizeof(_winjob._JOBOBJECT_EXTENDED_LIMIT_INFORMATION))
         self.k32.CloseHandle.assert_not_called()
@@ -50,9 +46,16 @@ class WinJobTest(unittest.TestCase):
         self.assertIsNone(_winjob.create_job())
         self.k32.CloseHandle.assert_called_once_with(314)
 
-    def _wire_spawn_mocks(self, init_second=1, update=(1, 1), create_process=1,
-                          create_pipe=1, create_file=103, set_handle=(1, 1),
-                          sizing_writes=True):
+    def _wire_spawn_mocks(
+        self,
+        init_second=1,
+        update=(1, 1),
+        create_process=1,
+        create_pipe=1,
+        create_file=103,
+        set_handle=(1, 1),
+        sizing_writes=True,
+    ):
         # Happy-path plumbing for spawn_in_job; failure tests flip one return.
         captured = {}
 
@@ -82,8 +85,13 @@ class WinJobTest(unittest.TestCase):
         def create_process_w(app, cmdline, pattr, tattr, inherit, flags, env, cwd, si_ptr, pi_ptr):
             startup = ctypes.cast(si_ptr, ctypes.POINTER(_winjob._STARTUPINFOEXW)).contents
             captured["create"] = {
-                "app": app, "cmdline": cmdline.value, "inherit": inherit, "flags": flags,
-                "env": env[:], "cwd": cwd, "cb": startup.StartupInfo.cb,
+                "app": app,
+                "cmdline": cmdline.value,
+                "inherit": inherit,
+                "flags": flags,
+                "env": env[:],
+                "cwd": cwd,
+                "cb": startup.StartupInfo.cb,
                 "dwFlags": startup.StartupInfo.dwFlags,
                 "hStdInput": startup.StartupInfo.hStdInput,
                 "hStdOutput": startup.StartupInfo.hStdOutput,
@@ -111,10 +119,13 @@ class WinJobTest(unittest.TestCase):
             proc = _winjob.spawn_in_job(314, argv, "C:/work", env)
 
         # JOB_LIST carries the job; HANDLE_LIST caps inheritance to the write and NUL handles.
-        self.assertEqual(captured["updates"], [
-            (0x2000D, (314,), ctypes.sizeof(wintypes.HANDLE)),
-            (0x20002, (102, 103), 2 * ctypes.sizeof(wintypes.HANDLE)),
-        ])
+        self.assertEqual(
+            captured["updates"],
+            [
+                (0x2000D, (314,), ctypes.sizeof(wintypes.HANDLE)),
+                (0x20002, (102, 103), 2 * ctypes.sizeof(wintypes.HANDLE)),
+            ],
+        )
         # Both init calls (sizing + real) reserve two attribute slots.
         self.assertEqual([count for _, count in captured["init_calls"]], [2, 2])
         self.assertIsNone(captured["init_calls"][0][0])
@@ -165,9 +176,7 @@ class WinJobTest(unittest.TestCase):
                 open_reader.assert_not_called()
                 closed = sorted(c.args[0] for c in self.k32.CloseHandle.call_args_list)
                 self.assertEqual(closed, expected_closed)  # never the job handle
-                self.assertEqual(
-                    self.k32.DeleteProcThreadAttributeList.called, delete_called
-                )
+                self.assertEqual(self.k32.DeleteProcThreadAttributeList.called, delete_called)
                 if not kwargs.get("create_pipe", 1):
                     self.k32.CreateFileW.assert_not_called()  # nothing else touched
 
@@ -441,9 +450,7 @@ class WinJobTest(unittest.TestCase):
 
     def test_is_empty_maps_active_processes(self):
         def query(job, info_class, buffer, size, returned):
-            info = ctypes.cast(
-                buffer, ctypes.POINTER(_winjob._JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)
-            ).contents
+            info = ctypes.cast(buffer, ctypes.POINTER(_winjob._JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)).contents
             info.ActiveProcesses = self.active
             self.assertEqual(job, 314)
             self.assertEqual(info_class, 1)  # JobObjectBasicAccountingInformation

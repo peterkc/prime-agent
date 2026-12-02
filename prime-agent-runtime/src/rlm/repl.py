@@ -751,17 +751,10 @@ def _load_snapshot_value(blob: bytes, *, refuse_code: str | None = None) -> Any:
         def find_class(self, module, name):
             # dill reopens even closed handles in their original mode. Reject
             # the constructor before it can run, including in old snapshots.
-            if (
-                module in {"dill._dill", "dill.dill"}
-                and name == "_create_filehandle"
-            ):
+            if module in {"dill._dill", "dill.dill"} and name == "_create_filehandle":
                 raise ValueError("file and stream objects are not restored")
             # Bytecode from another Python version can crash this interpreter when it runs.
-            if (
-                refuse_code is not None
-                and module in {"dill._dill", "dill.dill"}
-                and name == "_create_code"
-            ):
+            if refuse_code is not None and module in {"dill._dill", "dill.dill"} and name == "_create_code":
                 raise ValueError(refuse_code)
             return super().find_class(module, name)
 
@@ -1030,9 +1023,7 @@ def _code_refusal(writer_python: str | None) -> str | None:
     return f"functions and classes saved by {writer} are not restored on Python {_PYTHON_TAG}"
 
 
-def _restore_state(
-    ns: dict[str, Any], path: str, committed: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
+def _restore_state(ns: dict[str, Any], path: str, committed: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
     try:
@@ -1107,9 +1098,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             for field in ("max_bytes", "max_variable_bytes"):
                 # Any present value must be a non-negative int; a JSON null is not a valid way to ask
                 # for the default, and a negative cap would prune every user variable from ns.
-                if field in req and (
-                    isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0
-                ):
+                if field in req and (isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0):
                     return {"error": f"{field} must be a non-negative integer"}
             # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
             if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
@@ -1150,17 +1139,14 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             except BaseException as exc:  # noqa: BLE001 - every request failure becomes an error event
                 outcome = ("error", None, _error_event(rid, exc))
     status, result, error = outcome
-    if (
-        committed
-        and _active["interrupted"]
-        and error is not None
-        and error.get("ename") == "KeyboardInterrupt"
-    ):
+    if committed and _active["interrupted"] and error is not None and error.get("ename") == "KeyboardInterrupt":
         # Recover only a protocol interrupt that landed after the commit; a user KeyboardInterrupt keeps interrupted reporting.
         status, result, error = "ok", committed[0], None
     if status != "ok":
-        reason = "interrupted" if error and error.get("ename") == "KeyboardInterrupt" else (
-            f"{error.get('ename')}: {error.get('evalue')}" if error else "failed"
+        reason = (
+            "interrupted"
+            if error and error.get("ename") == "KeyboardInterrupt"
+            else (f"{error.get('ename')}: {error.get('evalue')}" if error else "failed")
         )
         _send({"event": "done", "id": rid, "status": "error", "reason": reason})
         return
@@ -1182,9 +1168,7 @@ async def _handle_list_names(req: dict[str, Any], ns: dict[str, Any]) -> None:
     _send({"event": "done", "id": req["id"], "status": "ok", "names": _list_names(ns)})
 
 
-async def _handle_read_scratch_index(
-    req: dict[str, Any], ns: dict[str, Any]
-) -> None:
+async def _handle_read_scratch_index(req: dict[str, Any], ns: dict[str, Any]) -> None:
     # Exact built-ins only: namespace keys and subclasses can have hooks.
     missing = object()
     index = next(
@@ -1204,10 +1188,16 @@ async def _handle_read_scratch_index(
         else:
             index_status = "ok"
             total = len(index)
-    _send({
-        "event": "done", "id": req["id"], "status": "ok",
-        "entries": entries, "total": total, "index_status": index_status,
-    })
+    _send(
+        {
+            "event": "done",
+            "id": req["id"],
+            "status": "ok",
+            "entries": entries,
+            "total": total,
+            "index_status": index_status,
+        }
+    )
 
 
 async def _handle_request(
@@ -1404,9 +1394,7 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
 
 
 def _start_owner_watchdog() -> None:
-    threading.Thread(
-        target=_owner_watchdog, args=(_resolve_owner_pid(), os.getppid()), daemon=True
-    ).start()
+    threading.Thread(target=_owner_watchdog, args=(_resolve_owner_pid(), os.getppid()), daemon=True).start()
 
 
 _pump_out: _Pump
@@ -1458,6 +1446,7 @@ def main() -> None:
     # can be served, and every function that references asyncio runs only
     # after this point.
     import asyncio
+
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
