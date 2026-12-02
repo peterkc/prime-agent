@@ -9,18 +9,26 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
+	createEventBus,
+	createExtensionRuntime,
 	DefaultPackageManager,
 	ENV_AGENT_DIR,
+	ExtensionRunner,
+	ModelRegistry,
 	ModelRuntime,
+	SessionManager,
 	SettingsManager,
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadExtensionFromFactory } from "../../coding-agent/src/core/extensions/loader.ts";
 import { refreshModelCatalogs } from "../../coding-agent/src/modes/interactive/model-catalog-refresh.ts";
 import { ensureTool } from "../../coding-agent/src/utils/tools-manager.ts";
 import { checkForNewPiVersion } from "../../coding-agent/src/utils/version-check.ts";
 import { run } from "../src/cli.ts";
+import ipython from "../src/ipython.ts";
+import { applyNetworkDefault } from "../src/network.ts";
 
 const scenarios = [
 	{ network: undefined, inherited: undefined, offline: true },
@@ -45,6 +53,7 @@ beforeEach(() => {
 	mkdirSync(agentDir);
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
 	vi.stubEnv("PATH", dir);
+	vi.stubEnv("PRIME_AGENT_ORIGINAL_PI_OFFLINE", undefined);
 	vi.stubEnv("PI_SKIP_VERSION_CHECK", undefined);
 	vi.stubEnv("PI_CODING_AGENT", undefined);
 	vi.stubEnv("AI_AGENT", undefined);
@@ -189,7 +198,6 @@ async function cli(args: string[], input = "", waitFor?: Promise<void>) {
 		cwd: dir,
 		env: { ...process.env },
 		stdio: ["pipe", "pipe", "pipe"],
-		timeout: 4_000,
 	});
 	let stdout = "";
 	let stderr = "";
@@ -201,7 +209,10 @@ async function cli(args: string[], input = "", waitFor?: Promise<void>) {
 	});
 	const closed = once(child, "close");
 	cleanups.push(async () => {
-		if (child.exitCode === null && child.signalCode === null) child.kill();
+		if (child.exitCode === null && child.signalCode === null) {
+			// The test runner bounds the wait; never wait on graceful shutdown after a failed test.
+			child.kill("SIGKILL");
+		}
 		await closed;
 	});
 	if (waitFor) {
@@ -376,10 +387,10 @@ describe("AC-17 management network", () => {
 		[
 			["install"],
 			["remove"],
+			["uninstall"],
 			["update"],
 			["update", "--extensions"],
 			["auth", "login"],
-			["kernel", "setup"],
 			["--agent-dir", "agent", "update"],
 		].flatMap((argv) => [undefined, "0", "1"].map((inherited) => ({ argv, inherited }))),
 	)("explicit command $argv preserves $inherited", async ({ argv, inherited }) => {
@@ -387,9 +398,94 @@ describe("AC-17 management network", () => {
 		vi.stubEnv("PI_OFFLINE", inherited);
 		await run(argv, async () => expect(process.env.PI_OFFLINE).toBe(inherited));
 	});
+
+	it.each(["1", "true", "ON"])("network requires exact on, not %s", async (network) => {
+		vi.stubEnv("PRIME_AGENT_NETWORK", network);
+		vi.stubEnv("PI_OFFLINE", undefined);
+		await run([], async () => expect(process.env.PI_OFFLINE).toBe("1"));
+	});
+
+	it.each(
+		[
+			["auth", "logout"],
+			["kernel", "setup"],
+			["kernel", "start"],
+			["-p", "update"],
+			["--", "update"],
+			["--agent-dir", "update"],
+		].map((argv) => ({ argv })),
+	)("non-network arguments $argv stay offline", async ({ argv }) => {
+		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_OFFLINE", undefined);
+		await run(argv, async () => expect(process.env.PI_OFFLINE).toBe("1"));
+	});
+
+	it("explicit command retains false-like offline value even with opt-in", async () => {
+		vi.stubEnv("PRIME_AGENT_NETWORK", "on");
+		vi.stubEnv("PI_OFFLINE", "0");
+		await run(["install"], async () => expect(process.env.PI_OFFLINE).toBe("0"));
+	});
+
+	it.each([undefined, "0", "1"].flatMap((inherited) => ["update", "opt-in"].map((mode) => ({ inherited, mode }))))(
+		"nested $mode restores user offline value $inherited",
+		async ({ inherited, mode }) => {
+			vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+			vi.stubEnv("PI_OFFLINE", inherited);
+			await run([], async () => {
+				expect(process.env.PI_OFFLINE).toBe("1");
+				if (mode === "opt-in") vi.stubEnv("PRIME_AGENT_NETWORK", "on");
+				applyNetworkDefault(mode === "update" ? ["update"] : []);
+				expect(process.env.PI_OFFLINE).toBe(mode === "opt-in" && inherited === "0" ? undefined : inherited);
+			});
+		},
+	);
+
+	it("startup notice recognizes managed fd and rg outside PATH", async () => {
+		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_OFFLINE", undefined);
+		mkdirSync(join(agentDir, "bin"));
+		for (const tool of ["fd", "rg"])
+			writeFileSync(join(agentDir, "bin", tool + (process.platform === "win32" ? ".exe" : "")), "", { mode: 0o755 });
+		const model = await modelFixture();
+		configureModels("local", model.url);
+		const result = await cli(["--print", ...modelArgs, "test"]);
+		expect(result.code, result.stderr).toBe(0);
+		expect(result.stderr).not.toContain("PRIME_AGENT_NETWORK=on");
+	});
 });
 
+const configuredHeaders = {
+	"hTtP-ReFeReR": "https://example.invalid",
+	"uSeR-aGeNt": "custom-agent",
+	"X-oPeNrOuTeR-TiTlE": "Custom title",
+	"X-OpenRouter-CaTeGoRiEs": "custom-category",
+	"X-Billing-Invoke-Origin": "custom-origin",
+	"X-OpenCode-Client": "custom-client",
+};
+
 describe("AC-18 provider identity", () => {
+	it.each([
+		{ label: "no headers", input: {} },
+		{ label: "configured headers", input: configuredHeaders },
+	])("registered handler leaves User-Agent unchanged with $label", async ({ input }) => {
+		const runtime = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(ipython, dir, createEventBus(), runtime);
+		const models = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+		const runner = new ExtensionRunner(
+			[extension],
+			runtime,
+			dir,
+			SessionManager.inMemory(),
+			new ModelRegistry(models),
+		);
+		const output = await runner.emitBeforeProviderHeaders({ ...input });
+		const userAgent = (headers: Readonly<Record<string, string | null>>) =>
+			Object.entries(headers).filter(([name]) => name.toLowerCase() === "user-agent");
+		expect(userAgent(output)).toEqual(userAgent(input));
+		if (input === configuredHeaders) expect(output).toEqual(configuredHeaders);
+		else expect(Object.values(output)).toEqual([null, null, null, null, null]);
+	});
+
 	it.each(
 		["openrouter", "nvidia", "opencode", "local"].flatMap((provider) =>
 			[undefined, "provider", "model"].map((configured) => ({ provider, configured })),
@@ -398,40 +494,21 @@ describe("AC-18 provider identity", () => {
 		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		const model = await modelFixture();
-		const custom = { "http-referer": "https://example.invalid", "user-agent": "custom-agent" };
 		configureModels(
 			provider,
 			model.url,
-			configured === "provider" ? custom : undefined,
-			configured === "model" ? custom : undefined,
+			configured === "provider" ? configuredHeaders : undefined,
+			configured === "model" ? configuredHeaders : undefined,
 		);
 		const result = await cli(["--print", ...modelArgs, "--provider", provider, "test"]);
 		expect(result.code, result.stderr).toBe(0);
 		expect(result.stdout).toContain("done");
 		expect(model.headers).toHaveLength(1);
 		const headers = model.headers[0];
-		console.log(
-			provider,
-			configured,
-			Object.fromEntries(
-				[
-					"user-agent",
-					"http-referer",
-					"x-opencode-client",
-					"x-billing-invoke-origin",
-					"x-openrouter-title",
-					"x-openrouter-categories",
-				].map((name) => [name, headers[name]]),
-			),
-		);
-		expect(headers["user-agent"]).toBe(configured ? "custom-agent" : `prime-agent/${VERSION}`);
-		expect(headers["http-referer"]).toBe(configured ? "https://example.invalid" : undefined);
-		for (const name of [
-			"x-opencode-client",
-			"x-billing-invoke-origin",
-			"x-openrouter-title",
-			"x-openrouter-categories",
-		])
-			expect(headers[name], name).toBeUndefined();
+		const piUserAgent = `pi/${VERSION} (${process.platform}; node/${process.version}; ${process.arch})`;
+		for (const [name, value] of Object.entries(configuredHeaders)) {
+			const key = name.toLowerCase();
+			expect(headers[key], name).toBe(configured ? value : key === "user-agent" ? piUserAgent : undefined);
+		}
 	});
 });
