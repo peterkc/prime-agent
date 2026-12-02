@@ -11,8 +11,8 @@ event.
 - Requests arrive on fd 0 (stdin).
 - Events leave on a private dup of the original fd 1, made before anything else
   runs. Every frame is one locked write sequence, so frames never interleave.
-  The runtime defers a targeted SIGINT during a frame write until the frame is
-  complete.
+  The runtime defers a targeted SIGINT during a main-thread protocol write
+  until that write is complete.
 - Python-level writes through `sys.stdout`/`sys.stderr` are intercepted at
   write time, tagged with the writing context's cell id, and shipped straight
   to the protocol.
