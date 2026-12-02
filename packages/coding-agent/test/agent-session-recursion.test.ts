@@ -36,6 +36,7 @@ import {
 	createRlmRunHostHandler,
 	type SubagentRuntimeHost,
 } from "../src/core/rlm-runtime.js";
+import { SEMANTIC_EDGES_LEDGER_FILENAME } from "../src/core/semantic-edges.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import type { Skill } from "../src/core/skills.js";
@@ -511,16 +512,42 @@ describe("AgentSession rlm recursion", () => {
 		expect(createDefaultRlmSubagentSessionName("x".repeat(200), "sub-a1b2c3d4")).toHaveLength(64);
 	});
 
-	it("persists the spawned child's parent edge and derived runtime depth in its header", async () => {
-		const root = createSession({ depth: 2, maxDepth: 4 });
-		const result = await root.runRlmChild("persist my tree position");
-		if (!result.session_dir) throw new Error("Missing child session directory");
-		const child = root.getRlmChildSession(basename(result.session_dir));
-		if (!child?.sessionFile || !root.sessionFile) throw new Error("Missing persisted session paths");
+	it.each([
+		{ name: "file-backed root", inMemory: false, rootDepth: 0, nested: false, expectedDepth: 1 },
+		{ name: "in-memory root", inMemory: true, rootDepth: 0, nested: false, expectedDepth: 1 },
+		{ name: "child of an in-memory root", inMemory: true, rootDepth: 0, nested: true, expectedDepth: 2 },
+		{ name: "file-backed depth-2 parent", inMemory: false, rootDepth: 2, nested: false, expectedDepth: 3 },
+	])("persists the spawned child's parent edge and derived runtime depth in its header: $name", async (row) => {
+		const root = createSession({
+			depth: row.rootDepth,
+			maxDepth: 4,
+			sessionManager: row.inMemory ? SessionManager.inMemory(tempDir) : undefined,
+			rlmSessionDir: join(tempDir, "rlm"),
+		});
+		expect(root.rlmDepth).toBe(row.rootDepth);
+		expect(Boolean(root.sessionFile)).toBe(!row.inMemory);
+
+		async function spawnChild(parent: AgentSession): Promise<AgentSession> {
+			const result = await parent.runRlmChild("persist my tree position");
+			await parent.waitForRlmQuiescence();
+			const child = parent.getRlmChildSession(result.rlm_child_id);
+			if (!child) throw new Error("Missing child session");
+			return child;
+		}
+
+		const parent = row.nested ? await spawnChild(root) : root;
+		if (row.nested) expect(parent.rlmDepth).toBe(1);
+		const child = await spawnChild(parent);
+		if (!child.sessionFile) throw new Error("Missing persisted child session path");
 
 		const header = JSON.parse(readFileSync(child.sessionFile, "utf8").split("\n")[0] ?? "{}");
-		expect(header).toMatchObject({ parentSession: root.sessionFile, rlmDepth: 3 });
-		expect(child.rlmDepth).toBe(3);
+		expect(header).toMatchObject({ id: child.sessionId, rlmDepth: row.expectedDepth });
+		expect(header.parentSession).toBe(parent.sessionFile);
+		expect(child.rlmDepth).toBe(header.rlmDepth);
+		const sessionFiles = readdirSync(dirname(child.sessionFile)).filter(
+			(name) => name.endsWith(".jsonl") && name !== SEMANTIC_EDGES_LEDGER_FILENAME,
+		);
+		expect(sessionFiles).toEqual([basename(child.sessionFile)]);
 	});
 
 	it("refuses a subagent name a top-level session holds in the mesh directory, before admission", async () => {
