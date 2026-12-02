@@ -404,3 +404,22 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi enforces the same checkout ownership,
   Git ref and symlink-removal rules.
+
+## Prime Python thin slice
+
+- **Files:** `package.json`, `package-lock.json`, `.github/workflows/fork-ci.yml`
+- **Reason:** Build the private `packages/prime` workspace after pi's packages in
+  both build chains. Record its workspace in the npm lockfile and sync the kernel
+  runtime before tests.
+- **Kind:** required integration
+- **Removal condition:** Remove when Prime no longer uses a separate workspace
+  package, or pi's native workspace build and tests discover it without these root changes.
+
+## HTTP dispatcher SDK export
+
+- **Files:** `packages/coding-agent/src/index.ts`
+- **Reason:** Let Prime configure pi's HTTP dispatcher before calling `main`,
+  including credential commands that run before `main` configures its dispatcher.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove when pi exports the same function or exposes
+  equivalent CLI setup through its SDK.
