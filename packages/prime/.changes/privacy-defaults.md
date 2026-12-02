@@ -1,0 +1,2 @@
+- Changed management network access to opt in with `PRIME_AGENT_NETWORK=on`, while explicit network commands keep their inherited settings.
+- Changed provider identification to a short Prime user agent and removed pi attribution headers unless configured by the user.
