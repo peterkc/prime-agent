@@ -84,7 +84,7 @@ class IpythonKernelProvisioner {
 		const runtimeDir = fileURLToPath(new URL("../runtime/", import.meta.url));
 		if (!python) throw new Error(`Set ${variable} to a Python interpreter with the runtime from ${runtimeDir}.`);
 		const signal = this.startupAbort.signal;
-		const check = spawnHidden(python, ["-c", "import rlm.repl, dill"], {
+		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
 			stdio: ["ignore", "ignore", "pipe"],
 			timeout: 5000,
@@ -153,7 +153,9 @@ class IpythonKernelProvisioner {
 				const failed = restored?.failed.map((entry) => entry.name) ?? [];
 				notices.push(
 					notSaved.length ? `Not saved: ${notSaved.join(", ")}` : "",
-					restored === null ? "Kernel snapshot could not be restored; all saved names were lost." : "",
+					restored === null
+						? "Kernel snapshot could not be restored; all saved names were lost from the running namespace."
+						: "",
 					failed.length ? `Failed to revive: ${failed.join(", ")}` : "",
 				);
 				manager.markRestoredNamespaceFresh();
@@ -162,6 +164,8 @@ class IpythonKernelProvisioner {
 			return manager;
 		} catch (error) {
 			await manager.shutdown({ snapshot: false });
+			const notice = manager.takeSnapshotPreservationNotice();
+			if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
 			throw error;
 		}
 	}
@@ -266,12 +270,17 @@ function createIpythonToolDefinition(
 			let result: ExecuteResult;
 			try {
 				result = await manager.execute(params.code, { signal, onStream });
+			} catch (error) {
+				const notice = manager.takeSnapshotPreservationNotice();
+				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
+				throw error;
 			} finally {
 				clearTimeout(updateTimer);
 				emitOutputUpdate();
 			}
 			const output = [
 				provisioner.takeRestoreNotice(),
+				manager.takeSnapshotPreservationNotice(),
 				result.stdout,
 				result.stderr,
 				result.result,

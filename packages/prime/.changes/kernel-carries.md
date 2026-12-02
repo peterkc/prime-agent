@@ -1,0 +1,7 @@
+- Fixed failed Python restore retries to preserve the previous snapshot and report whether it was moved or saving is blocked.
+- Fixed Python startup to load the installed runtime while still letting cells import project modules.
+- Fixed Windows orphan process checks so they no longer run a powershell.exe found in the current folder and no longer hang.
+- Fixed Python protocol frames so an interrupt or output from forked workers no longer tears them.
+- Fixed Python snapshots to sync their files before they replace the previous ones.
+- Fixed Python snapshots to report skipped names, without listing Python's dunder names.
+- Fixed Windows bash startup so it no longer launches PowerShell.

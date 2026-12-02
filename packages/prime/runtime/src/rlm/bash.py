@@ -1156,28 +1156,41 @@ def _darwin_process_start_id(pid: int) -> str | None:
         return None
 
 
+def _windows_process_start_id(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle_type = wintypes.HANDLE
+        time_ptr = ctypes.POINTER(wintypes.FILETIME)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = handle_type
+        k32.CloseHandle.argtypes = [handle_type]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.GetProcessTimes.argtypes = [handle_type] + [time_ptr] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        query_limited_information = 0x1000
+        handle = k32.OpenProcess(query_limited_information, False, pid)
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return None
+        finally:
+            k32.CloseHandle(handle)
+    except (AttributeError, OSError, OverflowError, ValueError):
+        return None
+    creation = times[0]
+    filetime = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    # FILETIME counts 100 ns units since 1601; .NET Ticks count from year 1.
+    return f"win:{filetime + 504_911_232_000_000_000}"
+
+
 def _process_start_id(pid: int) -> str | None:
     if os.name == "nt":
-        # Mirrors getWindowsProcessStartId in session-lease.ts byte-for-byte so
-        # the host's identity comparison matches the journaled string.
-        try:
-            out = subprocess.run(
-                [
-                    _system32("WindowsPowerShell", "v1.0", "powershell.exe"),
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"([System.Diagnostics.Process]::GetProcessById({pid})).StartTime.ToUniversalTime().Ticks",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=_helper_env(),
-            ).stdout.strip()
-            return f"win:{out}" if out.isdigit() else None
-        except (OSError, subprocess.SubprocessError):
-            return None
+        return _windows_process_start_id(pid)
     if sys.platform == "darwin":
         start_id = _darwin_process_start_id(pid)
         if start_id is not None:

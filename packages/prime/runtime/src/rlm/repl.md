@@ -11,13 +11,15 @@ event.
 - Requests arrive on fd 0 (stdin).
 - Events leave on a private dup of the original fd 1, made before anything else
   runs. Every frame is one locked write sequence, so frames never interleave.
+  The runtime defers a targeted SIGINT during a main-thread protocol write
+  until that write is complete.
 - Python-level writes through `sys.stdout`/`sys.stderr` are intercepted at
   write time, tagged with the writing context's cell id, and shipped straight
   to the protocol.
 - fds 1 and 2 are redirected into pipes at startup; pump threads read them and
   ship the bytes as `stdout`/`stderr` events with `id: null` — raw fd bytes
-  (`os.write`, `sys.stdout.buffer.write`, C extensions, subprocesses) are never
-  attributed to a cell.
+  (`os.write`, `sys.stdout.buffer.write`, C extensions, subprocesses, and
+  Python writes from forked children) are never attributed to a cell.
   Neither channel can corrupt protocol framing. Ordering is preserved within
   each channel, not across them.
 - fd 0 is rebound to `/dev/null` after the reader thread takes it, so user
@@ -146,22 +148,25 @@ dict verbatim. Replies are routed on the reader thread like `interrupt` —
 never through the request queue, since the awaiting cell is itself the
 in-flight execute. Replies for unknown ids, or for a request whose awaiting
 cell was cancelled, are dropped. `rlm.repl.is_active()` reports whether the
-process is serving the protocol (importing the module does not count).
+process is serving the protocol. It returns false in a forked child or when
+code only imports the module.
 
 ## Snapshot / restore
 
 `snapshot` serializes the user namespace with `dill` (recurse mode), one name
-at a time: `_`-prefixed names and
-`{rlm, mcp, bash, asyncio, In, Out, get_ipython, exit, quit, open}` are always
-skipped; a name whose pickle exceeds `max_variable_bytes` or would push the
-total over `max_bytes` is skipped and reported. With `prune_oversized`, only
-names exceeding the per-variable cap (`max_variable_bytes`) are also deleted
-from the namespace and listed in `pruned`; names skipped for the aggregate
-`max_bytes` cap are reported in `skipped` but kept in the namespace. The
-payload is written atomically (tmp file + `os.replace`) and a JSON manifest
-(`version`, `savedNames`, `skipped`, `pruned`, `bytes`, `pythonVersion`,
-`timestamp`) is written to `manifest_path`. A manifest write failure fails the
-snapshot (and nothing is pruned).
+at a time. It silently skips the scratch name `_`, names that start and end
+with `__`, and `{rlm, mcp, bash, asyncio, In, Out, get_ipython, exit, quit, open}`.
+It reports other `_`-prefixed names as private and reports non-string keys and
+keys that cannot be encoded as UTF-8. It also skips and reports a name if its
+pickle exceeds `max_variable_bytes` or would push the total over `max_bytes`.
+With `prune_oversized`, only names over `max_variable_bytes` are deleted from
+the namespace and listed in `pruned`.
+
+The runtime writes the payload and a JSON manifest (`version`, `savedNames`,
+`skipped`, `pruned`, `bytes`, `pythonVersion`, `timestamp`) to separate temporary
+files. It flushes and `fsync`s both before replacing each destination with
+`os.replace`. The replacements are atomic individually, not as a pair. A
+manifest write failure fails the snapshot and leaves the namespace unpruned.
 
 `restore` loads the payload and revives each name independently; a missing
 file yields an ok empty restore with `reason:"snapshot not found"`, a corrupt
