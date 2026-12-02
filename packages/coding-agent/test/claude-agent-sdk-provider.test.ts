@@ -259,7 +259,6 @@ it.each(["missing binary", "superseded output", "execution error with max_tokens
 				};
 				return;
 			}
-			yield { type: "assistant", error: "authentication_failed", message: { content: [] } };
 		});
 		if (scenario === "missing binary") {
 			writeFileSync(join(f.dir, "claude-sdk.json"), JSON.stringify({ enabled: true }));
