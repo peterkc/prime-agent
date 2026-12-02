@@ -327,6 +327,8 @@ it("F6: kernel startup leaves pi's signal handlers alone and removes the journal
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 
+// pi's own module-load listeners (signal-exit) belong to the baseline; only Prime's module may add none.
+await import("@earendil-works/pi-coding-agent");
 const signals = ["SIGINT", "SIGTERM", "beforeExit"];
 const before = signals.map((signal) => process.rawListeners(signal));
 const { ReplKernelManager } = await import(${JSON.stringify(module)});
@@ -337,7 +339,7 @@ assert.equal(readdirSync(${JSON.stringify(parent)}).length, 1);
 process.exit(23);
 `,
 			],
-			{ encoding: "utf8", timeout: 4_000 },
+			{ cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 4_000 },
 		);
 		expect(child.error).toBeUndefined();
 		expect(child.status, child.stderr).toBe(23);
