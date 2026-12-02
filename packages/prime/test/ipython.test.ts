@@ -398,6 +398,53 @@ describe("ipython extension boundary", () => {
 		else expect(text(result)).not.toContain("cannot import");
 	});
 
+	it("pi-106yx: completes a partial stream frame before delivering SIGINT", async () => {
+		const { cell } = await host(false);
+		const result = await cell(`
+import os
+from rlm import repl
+marker = 41
+original_write = os.write
+
+def interrupt_after_prefix(fd, data):
+    if fd == repl._protocol_fd and b"interrupted-stream" in data.tobytes():
+        os.write = original_write
+        count = original_write(fd, data[:20])
+        repl._request_interrupt(repl._current_cell.get())
+        return count
+    return original_write(fd, data)
+
+os.write = interrupt_after_prefix
+try:
+    print("interrupted-stream")
+finally:
+    os.write = original_write
+`);
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain("interrupted-stream");
+		expect(text(result)).toContain("KeyboardInterrupt");
+		expect(text(await cell("marker + 1")).trim()).toBe("42");
+	});
+
+	it("pi-106yx: routes forked-worker stdout through the raw output pipe", async () => {
+		const { cell } = await host(false);
+		const result = await cell(`
+import os
+import warnings
+from rlm import repl
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", category=DeprecationWarning, message="This process.*")
+    pid = os.fork()
+if pid == 0:
+    print(f"worker protocol active: {repl.is_active()}")
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+print(os.waitstatus_to_exitcode(status))
+`);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result).trim()).toBe("0\n\n[background output (unattributed)]\nworker protocol active: False");
+	});
+
 	it("L1: a silent nonzero interpreter probe reports its exit code", async () => {
 		const { cell, dir } = await host(false);
 		const failing = join(dir, "failing-python");
@@ -518,7 +565,7 @@ describe("ipython extension boundary", () => {
 		expect(text(result)).not.toContain("all saved names were lost");
 		if (mode === "partial") expect(text(result)).toContain("Failed to revive: failed_to_revive");
 		else {
-			expect(text(result).trim()).toBe("41");
+			expect(text(result).trim()).toBe("Not saved: _retry\n41");
 			expect(text(await cell("type(failed_to_revive).__name__", reopened)).trim()).toBe("'Value'");
 		}
 		expect(text(await cell("42", reopened)).trim()).toBe("42");
@@ -820,7 +867,7 @@ describe("ipython extension boundary", () => {
 			const restored = await cell("x", current);
 			expect(restored.isError).toBe(false);
 			expect(text(restored)).toContain("41");
-			expect(text(restored)).toContain("Not saved: unsavable");
+			expect(text(restored)).toContain("Not saved: _lost, unsavable");
 			expect(text(restored)).toContain("Failed to revive: failed_to_revive");
 			const next = await cell("x", current);
 			expect(text(next).trim()).toBe("41");

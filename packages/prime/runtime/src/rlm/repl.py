@@ -59,6 +59,10 @@ _PAYLOAD_CAP = 16 * 1024 * 1024
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
 # IPython-injected names that may appear in a snapshot payload; never restored.
 _RESTORE_SKIP = {"In", "Out", "get_ipython"}
+_NAMESPACE_METADATA = {
+    "_", "__builtins__", "__doc__", "__loader__", "__name__", "__package__",
+    "__spec__",
+}
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
@@ -94,18 +98,33 @@ _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
 _sigint_target: str | None = None
 _finishing_rid: str | None = None
 _handoff_interrupted = False
+_writing_main_frame = False
+_frame_interrupted = False
 
 
 def _send(event: dict[str, Any]) -> None:
-    """Write one protocol frame; the locked single write keeps frames atomic."""
+    """Serialize all writes of a frame, including partial writes."""
+    global _writing_main_frame, _frame_interrupted
+    if not is_active():
+        return
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
-    with _write_lock:
-        view = memoryview(data)
-        try:
-            while view:
-                view = view[os.write(_protocol_fd, view) :]
-        except OSError:
-            pass
+    on_main = threading.current_thread() is threading.main_thread()
+    try:
+        with _write_lock:
+            if on_main:
+                _writing_main_frame = True
+            view = memoryview(data)
+            try:
+                while view:
+                    view = view[os.write(_protocol_fd, view) :]
+            except OSError:
+                pass
+    finally:
+        if on_main:
+            _writing_main_frame = False
+            if _frame_interrupted:
+                _frame_interrupted = False
+                _sigint_handler(signal.SIGINT, None)
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
@@ -157,7 +176,7 @@ def active_cell_task() -> asyncio.Task[Any] | None:
 
 async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     """Send one typed request to the host and await its raw reply dict."""
-    if _loop is None:
+    if not is_active() or _loop is None:
         raise RuntimeError("repl runtime is not serving")
     if _host_closed:
         raise RuntimeError("host connection closed; host_request cannot be answered")
@@ -332,6 +351,9 @@ class _TaggedWriter(io.TextIOBase):
     def write(self, text: str) -> int:
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+        if not is_active():
+            self._buffer.write(text.encode(self.encoding, self.errors))
+            return len(text)
         if text:
             cell_id = _current_cell.get()
             with self._frame_lock:
@@ -374,6 +396,12 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
 
 
 def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
+    global _frame_interrupted
+    # Only the main thread can run the handler. Do not raise into a short
+    # write; retry delivery after the whole frame and lock are released.
+    if _writing_main_frame:
+        _frame_interrupted = True
+        return
     # asyncio loads by the time any task can be active (main() imports it), so
     # this is a cached sys.modules hit even inside the signal handler.
     import asyncio
@@ -831,14 +859,32 @@ def _snapshot_state(
                 # cap up front, so a completed record can never overflow it (no prefix re-dump).
                 total = fh.write(_SNAPSHOT_MAGIC)
                 for name in list(ns.keys()):
-                    if name.startswith("_") or name in _ALWAYS_SKIP:
+                    if not isinstance(name, str):
+                        skipped.append({
+                            "name": "<non-string key>",
+                            "reason": "namespace key is not a string",
+                        })
+                        continue
+                    if name in _ALWAYS_SKIP or name in _NAMESPACE_METADATA:
+                        continue
+                    try:
+                        encoded = name.encode("utf-8")
+                    except UnicodeEncodeError:
+                        skipped.append({
+                            "name": name.encode(
+                                "utf-8", "backslashreplace"
+                            ).decode("utf-8"),
+                            "reason": "namespace key is not valid UTF-8",
+                        })
+                        continue
+                    if name.startswith("_"):
+                        skipped.append({"name": name, "reason": "private name"})
                         continue
                     value = ns.get(name, missing)
                     if value is missing:
                         # A background thread deleted the name after the key listing.
                         skipped.append({"name": name, "reason": "deleted during snapshot"})
                         continue
-                    encoded = name.encode("utf-8")
                     # Record header: 4-byte name length + 8-byte blob length, plus the name itself.
                     budget = max_bytes - total - 12 - len(encoded)
                     # Prune mode measures at the full per-variable cap: only that cap decides
@@ -869,6 +915,8 @@ def _snapshot_state(
                     fh.write(blob)
                     total += 12 + len(encoded) + len(blob)
                     saved.append(name)
+                fh.flush()
+                os.fsync(fh.fileno())
                 saved.sort()
                 pruned = sorted(name for name in oversized if name in ns) if prune_oversized else []
                 manifest = {
@@ -884,6 +932,8 @@ def _snapshot_state(
                 fh, manifest_tmp = stage_temp(manifest_path, "w")
                 with fh:
                     json.dump(manifest, fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
         except BaseException as err:  # noqa: BLE001 - Exception -> error dict, rest propagates
             if not isinstance(err, Exception):
                 raise  # e.g. KeyboardInterrupt: clean up (outer finally), then propagate
@@ -1382,11 +1432,22 @@ _pump_out: _Pump
 _pump_err: _Pump
 
 
+def _close_in_fork_child() -> None:
+    # A forked process inherits descriptors and possibly held locks, but its
+    # raw stdout/stderr already lead back to the parent runtime's pumps.
+    global _protocol_fd
+    fd, _protocol_fd = _protocol_fd, -1
+    if fd >= 0:
+        os.close(fd)
+
+
 def _setup_fds() -> int:
     """Reserve stdout for the protocol; route fds 1/2 through captured pipes."""
     global _protocol_fd, _pump_out, _pump_err
     _protocol_fd = os.dup(1)
     os.set_inheritable(_protocol_fd, False)
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_close_in_fork_child)
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     os.dup2(out_w, 1)
