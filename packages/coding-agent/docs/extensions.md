@@ -143,7 +143,7 @@ Prime Agent ships these built-in extensions:
 - **Claude Agent SDK** is off by default. To list Anthropic models under `claude-sdk`,
   set `"enabled": true` in the global agent folder's `claude-sdk.json` and run `/reload`. Select
   `claude-sdk/<model ID>` to use Claude Code 2.1.248 or later with Prime tools.
-  Run `claude auth login` in your terminal before your first turn. Prime loads the
+  Follow your profile's login command below before your first turn. Prime loads the
   SDK on that turn, not when it lists models. By default Prime looks for `claude`
   on `PATH`. To select another executable, set `claudePath` in the global agent
   folder's `claude-sdk.json`, for example `{"enabled":true,"claudePath":"/opt/bin/claude"}`.
@@ -154,15 +154,49 @@ Prime Agent ships these built-in extensions:
   SDK activity. The default is 300 seconds. Keepalives do not reset the timeout.
   Project settings do not override this file. Displayed cost uses catalog rates.
 
-  Run `/claude-sdk` to check the default profile's login state, edit settings,
+  Run `/claude-sdk` to manage profiles, check their login states, edit settings,
   and see the limits that Claude Code reported. The Limits view does not fetch
   quota data. Settings shows the installed Claude Code version and the version
   the SDK targets. Choose **Edit one setting** if your client cannot show the form.
   Changes apply on the next query. If Prime registered the provider as unavailable,
   run `/reload` after correcting the settings.
 
+  Set `profiles` in `claude-sdk.json` to an ordered list, for example:
+
+  ```json
+  {"enabled":true,"profiles":[{"name":"default"},{"name":"work","config_dir":"/path/to/work"}],"active":"work"}
+  ```
+
+  New sessions start on `active`, or on the first listed profile when `active` is absent.
+  A session keeps its stored profile across edits, compaction, reloads and restarts.
+  A fork, clone or subagent gets its own session ID and starts on the default profile,
+  not the parent's stored or pinned profile.
+  With no list, Prime uses one profile named `default`. At most one listed profile can omit
+  `config_dir`; it inherits `CLAUDE_CONFIG_DIR`, or uses Claude Code's default folder.
+  A configured `config_dir` must be absolute. A relative path, including `~/...`, makes the file invalid.
+  No two profiles can use the same folder, comparing normalized paths without regard to ASCII
+  letter case. For the profile without `config_dir`, that folder is the inherited
+  `CLAUDE_CONFIG_DIR`, or `~/.claude` when it is unset. It depends on the environment of the
+  Prime process, so the daemon and a terminal can see different defaults.
+  Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
+
+  In **Profiles**, select a profile and choose **Show login command**. Run the command in another
+  terminal: `CLAUDE_CONFIG_DIR=<folder> claude auth login` for a configured folder. For the profile
+  without `config_dir` it is `CLAUDE_CONFIG_DIR=<inherited> claude auth login` when Prime inherited
+  `CLAUDE_CONFIG_DIR`, or `claude auth login` otherwise. Prime does not run login or read files in the
+  login folder. If a turn fails because Claude is not logged in, the error shows the same command.
+  Select a profile to pin it to this session, or type `/claude-sdk pin <name>`. A changed profile starts
+  a new Claude Code conversation with the session history. Unpinning keeps the stored profile.
+  Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps
+  its folder and login. A session pinned to a removed profile stops until you change or clear its pin;
+  an unpinned session whose stored profile was removed takes the current default.
+
+  A rejected rate limit ends the turn on its own profile. Prime reports the reset time if Claude Code
+  supplies a future one. The provider never switches profiles in response to usage or a limit.
+  A native Prime retry is a new provider call. An event reporting paid overage in use does not stop a turn.
+
   When Claude Code reports that a limit is near, Prime shows one warning per limit
-  window in each Prime process. In the daemon, each active root session tree runs in
+  window per profile in each Prime process. In the daemon, each active root session tree runs in
   its own worker process, and `/new`, resume or fork keep that worker; a worker
   restart can show the warning again. The first session in the process that receives
   the report uses the warning up. Outside the daemon, a session without a UI leaves
@@ -176,20 +210,22 @@ Prime Agent ships these built-in extensions:
   - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
     default is unlimited.
   - `transcriptRetentionDays` overrides your Claude Code `cleanupPeriodDays`, even if
-    yours is longer. Claude Code applies it to all transcripts in `~/.claude` (or
-    `$CLAUDE_CONFIG_DIR`), including sessions started outside Prime. Prime does not
-    delete transcripts itself.
+    yours is longer. Claude Code applies it to all transcripts in each profile's
+    config folder, including sessions started outside Prime. Prime does not delete
+    transcripts itself.
   - `maxBudgetUsd` sets a per-query limit in USD. Both the budget and the fallback
     model are off unless set.
   - `fallbackModel` cannot take over on overload: Claude Code needs repeated HTTP 529s,
-    but Prime handles retries itself (`CLAUDE_CODE_MAX_RETRIES=0`). Other server errors,
-    a missing model, or a permission error can trigger fallback; Prime shows those
+    but Prime handles retries itself. It sets `CLAUDE_CODE_MAX_RETRIES=0` and
+    `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`. Other server errors, a missing
+    model, or a permission error can trigger fallback; Prime shows those
     turns at the requested model's catalog rates.
   - `debugLogging` is off by default. When on, Claude Code writes debug output
     to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
 
-  Claude Code writes transcripts under `~/.claude/projects`, or under
-  `$CLAUDE_CONFIG_DIR/projects` when that variable is set, even if you start
+  Claude Code writes transcripts under `projects/` in the selected profile's
+  `config_dir`. For a folderless profile it uses `$CLAUDE_CONFIG_DIR/projects`
+  if inherited, or `~/.claude/projects` otherwise. This applies even if you start
   Prime with `--no-session`. Each resumed turn forks the Claude session
   (`forkSession`) and writes a full transcript copy.
 - **Observation-pack** archives text-only, successful tool results larger than

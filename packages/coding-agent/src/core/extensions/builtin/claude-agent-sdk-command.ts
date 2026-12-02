@@ -1,19 +1,26 @@
+import { existsSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 import type { QuestionnaireForm } from "../../tools/questionnaire.js";
 import type { ExtensionAPI, ExtensionUIContext } from "../types.js";
 import {
 	type ClaudeSettings,
 	type ClaudeSettingsPatch,
 	checkClaudeSettingsEdit,
+	pinClaudeProfile,
 	readClaudeSettings,
 	saveClaudeSettings,
+	unpinClaudeProfile,
 } from "./claude-agent-sdk-config.js";
 import {
 	claudeVersionSummary,
 	describeClaudeLimit,
+	logoutClaudeProfile,
 	readClaudeAuthStatus,
 	readClaudeLimits,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
+
+import { claudeConfigDir, listedProfiles, loginCommand, parseProfiles } from "./claude-agent-sdk-profiles.js";
 
 const keys = [
 	"claudePath",
@@ -30,7 +37,7 @@ const editOne = "Edit one setting";
 
 function settingPrompt(key: Setting): string {
 	return key === "transcriptRetentionDays"
-		? `Set ${key} for all Claude Code transcripts in this config folder`
+		? `Set ${key} for all Claude Code transcripts in each profile's config folder`
 		: `Set ${key}`;
 }
 
@@ -135,25 +142,135 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 	);
 }
 
+async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string) {
+	const settings = readClaudeSettings(agentDir);
+	const profiles = listedProfiles(settings);
+	const add = "Add profile",
+		states = "Show login states";
+	const choice = await ui.select(`Claude SDK Profiles · default: ${settings.active ?? profiles[0].name}`, [
+		...profiles.map((p) => p.name),
+		add,
+		states,
+	]);
+	if (choice === undefined) return;
+	if (choice === states) {
+		const path = resolveClaudeExecutable(settings.claudePath);
+		const lines: string[] = [];
+		for (const profile of profiles) {
+			const auth = await readClaudeAuthStatus(path, profile.config_dir);
+			lines.push(
+				`${profile.name}: ${"error" in auth ? `unknown (${auth.error})` : auth.loggedIn ? "logged in" : "not logged in"}`,
+			);
+		}
+		ui.notify(lines.join("\n"), "info");
+		return;
+	}
+	if (choice === add) {
+		const name = await ui.input("New Claude profile name");
+		if (name === undefined) return;
+		const folder = resolve(agentDir, "claude-sdk", "profiles", name);
+		parseProfiles({ profiles: [...profiles, { name, config_dir: folder }] });
+		const first = settings.profiles ? "" : `Keep default without a config folder first, then add ${name}. `;
+		const question = existsSync(folder) ? `Keep the existing folder ${folder} and its login?` : `Create ${folder}?`;
+		if (!(await ui.confirm(`Add ${name}?`, first + question))) return;
+		await saveClaudeSettings(agentDir, (current) => {
+			const profiles = [...listedProfiles(current), { name, config_dir: folder }];
+			parseProfiles({ profiles });
+			mkdirSync(folder, { recursive: true, mode: 0o700 });
+			return { profiles };
+		});
+		return;
+	}
+	const profile = profiles.find((p) => p.name === choice);
+	if (!profile) return;
+	const name = profile.name;
+	const action = await ui.select(`Claude SDK profile: ${name}`, [
+		"Pin to this session",
+		"Unpin this session",
+		"Set as active",
+		"Show login command",
+		"Log out",
+		"Move up",
+		"Move down",
+		"Remove",
+	]);
+	switch (action) {
+		case undefined:
+			return;
+		case "Show login command":
+			ui.notify(loginCommand(claudeConfigDir(profile)), "info");
+			return;
+		case "Log out":
+			if (await ui.confirm(`Log out ${name}?`, "Run claude auth logout for this profile?")) {
+				await logoutClaudeProfile(resolveClaudeExecutable(settings.claudePath), profile.config_dir);
+				ui.notify(`Logged out ${name}.`, "info");
+			}
+			return;
+		case "Pin to this session":
+			if (await ui.confirm(`Pin ${name}?`, "Use this profile for this session?"))
+				await pinClaudeProfile(agentDir, id, name);
+			return;
+		case "Unpin this session":
+			await unpinClaudeProfile(agentDir, id);
+			return;
+		case "Remove":
+			if (profiles.length === 1) throw Error("Cannot remove the last Claude profile.");
+			if (!(await ui.confirm(`Remove ${name}?`, `Keep its folder and login. Remove active if it names ${name}.`)))
+				return;
+			break;
+		case "Set as active":
+			if (
+				!(await ui.confirm(
+					`Set ${name} as active?`,
+					"Only sessions without a stored profile start on it. Sessions with a stored profile keep theirs.",
+				))
+			)
+				return;
+			break;
+		case "Move up":
+		case "Move down":
+			break;
+		default:
+			return;
+	}
+	await saveClaudeSettings(agentDir, (current) => {
+		const entries = [...listedProfiles(current)];
+		const index = entries.findIndex((p) => p.name === name);
+		if (index < 0) throw Error(`Claude profile ${name} is no longer listed.`);
+		if (action === "Set as active") return { active: name };
+		if (action === "Remove") {
+			if (entries.length === 1) throw Error("Cannot remove the last Claude profile.");
+			entries.splice(index, 1);
+			return { profiles: entries, active: current.active === name ? undefined : current.active };
+		}
+		const to = index + (action === "Move up" ? -1 : 1);
+		if (to >= 0 && to < entries.length) [entries[index], entries[to]] = [entries[to], entries[index]];
+		return { profiles: entries };
+	});
+}
+
 export function registerClaudeSdkCommand(pi: ExtensionAPI, agentDir: string, unavailable: boolean): void {
 	pi.registerCommand("claude-sdk", {
 		description: "Show Claude SDK profiles, settings and reported limits",
-		handler: async (_args, { ui }) => {
+		handler: async (args, { ui, sessionManager }) => {
 			try {
+				const id = sessionManager.getSessionId();
+				if (args.trim()) {
+					const match = /^pin\s+(\S+)$/.exec(args.trim());
+					if (!match) throw Error("Usage: /claude-sdk pin <name>");
+					await pinClaudeProfile(agentDir, id, match[1]);
+					ui.notify(`Pinned ${match[1]} to this session.`, "info");
+					return;
+				}
 				const choice = await ui.select("Claude SDK", ["Profiles", "Settings", "Limits"]);
 				if (choice === "Settings") await openSettings(ui, agentDir, unavailable);
-				else if (choice === "Profiles") {
-					const path = resolveClaudeExecutable(readClaudeSettings(agentDir).claudePath);
-					const auth = await readClaudeAuthStatus(path);
-					if ("error" in auth) ui.notify(`Default profile: unknown (${auth.error})`, "warning");
-					else if (auth.loggedIn) ui.notify("Default profile: logged in.", "info");
-					else ui.notify("Default profile: not logged in. Run claude auth login in your terminal.", "warning");
-				} else if (choice === "Limits") {
-					const windows = Object.values(readClaudeLimits(agentDir, "default"));
-					await ui.select(
-						`Claude SDK Limits · default\n${windows.length ? windows.map(describeClaudeLimit).join("\n") : "No limits reported."}`,
-						["Close"],
-					);
+				else if (choice === "Profiles") await openProfiles(ui, agentDir, id);
+				else if (choice === "Limits") {
+					const sections = listedProfiles(readClaudeSettings(agentDir)).map((p) => {
+						const windows = Object.values(readClaudeLimits(agentDir, p.name));
+						return `${p.name}\n${windows.length ? windows.map(describeClaudeLimit).join("\n") : "No limits reported."}`;
+					});
+					await ui.select(`Claude SDK Limits\n${sections.join("\n\n")}`, ["Close"]);
 				}
 			} catch (error) {
 				ui.notify(error instanceof Error ? error.message : String(error), "error");

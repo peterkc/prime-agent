@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { resetApiProviders } from "@earendil-works/pi-ai";
@@ -14,6 +16,7 @@ import type { QuestionnaireOutcome } from "../src/core/tools/questionnaire.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { bindActiveSessionState } from "../src/modes/daemon/daemon-extension-binding.js";
 import type { DaemonExtensionUIResponse, DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
+import { configure, pair, record, recordPath, seedRecord } from "./helpers/claude-sdk-profile.js";
 
 type UiRequest = Extract<DaemonOutbound, { type: "extension_ui_request" }>;
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -69,9 +72,9 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 		{ cwd: dir, agentDir: dir, sessionManager: SessionManager.create(dir, join(dir, "sessions")) },
 	);
 	cleanups.push(() => runtime.dispose());
-	async function call() {
+	async function call(args = "") {
 		expect(runtime.session.extensionRunner.getCommand("claude-sdk")).toBeDefined();
-		await runtime.session.prompt("/claude-sdk");
+		await runtime.session.prompt(`/claude-sdk ${args}`.trimEnd());
 	}
 	async function local(
 		selections: Array<string | undefined>,
@@ -82,9 +85,11 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 				>[0],
 			) => QuestionnaireOutcome | undefined;
 			input?: string;
+			confirmed?: boolean;
 		} = {},
 	) {
 		const notify = vi.fn();
+		const confirm = vi.fn(async (_title: string, _text: string) => opts.confirmed ?? true);
 		const select = vi.fn(async (_title: string, options: string[]) => {
 			const desired = selections.shift();
 			return desired === undefined ? undefined : options.find((option) => option.startsWith(desired));
@@ -98,10 +103,10 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 				notify,
 				questionnaire: form,
 				input: async () => opts.input,
-				confirm: async () => true,
+				confirm,
 			},
 		});
-		return { select, notify, form };
+		return { select, notify, form, confirm };
 	}
 	async function daemon(form: boolean, answer: (message: UiRequest) => DaemonExtensionUIResponse) {
 		const socket = new Socket();
@@ -301,7 +306,7 @@ it.each(["local", "daemon"] as const)("AC-27 shows the default login and limits 
 			unknown: { status: "allowed", seenAt: 1_900_000_000_000 },
 		}),
 	);
-	const choices = ["Profiles", "Limits", undefined, undefined];
+	const choices = ["Profiles", "Show login states", "Limits", undefined, undefined];
 	let text: () => string;
 	if (mode === "local") {
 		const ui = await f.local(choices);
@@ -340,4 +345,228 @@ it.each([
 	expect(title).toContain("2.1.325");
 	expect(/older/i.test(title)).toBe(warning);
 	if (version === "bad") expect(title).toMatch(/version.*(could not|did not|unrecognized)/is);
+});
+
+async function commandProfiles() {
+	const f = await fixture();
+	const profiles = pair.map((p) => ({ ...p, config_dir: join(f.dir, p.name) }));
+	for (const p of profiles) mkdirSync(p.config_dir);
+	configure(f, { profiles, active: "one", kept: true });
+	const state = () => JSON.parse(readFileSync(f.file, "utf8"));
+	const id = f.runtime.session.sessionId;
+	const action = async (choices: string[], input?: string, confirmed = true) => {
+		const ui = await f.local(["Profiles", ...choices], { input, confirmed });
+		await f.call();
+		return ui;
+	};
+	return { ...f, profiles, state, id, action };
+}
+it("AC-42 adds, moves and removes profiles without deleting their folders", async () => {
+	const f = await commandProfiles();
+	const folder = join(f.dir, "claude-sdk/profiles/Third");
+	await f.action(["Add profile"], "Third");
+	expect(existsSync(folder)).toBe(true);
+	const names = () => f.state().profiles.map((p: { name: string }) => p.name);
+	const login = await f.action(["Third", "Show login command"]);
+	expect(login.notify).toHaveBeenCalledWith(`CLAUDE_CONFIG_DIR=${folder} claude auth login`, "info");
+	await f.action(["Third", "Move up"]);
+	await f.action(["Third", "Move up"]);
+	expect(names()).toEqual(["Third", "one", "two"]);
+	await f.action(["Third", "Move down"]);
+	expect(names()).toEqual(["one", "Third", "two"]);
+	const remove = await f.action(["one", "Remove"]);
+	expect(JSON.stringify(remove.confirm.mock.calls)).toMatch(/remove.*active/is);
+	expect(f.state()).not.toHaveProperty("active");
+	expect(names()).toEqual(["Third", "two"]);
+	expect(f.state().kept).toBe(true);
+	expect(existsSync(f.profiles[0].config_dir)).toBe(true);
+	await f.action(["Third", "Remove"]);
+	const reuse = await f.action(["Add profile"], "Third");
+	expect(JSON.stringify(reuse.confirm.mock.calls)).toMatch(/keep.*folder.*login/is);
+	expect(f.state().profiles.at(-1)).toEqual({ name: "Third", config_dir: folder });
+	expect(existsSync(f.log)).toBe(false);
+});
+it("AC-42 refuses add when the locked reread finds the folder claimed by another profile", async () => {
+	const f = await commandProfiles();
+	const folder = join(f.dir, "claude-sdk/profiles/Third");
+	const ui = await f.local(["Profiles", "Add profile"], { input: "Third" });
+	let original = "";
+	ui.confirm.mockImplementationOnce(async () => {
+		configure(f, { profiles: [...f.profiles, { name: "already", config_dir: folder }] });
+		original = readFileSync(f.file, "utf8");
+		return true;
+	});
+	await f.call();
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/config_dir.*already.*Third/), "error");
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(folder)).toBe(false);
+	expect(existsSync(f.log)).toBe(false);
+});
+it("AC-42 refuses add before the confirmation when another profile uses the folder", async () => {
+	const f = await commandProfiles();
+	const folder = join(f.dir, "claude-sdk/profiles/Third");
+	configure(f, { profiles: [...f.profiles, { name: "already", config_dir: folder }] });
+	const original = readFileSync(f.file, "utf8");
+	const ui = await f.local(["Profiles", "Add profile"], { input: "Third" });
+	await f.call();
+	expect(ui.confirm).not.toHaveBeenCalled();
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/config_dir.*already.*Third/), "error");
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(folder)).toBe(false);
+});
+it.each([undefined, "/inherited"])("AC-42 first add keeps default login with inherited %s", async (parent) => {
+	const f = await commandProfiles();
+	configure(f, {});
+	seedRecord(f.dir, f.id, "default");
+	vi.stubEnv("CLAUDE_CONFIG_DIR", parent);
+	const ui = await f.action(["Add profile"], "Third");
+	expect(JSON.stringify(ui.confirm.mock.calls)).toMatch(/default.*Third/s);
+	expect(f.state().profiles.map((p: { name: string }) => p.name)).toEqual(["default", "Third"]);
+	expect(f.state().profiles[0]).toEqual({ name: "default" });
+	const login = await f.action(["default", "Show login command"]);
+	expect(login.notify).toHaveBeenCalledWith(
+		`${parent ? `CLAUDE_CONFIG_DIR=${parent} ` : ""}claude auth login`,
+		"info",
+	);
+	expect(record(f.dir, f.id)).toEqual({ profile: "default", pinned: false });
+});
+it.each(["a/b", "one", "ONE", ""])("AC-42 refuses add name '%s' before effects", async (name) => {
+	const f = await commandProfiles();
+	const original = readFileSync(f.file, "utf8");
+	const ui = await f.action(["Add profile"], name);
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/invalid|exists|duplicate/i), "error");
+	expect(ui.confirm).not.toHaveBeenCalled();
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(join(f.dir, "claude-sdk"))).toBe(false);
+	expect(existsSync(f.log)).toBe(false);
+});
+it.each(["last remove", "typed unlisted pin"])("AC-42 refuses %s without writing", async (reason) => {
+	const f = await commandProfiles();
+	configure(f, { profiles: [pair[0]] });
+	const original = readFileSync(f.file, "utf8");
+	const ui = reason === "last remove" ? await f.action(["one", "Remove"]) : await f.local([]);
+	if (reason !== "last remove") await f.call("pin missing");
+	expect(ui.notify).toHaveBeenCalledWith(
+		expect.stringMatching(reason === "last remove" ? /last/i : /missing/),
+		"error",
+	);
+	expect(ui.confirm).not.toHaveBeenCalled();
+	expect(readFileSync(f.file, "utf8")).toBe(original);
+	expect(existsSync(recordPath(f.dir, f.id))).toBe(false);
+	expect(existsSync(f.log)).toBe(false);
+});
+it("AC-42 pin, unpin and explicit typed pin", async () => {
+	const f = await commandProfiles();
+	const pin = await f.action(["two", "Pin"]);
+	expect(pin.confirm).toHaveBeenCalledTimes(1);
+	expect(record(f.dir, f.id)).toEqual({ profile: "two", pinned: true });
+	await f.action(["two", "Unpin"]);
+	expect(record(f.dir, f.id)).toEqual({ profile: "two", pinned: false });
+	const typed = await f.local([]);
+	await f.call("pin two");
+	expect(record(f.dir, f.id)).toEqual({ profile: "two", pinned: true });
+	expect(typed.confirm).not.toHaveBeenCalled();
+});
+it.each(["Pin", "Remove", "Log out", "Add profile", "Set as active"])(
+	"AC-42 AC-43 cancelled %s changes nothing",
+	async (action) => {
+		const f = await commandProfiles();
+		const original = readFileSync(f.file, "utf8");
+		seedRecord(f.dir, f.id, "one");
+		const ui = await f.action(action === "Add profile" ? [action] : ["two", action], "Third", false);
+		expect(ui.confirm).toHaveBeenCalledTimes(1);
+		expect(readFileSync(f.file, "utf8")).toBe(original);
+		expect(record(f.dir, f.id)).toEqual({ profile: "one", pinned: false });
+		expect(existsSync(join(f.dir, "claude-sdk/profiles/Third"))).toBe(false);
+		expect(existsSync(f.log)).toBe(false);
+	},
+);
+it("AC-43 changes only the active default", async () => {
+	const f = await commandProfiles();
+	seedRecord(f.dir, f.id, "one", true);
+	seedRecord(f.dir, "stored", "one");
+	const ui = await f.action(["two", "Set as active"]);
+	expect(JSON.stringify(ui.confirm.mock.calls)).toMatch(/without a stored profile.*keep/is);
+	expect(f.state()).toMatchObject({ active: "two", kept: true });
+	expect(record(f.dir, f.id)).toEqual({ profile: "one", pinned: true });
+	expect(record(f.dir, "stored")).toEqual({ profile: "one", pinned: false });
+});
+it("AC-44 Settings keeps unmanaged routing keys and offers no profile control", async () => {
+	const f = await commandProfiles();
+	const extras = { routing: "unused", failback: true, reserve_percent: 20 };
+	configure(f, { profiles: pair, ...extras });
+	const ui = await f.local(["Settings", "Edit one", "idleTimeoutSeconds"], { input: "2" });
+	await f.call();
+	expect(ui.select.mock.calls[2][1]).toEqual(settings.map(([key]) => expect.stringMatching(new RegExp(`^${key}:`))));
+	expect(f.state()).toMatchObject({ ...extras, profiles: pair, idleTimeoutSeconds: 2 });
+	await f.call("pin two");
+	expect(record(f.dir, f.id).profile).toBe("two");
+});
+it("AC-42 shows each login state and logs out only the confirmed profile", async () => {
+	const f = await commandProfiles();
+	for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"])
+		vi.stubEnv(key, "sentinel");
+	writeFileSync(
+		f.path,
+		`#!/bin/sh
+printf '%s:%s:%s\\n' "$*" "$CLAUDE_CONFIG_DIR" "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ANTHROPIC_BASE_URL$CLAUDE_CODE_OAUTH_TOKEN" >> '${f.log}'
+case "$CLAUDE_CONFIG_DIR" in */one) echo '{"loggedIn":true}';; *) echo '{"loggedIn":false}';; esac
+`,
+	);
+	const ui = await f.action(["Show login states"]);
+	expect(JSON.stringify(ui.notify.mock.calls)).toMatch(/one.*logged in.*two.*not logged in/is);
+	await f.action(["two", "Log out"]);
+	expect(readFileSync(f.log, "utf8").trim().split("\n").sort()).toEqual(
+		[`auth logout:${f.profiles[1].config_dir}:`, ...f.profiles.map((p) => `auth status:${p.config_dir}:`)].sort(),
+	);
+});
+it("AC-37 Limits shows both snapshots separately", async () => {
+	const f = await commandProfiles();
+	const dir = join(f.dir, "claude-sdk/limits");
+	mkdirSync(dir, { recursive: true });
+	for (const [index, p] of pair.entries())
+		writeFileSync(
+			join(dir, `${p.name}.json`),
+			JSON.stringify({ five_hour: { status: index ? "rejected" : "allowed_warning", rateLimitType: "five_hour" } }),
+		);
+	const ui = await f.local(["Limits"]);
+	await f.call();
+	expect(ui.select.mock.calls[1][0]).toMatch(/one.*allowed_warning.*two.*rejected/is);
+});
+
+it.each(["status", "logout"])("AC-42 reports hanging auth %s and joins the child", async (op) => {
+	const f = await commandProfiles();
+	configure(f, { profiles: [pair[0]] });
+	const ready = join(f.dir, "ready");
+	execFileSync("mkfifo", [ready]);
+	writeFileSync(
+		f.path,
+		`#!/bin/sh
+echo "$$" > '${ready}'
+exec /bin/sleep 600
+`,
+	);
+	const ui = await f.local(op === "status" ? ["Profiles", "Show login states"] : ["Profiles", "one", "Log out"]);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+	let pid = 0;
+	const call = f.call();
+	try {
+		pid = Number(await readFile(ready, "utf8"));
+		await vi.advanceTimersByTimeAsync(90000);
+		await call;
+		expect(JSON.stringify(ui.notify.mock.calls)).toMatch(
+			op === "status" ? /one.*unknown.*timed out/i : /logout.*timed out/i,
+		);
+		expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+	} finally {
+		vi.useRealTimers();
+		if (pid > 1) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch (error) {
+				expect(error).toMatchObject({ code: "ESRCH" });
+			}
+		}
+		await call;
+	}
 });
