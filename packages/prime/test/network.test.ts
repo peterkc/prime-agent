@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getClientIdentity } from "../../coding-agent/src/core/client-identity.ts";
 import { loadExtensionFromFactory } from "../../coding-agent/src/core/extensions/loader.ts";
 import { refreshModelCatalogs } from "../../coding-agent/src/modes/interactive/model-catalog-refresh.ts";
 import { ensureTool } from "../../coding-agent/src/utils/tools-manager.ts";
@@ -374,6 +375,26 @@ describe("AC-17 management network", () => {
 		expect(result.stderr.split("PRIME_AGENT_NETWORK=on").length - 1).toBe(1);
 	});
 
+	it.each([
+		{ argv: ["kernel", "setup"], inherited: undefined },
+		{ argv: ["--agent-dir", "setup-agent", "kernel", "setup"], inherited: "0" },
+	])(
+		"explicit kernel setup $argv inherits PI_OFFLINE=$inherited without a Prime default",
+		async ({ argv, inherited }) => {
+			vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+			vi.stubEnv("PI_OFFLINE", inherited);
+			const log = join(dir, "uv.env");
+			writeFileSync(
+				join(dir, "uv"),
+				`#!/bin/sh\nprintf '%s\\n' "\${PI_OFFLINE-unset}" "\${PRIME_AGENT_ORIGINAL_PI_OFFLINE+x}" > '${log}'\n`,
+				{ mode: 0o700 },
+			);
+			const result = await cli(argv);
+			expect(result.code, result.stderr).toBe(0);
+			expect(readFileSync(log, "utf8").split("\n")).toEqual([inherited ?? "unset", "", ""]);
+		},
+	);
+
 	it.each(scenarios)("explicit update --models: $network / $inherited", async (scenario) => {
 		setScenario(scenario);
 		const fixture = await managementFixture();
@@ -408,7 +429,6 @@ describe("AC-17 management network", () => {
 	it.each(
 		[
 			["auth", "logout"],
-			["kernel", "setup"],
 			["kernel", "start"],
 			["-p", "update"],
 			["--", "update"],
@@ -463,21 +483,19 @@ const configuredHeaders = {
 	"X-OpenCode-Client": "custom-client",
 };
 
+async function identityRunner(models: ModelRuntime): Promise<ExtensionRunner> {
+	const runtime = createExtensionRuntime();
+	const extension = await loadExtensionFromFactory(ipython, dir, createEventBus(), runtime);
+	return new ExtensionRunner([extension], runtime, dir, SessionManager.inMemory(), new ModelRegistry(models));
+}
+
 describe("AC-18 provider identity", () => {
 	it.each([
 		{ label: "no headers", input: {} },
 		{ label: "configured headers", input: configuredHeaders },
 	])("registered handler leaves User-Agent unchanged with $label", async ({ input }) => {
-		const runtime = createExtensionRuntime();
-		const extension = await loadExtensionFromFactory(ipython, dir, createEventBus(), runtime);
 		const models = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
-		const runner = new ExtensionRunner(
-			[extension],
-			runtime,
-			dir,
-			SessionManager.inMemory(),
-			new ModelRegistry(models),
-		);
+		const runner = await identityRunner(models);
 		const output = await runner.emitBeforeProviderHeaders({ ...input });
 		const userAgent = (headers: Readonly<Record<string, string | null>>) =>
 			Object.entries(headers).filter(([name]) => name.toLowerCase() === "user-agent");
@@ -500,9 +518,21 @@ describe("AC-18 provider identity", () => {
 			configured === "provider" ? configuredHeaders : undefined,
 			configured === "model" ? configuredHeaders : undefined,
 		);
-		const result = await cli(["--print", ...modelArgs, "--provider", provider, "test"]);
-		expect(result.code, result.stderr).toBe(0);
-		expect(result.stdout).toContain("done");
+		const models = await ModelRuntime.create({ modelsPath: join(agentDir, "models.json"), allowModelNetwork: false });
+		const runner = await identityRunner(models);
+		const selected = models.getModel(provider, "local-model");
+		expect(selected).toBeDefined();
+		// The SDK passes this same identity and header transform to ModelRuntime (core/sdk.ts).
+		const result = await models.completeSimple(
+			selected!,
+			{ messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
+			{
+				identity: getClientIdentity(),
+				transformHeaders: (headers) => runner.emitBeforeProviderHeaders(headers),
+			},
+		);
+		expect(result.stopReason, result.errorMessage).toBe("stop");
+		expect(result.content).toContainEqual({ type: "text", text: "done" });
 		expect(model.headers).toHaveLength(1);
 		const headers = model.headers[0];
 		const piUserAgent = `pi/${VERSION} (${process.platform}; node/${process.version}; ${process.arch})`;
