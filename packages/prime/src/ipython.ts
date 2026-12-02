@@ -153,7 +153,10 @@ class IpythonKernelProvisioner {
 				const failed = restored?.failed.map((entry) => entry.name) ?? [];
 				notices.push(
 					notSaved.length ? `Not saved: ${notSaved.join(", ")}` : "",
-					restored === null ? "Kernel snapshot could not be restored; all saved names were lost." : "",
+					restored === null
+						? "Kernel snapshot could not be restored; all saved names were lost from the running namespace."
+						: "",
+					manager.unrestoredSnapshotPath ? `Previous snapshot retained at ${manager.unrestoredSnapshotPath}.` : "",
 					failed.length ? `Failed to revive: ${failed.join(", ")}` : "",
 				);
 				manager.markRestoredNamespaceFresh();

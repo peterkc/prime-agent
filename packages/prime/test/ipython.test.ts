@@ -685,6 +685,7 @@ describe("ipython extension boundary", () => {
 		const result = await cell("'x' in globals()", reopened);
 		expect(result.isError).toBe(false);
 		expect(text(result)).toContain("could not be restored; all saved names were lost");
+		expect(text(result)).toContain("Previous snapshot retained at");
 		expect(text(result)).toContain("False");
 		expect(text(await cell("42", reopened)).trim()).toBe("42");
 	});

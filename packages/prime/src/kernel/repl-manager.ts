@@ -247,6 +247,7 @@ export class ReplKernelManager {
 	/** Restore the saved namespace on that fresh start too (false when the snapshot itself is the declared culprit). */
 	private pendingRestore = false;
 	private restoreResult: RestoreResult | null = null;
+	private preservedSnapshotPath?: string;
 	private completedExecutions = 0;
 	/** Tri-state: undefined = no non-repair restore attempted yet, null = manifest was missing at that attempt. */
 	private restoredManifestStat?: { mtimeMs: number; size: number } | null;
@@ -729,9 +730,21 @@ export class ReplKernelManager {
 	/** Restore (one-shot, best-effort) then bootstrap the lazily started fresh kernel. */
 	private async reprovisionFreshKernel(code: string | undefined): Promise<boolean> {
 		if (this.options.snapshot && this.pendingRestore) {
-			await this.performRestore(true); // clears pendingRestore on success
+			const restored = await this.performRestore(true); // clears pendingRestore on success
 			// Corrupted during the restore: the spawned repair owns the kernel now.
 			if (this.protocolRepairPromise || this.state !== "running") return false;
+			if (restored === null) {
+				const path = this.options.snapshot.path;
+				const backup = `${path}.unrestored-${uuid()}`;
+				try {
+					renameSync(path, backup);
+					this.preservedSnapshotPath = backup;
+				} catch (error) {
+					// If moving it fails, leave the original in place and block writes to it.
+					this.preservedSnapshotPath = path;
+					this.appendKernelDiagnostic(`could not move unrestored snapshot aside: ${errorMessage(error)}`);
+				}
+			}
 			// One attempt per discard: a clean restore failure falls back to an
 			// empty namespace (ordinary startup semantics), never a retry loop.
 			this.pendingRestore = false;
@@ -1627,7 +1640,7 @@ export class ReplKernelManager {
 		options: { executionTimeoutMs?: number; pruneOversized?: boolean; final?: boolean } = {},
 	): Promise<SnapshotResult | null> {
 		const cfg = this.options.snapshot;
-		if (!cfg) return null;
+		if (!cfg || this.preservedSnapshotPath === cfg.path) return null;
 		if (!this.isRunning) {
 			if (options.final) throw new Error("Final kernel snapshot failed: kernel is not running");
 			return null;
@@ -1680,6 +1693,10 @@ export class ReplKernelManager {
 		return this.restoreResult;
 	}
 
+	get unrestoredSnapshotPath(): string | undefined {
+		return this.preservedSnapshotPath;
+	}
+
 	/** Repair restores bypass the repair gate and are bounded so a stalled kernel cannot wedge it. */
 	private async performRestore(protocolRepair: boolean): Promise<RestoreResult | null> {
 		const cfg = this.options.snapshot;
@@ -1704,6 +1721,7 @@ export class ReplKernelManager {
 				return null;
 			}
 			this.pendingRestore = false;
+			this.preservedSnapshotPath = undefined;
 			this.restoreResult = {
 				restored: asStringArray(r.doneFields.restored),
 				failed: asReasonArray(r.doneFields.failed),

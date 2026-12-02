@@ -1,0 +1,1 @@
+- Fixed failed Python restore retries to keep the previous snapshot and tell the session where to find it.
