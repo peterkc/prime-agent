@@ -153,6 +153,41 @@ Prime Agent ships these built-in extensions:
   Set `idleTimeoutSeconds` in the same file to change how long Prime waits for
   SDK activity. The default is 300 seconds. Keepalives do not reset the timeout.
   Project settings do not override this file. Displayed cost uses catalog rates.
+
+  Run `/claude-sdk` to check the default profile's login state, edit settings,
+  and see the limits that Claude Code reported. The Limits view does not fetch
+  quota data. Settings shows the installed Claude Code version and the version
+  the SDK targets. Choose **Edit one setting** if your client cannot show the form.
+  Changes apply on the next query. If Prime registered the provider as unavailable,
+  run `/reload` after correcting the settings.
+
+  When Claude Code reports that a limit is near, Prime shows one warning per limit
+  window in each Prime process. In the daemon, each active root session tree runs in
+  its own worker process, and `/new`, resume or fork keep that worker; a worker
+  restart can show the warning again. The first session in the process that receives
+  the report uses the warning up. Outside the daemon, a session without a UI leaves
+  the warning for the next session that has one. In the daemon, every session counts
+  as having a UI, including subagents, print, JSON and ACP runs, and sessions with no
+  attached client. Print, JSON and ACP clients do not show extension notifications,
+  so a warning sent to them is dropped. The warning shows only when the first session
+  in the worker to receive the report has an attached TUI or RPC client. The Limits
+  view in `/claude-sdk` shows the last recorded values for each limit type.
+
+  - `maxConcurrentQueries` limits concurrent queries in this Prime process. The
+    default is unlimited.
+  - `transcriptRetentionDays` overrides your Claude Code `cleanupPeriodDays`, even if
+    yours is longer. Claude Code applies it to all transcripts in `~/.claude` (or
+    `$CLAUDE_CONFIG_DIR`), including sessions started outside Prime. Prime does not
+    delete transcripts itself.
+  - `maxBudgetUsd` sets a per-query limit in USD. Both the budget and the fallback
+    model are off unless set.
+  - `fallbackModel` cannot take over on overload: Claude Code needs repeated HTTP 529s,
+    but Prime handles retries itself (`CLAUDE_CODE_MAX_RETRIES=0`). Other server errors,
+    a missing model, or a permission error can trigger fallback; Prime shows those
+    turns at the requested model's catalog rates.
+  - `debugLogging` is off by default. When on, Claude Code writes debug output
+    to `claude-sdk/debug.log` under the global agent folder. Treat it as private.
+
   Claude Code writes transcripts under `~/.claude/projects`, or under
   `$CLAUDE_CONFIG_DIR/projects` when that variable is set, even if you start
   Prime with `--no-session`. Each resumed turn forks the Claude session
