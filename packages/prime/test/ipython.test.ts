@@ -175,6 +175,82 @@ function holdFinalSnapshot(path: string) {
 }
 
 describe("ipython extension boundary", () => {
+	it.each(["default", "agent-dir", "override"] as const)(
+		"AC-30: next cell uses the %s setup environment",
+		async (mode) => {
+			const { cell, dir } = await host(false);
+			const home = join(dir, "home");
+			mkdirSync(home);
+			vi.stubEnv("HOME", home);
+			vi.stubEnv(pythonVariable, undefined);
+			const venvVariable = `${ENV_PREFIX}_KERNEL_VENV`;
+			const agent = mode === "agent-dir" ? join(dir, "other-agent") : join(dir, "agent");
+			const venv = mode === "override" ? join(dir, "override") : join(agent, "kernel-venv");
+			vi.stubEnv(venvVariable, mode === "override" ? venv : undefined);
+			const bin = join(dir, "bin");
+			mkdirSync(bin);
+			const called = join(dir, "python-called");
+			const uv = join(bin, "uv");
+			writeFileSync(
+				uv,
+				`#!/bin/sh\n/bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n/bin/cat > "$UV_PROJECT_ENVIRONMENT/bin/python" <<'PY'\n#!/bin/sh\nprintf '%s\\n' "$*" >> '${called}'\nexec '${python}' "$@"\nPY\n/bin/chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"\n`,
+				{ mode: 0o700 },
+			);
+			const args = [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "kernel", "setup"];
+			if (mode === "agent-dir") args.push("--agent-dir", agent);
+			const setup = childProcess.spawnSync(process.execPath, args, {
+				encoding: "utf8",
+				env: { ...process.env, PATH: bin },
+				timeout: 10_000,
+			});
+			expect(setup.status, setup.stderr).toBe(0);
+			expect(existsSync(join(venv, "bin", "python"))).toBe(true);
+			vi.stubEnv(ENV_AGENT_DIR, agent);
+			const result = await cell("21 * 2");
+			expect(result.isError, text(result)).toBe(false);
+			expect(text(result)).toBe("42");
+			expect(readFileSync(called, "utf8")).toContain("-P -c import rlm.repl, dill");
+			expect(readFileSync(called, "utf8")).toContain("-m rlm.repl");
+		},
+	);
+
+	it.each([
+		["missing", true],
+		["missing", false],
+		["incomplete", true],
+		["incomplete", false],
+		["import failure", true],
+		["import failure", false],
+	] as const)("AC-31: %s setup environment, uv=%s", async (mode, withUv) => {
+		const { cell, dir } = await host(false);
+		const home = join(dir, "home");
+		mkdirSync(home);
+		vi.stubEnv("HOME", home);
+		vi.stubEnv(pythonVariable, undefined);
+		vi.stubEnv(`${ENV_PREFIX}_KERNEL_VENV`, undefined);
+		const venv = join(dir, "agent", "kernel-venv");
+		const bin = join(dir, "bin");
+		mkdirSync(bin);
+		const called = join(dir, "uv-called");
+		if (withUv) writeFileSync(join(bin, "uv"), `#!/bin/sh\n: > '${called}'\n`, { mode: 0o700 });
+		if (mode !== "missing") mkdirSync(join(venv, "bin"), { recursive: true });
+		const interpreter = join(venv, "bin", "python");
+		if (mode === "import failure")
+			writeFileSync(interpreter, `#!${python}\nraise ImportError('broken runtime')\n`, { mode: 0o700 });
+		vi.stubEnv("PATH", bin);
+		const result = await cell("42");
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain("prime-agent kernel setup");
+		if (withUv) expect(text(result)).not.toContain("uv is missing");
+		else {
+			expect(text(result)).toContain("uv is missing");
+			expect(text(result)).toContain("https://docs.astral.sh/uv/getting-started/installation/");
+		}
+		if (mode === "import failure") expect(text(result)).toContain("broken runtime");
+		expect(existsSync(called)).toBe(false);
+		expect(existsSync(venv)).toBe(mode !== "missing");
+	});
+
 	it("pi-zxra4: loads the installed runtime with a shadow module in the project cwd", async () => {
 		const { cell, dir } = await host(false);
 		writeFileSync(join(dir, "rlm.py"), "# Not the runtime package\n");

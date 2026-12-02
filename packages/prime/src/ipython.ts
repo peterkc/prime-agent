@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
 	ENV_PREFIX,
@@ -21,6 +20,7 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
+import { kernelSetupHint, kernelVenv } from "./kernel-setup.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
 const schema = Type.Object({
@@ -80,9 +80,9 @@ class IpythonKernelProvisioner {
 
 	private async startKernel(): Promise<ReplKernelManager> {
 		const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
-		const python = process.env[variable];
-		const runtimeDir = fileURLToPath(new URL("../runtime/", import.meta.url));
-		if (!python) throw new Error(`Set ${variable} to a Python interpreter with the runtime from ${runtimeDir}.`);
+		const python =
+			process.env[variable] ||
+			join(kernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 		const signal = this.startupAbort.signal;
 		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
@@ -109,7 +109,10 @@ class IpythonKernelProvisioner {
 				);
 		} catch (error) {
 			if (signal.aborted) throw new Error("Python kernel is shutting down", { cause: error });
-			throw new Error(`${variable} cannot import rlm.repl and dill: ${errorMessage(error)}`, { cause: error });
+			throw new Error(
+				`${variable} interpreter (${python}) cannot import rlm.repl and dill: ${errorMessage(error)}. ${kernelSetupHint()}`,
+				{ cause: error },
+			);
 		} finally {
 			signal.removeEventListener("abort", abortCheck);
 		}
