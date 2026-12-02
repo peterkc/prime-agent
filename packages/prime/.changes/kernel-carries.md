@@ -1,4 +1,4 @@
-- Fixed failed Python restore retries to keep the previous snapshot and tell the session where to find it.
-- Fixed Python startup to load the installed runtime instead of modules in the project directory.
+- Fixed failed Python restore retries to preserve the previous snapshot and report whether it was moved or saving is blocked.
+- Fixed Python startup to load the installed runtime while still letting cells import project modules.
 - Fixed Windows orphan process checks to use System32 PowerShell with a timeout.
-- Fixed Python stream framing during interrupts and forked output, reported skipped snapshot names, synced snapshot files before replacement, and removed the PowerShell launch from Windows bash startup.
+- Fixed Python stream framing during interrupts and forked output, reported skipped snapshot names without listing Python dunder names, synced snapshot files before replacement, and removed the PowerShell launch from Windows bash startup.

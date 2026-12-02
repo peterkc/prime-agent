@@ -156,7 +156,6 @@ class IpythonKernelProvisioner {
 					restored === null
 						? "Kernel snapshot could not be restored; all saved names were lost from the running namespace."
 						: "",
-					manager.unrestoredSnapshotPath ? `Previous snapshot retained at ${manager.unrestoredSnapshotPath}.` : "",
 					failed.length ? `Failed to revive: ${failed.join(", ")}` : "",
 				);
 				manager.markRestoredNamespaceFresh();
@@ -165,6 +164,8 @@ class IpythonKernelProvisioner {
 			return manager;
 		} catch (error) {
 			await manager.shutdown({ snapshot: false });
+			const notice = manager.takeSnapshotPreservationNotice();
+			if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
 			throw error;
 		}
 	}
@@ -269,12 +270,17 @@ function createIpythonToolDefinition(
 			let result: ExecuteResult;
 			try {
 				result = await manager.execute(params.code, { signal, onStream });
+			} catch (error) {
+				const notice = manager.takeSnapshotPreservationNotice();
+				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
+				throw error;
 			} finally {
 				clearTimeout(updateTimer);
 				emitOutputUpdate();
 			}
 			const output = [
 				provisioner.takeRestoreNotice(),
+				manager.takeSnapshotPreservationNotice(),
 				result.stdout,
 				result.stderr,
 				result.result,

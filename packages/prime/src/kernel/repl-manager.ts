@@ -8,6 +8,7 @@ import {
 	closeSync,
 	existsSync,
 	fchmodSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -115,6 +116,8 @@ function capCellSourceCode(code: string | undefined): string | undefined {
 interface InternalExecuteResult extends ExecuteResult {
 	doneFields?: Record<string, unknown>;
 }
+
+type RestoreAttempt = { kind: "restored"; result: RestoreResult } | { kind: "rejected" | "unconfirmed" };
 
 interface ActiveExecution {
 	requestId: string;
@@ -247,7 +250,8 @@ export class ReplKernelManager {
 	/** Restore the saved namespace on that fresh start too (false when the snapshot itself is the declared culprit). */
 	private pendingRestore = false;
 	private restoreResult: RestoreResult | null = null;
-	private preservedSnapshotPath?: string;
+	private snapshotWriteBlocked = false;
+	private snapshotPreservationNotice = "";
 	private completedExecutions = 0;
 	/** Tri-state: undefined = no non-repair restore attempted yet, null = manifest was missing at that attempt. */
 	private restoredManifestStat?: { mtimeMs: number; size: number } | null;
@@ -624,16 +628,17 @@ export class ReplKernelManager {
 			return;
 		}
 
-		const restored = await this.performRestore(true);
+		const restore = await this.performRestore(true);
 		if (this.startStale(generation) || (this.state as string) !== "running") {
 			this.finishFailedProtocolRepair(owner);
 			return;
 		}
-		if (this.options.snapshot && restored === null) {
+		if (this.options.snapshot && restore.kind !== "restored") {
 			if (owner.superseded || this.protocolRepairOwner !== owner) return;
+			this.preserveUnrestoredSnapshot(this.options.snapshot.path, restore.kind);
 			this.appendKernelDiagnostic("protocol repair restore failed; discarding replacement kernel");
 			this.killChildToIdle();
-			// The snapshot is the declared culprit; the lazy path must not retry it.
+			// The repair already attempted restore; the lazy path only needs to bootstrap.
 			this.pendingRestore = false;
 			return;
 		}
@@ -730,23 +735,12 @@ export class ReplKernelManager {
 	/** Restore (one-shot, best-effort) then bootstrap the lazily started fresh kernel. */
 	private async reprovisionFreshKernel(code: string | undefined): Promise<boolean> {
 		if (this.options.snapshot && this.pendingRestore) {
-			const restored = await this.performRestore(true); // clears pendingRestore on success
-			// Corrupted during the restore: the spawned repair owns the kernel now.
-			if (this.protocolRepairPromise || this.state !== "running") return false;
-			if (restored === null) {
-				const path = this.options.snapshot.path;
-				const backup = `${path}.unrestored-${uuid()}`;
-				try {
-					renameSync(path, backup);
-					this.preservedSnapshotPath = backup;
-				} catch (error) {
-					// If moving it fails, leave the original in place and block writes to it.
-					this.preservedSnapshotPath = path;
-					this.appendKernelDiagnostic(`could not move unrestored snapshot aside: ${errorMessage(error)}`);
-				}
-			}
-			// One attempt per discard: a clean restore failure falls back to an
-			// empty namespace (ordinary startup semantics), never a retry loop.
+			const generation = this.startGeneration;
+			const restore = await this.performRestore(true);
+			// A teardown or repair may now own the kernel and snapshot.
+			if (this.startStale(generation) || this.protocolRepairPromise || this.state !== "running") return false;
+			if (restore.kind !== "restored") this.preserveUnrestoredSnapshot(this.options.snapshot.path, restore.kind);
+			// One attempt per discard: fall back to an empty namespace, never a retry loop.
 			this.pendingRestore = false;
 		}
 		if (!code || !this.pendingRebootstrap) return true;
@@ -1640,12 +1634,16 @@ export class ReplKernelManager {
 		options: { executionTimeoutMs?: number; pruneOversized?: boolean; final?: boolean } = {},
 	): Promise<SnapshotResult | null> {
 		const cfg = this.options.snapshot;
-		if (!cfg || this.preservedSnapshotPath === cfg.path) return null;
+		if (!cfg || this.pendingRestore) return null;
 		if (!this.isRunning) {
 			if (options.final) throw new Error("Final kernel snapshot failed: kernel is not running");
 			return null;
 		}
 		try {
+			if (this.snapshotWriteBlocked) {
+				if (lstatSync(cfg.path, { throwIfNoEntry: false })) return null;
+				this.snapshotWriteBlocked = false;
+			}
 			const r = await this.enqueueRequest(
 				{
 					type: "snapshot",
@@ -1685,7 +1683,8 @@ export class ReplKernelManager {
 	 * (rlm, skills) over anything restored. Never throws.
 	 */
 	async restoreState(): Promise<RestoreResult | null> {
-		return this.performRestore(false);
+		const attempt = await this.performRestore(false);
+		return attempt.kind === "restored" ? attempt.result : null;
 	}
 
 	/** Outcome of the latest restore attempt, including the lazy startup retry. */
@@ -1693,14 +1692,33 @@ export class ReplKernelManager {
 		return this.restoreResult;
 	}
 
-	get unrestoredSnapshotPath(): string | undefined {
-		return this.preservedSnapshotPath;
+	takeSnapshotPreservationNotice(): string {
+		const notice = this.snapshotPreservationNotice;
+		this.snapshotPreservationNotice = "";
+		return notice;
+	}
+
+	private preserveUnrestoredSnapshot(path: string, outcome: "rejected" | "unconfirmed"): void {
+		if (outcome === "rejected") {
+			const backup = `${path}.unrestored-${uuid()}`;
+			try {
+				renameSync(path, backup);
+				this.snapshotWriteBlocked = false;
+				this.snapshotPreservationNotice = `Previous snapshot retained at ${backup}.`;
+				this.appendKernelDiagnostic(this.snapshotPreservationNotice);
+				return;
+			} catch (error) {
+				this.appendKernelDiagnostic(`could not move unrestored snapshot aside: ${errorMessage(error)}`);
+			}
+		}
+		this.snapshotWriteBlocked = true;
+		this.snapshotPreservationNotice = `This session will not be saved until the previous snapshot at ${path} is moved.`;
 	}
 
 	/** Repair restores bypass the repair gate and are bounded so a stalled kernel cannot wedge it. */
-	private async performRestore(protocolRepair: boolean): Promise<RestoreResult | null> {
+	private async performRestore(protocolRepair: boolean): Promise<RestoreAttempt> {
 		const cfg = this.options.snapshot;
-		if (!cfg) return null;
+		if (!cfg) return { kind: "unconfirmed" };
 		this.restoreResult = null;
 		// Before the attempt, so a failed or timed-out restore still arms the skip;
 		// repair retries (reprovision after a failed first restore) keep the non-repair stat.
@@ -1718,20 +1736,20 @@ export class ReplKernelManager {
 				);
 				// The namespace never got the saved state, so the on-disk payload must stay the fresher copy.
 				if (!protocolRepair) this.pendingRestore = true;
-				return null;
+				return { kind: r.status === "error" && r.doneFields?.status === "error" ? "rejected" : "unconfirmed" };
 			}
 			this.pendingRestore = false;
-			this.preservedSnapshotPath = undefined;
+			this.snapshotWriteBlocked = false;
 			this.restoreResult = {
 				restored: asStringArray(r.doneFields.restored),
 				failed: asReasonArray(r.doneFields.failed),
 				path: cfg.path,
 			};
-			return this.restoreResult;
+			return { kind: "restored", result: this.restoreResult };
 		} catch (error) {
 			this.appendKernelDiagnostic(`state restore error: ${errorMessage(error)}`);
 			if (!protocolRepair) this.pendingRestore = true;
-			return null;
+			return { kind: "unconfirmed" };
 		}
 	}
 

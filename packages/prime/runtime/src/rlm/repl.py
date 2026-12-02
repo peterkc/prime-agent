@@ -59,10 +59,6 @@ _PAYLOAD_CAP = 16 * 1024 * 1024
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
 # IPython-injected names that may appear in a snapshot payload; never restored.
 _RESTORE_SKIP = {"In", "Out", "get_ipython"}
-_NAMESPACE_METADATA = {
-    "_", "__builtins__", "__doc__", "__loader__", "__name__", "__package__",
-    "__spec__",
-}
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
@@ -865,7 +861,11 @@ def _snapshot_state(
                             "reason": "namespace key is not a string",
                         })
                         continue
-                    if name in _ALWAYS_SKIP or name in _NAMESPACE_METADATA:
+                    if (
+                        name in _ALWAYS_SKIP
+                        or name == "_"
+                        or (name.startswith("__") and name.endswith("__"))
+                    ):
                         continue
                     try:
                         encoded = name.encode("utf-8")
@@ -1490,6 +1490,10 @@ def main() -> None:
     import asyncio
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
+
+    # The host starts with -P. Restore project imports for cells and saved
+    # values without letting the project shadow installed modules.
+    sys.path.append(os.getcwd())
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 

@@ -2,8 +2,9 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
+import { RESTORE_EXECUTION_TIMEOUT_MS } from "../src/kernel/shared.ts";
 
 const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 
@@ -29,7 +30,9 @@ it("pi-d9imw: keeps the previous snapshot after a failed retry and bootstrap-onl
 		const retained = readdirSync(dir)
 			.filter((name) => name.startsWith("kernel-state.dill"))
 			.find((name) => readFileSync(join(dir, name)).equals(saved));
-		expect(retained).toBeDefined();
+		expect(retained).toMatch(/^kernel-state\.dill\.unrestored-/);
+		const diagnostics = (manager as unknown as { kernelStderr: string }).kernelStderr;
+		expect(diagnostics).toContain(`Previous snapshot retained at ${join(dir, retained!)}.`);
 	} finally {
 		await manager.kill();
 		rmSync(dir, { recursive: true, force: true });
@@ -57,9 +60,50 @@ async function withSnapshotKernel(
 	}
 }
 
+it.each(["timeout", "unsent"] as const)(
+	"pi-d9imw: a restore retry interrupted by %s keeps the snapshot in place",
+	async (mode) => {
+		await withSnapshotKernel(async (manager, path) => {
+			const saved = Buffer.from("previous bytes");
+			writeFileSync(path, saved);
+			expect(await manager.restoreState()).toBeNull();
+			const wire = manager as unknown as { writeLine(request: Record<string, unknown>): Promise<void> };
+			const write = wire.writeLine;
+			const entered = Promise.withResolvers<void>();
+			const stub = vi.spyOn(wire, "writeLine").mockImplementation(function (this: typeof wire, request) {
+				if (request.type !== "restore") return write.call(this, request);
+				entered.resolve();
+				if (mode === "unsent") return Promise.reject(new Error("injected restore send failure"));
+				return write.call(this, {
+					...request,
+					type: "execute",
+					code: "import asyncio\nawait asyncio.Event().wait()",
+				});
+			});
+			if (mode === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				const pending = manager.execute("x = 42");
+				await entered.promise;
+				if (mode === "timeout") await vi.advanceTimersByTimeAsync(RESTORE_EXECUTION_TIMEOUT_MS);
+				expect((await pending).status).toBe("ok");
+			} finally {
+				stub.mockRestore();
+				vi.useRealTimers();
+			}
+			// Neither an explicit write nor the final flush may overwrite the file.
+			expect(readFileSync(path)).toEqual(saved);
+			expect(await manager.snapshotState()).toBeNull();
+			await manager.shutdown({ snapshot: true });
+			expect(readFileSync(path)).toEqual(saved);
+		});
+	},
+);
+
 it("pi-106yx: snapshots valid names and reports skipped namespace keys", async () => {
 	await withSnapshotKernel(async (manager, _path, manifestPath) => {
-		const cell = await manager.execute("x = 41\n_private = 5\nglobals()[1] = 7\nglobals()[chr(0xd800)] = 9");
+		const cell = await manager.execute(
+			"x = 41\n_private = 5\n__dunder__ = 6\nglobals()[1] = 7\nglobals()[chr(0xd800)] = 9",
+		);
 		expect(cell.status).toBe("ok");
 		const snapshot = await manager.snapshotState();
 		expect(snapshot?.saved).toEqual(["x"]);

@@ -1,10 +1,10 @@
 import childProcess from "node:child_process";
 import { once } from "node:events";
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
@@ -183,6 +183,15 @@ describe("ipython extension boundary", () => {
 		expect(text(result).trim()).toBe("True");
 	});
 
+	it("pi-zxra4: cells import project modules after installed and standard-library modules", async () => {
+		const { cell, dir } = await host(false);
+		writeFileSync(join(dir, "project_module.py"), "value = 42\n");
+		writeFileSync(join(dir, "colorsys.py"), "raise AssertionError('shadowed stdlib')\n");
+		const result = await cell("import colorsys, project_module\nproject_module.value");
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result).trim()).toBe("42");
+	});
+
 	it.each([
 		["quit", true],
 		["reload", true],
@@ -351,6 +360,27 @@ describe("ipython extension boundary", () => {
 		}
 	});
 
+	it("pi-d9imw: reports the retained snapshot after a protocol repair rejects it", async () => {
+		const { runtime, cell } = await host();
+		const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+		expect((await cell("x = 41")).isError).toBe(false);
+		const manager = restores.mock.contexts[0] as ReplKernelManager;
+		const internal = manager as unknown as { child: childProcess.ChildProcess };
+		const path = snapshot(runtime);
+		const saved = Buffer.from("corrupt snapshot at protocol repair");
+		writeFileSync(path, saved);
+		internal.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+		const result = await cell("42");
+		expect(result.isError, text(result)).toBe(false);
+		const dir = dirname(path);
+		const retained = readdirSync(dir).find((name) => name.startsWith("kernel-state.dill.unrestored-"));
+		expect(retained).toBeDefined();
+		const backup = join(dir, retained!);
+		expect(readFileSync(backup)).toEqual(saved);
+		expect(text(result)).toBe(`Previous snapshot retained at ${backup}.\n42`);
+		expect(text(await cell("43"))).toBe("43");
+	});
+
 	it.each(["timeout", "shutdown"] as const)("W5: a SIGTERM-ignoring import probe settles on %s", async (mode) => {
 		const { runtime, cell, dir } = await host(false);
 		const server = net.createServer();
@@ -445,6 +475,43 @@ print(os.waitstatus_to_exitcode(status))
 		expect(text(result).trim()).toBe("0\n\n[background output (unattributed)]\nworker protocol active: False");
 	});
 
+	it("pi-106yx: forked workers do not wait on the parent's held protocol locks", async () => {
+		const { cell } = await host(false);
+		const result = await cell(`
+import os, signal, sys, threading, warnings
+from rlm import repl
+
+held, release = threading.Event(), threading.Event()
+
+def hold_locks():
+    with sys.stdout._frame_lock, repl._write_lock:
+        held.set()
+        release.wait()
+
+thread = threading.Thread(target=hold_locks)
+thread.start()
+try:
+    assert held.wait(2), "protocol locks were not acquired"
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", category=DeprecationWarning, message="This process.*"
+        )
+        pid = os.fork()
+    if pid == 0:
+        signal.alarm(2)
+        repl._send({"event": "stdout", "text": "not a protocol event"})
+        print("forked child printed")
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, "forked child blocked"
+finally:
+    release.set()
+    thread.join()
+`);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result).trim()).toBe("[background output (unattributed)]\nforked child printed");
+	});
+
 	it("L1: a silent nonzero interpreter probe reports its exit code", async () => {
 		const { cell, dir } = await host(false);
 		const failing = join(dir, "failing-python");
@@ -535,10 +602,7 @@ print(os.waitstatus_to_exitcode(status))
 
 	it.each(["success", "partial"] as const)("R2-4: reports the final %s restore retry outcome", async (mode) => {
 		const { runtime, cell, dir, open } = await host();
-		const dependencies = join(dir, "dependencies");
-		mkdirSync(dependencies);
-		vi.stubEnv("PYTHONPATH", dependencies);
-		writeFileSync(join(dependencies, "retry_module.py"), "class Value:\n    pass\n");
+		writeFileSync(join(dir, "retry_module.py"), "class Value:\n    pass\n");
 		await cell("import retry_module as _retry\nx = 41\nfailed_to_revive = _retry.Value()");
 		const file = runtime.session.sessionFile;
 		if (!file) throw new Error("Expected a saved session file");
@@ -546,7 +610,7 @@ print(os.waitstatus_to_exitcode(status))
 		const path = snapshot(runtime);
 		const saved = readFileSync(path);
 		writeFileSync(path, "broken-payload");
-		if (mode === "partial") rmSync(join(dependencies, "retry_module.py"));
+		if (mode === "partial") rmSync(join(dir, "retry_module.py"));
 		const restore = ReplKernelManager.prototype.restoreState;
 		vi.spyOn(ReplKernelManager.prototype, "restoreState").mockImplementation(async function (
 			this: ReplKernelManager,
@@ -570,6 +634,51 @@ print(os.waitstatus_to_exitcode(status))
 		}
 		expect(text(await cell("42", reopened)).trim()).toBe("42");
 	});
+
+	it.each(["startup failure", "rename failure"] as const)(
+		"pi-d9imw: reports where the previous snapshot stayed after %s",
+		async (mode) => {
+			const { runtime, cell } = await host();
+			const path = snapshot(runtime);
+			const dir = dirname(path);
+			mkdirSync(dir, { recursive: true });
+			const saved = Buffer.from("broken snapshot");
+			writeFileSync(path, saved);
+			const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+			if (mode === "startup failure") {
+				const wire = ReplKernelManager.prototype as unknown as KernelWire;
+				const write = wire.writeLine;
+				vi.spyOn(wire, "writeLine").mockImplementation(function (this: KernelWire, request) {
+					if (request.type === "execute") return Promise.reject(new Error("injected bootstrap write failure"));
+					return write.call(this, request);
+				});
+				const result = await cell("42");
+				expect(result.isError).toBe(true);
+				expect(text(result)).toContain("injected bootstrap write failure");
+				const retained = readdirSync(dir).find((name) => name.startsWith("kernel-state.dill.unrestored-"));
+				expect(retained).toBeDefined();
+				const backup = join(dir, retained!);
+				expect(readFileSync(backup)).toEqual(saved);
+				expect(text(result)).toContain(`Previous snapshot retained at ${backup}.`);
+			} else {
+				const rename = fs.renameSync;
+				vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+					if (from === path) throw new Error("injected snapshot rename failure");
+					return rename(from, to);
+				});
+				syncBuiltinESMExports();
+				const result = await cell("x = 42");
+				expect(result.isError).toBe(false);
+				const manager = restores.mock.contexts[0] as ReplKernelManager;
+				expect(await manager.snapshotState()).toBeNull();
+				expect(readFileSync(path)).toEqual(saved);
+				await runtime.dispose();
+				expect(readFileSync(path)).toEqual(saved);
+				expect(text(result)).toContain(path);
+				expect(text(result)).toContain("This session will not be saved");
+			}
+		},
+	);
 
 	it("R2-4: failed restore without retry preserves saved bytes during disposal", async () => {
 		const { dir } = await host(false);
