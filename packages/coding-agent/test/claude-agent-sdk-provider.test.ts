@@ -236,7 +236,7 @@ it.each(["two calls", "two calls with max_tokens", "no calls", "cancel"])(
 			);
 	},
 );
-it.each(["missing binary", "missing login", "superseded output", "execution error with max_tokens"])(
+it.each(["missing binary", "superseded output", "execution error with max_tokens"])(
 	"fails visibly: %s",
 	async (scenario) => {
 		let calls = 0;
@@ -267,25 +267,42 @@ it.each(["missing binary", "missing login", "superseded output", "execution erro
 		}
 		const msg = await f.provider.streamSimple(model, context).result();
 		expect(msg.stopReason).toBe("error");
-		expect(msg.errorMessage).toMatch(
-			scenario === "missing binary"
-				? /PATH.*claudePath|claudePath.*PATH/
-				: scenario === "missing login"
-					? /claude auth login/
-					: scenario === "superseded output"
-						? /superseded/i
-						: /execution failed/,
-		);
-		if (scenario === "missing binary") expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
-		if (scenario === "missing login")
-			expect(providerStreamFailureDetails(msg)).toMatchObject({
-				kind: "permission",
-				providerErrorType: "authentication_failed",
-			});
+		if (scenario === "missing binary") {
+			expect(msg.errorMessage).toMatch(/PATH.*claudePath|claudePath.*PATH/);
+			expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
+		} else {
+			expect(msg.errorMessage).toMatch(scenario === "superseded output" ? /superseded/i : /execution failed/);
+		}
 		expect(calls).toBe(scenario === "missing binary" ? 0 : 1);
 		expect(msg.content).toEqual([]);
 	},
 );
+it.each(
+	[
+		{ shape: "implicit", keys: {} },
+		{ shape: "listed", keys: { profiles: [{ name: "login" }] } },
+	].flatMap(({ shape, keys }) => [undefined, "/inherited"].map((inherited) => ({ shape, keys, inherited }))),
+)("AC-57 $shape missing login with $inherited", async ({ keys, inherited }) => {
+	vi.stubEnv("CLAUDE_CONFIG_DIR", inherited);
+	const query = vi.fn(async function* () {
+		yield { type: "assistant", error: "authentication_failed", message: { content: [] } };
+	});
+	const f = fixture(query);
+	configure(f, keys);
+	const msg = await f.provider.streamSimple(model, context).result();
+	expect(msg.stopReason).toBe("error");
+	expect(msg.errorMessage).toBe(
+		inherited === undefined
+			? "Claude is not logged in. Run claude auth login."
+			: "Claude is not logged in. Run CLAUDE_CONFIG_DIR=/inherited claude auth login.",
+	);
+	expect(providerStreamFailureDetails(msg)).toMatchObject({
+		kind: "permission",
+		providerErrorType: "authentication_failed",
+	});
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(msg.content).toEqual([]);
+});
 it.each([
 	["oauth_org_not_allowed", "permission"],
 	["account_on_hold", "permission"],

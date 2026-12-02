@@ -143,7 +143,7 @@ Prime Agent ships these built-in extensions:
 - **Claude Agent SDK** is off by default. To list Anthropic models under `claude-sdk`,
   set `"enabled": true` in the global agent folder's `claude-sdk.json` and run `/reload`. Select
   `claude-sdk/<model ID>` to use Claude Code 2.1.248 or later with Prime tools.
-  Run `claude auth login` in your terminal before your first turn. Prime loads the
+  Follow your profile's login command below before your first turn. Prime loads the
   SDK on that turn, not when it lists models. By default Prime looks for `claude`
   on `PATH`. To select another executable, set `claudePath` in the global agent
   folder's `claude-sdk.json`, for example `{"enabled":true,"claudePath":"/opt/bin/claude"}`.
@@ -180,11 +180,11 @@ Prime Agent ships these built-in extensions:
   Prime process, so the daemon and a terminal can see different defaults.
   Names contain only letters, digits, hyphens and underscores. Case alone cannot distinguish two names.
 
-  In **Profiles**, add a profile and choose **Show login command**. Run the command in another
+  In **Profiles**, select a profile and choose **Show login command**. Run the command in another
   terminal: `CLAUDE_CONFIG_DIR=<folder> claude auth login` for a configured folder. For the profile
   without `config_dir` it is `CLAUDE_CONFIG_DIR=<inherited> claude auth login` when Prime inherited
   `CLAUDE_CONFIG_DIR`, or `claude auth login` otherwise. Prime does not run login or read files in the
-  login folder.
+  login folder. If a turn fails because Claude is not logged in, the error shows the same command.
   Select a profile to pin it to this session, or type `/claude-sdk pin <name>`. A changed profile starts
   a new Claude Code conversation with the session history. Unpinning keeps the stored profile.
   Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps

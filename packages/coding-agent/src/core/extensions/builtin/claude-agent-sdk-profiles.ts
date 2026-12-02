@@ -111,5 +111,5 @@ export function loginCommand(folder?: string) {
 export function loginError(profile: ClaudeProfile) {
 	return profile.config_dir
 		? `Claude is not logged in for profile ${profile.name}. Run ${loginCommand(profile.config_dir)}.`
-		: "Claude is not logged in. Run claude auth login.";
+		: `Claude is not logged in. Run ${loginCommand(claudeConfigDir(profile))}.`;
 }
