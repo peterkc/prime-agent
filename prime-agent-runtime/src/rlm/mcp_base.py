@@ -104,9 +104,7 @@ def _resolve_streamable_http():
         fn = getattr(mod, name, None)
         if fn is not None:
             return fn
-    raise ImportError(
-        "the installed `mcp` SDK exposes no streamable-HTTP client; upgrade `mcp`"
-    )
+    raise ImportError("the installed `mcp` SDK exposes no streamable-HTTP client; upgrade `mcp`")
 
 
 class McpIntegration:
@@ -157,9 +155,7 @@ class McpIntegration:
         # OAuth credential: {access, refresh, expires(ms)}.
         access = str(cred.get("access") or "")
         expires = cred.get("expires")
-        fresh = isinstance(expires, (int, float)) and (
-            time.time() * 1000 < expires - _EXPIRY_SKEW_SECONDS * 1000
-        )
+        fresh = isinstance(expires, (int, float)) and (time.time() * 1000 < expires - _EXPIRY_SKEW_SECONDS * 1000)
         if access and fresh:
             return access
         return None  # signal: needs refresh
@@ -208,9 +204,7 @@ class McpIntegration:
 
         url, extra_headers = await self._resolve_config()
         if not url:
-            raise ValueError(
-                f"{type(self).__name__} must set `url` or override `_open_session`"
-            )
+            raise ValueError(f"{type(self).__name__} must set `url` or override `_open_session`")
         token = await self._resolve_token()
         transport = _resolve_streamable_http()
         # Extra configured headers first, Authorization last so it always wins.
@@ -235,9 +229,7 @@ class McpIntegration:
             )
             cm = transport(url, http_client=client)
         else:
-            raise RuntimeError(
-                f"unsupported mcp streamable-HTTP client signature: {tuple(params)}"
-            )
+            raise RuntimeError(f"unsupported mcp streamable-HTTP client signature: {tuple(params)}")
 
         read, write, *_ = await stack.enter_async_context(cm)
         session = await stack.enter_async_context(ClientSession(read, write))
@@ -294,9 +286,7 @@ class McpIntegration:
             await self._ensure_tools()
             if self._tools is not None and name not in self._tools:
                 available = ", ".join(sorted(self._tools)) or "(none)"
-                raise AttributeError(
-                    f"'{self.server}' has no tool '{name}'. Available: {available}"
-                )
+                raise AttributeError(f"'{self.server}' has no tool '{name}'. Available: {available}")
             return await self.call_tool(name, kwargs)
 
         _call.__name__ = name

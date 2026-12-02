@@ -75,9 +75,7 @@ class McpIntegrationTest(unittest.TestCase):
             _run(integration._resolve_token())
 
     def test_reads_oauth_access_token(self):
-        self._write_auth(
-            {"type": "oauth", "access": "tok-123", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "tok-123", "refresh": "r", "expires": (time.time() + 3600) * 1000})
         self.assertEqual(_run(_Integration()._resolve_token()), "tok-123")
 
     def test_reads_api_key(self):
@@ -90,17 +88,13 @@ class McpIntegrationTest(unittest.TestCase):
             self.assertEqual(_run(_Integration()._resolve_token()), "resolved-secret")
 
     def test_refreshes_via_host_when_expired(self):
-        self._write_auth(
-            {"type": "oauth", "access": "old", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "old", "refresh": "r", "expires": (time.time() - 10) * 1000})
 
         async def fake_host_request(req_type, payload):
             self.assertEqual(req_type, "mcp.refresh")
             self.assertEqual(payload, {"server": "demo"})
             # Simulate the host rewriting auth.json with a fresh token.
-            self._write_auth(
-                {"type": "oauth", "access": "new", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-            )
+            self._write_auth({"type": "oauth", "access": "new", "refresh": "r", "expires": (time.time() + 3600) * 1000})
             return {}
 
         with mock.patch.object(mcp_base, "host_request", fake_host_request):
@@ -109,9 +103,7 @@ class McpIntegrationTest(unittest.TestCase):
     def test_not_enabled_when_refresh_leaves_token_expired(self):
         # Host refresh "succeeds" but auth.json still holds an expired token →
         # must raise NotEnabled, not return the stale access value.
-        self._write_auth(
-            {"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000})
 
         async def fake_host_request(req_type, payload):
             return {}  # no-op: token stays expired
@@ -123,9 +115,7 @@ class McpIntegrationTest(unittest.TestCase):
     def test_refresh_failure_surfaces_as_error_not_not_enabled(self):
         # Creds exist but the host refresh fails transiently → surface a refresh
         # error, not a misleading NotEnabled (which implies re-login).
-        self._write_auth(
-            {"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000})
 
         async def failing_host_request(req_type, payload):
             raise RuntimeError("network down")
@@ -160,9 +150,7 @@ class McpIntegrationTest(unittest.TestCase):
             tools=[("list_issues", "List issues", {"type": "object"})],
             result=type("R", (), {"structuredContent": {"issues": [1, 2]}})(),
         )
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000})
         with self._patch_session(session):
             integration = _Integration()
             out = _run(integration.list_issues(team="Eng"))
@@ -184,9 +172,7 @@ class McpIntegrationTest(unittest.TestCase):
             return resp
 
         session.list_tools = list_tools
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000})
         with self._patch_session(session):
             integration = _Integration()
             tools = _run(integration.list_tools())
@@ -194,9 +180,7 @@ class McpIntegrationTest(unittest.TestCase):
 
     def test_unknown_tool_raises_with_available_list(self):
         session = _FakeSession(tools=[("list_issues", "", {})], result=None)
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000})
         with self._patch_session(session):
             integration = _Integration()
             with self.assertRaises(AttributeError) as ctx:
@@ -221,21 +205,19 @@ class McpIntegrationTest(unittest.TestCase):
         `transport` must declare its real parameters (headers= or http_client=)
         so the signature inspection in _open_session is exercised faithfully.
         """
-        self._write_auth(
-            {"type": "oauth", "access": "tok-xyz", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._write_auth({"type": "oauth", "access": "tok-xyz", "refresh": "r", "expires": (time.time() + 3600) * 1000})
 
         async def fake_host_request(req_type, payload):
             return {}  # no host URL override; _resolve_url falls back to self.url
 
-        with mock.patch.object(mcp_base, "host_request", fake_host_request), \
-             mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport), \
-             mock.patch("mcp.ClientSession") as session_cls:
+        with (
+            mock.patch.object(mcp_base, "host_request", fake_host_request),
+            mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport),
+            mock.patch("mcp.ClientSession") as session_cls,
+        ):
             session = mock.MagicMock()
             session.initialize = mock.AsyncMock()
-            session.call_tool = mock.AsyncMock(
-                return_value=type("R", (), {"content": [], "structuredContent": None})()
-            )
+            session.call_tool = mock.AsyncMock(return_value=type("R", (), {"content": [], "structuredContent": None})())
             session_cls.return_value.__aenter__ = mock.AsyncMock(return_value=session)
             session_cls.return_value.__aexit__ = mock.AsyncMock(return_value=False)
             _run(_Integration().call_tool("noop", {}))

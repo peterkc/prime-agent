@@ -1,0 +1,10 @@
+[environment]
+extra-paths = ["prime-agent-runtime/src"]
+python-version = "3.11"
+
+[src]
+include = ["prime-agent-runtime/src", "packages/coding-agent/skills/*/src"]
+
+[analysis]
+# The kernel environment provides these skill dependencies.
+allowed-unresolved-imports = ["PIL", "PIL.**", "httpx"]

@@ -37,9 +37,7 @@ async def run(
     omit for local (session-scoped) refinement.
     """
     if instructions is not None and not isinstance(instructions, str):
-        raise TypeError(
-            f"instructions must be str or None, got {type(instructions).__name__}"
-        )
+        raise TypeError(f"instructions must be str or None, got {type(instructions).__name__}")
     if not isinstance(global_, bool):
         raise TypeError(f"global_ must be bool, got {type(global_).__name__}")
     payload: dict[str, Any] = {}

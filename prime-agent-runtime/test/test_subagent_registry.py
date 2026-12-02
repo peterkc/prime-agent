@@ -39,7 +39,6 @@ class RlmSubagentRegistryTest(unittest.TestCase):
         self.assertEqual(subagents[0].status, "completed")
         host_request.assert_awaited_once_with("rlm.list_subagents")
 
-
     def test_lists_failed_subagents_from_host(self) -> None:
         host_request = AsyncMock(
             return_value={
@@ -106,7 +105,9 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, r"not callable; spawn a child with: handle = await rlm\.spawn\("):
                 target("check the API")
         for target in (rlm_module, rlm_module.rlm):
-            with self.assertRaisesRegex(AttributeError, r"rlm\.run was renamed; spawn a child with: handle = await rlm\.spawn\("):
+            with self.assertRaisesRegex(
+                AttributeError, r"rlm\.run was renamed; spawn a child with: handle = await rlm\.spawn\("
+            ):
                 target.run
             self.assertFalse(hasattr(target, "run"))
 
@@ -435,6 +436,7 @@ class RlmSubagentExtrasTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
 class RlmCollectTest(unittest.TestCase):
     def test_collect_all_children_returns_typed_results(self) -> None:
         host_request = AsyncMock(
@@ -502,9 +504,7 @@ class RlmCollectTest(unittest.TestCase):
             results = asyncio.run(rlm_module.rlm.collect([handle, "worker-b"], timeout_ms=250))
 
         self.assertEqual(results, [])
-        host_request.assert_awaited_once_with(
-            "rlm.collect", {"targets": ["sub-h1", "worker-b"], "timeout_ms": 250}
-        )
+        host_request.assert_awaited_once_with("rlm.collect", {"targets": ["sub-h1", "worker-b"], "timeout_ms": 250})
 
     def test_collect_accepts_single_spawn_handle_and_subagent_row(self) -> None:
         handle = rlm_module.RLMSpawnHandle(
@@ -528,9 +528,7 @@ class RlmCollectTest(unittest.TestCase):
                 results = asyncio.run(rlm_module.rlm.collect(target))
 
             self.assertEqual(results, [])
-            host_request.assert_awaited_once_with(
-                "rlm.collect", {"targets": [expected_selector], "timeout_ms": 0}
-            )
+            host_request.assert_awaited_once_with("rlm.collect", {"targets": [expected_selector], "timeout_ms": 0})
 
     def test_collect_validates_arguments(self) -> None:
         with self.assertRaisesRegex(TypeError, "timeout_ms"):

@@ -40,17 +40,13 @@ def _image_dimensions(filepath: Path) -> tuple[int, int]:
     try:
         from PIL import Image
     except ImportError as error:
-        raise RuntimeError(
-            "attach_image needs Pillow to inspect this image before loading it into context."
-        ) from error
+        raise RuntimeError("attach_image needs Pillow to inspect this image before loading it into context.") from error
 
     try:
         with Image.open(filepath) as image:
             return image.size
     except Exception as error:
-        raise ValueError(
-            f"{filepath} is not a readable supported image (PNG, JPEG, GIF, WebP)."
-        ) from error
+        raise ValueError(f"{filepath} is not a readable supported image (PNG, JPEG, GIF, WebP).") from error
 
 
 def _validate_decodable_image(filepath: Path) -> None:
@@ -62,9 +58,7 @@ def _validate_decodable_image(filepath: Path) -> None:
                 image.seek(0)
             image.load()
     except Exception as error:
-        raise ValueError(
-            f"{filepath} is not a readable supported image (PNG, JPEG, GIF, WebP)."
-        ) from error
+        raise ValueError(f"{filepath} is not a readable supported image (PNG, JPEG, GIF, WebP).") from error
 
 
 def _validate_image(path: str) -> tuple[Path, str, int, tuple[int, int]]:
@@ -134,7 +128,9 @@ def _encode_jpeg(image, quality: int) -> bytes:
     return buffer.getvalue()
 
 
-def _resize_image(filepath: Path, mime_type: str, size: int, dimensions: tuple[int, int]) -> tuple[str, str, str | None]:
+def _resize_image(
+    filepath: Path, mime_type: str, size: int, dimensions: tuple[int, int]
+) -> tuple[str, str, str | None]:
     data = filepath.read_bytes()
     encoded_chars = _base64_chars(data)
 
@@ -148,9 +144,7 @@ def _resize_image(filepath: Path, mime_type: str, size: int, dimensions: tuple[i
     try:
         from PIL import Image
     except ImportError as error:
-        raise RuntimeError(
-            "attach_image needs Pillow to resize this image before loading it into context."
-        ) from error
+        raise RuntimeError("attach_image needs Pillow to resize this image before loading it into context.") from error
 
     image, conversion_note = _load_image_for_attachment(data)
     original_width, original_height = image.size

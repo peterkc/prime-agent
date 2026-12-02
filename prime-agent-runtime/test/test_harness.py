@@ -253,7 +253,7 @@ class HarnessStateTest(unittest.TestCase):
                                 },
                                 "missing_content": {
                                     "title": "Missing content",
-                                }
+                                },
                             }
                         },
                         "refinements": [
@@ -266,7 +266,7 @@ class HarnessStateTest(unittest.TestCase):
                             {
                                 "id": "refine_missing_changes",
                                 "trigger": "missing changes",
-                            }
+                            },
                         ],
                     }
                 ),
@@ -370,14 +370,26 @@ class HarnessStateTest(unittest.TestCase):
             seeded = state_path.read_text(encoding="utf-8")
 
             for label, kwargs, message in [
-                ("content list", dict(title="T", content=["one string"]), "content must be a non-empty string, got a list"),
+                (
+                    "content list",
+                    dict(title="T", content=["one string"]),
+                    "content must be a non-empty string, got a list",
+                ),
                 ("title list", dict(title=["T"], content="c"), "title must be a non-empty string, got a list"),
                 ("empty title", dict(title="", content="c"), "title must be a non-empty string, got an empty string"),
                 ("numeric id", dict(title="T", content="c", id=7), "id must be a non-empty string, got int"),
-                ("unhashable list id", dict(title="T", content="c", id=["x"]), "id must be a non-empty string, got a list"),
+                (
+                    "unhashable list id",
+                    dict(title="T", content="c", id=["x"]),
+                    "id must be a non-empty string, got a list",
+                ),
                 ("falsy numeric id", dict(title="Zero", content="c", id=0), "id must be a non-empty string, got int"),
                 ("numeric path", dict(title="T", content="c", path=7), "path must be a non-empty string, got int"),
-                ("list metadata", dict(title="T", content="c", metadata=["m"]), "metadata must be a dict when provided, got a list"),
+                (
+                    "list metadata",
+                    dict(title="T", content="c", metadata=["m"]),
+                    "metadata must be a dict when provided, got a list",
+                ),
             ]:
                 with self.subTest(case=f"create {label}"):
                     with self.assertRaisesRegex(ValueError, message):
@@ -399,10 +411,26 @@ class HarnessStateTest(unittest.TestCase):
                 self.assertEqual(state_path.read_text(encoding="utf-8"), seeded)
             with self.subTest(case="invalid refinement events"):
                 for label, kwargs, message in [
-                    ("trigger list", dict(trigger=["t"], changes="ok"), "trigger must be a non-empty string, got a list"),
-                    ("event id list", dict(trigger="t", changes="ok", id=["x"]), "id must be a non-empty string when provided, got a list"),
-                    ("changes int", dict(trigger="t", changes=7), "changes must be a string or a list of strings, got int"),
-                    ("mixed changes", dict(trigger="t", changes=["ok", 2]), "changes must be a list of non-empty strings"),
+                    (
+                        "trigger list",
+                        dict(trigger=["t"], changes="ok"),
+                        "trigger must be a non-empty string, got a list",
+                    ),
+                    (
+                        "event id list",
+                        dict(trigger="t", changes="ok", id=["x"]),
+                        "id must be a non-empty string when provided, got a list",
+                    ),
+                    (
+                        "changes int",
+                        dict(trigger="t", changes=7),
+                        "changes must be a string or a list of strings, got int",
+                    ),
+                    (
+                        "mixed changes",
+                        dict(trigger="t", changes=["ok", 2]),
+                        "changes must be a list of non-empty strings",
+                    ),
                     ("evidence list", dict(trigger="t", changes="ok", evidence=["e"]), "evidence must be a string"),
                     ("outcome int", dict(trigger="t", changes="ok", outcome=7), "outcome must be a string"),
                 ]:
@@ -722,9 +750,7 @@ class HarnessStateTest(unittest.TestCase):
                     "memory", "env_global_after_hit"
                 )
             )
-            self.assertIsNone(
-                HarnessState(local_dir / "harness_state.json").get("memory", "env_global_after_hit")
-            )
+            self.assertIsNone(HarnessState(local_dir / "harness_state.json").get("memory", "env_global_after_hit"))
 
     def test_local_state_requires_local_path(self) -> None:
         previous_local = os.environ.get("RLM_HARNESS_STATE_DIR")
@@ -817,7 +843,9 @@ class HarnessStateTest(unittest.TestCase):
             self.assertEqual(kwargs_entry.scope, "global")
             self.assertIsNotNone(HarnessState(local_dir / "harness_state.json").get("memory", "local_note"))
             self.assertIsNone(HarnessState(local_dir / "harness_state.json").get("memory", "global_note"))
-            self.assertIsNotNone(HarnessState(global_dir / "harness_state.json", scope="global").get("memory", "global_note"))
+            self.assertIsNotNone(
+                HarnessState(global_dir / "harness_state.json", scope="global").get("memory", "global_note")
+            )
             self.assertIsNotNone(
                 HarnessState(global_dir / "harness_state.json", scope="global").get("memory", "kwargs_global_note")
             )
@@ -1016,7 +1044,9 @@ class HarnessStateTest(unittest.TestCase):
 
             self.assertEqual(entry.scope, "global")
             self.assertEqual(
-                HarnessState(global_dir / "harness_state.json", scope="global").get("memory", "no_session_lesson").content,
+                HarnessState(global_dir / "harness_state.json", scope="global")
+                .get("memory", "no_session_lesson")
+                .content,
                 "keep me",
             )
 
@@ -1090,9 +1120,7 @@ class HarnessStateTest(unittest.TestCase):
             self.assertIsNotNone(
                 HarnessState(env_global_dir / "harness_state.json", scope="global").get("memory", "alias_global")
             )
-            self.assertIsNone(
-                HarnessState(local_dir / "harness_state.json").get("memory", "alias_global")
-            )
+            self.assertIsNone(HarnessState(local_dir / "harness_state.json").get("memory", "alias_global"))
 
     def test_callable_rlm_exposes_harness_state_helpers(self) -> None:
         self.assertIs(callable_rlm.harness, package_harness)
@@ -1248,5 +1276,6 @@ class HarnessSearchTest(unittest.TestCase):
             # "session" matches 3 of 4 (log(1 + 4/3)), "quantum" 1 of 4 (log(1 + 4)): rare ranks first.
             state.create_memory("Quantum note", "Only quantum annealing matters once.", id="rare")
             state.entries["memory"]["rare"].updated_at = "2026-07-01T00:00:00+00:00"
-            self.assertEqual([entry.id for entry in state.search("session quantum")], ["rare", "zz_newer", "aa_older", "solo"])
-
+            self.assertEqual(
+                [entry.id for entry in state.search("session quantum")], ["rare", "zz_newer", "aa_older", "solo"]
+            )

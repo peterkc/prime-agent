@@ -376,15 +376,11 @@ class ReplTest(unittest.TestCase):
         )
         events = self.repl.execute("bigbuf", code)
         self.assertEqual(one(events, "done")["status"], "ok")
-        raw = "".join(
-            e["text"] for e in events if e.get("event") == "stdout" and e.get("id") is None
-        )
+        raw = "".join(e["text"] for e in events if e.get("event") == "stdout" and e.get("id") is None)
         self.assertEqual(raw.count("x"), 262144)
         # Cross-channel ordering is not guaranteed: raw x-chunks may interleave
         # between print()'s tagged fragments, so join only the tagged channel.
-        tagged = "".join(
-            e["text"] for e in events if e.get("event") == "stdout" and e.get("id") == "bigbuf"
-        )
+        tagged = "".join(e["text"] for e in events if e.get("event") == "stdout" and e.get("id") == "bigbuf")
         self.assertIn("wrote 262144", tagged)
 
     def test_interrupt_without_pthread_kill_cancels_awaited_cell(self):
@@ -461,9 +457,7 @@ class ReplTest(unittest.TestCase):
         return self.repl.until_done(rid)
 
     def test_interrupt_sync_blocking(self):
-        events = self._interrupt_after_running(
-            "sync", "import time\nwhile True:\n    time.sleep(0.05)"
-        )
+        events = self._interrupt_after_running("sync", "import time\nwhile True:\n    time.sleep(0.05)")
         error = one(events, "error")
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertNotIn("repl.py", "".join(error["traceback"]))
@@ -473,13 +467,9 @@ class ReplTest(unittest.TestCase):
 
     def test_interrupt_survives_cell_rebinding_sigint(self):
         # A cell that ignores SIGINT must not break protocol interrupts for later cells.
-        events = self.repl.execute(
-            "rebind", "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)"
-        )
+        events = self.repl.execute("rebind", "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)")
         self.assertEqual(one(events, "done")["status"], "ok")
-        events = self._interrupt_after_running(
-            "sync-after-rebind", "import time\nwhile True:\n    time.sleep(0.05)"
-        )
+        events = self._interrupt_after_running("sync-after-rebind", "import time\nwhile True:\n    time.sleep(0.05)")
         error = one(events, "error")
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertEqual(one(events, "done")["status"], "error")
@@ -487,9 +477,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "10")
 
     def test_interrupt_await_suspended(self):
-        events = self._interrupt_after_running(
-            "await", "import asyncio\nawait asyncio.sleep(1e9)"
-        )
+        events = self._interrupt_after_running("await", "import asyncio\nawait asyncio.sleep(1e9)")
         error = one(events, "error")
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertIn("await asyncio.sleep(1e9)", "".join(error["traceback"]))
@@ -498,9 +486,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(follow, "result")["text"], "4")
 
     def test_interrupt_sync_blocked_in_selectors(self):
-        events = self._interrupt_after_running(
-            "sel", "import selectors\ns = selectors.DefaultSelector()\ns.select()"
-        )
+        events = self._interrupt_after_running("sel", "import selectors\ns = selectors.DefaultSelector()\ns.select()")
         error = one(events, "error")
         self.assertEqual(error["ename"], "KeyboardInterrupt")
         self.assertNotIn("repl.py", "".join(error["traceback"]))
@@ -619,12 +605,10 @@ class ReplTest(unittest.TestCase):
             done = one(self.repl.until_done("s2"), "done")
             self.assertEqual(done["status"], "ok")
             self.assertEqual(sorted(done["saved"]), ["bump", "socket", "x"])
-            self.assertEqual([s["name"] for s in done["skipped"]],
-                             ["sock", "fh"])
+            self.assertEqual([s["name"] for s in done["skipped"]], ["sock", "fh"])
             self.assertNotIn("asyncio", done["saved"])
             self.assertEqual(
-                sorted(os.listdir(tmp)),
-                ["kernel-state.dill", "kernel-state.json", "target"]
+                sorted(os.listdir(tmp)), ["kernel-state.dill", "kernel-state.json", "target"]
             )  # no temp files survive a successful commit
             with open(manifest_path) as fh:
                 manifest = json.load(fh)
@@ -672,8 +656,13 @@ class ReplTest(unittest.TestCase):
             path = os.path.join(tmp, "state.dill")
             self.repl.execute("fn1", "G = 1\ndef reader():\n    return G\ndef prober():\n    return late")
             # priv.__globals__ is the private exec dict pn, not ns: drives backfill.
-            self.repl.execute("fn0", "exec('SECRET = 42\\ndef priv():\\n    return SECRET', pn:={'__name__': '__main__'})\npriv = pn['priv']")
-            self.repl.send({"type": "snapshot", "id": "fn2", "path": path, "manifest_path": os.path.join(tmp, "state.json")})
+            self.repl.execute(
+                "fn0",
+                "exec('SECRET = 42\\ndef priv():\\n    return SECRET', pn:={'__name__': '__main__'})\npriv = pn['priv']",
+            )
+            self.repl.send(
+                {"type": "snapshot", "id": "fn2", "path": path, "manifest_path": os.path.join(tmp, "state.json")}
+            )
             self.repl.send({"type": "restore", "id": "fn3", "path": path})
             self.assertEqual(one(self.repl.until_done("fn3"), "done")["status"], "ok")
             events = self.repl.execute("fn4", "G = 2\nreader()")
@@ -687,8 +676,12 @@ class ReplTest(unittest.TestCase):
         # dill revives a partial's wrapped __main__ function with frozen globals.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "state.dill")
-            self.repl.execute("pt1", "import functools\nG = 1\ndef base():\n    return G\nwrapped = functools.partial(base)")
-            self.repl.send({"type": "snapshot", "id": "pt2", "path": path, "manifest_path": os.path.join(tmp, "state.json")})
+            self.repl.execute(
+                "pt1", "import functools\nG = 1\ndef base():\n    return G\nwrapped = functools.partial(base)"
+            )
+            self.repl.send(
+                {"type": "snapshot", "id": "pt2", "path": path, "manifest_path": os.path.join(tmp, "state.json")}
+            )
             self.repl.send({"type": "restore", "id": "pt3", "path": path})
             self.assertEqual(one(self.repl.until_done("pt3"), "done")["status"], "ok")
             events = self.repl.execute("pt4", "G = 2\nwrapped()")
@@ -696,14 +689,23 @@ class ReplTest(unittest.TestCase):
 
     def _snapshot_restore(self, rid: str, code: str, tmp: str) -> None:
         self.assertEqual(one(self.repl.execute(rid + "0", code), "done")["status"], "ok")
-        self.repl.send({"type": "snapshot", "id": rid + "1", "path": os.path.join(tmp, "s.dill"), "manifest_path": os.path.join(tmp, "s.json")})
+        self.repl.send(
+            {
+                "type": "snapshot",
+                "id": rid + "1",
+                "path": os.path.join(tmp, "s.dill"),
+                "manifest_path": os.path.join(tmp, "s.json"),
+            }
+        )
         self.repl.send({"type": "restore", "id": rid + "2", "path": os.path.join(tmp, "s.dill")})
         self.assertEqual(one(self.repl.until_done(rid + "2"), "done")["status"], "ok")
 
     def test_memory_streams_and_io_classes_roundtrip(self):
-        cases = [("bytes", "io.BytesIO(b'keep')", "x.getvalue()", "b'keep'"),
-                 ("text", "io.StringIO('keep')", "x.getvalue()", "'keep'"),
-                 ("class", "io.BytesIO", "x is io.BytesIO", "True")]
+        cases = [
+            ("bytes", "io.BytesIO(b'keep')", "x.getvalue()", "b'keep'"),
+            ("text", "io.StringIO('keep')", "x.getvalue()", "'keep'"),
+            ("class", "io.BytesIO", "x is io.BytesIO", "True"),
+        ]
         for name, value, probe, expected in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 self._snapshot_restore(name, f"import io\nx = {value}", tmp)
@@ -733,22 +735,37 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(self.repl.execute("ex4", probe), "result")["text"], "(True, False, False, False)")
 
     def test_restore_revives_callables_in_defaults_and_closures_pr2471(self):
-        code = ("G = 1\ndef helper():\n    return G\nrun = lambda fn=helper: fn()\nrun2 = lambda *, fn=helper: fn()\nclosed = (lambda fn: lambda: fn())(helper)\n"
-                "def make():\n    n = 0\n    def get():\n        return n\n    def set(v):\n        nonlocal n\n        n = v\n    get.set = set\n    return get\ncounter = make()\nrun.callback = helper")
+        code = (
+            "G = 1\ndef helper():\n    return G\nrun = lambda fn=helper: fn()\nrun2 = lambda *, fn=helper: fn()\nclosed = (lambda fn: lambda: fn())(helper)\n"
+            "def make():\n    n = 0\n    def get():\n        return n\n    def set(v):\n        nonlocal n\n        n = v\n    get.set = set\n    return get\ncounter = make()\nrun.callback = helper"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             self._snapshot_restore("dc", code, tmp)
-            self.assertEqual(one(self.repl.execute("dc4", "G = 2\ncounter.set(5)\n(run(), run2(), closed(), counter(), run.callback())"), "result")["text"], "(2, 2, 2, 5, 2)")
+            self.assertEqual(
+                one(
+                    self.repl.execute(
+                        "dc4", "G = 2\ncounter.set(5)\n(run(), run2(), closed(), counter(), run.callback())"
+                    ),
+                    "result",
+                )["text"],
+                "(2, 2, 2, 5, 2)",
+            )
 
     def test_restore_publishes_rebuilt_partial_in_backfill_cycle_pr2471(self):
-        code = ("exec('import functools\\nG = 1\\ndef base():\\n    return G, wrapped\\nwrapped = functools.partial(base)\\n"
-                "def entry():\\n    return wrapped()', pn:={'__name__': '__main__'})\nentry = pn['entry']")
+        code = (
+            "exec('import functools\\nG = 1\\ndef base():\\n    return G, wrapped\\nwrapped = functools.partial(base)\\n"
+            "def entry():\\n    return wrapped()', pn:={'__name__': '__main__'})\nentry = pn['entry']"
+        )
         self._snapshot_restore("bp", code, self.enterContext(tempfile.TemporaryDirectory()))
         self.assertEqual(one(self.repl.execute("bp4", "G = 2\nentry()[0]"), "result")["text"], "2")
 
     def test_restore_revives_functions_inside_containers_pr2471(self):
         code = "G = 1\ndef reader():\n    return G\ncallbacks = [reader]\nhandlers = {'read': reader}\npair = (reader,)"
         self._snapshot_restore("ct", code, self.enterContext(tempfile.TemporaryDirectory()))
-        self.assertEqual(one(self.repl.execute("ct4", "G = 2\n(callbacks[0](), handlers['read'](), pair[0]())"), "result")["text"], "(2, 2, 2)")
+        self.assertEqual(
+            one(self.repl.execute("ct4", "G = 2\n(callbacks[0](), handlers['read'](), pair[0]())"), "result")["text"],
+            "(2, 2, 2)",
+        )
 
     def test_snapshot_prune_oversized(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -777,8 +794,12 @@ class ReplTest(unittest.TestCase):
         for cell in ("def big(): pass", "big.clear()"):
             with self.subTest(cell=cell):
                 with tempfile.TemporaryDirectory() as tmp:
-                    base = {"type": "snapshot", "path": os.path.join(tmp, "kernel-state.dill"),
-                            "manifest_path": os.path.join(tmp, "kernel-state.json"), "max_variable_bytes": 1024}
+                    base = {
+                        "type": "snapshot",
+                        "path": os.path.join(tmp, "kernel-state.dill"),
+                        "manifest_path": os.path.join(tmp, "kernel-state.json"),
+                        "max_variable_bytes": 1024,
+                    }
                     self.repl.execute("pk1", "big = bytearray(b'x' * 100_000)\nkeep = 1")
                     self.repl.send({"id": "pk2", **base})
                     self.assertEqual(one(self.repl.until_done("pk2"), "done")["status"], "ok")
@@ -862,9 +883,7 @@ class ReplTest(unittest.TestCase):
         )
         self.assertEqual(one(events, "result")["text"], "'repl-bash'")
 
-        events = self.repl.execute(
-            "sh2", "handle = bash('sleep 600')\nhandle.pid"
-        )
+        events = self.repl.execute("sh2", "handle = bash('sleep 600')\nhandle.pid")
         pid = int(one(events, "result")["text"])
         self.assertEqual(self.repl.shutdown(), 0)
         # Shutdown kills live bash process groups; the sleep must be gone.
@@ -878,9 +897,7 @@ class ReplTest(unittest.TestCase):
         self.fail(f"bash child {pid} survived runtime shutdown")
 
     def test_async_bash_completion_notifies_only_after_an_unawaited_creating_cell(self):
-        direct = self.repl.execute(
-            "bash-direct", "from rlm import bash\n(await bash('printf direct')).exit_code"
-        )
+        direct = self.repl.execute("bash-direct", "from rlm import bash\n(await bash('printf direct')).exit_code")
         self.assertIsNone(one(direct, "host_request"))
 
         eventual = self.repl.execute(
@@ -889,9 +906,7 @@ class ReplTest(unittest.TestCase):
         )
         self.assertIsNone(one(eventual, "host_request"))
 
-        started = self.repl.execute(
-            "bash-detached", "handle = bash('sleep 0.05; printf detached')\nhandle.pid"
-        )
+        started = self.repl.execute("bash-detached", "handle = bash('sleep 0.05; printf detached')\nhandle.pid")
         pid = int(one(started, "result")["text"])
         request = wait_for_host_request(self.repl, started)
         self.assertEqual(
@@ -930,9 +945,7 @@ class ReplTest(unittest.TestCase):
                 kinds = [event.get("event") for event in read]
                 self.assertLess(kinds.index("host_request"), kinds.index("done"))
                 request = wait_for_host_request(self.repl, read)
-                self.assertEqual(
-                    request["data"], {"type": "bash.consumed", "pid": pid, "command": command}
-                )
+                self.assertEqual(request["data"], {"type": "bash.consumed", "pid": pid, "command": command})
                 # Old host: the error reply is dropped silently and the withdrawal never repeats.
                 self.repl.send(
                     {"type": "host_reply", "id": request["id"], "data": {"status": "error", "error": "unknown"}}
@@ -1004,8 +1017,7 @@ class ReplTest(unittest.TestCase):
             "shield": "(await asyncio.shield(bash('printf shield'))).output",
             "nested": "(await asyncio.shield(asyncio.gather(bash('printf nested'))))[0].output",
             "as-completed": (
-                "[(await completed).output for completed in "
-                "asyncio.as_completed([bash('printf as-completed')])]"
+                "[(await completed).output for completed in asyncio.as_completed([bash('printf as-completed')])]"
             ),
             "as-completed-delayed-consumer": (
                 "handle = bash('sleep 0.15; printf as-completed-delayed-consumer')\n"
@@ -1058,9 +1070,7 @@ class ReplTest(unittest.TestCase):
     def test_as_completed_outside_creating_cell_keeps_one_bash_completion(self):
         snippets = {
             "no-await": (
-                "iterator = asyncio.as_completed([handle])\n"
-                "next(iterator).close()\n"
-                "await asyncio.sleep(0.05)"
+                "iterator = asyncio.as_completed([handle])\nnext(iterator).close()\nawait asyncio.sleep(0.05)"
             ),
             "detached": (
                 "async def consume():\n"
@@ -1077,9 +1087,7 @@ class ReplTest(unittest.TestCase):
                     f"as-completed-{label}",
                     f"from rlm import bash\nimport asyncio\nhandle = bash({command!r})\n{snippet}",
                 )
-                events += self.repl.execute(
-                    f"as-completed-{label}-probe", "await asyncio.sleep(0.05)"
-                )
+                events += self.repl.execute(f"as-completed-{label}-probe", "await asyncio.sleep(0.05)")
                 requests = [event for event in events if event.get("event") == "host_request"]
                 for request in requests:
                     reply_ok(self.repl, request)
@@ -1126,9 +1134,7 @@ class ReplTest(unittest.TestCase):
                 )
                 self.assertEqual(one(events, "result")["text"], "True")
                 self.assertIsNone(one(events, "host_request"))
-                self.assertFalse(
-                    any(event.get("data", {}).get(mime, {}).get("active") is False for event in events)
-                )
+                self.assertFalse(any(event.get("data", {}).get(mime, {}).get("active") is False for event in events))
                 events += self.repl.execute("group-stop", "handle.kill()")
                 requests = []
                 cursor = 0
@@ -1222,15 +1228,11 @@ class ReplTest(unittest.TestCase):
         mime = "application/vnd.prime-agent.bash-activity+json"
         for reply in ({"status": "error", "error": "secret-host-error"}, {}, {"status": "ok"}):
             with self.subTest(reply=reply):
-                events = self.repl.execute(
-                    "ack-start", "from rlm import bash\nhandle = bash('printf secret-command')"
-                )
+                events = self.repl.execute("ack-start", "from rlm import bash\nhandle = bash('printf secret-command')")
                 request = wait_for_host_request(self.repl, events)
                 self.repl.send({"type": "host_reply", "id": request["id"], "data": reply})
                 after = []
-                while not any(
-                    event.get("data", {}).get(mime, {}).get("active") is False for event in after
-                ):
+                while not any(event.get("data", {}).get(mime, {}).get("active") is False for event in after):
                     after.append(self.repl.read_event())
                 diagnostic = stream_text(after, "stderr")
                 if reply.get("status") == "ok":
@@ -1330,9 +1332,7 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(done["status"], "ok")
                 self.assertEqual(done["index_status"], status)
                 self.assertEqual(done["total"], total)
-                self.assertEqual(done["entries"], [
-                    [str(i), "x" * 120] for i in range(min(20, total))
-                ])
+                self.assertEqual(done["entries"], [[str(i), "x" * 120] for i in range(min(20, total))])
 
     def test_read_scratch_index_ignores_non_string_namespace_keys(self):
         import rlm.repl as repl
@@ -1351,7 +1351,9 @@ class ReplTest(unittest.TestCase):
         ns.get.assert_not_called()  # A hash lookup could call a key's hooks.
 
     def test_list_names(self):
-        self.repl.execute("ln1", "alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()\nglobals()[1] = 2")
+        self.repl.execute(
+            "ln1", "alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()\nglobals()[1] = 2"
+        )
         self.repl.send({"type": "list_names", "id": "ln2"})
         done = one(self.repl.until_done("ln2"), "done")
         self.assertEqual(done["status"], "ok")
@@ -1512,7 +1514,6 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(one(events, "error")["ename"], "RuntimeError")
         self.repl.until_done("__shutdown__")
         self.assertEqual(self.repl.proc.wait(timeout=10), 0)
-
 
     def test_interrupt_with_non_string_id_is_protocol_error(self):
         self.repl.send({"type": "execute", "id": "busy", "code": "import asyncio\nawait asyncio.sleep(0.6)\n'done'"})
@@ -2161,8 +2162,7 @@ class RestoreApplyShieldTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_snapshot(tmp, {"a": 1, "b": 2})
             ns = {"a": "old", "unrelated": "keep"}
-            with mock.patch.object(repl, "_load_snapshot_value",
-                                   loads_then_sigint):
+            with mock.patch.object(repl, "_load_snapshot_value", loads_then_sigint):
                 with self.assertRaises(KeyboardInterrupt):
                     _restore_state(ns, path)
         # The old namespace is byte-identical: no partial old/new mixture.
@@ -2193,6 +2193,7 @@ class RestoreApplyShieldTest(unittest.TestCase):
 
     def test_sigint_with_backfill_first_write_is_consumed(self):
         from rlm.repl import _restore_state
+
         exec("SECRET = 42\ndef reader():\n    return SECRET", source := {"__name__": "__main__"})
         with tempfile.TemporaryDirectory() as tmp:
             ns = self.SigintOnNthSet(fire_on=1)
@@ -2318,7 +2319,6 @@ class SnapshotTempCleanupTest(unittest.TestCase):
         self.assertEqual(result["skipped"], [{"name": "gone", "reason": "deleted during snapshot"}])
 
 
-
 class SnapshotPairConsistencyTest(unittest.TestCase):
     # Direct fault injection into _snapshot_state: portable and deterministic
     # (chmod-based injection breaks as root and has different Windows semantics).
@@ -2375,15 +2375,12 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
                 blobs = {key: dill.dumps(val) for key, val in source.items()}
                 snap = self._snap({**source, "kept": "_create_filehandle"})
                 self.assertEqual(snap["saved"], ["kept"])
-                self.assertEqual({s["name"] for s in snap["skipped"]},
-                                 {"fh", "nested"})
+                self.assertEqual({s["name"] for s in snap["skipped"]}, {"fh", "nested"})
                 ns = {}
-                self.assertEqual((restore(ns, self.path)["restored"], ns),
-                                 (["kept"], {"kept": "_create_filehandle"}))
+                self.assertEqual((restore(ns, self.path)["restored"], ns), (["kept"], {"kept": "_create_filehandle"}))
                 for framed in (False, True):
                     if framed:
-                        with mock.patch("rlm.repl._dump_snapshot_value",
-                                        dill.dump):
+                        with mock.patch("rlm.repl._dump_snapshot_value", dill.dump):
                             self._snap(source)
                     else:
                         with open(self.path, "wb") as out:
@@ -2392,8 +2389,7 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
                     restored = restore(ns, self.path)
                     self.assertEqual(target.read_bytes(), b"keep")
                     self.assertEqual(ns, {})
-                    self.assertEqual({f["name"] for f in restored["failed"]},
-                                     {"fh", "nested"})
+                    self.assertEqual({f["name"] for f in restored["failed"]}, {"fh", "nested"})
                     target.unlink()
                     restore({}, self.path)
                     self.assertFalse(target.exists())
@@ -2409,7 +2405,7 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         from rlm.repl import _SNAPSHOT_MAGIC
 
         with open(self.path, "rb") as fh:
-            records = fh.read()[len(_SNAPSHOT_MAGIC):]
+            records = fh.read()[len(_SNAPSHOT_MAGIC) :]
         with open(self.path, "wb") as fh:
             fh.write(header + records)
 
@@ -2772,9 +2768,7 @@ class OwnerWatchdogTest(unittest.TestCase):
         self.assertIs(k32.CloseHandle.restype, wintypes.BOOL)
 
         calls.clear()
-        with mock.patch.object(
-            repl_module.ctypes, "WinDLL", create=True, return_value=FakeKernel32(open_result=0)
-        ):
+        with mock.patch.object(repl_module.ctypes, "WinDLL", create=True, return_value=FakeKernel32(open_result=0)):
             repl_module._wait_owner_windows(778)
         self.assertEqual(calls, [("OpenProcess", 0x00100000, False, 778)])
 

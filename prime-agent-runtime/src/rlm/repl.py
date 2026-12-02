@@ -25,9 +25,12 @@ import traceback
 import types
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .bash import _kill_live_handles
+
+if TYPE_CHECKING:
+    import asyncio
 
 PROTOCOL_VERSION = 3
 
@@ -359,11 +362,11 @@ class _TaggedWriter(io.TextIOBase):
         return self._buffer
 
     @property
-    def encoding(self) -> str:
+    def encoding(self) -> str:  # ty: ignore[incompatible-property-override] -- This stream has a fixed encoding.
         return "utf-8"
 
     @property
-    def errors(self) -> str:
+    def errors(self) -> str:  # ty: ignore[incompatible-property-override] -- Its error policy is also read-only.
         return "replace"
 
 
@@ -443,7 +446,7 @@ def _request_interrupt(target: str | None) -> None:
     # (sync-blocked cells and the finishing repr/drain cannot be broken there;
     # best-effort parity).
     if hasattr(signal, "pthread_kill"):
-        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        signal.pthread_kill(cast(int, threading.main_thread().ident), signal.SIGINT)
         if _loop is not None:
             # Wake the selector so a cancel scheduled by the handler runs promptly.
             _loop.call_soon_threadsafe(lambda: None)
@@ -561,7 +564,7 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     tree = ast.parse(code, filename)
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
-        trailing = ast.Expression(tree.body.pop().value)
+        trailing = ast.Expression(cast(ast.Expr, tree.body.pop()).value)
     flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
     codes: list[types.CodeType] = []
     if tree.body:
@@ -751,17 +754,10 @@ def _load_snapshot_value(blob: bytes, *, refuse_code: str | None = None) -> Any:
         def find_class(self, module, name):
             # dill reopens even closed handles in their original mode. Reject
             # the constructor before it can run, including in old snapshots.
-            if (
-                module in {"dill._dill", "dill.dill"}
-                and name == "_create_filehandle"
-            ):
+            if module in {"dill._dill", "dill.dill"} and name == "_create_filehandle":
                 raise ValueError("file and stream objects are not restored")
             # Bytecode from another Python version can crash this interpreter when it runs.
-            if (
-                refuse_code is not None
-                and module in {"dill._dill", "dill.dill"}
-                and name == "_create_code"
-            ):
+            if refuse_code is not None and module in {"dill._dill", "dill.dill"} and name == "_create_code":
                 raise ValueError(refuse_code)
             return super().find_class(module, name)
 
@@ -1018,7 +1014,7 @@ def _revive_with_live_globals(
     # functions lack the attribute entirely, hence the getattr guard.
     params = getattr(value, "__type_params__", None)
     if params is not None:
-        rebound.__type_params__ = params
+        setattr(rebound, "__type_params__", params)
     return rebound
 
 
@@ -1030,13 +1026,11 @@ def _code_refusal(writer_python: str | None) -> str | None:
     return f"functions and classes saved by {writer} are not restored on Python {_PYTHON_TAG}"
 
 
-def _restore_state(
-    ns: dict[str, Any], path: str, committed: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
+def _restore_state(ns: dict[str, Any], path: str, committed: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
     try:
-        import dill
+        import dill  # noqa: F401 -- Preserve the availability check and its error response.
     except Exception as err:  # noqa: BLE001
         return {"error": f"dill unavailable: {err}"}
     try:
@@ -1107,9 +1101,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             for field in ("max_bytes", "max_variable_bytes"):
                 # Any present value must be a non-negative int; a JSON null is not a valid way to ask
                 # for the default, and a negative cap would prune every user variable from ns.
-                if field in req and (
-                    isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0
-                ):
+                if field in req and (isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0):
                     return {"error": f"{field} must be a non-negative integer"}
             # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
             if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
@@ -1150,20 +1142,18 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             except BaseException as exc:  # noqa: BLE001 - every request failure becomes an error event
                 outcome = ("error", None, _error_event(rid, exc))
     status, result, error = outcome
-    if (
-        committed
-        and _active["interrupted"]
-        and error is not None
-        and error.get("ename") == "KeyboardInterrupt"
-    ):
+    if committed and _active["interrupted"] and error is not None and error.get("ename") == "KeyboardInterrupt":
         # Recover only a protocol interrupt that landed after the commit; a user KeyboardInterrupt keeps interrupted reporting.
         status, result, error = "ok", committed[0], None
     if status != "ok":
-        reason = "interrupted" if error and error.get("ename") == "KeyboardInterrupt" else (
-            f"{error.get('ename')}: {error.get('evalue')}" if error else "failed"
+        reason = (
+            "interrupted"
+            if error and error.get("ename") == "KeyboardInterrupt"
+            else (f"{error.get('ename')}: {error.get('evalue')}" if error else "failed")
         )
         _send({"event": "done", "id": rid, "status": "error", "reason": reason})
         return
+    result = cast(dict[str, Any], result)  # Successful snapshot operations return a mapping.
     if "error" in result:
         _send({"event": "done", "id": rid, "status": "error", "reason": result["error"]})
         return
@@ -1182,9 +1172,7 @@ async def _handle_list_names(req: dict[str, Any], ns: dict[str, Any]) -> None:
     _send({"event": "done", "id": req["id"], "status": "ok", "names": _list_names(ns)})
 
 
-async def _handle_read_scratch_index(
-    req: dict[str, Any], ns: dict[str, Any]
-) -> None:
+async def _handle_read_scratch_index(req: dict[str, Any], ns: dict[str, Any]) -> None:
     # Exact built-ins only: namespace keys and subclasses can have hooks.
     missing = object()
     index = next(
@@ -1204,10 +1192,16 @@ async def _handle_read_scratch_index(
         else:
             index_status = "ok"
             total = len(index)
-    _send({
-        "event": "done", "id": req["id"], "status": "ok",
-        "entries": entries, "total": total, "index_status": index_status,
-    })
+    _send(
+        {
+            "event": "done",
+            "id": req["id"],
+            "status": "ok",
+            "entries": entries,
+            "total": total,
+            "index_status": index_status,
+        }
+    )
 
 
 async def _handle_request(
@@ -1372,7 +1366,7 @@ def _wait_owner_windows(owner: int) -> None:
 
     SYNCHRONIZE = 0x00100000
     INFINITE = 0xFFFFFFFF
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # ty: ignore[missing-attribute] -- Windows-only waiter.
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -1404,9 +1398,7 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
 
 
 def _start_owner_watchdog() -> None:
-    threading.Thread(
-        target=_owner_watchdog, args=(_resolve_owner_pid(), os.getppid()), daemon=True
-    ).start()
+    threading.Thread(target=_owner_watchdog, args=(_resolve_owner_pid(), os.getppid()), daemon=True).start()
 
 
 _pump_out: _Pump
@@ -1458,6 +1450,7 @@ def main() -> None:
     # can be served, and every function that references asyncio runs only
     # after this point.
     import asyncio
+
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()

@@ -26,16 +26,13 @@ async def send(
     """Send by family role, local-space name or ID, or broadcast."""
     if can_wait is not None and not isinstance(can_wait, bool):
         raise TypeError("can_wait must be bool or None")
-    if reply_to is not None and (
-        not isinstance(reply_to, str) or not reply_to.strip()
-    ):
+    if reply_to is not None and (not isinstance(reply_to, str) or not reply_to.strip()):
         raise TypeError("reply_to must be a nonempty message ID or None")
     roles = ("parent", "sibling", "child")
     if broadcast_message is not None:
         if message != "all":
             raise TypeError(
-                "positional agent_message.send targets are not supported; "
-                "use receiver_role and receiver_name"
+                "positional agent_message.send targets are not supported; use receiver_role and receiver_name"
             )
         if receiver_role is not None or receiver_name is not None:
             raise TypeError("broadcast cannot be combined with receiver_role/receiver_name")
@@ -53,11 +50,9 @@ async def send(
                 raise ValueError("receiver_name must be omitted for parent messages")
         elif not isinstance(receiver_name, str) or not receiver_name.strip():
             if receiver_role is None:
-                raise ValueError(
-                    "receiver_name is required when receiver_role is omitted"
-                )
+                raise ValueError("receiver_name is required when receiver_role is omitted")
             raise ValueError("receiver_name is required for sibling and child messages")
-        payload = {"message": message, "receiver_name": receiver_name}
+        payload: dict[str, Any] = {"message": message, "receiver_name": receiver_name}
         if receiver_role is not None:
             payload["receiver_role"] = receiver_role
     if can_wait is not None:
@@ -79,11 +74,7 @@ def _emit_sent_message(receipt: dict[str, Any], receiver_role: str | None = None
     try:
         from rlm import emit
 
-        label = (
-            "Agent message queued"
-            if receipt.get("deliveryStatus") == "queued"
-            else "Agent message sent"
-        )
+        label = "Agent message queued" if receipt.get("deliveryStatus") == "queued" else "Agent message sent"
         display_receipt = dict(receipt)
         if receiver_role in ("parent", "sibling", "child"):
             display_receipt["receiverRole"] = receiver_role

@@ -12,20 +12,20 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal, cast
 
 from rlm import host_request
 
-DEFAULT_INSTRUCTIONS = (
-    "Choose the next action that best advances the goal given the observation."
-)
+DEFAULT_INSTRUCTIONS = "Choose the next action that best advances the goal given the observation."
 # One decision request's wall-clock bound.
 DECIDE_TIMEOUT = 30.0
 _MAX_ERRORS = 50
 
 
 def _default_state(
-    observation: Any, goal: str, history: list[dict[str, Any]],
+    observation: Any,
+    goal: str,
+    history: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """What System 1 sees by default: the observation and recent actions."""
     state: dict[str, Any] = {"observation": observation}
@@ -49,23 +49,18 @@ async def _ask_system1(
     Returns `action`, `confidence`, `probabilities`, `latency_ms`, `model`,
     `usage`, and `log_error` when the host reports a log write failure."""
     question = {
-        "type": "choice", "instructions": instructions, "criteria": actions,
+        "type": "choice",
+        "instructions": instructions,
+        "criteria": actions,
     }
     request: dict[str, Any] = {
-        "state": state, "questions": {"action": question},
+        "state": state,
+        "questions": {"action": question},
     }
     if images:
-        bad = [
-            repr(image)[:40] for image in images
-            if not (
-                isinstance(image, str) and image.startswith("data:image/")
-            )
-        ]
+        bad = [repr(image)[:40] for image in images if not (isinstance(image, str) and image.startswith("data:image/"))]
         if bad:
-            raise TypeError(
-                "images must be data URL strings like "
-                f"'data:image/png;base64,...', got {bad}"
-            )
+            raise TypeError(f"images must be data URL strings like 'data:image/png;base64,...', got {bad}")
         request["images"] = list(images)
     started = time.perf_counter()
     body = await host_request("decision_api.decide", {"request": request})
@@ -97,7 +92,10 @@ async def decide(
     if goal:
         state["goal"] = goal
     return await _ask_system1(
-        state, actions, instructions=instructions, images=images,
+        state,
+        actions,
+        instructions=instructions,
+        images=images,
     )
 
 
@@ -160,7 +158,7 @@ class Loop:
         self.max_steps: int | None = None
         self.history_size = 20
         self.on_step: Callable[..., Any] | None = None
-        self.on_error: str | Callable[..., Any] = "stop"
+        self.on_error: Literal["stop", "skip"] | Callable[..., Any] = "stop"
         for name, value in settings.items():
             if not hasattr(self, name):
                 raise TypeError(f"Loop has no setting {name!r}")
@@ -226,9 +224,7 @@ class Loop:
 
     def status(self) -> dict[str, Any]:
         recent = self.history[-self.history_size :]
-        latencies = [
-            r["latency_ms"] for r in recent if r.get("latency_ms") is not None
-        ]
+        latencies = [r["latency_ms"] for r in recent if r.get("latency_ms") is not None]
         return {
             "running": self._task is not None and not self._task.done(),
             "paused": not self._resume.is_set(),
@@ -237,26 +233,24 @@ class Loop:
             "goal": self.goal,
             "system1_model": self._system1_model,
             "last": self.history[-1] if self.history else None,
-            "mean_latency_ms": (
-                round(sum(latencies) / len(latencies), 1)
-                if latencies else None
-            ),
+            "mean_latency_ms": (round(sum(latencies) / len(latencies), 1) if latencies else None),
             "errors": len(self.errors),
             "error": self.error,
         }
 
     def _record_error(self, where: str, error: BaseException) -> None:
-        self.errors.append({
-            "step": self.step, "where": where,
-            "error": f"{type(error).__name__}: {error}",
-        })
+        self.errors.append(
+            {
+                "step": self.step,
+                "where": where,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        )
         del self.errors[:-_MAX_ERRORS]
 
     async def _run(self) -> None:
         try:
-            while not self._stopping and (
-                self.max_steps is None or self.step < self.max_steps
-            ):
+            while not self._stopping and (self.max_steps is None or self.step < self.max_steps):
                 await self._resume.wait()
                 if self._stopping:
                     break
@@ -264,9 +258,7 @@ class Loop:
                 if await self._step() == "stop":
                     break
                 if self.tick is not None:
-                    await asyncio.sleep(
-                        max(0.0, self.tick - (time.perf_counter() - started))
-                    )
+                    await asyncio.sleep(max(0.0, self.tick - (time.perf_counter() - started)))
                 else:
                     # Sync callbacks must not starve the transport tasks.
                     await asyncio.sleep(0)
@@ -282,41 +274,38 @@ class Loop:
         observation = await _call(self.observe)
         if observation is None:
             return "stop"
-        actions = (
-            self.actions(observation)
-            if callable(self.actions) else self.actions
-        )
+        actions = self.actions(observation) if callable(self.actions) else self.actions
         history = self.history[-self.history_size :]
         try:
             if self.system1 is not None:
                 started = time.perf_counter()
                 choice = await _call(
-                    self.system1, observation, actions, self.goal, history,
+                    self.system1,
+                    observation,
+                    actions,
+                    self.goal,
+                    history,
                 )
-                decision = (
-                    dict(choice) if isinstance(choice, dict)
-                    else {"action": choice}
-                )
+                decision: dict[str, Any] = dict(choice) if isinstance(choice, dict) else {"action": choice}
                 decision.setdefault(
                     "latency_ms",
                     round((time.perf_counter() - started) * 1000, 1),
                 )
             else:
-                decision = await self._decide(observation, actions, history)
+                decision = await self._decide(observation, cast(dict[str, str], actions), history)
         except Exception as error:
             self._record_error("system1", error)
             if self.on_error == "stop":
                 raise
-            fallback = (
-                None if self.on_error == "skip"
-                else await _call(self.on_error, error, observation)
-            )
+            fallback = None if self.on_error == "skip" else await _call(self.on_error, error, observation)
             if fallback is None:
                 self.step += 1
                 return None
             decision = {
-                "action": fallback, "confidence": None,
-                "latency_ms": None, "fallback": True,
+                "action": fallback,
+                "confidence": None,
+                "latency_ms": None,
+                "fallback": True,
             }
         if decision.get("model"):
             self._system1_model = decision["model"]
@@ -338,20 +327,22 @@ class Loop:
         return None
 
     async def _decide(
-        self, observation: Any, actions: dict[str, str],
+        self,
+        observation: Any,
+        actions: dict[str, str],
         history: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """One decision through the host, with the latest goal in the state."""
         state = self.state(observation, self.goal, history)
         if isinstance(state, dict) and self.goal:
             state = {**state, "goal": self.goal}
-        images = (
-            None if self.images is None
-            else await _call(self.images, observation)
-        )
+        images = None if self.images is None else await _call(self.images, observation)
         return await asyncio.wait_for(
             _ask_system1(
-                state, actions, instructions=self.instructions, images=images,
+                state,
+                actions,
+                instructions=self.instructions,
+                images=images,
             ),
             self.decide_timeout,
         )

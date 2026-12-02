@@ -33,10 +33,7 @@ async def run(path: str, old_str: str, new_str: str) -> str:
     if count == 0:
         raise ValueError(f"string not found in {path}")
     if count > 1:
-        raise ValueError(
-            f"found {count} occurrences in {path}, need exactly 1 — "
-            "widen the snippet to make it unique"
-        )
+        raise ValueError(f"found {count} occurrences in {path}, need exactly 1 — widen the snippet to make it unique")
     match_index = content.index(old_str)
     start_line = content.count("\n", 0, match_index) + 1
     filepath.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
