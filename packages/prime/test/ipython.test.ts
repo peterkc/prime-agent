@@ -33,6 +33,7 @@ import { processGroupHasLiveMember } from "../src/utils/child-process.ts";
 
 const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 const pythonVariable = `${ENV_PREFIX}_KERNEL_PYTHON`;
+const venvVariable = `${ENV_PREFIX}_KERNEL_VENV`;
 const cleanups: Array<() => Promise<void> | void> = [];
 
 if (!existsSync(python))
@@ -175,6 +176,118 @@ function holdFinalSnapshot(path: string) {
 }
 
 describe("ipython extension boundary", () => {
+	it.each(["default", "override"] as const)(
+		"AC-30: the next ipython cell uses the Python installed in the %s setup environment",
+		async (mode) => {
+			const { cell, dir } = await host(false);
+			const home = join(dir, "home");
+			mkdirSync(home);
+			vi.stubEnv("HOME", home);
+			vi.stubEnv(pythonVariable, undefined);
+			const venv = mode === "override" ? join(dir, "override") : join(dir, "agent", "kernel-venv");
+			vi.stubEnv(venvVariable, mode === "override" ? venv : undefined);
+			const bin = join(dir, "bin");
+			mkdirSync(bin);
+			const called = join(dir, "python-called");
+			const uv = join(bin, "uv");
+			writeFileSync(
+				uv,
+				`#!/bin/sh\n/bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n/bin/cat > "$UV_PROJECT_ENVIRONMENT/bin/python" <<'PY'\n#!/bin/sh\nprintf '%s\\n' "$*" >> '${called}'\nexec '${python}' "$@"\nPY\n/bin/chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"\n`,
+				{ mode: 0o700 },
+			);
+			const args = [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "kernel", "setup"];
+			const setup = childProcess.spawnSync(process.execPath, args, {
+				encoding: "utf8",
+				env: { ...process.env, PATH: bin },
+				timeout: 10_000,
+			});
+			expect(setup.status, setup.stderr).toBe(0);
+			expect(existsSync(join(venv, "bin", "python"))).toBe(true);
+			const result = await cell("21 * 2");
+			expect(result.isError, text(result)).toBe(false);
+			expect(text(result)).toBe("42");
+			expect(readFileSync(called, "utf8")).toContain("-P -c import rlm.repl, dill");
+			expect(readFileSync(called, "utf8")).toContain("-m rlm.repl");
+		},
+	);
+
+	it.each([
+		["missing", true],
+		["missing", false],
+		["incomplete", true],
+		["incomplete", false],
+		["import failure", true],
+		["import failure", false],
+	] as const)("AC-31: %s setup environment, uv=%s", async (mode, withUv) => {
+		const { cell, dir } = await host(false);
+		const home = join(dir, "home");
+		mkdirSync(home);
+		vi.stubEnv("HOME", home);
+		vi.stubEnv(pythonVariable, undefined);
+		vi.stubEnv(venvVariable, undefined);
+		const venv = join(dir, "agent", "kernel-venv");
+		const bin = join(dir, "bin");
+		mkdirSync(bin);
+		const called = join(dir, "uv-called");
+		if (withUv) writeFileSync(join(bin, "uv"), `#!/bin/sh\n: > '${called}'\n`, { mode: 0o700 });
+		if (mode !== "missing") mkdirSync(join(venv, "bin"), { recursive: true });
+		const interpreter = join(venv, "bin", "python");
+		if (mode === "import failure")
+			writeFileSync(interpreter, `#!${python}\nraise ImportError('broken runtime')\n`, { mode: 0o700 });
+		vi.stubEnv("PATH", bin);
+		const result = await cell("42");
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain("Kernel venv interpreter");
+		expect(text(result)).not.toContain(pythonVariable);
+		expect(text(result)).toContain("prime-agent kernel setup");
+		expect(text(result)).toContain(`${venvVariable} set to "${venv}"`);
+		if (withUv) expect(text(result)).not.toContain("uv is missing");
+		else {
+			expect(text(result)).toContain("uv is missing");
+			expect(text(result)).toContain("https://docs.astral.sh/uv/getting-started/installation/");
+		}
+		if (mode === "import failure") expect(text(result)).toContain("broken runtime");
+		expect(existsSync(called)).toBe(false);
+		expect(existsSync(venv)).toBe(mode !== "missing");
+	});
+
+	it("AC-31: a broken interpreter override tells the user to fix or unset it", async () => {
+		const { cell, dir } = await host(false);
+		const interpreter = join(dir, "broken-python");
+		const venv = join(dir, "unused-venv");
+		vi.stubEnv(pythonVariable, interpreter);
+		vi.stubEnv(venvVariable, venv);
+		const result = await cell("42");
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain(`${pythonVariable} interpreter (${interpreter})`);
+		expect(text(result)).toContain(`fix that interpreter or unset ${pythonVariable}`);
+		expect(text(result)).not.toContain("prime-agent kernel setup");
+		expect(existsSync(venv)).toBe(false);
+	});
+
+	it("AC-31: a protocol mismatch in a custom venv names its setup remedy", async () => {
+		const { cell, dir } = await host(false);
+		const venv = join(dir, "custom venv");
+		vi.stubEnv(pythonVariable, undefined);
+		vi.stubEnv(venvVariable, venv);
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeFileSync(
+			join(venv, "bin", "python"),
+			`#!/bin/sh
+if [ "$2" = -c ]; then exit 0; fi
+printf '%s\\n' '{"event":"ready","protocol":0}'
+IFS= read -r request
+`,
+			{ mode: 0o700 },
+		);
+		const result = await cell("42");
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain("Kernel runtime speaks protocol 0");
+		expect(text(result)).toContain("prime-agent kernel setup");
+		expect(text(result)).toContain(`${venvVariable} set to "${venv}"`);
+		expect(text(result)).not.toContain(pythonVariable);
+	});
+
 	it("pi-zxra4: loads the installed runtime with a shadow module in the project cwd", async () => {
 		const { cell, dir } = await host(false);
 		writeFileSync(join(dir, "rlm.py"), "# Not the runtime package\n");
@@ -1073,8 +1186,10 @@ finally:
 		"AC-16: %s interpreter fails at import check without kernel or network",
 		async (mode) => {
 			const { cell, dir } = await host(false);
-			if (mode === "unset") vi.stubEnv(pythonVariable, undefined);
-			else if (mode === "missing") vi.stubEnv(pythonVariable, join(dir, "missing-python"));
+			if (mode === "unset") {
+				vi.stubEnv(pythonVariable, undefined);
+				vi.stubEnv(venvVariable, undefined);
+			} else if (mode === "missing") vi.stubEnv(pythonVariable, join(dir, "missing-python"));
 			else {
 				const bare = join(dir, "bare");
 				const created = childProcess.spawnSync(python, ["-m", "venv", "--without-pip", bare], { encoding: "utf8" });
@@ -1094,7 +1209,7 @@ finally:
 			syncBuiltinESMExports();
 			const result = await cell("42");
 			expect(result.isError).toBe(true);
-			expect(text(result)).toContain(pythonVariable);
+			expect(text(result)).toContain(mode === "unset" ? "Kernel venv interpreter" : pythonVariable);
 			expect(spawns.mock.calls.filter(([, args]) => args?.includes("rlm.repl"))).toEqual([]);
 			expect(network).not.toHaveBeenCalled();
 			expect(tcp).not.toHaveBeenCalled();

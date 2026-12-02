@@ -1,0 +1,1 @@
+- Added `prime-agent kernel setup` to install the Python runtime on demand, with actionable setup instructions when `ipython` cannot start an interpreter.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { APP_NAME, configureHttpDispatcher, type MainOptions, main } from "@earendil-works/pi-coding-agent";
 import ipython from "./ipython.ts";
+import { runKernelSetup } from "./kernel-setup.ts";
 
 export async function run(
 	argv: string[],
@@ -11,7 +12,9 @@ export async function run(
 	process.env.AI_AGENT = "pi";
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 	configureHttpDispatcher();
-	await entry(argv, { extensionFactories: [ipython] });
+	const setupExitCode = runKernelSetup(argv);
+	if (setupExitCode !== undefined) process.exitCode = setupExitCode;
+	else await entry(argv, { extensionFactories: [ipython] });
 }
 
 if (import.meta.main) {
