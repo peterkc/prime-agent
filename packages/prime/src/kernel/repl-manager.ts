@@ -21,7 +21,11 @@ import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { ENV_PREFIX } from "@earendil-works/pi-coding-agent";
 import { kernelSetupHint } from "../kernel-setup.ts";
-import { ORPHAN_PROCESS_JOURNAL_ENV, reapKernelOrphanProcesses } from "../orphan-process-journal.ts";
+import {
+	ORPHAN_PROCESS_JOURNAL_ENV,
+	reapKernelOrphanProcesses,
+	reapStaleKernelJournals,
+} from "../orphan-process-journal.ts";
 import { spawnHidden } from "../utils/child-process.ts";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
@@ -199,6 +203,7 @@ export class ReplKernelManager {
 		KernelManagerOptions,
 		| "python"
 		| "orphanJournalParent"
+		| "orphanJournalAgentDir"
 		| "cwd"
 		| "env"
 		| "sessionId"
@@ -269,6 +274,7 @@ export class ReplKernelManager {
 		this.options = {
 			python: options.python,
 			orphanJournalParent: options.orphanJournalParent,
+			orphanJournalAgentDir: options.orphanJournalAgentDir,
 			cwd: options.cwd,
 			env: options.env,
 			sessionId: options.sessionId,
@@ -355,13 +361,15 @@ export class ReplKernelManager {
 		if (this.state !== "idle") return;
 		const python = this.options.python;
 		if (!python) throw new Error("A checked Python interpreter is required");
-		// No later scavenger: host death without 'exit' leaves this dir under the agent tree.
-		// If host and kernel die before the owner watchdog runs, bash() groups may survive too.
-		// No pi mode handles SIGINT shutdown, so a delivered SIGINT takes no final snapshot.
-		// The parent is trusted as the user's own agent tree: an existing one keeps its mode.
-		// Made on every start, so a restart after its removal still gets a journal.
-		mkdirSync(this.options.orphanJournalParent, { recursive: true, mode: 0o700 });
-		this.orphanJournalDir = mkdtempSync(join(this.options.orphanJournalParent, "prime-kernel-"));
+		const parent = this.options.orphanJournalParent;
+		mkdirSync(parent, { recursive: true, mode: 0o700 });
+		const parentStat = lstatSync(parent);
+		if (!parentStat.isDirectory() || (process.getuid && parentStat.uid !== process.getuid())) {
+			throw new Error(`Kernel journal parent must be an owned directory: ${parent}`);
+		}
+		if (process.platform !== "win32" && (parentStat.mode & 0o777) !== 0o700) chmodSync(parent, 0o700);
+		if (this.options.orphanJournalAgentDir) reapStaleKernelJournals(this.options.orphanJournalAgentDir);
+		this.orphanJournalDir = mkdtempSync(join(parent, "prime-kernel-"));
 		const generation = ++this.startGeneration;
 		this.state = "starting";
 		installSignalHandlersOnce();

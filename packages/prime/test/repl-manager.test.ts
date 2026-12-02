@@ -1,5 +1,16 @@
-import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +19,29 @@ import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 import { RESTORE_EXECUTION_TIMEOUT_MS } from "../src/kernel/shared.ts";
 
 const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
+
+it.each(["loose mode", "symlink"] as const)("pi-n5ryg.7: does not accept a journal parent with %s", async (mode) => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-parent-"));
+	const parent = join(dir, "journal-parent");
+	const manager = new ReplKernelManager({ python, cwd: dir, orphanJournalParent: parent });
+	try {
+		if (mode === "symlink") {
+			const target = join(dir, "outside");
+			mkdirSync(target, { mode: 0o700 });
+			symlinkSync(target, parent, "junction");
+			await expect(manager.start()).rejects.toThrow("Kernel journal parent must be an owned directory");
+			expect(readdirSync(target)).toEqual([]);
+		} else {
+			mkdirSync(parent);
+			chmodSync(parent, 0o755);
+			await manager.start();
+			expect(lstatSync(parent).mode & 0o777).toBe(0o700);
+		}
+	} finally {
+		await manager.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 it("pi-d9imw: keeps the previous snapshot after a failed retry and bootstrap-only disposal", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "prime-repl-"));
@@ -256,3 +290,61 @@ kernel32.CloseHandle.assert_called_once_with(handle)
 		});
 	},
 );
+
+it("R2-4: failed restore without retry preserves saved bytes during disposal", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-repl-"));
+	const path = join(dir, "kernel-state.dill");
+	const saved = Buffer.from("broken-payload-that-must-not-be-overwritten");
+	writeFileSync(path, saved);
+	const manager = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		snapshot: { path, manifestPath: join(dir, "kernel-state.json") },
+	});
+	try {
+		await manager.start();
+		expect(await manager.restoreState()).toBeNull();
+		await manager.shutdown({ snapshot: true });
+		expect(readFileSync(path)).toEqual(saved);
+	} finally {
+		await manager.shutdown({ snapshot: false });
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("F6: kernel startup leaves pi's signal handlers alone and removes the journal on synchronous host exit", () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-exit-"));
+	const parent = join(dir, "journals");
+	const module = new URL("../src/kernel/repl-manager.ts", import.meta.url).href;
+	try {
+		const child = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+
+// pi's own module-load listeners (signal-exit) belong to the baseline; only Prime's module may add none.
+await import("@earendil-works/pi-coding-agent");
+const signals = ["SIGINT", "SIGTERM", "beforeExit"];
+const before = signals.map((signal) => process.rawListeners(signal));
+const { ReplKernelManager } = await import(${JSON.stringify(module)});
+const manager = new ReplKernelManager({ python: ${JSON.stringify(python)}, cwd: ${JSON.stringify(dir)}, orphanJournalParent: ${JSON.stringify(parent)} });
+await manager.start();
+assert.deepEqual(signals.map((signal) => process.rawListeners(signal)), before);
+assert.equal(readdirSync(${JSON.stringify(parent)}).length, 1);
+process.exit(23);
+`,
+			],
+			{ cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 4_000 },
+		);
+		expect(child.error).toBeUndefined();
+		expect(child.status, child.stderr).toBe(23);
+		expect(readdirSync(parent)).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

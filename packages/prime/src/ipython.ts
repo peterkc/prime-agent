@@ -38,6 +38,7 @@ interface IpythonDetails {
 /** Owns one session's lazy kernel, restore and final flush. */
 class IpythonKernelProvisioner {
 	private readonly cwd: string;
+	private readonly agentDir: string;
 	private readonly sessionId: string;
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
@@ -45,18 +46,21 @@ class IpythonKernelProvisioner {
 	private shutdownPromise?: Promise<void>;
 	private readonly unregisterCleanup: () => void;
 	private restoreNotice = "";
+	private replacingKernel = false;
 	private stopping = false;
 
 	constructor(ctx: ExtensionContext) {
 		this.cwd = ctx.cwd;
+		this.agentDir = getAgentDir();
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
 			ctx.sessionManager.getSessionFile() && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(this.sessionId)
-				? join(getAgentDir(), "session-artifacts", this.sessionId)
+				? join(this.agentDir, "session-artifacts", this.sessionId)
 				: undefined;
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
-			if ((!sessionId || sessionId === this.sessionId) && !this.stopping) void this.shutdown({ snapshot: false });
+			if ((sessionId === undefined || sessionId === this.sessionId) && !this.stopping)
+				void this.shutdown({ snapshot: false });
 		});
 	}
 
@@ -68,7 +72,10 @@ class IpythonKernelProvisioner {
 		try {
 			const manager = await raceStartupWithAbort(startup, signal);
 			if (manager.isDefunct && !this.stopping) {
-				if (this.managerPromise === startup) this.managerPromise = undefined;
+				if (this.managerPromise === startup) {
+					this.replacingKernel = true;
+					this.managerPromise = undefined;
+				}
 				return this.ensure(signal);
 			}
 			return manager;
@@ -91,6 +98,7 @@ class IpythonKernelProvisioner {
 		});
 		const abortCheck = () => check.kill("SIGKILL");
 		signal.addEventListener("abort", abortCheck, { once: true });
+		process.once("exit", abortCheck);
 		let stderr = "";
 		check.stderr?.on("data", (chunk: Buffer) => {
 			stderr += chunk.toString();
@@ -116,14 +124,16 @@ class IpythonKernelProvisioner {
 			);
 		} finally {
 			signal.removeEventListener("abort", abortCheck);
+			process.removeListener("exit", abortCheck);
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
 		// Both parents are in the user's agent tree, not shared/aged temp storage.
 		// Keep the parent: persisted sessions also use it for snapshots; in-memory kernels share it.
-		const orphanJournalParent = this.snapshotDir ?? join(getAgentDir(), "kernel-journals");
+		const orphanJournalParent = this.snapshotDir ?? join(this.agentDir, "kernel-journals");
 		const manager = new ReplKernelManager({
 			orphanJournalParent,
+			orphanJournalAgentDir: this.agentDir,
 			python,
 			cwd: this.cwd,
 			sessionId: this.sessionId,
@@ -164,6 +174,14 @@ class IpythonKernelProvisioner {
 				);
 				manager.markRestoredNamespaceFresh();
 			}
+			if (this.replacingKernel) {
+				notices.unshift(
+					snapshotExisted && manager.lastRestoreResult
+						? "Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost."
+						: "Python kernel exited. Previous variables were lost because no snapshot could be restored.",
+				);
+				this.replacingKernel = false;
+			}
 			this.restoreNotice = notices.filter(Boolean).join("\n");
 			return manager;
 		} catch (error) {
@@ -197,6 +215,9 @@ class IpythonKernelProvisioner {
 				manager = await pending;
 			} catch {
 				return; // Failed startup already stopped its kernel.
+			}
+			if (options.snapshot && this.snapshotDir && manager.isDefunct) {
+				throw new Error("Python kernel exited before the final snapshot could be saved");
 			}
 			await manager.shutdown({ snapshot: options.snapshot, drainHostRequests: true });
 		} finally {
@@ -247,6 +268,7 @@ function createIpythonToolDefinition(
 			let updateTimer: ReturnType<typeof setTimeout> | undefined;
 			let updateDirty = false;
 			let lastUpdateAt = 0;
+			let finished = false;
 			function emitOutputUpdate(): void {
 				if (!onUpdate || !updateDirty) return;
 				updateDirty = false;
@@ -255,7 +277,7 @@ function createIpythonToolDefinition(
 				onUpdate({ content: [{ type: "text", text }], details: { status: "ok", durationMs: 0 } });
 			}
 			function onStream(chunk: string): void {
-				if (!onUpdate) return;
+				if (!onUpdate || finished) return;
 				streamed += chunk;
 				if (streamed.length >= 2 * DEFAULT_MAX_OUTPUT_CHARS) streamed = streamed.slice(-DEFAULT_MAX_OUTPUT_CHARS);
 				updateDirty = true;
@@ -279,6 +301,7 @@ function createIpythonToolDefinition(
 				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
 				throw error;
 			} finally {
+				finished = true;
 				clearTimeout(updateTimer);
 				emitOutputUpdate();
 			}
