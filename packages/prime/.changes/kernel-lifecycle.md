@@ -1,5 +1,5 @@
 - Added documentation for shared-session and SIGINT limits on Python kernel snapshots.
-- Fixed stale Python kernel journal cleanup to reap only identified process groups from dead hosts.
+- Added stale Python kernel journal cleanup to reap only identified process groups from dead hosts.
 - Fixed Python kernel startup to refuse symlinked journal parents and tighten permissions on existing parents.
 - Fixed late output chunks updating finished `ipython` calls.
 - Added notices when a Python kernel restarts after a crash or exits before its final snapshot.

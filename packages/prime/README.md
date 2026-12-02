@@ -18,5 +18,5 @@ To use an existing compatible Python interpreter instead, set `PRIME_AGENT_KERNE
 
 ## Python kernel limits
 
-- **Shared session ID:** If two runtimes use the same persisted session ID, closing either one stops the other runtime's Python kernel without a final snapshot. The other runtime's `ipython` tool refuses calls until you reload it. Plan 2b addresses this limit.
+- **Shared session ID:** If two runtimes in the same Prime Agent process use the same persisted session ID, closing either one stops the other runtime's Python kernel without a final snapshot. The other runtime's `ipython` tool refuses calls until you reload it. Plan 2b addresses this limit.
 - **External SIGINT:** Sending `SIGINT` to the Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush. Plan 2b addresses the `SIGINT` limit.

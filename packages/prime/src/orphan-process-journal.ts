@@ -1,4 +1,5 @@
 import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { uptime } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { execFileSyncHidden, spawnSyncHidden } from "./utils/child-process.ts";
 
@@ -29,7 +30,7 @@ function parseProcessRecord(line: string): OrphanProcessRecord | undefined {
 			record?.version === 1 &&
 			typeof record.pid === "number" &&
 			Number.isInteger(record.pid) &&
-			record.pid > 0 &&
+			record.pid > 1 &&
 			record.pid <= 0x7fff_ffff &&
 			typeof record.ownerPid === "number" &&
 			Number.isInteger(record.ownerPid) &&
@@ -108,10 +109,15 @@ function reapStaleJournal(dir: string): void {
 
 		// Prove the whole journal before signaling any group. A legacy PID-only entry is not proof.
 		const active = [...latest.values()].filter((record) => record.active);
+		// Linux proc start IDs are boot-relative. Allow five seconds of clock skew at boot.
+		const earliestRecordTime = Date.now() - uptime() * 1_000 - 5_000;
 		if (
-			active.some(
-				({ pid, processStartId }) =>
-					typeof processStartId !== "string" || !processStartId || getProcessStartId(pid) !== processStartId,
+			!active.every(
+				({ pid, processStartId, recordedAt }) =>
+					Date.parse(recordedAt) >= earliestRecordTime &&
+					typeof processStartId === "string" &&
+					processStartId.length > 0 &&
+					getProcessStartId(pid) === processStartId,
 			)
 		)
 			return;
@@ -272,6 +278,7 @@ export function getPsProcessStartId(pid: number, query: ProcessQuery = runProces
 	try {
 		// `lstart` is rendered in the subprocess timezone and locale, so pin both for a durable identity.
 		const startTime = query("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+			timeout: 5_000,
 			env: { ...process.env, LC_ALL: "C", LC_TIME: "C", LANG: "C", TZ: "UTC" },
 		}).trim();
 		return startTime ? `ps:${startTime}` : undefined;

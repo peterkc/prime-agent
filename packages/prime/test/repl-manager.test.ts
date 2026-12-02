@@ -326,10 +326,10 @@ it("F6: kernel startup leaves pi's signal handlers alone and removes the journal
 				`
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { ReplKernelManager } from ${JSON.stringify(module)};
 
 const signals = ["SIGINT", "SIGTERM", "beforeExit"];
 const before = signals.map((signal) => process.rawListeners(signal));
+const { ReplKernelManager } = await import(${JSON.stringify(module)});
 const manager = new ReplKernelManager({ python: ${JSON.stringify(python)}, cwd: ${JSON.stringify(dir)}, orphanJournalParent: ${JSON.stringify(parent)} });
 await manager.start();
 assert.deepEqual(signals.map((signal) => process.rawListeners(signal)), before);

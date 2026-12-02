@@ -176,7 +176,7 @@ class IpythonKernelProvisioner {
 			}
 			if (this.replacingKernel) {
 				notices.unshift(
-					manager.lastRestoreResult
+					snapshotExisted && manager.lastRestoreResult
 						? "Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost."
 						: "Python kernel exited. Previous variables were lost because no snapshot could be restored.",
 				);

@@ -946,16 +946,20 @@ finally:
 		);
 	});
 
-	it("F1 / pi-n5ryg.7: reports lost variables when replacing a crashed kernel with no snapshot", async () => {
-		const { cell } = await host(false);
-		expect((await cell("import os\nx = 99\nos._exit(7)")).isError).toBe(true);
-		const next = await cell("21 * 2 if 'x' not in globals() else 0");
-		expect(next.isError).toBe(false);
-		expect(text(next).trim()).toBe(
-			"Python kernel exited. Previous variables were lost because no snapshot could be restored.\n42",
-		);
-		expect(text(await cell("42")).trim()).toBe("42");
-	});
+	it.each(["persisted", "in-memory"])(
+		"F1 / pi-n5ryg.7: reports lost variables with no snapshot (%s session)",
+		async (mode) => {
+			const { cell, runtime } = await host(mode === "persisted");
+			expect((await cell("import os\nx = 99\nos._exit(7)")).isError).toBe(true);
+			expect(existsSync(snapshot(runtime))).toBe(false);
+			const next = await cell("21 * 2 if 'x' not in globals() else 0");
+			expect(next.isError).toBe(false);
+			expect(text(next).trim()).toBe(
+				"Python kernel exited. Previous variables were lost because no snapshot could be restored.\n42",
+			);
+			expect(text(await cell("42")).trim()).toBe("42");
+		},
+	);
 
 	it.each(["corrupt", "legacy-code"] as const)("F3: reports a whole %s restore failure once", async (mode) => {
 		const { runtime, cell, open } = await host();
