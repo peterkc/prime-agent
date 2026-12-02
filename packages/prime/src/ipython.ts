@@ -84,7 +84,7 @@ class IpythonKernelProvisioner {
 		const runtimeDir = fileURLToPath(new URL("../runtime/", import.meta.url));
 		if (!python) throw new Error(`Set ${variable} to a Python interpreter with the runtime from ${runtimeDir}.`);
 		const signal = this.startupAbort.signal;
-		const check = spawnHidden(python, ["-c", "import rlm.repl, dill"], {
+		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
 			stdio: ["ignore", "ignore", "pipe"],
 			timeout: 5000,

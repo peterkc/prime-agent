@@ -1,1 +1,2 @@
 - Fixed failed Python restore retries to keep the previous snapshot and tell the session where to find it.
+- Fixed Python startup to load the installed runtime instead of modules in the project directory.

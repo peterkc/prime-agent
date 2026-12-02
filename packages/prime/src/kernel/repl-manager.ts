@@ -363,7 +363,7 @@ export class ReplKernelManager {
 		liveKernels.add(this);
 
 		const journalPath = join(this.orphanJournalDir, "processes.jsonl");
-		const child = spawnHidden(python, ["-m", "rlm.repl"], {
+		const child = spawnHidden(python, ["-P", "-m", "rlm.repl"], {
 			cwd: this.options.cwd,
 			// bash.py journals its process groups under this pid so the host can
 			// reap them if the runtime dies without running its shutdown hook.

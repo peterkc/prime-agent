@@ -175,6 +175,14 @@ function holdFinalSnapshot(path: string) {
 }
 
 describe("ipython extension boundary", () => {
+	it("pi-zxra4: loads the installed runtime with a shadow module in the project cwd", async () => {
+		const { cell, dir } = await host(false);
+		writeFileSync(join(dir, "rlm.py"), "# Not the runtime package\n");
+		const result = await cell(`import os\nprint(os.path.samefile(os.getcwd(), ${JSON.stringify(dir)}))`);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result).trim()).toBe("True");
+	});
+
 	it.each([
 		["quit", true],
 		["reload", true],
@@ -480,17 +488,18 @@ describe("ipython extension boundary", () => {
 
 	it.each(["success", "partial"] as const)("R2-4: reports the final %s restore retry outcome", async (mode) => {
 		const { runtime, cell, dir, open } = await host();
-		writeFileSync(join(dir, "retry_module.py"), "class Value:\n    pass\n");
-		await cell(
-			"import sys\nsys.path.insert(0, '.')\nimport retry_module as _retry\nx = 41\nfailed_to_revive = _retry.Value()",
-		);
+		const dependencies = join(dir, "dependencies");
+		mkdirSync(dependencies);
+		vi.stubEnv("PYTHONPATH", dependencies);
+		writeFileSync(join(dependencies, "retry_module.py"), "class Value:\n    pass\n");
+		await cell("import retry_module as _retry\nx = 41\nfailed_to_revive = _retry.Value()");
 		const file = runtime.session.sessionFile;
 		if (!file) throw new Error("Expected a saved session file");
 		await runtime.dispose();
 		const path = snapshot(runtime);
 		const saved = readFileSync(path);
 		writeFileSync(path, "broken-payload");
-		if (mode === "partial") rmSync(join(dir, "retry_module.py"));
+		if (mode === "partial") rmSync(join(dependencies, "retry_module.py"));
 		const restore = ReplKernelManager.prototype.restoreState;
 		vi.spyOn(ReplKernelManager.prototype, "restoreState").mockImplementation(async function (
 			this: ReplKernelManager,
@@ -558,7 +567,7 @@ describe("ipython extension boundary", () => {
 		expect(text(result)).toContain(pythonVariable);
 		expect(text(result)).toMatch(/timed out/i);
 		expect(spawns.mock.calls).toHaveLength(1);
-		expect(spawns.mock.calls[0][1]).toEqual(["-c", "import rlm.repl, dill"]);
+		expect(spawns.mock.calls[0][1]).toEqual(["-P", "-c", "import rlm.repl, dill"]);
 		expect(network).not.toHaveBeenCalled();
 		expect(tcp).not.toHaveBeenCalled();
 		expect(secure).not.toHaveBeenCalled();
@@ -937,7 +946,7 @@ describe("ipython extension boundary", () => {
 			if (mode === "without-runtime") {
 				expect(syncImports).not.toHaveBeenCalled();
 				expect(spawns.mock.calls).toHaveLength(1);
-				expect(spawns.mock.calls[0][1]).toEqual(["-c", "import rlm.repl, dill"]);
+				expect(spawns.mock.calls[0][1]).toEqual(["-P", "-c", "import rlm.repl, dill"]);
 				expect(text(result)).toContain("import");
 			}
 			vi.stubEnv(pythonVariable, python);
