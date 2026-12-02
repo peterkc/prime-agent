@@ -19,6 +19,8 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { ENV_PREFIX } from "@earendil-works/pi-coding-agent";
+import { kernelSetupHint } from "../kernel-setup.ts";
 import { ORPHAN_PROCESS_JOURNAL_ENV, reapKernelOrphanProcesses } from "../orphan-process-journal.ts";
 import { spawnHidden } from "../utils/child-process.ts";
 import {
@@ -394,10 +396,11 @@ export class ReplKernelManager {
 			// in failProtocolFrame was a no-op. Never mark such a child running.
 			if (this.startupProtocolError) throw this.startupProtocolError;
 			if (protocol !== REPL_PROTOCOL_VERSION) {
-				throw new Error(
-					`Kernel runtime speaks protocol ${protocol}, expected ${REPL_PROTOCOL_VERSION}. ` +
-						"Update prime-agent-runtime in the kernel Python (PRIME_AGENT_KERNEL_PYTHON) to match this prime-agent.",
-				);
+				const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
+				const hint = process.env[variable]
+					? `Update prime-agent-runtime in the kernel Python (${variable}) to match this prime-agent.`
+					: kernelSetupHint();
+				throw new Error(`Kernel runtime speaks protocol ${protocol}, expected ${REPL_PROTOCOL_VERSION}. ${hint}`);
 			}
 		} catch (e) {
 			if (this.startStale(generation)) throw e; // never tear down a newer start's kernel

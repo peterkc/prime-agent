@@ -14,6 +14,7 @@ export function kernelVenv(): string {
 function findUv(): string | undefined {
 	const executable = process.platform === "win32" ? "uv.exe" : "uv";
 	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
 		const path = resolve(dir, executable);
 		try {
 			if (!statSync(path).isFile()) continue;
@@ -27,7 +28,7 @@ function findUv(): string | undefined {
 }
 
 export function kernelSetupHint(): string {
-	const setup = "Run prime-agent kernel setup to install the Python runtime.";
+	const setup = `Run prime-agent kernel setup with ${ENV_PREFIX}_KERNEL_VENV set to "${kernelVenv()}".`;
 	return findUv() ? setup : `${setup} ${uvInstall}`;
 }
 
@@ -66,11 +67,14 @@ export function runKernelSetup(argv: string[]): number | undefined {
 		console.error(uvInstall);
 		return 1;
 	}
+	const env: NodeJS.ProcessEnv = { ...process.env, UV_PROJECT_ENVIRONMENT: kernelVenv() };
+	delete env.OSC7577_TOKEN;
 	const result = spawnSyncHidden(uv, ["sync", "--locked", "--python", "3.14"], {
 		cwd: fileURLToPath(new URL("../runtime/", import.meta.url)),
-		env: { ...process.env, UV_PROJECT_ENVIRONMENT: kernelVenv() },
+		env,
 		stdio: "inherit",
 	});
 	if (result.error) console.error(`Kernel setup failed: ${result.error.message}`);
+	else if (result.signal) console.error(`Kernel setup failed: uv was terminated by ${result.signal}`);
 	return result.status ?? 1;
 }

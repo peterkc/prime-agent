@@ -80,9 +80,8 @@ class IpythonKernelProvisioner {
 
 	private async startKernel(): Promise<ReplKernelManager> {
 		const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
-		const python =
-			process.env[variable] ||
-			join(kernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+		const override = process.env[variable];
+		const python = override || join(kernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 		const signal = this.startupAbort.signal;
 		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
@@ -109,8 +108,10 @@ class IpythonKernelProvisioner {
 				);
 		} catch (error) {
 			if (signal.aborted) throw new Error("Python kernel is shutting down", { cause: error });
+			const interpreter = override ? `${variable} interpreter` : "Kernel venv interpreter";
+			const hint = override ? `To continue, fix that interpreter or unset ${variable}.` : kernelSetupHint();
 			throw new Error(
-				`${variable} interpreter (${python}) cannot import rlm.repl and dill: ${errorMessage(error)}. ${kernelSetupHint()}`,
+				`${interpreter} (${python}) cannot import rlm.repl and dill: ${errorMessage(error)}. ${hint}`,
 				{ cause: error },
 			);
 		} finally {
