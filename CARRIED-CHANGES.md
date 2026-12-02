@@ -423,3 +423,12 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi exports the same function or exposes
   equivalent CLI setup through its SDK.
+
+## Prime runtime setup for local tests
+
+- **Files:** `test.sh`
+- **Reason:** Check that the Prime runtime is usable before running the workspace
+  tests. If it is not, stop and tell the developer how to sync it with Python 3.14.
+- **Kind:** required integration
+- **Removal condition:** Remove when the workspace test command prepares the
+  locked Prime runtime before running its suite.

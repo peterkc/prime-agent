@@ -83,5 +83,10 @@ for name in CI GITHUB_ACTIONS; do
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
 
+if ! env -i "${test_env[@]}" packages/prime/runtime/.venv/bin/python -c 'import rlm.repl, dill'; then
+	printf 'Prime runtime is not ready. Run `cd packages/prime/runtime && uv sync --locked --python 3.14`.\n' >&2
+	exit 1
+fi
+
 echo "Running tests without API keys in isolated home: $test_root/home"
 env -i "${test_env[@]}" npm test
