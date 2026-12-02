@@ -129,3 +129,22 @@ jobs:
       - name: Test
         working-directory: ${{ matrix.package }}
         run: ${{ matrix.command }}
+
+  python-check:
+    name: Check runtime and bundled Python skills
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+
+      - name: Run Ruff and ty
+        run: |
+          uv run --locked --project prime-agent-runtime ruff check --config prime-agent-runtime/pyproject.toml prime-agent-runtime packages/coding-agent/skills
+          uv run --locked --project prime-agent-runtime ruff format --check --config prime-agent-runtime/pyproject.toml prime-agent-runtime packages/coding-agent/skills
+          uv run --locked --project prime-agent-runtime ty check
