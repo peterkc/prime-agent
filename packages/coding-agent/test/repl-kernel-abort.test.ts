@@ -298,7 +298,7 @@ describe("ReplKernelManager abort handling", () => {
 			stub(manager, {
 				state: "running",
 				executionQueue: new Promise<void>(() => {}),
-				activeExecution: {},
+				activeExecution: { toolCalls: new AbortController() },
 				executeInner,
 				interrupt,
 				cleanupResources,

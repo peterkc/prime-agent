@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
 	ATTACHMENT_DISPLAY_MIME,
+	createDeferred,
 	DIFF_DISPLAY_MIME,
 	type HostRequestHandlers,
 	ReplKernelManager,
@@ -111,6 +112,91 @@ describe("ReplKernelManager execute (real runtime)", () => {
 		expect(capped.status).toBe("ok");
 		expect(capped.result).toBe("[2094, True, False]");
 	}, 30_000);
+
+	it("does not give a detached request ownership of a later cell", async () => {
+		manager = new ReplKernelManager({
+			python: python(),
+			cwd: dir,
+			hostHandlers: {
+				"test.owner": async (_payload, cell) => ({ owns: !!cell }),
+			},
+		});
+		const outer = await manager.execute(`
+import asyncio
+from rlm import host_request
+release = asyncio.Event()
+async def detached():
+    await release.wait()
+    return await host_request("test.owner")
+background = asyncio.create_task(detached())
+`);
+		expect(outer.status).toBe("ok");
+		const later = await manager.execute(`
+release.set()
+print((await background)["owns"], (await host_request("test.owner"))["owns"])
+`);
+		expect(later.status, later.error?.evalue).toBe("ok");
+		expect(later.stdout.trim()).toBe("False True");
+	});
+
+	it.each(["cell finished", "shutdown"])("aborts a cell-owned host call when %s", async (end) => {
+		const started = createDeferred<void>();
+		let didAbort = false;
+		const settle = createDeferred<void>();
+		manager = new ReplKernelManager({
+			python: python(),
+			cwd: dir,
+			hostHandlers: {
+				"test.block": async (_payload, cell) => {
+					if (!cell) throw new Error("missing owning cell");
+					cell.signal.addEventListener(
+						"abort",
+						() => {
+							didAbort = true;
+							settle.resolve();
+						},
+						{ once: true },
+					);
+					started.resolve();
+					await settle.promise;
+					return { aborted: cell.signal.aborted };
+				},
+				"test.finish": async () => {
+					await started.promise;
+					return {};
+				},
+			},
+		});
+		const call = 'from rlm import host_request\nawait host_request("test.block")';
+		try {
+			if (end === "cell finished") {
+				const finished = await manager.execute(`
+import asyncio
+from rlm import host_request
+pending = asyncio.create_task(host_request("test.block"))
+await host_request("test.finish")
+`);
+				expect(finished.status).toBe("ok");
+				expect(didAbort).toBe(true);
+				const result = await manager.execute('print((await pending)["aborted"])');
+				expect(result.stdout.trim()).toBe("True");
+			} else {
+				const execution = manager.execute(call);
+				const rejection = execution.catch(() => undefined);
+				await started.promise;
+				const shutdown = manager.shutdown({ drainHostRequests: true });
+				const abortedBeforeDrain = didAbort;
+				if (!abortedBeforeDrain) settle.resolve();
+				await shutdown;
+				await rejection;
+				expect(abortedBeforeDrain).toBe(true);
+			}
+			// Check immediately after shutdown/finish; do not accept an abort that didn't reach the tool.
+			expect(didAbort).toBe(true);
+		} finally {
+			settle.resolve();
+		}
+	});
 
 	it("spawns through rlm.spawn over the unchanged rlm.run wire type, requires a child name, and refuses a direct rlm call", async () => {
 		const requestTypes: string[] = [];

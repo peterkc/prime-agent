@@ -367,7 +367,7 @@ import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
-import { codemodeCallableTools } from "./tools/codemode.js";
+import { codemodeCallableTools, resultText, waitForQueue } from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
 import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
@@ -11541,7 +11541,52 @@ export class AgentSession {
 	}
 
 	private _createKernelHostHandlers(): HostRequestHandlers {
+		const kernelToolNames = () => ["ipython", "codemode", ...this._acpMcpTools.map((tool) => tool.name)];
+		const callableTools = () =>
+			codemodeCallableTools(this.agent.state.tools, [
+				...this.settingsManager.getCodemodeExcludeTools(),
+				...kernelToolNames(),
+			]);
+		let sequentialCalls = Promise.resolve();
 		const handlers: HostRequestHandlers = {
+			"tool.list": async () => ({
+				tools: callableTools().map(({ name, description, parameters }) => ({ name, description, parameters })),
+			}),
+			"tool.call": async (payload, cell) => {
+				if (!cell) throw new Error("Tool calls from Python require their originating cell to be active");
+				const { signal } = cell;
+				const { name, args } = payload;
+				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
+				if (!isObjectRecord(args)) throw new Error("Tool arguments must be an object");
+				if (kernelToolNames().includes(name)) {
+					const hint = this._acpMcpTools.some((tool) => tool.name === name)
+						? "; use mcp.list_tools or mcp.call_tool in Python"
+						: "";
+					throw new Error(`Tool "${name}" cannot be called from Python${hint}`);
+				}
+				const tool = callableTools().find((tool) => tool.name === name);
+				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
+				let release: (() => void) | undefined;
+				try {
+					if (tool.executionMode === "sequential") {
+						const previous = sequentialCalls;
+						const next = new Promise<void>((resolve) => {
+							release = resolve;
+						});
+						sequentialCalls = previous.then(() => next);
+						await waitForQueue(previous, signal);
+					}
+					if (signal.aborted) throw new Error("Tool call aborted");
+					const outcome = await this.runNestedToolCall(randomUUID(), name, args, signal);
+					if (signal.aborted) throw new Error("Tool call aborted");
+					if (outcome.result.terminate) cell.terminate();
+					const text = resultText(outcome.result);
+					if (outcome.isError) throw new Error(text || `Tool "${name}" failed`);
+					return { text };
+				} finally {
+					release?.();
+				}
+			},
 			"decision_api.decide": createDecisionApiHostHandler({
 				getReference: () => this.settingsManager.getDecisionApiSystemOneModel(),
 				modelRegistry: this._modelRegistry,

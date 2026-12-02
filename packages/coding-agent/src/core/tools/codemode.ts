@@ -96,7 +96,7 @@ function cut(text: string, length: number): string {
 	return text.length > length ? `${text.slice(0, length - 3)}...` : text;
 }
 
-function resultText(result: AgentToolResult<unknown>): string {
+export function resultText(result: AgentToolResult<unknown>): string {
 	return result.content
 		.filter((block): block is TextContent => block.type === "text")
 		.map((block) => block.text)
@@ -112,7 +112,7 @@ async function joinQueue(previous: Promise<void>, next: Promise<void>): Promise<
 	await next;
 }
 
-function waitForQueue(queue: Promise<void>, signal: AbortSignal): Promise<void> {
+export function waitForQueue(queue: Promise<void>, signal: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {
 		function aborted(): void {
 			signal.removeEventListener("abort", aborted);
@@ -351,7 +351,7 @@ export function createCodemodeToolDefinition(
 		label: "codemode",
 		description: CODEMODE_DESCRIPTION,
 		promptGuidelines: [
-			"Use codemode for chains or parallel calls to typed tools that Python cannot reach, when only a filtered result should reach the context.",
+			"Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython and call native tools through rlm.tools.",
 			"Filter large results before returning them to the model.",
 			"Use Promise.allSettled for independent calls; chain dependent calls with await.",
 			"For one tool call, call the tool directly.",

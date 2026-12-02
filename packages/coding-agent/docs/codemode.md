@@ -24,10 +24,27 @@ store("lastAnswer", 42);
 
 Use this example only when the session has an active `echo` tool. For a single call, call `echo` directly.
 
-The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Set `"codemodeExcludeTools": ["name", ...]` to keep named tools out of scripts: they are absent from `ALL_TOOLS` and `describeTool()`, and calling them fails as an unknown tool. Use it for tools that need their own turn or a guarded, visible action.
+The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Use `"codemodeExcludeTools": ["name", ...]` to keep tools that need their own turn or a guarded, visible action out of codemode. This is also the only setting that keeps an otherwise callable tool out of `rlm.tools`, even when codemode is off. Excluded tools are absent from discovery and cannot be called through either bridge.
 An explicit CLI `--tools` or SDK tool list decides alone. For example, `--tools ipython` excludes it.
 Use `Promise.allSettled` for independent calls. Sequential tools, including `ipython`, share one queue per script.
 Python skills and MCP servers remain available through `ipython`, not as direct script tools.
+
+Prefer codemode for pure tool chains whose results you only filter; use `rlm.tools`
+when the work also needs files, packages, or kept Python state.
+Python cells can list and call active native tools: `await rlm.tools.list()`
+returns names, descriptions and parameter schemas; `await rlm.tools.call(name, args)`
+returns text or raises `RuntimeError` on host failure. Non-JSON arguments raise
+`TypeError`; non-finite numbers and oversized arguments raise `ValueError`.
+Non-text content is dropped, so an image-only result becomes `""`.
+Use `await rlm.tools.echo(value="hi")` or `await rlm.tools["my-tool"](value="hi")`
+for keyword arguments. Use item access or `.call()` for names `list`, `call`, or
+names starting with `_`. Parallel tools can run together with `asyncio.gather`.
+Sequential tool calls wait for earlier sequential calls. Tool calls are cancelled
+when their cell ends, stops, or the kernel shuts down. Asyncio tasks that outlive
+their cell and threads cannot call tools through `rlm.tools`.
+`ipython`, `codemode`, and ACP MCP wrappers
+are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
+MCP from Python. Configured OpenAPI tools remain codemode-only.
 
 ## Exact model-visible definition
 
@@ -72,7 +89,7 @@ Codemode:
 <!-- codemode-guidelines:start -->
 ```json
 [
-  "Use codemode for chains or parallel calls to typed tools that Python cannot reach, when only a filtered result should reach the context.",
+  "Use codemode first for chains or parallel calls to tools when only a filtered result should reach the context. When the work also needs files, packages or kept Python state, use ipython and call native tools through rlm.tools.",
   "Filter large results before returning them to the model.",
   "Use Promise.allSettled for independent calls; chain dependent calls with await.",
   "For one tool call, call the tool directly.",
@@ -90,8 +107,8 @@ Ipython:
 ```json
 [
   "Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
-  "Orchestrate tools and resources reachable through Python in ipython.",
-  "Call typed tools that Python cannot reach directly.",
+  "Orchestrate tools and resources reachable through Python in ipython when the work also needs files, packages or kept Python state.",
+  "When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly. Use mcp for ACP MCP wrappers.",
   "Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel."
 ]
 ```
