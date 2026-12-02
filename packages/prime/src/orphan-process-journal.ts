@@ -137,6 +137,8 @@ function killOrphanProcess(pid: number): void {
 
 interface ProcessQueryOptions {
 	env?: NodeJS.ProcessEnv;
+	cwd?: string;
+	timeout?: number;
 }
 
 type ProcessQuery = (command: string, args: string[], options?: ProcessQueryOptions) => string;
@@ -145,7 +147,7 @@ function runProcessQuery(command: string, args: string[], options?: ProcessQuery
 	return execFileSyncHidden(command, args, {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
-		env: options?.env,
+		...options,
 	});
 }
 
@@ -153,14 +155,21 @@ export function getWindowsProcessStartId(pid: number, query: ProcessQuery = runP
 	if (!Number.isInteger(pid) || pid <= 0) {
 		return undefined;
 	}
+	const root = process.env.SystemRoot ?? "C:\\Windows";
+	if (!/^[a-z]:[\\/]/i.test(root)) return undefined;
+	const system32 = win32.join(root, "System32");
 	try {
-		const startTicks = query("powershell.exe", [
-			"-NoLogo",
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			`([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime.ToUniversalTime().Ticks`,
-		]).trim();
+		const startTicks = query(
+			win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"),
+			[
+				"-NoLogo",
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime.ToUniversalTime().Ticks`,
+			],
+			{ cwd: system32, timeout: 5_000 },
+		).trim();
 		return /^\d+$/.test(startTicks) ? `win:${startTicks}` : undefined;
 	} catch {
 		return undefined;
