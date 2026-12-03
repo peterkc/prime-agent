@@ -460,6 +460,18 @@ describe("AC-17 management network", () => {
 		},
 	);
 
+	it.each(["true", "0", ""])("nested Prime keeps a newer user value '%s' and drops the marker", async (newer) => {
+		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_OFFLINE", undefined);
+		await run([], async () => {
+			expect(process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE).toBe("");
+			process.env.PI_OFFLINE = newer;
+			applyNetworkDefault(["update"]);
+			expect(process.env.PI_OFFLINE).toBe(newer);
+			expect(process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE).toBeUndefined();
+		});
+	});
+
 	it("startup notice recognizes managed fd and rg outside PATH", async () => {
 		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
