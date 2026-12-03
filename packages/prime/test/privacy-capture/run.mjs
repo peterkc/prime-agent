@@ -268,19 +268,19 @@ async function runCapture(output, executable) {
 			for (const role of ["boundary", "dns", "stub"]) docker(["stop", "-t", "1", names[role]]);
 			assert.equal(docker(["inspect", "-f", "{{.State.ExitCode}}", names.boundary]).trim(), "0", "Boundary did not stop cleanly");
 			await Promise.all([boundaryLog.exited, dnsLog.exited, stubLog.exited]);
+			const boundaryLines = boundaryLog.output().split("\n");
+			const blocks = boundaryLines.filter((line) => /^BLOCK \d\d:/.test(line));
+			const allows = boundaryLines.filter((line) => /^ALLOW \d\d:/.test(line));
 			for (const logger of ["ALLOW", "BLOCK"]) {
 				assert.match(boundaryLog.output(), new RegExp(`^${logger} 0 packets dropped by kernel$`, "m"), `${logger} logger did not exit cleanly without kernel drops`);
 				const summary = boundaryLog.output().match(new RegExp(`^${logger} (\\d+) packets? captured$`, "m"));
 				assert.ok(summary, `${logger} packet count missing`);
-				assert.equal(boundaryLog.output().split("\n").filter((line) => new RegExp(`^${logger} \\d\\d:`).test(line)).length, Number(summary[1]), `${logger} packet count mismatch`);
+				assert.equal({ ALLOW: allows, BLOCK: blocks }[logger].length, Number(summary[1]), `${logger} packet count mismatch`);
 			}
 			const traceFiles = readdirSync(join(dir, "home")).filter((file) => file.startsWith("trace."));
 			assert.ok(traceFiles.length, "No file-open traces");
 			const traces = traceFiles.map((file) => readFileSync(join(dir, "home", file), "utf8")).join("\n");
 			const opened = sentinelPaths.filter((file) => traces.includes(`/${file}\"`) || traces.includes(`\"${file}\"`) || traces.includes(`${home}/${file}>`));
-			const boundaryLines = boundaryLog.output().split("\n");
-			const blocks = boundaryLines.filter((line) => /^BLOCK \d\d:/.test(line));
-			const allows = boundaryLines.filter((line) => /^ALLOW \d\d:/.test(line));
 			const queries = [...dnsLog.output().matchAll(/query\[[^\]]+\] (\S+) from/g)].map((match) => match[1]);
 			const requests = stubLog.output().split("\n").filter((line) => line.startsWith("REQUEST ")).map((line) => JSON.parse(line.slice(8)));
 			const checkDefault = () => assertDefaultTraffic(blocks, queries, requests, allows, stubIp, dnsIp);
