@@ -10,6 +10,7 @@ import {
 	isContextOverflow,
 	type Model,
 	resetApiProviders,
+	setLogSink,
 } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -1130,6 +1131,112 @@ it.each(["no output", "thinking with empty text"])("AC-22 rejects an empty turn 
 	expect(calls).toBe(1);
 });
 
+it.each([false, true])("AC-34 recovery usage with early failure=%s", async (fails) => {
+	const f = fixture(async function* ({ options }) {
+		if (options.resume) {
+			if (fails) throw Error("recovery failed before usage");
+			yield* textTurn("end_turn");
+		} else {
+			yield raw("message_start", { message: { usage: { ...usage, input_tokens: 19 } } });
+			yield { ...result(), session_id: sourceSession };
+		}
+	});
+	configure(f, { emptyTurnRecovery: true });
+	const reply = await f.provider.streamSimple(model, context).result();
+	expect(reply.stopReason).toBe(fails ? "error" : "stop");
+	if (fails) expect(reply.errorMessage).toContain("recovery failed before usage");
+	expect(reply.usage).toMatchObject({
+		input: fails ? 19 : 11,
+		output: 7,
+		cacheRead: 5,
+		cacheWrite: 3,
+		totalTokens: fails ? 34 : 26,
+	});
+	const combined = calculateCost(model, {
+		...reply.usage,
+		input: fails ? 19 : 30,
+		output: fails ? 7 : 14,
+		cacheRead: fails ? 5 : 10,
+		cacheWrite: fails ? 3 : 6,
+		cost: { ...reply.usage.cost },
+	});
+	for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const)
+		expect(reply.usage.cost[key]).toBeCloseTo(combined[key], 12);
+});
+
+it.each([
+	["empty", true, 2, "stop"],
+	["thinking", true, 2, "stop"],
+	["twice empty", true, 2, "error"],
+	["profile folder changed", true, 1, "error"],
+	["resume fallback", true, 2, "error"],
+	["rejected limit", true, 1, "error"],
+	["output cap", true, 1, "length"],
+	["empty", false, 1, "error"],
+] as const)("AC-34 AC-45 recovery after %s with opt-in %s", async (scenario, enabled, count, stopReason) => {
+	const calls: Options[] = [];
+	const prompts: SDKUserMessage[][] = [];
+	const closed: number[] = [];
+	const f = fixture(async function* ({ options, prompt }) {
+		calls.push(options);
+		const attempt = calls.length;
+		prompts.push(await collectPrompt(prompt));
+		try {
+			if (scenario === "resume fallback" && attempt === 1) {
+				yield {
+					type: "result",
+					subtype: "error_during_execution",
+					errors: ["No conversation found with session ID"],
+				};
+				return;
+			}
+			if (scenario === "rejected limit") {
+				yield rejected();
+				return;
+			}
+			if (scenario === "thinking" && attempt === 1) {
+				yield raw("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "prior" } });
+				yield raw("content_block_stop", { index: 0 });
+			}
+			if (attempt === 2 && stopReason === "stop") {
+				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "answer" } });
+				yield raw("content_block_stop", { index: 0 });
+			}
+			yield { type: "assistant", session_id: sourceSession, uuid: checkpointAt };
+			yield { ...result(scenario === "output cap" ? "max_tokens" : "end_turn"), session_id: sourceSession };
+		} finally {
+			if (scenario === "profile folder changed")
+				configure(f, { emptyTurnRecovery: true, profiles: [{ name: "default", config_dir: "/changed" }] });
+			closed.push(attempt);
+		}
+	});
+	configure(f, { emptyTurnRecovery: !enabled });
+	configure(f, { emptyTurnRecovery: enabled });
+	const history = scenario === "resume fallback" ? (await checkpointFixture()).history : context;
+	const reply = await f.provider.streamSimple(model, history).result();
+	expect(reply.stopReason).toBe(stopReason);
+	expect(calls).toHaveLength(count);
+	expect(closed).toEqual(count === 2 ? [1, 2] : [1]);
+	if (stopReason === "stop") {
+		expect(calls[1].resume).toBe(sourceSession);
+		expect(prompts[1][0].message.content).toEqual([
+			{
+				type: "text",
+				text: expect.stringContaining("Your previous turn produced no visible output"),
+			},
+		]);
+		expect(reply.content).toEqual([
+			...(scenario === "thinking" ? [{ type: "thinking", thinking: "prior" }] : []),
+			{ type: "text", text: "answer" },
+		]);
+	} else if (scenario === "rejected limit") {
+		expect(providerStreamFailureDetails(reply)?.kind).toBe("rate_limit");
+	} else if (stopReason === "error") {
+		expect(reply.errorMessage).toBe("Claude returned nothing.");
+		expect(providerStreamFailureDetails(reply)?.kind).toBe("invalid_request");
+	}
+});
+
 it.each(["keepalives"])("AC-22 aborts and closes a query stalled on %s", async () => {
 	vi.useFakeTimers();
 	const waitForClose = createDeferred();
@@ -2111,5 +2218,440 @@ it("AC-37 separates warnings and blocking snapshots by session profile", async (
 	} finally {
 		ha.cleanup();
 		hb.cleanup();
+	}
+});
+
+const beatInterval = 55 * 60_000;
+const oneHourUsage = { ...usage, cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 0 } };
+function keepaliveFixture(
+	tier = oneHourUsage,
+	gate?: ReturnType<typeof createDeferred<void>>,
+	closeGate?: ReturnType<typeof createDeferred<void>>,
+	holdTurn?: () => Promise<void>,
+) {
+	const answerModel = vi.fn((requested: Options["model"]) => requested);
+	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
+	const init = vi.fn(async () => ({ claude_code_version: "2.1.248" }));
+	const generate: Fake = ({ options }) =>
+		(async function* () {
+			if (options.persistSession === false) {
+				if (gate) {
+					await Promise.race([
+						gate.promise,
+						new Promise<void>((resolve) => {
+							options.abortController?.signal.addEventListener("abort", () => resolve(), { once: true });
+						}),
+					]);
+				}
+				yield raw("message_start", {
+					message: { usage: { ...usage, cache_creation_input_tokens: 0, cache_read_input_tokens: 5 } },
+				});
+				return;
+			}
+			yield raw("message_start", { message: { usage: tier } });
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "real answer" } });
+			if (holdTurn) await holdTurn();
+			yield raw("content_block_stop", { index: 0 });
+			yield {
+				type: "assistant",
+				session_id: sourceSession,
+				uuid: checkpointAt,
+				message: { model: answerModel(options.model), usage: tier },
+			};
+			yield { ...result(), usage: tier, session_id: sourceSession };
+		})();
+	const f = fixture((args) => {
+		if (args.options.persistSession === false)
+			beats.push({ at: Date.now(), options: args.options, prompt: collectPrompt(args.prompt) });
+		const stream = generate(args);
+		if (!closeGate || args.options.persistSession !== false) return stream;
+		return {
+			[Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+			async return() {
+				await closeGate.promise;
+				return { done: true, value: undefined };
+			},
+		};
+	}, init);
+	configure(f, { cacheKeepalive: true, profiles: pair });
+	return { ...f, beats, init, answerModel };
+}
+async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
+	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
+	const id = h.session.sessionId;
+	seedRecord(f.dir, id, "two", true);
+	h.session.agent.sessionId = id;
+	await h.session.bindExtensions({});
+	await h.session.setModel(h.session.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+	return { h, id };
+}
+async function endKeepaliveTurn(h: Awaited<ReturnType<typeof openKeepalive>>["h"], sessionId?: string) {
+	await h.session.extensionRunner.emit({ type: "agent_start", continuation: false });
+	await h.session.extensionRunner.emit({ type: "turn_start", timestamp: Date.now(), turnIndex: 0 });
+	const reply = await getApiProvider(model.api)!
+		.streamSimple(h.session.model ?? model, context, { sessionId, reasoning: h.session.thinkingLevel })
+		.result();
+	expect(reply.stopReason).toBe("stop");
+	await h.session.extensionRunner.emit({ type: "agent_end", messages: [reply] });
+	return reply;
+}
+
+it("AC-35 schedules three serialized read-only beats from the latest start, retaining history and profile", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const selected = h.session.model!;
+		const before = Date.now();
+		await h.session.prompt("real turn");
+		const sessionFile = h.session.sessionManager.getSessionFile()!;
+		const history = readFileSync(sessionFile, "utf8");
+		expect(history).toContain("real answer");
+		const profile = readFileSync(recordPath(f.dir, id), "utf8");
+		await vi.advanceTimersByTimeAsync(beatInterval - 1);
+		expect(f.beats).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(1 + 2 * beatInterval);
+		expect(f.beats.map((beat) => beat.at - before)).toEqual([beatInterval, 2 * beatInterval, 3 * beatInterval]);
+		for (const { options, prompt } of f.beats) {
+			expect(options).toMatchObject({
+				resume: sourceSession,
+				resumeSessionAt: checkpointAt,
+				forkSession: true,
+				persistSession: false,
+				maxTurns: 1,
+				model: selected.id,
+				env: { CLAUDE_CONFIG_DIR: "/two" },
+			});
+			expect((await prompt).map((m) => m.message.content)).toEqual([[{ type: "text", text: "Reply with OK." }]]);
+		}
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(3);
+		expect(readFileSync(sessionFile, "utf8")).toBe(history);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(profile);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each([
+	["fallback answers", "alternative", "alternative", false],
+	["selected answers with fallback", "alternative", undefined, true],
+	["snapshot answers without fallback", undefined, "claude-snapshot-20261201", true],
+] as const)("AC-35 keepalive when %s", async (_scenario, fallbackModel, answer, shouldSend) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	const skipped: string[] = [];
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		configure(f, { cacheKeepalive: true, profiles: pair, fallbackModel });
+		const answered = answer ?? h.session.model!.id;
+		f.answerModel.mockReturnValue(answered);
+		setLogSink((entry) => {
+			if (entry.component === "claude-sdk.keepalive") skipped.push(entry.msg);
+		});
+		await endKeepaliveTurn(h, id);
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		if (!shouldSend) {
+			expect(f.beats).toHaveLength(0);
+			expect(skipped).toEqual(["Skipping cache keepalive: a different model answered with fallback configured"]);
+		} else {
+			expect(f.beats).toHaveLength(1);
+			expect(await f.beats[0].prompt).toHaveLength(1);
+			expect(f.beats[0].options.model).toBe(answered);
+			expect(skipped).toEqual([]);
+		}
+	} finally {
+		setLogSink(undefined);
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-35 schedules the final message after a delayed turn_start", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const result = getApiProvider(model.api)!
+			.streamSimple(h.session.model!, context, { sessionId: id, reasoning: h.session.thinkingLevel })
+			.result();
+		const runner = h.session.extensionRunner;
+		await runner.emit({ type: "turn_start", turnIndex: 1, timestamp: Date.now() });
+		await runner.emit({ type: "agent_end", messages: [await result] });
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-35 sends no prompt when keepalive is disabled during beat init", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	const init = createDeferred<void>();
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		f.init.mockImplementationOnce(async () => {
+			await init.promise;
+			return { claude_code_version: "2.1.248" };
+		});
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+		configure(f, { cacheKeepalive: false, profiles: pair });
+		init.resolve();
+		expect(await f.beats[0].prompt).toEqual([]);
+	} finally {
+		init.resolve();
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["pin", "Profiles pin", "unpin", "model switch"])("AC-35 cancels the pending beat after %s", async (action) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		const runner = h.session.extensionRunner;
+		if (action === "model switch") {
+			await runner.emit({
+				type: "model_select",
+				previousModel: model,
+				model: { ...model, id: "other" },
+				source: "set",
+				persisted: false,
+			});
+		} else {
+			const select = vi
+				.fn()
+				.mockResolvedValueOnce("Profiles")
+				.mockResolvedValueOnce("one")
+				.mockResolvedValueOnce(action === "unpin" ? "Unpin this session" : "Pin to this session");
+			runner.setUIContext({ ...runner.getUIContext(), select, confirm: async () => true });
+			await h.session.prompt(action === "pin" ? "/claude-sdk pin one" : "/claude-sdk");
+			expect(record(f.dir, id)).toEqual(
+				action === "unpin" ? { profile: "two", pinned: false } : { profile: "one", pinned: true },
+			);
+		}
+		const saved = readFileSync(recordPath(f.dir, id), "utf8");
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(0);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(saved);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each([
+	["pin", "streaming"],
+	["unpin", "streaming"],
+	["model switch", "streaming"],
+	["claude-sdk model", "streaming"],
+	["thinking level", "streaming"],
+	["thinking level", "idle"],
+] as const)("AC-35 sends no beat prompt after changing %s while %s", async (change, phase) => {
+	const reached = createDeferred();
+	const init = createDeferred<string>();
+	const release = createDeferred();
+	const f = keepaliveFixture(oneHourUsage, undefined, undefined, async () => {
+		reached.resolve();
+		await release.promise;
+	});
+	const { h, id } = await openKeepalive(f);
+	let turn: Promise<void> | undefined;
+	try {
+		h.session.setThinkingLevel("off");
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		turn = h.session.prompt("real turn");
+		await reached.promise;
+		if (phase === "idle") {
+			release.resolve();
+			await turn;
+			f.init.mockImplementationOnce(async () => ({ claude_code_version: await init.promise }));
+			await vi.advanceTimersByTimeAsync(beatInterval);
+			expect(f.beats).toHaveLength(1);
+		}
+		if (change === "pin") await h.session.prompt("/claude-sdk pin one");
+		else if (change === "unpin") {
+			const runner = h.session.extensionRunner;
+			const select = vi
+				.fn()
+				.mockResolvedValueOnce("Profiles")
+				.mockResolvedValueOnce("two")
+				.mockResolvedValueOnce("Unpin this session");
+			runner.setUIContext({ ...runner.getUIContext(), select });
+			await h.session.prompt("/claude-sdk");
+		} else if (change === "claude-sdk model" || change === "model switch") {
+			const selected = h.session.model!;
+			const level = h.session.thinkingLevel;
+			const other = change === "claude-sdk model" ? { ...selected, id: `${selected.id}-other` } : h.getModel();
+			await h.session.setModel(other);
+			expect(h.session.model?.id).toBe(other.id);
+			if (change === "claude-sdk model") expect(h.session.thinkingLevel).toBe(level);
+		} else {
+			h.session.setThinkingLevel("high");
+			expect(h.session.thinkingLevel).toBe("high");
+		}
+		const saved = readFileSync(recordPath(f.dir, id), "utf8");
+		if (change === "pin") expect(record(f.dir, id)).toEqual({ profile: "one", pinned: true });
+		if (change === "unpin") expect(record(f.dir, id)).toEqual({ profile: "two", pinned: false });
+		release.resolve();
+		init.resolve("2.1.248");
+		await turn;
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect((await Promise.all(f.beats.map((beat) => beat.prompt))).flat()).toEqual([]);
+		expect(f.beats).toHaveLength(1);
+		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(saved);
+	} finally {
+		release.resolve();
+		init.resolve("2.1.248");
+		try {
+			await turn;
+		} finally {
+			h.cleanup();
+			vi.useRealTimers();
+		}
+	}
+});
+
+it("AC-35 the second idle session waits until the first beat closes", async () => {
+	const gate = createDeferred();
+	const a = keepaliveFixture(oneHourUsage, undefined, gate),
+		b = keepaliveFixture();
+	const ha = await openKeepalive(a),
+		hb = await openKeepalive(b);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(ha.h, ha.id);
+		await endKeepaliveTurn(hb.h, hb.id);
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(a.beats).toHaveLength(1);
+		expect(b.beats).toHaveLength(0);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(b.beats).toHaveLength(1);
+	} finally {
+		gate.resolve();
+		ha.h.cleanup();
+		hb.h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["five minute", "mixed tier", "off", "disabled before due", "moved", "disposed", "anonymous", "unknown"])(
+	"AC-35 AC-45 AC-52 schedules no beat for %s",
+	async (scenario) => {
+		const f = keepaliveFixture(
+			scenario === "five minute" || scenario === "mixed tier"
+				? {
+						...usage,
+						cache_creation: {
+							ephemeral_1h_input_tokens: scenario === "mixed tier" ? 3 : 0,
+							ephemeral_5m_input_tokens: 3,
+						},
+					}
+				: oneHourUsage,
+		);
+		const { h, id } = await openKeepalive(f);
+		try {
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			if (scenario === "off") configure(f, { cacheKeepalive: false, profiles: pair });
+			await endKeepaliveTurn(h, scenario === "anonymous" ? undefined : scenario === "unknown" ? "inline-child" : id);
+			if (scenario === "disabled before due") configure(f, { cacheKeepalive: false, profiles: pair });
+			if (scenario === "moved")
+				configure(f, { cacheKeepalive: true, profiles: [pair[0], { name: "two", config_dir: "/changed" }] });
+			if (scenario === "disposed") h.session.dispose();
+			await vi.advanceTimersByTimeAsync(4 * beatInterval);
+			expect(f.beats).toHaveLength(0);
+		} finally {
+			h.cleanup();
+			vi.useRealTimers();
+		}
+	},
+);
+
+const keepaliveHeaderCases = ["RLM child session", "parent without depth", "missing header"];
+it.each(keepaliveHeaderCases)("AC-35 schedules no beat for %s", async (kind) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const header = h.session.sessionManager.getHeader();
+		if (!header) throw Error("missing header");
+		if (kind === "missing header") vi.spyOn(h.session.sessionManager, "getHeader").mockReturnValueOnce(null);
+		else if (kind === "parent without depth") {
+			header.parentSession = "parent.jsonl";
+			delete header.rlmDepth;
+		} else header.rlmDepth = 1;
+		await endKeepaliveTurn(h, id);
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(0);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each([
+	["agent_start", false],
+	["turn_start", false],
+	["session_compact", false],
+	["session_tree", false],
+	["session_shutdown", false],
+	["turn_start", true],
+	["session_shutdown", true],
+] as const)("AC-35 cancels at %s while running=%s", async (event, running) => {
+	const gate = createDeferred();
+	const f = keepaliveFixture(oneHourUsage, gate);
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		await endKeepaliveTurn(h, id);
+		if (running) {
+			await vi.advanceTimersByTimeAsync(beatInterval);
+			expect(f.beats).toHaveLength(1);
+		}
+		const runner = h.session.extensionRunner;
+		switch (event) {
+			case "agent_start":
+				await runner.emit({ type: event, continuation: false });
+				break;
+			case "turn_start":
+				await runner.emit({ type: event, turnIndex: 1, timestamp: Date.now() });
+				break;
+			case "session_compact":
+				await runner.emit({
+					type: event,
+					compactionEntry: {
+						type: "compaction",
+						id: "compact",
+						parentId: null,
+						timestamp: "",
+						summary: "",
+						firstKeptEntryId: "",
+						tokensBefore: 0,
+					},
+					fromExtension: false,
+				});
+				break;
+			case "session_tree":
+				await runner.emit({ type: event, newLeafId: null, oldLeafId: null });
+				break;
+			case "session_shutdown":
+				await runner.emit({ type: event, reason: "fork" });
+				break;
+		}
+		if (running) expect(f.beats[0].options.abortController?.signal.aborted).toBe(true);
+		await vi.advanceTimersByTimeAsync(4 * beatInterval);
+		expect(f.beats).toHaveLength(running ? 1 : 0);
+	} finally {
+		gate.resolve();
+		h.cleanup();
+		vi.useRealTimers();
 	}
 });

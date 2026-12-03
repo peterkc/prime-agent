@@ -155,3 +155,9 @@ it.each(["pin", "assign", "pin newly added profile"])(
 		}
 	},
 );
+
+it.each(["emptyTurnRecovery", "cacheKeepalive"])("AC-45 refuses an invalid boolean %s", (key) => {
+	const dir = mkdtempSync(join(getAgentDir(), "optin-settings-"));
+	writeFileSync(join(dir, "claude-sdk.json"), JSON.stringify({ enabled: true, [key]: "true" }));
+	expect(() => readClaudeSettings(dir)).toThrow(`expected a boolean ${key}`);
+});

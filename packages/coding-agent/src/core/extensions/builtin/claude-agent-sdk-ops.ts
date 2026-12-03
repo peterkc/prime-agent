@@ -135,6 +135,8 @@ class ClaudeQueryLimit {
 }
 
 export const claudeQueryLimit = new ClaudeQueryLimit();
+export const claudeBeatLimit = new ClaudeQueryLimit();
+export const minimumClaudeCodeVersion = "2.1.248";
 export const claudeCodeVersion = "2.1.325";
 const versionTimeoutMs = 60_000;
 const authTimeoutMs = 90_000;

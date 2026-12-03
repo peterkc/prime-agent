@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 import lockfile from "proper-lockfile";
 import { writeFileAtomicSync } from "../../../utils/atomic-file.js";
@@ -25,6 +25,8 @@ export interface ClaudeSettings extends ProfileSettings {
 	readonly maxBudgetUsd?: number;
 	readonly fallbackModel?: string;
 	readonly debugLogging?: boolean;
+	readonly emptyTurnRecovery?: boolean;
+	readonly cacheKeepalive?: boolean;
 }
 
 export type ClaudeSettingsPatch = {
@@ -35,7 +37,7 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	const enabled = "enabled" in value ? value.enabled : false;
 	if (typeof enabled !== "boolean") throw Error("expected a boolean enabled");
 	if (!enabled) return { enabled, idleTimeoutSeconds: defaultIdleTimeoutSeconds };
-	const { claudePath, fallbackModel, debugLogging } = value;
+	const { claudePath, fallbackModel, debugLogging, emptyTurnRecovery, cacheKeepalive } = value;
 	if (claudePath !== undefined && (typeof claudePath !== "string" || !claudePath.trim()))
 		throw Error("expected a nonempty claudePath");
 	if (claudePath !== undefined && !isAbsolute(claudePath)) throw Error("expected an absolute claudePath");
@@ -56,6 +58,10 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	if (fallbackModel !== undefined && (typeof fallbackModel !== "string" || !fallbackModel.trim()))
 		throw Error("expected a nonempty fallbackModel");
 	if (debugLogging !== undefined && typeof debugLogging !== "boolean") throw Error("expected a boolean debugLogging");
+	if (emptyTurnRecovery !== undefined && typeof emptyTurnRecovery !== "boolean")
+		throw Error("expected a boolean emptyTurnRecovery");
+	if (cacheKeepalive !== undefined && typeof cacheKeepalive !== "boolean")
+		throw Error("expected a boolean cacheKeepalive");
 	return {
 		...parseProfiles(value),
 		enabled,
@@ -63,6 +69,8 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 		idleTimeoutSeconds,
 		fallbackModel,
 		debugLogging,
+		emptyTurnRecovery,
+		cacheKeepalive,
 		maxConcurrentQueries: positiveNumber("maxConcurrentQueries", true),
 		transcriptRetentionDays: positiveNumber("transcriptRetentionDays", true),
 		maxBudgetUsd: positiveNumber("maxBudgetUsd"),
@@ -143,31 +151,34 @@ export async function saveClaudeSettings(
 		writeJson(path, next);
 	});
 }
+function profileRecordPath(agentDir: string, id: string): string {
+	return join(agentDir, "claude-sdk", "profiles-by-session", `${createHash("sha256").update(id).digest("hex")}.json`);
+}
+function readProfileRecord(path: string): ProfileRecord | undefined {
+	const raw = readSettingsFile(path);
+	if (!raw) return;
+	if (typeof raw.profile !== "string" || typeof raw.pinned !== "boolean")
+		throw Error(`Invalid Claude profile record: ${path}`);
+	return { profile: raw.profile, pinned: raw.pinned };
+}
+export function readClaudeProfileRecord(agentDir: string, id: string): ProfileRecord | undefined {
+	return readProfileRecord(profileRecordPath(agentDir, id));
+}
 async function withRecord<T>(
 	agentDir: string,
 	id: string,
 	work: (record: ProfileRecord | undefined, save: (record: ProfileRecord) => void) => T,
 ) {
-	const dir = join(agentDir, "claude-sdk", "profiles-by-session");
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const path = join(dir, `${createHash("sha256").update(id).digest("hex")}.json`);
-	return withFileLock(path, () => {
-		const raw = readSettingsFile(path);
-		let record: ProfileRecord | undefined;
-		if (raw) {
-			if (typeof raw.profile !== "string" || typeof raw.pinned !== "boolean")
-				throw Error(`Invalid Claude profile record: ${path}`);
-			record = { profile: raw.profile, pinned: raw.pinned };
-		}
-		return work(record, (next) => writeJson(path, next));
-	});
+	const path = profileRecordPath(agentDir, id);
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	return withFileLock(path, () => work(readProfileRecord(path), (next) => writeJson(path, next)));
 }
 export function selectClaudeProfile(agentDir: string, id?: string) {
 	function select(record?: ProfileRecord, save?: (record: ProfileRecord) => void) {
 		const settings = readTurnSettings(agentDir);
 		const selected = selectProfile(settings, record);
 		if (selected.profile.name !== record?.profile) save?.({ profile: selected.profile.name, pinned: false });
-		return { ...selected, settings };
+		return { ...selected, pinned: record?.pinned ?? false, settings };
 	}
 	return id ? withRecord(agentDir, id, select) : select();
 }

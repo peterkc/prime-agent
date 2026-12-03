@@ -30,8 +30,13 @@ const keys = [
 	"maxBudgetUsd",
 	"fallbackModel",
 	"debugLogging",
+	"emptyTurnRecovery",
+	"cacheKeepalive",
 ] as const;
 type Setting = (typeof keys)[number];
+function isToggle(key: Setting) {
+	return key === "debugLogging" || key === "emptyTurnRecovery" || key === "cacheKeepalive";
+}
 const editAll = "Edit all settings";
 const editOne = "Edit one setting";
 
@@ -45,15 +50,14 @@ function formFor(settings: ClaudeSettings): QuestionnaireForm {
 	const questions = keys.map((id) => ({
 		id,
 		label: id,
-		prompt: `${settingPrompt(id)}${id === "debugLogging" ? "." : " (use Default to remove the override)."}`,
-		options:
-			id === "debugLogging"
-				? [
-						{ value: "true", label: "On" },
-						{ value: "false", label: "Off" },
-					]
-				: [{ value: "", label: "Default" }],
-		allowOther: id !== "debugLogging",
+		prompt: `${settingPrompt(id)}${isToggle(id) ? "." : " (use Default to remove the override)."}`,
+		options: isToggle(id)
+			? [
+					{ value: "true", label: "On" },
+					{ value: "false", label: "Off" },
+				]
+			: [{ value: "", label: "Default" }],
+		allowOther: !isToggle(id),
 	}));
 	const answers = Object.fromEntries(
 		keys.map((key) => {
@@ -61,8 +65,8 @@ function formFor(settings: ClaudeSettings): QuestionnaireForm {
 			return [
 				key,
 				{
-					value: key === "debugLogging" ? String(value ?? false) : String(value ?? ""),
-					wasCustom: value !== undefined && key !== "debugLogging",
+					value: isToggle(key) ? String(value ?? false) : String(value ?? ""),
+					wasCustom: value !== undefined && !isToggle(key),
 				},
 			];
 		}),
@@ -73,8 +77,10 @@ function formFor(settings: ClaudeSettings): QuestionnaireForm {
 function applyAnswer(patch: ClaudeSettingsPatch, key: Setting, value: string) {
 	switch (key) {
 		case "debugLogging":
-			if (value !== "true" && value !== "false") throw Error("Set debugLogging to On or Off.");
-			patch.debugLogging = value === "true";
+		case "emptyTurnRecovery":
+		case "cacheKeepalive":
+			if (value !== "true" && value !== "false") throw Error(`Set ${key} to On or Off.`);
+			patch[key] = value === "true";
 			return;
 		case "claudePath":
 		case "fallbackModel":
@@ -94,7 +100,7 @@ function applyAnswer(patch: ClaudeSettingsPatch, key: Setting, value: string) {
 }
 
 function displaySetting(settings: ClaudeSettings, key: Setting): string {
-	return `${key}: ${settings[key] ?? (key === "debugLogging" ? false : "default")}`;
+	return `${key}: ${settings[key] ?? (isToggle(key) ? false : "default")}`;
 }
 
 async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailable: boolean) {
@@ -121,12 +127,11 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 		const selected = await ui.select("Choose a Claude SDK setting", labels);
 		const key = keys.find((item) => displaySetting(settings, item) === selected);
 		if (!key) return;
-		const value =
-			key === "debugLogging"
-				? await ui
-						.select("debugLogging", ["On", "Off"])
-						.then((choice) => (choice === undefined ? undefined : String(choice === "On")))
-				: await ui.input(`${settingPrompt(key)} (blank uses the default)`, String(settings[key] ?? ""));
+		const value = isToggle(key)
+			? await ui
+					.select(key, ["On", "Off"])
+					.then((choice) => (choice === undefined ? undefined : String(choice === "On")))
+			: await ui.input(`${settingPrompt(key)} (blank uses the default)`, String(settings[key] ?? ""));
 		if (value === undefined) return;
 		applyAnswer(patch, key, value);
 	} else return;
@@ -142,7 +147,7 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 	);
 }
 
-async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string) {
+async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string, cancelKeepalive: () => void) {
 	const settings = readClaudeSettings(agentDir);
 	const profiles = listedProfiles(settings);
 	const add = "Add profile",
@@ -207,11 +212,14 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 			}
 			return;
 		case "Pin to this session":
-			if (await ui.confirm(`Pin ${name}?`, "Use this profile for this session?"))
+			if (await ui.confirm(`Pin ${name}?`, "Use this profile for this session?")) {
 				await pinClaudeProfile(agentDir, id, name);
+				cancelKeepalive();
+			}
 			return;
 		case "Unpin this session":
 			await unpinClaudeProfile(agentDir, id);
+			cancelKeepalive();
 			return;
 		case "Remove":
 			if (profiles.length === 1) throw Error("Cannot remove the last Claude profile.");
@@ -249,7 +257,12 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 	});
 }
 
-export function registerClaudeSdkCommand(pi: ExtensionAPI, agentDir: string, unavailable: boolean): void {
+export function registerClaudeSdkCommand(
+	pi: ExtensionAPI,
+	agentDir: string,
+	unavailable: boolean,
+	cancelKeepalive: () => void,
+): void {
 	pi.registerCommand("claude-sdk", {
 		description: "Show Claude SDK profiles, settings and reported limits",
 		handler: async (args, { ui, sessionManager }) => {
@@ -259,12 +272,13 @@ export function registerClaudeSdkCommand(pi: ExtensionAPI, agentDir: string, una
 					const match = /^pin\s+(\S+)$/.exec(args.trim());
 					if (!match) throw Error("Usage: /claude-sdk pin <name>");
 					await pinClaudeProfile(agentDir, id, match[1]);
+					cancelKeepalive();
 					ui.notify(`Pinned ${match[1]} to this session.`, "info");
 					return;
 				}
 				const choice = await ui.select("Claude SDK", ["Profiles", "Settings", "Limits"]);
 				if (choice === "Settings") await openSettings(ui, agentDir, unavailable);
-				else if (choice === "Profiles") await openProfiles(ui, agentDir, id);
+				else if (choice === "Profiles") await openProfiles(ui, agentDir, id, cancelKeepalive);
 				else if (choice === "Limits") {
 					const sections = listedProfiles(readClaudeSettings(agentDir)).map((p) => {
 						const windows = Object.values(readClaudeLimits(agentDir, p.name));
