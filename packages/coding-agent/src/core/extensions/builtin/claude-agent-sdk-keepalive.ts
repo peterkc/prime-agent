@@ -33,6 +33,12 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 import { readClaudeSettings } from "./claude-agent-sdk-config.js";
 import {
+	claudeModelFamily,
+	drawsExtraUsage,
+	profileExhaustion,
+	readFallbackLimits,
+} from "./claude-agent-sdk-fallback.js";
+import {
 	claudeBeatLimit,
 	claudeQueryLimit,
 	minimumClaudeCodeVersion,
@@ -133,12 +139,19 @@ export async function runCacheBeat(
 	function eligibleSettings() {
 		const current = readClaudeSettings(agentDir);
 		if (!current.enabled || !current.cacheKeepalive || Date.now() >= expiresAt) return;
-		if (
-			listedProfiles(current).some(
-				(p) => p.name === profile && claudeConfigDir(p) === options.env?.CLAUDE_CONFIG_DIR,
-			)
-		)
-			return current;
+		const selected = listedProfiles(current).find(
+			(p) => p.name === profile && claudeConfigDir(p) === options.env?.CLAUDE_CONFIG_DIR,
+		);
+		if (!selected) return;
+		if (current.profileFallback) {
+			if (profileExhaustion.live(selected, claudeModelFamily(options.model ?? ""), Date.now())) return;
+			try {
+				if (drawsExtraUsage(readFallbackLimits(agentDir, profile), Date.now())) return;
+			} catch (error) {
+				report(error);
+			}
+		}
+		return current;
 	}
 	const report = (error: unknown) => {
 		if (!signal.aborted)

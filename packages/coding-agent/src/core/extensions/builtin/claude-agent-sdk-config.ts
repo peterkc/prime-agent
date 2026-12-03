@@ -27,6 +27,7 @@ export interface ClaudeSettings extends ProfileSettings {
 	readonly debugLogging?: boolean;
 	readonly emptyTurnRecovery?: boolean;
 	readonly cacheKeepalive?: boolean;
+	readonly profileFallback?: boolean;
 }
 
 export type ClaudeSettingsPatch = {
@@ -37,7 +38,7 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	const enabled = "enabled" in value ? value.enabled : false;
 	if (typeof enabled !== "boolean") throw Error("expected a boolean enabled");
 	if (!enabled) return { enabled, idleTimeoutSeconds: defaultIdleTimeoutSeconds };
-	const { claudePath, fallbackModel, debugLogging, emptyTurnRecovery, cacheKeepalive } = value;
+	const { claudePath, fallbackModel, debugLogging, emptyTurnRecovery, cacheKeepalive, profileFallback } = value;
 	if (claudePath !== undefined && (typeof claudePath !== "string" || !claudePath.trim()))
 		throw Error("expected a nonempty claudePath");
 	if (claudePath !== undefined && !isAbsolute(claudePath)) throw Error("expected an absolute claudePath");
@@ -62,6 +63,8 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 		throw Error("expected a boolean emptyTurnRecovery");
 	if (cacheKeepalive !== undefined && typeof cacheKeepalive !== "boolean")
 		throw Error("expected a boolean cacheKeepalive");
+	if (profileFallback !== undefined && typeof profileFallback !== "boolean")
+		throw Error("expected a boolean profileFallback");
 	return {
 		...parseProfiles(value),
 		enabled,
@@ -71,6 +74,7 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 		debugLogging,
 		emptyTurnRecovery,
 		cacheKeepalive,
+		profileFallback,
 		maxConcurrentQueries: positiveNumber("maxConcurrentQueries", true),
 		transcriptRetentionDays: positiveNumber("transcriptRetentionDays", true),
 		maxBudgetUsd: positiveNumber("maxBudgetUsd"),
@@ -173,10 +177,17 @@ async function withRecord<T>(
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	return withFileLock(path, () => work(readProfileRecord(path), (next) => writeJson(path, next)));
 }
-export function selectClaudeProfile(agentDir: string, id?: string) {
+type ProfileSelection = ReturnType<typeof selectProfile> & {
+	readonly move?: { readonly from: string; readonly reason: string };
+};
+export function selectClaudeProfile(
+	agentDir: string,
+	id?: string,
+	choose?: (settings: ClaudeSettings, record?: ProfileRecord) => ProfileSelection,
+) {
 	function select(record?: ProfileRecord, save?: (record: ProfileRecord) => void) {
 		const settings = readTurnSettings(agentDir);
-		const selected = selectProfile(settings, record);
+		const selected: ProfileSelection = choose ? choose(settings, record) : selectProfile(settings, record);
 		if (selected.profile.name !== record?.profile) save?.({ profile: selected.profile.name, pinned: false });
 		return { ...selected, pinned: record?.pinned ?? false, settings };
 	}

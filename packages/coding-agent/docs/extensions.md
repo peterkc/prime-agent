@@ -191,9 +191,28 @@ Prime Agent ships these built-in extensions:
   its folder and login. A session pinned to a removed profile stops until you change or clear its pin;
   an unpinned session whose stored profile was removed takes the current default.
 
-  A rejected rate limit ends the turn on its own profile. Prime reports the reset time if Claude Code
-  supplies a future one. The provider never switches profiles in response to usage or a limit.
-  A native Prime retry is a new provider call. An event reporting paid overage in use does not stop a turn.
+  By default a rejected rate limit ends the turn on its own profile. Prime reports the reset time if
+  Claude Code supplies a future one. A native Prime retry is a new provider call. An event reporting
+  paid overage in use does not stop a turn.
+
+  `profileFallback` is off by default. When enabled, a pinned session still keeps its profile.
+  For unpinned sessions the fallback order starts with the active profile, then follows the list order.
+  A rejected limit before output can move the session to another eligible profile. A rejected limit
+  after output ends the provider call; Prime's normal retry can regenerate the reply on a different
+  profile. The partial reply remains in the session log but is excluded from the retry's model history.
+  A one-call note in memory prevents the immediate retry from using the rejecting profile again.
+  Neither cooldowns nor this note survive a Prime process restart. Cooldowns follow reported reset
+  times and are capped at six hours for a five-hour window and eight days for a weekly window.
+  Per-model weekly limits cool only that model family. Without a usable reset there is no cooldown.
+  A moved session stays where it moved rather than moving back when the previous profile recovers.
+  A turn that reports paid overage continues on its profile; future unpinned calls prefer eligible
+  profiles with plan allowance. A keepalive does not send a prompt to a profile on cooldown or overage.
+
+  Use only logins you are authorized to use. Anthropic's Usage Policy prohibits bypassing product
+  restrictions and guardrails; automatic switching (and manual switching after a limit) can be subject
+  to that policy. This setting does not grant permission from Anthropic. A move replays the conversation,
+  including tool results and images, to the destination login, where Claude Code writes a transcript.
+  Prime uses only reported SDK limits, not private quota or credential endpoints.
 
   When Claude Code reports that a limit is near, Prime shows one warning per limit
   window per profile in each Prime process. In the daemon, each active root session tree runs in

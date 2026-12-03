@@ -99,7 +99,7 @@ export function claudeConfigDir(profile: ClaudeProfile): string | undefined {
 	return profile.config_dir ?? process.env.CLAUDE_CONFIG_DIR;
 }
 /** The folder claude uses for a profile, with ASCII letters folded. Compares paths only; reads no files. */
-function claudeFolderKey(profile: ClaudeProfile) {
+export function claudeFolderKey(profile: ClaudeProfile) {
 	const folder = resolve(claudeConfigDir(profile) ?? join(homedir(), ".claude"));
 	return folder.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }

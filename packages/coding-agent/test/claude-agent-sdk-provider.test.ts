@@ -1,11 +1,13 @@
+import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HookInput, Options, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AssistantMessageEvent,
 	type Context,
 	calculateCost,
+	fauxAssistantMessage,
 	getApiProvider,
 	isContextOverflow,
 	type Model,
@@ -100,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.unstubAllGlobals();
+	vi.useRealTimers();
 });
 it.each([
 	["end_turn", "stop"],
@@ -2228,6 +2231,7 @@ function keepaliveFixture(
 	gate?: ReturnType<typeof createDeferred<void>>,
 	closeGate?: ReturnType<typeof createDeferred<void>>,
 	holdTurn?: () => Promise<void>,
+	beatRejection?: () => ReturnType<typeof rejected>,
 ) {
 	const answerModel = vi.fn((requested: Options["model"]) => requested);
 	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
@@ -2235,6 +2239,10 @@ function keepaliveFixture(
 	const generate: Fake = ({ options }) =>
 		(async function* () {
 			if (options.persistSession === false) {
+				if (beatRejection) {
+					yield beatRejection();
+					return;
+				}
 				if (gate) {
 					await Promise.race([
 						gate.promise,
@@ -2651,6 +2659,1084 @@ it.each([
 		expect(f.beats).toHaveLength(running ? 1 : 0);
 	} finally {
 		gate.resolve();
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+// Each row owns different config folders, so process-wide cooldowns cannot leak between rows.
+const hour = 60 * 60_000;
+const day = 24 * hour;
+const fallbackNow = 2_000_000_000_000;
+function fallbackFixture(generate: Fake, count = 2, keys: Record<string, unknown> = {}) {
+	const f = profileFixture(generate);
+	const profiles = ["one", "two", "three"].slice(0, count).map((name) => ({ name, config_dir: join(f.dir, name) }));
+	configure(f, { profiles, profileFallback: true, ...keys });
+	const id = f.dir;
+	seedRecord(f.dir, id, "one");
+	const names = () => f.folders().map((folder) => profiles.find((p) => p.config_dir === folder)?.name);
+	const turn = (sid = id, history = context, mid = model.id) => f.turn(sid, history, mid);
+	return { ...f, id, profiles, names, turn };
+}
+function limitFile(f: { dir: string }, name: string, windows: Record<string, unknown> | string) {
+	const dir = join(f.dir, "claude-sdk/limits");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, `${name}.json`), typeof windows === "string" ? windows : JSON.stringify(windows));
+}
+function resetIn(ms: number) {
+	return (Date.now() + ms) / 1000;
+}
+function limitDiagnostics(msg: Awaited<ReturnType<ReturnType<typeof profileFixture>["turn"]>>, type: string) {
+	return msg.diagnostics?.filter((d) => d.type === type) ?? [];
+}
+
+it.each([undefined, false, true, "yes"])("AC-61 rejection with profileFallback=%s", async (profileFallback) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let reject = true;
+	const f = fallbackFixture(
+		async function* ({ options }) {
+			if (reject && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one"))
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+			else yield* normalTurn();
+		},
+		2,
+		{ profileFallback },
+	);
+	const msg = await f.turn();
+	if (profileFallback === "yes") {
+		expect(f.names()).toEqual([]);
+		expect(msg.errorMessage).toContain("claude-sdk.json");
+		expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
+		return;
+	}
+	const moved = profileFallback === true;
+	expect(f.names()).toEqual(moved ? ["one", "two"] : ["one"]);
+	expect(record(f.dir, f.id)).toEqual({ profile: moved ? "two" : "one", pinned: false });
+	if (!moved) expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+	else expect(msg.stopReason).toBe("stop");
+	reject = false;
+	await f.turn("new");
+	expect(f.names().at(-1)).toBe(moved ? "two" : "one");
+});
+
+it.each([
+	"one rejection",
+	"two rejections",
+	"server error",
+	"resume miss",
+	"thinking",
+	"captured tool",
+	"anonymous",
+	"unknown",
+])("AC-63 fallback on %s", async (mode) => {
+	const { history } = await checkpointFixture("one");
+	const prompts: SDKUserMessage[][] = [];
+	const closed: string[] = [];
+	let starts = 0;
+	const f = fallbackFixture(async function* ({ options, prompt }) {
+		const profile = options.env?.CLAUDE_CONFIG_DIR?.split("/").at(-1) ?? "missing";
+		starts++;
+		try {
+			prompts.push(await collectPrompt(prompt));
+			if (profile === "one" && mode === "resume miss" && options.resume)
+				throw Error("No conversation found with session ID missing");
+			if (profile === "one" || (profile === "two" && mode === "two rejections")) {
+				if (mode === "thinking")
+					yield raw("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "partial" } });
+				if (mode === "captured tool")
+					await options.hooks?.PreToolUse?.[0].hooks[0](
+						{
+							hook_event_name: "PreToolUse",
+							tool_name: `mcp__prime__${tools[0].name}`,
+							tool_input: {},
+						} as HookInput,
+						"call",
+						{ signal: new AbortController().signal },
+					);
+				yield rejected();
+				return;
+			}
+			if (mode === "server error") throw Error("server failed");
+			yield* normalTurn();
+		} finally {
+			closed.push(profile);
+		}
+	}, 3);
+	const sid = mode === "anonymous" ? undefined : mode === "unknown" ? "unknown/child" : f.id;
+	const msg = await f.provider.streamSimple(model, history, { sessionId: sid }).result();
+	const after = mode === "thinking" || mode === "captured tool";
+	const expected = after
+		? ["one"]
+		: mode === "two rejections"
+			? ["one", "two", "three"]
+			: mode === "resume miss"
+				? ["one", "one", "two"]
+				: ["one", "two"];
+	expect(f.names()).toEqual(expected);
+	expect(starts).toBe(expected.length);
+	expect(closed).toEqual(expected);
+	if (mode === "server error") expect(msg.errorMessage).toBe("server failed");
+	else if (after) {
+		expect(msg.errorMessage).toBe("Claude usage limit reached on this profile.");
+		expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBeUndefined();
+	} else {
+		expect(msg.stopReason).toBe("stop");
+		expect(f.query.mock.calls.at(-1)?.[0].options.resume).toBeUndefined();
+		expect(JSON.stringify(prompts.at(-1))).toContain("Hello");
+	}
+	if (sid) expect(record(f.dir, sid)).toEqual({ profile: expected.at(-1), pinned: false });
+	else expect(existsSync(recordPath(f.dir, "undefined"))).toBe(false);
+});
+
+it.each([hour * 3, undefined])(
+	"AC-64 after-output note is consumed on only the same session, reset %s",
+	async (reset) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		let fail = true;
+		const f = fallbackFixture(async function* () {
+			if (fail) {
+				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+				yield rejected({
+					rateLimitType: "five_hour",
+					...(reset === undefined ? {} : { resetsAt: resetIn(reset) }),
+				});
+			} else yield* normalTurn();
+		});
+		const before = readFileSync(recordPath(f.dir, f.id), "utf8");
+		const msg = await f.turn();
+		expect(f.names()).toEqual(["one"]);
+		expect(msg.errorMessage).toBe("Claude usage limit reached on this profile.");
+		expect(providerStreamFailureDetails(msg)).toMatchObject({ kind: "rate_limit" });
+		expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBeUndefined();
+		expect(limitDiagnostics(msg, "claude_sdk_profile_limited")).toHaveLength(1);
+		expect(readFileSync(recordPath(f.dir, f.id), "utf8")).toBe(before);
+		fail = false;
+		seedRecord(f.dir, "other", "one");
+		await f.turn("other");
+		await f.turn();
+		expect(f.names()).toEqual(["one", reset ? "two" : "one", "two"]);
+		expect(record(f.dir, f.id).profile).toBe("two");
+		vi.setSystemTime(fallbackNow + day);
+		seedRecord(f.dir, f.id, "one");
+		await f.turn();
+		expect(f.names().at(-1)).toBe("one");
+	},
+);
+
+it.each(["off", "pin"])("AC-64 consumes the after-output note while %s", async (mode) => {
+	let fail = true;
+	const f = fallbackFixture(async function* () {
+		if (fail) {
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+			yield rejected();
+		} else yield* normalTurn();
+	});
+	expect((await f.turn()).errorMessage).toBe("Claude usage limit reached on this profile.");
+	fail = false;
+	if (mode === "pin") seedRecord(f.dir, f.id, "one", true);
+	else configure(f, { profiles: f.profiles, profileFallback: false });
+	await f.turn();
+	seedRecord(f.dir, f.id, "one");
+	configure(f, { profiles: f.profiles, profileFallback: true });
+	await f.turn();
+	expect(f.names()).toEqual(["one", "one", "one"]);
+});
+
+it.each([
+	[3 * hour, hour, "five_hour"],
+	[10 * day, 9 * day, "seven_day"],
+	[undefined, undefined, undefined],
+] as const)("AC-66 exhaustion returns earliest uncapped reset %s %s", async (one, two, type) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const f = fallbackFixture(async function* ({ options }) {
+		const delay = options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one") ? one : two;
+		yield rejected({ rateLimitType: type, resetsAt: delay === undefined ? undefined : resetIn(delay) });
+	});
+	const msg = await f.turn();
+	expect(f.names()).toEqual(["one", "two"]);
+	expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+	expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBe(two);
+	if (two) {
+		expect(msg.errorMessage).toContain("one");
+		expect(msg.errorMessage).toContain("two");
+		expect(msg.errorMessage).toContain(new Date(fallbackNow + two).toISOString());
+	} else {
+		expect(msg.errorMessage).toBe("Claude usage limit reached.");
+		expect(JSON.stringify(limitDiagnostics(msg, "claude_sdk_profile_limited"))).toContain("one");
+		expect(JSON.stringify(limitDiagnostics(msg, "claude_sdk_profile_limited"))).toContain("two");
+	}
+	expect(record(f.dir, f.id).profile).toBe("two");
+	if (two) {
+		const second = await f.turn();
+		expect(f.names()).toEqual(["one", "two", "two"]);
+		expect(providerStreamFailureDetails(second)?.retryAfterMs).toBe(two);
+	}
+});
+
+it.each(["off", "pin", "remove", "previous assignment"])("AC-67 rereads %s during a rejection", async (mode) => {
+	let n = 0;
+	const f = fallbackFixture(async function* ({ options }) {
+		const name = options.env?.CLAUDE_CONFIG_DIR?.split("/").at(-1);
+		if (++n === 1) {
+			if (mode === "off") configure(f, { profiles: f.profiles, profileFallback: false });
+			if (mode === "pin") seedRecord(f.dir, f.id, "three", true);
+			if (mode === "remove") configure(f, { profiles: [f.profiles[0], f.profiles[2]], profileFallback: true });
+			yield rejected();
+		} else if (mode === "previous assignment" && name === "two") {
+			seedRecord(f.dir, f.id, "one");
+			yield rejected();
+		} else yield* normalTurn();
+	}, 3);
+	const msg = await f.turn();
+	const expected =
+		mode === "off" || mode === "pin" ? ["one"] : mode === "remove" ? ["one", "three"] : ["one", "two", "three"];
+	expect(f.names()).toEqual(expected);
+	expect(record(f.dir, f.id).profile).toBe(mode === "pin" ? "three" : expected.at(-1));
+	if (mode === "off" || mode === "pin") expect(msg.errorMessage).toContain("one");
+	else expect(msg.stopReason).toBe("stop");
+});
+
+it.each([
+	{ label: "five hour", rateLimitType: "five_hour", age: 0, reset: hour, expected: "two" },
+	{ label: "absent type", age: 0, reset: hour, expected: "two" },
+	{ label: "overage", rateLimitType: "overage", age: 0, reset: hour, expected: "two" },
+	{ label: "model", rateLimitType: "seven_day_opus", age: 0, reset: hour, expected: "one" },
+	{ label: "included", rateLimitType: "seven_day_overage_included", age: 0, reset: hour, expected: "one" },
+	{ label: "old reset", rateLimitType: "five_hour", age: 0, reset: -hour, expected: "one" },
+	{ label: "61 minutes", age: 61 * 60_000, expected: "one" },
+	{ label: "60 minutes", age: hour, expected: "two" },
+	{ label: "59 minutes", age: 59 * 60_000, expected: "two" },
+	{ label: "status only", age: 0, statusOnly: true, expected: "one" },
+	{ label: "newer false", age: 2000, newerFalse: true, expected: "one" },
+	{ label: "unreadable", age: 0, unreadable: true, expected: "one" },
+] as const)("AC-70 next-call overage evidence $label", async (row) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const f = fallbackFixture(async function* () {
+		yield* normalTurn();
+	});
+	const windows: Record<string, unknown> = {
+		notTheType: {
+			status: "allowed",
+			rateLimitType: "rateLimitType" in row ? row.rateLimitType : undefined,
+			seenAt: Date.now() - row.age,
+			...("reset" in row && row.reset !== undefined ? { resetsAt: resetIn(row.reset) } : {}),
+			...("statusOnly" in row ? { overageStatus: "allowed" } : { isUsingOverage: true }),
+		},
+	};
+	if ("newerFalse" in row)
+		windows.latest = { status: "allowed", rateLimitType: "five_hour", isUsingOverage: false, seenAt: Date.now() };
+	limitFile(f, "one", "unreadable" in row ? "{bad" : windows);
+	const msg = await f.turn();
+	await f.turn("new");
+	expect(f.names()).toEqual([row.expected, row.expected]);
+	expect(record(f.dir, f.id).profile).toBe(row.expected);
+	expect(msg.stopReason).toBe("stop");
+	if ("unreadable" in row) expect(limitDiagnostics(msg, "claude_sdk_limits_error")).toHaveLength(1);
+	else if (row.expected === "two") expect(limitDiagnostics(msg, "claude_sdk_profile_fallback")).toHaveLength(1);
+});
+
+it.each([undefined, false, true, "pinned", "both"] as const)(
+	"AC-71 AC-72 overage without available unpaid move: %s",
+	async (mode) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		const f = fallbackFixture(
+			async function* () {
+				yield* normalTurn();
+			},
+			2,
+			{ profileFallback: mode === "pinned" || mode === "both" ? true : mode },
+		);
+		const evidence = {
+			five_hour: {
+				status: "allowed",
+				rateLimitType: "five_hour",
+				isUsingOverage: true,
+				seenAt: Date.now(),
+				resetsAt: resetIn(hour),
+			},
+		};
+		limitFile(f, "one", evidence);
+		if (mode === "both") limitFile(f, "two", evidence);
+		if (mode === "pinned") seedRecord(f.dir, f.id, "one", true);
+		await f.turn();
+		const chosen = mode === true ? "two" : "one";
+		expect(f.names()).toEqual([chosen]);
+		expect(record(f.dir, f.id)).toEqual({ profile: chosen, pinned: mode === "pinned" });
+	},
+);
+
+it.each(["only limit", "login", "update"])("AC-63 startup drain %s", async (mode) => {
+	let starts = 0;
+	const prompts: SDKUserMessage[][] = [];
+	const f = fixture(
+		async function* ({ prompt }) {
+			prompts.push(await collectPrompt(prompt));
+			if (starts === 1) {
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				if (mode === "login") yield { type: "assistant", error: "authentication_failed", message: { content: [] } };
+				if (mode === "update")
+					yield {
+						type: "result",
+						subtype: "error_during_execution",
+						errors: [
+							"Claude Code 2.1.198 does not support this model; version 2.1.251 or newer is required. Run 'claude update'",
+						],
+					};
+				return;
+			}
+			yield* normalTurn();
+		},
+		async () => {
+			if (++starts === 1) throw Error("startup rejected");
+			return { claude_code_version: "2.1.325" };
+		},
+	);
+	const profiles = ["one", "two"].map((name) => ({ name, config_dir: join(f.dir, name) }));
+	configure(f, { profiles, profileFallback: true });
+	const msg = await f.provider.streamSimple(model, context, { sessionId: f.dir }).result();
+	expect(prompts[0]).toEqual([]);
+	expect(starts).toBe(mode === "only limit" ? 2 : 1);
+	expect(record(f.dir, f.dir).profile).toBe(mode === "only limit" ? "two" : "one");
+	if (mode === "only limit") expect(msg.stopReason).toBe("stop");
+	else {
+		expect(providerStreamFailureDetails(msg)?.kind).toBe(mode === "login" ? "permission" : "invalid_request");
+		await f.provider.streamSimple(model, context, { sessionId: "new" }).result();
+		expect(record(f.dir, "new").profile).toBe("one");
+	}
+});
+
+it("AC-62 cooldown moves stored sessions, but expiration does not move them back", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let fail = true;
+	const f = fallbackFixture(async function* ({ options }) {
+		if (fail && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one"))
+			yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(2 * hour) });
+		else yield* normalTurn();
+	}, 3);
+	await f.turn();
+	fail = false;
+	seedRecord(f.dir, "stored", "one");
+	seedRecord(f.dir, "removed", "gone");
+	await f.turn("new");
+	const moved = await f.turn("stored");
+	const removed = await f.turn("removed");
+	expect(f.names()).toEqual(["one", "two", "two", "two", "two"]);
+	expect(limitDiagnostics(moved, "claude_sdk_profile_fallback")).toHaveLength(1);
+	expect(limitDiagnostics(removed, "claude_sdk_profile_removed")).toHaveLength(1);
+	vi.setSystemTime(fallbackNow + 2 * hour - 1);
+	await f.turn("still cooling");
+	expect(f.names().at(-1)).toBe("two");
+	vi.setSystemTime(fallbackNow + 2 * hour);
+	await f.turn("stored");
+	await f.turn("fresh");
+	expect(f.names().slice(-2)).toEqual(["two", "one"]);
+	configure(f, { profiles: f.profiles, profileFallback: true, active: "three" });
+	await f.turn("active");
+	expect(f.names().at(-1)).toBe("three");
+});
+
+it.each(["reset", "no reset", "recovery"])("AC-64 late rejection without a destination: %s", async (mode) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const f = fallbackFixture(
+		async function* ({ options }) {
+			if (mode === "recovery" && !options.resume) {
+				yield { ...result(), session_id: sourceSession };
+				return;
+			}
+			if (mode !== "recovery")
+				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+			yield rejected({
+				rateLimitType: "five_hour",
+				...(mode === "no reset" ? {} : { resetsAt: resetIn(3 * hour) }),
+			});
+		},
+		mode === "recovery" ? 2 : 1,
+		{ emptyTurnRecovery: mode === "recovery" },
+	);
+	const msg = mode === "recovery" ? await f.turn() : await f.provider.streamSimple(model, context).result();
+	expect(f.names()).toEqual(mode === "recovery" ? ["one", "one"] : ["one"]);
+	if (mode === "recovery") {
+		expect(msg.errorMessage).toBe("Claude usage limit reached on this profile.");
+		expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBeUndefined();
+	} else if (mode === "no reset") {
+		expect(msg.errorMessage).toBe("Claude usage limit reached.");
+		expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBeUndefined();
+	} else expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBe(3 * hour);
+});
+
+it("AC-70 the turn reporting paid overage finishes on its profile and the next call moves", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let report = true;
+	const f = fallbackFixture(async function* () {
+		if (report) yield rejected({ rateLimitType: "five_hour", isUsingOverage: true, resetsAt: resetIn(hour) });
+		yield* normalTurn();
+	});
+	const msg = await f.turn();
+	expect(msg.stopReason).toBe("stop");
+	expect(f.names()).toEqual(["one"]);
+	expect(record(f.dir, f.id).profile).toBe("one");
+	report = false;
+	const moved = await f.turn();
+	await f.turn("new");
+	expect(f.names()).toEqual(["one", "two", "two"]);
+	expect(JSON.stringify(limitDiagnostics(moved, "claude_sdk_profile_fallback"))).toContain("overage");
+	vi.setSystemTime(fallbackNow + hour);
+	await f.turn();
+	await f.turn("fresh");
+	expect(f.names().slice(-2)).toEqual(["two", "one"]);
+});
+
+it.each([
+	"after output reset",
+	"after output no reset",
+	"three calls",
+	"retry off",
+	"one remaining",
+	"two before output",
+	"overage destination",
+])("AC-64 AC-66 AgentSession native retry: %s", async (mode) => {
+	let starts = 0;
+	const f = fallbackFixture(
+		async function* () {
+			const n = ++starts;
+			if (mode === "two before output" && n <= 2) {
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn((n === 1 ? 90 : 60) * 1000) });
+				return;
+			}
+			if (n === 1 || (mode === "three calls" && n === 2)) {
+				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial reply" } });
+				yield rejected({
+					rateLimitType: "five_hour",
+					resetsAt:
+						mode === "after output reset"
+							? resetIn(3 * hour)
+							: mode === "one remaining"
+								? resetIn(60_000)
+								: undefined,
+				});
+				return;
+			}
+			yield* normalTurn();
+		},
+		mode === "one remaining" ? 1 : 2,
+	);
+	const h = await createHarness({
+		persistSession: true,
+		settings: mode === "retry off" ? { retry: { enabled: false } } : {},
+		extensionFactories: [f.provider.extension],
+	});
+	try {
+		const s = h.session;
+		s.agent.sessionId = s.sessionId;
+		await s.bindExtensions({});
+		await s.setModel(s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+		seedRecord(f.dir, s.sessionId, "one");
+		const notify = vi.fn();
+		s.extensionRunner.setUIContext({ ...s.extensionRunner.getUIContext(), notify });
+		const original = f.provider.streamSimple;
+		const queriesAtCall: number[] = [];
+		const partialInRetry: boolean[] = [];
+		vi.spyOn(f.provider, "streamSimple").mockImplementation((...args) => {
+			queriesAtCall.push(f.query.mock.calls.length);
+			partialInRetry.push(JSON.stringify(args[1].messages).includes("partial reply"));
+			return original(...args);
+		});
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		vi.setSystemTime(fallbackNow);
+		if (mode === "overage destination")
+			limitFile(f, "two", {
+				five_hour: { rateLimitType: "five_hour", status: "allowed", seenAt: Date.now(), isUsingOverage: true },
+			});
+		const retryEvents: number[] = [];
+		let ready = createDeferred<void>();
+		const unsub = s.subscribe((e) => {
+			if (e.type === "auto_retry_start") {
+				retryEvents.push(e.delayMs);
+				ready.resolve();
+			}
+		});
+		try {
+			const prompting = s.prompt("question");
+			if (mode !== "retry off") {
+				await Promise.race([
+					ready.promise,
+					prompting.then(() => {
+						throw Error("no usage retry scheduled");
+					}),
+				]);
+				const first = retryEvents[0];
+				expect(first).toBeDefined();
+				if (mode === "one remaining" || mode === "two before output") expect(first).toBe(60_000);
+				else expect(first).toBeLessThan(2000);
+				ready = createDeferred<void>();
+				await vi.advanceTimersByTimeAsync(first + 1);
+				if (mode === "three calls") {
+					await ready.promise;
+					await vi.advanceTimersByTimeAsync(retryEvents[1] + 1);
+				}
+			}
+			await prompting;
+			if (mode === "retry off") {
+				expect(f.names()).toEqual(["one"]);
+				await s.prompt("next question");
+				expect(f.names()).toEqual(["one", "two"]);
+			} else if (mode === "one remaining") expect(f.names()).toEqual(["one", "one"]);
+			else if (mode === "two before output") expect(queriesAtCall).toEqual([0, 2]);
+			else {
+				expect(f.names()).toEqual(mode === "three calls" ? ["one", "two", "one"] : ["one", "two"]);
+				expect(queriesAtCall).toEqual(mode === "three calls" ? [0, 1, 2] : [0, 1]);
+				expect(partialInRetry).toEqual(queriesAtCall.map(() => false));
+				expect(readFileSync(s.sessionManager.getSessionFile()!, "utf8")).toContain("partial reply");
+				expect(notify).toHaveBeenCalledTimes(mode === "three calls" ? 2 : 1);
+			}
+		} finally {
+			unsub();
+		}
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each([true, false])("AC-72 keepalive only skips paid overage with fallback=%s", async (profileFallback) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		vi.setSystemTime(fallbackNow);
+		configure(f, { profiles: pair, cacheKeepalive: true, profileFallback });
+		await endKeepaliveTurn(h, id);
+		limitFile(f, "two", {
+			five_hour: {
+				status: "allowed",
+				rateLimitType: "five_hour",
+				seenAt: Date.now(),
+				isUsingOverage: true,
+				resetsAt: resetIn(2 * hour),
+			},
+		});
+		const before = record(f.dir, id);
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		if (profileFallback) expect(f.beats).toHaveLength(0);
+		else {
+			expect(f.beats).toHaveLength(1);
+			expect(await f.beats[0].prompt).toHaveLength(1);
+		}
+		expect(record(f.dir, id)).toEqual(before);
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["warning", "SDK error", "overage", "pinned", "unreadable"])(
+	"AC-65 AC-67 rejection boundary %s",
+	async (mode) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		let fail = true;
+		const f = fallbackFixture(async function* ({ options }) {
+			if (fail && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one")) {
+				if (mode === "SDK error") {
+					yield {
+						type: "assistant",
+						error: "rate_limit",
+						message: { content: [{ type: "text", text: "SDK rejection" }] },
+					};
+					return;
+				}
+				yield rejected({
+					rateLimitType: "seven_day_opus",
+					status: mode === "warning" ? "allowed_warning" : "rejected",
+					isUsingOverage: mode === "overage",
+					resetsAt: mode === "unreadable" ? undefined : resetIn(day),
+				});
+				if (mode === "pinned" || mode === "unreadable") return;
+			}
+			yield* normalTurn();
+		});
+		if (mode === "pinned") seedRecord(f.dir, f.id, "one", true);
+		if (mode === "unreadable") limitFile(f, "one", "{broken");
+		const msg = await f.turn(f.id, context, "claude-opus");
+		expect(f.names()).toEqual(mode === "unreadable" ? ["one", "two"] : ["one"]);
+		if (mode === "unreadable") expect(limitDiagnostics(msg, "claude_sdk_limits_error")).toHaveLength(1);
+		if (mode === "pinned") expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+		if (mode === "SDK error") expect(msg.errorMessage).toBe("SDK rejection");
+		fail = false;
+		await f.turn("new", context, "claude-opus");
+		expect(f.names().at(-1)).toBe("one");
+	},
+);
+
+it.each(["compaction", "branch", "known", "unknown", "anonymous"])(
+	"AC-68 moves in %s and notifies only the calling session",
+	async (mode) => {
+		let failing = false;
+		const prompts: SDKUserMessage[][] = [];
+		const f = fallbackFixture(async function* ({ prompt, options }) {
+			prompts.push(await collectPrompt(prompt));
+			if (failing && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one")) {
+				yield rejected();
+				return;
+			}
+			yield* normalTurn();
+		});
+		const h = await createHarness({
+			persistSession: true,
+			settings: { compaction: { keepRecentTokens: 3 } },
+			extensionFactories: [f.provider.extension],
+		});
+		try {
+			const s = h.session;
+			const id = s.sessionId;
+			s.agent.sessionId = id;
+			await s.bindExtensions({});
+			await s.setModel(s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+			seedRecord(f.dir, id, "one");
+			const notify = vi.fn();
+			s.extensionRunner.setUIContext({ ...s.extensionRunner.getUIContext(), notify });
+			if (mode === "compaction" || mode === "branch") {
+				await s.prompt("first");
+				await s.prompt("second");
+				await s.prompt("third");
+			}
+			const before = f.names().length;
+			failing = true;
+			if (mode === "compaction") await s.compact();
+			else if (mode === "branch") {
+				const [root] = s.sessionManager.getTree();
+				const answer = await s.navigateTree(root.entry.id, { summarize: true });
+				expect(answer.summaryEntry?.summary).toContain("yes");
+			} else {
+				const msg = await getApiProvider(model.api)!
+					.streamSimple(
+						model,
+						context,
+						mode === "anonymous" ? undefined : { sessionId: mode === "unknown" ? "unknown/child" : id },
+					)
+					.result();
+				expect(msg.stopReason).toBe("stop");
+				expect(limitDiagnostics(msg, "claude_sdk_profile_fallback")).toHaveLength(1);
+			}
+			expect(f.names().slice(before)).toEqual(["one", "two"]);
+			expect(f.query.mock.calls[before + 1][0].options.resume).toBeUndefined();
+			expect(prompts[before + 1]).toHaveLength(1);
+			expect(notify).toHaveBeenCalledTimes(mode === "anonymous" || mode === "unknown" ? 0 : 1);
+			expect(record(f.dir, id).profile).toBe(mode === "anonymous" || mode === "unknown" ? "one" : "two");
+			if (mode === "unknown") expect(record(f.dir, "unknown/child").profile).toBe("two");
+		} finally {
+			h.cleanup();
+		}
+	},
+);
+
+it("AC-68 an idle beat sends no prompt while a different session has cooled its profile", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		vi.setSystemTime(fallbackNow);
+		const profiles = pair.map((p) => ({ ...p, config_dir: join(f.dir, p.name) }));
+		configure(f, { profiles, cacheKeepalive: true, profileFallback: true });
+		await endKeepaliveTurn(h, id);
+		const g = new ClaudeSdkProvider(f.dir, ({ options }) =>
+			Object.assign(
+				(async function* () {
+					if (options.env?.CLAUDE_CONFIG_DIR === profiles[1].config_dir)
+						yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(2 * hour) });
+					else yield* normalTurn();
+				})() as AsyncIterable<SDKMessage>,
+				{ initializationResult: async () => ({ claude_code_version: "2.1.325" }) },
+			),
+		);
+		seedRecord(f.dir, "cooling", "two");
+		await g.streamSimple(model, context, { sessionId: "cooling" }).result();
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(0);
+		expect(record(f.dir, id)).toEqual({ profile: "two", pinned: true });
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-66 a note whose alternatives become exhausted starts no query", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let phase = 0;
+	const f = fallbackFixture(async function* () {
+		if (phase === 0) {
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+			yield rejected();
+			return;
+		}
+		if (phase === 1) {
+			yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+			return;
+		}
+		yield* normalTurn();
+	});
+	expect((await f.turn()).errorMessage).toBe("Claude usage limit reached on this profile.");
+	phase = 1;
+	seedRecord(f.dir, "cooler", "two");
+	await f.turn("cooler");
+	phase = 2;
+	const before = f.names().length;
+	const msg = await f.turn();
+	expect(f.names()).toHaveLength(before);
+	expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBe(hour);
+	expect(record(f.dir, f.id).profile).toBe("one");
+});
+
+it.each(["both cooling", "unpaid cooling", "paid last resorts"])("AC-62 AC-71 fallback order with %s", async (mode) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let failing = true;
+	const f = fallbackFixture(
+		async function* ({ options }) {
+			const name = options.env?.CLAUDE_CONFIG_DIR?.split("/").at(-1);
+			if (
+				failing &&
+				(mode === "both cooling" ||
+					(mode === "unpaid cooling" && name === "two") ||
+					(mode === "paid last resorts" && name === "three"))
+			) {
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				return;
+			}
+			yield* normalTurn();
+		},
+		mode === "paid last resorts" ? 3 : 2,
+	);
+	const evidence = {
+		five_hour: {
+			rateLimitType: "five_hour",
+			status: "allowed",
+			seenAt: Date.now(),
+			isUsingOverage: true,
+			resetsAt: resetIn(hour),
+		},
+	};
+	if (mode !== "both cooling") limitFile(f, "one", evidence);
+	if (mode === "paid last resorts") limitFile(f, "two", evidence);
+	if (mode === "unpaid cooling") seedRecord(f.dir, f.id, "two");
+	await f.turn(mode === "paid last resorts" ? "new" : f.id);
+	failing = false;
+	if (mode === "paid last resorts") {
+		expect(f.names()).toEqual(["three", "one"]);
+		expect(record(f.dir, "new").profile).toBe("one");
+		return;
+	}
+	seedRecord(f.dir, "stored", "two");
+	seedRecord(f.dir, "removed", "gone");
+	if (mode === "unpaid cooling") seedRecord(f.dir, "stored", "one");
+	await f.turn("stored");
+	await f.turn("new");
+	await f.turn("removed");
+	expect(f.names().slice(-3)).toEqual(mode === "both cooling" ? ["two", "one", "one"] : ["one", "one", "one"]);
+});
+
+it("AC-61 invalid profileFallback registers unavailable after reload", async () => {
+	clearProviderEnv();
+	const dir = mkdtempSync(join(getAgentDir(), "reload-fallback-"));
+	const path = join(dir, "fixture");
+	writeFileSync(path, "fixture", { mode: 0o700 });
+	const f = { dir, path };
+	configure(f, { profiles: pair, profileFallback: true });
+	const services = await createAgentSessionServices({
+		cwd: dir,
+		agentDir: dir,
+		authStorage: AuthStorage.inMemory(),
+		telemetryDisabled: true,
+	});
+	const { session } = await createAgentSessionFromServices({
+		services,
+		sessionManager: SessionManager.inMemory(dir),
+		telemetryDisabled: true,
+	});
+	try {
+		expect(session.modelRegistry.getAvailable().some((m) => m.provider === "claude-sdk")).toBe(true);
+		configure(f, { profiles: pair, profileFallback: "yes" });
+		await session.reload();
+		expect(session.modelRegistry.getAll().some((m) => m.provider === "claude-sdk")).toBe(true);
+		expect(session.modelRegistry.getAvailable().some((m) => m.provider === "claude-sdk")).toBe(false);
+		expect(session.modelRegistry.getProviderMissingAuthMessage("claude-sdk")).toContain(
+			"expected a boolean profileFallback",
+		);
+	} finally {
+		session.dispose();
+		await session.modelRegistry.waitForPendingModelRefreshes(2_000);
+	}
+});
+
+it.each(["cooldown at call start", "rejection in this call"])(
+	"AC-62 AC-63 reuses profile-two checkpoint after %s",
+	async (mode) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		const { history } = await checkpointFixture("one");
+		let failing = true;
+		const prompts: SDKUserMessage[][] = [];
+		const f = fallbackFixture(async function* ({ options, prompt }) {
+			prompts.push(await collectPrompt(prompt));
+			if (failing && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/one")) {
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				return;
+			}
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "answer" } });
+			yield raw("content_block_stop", { index: 0 });
+			yield { type: "assistant", session_id: forkedSession, uuid: checkpointAt, message: { model: model.id } };
+			yield { ...result(), session_id: forkedSession };
+		});
+		if (mode === "cooldown at call start") {
+			await f.turn("cooler");
+			failing = false;
+		}
+		const before = f.names().length;
+		const moved = await f.turn(f.id, history);
+		const offset = mode === "rejection in this call" ? 1 : 0;
+		expect(f.names().slice(before)).toEqual(offset ? ["one", "two"] : ["two"]);
+		expect(f.query.mock.calls[before + offset][0].options.resume).toBeUndefined();
+		expect(JSON.stringify(prompts[before + offset])).toContain("Hello");
+		expect(moved.responseId).toMatch(/\.two$/);
+		expect(record(f.dir, f.id).profile).toBe("two");
+		failing = false;
+		if (mode === "cooldown at call start") vi.setSystemTime(fallbackNow + hour);
+		const next: Context = {
+			...history,
+			messages: [...history.messages, moved, { role: "user", content: "next", timestamp: Date.now() }],
+		};
+		const reply = await f.turn(f.id, next);
+		expect(reply.stopReason).toBe("stop");
+		expect(f.names().at(-1)).toBe("two");
+		expect(f.query.mock.calls.at(-1)?.[0].options).toMatchObject({
+			resume: forkedSession,
+			resumeSessionAt: checkpointAt,
+		});
+		expect(JSON.stringify(prompts.at(-1))).toContain("next");
+		expect(JSON.stringify(prompts.at(-1))).not.toContain("Hello");
+	},
+);
+
+it("AC-64 iii native backup-model retry leaves the rejecting profile stored", async () => {
+	const f = fallbackFixture(async function* () {
+		yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+		yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(3 * hour) });
+	});
+	const h = await createHarness({
+		models: [{ id: "primary" }, { id: "backup" }],
+		settings: { providerBackupModel: "faux/backup" },
+		extensionFactories: [f.provider.extension],
+	});
+	try {
+		const s = h.session;
+		s.agent.sessionId = s.sessionId;
+		await s.bindExtensions({});
+		await s.setModel(s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+		seedRecord(f.dir, s.sessionId, "one");
+		h.setResponses([fauxAssistantMessage("backup answer")]);
+		await s.prompt("question");
+		expect(f.names()).toEqual(["one"]);
+		expect(record(f.dir, s.sessionId)).toEqual({ profile: "one", pinned: false });
+		expect(h.eventsOfType("auto_retry_start")).toEqual([
+			expect.objectContaining({ reason: "backup", backupModel: "faux/backup" }),
+		]);
+		expect(s.messages.filter((m) => m.role === "assistant").at(-1)).toMatchObject({
+			model: "backup",
+			provider: "faux",
+		});
+	} finally {
+		h.cleanup();
+	}
+});
+
+it.each(["mixed moves", "time-like after output", "time-like both before output"])(
+	"AC-64 iv vi native usage retry: %s",
+	async (mode) => {
+		let starts = 0;
+		const f = fallbackFixture(
+			async function* () {
+				const n = ++starts;
+				if (mode === "mixed moves" && (n === 1 || n === 3)) {
+					yield rejected();
+					return;
+				}
+				if (mode === "time-like both before output" && n <= 2) {
+					yield rejected();
+					return;
+				}
+				if (mode === "mixed moves" ? n === 2 : mode === "time-like after output" && n === 1) {
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+					yield rejected();
+					return;
+				}
+				yield* normalTurn();
+			},
+			mode === "mixed moves" ? 3 : 2,
+		);
+		const initial = mode === "mixed moves" ? "one" : "available5minutes";
+		if (initial !== "one") {
+			f.profiles[0] = { ...f.profiles[0], name: initial };
+			configure(f, { profiles: f.profiles, profileFallback: true });
+		}
+		const h = await createHarness({ extensionFactories: [f.provider.extension] });
+		try {
+			const s = h.session;
+			s.agent.sessionId = s.sessionId;
+			await s.bindExtensions({});
+			await s.setModel(s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!);
+			seedRecord(f.dir, s.sessionId, initial);
+			const notify = vi.fn();
+			s.extensionRunner.setUIContext({ ...s.extensionRunner.getUIContext(), notify });
+			const original = f.provider.streamSimple;
+			const calls: number[] = [];
+			vi.spyOn(f.provider, "streamSimple").mockImplementation((...args) => {
+				calls.push(f.query.mock.calls.length);
+				return original(...args);
+			});
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			vi.setSystemTime(fallbackNow);
+			const ready = createDeferred<void>();
+			const failed: string[] = [];
+			const unsub = s.subscribe((e) => {
+				if (e.type === "auto_retry_start") ready.resolve();
+				if (e.type === "message_end" && e.message.role === "assistant" && e.message.stopReason === "error")
+					failed.push(e.message.errorMessage ?? "");
+			});
+			try {
+				const prompting = s.prompt("question");
+				await Promise.race([
+					ready.promise,
+					prompting.then(() => {
+						throw Error("expected usage retry, not park");
+					}),
+				]);
+				const [retry] = h.eventsOfType("auto_retry_start");
+				expect(retry.reason).toBe("usage");
+				expect(retry.delayMs).toBeLessThan(2000);
+				expect(failed).toEqual([
+					mode === "time-like both before output"
+						? "Claude usage limit reached."
+						: "Claude usage limit reached on this profile.",
+				]);
+				expect(notify).toHaveBeenCalledTimes(
+					mode === "mixed moves" || mode === "time-like both before output" ? 1 : 0,
+				);
+				await vi.advanceTimersByTimeAsync(retry.delayMs + 1);
+				await prompting;
+				expect(f.names()).toEqual(
+					mode === "mixed moves"
+						? ["one", "two", "one", "three"]
+						: mode === "time-like both before output"
+							? [initial, "two", "two"]
+							: [initial, "two"],
+				);
+				expect(calls).toEqual(mode === "time-like after output" ? [0, 1] : [0, 2]);
+				expect(record(f.dir, s.sessionId).profile).toBe(mode === "mixed moves" ? "three" : "two");
+				expect(h.eventsOfType("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
+			} finally {
+				unsub();
+			}
+		} finally {
+			h.cleanup();
+			vi.useRealTimers();
+		}
+	},
+);
+
+it("AC-64 after output with other profile cooling uses earliest reset and keeps no note", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let phase = 0;
+	const f = fallbackFixture(async function* ({ options }) {
+		if (phase === 0 && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/two")) {
+			yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+			return;
+		}
+		if (phase === 1) {
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+			yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(3 * hour) });
+			return;
+		}
+		yield* normalTurn();
+	});
+	seedRecord(f.dir, "cooler", "two");
+	await f.turn("cooler");
+	phase = 1;
+	const stat = statSync(recordPath(f.dir, f.id));
+	const before = f.names().length;
+	const msg = await f.turn();
+	expect(f.names().slice(before)).toEqual(["one"]);
+	expect(msg.errorMessage).toContain(new Date(fallbackNow + hour).toISOString());
+	expect(providerStreamFailureDetails(msg)).toMatchObject({ kind: "rate_limit", retryAfterMs: hour });
+	expect(record(f.dir, f.id).profile).toBe("one");
+	expect(statSync(recordPath(f.dir, f.id)).ino).toBe(stat.ino);
+	phase = 2;
+	vi.setSystemTime(fallbackNow + 3 * hour);
+	await f.turn();
+	expect(f.names().at(-1)).toBe("one");
+});
+
+it.each(["stored two", "stored one", "reject one", "drop note"])("AC-64 xii-xv process restart: %s", async (mode) => {
+	const f = fallbackFixture(async function* () {
+		yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+		yield rejected();
+	});
+	const id = f.id;
+	seedRecord(f.dir, id, mode === "stored two" ? "two" : "one");
+	if (mode === "drop note") expect((await f.turn()).errorMessage).toBe("Claude usage limit reached on this profile.");
+	const child = fork(
+		new URL("./helpers/claude-sdk-delayed-query.ts", import.meta.url),
+		[f.dir, "query", mode === "reject one" ? "restart-reject" : "restart-answer", f.profiles[0].config_dir, id],
+		{ execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"] },
+	);
+	const messages: unknown[] = [];
+	let stderr = "";
+	child.on("message", (m) => messages.push(m));
+	child.stderr?.on("data", (chunk) => (stderr += chunk));
+	const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+	try {
+		expect(await closed, stderr).toBe(0);
+		const names = mode === "stored two" ? ["two"] : mode === "reject one" ? ["one", "two"] : ["one"];
+		expect(messages).toEqual([...names.map((name) => f.profiles.find((p) => p.name === name)?.config_dir), "stop"]);
+		expect(record(f.dir, id)).toEqual({ profile: names.at(-1), pinned: false });
+	} finally {
+		child.kill();
+		await closed;
+	}
+});
+
+it("AC-68 a rejected beat does not set a cooldown or write the session record", async () => {
+	const f = keepaliveFixture(oneHourUsage, undefined, undefined, undefined, () =>
+		rejected({ rateLimitType: "five_hour", resetsAt: resetIn(2 * hour) }),
+	);
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		vi.setSystemTime(fallbackNow);
+		const profiles = pair.map((p) => ({ ...p, config_dir: join(f.dir, p.name) }));
+		configure(f, { profiles, cacheKeepalive: true, profileFallback: true });
+		seedRecord(f.dir, id, "one");
+		await endKeepaliveTurn(h, id);
+		const path = recordPath(f.dir, id);
+		const before = statSync(path);
+		const value = readFileSync(path, "utf8");
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+		expect(await f.beats[0].prompt).toHaveLength(1);
+		expect(statSync(path).ino).toBe(before.ino);
+		expect(readFileSync(path, "utf8")).toBe(value);
+		await getApiProvider(model.api)!.streamSimple(model, context, { sessionId: "new" }).result();
+		expect(record(f.dir, "new").profile).toBe("one");
+	} finally {
 		h.cleanup();
 		vi.useRealTimers();
 	}
