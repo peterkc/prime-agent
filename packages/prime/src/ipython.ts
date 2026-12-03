@@ -21,6 +21,7 @@ import {
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
 import { kernelSetupHint, kernelVenv } from "./kernel-setup.ts";
+import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
 const schema = Type.Object({
@@ -328,6 +329,7 @@ function createIpythonToolDefinition(
 }
 
 export default function ipython(pi: ExtensionAPI): void {
+	registerNetworkHooks(pi);
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let stopped = false;
 	function getProvisioner(ctx: ExtensionContext): IpythonKernelProvisioner {

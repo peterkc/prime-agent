@@ -1,0 +1,2 @@
+- Changed management network access to opt in with `PRIME_AGENT_NETWORK=on`, including model discovery; explicit network commands keep user offline settings and configured model requests and MCP connections still work.
+- Removed pi attribution headers from agent-loop provider requests unless configured by the user. The User-Agent is unchanged.
