@@ -1,0 +1,1 @@
+- Added a manual privacy capture check for default and network opt-in sessions.
