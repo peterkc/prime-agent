@@ -1,0 +1,1 @@
+- Changed the privacy document to state which packages it covers and to list MCP resource requests, proxy variables and temporary npm and Git package refreshes.
