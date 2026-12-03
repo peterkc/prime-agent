@@ -2921,15 +2921,23 @@ it.each([
 	}
 });
 
-it.each(["changed folder", "enabled fallback"])(
+it.each(["changed folder", "changed folder with note", "enabled fallback"])(
 	"AC-67 handles %s while a call waits for a query slot",
 	async (mode) => {
 		const gate = createDeferred();
 		const started = createDeferred();
-		const enabled = mode === "changed folder";
+		const enabled = mode !== "enabled fallback";
+		const withNote = mode === "changed folder with note";
+		let notePending = withNote;
 		let starts = 0;
 		const f = fallbackFixture(
 			async function* () {
+				if (notePending) {
+					notePending = false;
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+					yield rejected();
+					return;
+				}
 				const attempt = ++starts;
 				if (attempt === 1) {
 					started.resolve();
@@ -2938,9 +2946,10 @@ it.each(["changed folder", "enabled fallback"])(
 				if (attempt === 2 && !enabled) yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
 				else yield* normalTurn();
 			},
-			enabled ? 1 : 2,
+			enabled && !withNote ? 1 : 2,
 			{ profileFallback: enabled, maxConcurrentQueries: 1 },
 		);
+		if (withNote) expect((await f.turn()).errorMessage).toBe("Claude usage limit reached on this profile.");
 		const first = f.turn("slot holder");
 		let queued: ReturnType<typeof f.turn> | undefined;
 		const newFolder = join(f.dir, "updated");
@@ -2969,7 +2978,11 @@ it.each(["changed folder", "enabled fallback"])(
 		}
 		const msg = await queued;
 		if (enabled) {
-			expect(f.folders()).toEqual([f.profiles[0].config_dir, newFolder]);
+			expect(f.folders()).toEqual([
+				...(withNote ? [f.profiles[0].config_dir] : []),
+				f.profiles[0].config_dir,
+				newFolder,
+			]);
 			expect(msg.stopReason).toBe("stop");
 		} else {
 			expect(f.names()).toEqual(["one", "one"]);
@@ -2980,6 +2993,64 @@ it.each(["changed folder", "enabled fallback"])(
 		}
 	},
 );
+
+it("FR-56 caps recovery after profiles change twice during a queued call", async () => {
+	const gate = createDeferred();
+	const started = createDeferred();
+	let starts = 0;
+	const f = fallbackFixture(
+		async function* () {
+			switch (++starts) {
+				case 1:
+					started.resolve();
+					await gate.promise;
+					yield* normalTurn();
+					break;
+				case 2:
+					configure(f, {
+						profiles: f.profiles,
+						profileFallback: true,
+						maxConcurrentQueries: 1,
+						emptyTurnRecovery: true,
+					});
+					yield rejected();
+					break;
+				case 3:
+					yield { ...result(), session_id: sourceSession };
+					break;
+				default:
+					yield* normalTurn();
+			}
+		},
+		1,
+		{ maxConcurrentQueries: 1, emptyTurnRecovery: true },
+	);
+	const first = f.turn("slot holder");
+	let queued: ReturnType<typeof f.turn> | undefined;
+	const replacement = join(f.dir, "replacement");
+	try {
+		expect(await Promise.race([started.promise.then(() => "started"), first.then(() => "finished")])).toBe("started");
+		queued = f.turn();
+		configure(f, {
+			profiles: [
+				{ name: "replacement", config_dir: replacement },
+				{ name: "spare", config_dir: join(f.dir, "spare") },
+			],
+			profileFallback: true,
+			maxConcurrentQueries: 1,
+			emptyTurnRecovery: true,
+		});
+	} finally {
+		gate.resolve();
+		await Promise.all([first, queued]);
+	}
+	const msg = await queued;
+	expect(f.folders()).toEqual([f.profiles[0].config_dir, replacement, f.profiles[0].config_dir]);
+	expect(msg?.errorMessage).toBe("Claude usage limit reached.");
+	expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+	expect(providerStreamFailureDetails(msg)?.retryAfterMs).toBeUndefined();
+	expect(record(f.dir, f.id)).toEqual({ profile: "one", pinned: false });
+});
 
 it.each(["off", "pin", "remove", "previous assignment"])("AC-67 rereads %s during a rejection", async (mode) => {
 	let n = 0;

@@ -393,6 +393,8 @@ export class ClaudeSdkProvider {
 			const initialSettings = readTurnSettings(this.agentDir);
 			const { maxConcurrentQueries } = initialSettings;
 			const candidates = listedProfiles(initialSettings);
+			const maxQueries = candidates.length + 1;
+			let queriesStarted = 0;
 			const family = claudeModelFamily(model.id);
 			const tried = new Set<string>();
 			const snapshots = new Map<string, ReturnType<typeof readFallbackLimits>>();
@@ -448,7 +450,7 @@ export class ClaudeSdkProvider {
 					snapshots,
 					Date.now(),
 				);
-				if (!order.length && !tried.size) return selectProfile(settings, record);
+				if (!order.length && !movingFrom) return selectProfile(settings, record);
 				const stored = order.find((p) => p.name === record?.profile);
 				const eligible = order.find(available);
 				const current = stored && available(stored) && !lastResort.has(stored.name) ? stored : undefined;
@@ -502,6 +504,16 @@ export class ClaudeSdkProvider {
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
+				if (queriesStarted >= maxQueries) {
+					const settings = readTurnSettings(this.agentDir);
+					if (
+						movingFrom &&
+						(!settings.profileFallback ||
+							(primeSessionId && readClaudeProfileRecord(this.agentDir, primeSessionId)?.pinned))
+					)
+						throw movingFrom;
+					throw limitedError(settings);
+				}
 				const recovery = secondQuery && secondQuery !== "replay" ? secondQuery : undefined;
 				const { profile, pinned, removed, settings, move } = recovery
 					? {
@@ -646,6 +658,7 @@ export class ClaudeSdkProvider {
 						? promptFor([{ role: "user", content: recoveryNudge, timestamp: Date.now() }], false)
 						: promptFor(point ? context.messages.slice(point.index + 1) : context.messages, !!point);
 					startedAt = Date.now();
+					queriesStarted++;
 					query = this.query({
 						prompt: (async function* () {
 							if (await versionAccepted) yield prompt;
