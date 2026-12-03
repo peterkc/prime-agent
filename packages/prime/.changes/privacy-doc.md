@@ -1,0 +1,1 @@
+- Added a privacy document covering network defaults, provider headers, and credential and context file reads.

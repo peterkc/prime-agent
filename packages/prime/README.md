@@ -1,5 +1,7 @@
 # Prime Agent
 
+Management network requests are off by default. See [Prime Agent privacy](docs/privacy.md) for what still connects and how to turn it off.
+
 ## Python tool
 
 The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/installation/) to set up its Python runtime. Run:
