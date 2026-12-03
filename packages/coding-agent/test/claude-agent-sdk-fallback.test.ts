@@ -55,6 +55,16 @@ it.each(["opus", "sonnet", undefined] as const)(
 		expect(store.live(profile, model, now + 2 * hour)).toBeUndefined();
 	},
 );
+it("AC-65 reports the later reset when account and model cooldowns overlap", () => {
+	const store = new ProfileExhaustion();
+	const account = { until: now + hour, reportedReset: now + hour, reason: "five_hour" };
+	const model = { until: now + day, reportedReset: now + day, reason: "seven_day_opus", family: "opus" } as const;
+	store.mark(profile, account);
+	store.mark(profile, model);
+	expect(store.live(profile, "opus", now)).toEqual(model);
+	expect(store.live(profile, "sonnet", now)).toEqual(account);
+});
+
 it.each([
 	["claude-fable", "fable"],
 	["claude-mythos", "fable"],

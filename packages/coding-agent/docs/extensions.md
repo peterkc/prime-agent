@@ -167,10 +167,11 @@ Prime Agent ships these built-in extensions:
   {"enabled":true,"profiles":[{"name":"default"},{"name":"work","config_dir":"/path/to/work"}],"active":"work"}
   ```
 
-  New sessions start on `active`, or on the first listed profile when `active` is absent.
-  A session keeps its stored profile across edits, compaction, reloads and restarts.
-  A fork, clone or subagent gets its own session ID and starts on the default profile,
-  not the parent's stored or pinned profile.
+  With `profileFallback` off, new sessions start on `active`, or on the first listed
+  profile when `active` is absent. A session keeps its stored profile across edits,
+  compaction, reloads and restarts unless its profile is removed or fallback moves it.
+  A fork, clone or subagent gets its own session ID and does not inherit the parent's
+  stored or pinned profile.
   With no list, Prime uses one profile named `default`. At most one listed profile can omit
   `config_dir`; it inherits `CLAUDE_CONFIG_DIR`, or uses Claude Code's default folder.
   A configured `config_dir` must be absolute. A relative path, including `~/...`, makes the file invalid.
@@ -201,8 +202,11 @@ Prime Agent ships these built-in extensions:
   after output ends the provider call; Prime's normal retry can regenerate the reply on a different
   profile. The partial reply remains in the session log but is excluded from the retry's model history.
   A one-call note in memory prevents the immediate retry from using the rejecting profile again.
-  Neither cooldowns nor this note survive a Prime process restart. Cooldowns follow reported reset
-  times and are capped at six hours for a five-hour window and eight days for a weekly window.
+  All sessions in a Prime process share cooldowns. A limit in one session can move other unpinned
+  sessions on their next call and change where new sessions start. If every profile is limited,
+  the call ends with a usage error that names the earliest reported reset, when known.
+  Neither cooldowns nor the one-call note survive a Prime process restart. Cooldowns follow reported
+  reset times and are capped at six hours for a five-hour window and eight days for a weekly window.
   Per-model weekly limits cool only that model family. Without a usable reset there is no cooldown.
   A moved session stays where it moved rather than moving back when the previous profile recovers.
   A turn that reports paid overage continues on its profile; future unpinned calls prefer eligible

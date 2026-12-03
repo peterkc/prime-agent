@@ -2789,6 +2789,30 @@ it.each([
 	else expect(existsSync(recordPath(f.dir, "undefined"))).toBe(false);
 });
 
+it("FR-33 recovers an empty turn on the moved profile", async () => {
+	let attempts = 0;
+	const f = fallbackFixture(
+		async function* () {
+			switch (++attempts) {
+				case 1:
+					yield rejected();
+					break;
+				case 2:
+					yield { ...result(), session_id: sourceSession };
+					break;
+				default:
+					yield* normalTurn();
+			}
+		},
+		2,
+		{ emptyTurnRecovery: true },
+	);
+	const msg = await f.turn();
+	expect(f.names()).toEqual(["one", "two", "two"]);
+	expect(f.query.mock.calls.map(([args]) => args.options.resume)).toEqual([undefined, undefined, sourceSession]);
+	expect(msg.stopReason).toBe("stop");
+});
+
 it.each([hour * 3, undefined])(
 	"AC-64 after-output note is consumed on only the same session, reset %s",
 	async (reset) => {
@@ -2844,6 +2868,27 @@ it.each(["off", "pin"])("AC-64 consumes the after-output note while %s", async (
 	expect(f.names()).toEqual(["one", "one", "one"]);
 });
 
+it.each(["pin", "off"])("AC-64 retains the profile rejection when changed to %s after output", async (mode) => {
+	let fail = true;
+	const f = fallbackFixture(async function* () {
+		if (fail) {
+			yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+			if (mode === "pin") seedRecord(f.dir, f.id, "one", true);
+			else configure(f, { profiles: f.profiles, profileFallback: false });
+			yield rejected();
+		} else yield* normalTurn();
+	});
+	const msg = await f.turn();
+	expect(f.names()).toEqual(["one"]);
+	expect(msg.errorMessage).toBe("Claude rate limit reached for profile one.");
+	expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+	fail = false;
+	seedRecord(f.dir, f.id, "one");
+	configure(f, { profiles: f.profiles, profileFallback: true });
+	expect((await f.turn()).stopReason).toBe("stop");
+	expect(f.names()).toEqual(["one", "one"]);
+});
+
 it.each([
 	[3 * hour, hour, "five_hour"],
 	[10 * day, 9 * day, "seven_day"],
@@ -2875,6 +2920,66 @@ it.each([
 		expect(providerStreamFailureDetails(second)?.retryAfterMs).toBe(two);
 	}
 });
+
+it.each(["changed folder", "enabled fallback"])(
+	"AC-67 handles %s while a call waits for a query slot",
+	async (mode) => {
+		const gate = createDeferred();
+		const started = createDeferred();
+		const enabled = mode === "changed folder";
+		let starts = 0;
+		const f = fallbackFixture(
+			async function* () {
+				const attempt = ++starts;
+				if (attempt === 1) {
+					started.resolve();
+					await gate.promise;
+				}
+				if (attempt === 2 && !enabled) yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				else yield* normalTurn();
+			},
+			enabled ? 1 : 2,
+			{ profileFallback: enabled, maxConcurrentQueries: 1 },
+		);
+		const first = f.turn("slot holder");
+		let queued: ReturnType<typeof f.turn> | undefined;
+		const newFolder = join(f.dir, "updated");
+		try {
+			expect(await Promise.race([started.promise.then(() => "started"), first.then(() => "finished")])).toBe(
+				"started",
+			);
+			queued = f.turn();
+			if (!enabled)
+				limitFile(f, "one", {
+					five_hour: {
+						status: "allowed",
+						rateLimitType: "five_hour",
+						isUsingOverage: true,
+						seenAt: Date.now(),
+					},
+				});
+			configure(f, {
+				profiles: enabled ? [{ name: "one", config_dir: newFolder }] : f.profiles,
+				profileFallback: true,
+				maxConcurrentQueries: 1,
+			});
+		} finally {
+			gate.resolve();
+			await Promise.all([first, queued]);
+		}
+		const msg = await queued;
+		if (enabled) {
+			expect(f.folders()).toEqual([f.profiles[0].config_dir, newFolder]);
+			expect(msg.stopReason).toBe("stop");
+		} else {
+			expect(f.names()).toEqual(["one", "one"]);
+			expect(providerStreamFailureDetails(msg)?.kind).toBe("rate_limit");
+			limitFile(f, "one", {});
+			expect((await f.turn()).stopReason).toBe("stop");
+			expect(f.names()).toEqual(["one", "one", "one"]);
+		}
+	},
+);
 
 it.each(["off", "pin", "remove", "previous assignment"])("AC-67 rereads %s during a rejection", async (mode) => {
 	let n = 0;
@@ -3044,8 +3149,10 @@ it("AC-62 cooldown moves stored sessions, but expiration does not move them back
 it.each(["reset", "no reset", "recovery"])("AC-64 late rejection without a destination: %s", async (mode) => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(fallbackNow);
+	let attempts = 0;
 	const f = fallbackFixture(
 		async function* ({ options }) {
+			if (++attempts > (mode === "recovery" ? 2 : 1)) throw Error("Unexpected replay after rejection");
 			if (mode === "recovery" && !options.resume) {
 				yield { ...result(), session_id: sourceSession };
 				return;

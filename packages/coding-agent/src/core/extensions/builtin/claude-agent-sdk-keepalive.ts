@@ -1,6 +1,7 @@
 /*!
  * Adapted from rynfar/meridian src/proxy/cacheKeepalive.ts at commit 510da1d9 (MIT, per its README)
  * Adapted from rynfar/meridian src/proxy/cacheKeepaliveRunner.ts at commit 510da1d9 (MIT, per its README)
+ * Adapted from rynfar/meridian src/proxy/cacheKeepalive.ts at commit 4c345af6.
  *
  * MIT License
  *

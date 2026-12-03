@@ -2,6 +2,7 @@
  * Adapted from rynfar/meridian src/proxy/server.ts at commit 510da1d9 (MIT, per its README).
  * Adapted from rynfar/meridian src/proxy/query.ts at commit 510da1d9 (MIT, per its README).
  * Adapted from rynfar/meridian src/proxy/turnOutcome.ts at commit 510da1d9 (MIT, per its README).
+ * Adapted from rynfar/meridian src/proxy/server.ts at commit 4c345af6.
  * The copyright line is from the upstream LICENSE added after 510da1d9.
  *
  * MIT License
@@ -87,7 +88,6 @@ import {
 import {
 	type ClaudeProfile,
 	claudeConfigDir,
-	claudeFolderKey,
 	listedProfiles,
 	loginError,
 	type ProfileRecord,
@@ -398,7 +398,6 @@ export class ClaudeSdkProvider {
 			const snapshots = new Map<string, ReturnType<typeof readFallbackLimits>>();
 			const snapshotErrors = new Set<string>();
 			let movingFrom: ClaudeLimitRejection | undefined;
-			let fallbackMove = false;
 			function limitedError(settings: ClaudeSettings) {
 				const reset = Math.min(
 					...listedProfiles(settings).flatMap((p) => {
@@ -449,6 +448,7 @@ export class ClaudeSdkProvider {
 					snapshots,
 					Date.now(),
 				);
+				if (!order.length && !tried.size) return selectProfile(settings, record);
 				const stored = order.find((p) => p.name === record?.profile);
 				const eligible = order.find(available);
 				const current = stored && available(stored) && !lastResort.has(stored.name) ? stored : undefined;
@@ -535,8 +535,6 @@ export class ClaudeSdkProvider {
 					if (primeSessionId && sessions.get(primeSessionId) === session)
 						session?.getNotify?.()?.(`Claude SDK profile fallback: ${move.from} → ${profile.name}.`);
 				}
-				const replayingMove = !!movingFrom;
-				if (replayingMove) fallbackMove = true;
 				movingFrom = undefined;
 				tried.add(profile.name);
 				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
@@ -552,7 +550,7 @@ export class ClaudeSdkProvider {
 						details: { removed, profile: profile.name },
 						timestamp: Date.now(),
 					});
-				const point = secondQuery || replayingMove || move ? undefined : resumePoint(model, context, profile.name);
+				const point = secondQuery || move ? undefined : resumePoint(model, context, profile.name);
 				const onLimit = (info: SDKRateLimitInfo) => {
 					recordLimit(profile.name, info);
 					if (info.status !== "rejected" || info.isUsingOverage === true) return;
@@ -909,15 +907,15 @@ export class ClaudeSdkProvider {
 							(primeSessionId && readClaudeProfileRecord(this.agentDir, primeSessionId)?.pinned)
 						)
 							throw rejection;
-						if (
-							primeSessionId &&
-							listedProfiles(current).some(
-								(p) =>
-									p.name !== profile.name &&
-									candidates.some((c) => c.name === p.name && claudeFolderKey(c) === claudeFolderKey(p)) &&
-									!profileExhaustion.live(p, family, Date.now()),
-							)
-						) {
+						const next = fallbackOrder(
+							current,
+							candidates,
+							family,
+							new Set([profile.name]),
+							new Map(),
+							Date.now(),
+						);
+						if (primeSessionId && next.order.some(next.available)) {
 							const reason = rejection.observation.rateLimitType ?? "unknown";
 							limitedSessionNotes.set(primeSessionId, { profile: profile.name, reason });
 							appendAssistantMessageDiagnostic(msg, {
@@ -947,13 +945,7 @@ export class ClaudeSdkProvider {
 				if (msg.stopReason !== "length") {
 					if (!allToolsCaptured) throw Error("Claude rejected a tool call before Prime could capture it");
 					if (!captured.size && !msg.content.some((block) => block.type === "text" && block.text.length > 0)) {
-						if (
-							settings.emptyTurnRecovery &&
-							!secondQuery &&
-							!fallbackMove &&
-							sessionId &&
-							uuid.test(sessionId)
-						) {
+						if (settings.emptyTurnRecovery && !secondQuery && sessionId && uuid.test(sessionId)) {
 							release();
 							await server.close();
 							indices.clear();

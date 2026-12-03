@@ -1,5 +1,6 @@
 /*!
- * Adapted from rynfar/meridian src/proxy/routing.ts and src/proxy/models.ts at commit 4c345af6.
+ * Adapted from rynfar/meridian src/proxy/routing.ts, src/proxy/models.ts,
+ * and src/proxy/server.ts at commit 4c345af6.
  *
  * MIT License
  *
@@ -121,7 +122,7 @@ export class ProfileExhaustion {
 		if (!scopes.size) this.marks.delete(key);
 		const account = scopes.get(undefined);
 		const model = scopes.get(family);
-		return account && model ? (account.reportedReset <= model.reportedReset ? account : model) : (account ?? model);
+		return account && model ? (account.reportedReset >= model.reportedReset ? account : model) : (account ?? model);
 	}
 }
 export const profileExhaustion = new ProfileExhaustion();
