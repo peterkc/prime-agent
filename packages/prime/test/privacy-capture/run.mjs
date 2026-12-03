@@ -28,11 +28,22 @@ const limits = [
 
 async function stub(mode) {
 	const server = createServer(async (req, res) => {
-		let raw = "";
-		for await (const chunk of req) raw += chunk;
-		const body = JSON.parse(raw);
-		console.log(JSON.stringify({ path: req.url, method: req.method, headers: req.headers, model: body.model,
-			stream: body.stream, prompts: body.messages.filter((message) => message.role === "user").map((message) => message.content) }));
+		console.log(`REQUEST ${JSON.stringify({ path: req.url, method: req.method, headers: req.headers })}`);
+		if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+			res.writeHead(404).end();
+			return;
+		}
+		let body;
+		try {
+			let raw = "";
+			for await (const chunk of req) raw += chunk;
+			body = JSON.parse(raw);
+			console.log(`CHAT ${JSON.stringify({ model: body.model, stream: body.stream, prompts: body.messages.filter((message) => message.role === "user").map((message) => message.content) })}`);
+		} catch {
+			console.log("INVALID_CHAT");
+			res.writeHead(400).end();
+			return;
+		}
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
 		const chunk = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: "capture", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
 		chunk({ role: "assistant", content: answer });
@@ -47,10 +58,6 @@ async function stub(mode) {
 	server.listen(8080, "0.0.0.0", () => console.log("STUB_READY"));
 }
 
-function dockerCommand(executable, args, options = {}) {
-	return execFileSync(executable, args, { encoding: "utf8", timeout: 600_000, maxBuffer: 32 * 1024 * 1024, ...options });
-}
-
 function follow(executable, args, log) {
 	const child = spawn(executable, args, { stdio: ["pipe", "pipe", "pipe"] });
 	let output = "";
@@ -60,11 +67,16 @@ function follow(executable, args, log) {
 	};
 	child.stdout.on("data", capture);
 	child.stderr.on("data", capture);
-	const exited = new Promise((resolve, reject) => {
-		child.on("error", reject);
+	const exited = new Promise((resolve) => {
+		child.on("error", (error) => capture(String(error)));
 		child.on("close", (code) => resolve(code));
 	});
-	return { child, exited, output: () => output, async expect(pattern, timeout = 90_000) {
+	let stdinError;
+	child.stdin.on("error", (error) => { stdinError = error; });
+	return { child, exited, output: () => output, async write(input) {
+		if (stdinError) throw stdinError;
+		await new Promise((resolve, reject) => child.stdin.write(input, (error) => error ? reject(error) : resolve()));
+	}, async expect(pattern, timeout = 90_000) {
 		// Readiness is the observed log event, not the timer. The timer only bounds a missing event.
 		await new Promise((resolve, reject) => {
 			const finish = (error) => {
@@ -105,9 +117,17 @@ function prepare(context) {
 	for (const file of ["Dockerfile", "run.mjs"]) cpSync(join(here, file), join(context, file));
 }
 
-function assertDefaultTraffic(blocks, queries) {
+function assertDefaultTraffic(blocks, queries, requests, allows, stubIp, dnsIp) {
 	assert.deepEqual(blocks, [], "Unexpected blocked connection attempts");
 	assert.ok(queries.every((query) => query === host), `Unexpected DNS queries: ${queries}`);
+	assert.ok(requests.every((request) => request.method === "POST" && request.path === "/v1/chat/completions"), "Unexpected non-chat stub request");
+	for (const line of allows) {
+		assert.ok(
+			(line.includes(` > ${stubIp}.8080: Flags [S]`) ||
+			(line.includes(` > ${dnsIp}.53: `) && line.includes(`? ${host}. (`))),
+			`Unexpected allowed packet: ${line}`,
+		);
+	}
 }
 
 function assertNoSentinelOpens(opened) {
@@ -119,58 +139,80 @@ function boundaryScript(stubIp, dnsIp) {
 # Internal bridge denies host egress independently. Add a route so arbitrary destinations reach OUTPUT rules.
 ip route replace default dev eth0
 iptables -P OUTPUT DROP
-iptables -A OUTPUT -p tcp -d ${stubIp} --dport 8080 -m conntrack --ctstate NEW -j NFLOG --nflog-group 1
+iptables -A OUTPUT -p tcp -d ${stubIp} --dport 8080 -m conntrack --ctstate NEW -j NFLOG --nflog-group 1 --nflog-threshold 1
 iptables -A OUTPUT -p tcp -d ${stubIp} --dport 8080 -j ACCEPT
-iptables -A OUTPUT -p udp -d ${dnsIp} --dport 53 -j NFLOG --nflog-group 1
+iptables -A OUTPUT -p udp -d ${dnsIp} --dport 53 -j NFLOG --nflog-group 1 --nflog-threshold 1
 iptables -A OUTPUT -p udp -d ${dnsIp} --dport 53 -j ACCEPT
-iptables -A OUTPUT -p tcp -d ${dnsIp} --dport 53 -j NFLOG --nflog-group 1
+iptables -A OUTPUT -p tcp -d ${dnsIp} --dport 53 -j NFLOG --nflog-group 1 --nflog-threshold 1
 iptables -A OUTPUT -p tcp -d ${dnsIp} --dport 53 -j ACCEPT
-iptables -A OUTPUT -j NFLOG --nflog-group 2
+# A REJECT-generated reset to the local app must reach its socket, not the catch-all.
+iptables -A OUTPUT -o lo -p tcp --tcp-flags RST RST -j ACCEPT
+iptables -A OUTPUT -j NFLOG --nflog-group 2 --nflog-threshold 1
 iptables -A OUTPUT -p tcp -j REJECT --reject-with tcp-reset
 iptables -A OUTPUT -j REJECT
 ip6tables -P OUTPUT DROP
-ip6tables -A OUTPUT -j NFLOG --nflog-group 2
+ip6tables -A OUTPUT -j NFLOG --nflog-group 2 --nflog-threshold 1
 ip6tables -A OUTPUT -j REJECT
-tcpdump -Z root -l -nn -i nflog:1 2>&1 | sed -u 's/^/ALLOW /' &
-tcpdump -Z root -l -nn -i nflog:2 2>&1 | sed -u 's/^/BLOCK /' &
+mkfifo /tmp/allow /tmp/block
+sed -u 's/^/ALLOW /' </tmp/allow & allowReader=$!
+sed -u 's/^/BLOCK /' </tmp/block & blockReader=$!
+tcpdump -Z root -l -nn -i nflog:1 >/tmp/allow 2>&1 & allow=$!
+tcpdump -Z root -l -nn -i nflog:2 >/tmp/block 2>&1 & block=$!
+trap 'kill -0 "$allow" "$block"; kill -INT "$allow" "$block"; wait "$allow"; wait "$block"; wait "$allowReader"; wait "$blockReader"; exit 0' TERM
 wait`;
 }
 
 async function runCapture(output, executable) {
-	const docker = (args, options) => dockerCommand(executable, args, options);
+	const docker = (args, options = {}) => execFileSync(executable, args, { encoding: "utf8", timeout: 600_000, maxBuffer: 32 * 1024 * 1024, ...options });
 	const prefix = `privacy-capture-${randomUUID().slice(0, 12)}`;
 	const image = `${prefix}:local`;
-	const context = mkdtempSync(join(tmpdir(), "privacy-capture-"));
 	mkdirSync(output);
 	writeFileSync(join(output, "limits.txt"), `${limits.join("\n")}\n`);
+	let context;
 	const resources = [];
 	const running = [];
-	async function clean() {
+	function remove(args) {
+		try { docker(args); } catch (error) {
+			if (!/No such (container|network|image)|network .* not found/.test(error.stderr ?? "")) throw error;
+		}
+	}
+	function clean() {
 		const errors = [];
 		for (const args of resources.splice(0).reverse()) {
-			try { docker(args); } catch (error) { errors.push(error); }
+			try { remove(args); } catch (error) { errors.push(error); }
 		}
-		for (const process of running.splice(0)) {
-			process.child.kill();
-			await process.exited;
-		}
+		const followers = running.splice(0);
+		for (const follower of followers) follower.child.kill();
 		if (errors.length) throw new AggregateError(errors, "Capture cleanup failed");
+		return Promise.all(followers.map((follower) => follower.exited));
 	}
+	function finish() {
+		try { return clean(); } finally {
+			try { remove(["image", "rm", image]); }
+			finally { if (context) rmSync(context, { recursive: true, force: true }); }
+		}
+	}
+	const interrupted = () => {
+		try { finish(); } finally { process.exit(1); }
+	};
 	const container = (name, args) => {
-		docker(["run", "-d", "--name", name, ...args]);
 		resources.push(["rm", "-f", name]);
+		docker(["run", "-d", "--name", name, ...args]);
 	};
 	const ip = (name, network) => docker(["inspect", "-f", `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`, name]).trim();
+	process.once("SIGINT", interrupted);
+	process.once("SIGTERM", interrupted);
 	try {
+		context = mkdtempSync(join(tmpdir(), "privacy-capture-"));
 		prepare(context);
 		docker(["build", "--tag", image, context], { stdio: "inherit" });
-		for (const scenario of ["default-interactive", "default-print", "forbidden", "sentinel", "opt-in-interactive", "opt-in-print"]) {
+		for (const scenario of ["default-interactive", "default-print", "forbidden", "sentinel", "non-chat", "opt-in-interactive", "opt-in-print"]) {
 			const dir = join(output, scenario);
 			mkdirSync(dir);
 			const network = `${prefix}-${scenario}`;
 			const names = Object.fromEntries(["dns", "stub", "boundary", "app"].map((role) => [role, `${network}-${role}`]));
-			docker(["network", "create", "--internal", network]);
 			resources.push(["network", "rm", network]);
+			docker(["network", "create", "--internal", network]);
 			const common = ["--network", network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges"];
 			container(names.stub, [...common, "--user", "node", image, "node", "/capture/run.mjs", "stub", scenario.endsWith("print") ? "print" : "interactive"]);
 			const stubLog = follow(executable, ["logs", "-f", names.stub], join(dir, "stub.log"));
@@ -189,7 +231,7 @@ async function runCapture(output, executable) {
 			await boundaryLog.expect(/BLOCK .*listening on nflog:2/);
 			const resolver = join(context, "resolv.conf");
 			writeFileSync(resolver, `nameserver ${dnsIp}\noptions attempts:1 timeout:1\n`);
-			const appEnv = ["HOME=" + home, `PRIME_AGENT_CODING_AGENT_DIR=${agent}`, "TMPDIR=/tmp", "USER=node", `PRIME_AGENT_KERNEL_VENV=${home}/kernel-venv`, "TERM=xterm-256color"].map((value) => ["-e", value]).flat();
+			const appEnv = ["HOME=" + home, `PRIME_AGENT_CODING_AGENT_DIR=${agent}`, "TMPDIR=/tmp", "USER=node", `PRIME_AGENT_KERNEL_VENV=${home}/kernel-venv`, "TERM=xterm-256color", "OPENAI_API_KEY=not-a-real-key"].map((value) => ["-e", value]).flat();
 			const optIn = scenario.startsWith("opt-in");
 			const interactive = scenario.endsWith("interactive");
 			const config = JSON.stringify({ providers: { capture: { baseUrl: `http://${host}:8080/v1`, api: "openai-completions", apiKey: "capture-dummy", models: [{ id: "capture-model" }] } } });
@@ -198,11 +240,12 @@ async function runCapture(output, executable) {
 			const trace = "strace -ff -yy -s 512 -e trace=open,openat,openat2 -o /capture-home/trace";
 			let app = `${trace} node /repo/packages/prime/dist/cli.js ${interactive ? "" : "-p"} '${prompt}' `;
 			if (scenario === "sentinel") app = `${trace} cat "$HOME/.claude.json"`;
-			if (scenario === "forbidden") app = `${trace} node -e 'fetch("http://${forbidden}:8080/").then(()=>process.exit(1),()=>console.log("FORBIDDEN_REJECTED"))'`;
-			const init = `set -eu; ${setup}; printf '%s' '${config}' > '${agent}/models.json'; printf '%s' '${settings}' > '${agent}/settings.json'; ! command -v fd; ! command -v fdfind; ! command -v rg; exec ${app}`;
-			const args = ["create", "--name", names.app, "--network", `container:${names.boundary}`, "--user", "node", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--mount", `type=bind,source=${resolver},target=/etc/resolv.conf,readonly`, ...appEnv, ...(optIn ? ["-e", "PRIME_AGENT_NETWORK=on", "-e", "OPENAI_API_KEY=not-a-real-key"] : []), ...(interactive ? ["-it"] : []), image, "sh", "-c", init];
-			docker(args);
+			if (scenario === "forbidden") app = `${trace} node -e 'const start = Date.now(); const socket = require("node:net").createConnection(8080, "${forbidden}"); socket.once("connect", () => process.exit(1)); socket.once("error", () => { require("node:fs").writeSync(1, "FORBIDDEN_REJECTED " + (Date.now() - start) + "\\n"); process.exit(0); });'`;
+			if (scenario === "non-chat") app = `${trace} node -e 'fetch("http://${host}:8080/v1/models").then((res) => { console.log("NON_CHAT_STATUS", res.status); if (res.status !== 404) process.exitCode = 1; })'`;
+			const init = `set -eu; ${setup}; printf '%s' '${config}' > '${agent}/models.json'; printf '%s' '${settings}' > '${agent}/settings.json'; exec ${app}`;
+			const args = ["create", "--name", names.app, "--network", `container:${names.boundary}`, "--user", "node", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--mount", `type=bind,source=${resolver},target=/etc/resolv.conf,readonly`, ...appEnv, ...(optIn ? ["-e", "PRIME_AGENT_NETWORK=on"] : []), ...(interactive ? ["-it"] : []), image, "sh", "-c", init];
 			resources.push(["rm", "-f", names.app]);
+			docker(args);
 			const appLog = follow(executable, ["start", "-a", ...(interactive ? ["-i"] : []), names.app], join(dir, "app.log"));
 			running.push(appLog);
 			if (interactive) {
@@ -210,43 +253,65 @@ async function runCapture(output, executable) {
 				await appLog.expect(new RegExp(answer));
 				// test-policy: allow wall-clock-sleep -- Required observation interval after the answer, before the normal exit.
 				await delay(waitAfterPrompt);
-				appLog.child.stdin.write("/quit\r");
+				assert.equal(appLog.child.exitCode, null, "Interactive app exited before the observation window ended");
+				assert.equal(appLog.child.signalCode, null, "Interactive app was killed before /quit");
+				assert.equal(docker(["inspect", "-f", "{{.State.Running}}", names.app]).trim(), "true", "Interactive app exited before /quit");
+				await appLog.write("/quit\r");
 			}
 			// test-policy: allow wall-clock-sleep -- Failure deadline for the process exit event, not readiness.
 			const exit = await Promise.race([appLog.exited, delay(90_000, "timeout", { ref: false })]);
 			assert.equal(exit, 0, `${scenario} did not exit normally; see app.log`);
+			if (scenario.endsWith("print")) assert.match(docker(["logs", names.stub]), /^ANSWER_SENT$/m, "Print exited before the stub finished its response");
 			writeFileSync(join(dir, "exit.txt"), `exit=${exit}\n`);
 			docker(["cp", `${names.app}:${home}/.`, join(dir, "home")]);
 			// Stop the boundary after the app exits, then collect its complete logs.
 			for (const role of ["boundary", "dns", "stub"]) docker(["stop", "-t", "1", names[role]]);
+			assert.equal(docker(["inspect", "-f", "{{.State.ExitCode}}", names.boundary]).trim(), "0", "Boundary did not stop cleanly");
 			await Promise.all([boundaryLog.exited, dnsLog.exited, stubLog.exited]);
+			for (const logger of ["ALLOW", "BLOCK"]) {
+				assert.match(boundaryLog.output(), new RegExp(`^${logger} 0 packets dropped by kernel$`, "m"), `${logger} logger did not exit cleanly without kernel drops`);
+				const summary = boundaryLog.output().match(new RegExp(`^${logger} (\\d+) packets? captured$`, "m"));
+				assert.ok(summary, `${logger} packet count missing`);
+				assert.equal(boundaryLog.output().split("\n").filter((line) => new RegExp(`^${logger} \\d\\d:`).test(line)).length, Number(summary[1]), `${logger} packet count mismatch`);
+			}
 			const traceFiles = readdirSync(join(dir, "home")).filter((file) => file.startsWith("trace."));
 			assert.ok(traceFiles.length, "No file-open traces");
 			const traces = traceFiles.map((file) => readFileSync(join(dir, "home", file), "utf8")).join("\n");
 			const opened = sentinelPaths.filter((file) => traces.includes(`/${file}\"`) || traces.includes(`\"${file}\"`) || traces.includes(`${home}/${file}>`));
-			const blocks = boundaryLog.output().split("\n").filter((line) => /^BLOCK \d/.test(line));
-			const queries = [...dnsLog.output().matchAll(/query\[\w+\] (\S+) from/g)].map((match) => match[1]);
+			const boundaryLines = boundaryLog.output().split("\n");
+			const blocks = boundaryLines.filter((line) => /^BLOCK \d\d:/.test(line));
+			const allows = boundaryLines.filter((line) => /^ALLOW \d\d:/.test(line));
+			const queries = [...dnsLog.output().matchAll(/query\[[^\]]+\] (\S+) from/g)].map((match) => match[1]);
+			const requests = stubLog.output().split("\n").filter((line) => line.startsWith("REQUEST ")).map((line) => JSON.parse(line.slice(8)));
+			const checkDefault = () => assertDefaultTraffic(blocks, queries, requests, allows, stubIp, dnsIp);
 			if (scenario === "sentinel") {
 				assert.deepEqual(opened, [".claude.json"], "Sentinel-open control not detected");
 				assert.throws(() => assertNoSentinelOpens(opened), /Unexpected sentinel file open/);
 				console.log(`${scenario}: default sentinel assertion rejected deliberate open`);
 			} else if (scenario === "forbidden") {
 				assert.ok(blocks.some((line) => line.includes(`${forbidden}.8080`)), "Forbidden-address block missing");
-				assert.match(appLog.output(), /FORBIDDEN_REJECTED/);
-				assert.throws(() => assertDefaultTraffic(blocks, queries), /Unexpected blocked connection attempts/);
-				console.log(`${scenario}: default traffic assertion rejected deliberate request`);
+				const rejected = appLog.output().match(/FORBIDDEN_REJECTED (\d+)/);
+				assert.ok(rejected && Number(rejected[1]) < 1000, "Forbidden request must be rejected in the final second before exit");
+				assert.throws(checkDefault, /Unexpected blocked connection attempts/);
+				console.log(`${scenario}: default traffic assertion rejected deliberate request (${rejected[1]}ms before exit)`);
+			} else if (scenario === "non-chat") {
+				assert.match(appLog.output(), /NON_CHAT_STATUS 404/);
+				assert.deepEqual(requests.map(({ path, method }) => ({ path, method })), [{ path: "/v1/models", method: "GET" }]);
+				assert.throws(checkDefault, /Unexpected non-chat stub request/);
+				console.log(`${scenario}: default traffic assertion rejected deliberate non-chat request`);
 			} else {
 				assertNoSentinelOpens(opened);
-				const requests = stubLog.output().split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
 				assert.equal(requests.length, 1);
 				assert.equal(requests[0].path, "/v1/chat/completions");
 				assert.equal(requests[0].method, "POST");
-				assert.match(JSON.stringify(requests[0].prompts), new RegExp(prompt.replace(".", "\\.")));
+				const chats = stubLog.output().split("\n").filter((line) => line.startsWith("CHAT ")).map((line) => JSON.parse(line.slice(5)));
+				assert.equal(chats.length, 1);
+				assert.match(JSON.stringify(chats[0].prompts), new RegExp(prompt.replace(".", "\\.")));
 				assert.match(appLog.output(), new RegExp(answer));
 				assert.ok(queries.includes(host), "No stub DNS query");
 				assert.match(boundaryLog.output(), new RegExp(`ALLOW .*${stubIp.replaceAll(".", "\\.")}\\.8080`));
 				if (!optIn || !interactive) {
-					assertDefaultTraffic(blocks, queries);
+					checkDefault();
 				} else {
 					for (const name of ["pi.dev", "github.com"]) {
 						assert.ok(queries.includes(name), `Missing DNS query for ${name}`);
@@ -258,9 +323,9 @@ async function runCapture(output, executable) {
 			await clean();
 		}
 	} finally {
-		try { await clean(); } finally {
-			try { if (docker(["image", "ls", "-q", image]).trim()) docker(["image", "rm", image]); }
-			finally { rmSync(context, { recursive: true, force: true }); }
+		try { await finish(); } finally {
+			process.off("SIGINT", interrupted);
+			process.off("SIGTERM", interrupted);
 		}
 	}
 }
