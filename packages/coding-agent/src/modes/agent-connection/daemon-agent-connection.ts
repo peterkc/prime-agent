@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
+import { readQueuedSessionProgress } from "../../cli/daemon-update-restart.js";
 import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
 import type { AgentSessionEvent } from "../../core/agent-session.js";
@@ -130,7 +131,7 @@ interface DaemonRestartRestoreOptions {
 	 * Update-restart recovery: an update close outranks a plain-shutdown
 	 * recovery in flight, and the update flag clears on a restored session.
 	 */
-	updateRestart?: boolean;
+	updateRestart?: { startedAt: number; lastError?: unknown };
 }
 
 /**
@@ -2344,8 +2345,23 @@ export class DaemonAgentConnection implements AgentConnection {
 			status: "reconnecting",
 			error: "The Prime Agent daemon is restarting for an update.",
 		});
-		const reconnectPromise = reconnectDaemonTransportAfterUpdate(this.client)
-			.then(() => this.restoreConnectionAfterUpdate())
+		const updateRestart: NonNullable<DaemonRestartRestoreOptions["updateRestart"]> = { startedAt: Date.now() };
+		let timer: ReturnType<typeof setTimeout>;
+		// A found session may stall in attach or snapshot, not just in the discovery loop.
+		const hardTimeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(updateRestart.lastError ?? new Error("the restored session did not become available")),
+				DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS,
+			);
+		});
+		const restore = reconnectDaemonTransportAfterUpdate(this.client).then(() =>
+			this.restoreConnectionAfterDaemonRestart({
+				timeoutMs: UPDATE_RECONNECT_TIMEOUT_MS,
+				retryMs: UPDATE_RECONNECT_RETRY_MS,
+				updateRestart,
+			}),
+		);
+		const reconnectPromise = Promise.race([restore, hardTimeout])
 			.then(() => {
 				if (this.disposed || this.terminalCloseEmitted) {
 					return;
@@ -2369,6 +2385,7 @@ export class DaemonAgentConnection implements AgentConnection {
 				}
 			})
 			.finally(() => {
+				clearTimeout(timer);
 				if (this.updateReconnectPromise === reconnectPromise) {
 					this.updateReconnectPromise = undefined;
 				}
@@ -2457,14 +2474,6 @@ export class DaemonAgentConnection implements AgentConnection {
 		return response.data;
 	}
 
-	private async restoreConnectionAfterUpdate(): Promise<boolean> {
-		return this.restoreConnectionAfterDaemonRestart({
-			timeoutMs: UPDATE_RECONNECT_TIMEOUT_MS,
-			retryMs: UPDATE_RECONNECT_RETRY_MS,
-			updateRestart: true,
-		});
-	}
-
 	private async restoreConnectionAfterDaemonRestart(options: DaemonRestartRestoreOptions): Promise<boolean> {
 		const sessionId = this.attachedSessionId;
 		const sessionFile = this.attachedSessionFile;
@@ -2478,7 +2487,9 @@ export class DaemonAgentConnection implements AgentConnection {
 		// that the update recovery restored the session and this loop yields.
 		const startSessionRevision = this.sessionRevision;
 		let ownRevisionBumps = 0;
-		const deadline = Date.now() + options.timeoutMs;
+		const update = options.updateRestart;
+		let deadline = (update?.startedAt ?? Date.now()) + options.timeoutMs;
+		let queuedProgress: ReturnType<typeof readQueuedSessionProgress> | null = null;
 		let lastError: unknown;
 		let reopenFailures = 0;
 		while (!this.disposed && !this.terminalCloseEmitted && Date.now() < deadline) {
@@ -2516,6 +2527,18 @@ export class DaemonAgentConnection implements AgentConnection {
 						((sessionFile !== undefined && summary.sessionFile === sessionFile) ||
 							(sessionId !== undefined && summary.sessionId === sessionId)),
 				);
+				if (update) {
+					const hello = this.client.hello;
+					let progressAt: number | undefined;
+					if (restored?.workerState === "starting" || restored?.workerState === "recovering") {
+						progressAt = Date.now();
+					} else if (!restored && sessionFile && hello?.supervisorGeneration) {
+						if (queuedProgress === null)
+							queuedProgress = readQueuedSessionProgress(hello.socketPath, sessionFile);
+						progressAt = queuedProgress?.(hello.supervisorGeneration);
+					}
+					if (progressAt !== undefined) deadline = Math.max(deadline, progressAt + options.timeoutMs);
+				}
 				// Local patch: a plain shutdown archive-stops every worker, so the restarted
 				// daemon never lists this session again. Reopen it from its saved file.
 				if (
@@ -2570,6 +2593,7 @@ export class DaemonAgentConnection implements AgentConnection {
 				}
 			} catch (error) {
 				lastError = error;
+				if (update) update.lastError = error;
 			}
 			if (this.disposed || this.terminalCloseEmitted) return false;
 			await delay(options.retryMs);

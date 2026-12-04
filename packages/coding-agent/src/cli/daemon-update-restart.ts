@@ -2,9 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import lockfile from "proper-lockfile";
-import { ENV_AGENT_DIR, SELF_UPDATE_INTERACTIVE_CHILD_ENV } from "../config.js";
+import { ENV_AGENT_DIR, getDaemonUpdateRestartManifestPath, SELF_UPDATE_INTERACTIVE_CHILD_ENV } from "../config.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../core/orphan-process-journal.js";
 import { getProcessStartId, SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../core/session-lease.js";
+import { DAEMON_UPDATE_RESTART_FORMAT_VERSION } from "../modes/daemon/daemon-protocol.js";
 import { defaultDaemonSocketDir, defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
@@ -412,6 +413,49 @@ function readCoordinatorRecord(path: string): DaemonUpdateRestartCoordinatorReco
 			return undefined;
 		}
 		throw error;
+	}
+}
+
+/** The coordinator restores manifest entries in order, one per completed or failed count. */
+export function readQueuedSessionProgress(
+	socketPath: string,
+	sessionFile: string,
+): ((generation: string) => number | undefined) | undefined {
+	try {
+		const record = readCoordinatorRecord(coordinatorRecordPath(defaultCoordinatorRegistryDir(), socketPath));
+		if (!record || record.socketPath !== socketPath) return undefined;
+		const manifest: { formatVersion?: unknown; sessions?: unknown } | null = JSON.parse(
+			readFileSync(getDaemonUpdateRestartManifestPath(socketPath), "utf8"),
+		);
+		if (manifest?.formatVersion !== DAEMON_UPDATE_RESTART_FORMAT_VERSION || !Array.isArray(manifest.sessions))
+			return undefined;
+		const index = manifest.sessions.findIndex(
+			(session: { sessionFile?: unknown } | null) => session?.sessionFile === sessionFile,
+		);
+		if (index < 0) return undefined;
+		const total = manifest.sessions.length;
+		let nextRead = 0;
+		return (generation) => {
+			if (Date.now() < nextRead) return undefined;
+			nextRead = Date.now() + COORDINATOR_STATUS_HEARTBEAT_MS;
+			try {
+				const status = readDaemonUpdateRestartStatus(record.statusPath);
+				if (
+					status?.requestId !== record.requestId ||
+					status.phase !== "restoring" ||
+					status.successor?.supervisorGeneration !== generation ||
+					status.counts.total !== total ||
+					status.counts.restored + status.counts.failed > index
+				)
+					return undefined;
+				const at = Date.parse(statusLivenessId(status));
+				return Number.isFinite(at) && at <= Date.now() ? at : undefined;
+			} catch {
+				return undefined; // Optional evidence must never replace the reconnect diagnostic.
+			}
+		};
+	} catch {
+		return undefined;
 	}
 }
 
