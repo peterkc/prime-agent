@@ -164,6 +164,7 @@ it.each(settings)("AC-38 edits %s in the questionnaire and keeps other settings"
 				...settings.map(([name]) => name),
 				"emptyTurnRecovery",
 				"cacheKeepalive",
+				"profileFallback",
 			]);
 			const value = input === "<second>" ? f.secondPath : input;
 			return {
@@ -495,7 +496,7 @@ it("AC-43 changes only the active default", async () => {
 	expect(record(f.dir, f.id)).toEqual({ profile: "one", pinned: true });
 	expect(record(f.dir, "stored")).toEqual({ profile: "one", pinned: false });
 });
-it("AC-44 Settings keeps unmanaged routing keys and offers no profile control", async () => {
+it("AC-44 Settings keeps unmanaged routing keys and offers only profileFallback", async () => {
 	const f = await commandProfiles();
 	const extras = { routing: "unused", failback: true, reserve_percent: 20 };
 	configure(f, { profiles: pair, ...extras });
@@ -505,6 +506,7 @@ it("AC-44 Settings keeps unmanaged routing keys and offers no profile control", 
 		...settings.map(([key]) => expect.stringMatching(new RegExp(`^${key}:`))),
 		"emptyTurnRecovery: false",
 		"cacheKeepalive: false",
+		"profileFallback: false",
 	]);
 	expect(f.state()).toMatchObject({ ...extras, profiles: pair, idleTimeoutSeconds: 2 });
 	await f.call("pin two");
@@ -607,4 +609,35 @@ it.each([
 	await f.local(["Settings", "Edit one", key, value ? "Off" : "On"]);
 	await f.call();
 	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual(before);
+});
+
+it.each([true, false])("AC-69 edits profileFallback to %s in both Settings entry points", async (value) => {
+	const f = await fixture();
+	configure(f, { profiles: pair, active: "two", kept: 17, profileFallback: !value });
+	const before = JSON.parse(readFileSync(f.file, "utf8"));
+	const ui = await f.local(["Settings", "Edit all"], {
+		answer: (form) => {
+			expect(form.answers.profileFallback).toEqual({ value: String(!value), wasCustom: false });
+			return {
+				status: "submitted",
+				answers: { ...form.answers, profileFallback: { value: String(value), wasCustom: false } },
+			};
+		},
+	});
+	await f.call();
+	expect(ui.form).toHaveBeenCalledTimes(1);
+	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual({ ...before, profileFallback: value });
+	await f.local(["Settings", "Edit one", "profileFallback", value ? "Off" : "On"]);
+	await f.call();
+	expect(JSON.parse(readFileSync(f.file, "utf8"))).toEqual(before);
+});
+it.each(["cancel", "broken file"])("AC-69 profileFallback save: %s", async (mode) => {
+	const f = await fixture();
+	configure(f, { profiles: pair, active: "two", kept: 17 });
+	const before = mode === "cancel" ? readFileSync(f.file, "utf8") : "{broken";
+	const ui = await f.local(["Settings", "Edit one", "profileFallback", "On"], { confirmed: mode !== "cancel" });
+	if (mode === "broken file") writeFileSync(f.file, before);
+	await f.call();
+	expect(readFileSync(f.file, "utf8")).toBe(before);
+	if (mode === "broken file") expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(f.file), "error");
 });

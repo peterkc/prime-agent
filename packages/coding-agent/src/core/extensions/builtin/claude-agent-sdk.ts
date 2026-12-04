@@ -2,6 +2,7 @@
  * Adapted from rynfar/meridian src/proxy/server.ts at commit 510da1d9 (MIT, per its README).
  * Adapted from rynfar/meridian src/proxy/query.ts at commit 510da1d9 (MIT, per its README).
  * Adapted from rynfar/meridian src/proxy/turnOutcome.ts at commit 510da1d9 (MIT, per its README).
+ * Adapted from rynfar/meridian src/proxy/server.ts at commit 4c345af6.
  * The copyright line is from the upstream LICENSE added after 510da1d9.
  *
  * MIT License
@@ -56,11 +57,21 @@ import { comparePackageVersions } from "../../../utils/version-check.js";
 import type { ExtensionFactory } from "../types.js";
 import { registerClaudeSdkCommand } from "./claude-agent-sdk-command.js";
 import {
+	type ClaudeSettings,
 	readClaudeProfileRecord,
 	readClaudeSettings,
 	readTurnSettings,
 	selectClaudeProfile,
 } from "./claude-agent-sdk-config.js";
+import {
+	claudeModelFamily,
+	cooldownForRejection,
+	fallbackOrder,
+	limitedSessionNotes,
+	observeLimit,
+	profileExhaustion,
+	readFallbackLimits,
+} from "./claude-agent-sdk-fallback.js";
 import {
 	ClaudeCacheKeepalive,
 	type ClaudeQuery,
@@ -74,7 +85,14 @@ import {
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
-import { type ClaudeProfile, claudeConfigDir, listedProfiles, loginError } from "./claude-agent-sdk-profiles.js";
+import {
+	type ClaudeProfile,
+	claudeConfigDir,
+	listedProfiles,
+	loginError,
+	type ProfileRecord,
+	selectProfile,
+} from "./claude-agent-sdk-profiles.js";
 import { guardClaudeInit, guardClaudeStream } from "./claude-agent-sdk-stream-guard.js";
 import { aliasPrimeTools, primeMcpPrefix, repairToolInput } from "./claude-agent-sdk-tool-input.js";
 
@@ -99,6 +117,22 @@ const recoveryNudge =
 	"nothing to act on. Any earlier instruction to end your turn without further text applied only to " +
 	"that turn and is now discharged. Answer now, in text, addressing the most recent request and any " +
 	"tool results above it. If a tool call is still required, make it.";
+
+class ClaudeLimitRejection extends StreamFailureError {
+	readonly observation: ReturnType<typeof observeLimit>;
+	constructor(
+		readonly profile: ClaudeProfile,
+		info: SDKRateLimitInfo,
+	) {
+		const observation = observeLimit(info);
+		const delay = (observation.resetsAt ?? 0) - Date.now();
+		super(
+			`Claude rate limit reached for profile ${profile.name}.${delay > 0 ? ` Resets at ${new Date(observation.resetsAt!).toISOString()}.` : ""}`,
+			{ kind: "rate_limit", ...(delay > 0 ? { retryAfterMs: delay } : {}) },
+		);
+		this.observation = observation;
+	}
+}
 
 function emptyTurnError() {
 	return new StreamFailureError("Claude returned nothing.", { kind: "invalid_request" });
@@ -335,6 +369,8 @@ export class ClaudeSdkProvider {
 		const ctrl = new AbortController(),
 			abort = () => ctrl.abort();
 		const primeSessionId = options?.sessionId;
+		const note = primeSessionId ? limitedSessionNotes.get(primeSessionId) : undefined;
+		if (primeSessionId) limitedSessionNotes.delete(primeSessionId);
 		const keepalive = primeSessionId && sessions.get(primeSessionId) === session ? session?.keepalive : undefined;
 		const indices = new Map<number, number>();
 		const captured = new Map<string, ToolCall>();
@@ -354,7 +390,87 @@ export class ClaudeSdkProvider {
 		try {
 			if (options?.signal?.aborted) ctrl.abort();
 			ctrl.signal.throwIfAborted();
-			const { maxConcurrentQueries } = readTurnSettings(this.agentDir);
+			const initialSettings = readTurnSettings(this.agentDir);
+			const { maxConcurrentQueries } = initialSettings;
+			const candidates = listedProfiles(initialSettings);
+			const maxQueries = candidates.length + 1;
+			let queriesStarted = 0;
+			const family = claudeModelFamily(model.id);
+			const tried = new Set<string>();
+			const snapshots = new Map<string, ReturnType<typeof readFallbackLimits>>();
+			const snapshotErrors = new Set<string>();
+			let movingFrom: ClaudeLimitRejection | undefined;
+			function limitedError(settings: ClaudeSettings) {
+				const reset = Math.min(
+					...listedProfiles(settings).flatMap((p) => {
+						const mark = profileExhaustion.live(p, family, Date.now());
+						return mark ? [mark.reportedReset] : [];
+					}),
+				);
+				if (Number.isFinite(reset))
+					return new StreamFailureError(
+						`Claude usage limit reached for profiles ${[...tried].join(", ")}. Resets at ${new Date(reset).toISOString()}.`,
+						{ kind: "rate_limit", retryAfterMs: reset - Date.now() },
+					);
+				appendAssistantMessageDiagnostic(msg, {
+					type: "claude_sdk_profile_limited",
+					details: { profiles: [...tried] },
+					timestamp: Date.now(),
+				});
+				return new StreamFailureError("Claude usage limit reached.", { kind: "rate_limit" });
+			}
+			const loadSnapshot = (profile: string) => {
+				try {
+					snapshots.set(profile, readFallbackLimits(this.agentDir, profile));
+				} catch (error) {
+					snapshots.delete(profile);
+					if (!snapshotErrors.has(profile))
+						appendAssistantMessageDiagnostic(msg, {
+							type: "claude_sdk_limits_error",
+							error: { message: formatStreamFailureMessage(error) },
+							details: { profile },
+							timestamp: Date.now(),
+						});
+					snapshotErrors.add(profile);
+				}
+			};
+			const choose = (settings: ClaudeSettings, record?: ProfileRecord) => {
+				if (!initialSettings.profileFallback || !settings.profileFallback || record?.pinned) {
+					if (movingFrom) throw movingFrom;
+					return selectProfile(settings, record);
+				}
+				if (note && !tried.size) tried.add(note.profile);
+				snapshots.clear();
+				for (const profile of listedProfiles(settings)) loadSnapshot(profile.name);
+				const { order, available, lastResort } = fallbackOrder(
+					settings,
+					candidates,
+					family,
+					tried,
+					snapshots,
+					Date.now(),
+				);
+				if (!order.length && !movingFrom) return selectProfile(settings, record);
+				const stored = order.find((p) => p.name === record?.profile);
+				const eligible = order.find(available);
+				const current = stored && available(stored) && !lastResort.has(stored.name) ? stored : undefined;
+				const profile = current ?? eligible ?? (!movingFrom && !note ? (stored ?? order[0]) : undefined);
+				if (!profile) throw limitedError(settings);
+				const from = movingFrom?.profile.name ?? stored?.name;
+				const reason = movingFrom
+					? (movingFrom.observation.rateLimitType ?? "unknown")
+					: ((note && from === note.profile ? note.reason : undefined) ??
+						(stored && profileExhaustion.live(stored, family, Date.now())?.reason) ??
+						"overage");
+				return {
+					profile,
+					removed:
+						record && !listedProfiles(settings).some((p) => p.name === record.profile)
+							? record.profile
+							: undefined,
+					...(from && from !== profile.name ? { move: { from, reason } } : {}),
+				};
+			};
 			const slot = claudeQueryLimit.acquire(maxConcurrentQueries, ctrl.signal);
 			if (typeof slot === "function") releaseSlot = slot;
 			else {
@@ -388,15 +504,30 @@ export class ClaudeSdkProvider {
 			stream.push({ type: "start", partial: msg });
 			for (;;) {
 				ctrl.signal.throwIfAborted();
+				if (queriesStarted >= maxQueries) {
+					const settings = readTurnSettings(this.agentDir);
+					if (
+						movingFrom &&
+						(!settings.profileFallback ||
+							(primeSessionId && readClaudeProfileRecord(this.agentDir, primeSessionId)?.pinned))
+					)
+						throw movingFrom;
+					throw limitedError(settings);
+				}
 				const recovery = secondQuery && secondQuery !== "replay" ? secondQuery : undefined;
-				const { profile, pinned, removed, settings } = recovery
+				const { profile, pinned, removed, settings, move } = recovery
 					? {
 							profile: recovery.profile,
 							pinned: recovery.pinned,
 							removed: undefined,
+							move: undefined,
 							settings: readTurnSettings(this.agentDir),
 						}
-					: await selectClaudeProfile(this.agentDir, primeSessionId);
+					: await selectClaudeProfile(
+							this.agentDir,
+							primeSessionId,
+							secondQuery === "replay" && !movingFrom ? undefined : choose,
+						);
 				ctrl.signal.throwIfAborted();
 				if (
 					recovery &&
@@ -406,6 +537,18 @@ export class ClaudeSdkProvider {
 						))
 				)
 					throw emptyTurnError();
+				const routing = initialSettings.profileFallback && settings.profileFallback && !pinned;
+				if (move) {
+					appendAssistantMessageDiagnostic(msg, {
+						type: "claude_sdk_profile_fallback",
+						details: { from: move.from, to: profile.name, reason: move.reason },
+						timestamp: Date.now(),
+					});
+					if (primeSessionId && sessions.get(primeSessionId) === session)
+						session?.getNotify?.()?.(`Claude SDK profile fallback: ${move.from} → ${profile.name}.`);
+				}
+				movingFrom = undefined;
+				tried.add(profile.name);
 				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
 				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 				const path = resolveClaudeExecutable(settings.claudePath);
@@ -419,16 +562,12 @@ export class ClaudeSdkProvider {
 						details: { removed, profile: profile.name },
 						timestamp: Date.now(),
 					});
-				const point = secondQuery ? undefined : resumePoint(model, context, profile.name);
+				const point = secondQuery || move ? undefined : resumePoint(model, context, profile.name);
 				const onLimit = (info: SDKRateLimitInfo) => {
 					recordLimit(profile.name, info);
 					if (info.status !== "rejected" || info.isUsingOverage === true) return;
-					const reset = new Date((info.resetsAt ?? NaN) * 1000);
-					const delay = reset.getTime() - Date.now();
-					return new StreamFailureError(
-						`Claude rate limit reached for profile ${profile.name}.${delay > 0 ? ` Resets at ${reset.toISOString()}.` : ""}`,
-						{ kind: "rate_limit", ...(delay > 0 ? { retryAfterMs: delay } : {}) },
-					);
+					if (routing) loadSnapshot(profile.name);
+					return new ClaudeLimitRejection(profile, info);
 				};
 				server = primeServer(tools);
 				const level = options?.reasoning;
@@ -508,6 +647,7 @@ export class ClaudeSdkProvider {
 				let limitAfterTools = false,
 					completed = false;
 				let query: ReturnType<ClaudeQuery> | undefined;
+				let rejection: ClaudeLimitRejection | undefined;
 				let allowPrompt!: (allowed: boolean) => void;
 				const versionAccepted = new Promise<boolean>((resolve) => {
 					allowPrompt = resolve;
@@ -518,6 +658,7 @@ export class ClaudeSdkProvider {
 						? promptFor([{ role: "user", content: recoveryNudge, timestamp: Date.now() }], false)
 						: promptFor(point ? context.messages.slice(point.index + 1) : context.messages, !!point);
 					startedAt = Date.now();
+					queriesStarted++;
 					query = this.query({
 						prompt: (async function* () {
 							if (await versionAccepted) yield prompt;
@@ -738,8 +879,9 @@ export class ClaudeSdkProvider {
 					allowPrompt(false);
 					const message = error instanceof Error ? error.message : String(error);
 					if (attempt.signal.aborted) throw error;
-					if (error instanceof StreamFailureError && error.info.kind === "rate_limit") throw error;
-					if (capped(message)) {
+					if (error instanceof ClaudeLimitRejection && routing) rejection = error;
+					else if (error instanceof StreamFailureError && error.info.kind === "rate_limit") throw error;
+					else if (capped(message)) {
 						assistantUuid = undefined;
 						msg.stopReason = "length";
 						completed = true;
@@ -763,6 +905,54 @@ export class ClaudeSdkProvider {
 					await query?.return?.();
 				}
 				ctrl.signal.throwIfAborted();
+				if (rejection) {
+					const mark = cooldownForRejection(
+						rejection.observation,
+						snapshots.get(profile.name) ?? [],
+						family,
+						Date.now(),
+					);
+					if (mark) profileExhaustion.mark(profile, mark);
+					if (msg.content.length || captured.size || recovery) {
+						const current = readClaudeSettings(this.agentDir);
+						if (
+							!current.profileFallback ||
+							(primeSessionId && readClaudeProfileRecord(this.agentDir, primeSessionId)?.pinned)
+						)
+							throw rejection;
+						const next = fallbackOrder(
+							current,
+							candidates,
+							family,
+							new Set([profile.name]),
+							new Map(),
+							Date.now(),
+						);
+						if (primeSessionId && next.order.some(next.available)) {
+							const reason = rejection.observation.rateLimitType ?? "unknown";
+							limitedSessionNotes.set(primeSessionId, { profile: profile.name, reason });
+							appendAssistantMessageDiagnostic(msg, {
+								type: "claude_sdk_profile_limited",
+								details: {
+									profile: profile.name,
+									rateLimitType: reason,
+									resetsAt: rejection.observation.resetsAt,
+								},
+								timestamp: Date.now(),
+							});
+							throw new StreamFailureError("Claude usage limit reached on this profile.", {
+								kind: "rate_limit",
+							});
+						}
+						throw limitedError(current);
+					}
+					release();
+					await server.close();
+					indices.clear();
+					toolOrder.clear();
+					movingFrom = rejection;
+					continue;
+				}
 				if (!completed) throw Error("Claude query ended without a result");
 				const allToolsCaptured = [...toolOrder.keys()].every((id) => captured.has(id));
 				if (msg.stopReason !== "length") {

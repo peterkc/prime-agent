@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { getAgentDir } from "../src/config.js";
 import { readClaudeSettings } from "../src/core/extensions/builtin/claude-agent-sdk-config.js";
-import { configure, pair, record } from "./helpers/claude-sdk-profile.js";
+import { configure, pair, record, seedRecord } from "./helpers/claude-sdk-profile.js";
 
 it.each(["global only", "malformed", "relative", "~/claude"])("reads claudePath: %s", (mode) => {
 	const agentDir = getAgentDir();
@@ -160,4 +160,66 @@ it.each(["emptyTurnRecovery", "cacheKeepalive"])("AC-45 refuses an invalid boole
 	const dir = mkdtempSync(join(getAgentDir(), "optin-settings-"));
 	writeFileSync(join(dir, "claude-sdk.json"), JSON.stringify({ enabled: true, [key]: "true" }));
 	expect(() => readClaudeSettings(dir)).toThrow(`expected a boolean ${key}`);
+});
+
+it.each([undefined, false, true, "yes"])("AC-61 reads profileFallback=%s only from the agent file", (value) => {
+	const dir = mkdtempSync(join(getAgentDir(), "fallback-settings-"));
+	const project = join(dir, "project");
+	mkdirSync(project);
+	writeFileSync(join(project, "claude-sdk.json"), JSON.stringify({ enabled: true, profileFallback: true }));
+	writeFileSync(join(dir, "settings.json"), JSON.stringify({ claudeAgentSdk: { profileFallback: true } }));
+	writeFileSync(join(dir, "claude-sdk.json"), JSON.stringify({ enabled: true, profileFallback: value }));
+	const cwd = process.cwd();
+	process.chdir(project);
+	try {
+		if (value === "yes") expect(() => readClaudeSettings(dir)).toThrow(/expected a boolean profileFallback/);
+		else expect(readClaudeSettings(dir).profileFallback ?? false).toBe(value ?? false);
+	} finally {
+		process.chdir(cwd);
+	}
+});
+
+it.each(["pin", "assign"])("AC-67 honors concurrent %s at the contested move", async (mode) => {
+	const dir = mkdtempSync(join(getAgentDir(), "fallback-writers-"));
+	const f = { dir, path: join(dir, "fixture") };
+	writeFileSync(f.path, "fixture", { mode: 0o700 });
+	const profiles = [...pair, { name: "three", config_dir: "/three" }];
+	configure(f, { profiles, profileFallback: true });
+	seedRecord(dir, "shared", "one");
+	const delayed = writer(dir, ["query", "rejected"]);
+	let winner: ReturnType<typeof writer> | undefined;
+	const messages: unknown[] = [];
+	delayed.child.on("message", (m) => messages.push(m));
+	try {
+		expect(await delayed.ready).toBe("before-lock");
+		const contested = Promise.race([
+			new Promise((resolve) =>
+				delayed.child.on("message", (m) => {
+					if (m === "before-move") resolve(m);
+				}),
+			),
+			delayed.closed.then(() => "no move"),
+		]);
+		delayed.child.send("start");
+		expect(await contested).toBe("before-move");
+		if (mode === "assign") {
+			configure(f, { profiles, profileFallback: false, active: "three" });
+			seedRecord(dir, "shared", "removed");
+		}
+		winner = writer(dir, [mode === "pin" ? "pin" : "assign", mode === "pin" ? "one" : "three"]);
+		await winner.ready;
+		winner.child.send("save");
+		expect(await winner.closed, winner.stderr()).toBe(0);
+		configure(f, { profiles, profileFallback: true });
+		delayed.child.send("move");
+		expect(await delayed.closed, delayed.stderr()).toBe(0);
+		expect(messages).toEqual(
+			mode === "pin" ? ["before-lock", "/one", "before-move"] : ["before-lock", "/one", "before-move", "/three"],
+		);
+		expect(record(dir, "shared")).toEqual({ profile: mode === "pin" ? "one" : "three", pinned: mode === "pin" });
+	} finally {
+		delayed.child.kill();
+		winner?.child.kill();
+		await Promise.all([delayed.closed, winner?.closed]);
+	}
 });

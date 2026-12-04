@@ -7,3 +7,4 @@
 - Fixed Claude SDK login errors to show the login command for the inherited config folder.
 - Disabled Claude Code's own API retries (`CLAUDE_CODE_MAX_RETRIES=0`) and non-streaming fallback (`CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`) so Prime handles failed requests.
 - Added off-by-default `emptyTurnRecovery` and `cacheKeepalive` Claude SDK settings.
+- Added opt-in `profileFallback` for Claude SDK sessions, with profile cooldowns, native retries after partial output, and paid overage ordering.

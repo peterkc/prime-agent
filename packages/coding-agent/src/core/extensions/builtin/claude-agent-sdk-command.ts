@@ -32,10 +32,13 @@ const keys = [
 	"debugLogging",
 	"emptyTurnRecovery",
 	"cacheKeepalive",
+	"profileFallback",
 ] as const;
 type Setting = (typeof keys)[number];
 function isToggle(key: Setting) {
-	return key === "debugLogging" || key === "emptyTurnRecovery" || key === "cacheKeepalive";
+	return (
+		key === "debugLogging" || key === "emptyTurnRecovery" || key === "cacheKeepalive" || key === "profileFallback"
+	);
 }
 const editAll = "Edit all settings";
 const editOne = "Edit one setting";
@@ -79,6 +82,7 @@ function applyAnswer(patch: ClaudeSettingsPatch, key: Setting, value: string) {
 		case "debugLogging":
 		case "emptyTurnRecovery":
 		case "cacheKeepalive":
+		case "profileFallback":
 			if (value !== "true" && value !== "false") throw Error(`Set ${key} to On or Off.`);
 			patch[key] = value === "true";
 			return;
