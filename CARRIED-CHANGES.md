@@ -432,3 +432,16 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove when the workspace test command prepares the
   locked Prime runtime before running its suite.
+
+## Host input controller
+
+- **Files** (line counts from `next` at `71298115`):
+  - `packages/coding-agent/src/core/agent-session.ts` (165 added + 21 deleted = 186): Offer each public input to the host controller and report run, turn, delivery and idle events.
+  - `packages/coding-agent/src/core/input-controller.ts` (48 added + 0 deleted = 48): Define the controller, session port and input ticket.
+  - `packages/coding-agent/src/index.ts` (1 added + 0 deleted = 1): Export the controller types.
+- **Reason:** Let a host schedule session input without copying pi's run loop.
+  The session reports delivery after append. The append is durable only for a
+  session opened from a backend-written file.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove the controller hook when pi offers an
+  equivalent SDK capability.

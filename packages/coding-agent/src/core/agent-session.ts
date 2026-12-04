@@ -115,6 +115,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import type { SessionInput, SessionInputController } from "./input-controller.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -264,6 +265,8 @@ function withoutDeletedHeaders(headers: ProviderHeaders | undefined): Record<str
 }
 
 export interface AgentSessionConfig {
+	/** Host-owned input policy; absent keeps pi input behavior unchanged. */
+	inputController?: SessionInputController;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
@@ -407,6 +410,8 @@ function getNextCycleIndex(
 }
 
 export class AgentSession {
+	private readonly _inputController?: SessionInputController;
+	private readonly _controlledInputs = new WeakMap<AgentMessage, SessionInput>();
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -520,6 +525,7 @@ export class AgentSession {
 	private _runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
 
 	constructor(config: AgentSessionConfig) {
+		this._inputController = config.inputController;
 		this.agent = config.agent;
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
@@ -560,6 +566,17 @@ export class AgentSession {
 			includeAllExtensionTools: true,
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
+		this._inputController?.bind({
+			busy: () => !this.isIdle || this._promptPreflightCount > 0,
+			transcript: () => this.messages,
+			run: (inputs, valid) => this._runControlledInputs(inputs, valid),
+			inject: (inputs) => this._injectControlledInputs(inputs),
+			append: (input) => {
+				const message: CustomMessage = { ...input.message, role: "custom", timestamp: Date.now() };
+				this._appendCustomMessage(message);
+				this._inputController?.delivered(input, message);
+			},
+		});
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -1161,6 +1178,7 @@ export class AgentSession {
 			}
 			return;
 		}
+		if (this._inputController) await this._inputController.drain("settled");
 		this._resolveIdleWaitIfIdle();
 	}
 
@@ -1234,6 +1252,11 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			const controlledInput = this._controlledInputs.get(event.message);
+			if (controlledInput && entryId) {
+				this._controlledInputs.delete(event.message);
+				this._inputController?.delivered(controlledInput, event.message);
+			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
@@ -1263,6 +1286,7 @@ export class AgentSession {
 		// handlers queued.
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
+			if (this._inputController) await this._inputController.drain("turn_end");
 		}
 	};
 
@@ -1955,12 +1979,22 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		controlled?: { inputs: readonly SessionInput[]; triggers: BeforeAgentStartTrigger[]; valid: () => boolean },
+	): Promise<boolean> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, controlled);
+			if (controlled && !controlled.valid()) {
+				this._isAgentRunActive = false;
+				this._runSystemPromptOptions = undefined;
+				this._resolveIdleWaitIfIdle();
+				return false;
+			}
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -2000,6 +2034,7 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 			await this._emitAgentSettled();
 		}
+		return true;
 	}
 
 	/**
@@ -2008,7 +2043,10 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(
+		trigger: BeforeAgentStartTrigger,
+		controlled?: { inputs: readonly SessionInput[]; triggers: BeforeAgentStartTrigger[] },
+	): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2027,19 +2065,19 @@ export class AgentSession {
 		if (!handlerEditedTools) result.systemPromptOptions.selectedTools = this.getActiveToolNames();
 
 		const messages: AgentMessage[] = [];
-		if (trigger.messageType === "custom") {
-			messages.push(trigger.message);
-		} else {
-			// Normalize images after before_agent_start so extension-driven model selection
-			// determines the resize profile used for the request and history.
-			const normalized = await this._normalizePromptImages(trigger.images);
-			const text =
-				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
-				role: "user",
-				content: [{ type: "text", text }, ...normalized.images],
-				timestamp: Date.now(),
-			});
+		for (const [index, item] of (controlled?.triggers ?? [trigger]).entries()) {
+			let message: AgentMessage;
+			if (item.messageType === "custom") {
+				message = item.message;
+			} else {
+				// Normalize images after before_agent_start so extension-driven model selection
+				// determines the resize profile used for the request and history.
+				const normalized = await this._normalizePromptImages(item.images);
+				const text = normalized.hints.length > 0 ? `${item.prompt}\n\n${normalized.hints.join("\n")}` : item.prompt;
+				message = { role: "user", content: [{ type: "text", text }, ...normalized.images], timestamp: Date.now() };
+			}
+			messages.push(message);
+			if (controlled) this._controlledInputs.set(message, controlled.inputs[index]);
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		messages.push(...this._pendingNextTurnMessages);
@@ -2059,6 +2097,69 @@ export class AgentSession {
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
 		return messages;
+	}
+
+	private async _runControlledInputs(inputs: readonly SessionInput[], valid: () => boolean): Promise<boolean> {
+		const triggers: BeforeAgentStartTrigger[] = [];
+		const runnable: SessionInput[] = [];
+		this._promptPreflightCount++;
+		try {
+			for (const input of inputs) {
+				const trigger =
+					input.type === "user"
+						? await this._preparePrompt(input.text, {
+								images: input.images,
+								source: input.source,
+								expandPromptTemplates: input.expandPromptTemplates,
+							})
+						: {
+								messageType: "custom" as const,
+								message: { ...input.message, role: "custom" as const, timestamp: Date.now() },
+							};
+				if (trigger) {
+					triggers.push(trigger);
+					runnable.push(input);
+				}
+			}
+		} finally {
+			this._promptPreflightCount--;
+		}
+		if (!valid()) return false;
+		if (triggers.length === 0) return true;
+		return this._startRun(triggers[triggers.length - 1], () => this._inputController?.started(runnable), {
+			inputs: runnable,
+			triggers,
+			valid,
+		});
+	}
+
+	private async _injectControlledInputs(inputs: readonly SessionInput[]): Promise<void> {
+		for (const input of inputs) {
+			let message: AgentMessage;
+			if (input.type === "custom") {
+				message = { ...input.message, role: "custom", timestamp: Date.now() };
+			} else {
+				const processed = await this._runInputHandlers(
+					input.text,
+					input.images,
+					input.source ?? "interactive",
+					"steer",
+				);
+				if (!processed) continue;
+				const text =
+					input.expandPromptTemplates === false
+						? processed.text
+						: expandPromptTemplate(this._expandSkillCommand(processed.text), [...this.promptTemplates]);
+				message = {
+					role: "user",
+					content: [{ type: "text", text }, ...(processed.images ?? [])],
+					timestamp: Date.now(),
+				};
+				if (processed.images?.length) this._queuedMessagesWithImages.add(message);
+			}
+			this._controlledInputs.set(message, input);
+			this.agent.steer(message);
+		}
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
@@ -2175,6 +2276,20 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		if (this._inputController) {
+			const ticket = this._inputController.admit({
+				type: "user",
+				text,
+				images: options?.images,
+				source: options?.source,
+				expandPromptTemplates: options?.expandPromptTemplates,
+				behavior: options?.streamingBehavior ?? "prompt",
+			});
+			const disposition = await ticket.accepted;
+			options?.preflightResult?.(disposition);
+			if (disposition === "started") await ticket.completed;
+			return;
+		}
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2380,6 +2495,16 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
+		if (this._inputController) {
+			const disposition = await this._inputController.admit({
+				type: "user",
+				text,
+				images,
+				source: options?.source,
+				behavior: "steer",
+			}).accepted;
+			return disposition === "handled" ? "handled" : "queued";
+		}
 		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
 	}
 
@@ -2396,6 +2521,16 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
+		if (this._inputController) {
+			const disposition = await this._inputController.admit({
+				type: "user",
+				text,
+				images,
+				source: options?.source,
+				behavior: "followUp",
+			}).accepted;
+			return disposition === "handled" ? "handled" : "queued";
+		}
 		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
 	}
 
@@ -2476,6 +2611,16 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		if (this._inputController) {
+			const ticket = this._inputController.admit({
+				type: "custom",
+				message,
+				triggerTurn: options?.triggerTurn,
+				behavior: options?.deliverAs,
+			});
+			if ((await ticket.accepted) === "started") await ticket.completed;
+			return;
+		}
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -2613,7 +2758,8 @@ export class AgentSession {
 	/**
 	 * Abort current operation and wait for agent to become idle.
 	 */
-	async abort(): Promise<void> {
+	async abort(options?: { reason: "user-stop" | "restart" | "abort" }): Promise<void> {
+		this._inputController?.suspend(options?.reason ?? "abort");
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
@@ -2626,10 +2772,8 @@ export class AgentSession {
 	}
 
 	async waitForIdle(): Promise<void> {
-		if (this.isIdle) {
-			return;
-		}
-		await this._getIdleWaitPromise();
+		if (!this.isIdle) await this._getIdleWaitPromise();
+		if (this._inputController) await this._inputController.waitForIdle();
 	}
 
 	// =========================================================================

@@ -1,0 +1,1 @@
+- Added an optional host input controller for agent sessions.
