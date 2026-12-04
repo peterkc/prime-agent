@@ -127,10 +127,11 @@ interface DaemonRestartRestoreOptions {
 	/** Poll delay between restore attempts. */
 	retryMs: number;
 	/**
-	 * Update recovery outranks plain shutdown. Its hard cap starts at the update close
-	 * (startedAt) and closes even a stalled attach or snapshot, reporting lastError.
+	 * Update recovery outranks plain shutdown. The caller's 10-min timer starts at the
+	 * update close and closes even a stalled attach or snapshot; the loop reports its
+	 * last error into this object for that close.
 	 */
-	updateRestart?: { startedAt: number; lastError?: unknown };
+	updateRestart?: { lastError?: unknown };
 }
 
 /**
@@ -2345,13 +2346,13 @@ export class DaemonAgentConnection implements AgentConnection {
 			status: "reconnecting",
 			error: "The Prime Agent daemon is restarting for an update.",
 		});
-		const updateRestart: NonNullable<DaemonRestartRestoreOptions["updateRestart"]> = { startedAt: Date.now() };
+		const updateRestart: NonNullable<DaemonRestartRestoreOptions["updateRestart"]> = {};
 		let timer: ReturnType<typeof setTimeout>;
 		// A found session may stall in attach or snapshot, not just in the discovery loop.
 		const hardTimeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(
 				() => reject(updateRestart.lastError ?? new Error("the restored session did not become available")),
-				updateRestart.startedAt + DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS - Date.now(),
+				DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS,
 			);
 		});
 		const restore = reconnectDaemonTransportAfterUpdate(this.client).then(() =>
