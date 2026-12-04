@@ -1463,13 +1463,6 @@ describe("DaemonAgentConnection", () => {
 				lease = await acquireDaemonUpdateRestartCoordinator({ requestId, socketPath, statusPath });
 				const manifest = getDaemonUpdateRestartManifestPath(socketPath);
 				mkdirSync(dirname(manifest), { recursive: true });
-				writeFileSync(
-					manifest,
-					JSON.stringify({
-						formatVersion: 1,
-						sessions: [{ sessionFile: "/tmp/other.jsonl" }, { sessionFile: "/tmp/session-current.jsonl" }],
-					}),
-				);
 				const writer = new DaemonUpdateRestartStatusWriter(
 					statusPath,
 					state === "different request" ? "other" : requestId,
@@ -1487,6 +1480,15 @@ describe("DaemonAgentConnection", () => {
 					supervisorGeneration: state === "different successor" ? "old" : "new",
 				};
 				await observeUpdateRestart(client, async (events) => {
+					// The first queue lookup runs before the manifest is available.
+					await vi.advanceTimersByTimeAsync(0);
+					writeFileSync(
+						manifest,
+						JSON.stringify({
+							formatVersion: 1,
+							sessions: [{ sessionFile: "/tmp/other.jsonl" }, { sessionFile: "/tmp/session-current.jsonl" }],
+						}),
+					);
 					await vi.advanceTimersByTimeAsync(90_000);
 					writer.update({
 						counts: { total: 2, restored: 1, resumed: 0, failed: state === "already processed" ? 1 : 0 },

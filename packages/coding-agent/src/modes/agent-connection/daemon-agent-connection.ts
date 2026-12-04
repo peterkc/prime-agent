@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
-import { readQueuedSessionProgress } from "../../cli/daemon-update-restart.js";
+import { COORDINATOR_STATUS_HEARTBEAT_MS, readQueuedSessionProgress } from "../../cli/daemon-update-restart.js";
 import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
 import type { AgentSessionEvent } from "../../core/agent-session.js";
@@ -2491,7 +2491,8 @@ export class DaemonAgentConnection implements AgentConnection {
 		const update = options.updateRestart;
 		const baseDeadline = Date.now() + options.timeoutMs;
 		let deadline = baseDeadline;
-		let queuedProgress: ReturnType<typeof readQueuedSessionProgress> | null = null;
+		let queuedProgress: ReturnType<typeof readQueuedSessionProgress>;
+		let nextQueueRead = 0;
 		let lastError: unknown;
 		let reopenFailures = 0;
 		while (!this.disposed && !this.terminalCloseEmitted && Date.now() < deadline) {
@@ -2534,9 +2535,9 @@ export class DaemonAgentConnection implements AgentConnection {
 					let progressAt: number | undefined;
 					if (restored?.workerState === "starting" || restored?.workerState === "recovering") {
 						progressAt = Date.now();
-					} else if (!restored && sessionFile && hello?.supervisorGeneration) {
-						if (queuedProgress === null)
-							queuedProgress = readQueuedSessionProgress(hello.socketPath, sessionFile);
+					} else if (!restored && sessionFile && hello?.supervisorGeneration && Date.now() >= nextQueueRead) {
+						nextQueueRead = Date.now() + COORDINATOR_STATUS_HEARTBEAT_MS;
+						queuedProgress ??= readQueuedSessionProgress(hello.socketPath, sessionFile);
 						progressAt = queuedProgress?.(hello.supervisorGeneration);
 					}
 					if (progressAt !== undefined) deadline = Math.max(deadline, progressAt + options.timeoutMs);

@@ -1221,8 +1221,7 @@ async function restoreDaemonUpdateRestart(
 	const failures: DaemonUpdateRestartFailure[] = [];
 	try {
 		await client.connect(10000);
-		// readQueuedSessionProgress relies on serial manifest order and counts.total published before
-		// "restoring". With an unreachable predecessor, total starts at zero and cannot extend the wait yet.
+		// readQueuedSessionProgress relies on serial manifest order and counts.total published at "restoring".
 		for (const session of manifest.sessions) {
 			try {
 				const result = await restoreDaemonUpdateRestartSession(
@@ -1457,9 +1456,14 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 		} finally {
 			successorClient.close();
 		}
-		statusWriter.update({ phase: "restoring", successor });
+		let counts: DaemonUpdateRestartCounts = {
+			total: manifest?.sessions.length ?? 0,
+			restored: 0,
+			resumed: 0,
+			failed: 0,
+		};
+		statusWriter.update({ phase: "restoring", successor, counts });
 
-		let counts: DaemonUpdateRestartCounts = { total: 0, restored: 0, resumed: 0, failed: 0 };
 		let failures: DaemonUpdateRestartFailure[] = [];
 		if (manifest) {
 			const restoreResult = await restoreDaemonUpdateRestart(

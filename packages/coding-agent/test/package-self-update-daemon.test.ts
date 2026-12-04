@@ -9,6 +9,7 @@ import {
 	type DaemonUpdateRestartStatus,
 	DaemonUpdateRestartStatusWriter,
 	launchDaemonUpdateRestartCoordinator,
+	readDaemonUpdateRestartStatus,
 	waitForActiveDaemonUpdateRestartCoordinator,
 } from "../src/cli/daemon-update-restart.js";
 import {
@@ -787,6 +788,28 @@ describe("self-update daemon restart", () => {
 			).resolves.toMatchObject({ phase: "complete" });
 		} finally {
 			killSpy.mockRestore();
+		}
+	});
+
+	it("publishes the queued total before restoring without a reachable predecessor (pi-g958s.6)", async () => {
+		useFixedOwnerHello();
+		mockState.daemonProbe = { reachable: false };
+		writeFileSync(mockState.preparedManifestPath, JSON.stringify(createAcceptedRecoveryManifest()));
+		const statusPath = join(agentDir, "status.json");
+		let restoring: DaemonUpdateRestartStatus | undefined;
+		const update = DaemonUpdateRestartStatusWriter.prototype.update;
+		const writer = vi.spyOn(DaemonUpdateRestartStatusWriter.prototype, "update").mockImplementation(function (
+			this: DaemonUpdateRestartStatusWriter,
+			next,
+		) {
+			update.call(this, next);
+			if (next.phase === "restoring") restoring = readDaemonUpdateRestartStatus(statusPath);
+		});
+		try {
+			await runDaemonUpdateRestartCoordinator({ agentDir, statusPath, socketPath: mockState.socketPath });
+			expect(restoring?.counts).toEqual({ total: 1, restored: 0, resumed: 0, failed: 0 });
+		} finally {
+			writer.mockRestore();
 		}
 	});
 

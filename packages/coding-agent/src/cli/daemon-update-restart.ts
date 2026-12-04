@@ -113,7 +113,7 @@ const ALL_PHASES: ReadonlySet<DaemonUpdateRestartPhase> = new Set([
 ]);
 const DEFAULT_COORDINATOR_PROGRESS_TIMEOUT_MS = 30 * 60_000;
 const COORDINATOR_LIVENESS_TIMEOUT_MS = 180_000;
-const COORDINATOR_STATUS_HEARTBEAT_MS = 5000;
+export const COORDINATOR_STATUS_HEARTBEAT_MS = 5000;
 const COORDINATOR_REGISTRY_LOCK_STALE_MS = 5000;
 const COORDINATOR_REGISTRY_LOCK_UPDATE_MS = 1000;
 const COORDINATOR_REGISTRY_LOCK_RETRIES = 500;
@@ -417,8 +417,8 @@ function readCoordinatorRecord(path: string): DaemonUpdateRestartCoordinatorReco
 }
 
 /**
- * restoreDaemonUpdateRestart processes one entry at a time in manifest order. The reachable-daemon
- * path publishes counts.total before "restoring"; a zero total gives no queued extension.
+ * restoreDaemonUpdateRestart processes one entry at a time in manifest order and publishes
+ * counts.total when it enters "restoring".
  */
 export function readQueuedSessionProgress(
 	socketPath: string,
@@ -437,10 +437,7 @@ export function readQueuedSessionProgress(
 		);
 		if (index < 0) return undefined;
 		const total = manifest.sessions.length;
-		let nextRead = 0;
 		return (generation) => {
-			if (Date.now() < nextRead) return undefined;
-			nextRead = Date.now() + COORDINATOR_STATUS_HEARTBEAT_MS;
 			try {
 				const status = readDaemonUpdateRestartStatus(record.statusPath);
 				if (
