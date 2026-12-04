@@ -22,6 +22,7 @@ export type SessionInput =
 	  };
 
 export interface InputTicket {
+	/** A direct prompt is started only once preparation succeeds. */
 	readonly accepted: Promise<PromptDisposition>;
 	readonly delivered: Promise<void>;
 	readonly completed: Promise<void>;
@@ -36,13 +37,18 @@ export interface SessionInputPort {
 	readonly append: (input: Extract<SessionInput, { type: "custom" }>) => void;
 }
 
+/** Pi queue readers (pendingMessageCount, getSteeringMessages, getFollowUpMessages,
+ * clearQueue and extension hasPendingMessages) do not see host-held input. */
 export interface SessionInputController {
 	bind(port: SessionInputPort): void;
 	admit(input: SessionInput): InputTicket;
 	drain(point: "turn_end" | "settled"): Promise<void>;
+	/** Report an input consumed by an input handler, or rejected during validation. Neither is delivered. */
+	notDelivered(input: SessionInput, result: { handled: true } | { error: unknown }): void;
 	started(inputs: readonly SessionInput[]): void;
 	/** Called after append. Delivery is durable only for a session opened from a backend-written file. */
 	delivered(input: SessionInput, message: AgentMessage): void;
-	suspend(reason: "user-stop" | "restart" | "abort"): void;
+	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void;
+	/** Join host work outside its own pump; a command cannot join the pump awaiting that command. */
 	waitForIdle(): Promise<void>;
 }

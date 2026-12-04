@@ -1,4 +1,5 @@
 /** Host policy fixture for the input-controller frozen seeds. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { PromptDisposition } from "../../src/core/agent-session.ts";
 import type {
@@ -99,6 +100,7 @@ export class TestInputController implements SessionInputController {
 	goal: "active" | "paused" | "cleared" = "active";
 	pumping?: Promise<void>;
 	private injected: HostAction[] = [];
+	private readonly inCommand = new AsyncLocalStorage<boolean>();
 
 	bind(port: SessionInputPort): void {
 		this.port = port;
@@ -169,7 +171,7 @@ export class TestInputController implements SessionInputController {
 		this.byInput.set(input, action);
 		const started =
 			!this.port?.busy() && !this.pumping && !this.pauseCount && !this.suspension && input.behavior === "prompt";
-		accepted.settle(started ? "started" : "queued");
+		if (!started) accepted.settle("queued");
 		this.schedule();
 		return action;
 	}
@@ -203,6 +205,7 @@ export class TestInputController implements SessionInputController {
 	private cancel(action: HostAction): void {
 		transition(action, "cancelled");
 		const error = new Error("cleared before delivery");
+		action.accepted.settle("handled", error);
 		action.delivered.settle(undefined, error);
 		action.completed.settle(undefined, error);
 	}
@@ -212,7 +215,12 @@ export class TestInputController implements SessionInputController {
 	restore(rows: ReturnType<TestInputController["snapshot"]>): void {
 		for (const row of rows) this.enqueue(row.input, row);
 	}
-	suspend(reason: "user-stop" | "restart" | "abort"): void {
+	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void {
+		if (reason === "dispose") {
+			this.suspension = "restart";
+			for (const action of this.pending()) this.cancel(action);
+			return;
+		}
 		if (reason !== "abort") this.suspension = reason;
 		if (reason === "user-stop") this.goal = "paused";
 	}
@@ -226,8 +234,18 @@ export class TestInputController implements SessionInputController {
 			if (action) {
 				transition(action, "committing");
 				transition(action, "running");
+				action.accepted.settle("started");
 			}
 		}
+	}
+	notDelivered(input: SessionInput, result: { handled: true } | { error: unknown }): void {
+		const action = this.byInput.get(input);
+		if (!action || action.state === "cancelled") return;
+		const error = "error" in result ? result.error : undefined;
+		transition(action, error ? "failed" : "cancelled");
+		action.accepted.settle("handled", error);
+		action.delivered.settle(undefined, error ?? new Error("input handled before delivery"));
+		action.completed.settle(undefined, error);
 	}
 	delivered(input: SessionInput, message: AgentMessage): void {
 		const action = this.byInput.get(input);
@@ -238,6 +256,7 @@ export class TestInputController implements SessionInputController {
 	}
 	async drain(point: "turn_end" | "settled"): Promise<void> {
 		this.drains.push(point);
+		if (point === "settled") this.schedule();
 		if (point !== "turn_end" || this.suspension || this.pauseCount) return;
 		const steering = this.pending().filter(
 			(action) => action.state === "queued" && action.input.behavior === "steer",
@@ -251,7 +270,7 @@ export class TestInputController implements SessionInputController {
 		if (batch.length) await this.requiredPort().inject(batch.map((action) => action.input));
 	}
 	async waitForIdle(): Promise<void> {
-		await this.pumping;
+		if (!this.inCommand.getStore()) await this.pumping;
 	}
 	private requiredPort(): SessionInputPort {
 		if (!this.port) throw new Error("input-controller hook was bypassed: no bound port");
@@ -298,7 +317,7 @@ export class TestInputController implements SessionInputController {
 						},
 					});
 					action.delivered.settle(undefined);
-					await action.command?.();
+					await this.inCommand.run(true, () => action.command?.());
 				} else {
 					const committed = await this.requiredPort().run(
 						batch.map((action) => action.input),
@@ -315,7 +334,8 @@ export class TestInputController implements SessionInputController {
 				}
 			} catch (error) {
 				for (const action of [...batch, ...this.injected]) {
-					if (action.state !== "cancelled") transition(action, "failed");
+					if (action.state !== "cancelled" && action.state !== "failed") transition(action, "failed");
+					action.accepted.settle("handled", error);
 					action.delivered.settle(undefined, error);
 					action.completed.settle(undefined, error);
 				}

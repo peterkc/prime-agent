@@ -1,8 +1,9 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall, getSystemMessageText } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, InputEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 import { deferred, inputText, type Lifecycle, TestInputController, transition, user } from "./input-controller-host.ts";
 
@@ -531,7 +532,7 @@ describe("AgentSession queue characterization", () => {
 	});
 });
 
-describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
+describe("host-controlled session input", () => {
 	const harnesses: Harness[] = [];
 	afterEach(() => {
 		for (const harness of harnesses.splice(0)) harness.cleanup();
@@ -677,7 +678,8 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 			host.enqueue(user("second", "steer"), { key: "same-steer" });
 			const machine = host.enqueue(user("agentmsg_clear", "steer"), { machine: "clear" });
 			host.enqueue(user("agentmsg_follow"), { machine: "follow" });
-			host.enqueue(user("agentmsg_spoof"));
+			await expect(harness.session.followUp("agentmsg_spoof")).resolves.toBe("queued");
+			expect(harness.session.agent.hasQueuedMessages()).toBe(false);
 			expect(host.pending().filter((action) => action.key === "same-steer")).toHaveLength(2);
 			expect(host.removeKey("hb:one")).toBe(true);
 			expect(host.removeKey("hb:one")).toBe(false);
@@ -688,6 +690,8 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 			expect(host.pending().filter((action) => action.input.behavior === "steer")).toEqual([]);
 			expect(host.removeKey("hb:two")).toBe(true);
 			expect(host.clearMachine((text) => text === "agentmsg_spoof")).toEqual([]);
+			expect(host.pending().map((action) => inputText(action.input))).toEqual(["keep me", "agentmsg_spoof"]);
+			expect(getUserTexts(harness)).toEqual(["start"]);
 			harness.appendResponses([fauxAssistantMessage("kept"), fauxAssistantMessage("spoof")]);
 		} finally {
 			release.resolve();
@@ -895,25 +899,67 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 
 	it("lifecycle: guards legal transitions and rejects post-dispatch rollback without non-delivery proof", async () => {
 		const { host, harness } = await fixture();
-		host.pause();
+		const pause = host.pause();
 		const action = host.enqueue(user("hello"));
 		transition(action, "selected");
 		transition(action, "preparing");
 		transition(action, "committing");
 		expect(() => transition(action, "queued")).toThrow("transcript proof");
-		action.primary = { role: "user", content: "hello", timestamp: Date.now() };
-		harness.sessionManager.appendMessage(action.primary);
-		harness.session.refreshContext();
-		expect(() => transition(action, "queued", { settled: true, transcript: harness.session.messages })).toThrow(
+		const port = host.port;
+		if (!port) throw new Error("missing input port");
+		await expect(port.run([action.input], () => false)).resolves.toBe(false);
+		expect(port.transcript()).toEqual([]);
+		transition(action, "queued", { settled: true, transcript: port.transcript() });
+		expect(action.state).toBe("queued");
+
+		harness.setResponses([fauxAssistantMessage("done")]);
+		pause.release();
+		await harness.session.waitForIdle();
+		expect(getUserTexts(harness)).toEqual(["hello"]);
+		expect(port.transcript()).toContain(action.primary);
+		// A host still in committing must not replay the primary the session actually appended.
+		const committing = { ...action, state: "committing" as const };
+		expect(() => transition(committing, "queued", { settled: true, transcript: port.transcript() })).toThrow(
 			"durable",
 		);
-		transition(action, "queued", { settled: true, transcript: [] });
-		expect(action.state).toBe("queued");
 	});
 
 	it("lifecycle: enforces the complete legal-transition table", async () => {
-		const { host } = await fixture();
-		host.pause();
+		const { host, harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						if (event.messageType === "user" && event.prompt === "removed") host.removeKey("remove");
+					});
+				},
+			],
+		});
+		const pause = host.pause();
+		const active = host.enqueue(user("start"));
+		const cancelled = host.enqueue(user("removed"), { key: "remove" });
+		const providerStates: Lifecycle[] = [];
+		harness.setResponses([
+			() => {
+				providerStates.push(active.state);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		pause.release();
+		await harness.session.waitForIdle();
+		expect(providerStates).toEqual(["running"]);
+		expect(active.state).toBe("completed");
+		expect(cancelled.state).toBe("cancelled");
+		await expect(cancelled.ticket.completed).rejects.toThrow("cleared before delivery");
+		expect(getUserTexts(harness)).toEqual(["start"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+
+		const unauthenticated = await fixture({ withConfiguredAuth: false });
+		const rejected = unauthenticated.host.enqueue(user("rejected"));
+		await expect(rejected.ticket.completed).rejects.toThrow("No API key found");
+		expect(rejected.state).toBe("failed");
+		expect(unauthenticated.harness.eventsOfType("agent_start")).toHaveLength(0);
+		expect(getUserTexts(unauthenticated.harness)).toEqual([]);
+
 		const legal = {
 			queued: ["selected", "failed", "cancelled"],
 			selected: ["queued", "preparing", "running", "failed", "cancelled"],
@@ -927,8 +973,7 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 		const states = Object.keys(legal) as Lifecycle[];
 		for (const from of states)
 			for (const to of states) {
-				const action = host.enqueue(user(`${from}-${to}`));
-				action.state = from;
+				const action = { ...active, state: from };
 				const change = () => transition(action, to, { settled: true, transcript: [] });
 				if ((legal[from] as string[]).includes(to)) expect(change).not.toThrow();
 				else expect(change).toThrow("Illegal");
@@ -939,10 +984,16 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 		const { host, harness } = await fixture();
 		const pause = host.pause();
 		harness.setResponses([fauxAssistantMessage("done")]);
-		const action = host.enqueue(user("hello"));
+		const delivered = vi.spyOn(host, "delivered");
+		const preflightResult = vi.fn();
+		await harness.session.prompt("hello", { preflightResult });
+		const [action] = host.actions;
 		expect(action.accepted.settle("handled")).toBe(false);
 		pause.release();
 		await harness.session.waitForIdle();
+		expect(preflightResult.mock.calls).toEqual([["queued"]]);
+		expect(delivered.mock.calls).toEqual([[action.input, action.primary]]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
 		expect(action.delivered.settle(undefined, new Error("late"))).toBe(false);
 		expect(action.completed.settle(undefined, new Error("late"))).toBe(false);
 		await expect(action.ticket.accepted).resolves.toBe("queued");
@@ -1008,6 +1059,394 @@ describe("input-controller spike frozen seeds (pi-n5ryg.4.11)", () => {
 			}
 		},
 	);
+
+	it("keeps queued steering with the host until the aborted run settles", async () => {
+		const { host, harness, running, release } = await waiting();
+		const heldAtAbort: string[][] = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "agent_settled" && event.aborted) {
+				heldAtAbort.push(host.pending().map((action) => inputText(action.input)));
+			}
+		});
+		try {
+			await harness.session.steer("next run");
+			const stopping = harness.session.abort({ reason: "abort" });
+			release.resolve();
+			await Promise.all([running, stopping]);
+		} finally {
+			release.resolve();
+		}
+		await host.waitForIdle();
+		expect(heldAtAbort).toEqual([["next run"]]);
+		expect(getUserTexts(harness)).toEqual(["start", "next run"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(2);
+	});
+
+	function runtimeResult(harness: Harness) {
+		return {
+			session: harness.session,
+			extensionsResult: harness.session.resourceLoader.getExtensions(),
+			diagnostics: [],
+			services: {
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				modelRuntime: harness.session.modelRuntime,
+				settingsManager: harness.settingsManager,
+				resourceLoader: harness.session.resourceLoader,
+				diagnostics: [],
+			},
+		};
+	}
+
+	it.each(["newSession", "dispose"] as const)(
+		"%s cancels pending input without running it on the outgoing session",
+		async (operation) => {
+			const { host, harness, running, release } = await waiting();
+			const runtime = new AgentSessionRuntime(
+				harness.session,
+				runtimeResult(harness).services,
+				async ({ sessionManager }) => runtimeResult((await fixture({ sessionManager })).harness),
+			);
+			const reasons: string[] = [];
+			const suspend = host.suspend.bind(host);
+			host.suspend = (reason) => {
+				reasons.push(reason);
+				suspend(reason);
+				release.resolve();
+			};
+			try {
+				await harness.session.followUp("outgoing only");
+				const [queued] = host.pending();
+				await runtime[operation]();
+				await running;
+				expect(reasons).toEqual(["restart", "dispose"]);
+				expect(getUserTexts(harness)).toEqual(["start"]);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+				await expect(queued.ticket.delivered).rejects.toThrow();
+				await expect(queued.ticket.completed).rejects.toThrow();
+			} finally {
+				release.resolve();
+			}
+		},
+	);
+
+	it("lets a host command wait for idle without joining its own queue", async () => {
+		const { host, harness, running, release } = await waiting();
+		const completed = deferred();
+		host.commands.set("/idle", async () => {
+			await harness.session.waitForIdle();
+			completed.resolve();
+		});
+		try {
+			await harness.session.prompt("/idle", { streamingBehavior: "followUp" });
+		} finally {
+			release.resolve();
+		}
+		await Promise.all([running, completed.promise]);
+		expect(harness.session.messages.filter((message) => message.role === "custom").map(getMessageText)).toEqual([
+			"/idle",
+		]);
+		expect(getUserTexts(harness)).toEqual(["start"]);
+	});
+
+	it("lets an awaited agent_settled listener wait for idle", async () => {
+		let returned = false;
+		const { harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", async () => {
+						await harness.session.waitForIdle();
+						returned = true;
+					});
+				},
+			],
+		});
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await harness.session.prompt("run");
+		expect(returned).toBe(true);
+		expect(getAssistantTexts(harness)).toEqual(["done"]);
+	});
+
+	it.each(["started", "delivered", "settled"] as const)(
+		"reports a throwing %s callback without failing the run or stranding an idle waiter",
+		async (callback) => {
+			const preparing = deferred();
+			const release = deferred();
+			const { host, harness } = await fixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("before_agent_start", async () => {
+							preparing.resolve();
+							await release.promise;
+						});
+					},
+				],
+			});
+			const failure = new Error(`${callback} callback failed`);
+			const reported: string[] = [];
+			harness.session.extensionRunner.onError((error) => reported.push(error.error));
+			if (callback === "started") {
+				const started = host.started.bind(host);
+				host.started = (...args) => {
+					started(...args);
+					throw failure;
+				};
+			} else if (callback === "delivered") {
+				const delivered = host.delivered.bind(host);
+				host.delivered = (...args) => {
+					delivered(...args);
+					throw failure;
+				};
+			} else {
+				const drain = host.drain.bind(host);
+				host.drain = async (point) => {
+					await drain(point);
+					if (point === "settled") throw failure;
+				};
+			}
+			harness.setResponses([fauxAssistantMessage("done")]);
+			const running = harness.session.prompt("run");
+			await preparing.promise;
+			const idle = harness.session.waitForIdle();
+			release.resolve();
+			await Promise.all([running, idle]);
+			expect(reported).toContainEqual(expect.stringContaining(failure.message));
+			expect(harness.session.isIdle).toBe(true);
+			expect(getUserTexts(harness)).toEqual(["run"]);
+			expect(getAssistantTexts(harness)).toEqual(["done"]);
+		},
+	);
+
+	it("defers a port append until the pending tool result is in the transcript", async () => {
+		const { harness, host, running, release } = await waiting();
+		try {
+			if (!host.port) throw new Error("missing input port");
+			host.port.append({ type: "custom", message: { customType: "notice", content: "later", display: false } });
+			expect(harness.sessionManager.getBranch().filter((entry) => entry.type === "custom_message")).toEqual([]);
+			expect(harness.session.messages.filter((message) => message.role === "custom")).toEqual([]);
+		} finally {
+			release.resolve();
+			await running;
+		}
+		expect(
+			harness.session.messages.flatMap((message) => {
+				if (message.role === "toolResult") return [message.toolName];
+				if (message.role === "custom") return [message.customType];
+				return [];
+			}),
+		).toEqual(["wait", "notice"]);
+	});
+
+	it("restores tool declarations and flushes held messages when the prepared anchor is removed", async () => {
+		const entered = deferred();
+		const release = deferred();
+		const { harness, host } = await fixture({
+			initialActiveToolNames: ["read"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "mask_read",
+						label: "Mask read",
+						description: "Hide the read declaration",
+						parameters: Type.Object({}),
+						defaultActive: false,
+						prepareLoadout: () => ({ hiddenDeclarations: ["read"] }),
+						execute: async () => ({ content: [], details: {} }),
+					});
+					pi.on("before_agent_start", async (event) => {
+						if (event.messageType !== "user" || event.prompt !== "stale") return;
+						event.systemPromptOptions.selectedTools.push("mask_read");
+						entered.resolve();
+						await release.promise;
+					});
+				},
+			],
+		});
+		const { session } = harness;
+		harness.setResponses([fauxAssistantMessage("seeded")]);
+		await session.prompt("seed");
+		await host.waitForIdle();
+		host.enqueue(user("stale"), { key: "anchor" });
+		await entered.promise;
+		try {
+			session.recordBashResult("pwd", { output: "/tmp", exitCode: 0, cancelled: false, truncated: false });
+			if (!host.port) throw new Error("missing input port");
+			host.port.append({ type: "custom", message: { customType: "held", content: "note", display: false } });
+			host.removeKey("anchor");
+		} finally {
+			release.resolve();
+			await host.waitForIdle();
+		}
+		expect(getUserTexts(harness)).toEqual(["seed"]);
+		expect(session.messages.slice(-2)).toMatchObject([
+			{ role: "bashExecution", command: "pwd" },
+			{ role: "custom", customType: "held" },
+		]);
+		expect(session.getActiveToolNames()).toEqual(["read"]);
+		// A new session prompt would reapply the loadout, hiding a stale projection from this check.
+		if (!session.agent.transformContext) throw new Error("missing request projection");
+		const projected = await session.agent.transformContext(session.messages);
+		expect(getCurrentTools(await session.agent.convertToLlm(projected)).map((tool) => tool.name)).toEqual(["read"]);
+	});
+
+	it.each(["compaction", "branch summary"] as const)(
+		"runs queued input on the new context after %s",
+		async (operation) => {
+			const { harness, host } = await fixture({
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
+							host.enqueue(user("queued"));
+							return { compaction: { summary: "saved history", firstKeptEntryId, tokensBefore } };
+						});
+						pi.on("session_before_tree", () => {
+							host.enqueue(user("queued"));
+							return { summary: { summary: "saved history" } };
+						});
+					},
+				],
+			});
+			const target = harness.sessionManager.appendMessage({
+				role: "user",
+				content: "older input",
+				timestamp: Date.now(),
+			});
+			harness.sessionManager.appendMessage(fauxAssistantMessage("older answer"));
+			harness.sessionManager.appendMessage({ role: "user", content: "recent input", timestamp: Date.now() });
+			harness.session.refreshContext();
+			let request: string[] = [];
+			harness.setResponses([
+				(context) => {
+					request = context.messages.map(getMessageText);
+					return fauxAssistantMessage("answered queued input");
+				},
+			]);
+			if (operation === "compaction") await harness.session.compact();
+			else await harness.session.navigateTree(target, { summarize: true });
+			await host.waitForIdle();
+			expect(request).toContainEqual(expect.stringContaining("saved history"));
+			expect(request.at(-1)).toBe("queued");
+			expect(getAssistantTexts(harness).at(-1)).toBe("answered queued input");
+		},
+	);
+
+	it("dispatches extension commands before host admission and rejects them as queued input", async () => {
+		const commands: string[] = [];
+		const { host, harness, running, release } = await waiting({
+			extensionFactories: [
+				(pi) => {
+					pi.registerCommand("inspect", {
+						description: "Inspect",
+						handler: async (args) => {
+							commands.push(args);
+						},
+					});
+				},
+			],
+		});
+		const preflightResult = vi.fn();
+		try {
+			await harness.session.prompt("/inspect now", { preflightResult });
+			expect(commands).toEqual(["now"]);
+			expect(preflightResult).toHaveBeenCalledWith("handled");
+			await expect(harness.session.steer("/inspect")).rejects.toThrow("cannot be queued");
+			await expect(harness.session.followUp("/inspect")).rejects.toThrow("cannot be queued");
+			await expect(host.port!.inject([user("/inspect", "steer")])).rejects.toThrow("cannot be queued");
+			expect(host.admissions.map(inputText)).toEqual(["start"]);
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it("requires streamingBehavior for a prompt submitted during a controlled run", async () => {
+		const { harness, host, running, release } = await waiting();
+		try {
+			await expect(harness.session.prompt("extra")).rejects.toThrow("Specify streamingBehavior");
+			expect(host.admissions.map(inputText)).toEqual(["start"]);
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it("rejects prompt admission during manual compaction", async () => {
+		const { harness, host } = await fixture({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async () => {
+						await expect(harness.session.prompt("extra")).rejects.toThrow("compaction is in progress");
+						return { cancel: true };
+					});
+				},
+			],
+		});
+		harness.sessionManager.appendMessage({ role: "user", content: "older", timestamp: Date.now() });
+		harness.sessionManager.appendMessage(fauxAssistantMessage("answer"));
+		harness.sessionManager.appendMessage({ role: "user", content: "recent", timestamp: Date.now() });
+		harness.session.refreshContext();
+		await expect(harness.session.compact()).rejects.toThrow("cancelled");
+		expect(host.admissions).toEqual([]);
+	});
+
+	it("reports consumed prompts, steers and follow-ups as handled without a settled event", async () => {
+		const seen: string[] = [];
+		const { harness, host } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", ({ text }) => {
+						seen.push(text);
+						return { action: "handled" };
+					});
+				},
+			],
+		});
+		const preflightResult = vi.fn();
+		await harness.session.prompt("consume prompt", { preflightResult });
+		expect(preflightResult.mock.calls).toEqual([["handled"]]);
+		const pause = host.pause();
+		expect(await harness.session.steer("consume steer")).toBe("handled");
+		expect(await harness.session.followUp("consume follow-up")).toBe("handled");
+		pause.release();
+		await harness.session.waitForIdle();
+		expect(seen).toEqual(host.admissions.map(inputText));
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(0);
+		expect(harness.session.messages).toEqual([]);
+		for (const action of host.actions) await expect(action.ticket.delivered).rejects.toThrow("handled");
+	});
+
+	it("rejects a prompt without authentication before reporting its disposition", async () => {
+		const { harness, host } = await fixture({ withConfiguredAuth: false });
+		const preflightResult = vi.fn();
+		await expect(harness.session.prompt("no credentials", { preflightResult })).rejects.toThrow("No API key found");
+		expect(preflightResult).not.toHaveBeenCalled();
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		await expect(host.actions[0].ticket.delivered).rejects.toThrow("No API key found");
+	});
+
+	it("normalizes missing custom content for append, injection and run", async () => {
+		const { harness, host, running, release } = await waiting();
+		const message = (customType: string) => ({ customType, display: true, content: null as unknown as string });
+		try {
+			await harness.session.sendCustomMessage(message("injected"), { deliverAs: "steer" });
+			await harness.session.sendCustomMessage(message("run"), { deliverAs: "followUp" });
+			host.port!.append({ type: "custom", message: message("appended") });
+			harness.appendResponses([fauxAssistantMessage("done")]);
+		} finally {
+			release.resolve();
+			await running;
+		}
+		await harness.session.waitForIdle();
+		expect(harness.session.messages.filter((m) => m.role === "custom").map((m) => [m.customType, m.content])).toEqual(
+			[
+				["appended", []],
+				["injected", []],
+				["run", []],
+			],
+		);
+	});
 
 	it("integrated trace: public input paths cannot bypass host admission, drains, rejection, and order", async () => {
 		const { host, harness, running, release } = await waiting();
