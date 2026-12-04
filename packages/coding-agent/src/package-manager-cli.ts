@@ -1221,7 +1221,8 @@ async function restoreDaemonUpdateRestart(
 	const failures: DaemonUpdateRestartFailure[] = [];
 	try {
 		await client.connect(10000);
-		// readQueuedSessionProgress relies on serial manifest order and counts.total published at "restoring".
+		// readQueuedSessionProgress relies on this serial manifest order and on the counts.total that
+		// runDaemonUpdateRestartCoordinator publishes at "restoring".
 		for (const session of manifest.sessions) {
 			try {
 				const result = await restoreDaemonUpdateRestartSession(

@@ -417,8 +417,8 @@ function readCoordinatorRecord(path: string): DaemonUpdateRestartCoordinatorReco
 }
 
 /**
- * restoreDaemonUpdateRestart processes one entry at a time in manifest order and publishes
- * counts.total when it enters "restoring".
+ * restoreDaemonUpdateRestart processes one entry at a time in manifest order, and
+ * runDaemonUpdateRestartCoordinator publishes counts.total when it enters "restoring".
  */
 export function readQueuedSessionProgress(
 	socketPath: string,
