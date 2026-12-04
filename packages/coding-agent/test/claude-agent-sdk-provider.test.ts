@@ -4288,33 +4288,84 @@ it.each([
 		expect(m.stopReason).toBe("stop");
 	}
 });
-it("AC-81 consumes a note even when the new family's list has no alternative", async () => {
-	let fail = true;
-	const f = await boundRouteFixture(
-		async function* () {
-			if (fail) {
-				yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
-				yield rejected();
-			} else yield* normalTurn();
-		},
-		{ modelProfiles: { ...modelProfiles, opus: ["two"] } },
-	);
-	seedRecord(f.dir, f.id, "two");
-	const limited = await f.turn();
-	expectRouteCall(f, limited, f.id, "two");
-	expect(limited.errorMessage).toBe("Claude usage limit reached on this profile.");
-	fail = false;
-	const unavailable = await f.turn(f.id, context, "claude-opus");
-	expectRouteCall(f, unavailable, f.id, "two");
-	expect(unavailable.errorMessage).toBe("Claude usage limit reached.");
-	expect(providerStreamFailureDetails(unavailable)?.kind).toBe("rate_limit");
-	expect(f.names()).toEqual(["two"]);
-	const next = await f.turn(f.id, context, "claude-opus");
-	expectRouteCall(f, next, f.id, "two");
-	expect(next.stopReason).toBe("stop");
-	expect(f.names()).toEqual(["two", "two"]);
-	expect(record(f.dir, f.id).profile).toBe("two");
+it("FR-7 replays on the routed profile without a session ID when the list head is cooling", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const f = routeFixture(async function* ({ options }) {
+		if (options.resume) throw Error("No conversation found with session ID fixture");
+		yield finishCheckpoint(fable);
+		yield* normalTurn();
+	});
+	profileExhaustion.mark(f.profiles[1], {
+		until: fallbackNow + hour,
+		reportedReset: fallbackNow + hour,
+		reason: "five_hour",
+	});
+	const routed = { ...model, id: fable };
+	const checkpoint = await f.provider.streamSimple(routed, context).result();
+	expect(checkpoint.stopReason).toBe("stop");
+	const reply = await f.provider
+		.streamSimple(routed, {
+			...context,
+			messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
+		})
+		.result();
+	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
+	expect(f.names()).toEqual(["three", "three", "three"]);
+	expect(reply.stopReason).toBe("stop");
 });
+it.each([
+	["in-list", "two", "claude-opus", undefined],
+	["out-of-list", "one", fable, hour],
+] as const)(
+	"AC-81 consumes a note (%s) even when the new family's list has no alternative",
+	async (_case, from, target, reset) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		let fail = true;
+		const f = await boundRouteFixture(
+			async function* () {
+				if (fail) {
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+					yield rejected();
+				} else yield* normalTurn();
+			},
+			{ modelProfiles: { ...modelProfiles, opus: ["two"] } },
+		);
+		seedRecord(f.dir, f.id, from);
+		const limited = await f.turn();
+		expectRouteCall(f, limited, f.id, from);
+		expect(limited.errorMessage).toBe("Claude usage limit reached on this profile.");
+		if (reset !== undefined) {
+			for (const [profile, delay] of [
+				[f.profiles[1], reset],
+				[f.profiles[2], 2 * reset],
+			] as const) {
+				profileExhaustion.mark(profile, {
+					until: fallbackNow + delay,
+					reportedReset: fallbackNow + delay,
+					reason: "five_hour",
+				});
+			}
+		}
+		fail = false;
+		const unavailable = await f.turn(f.id, context, target);
+		expectRouteCall(f, unavailable, f.id, from);
+		expect(providerStreamFailureDetails(unavailable)?.kind).toBe("rate_limit");
+		expect(providerStreamFailureDetails(unavailable)?.retryAfterMs).toBe(reset);
+		expect(f.names()).toEqual([from]);
+		expect(unavailable.errorMessage).toBe(
+			reset === undefined
+				? "Claude usage limit reached."
+				: `Claude usage limit reached for profiles two, three. Resets at ${new Date(fallbackNow + reset).toISOString()}.`,
+		);
+		const next = await f.turn(f.id, context, target);
+		expectRouteCall(f, next, f.id, "two", from === "one" ? { from, family: "fable" } : undefined);
+		expect(next.stopReason).toBe("stop");
+		expect(f.names()).toEqual([from, "two"]);
+		expect(record(f.dir, f.id).profile).toBe("two");
+	},
+);
 it.each(["unknown", "unknown new", "anonymous", "removed", "known", "anonymous rejected", "known rejected"])(
 	"AC-74 AC-77 AC-81 notification and record: %s",
 	async (mode) => {

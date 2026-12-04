@@ -418,17 +418,18 @@ export class ClaudeSdkProvider {
 			const snapshotErrors = new Set<string>();
 			let movingFrom: ClaudeLimitRejection | undefined;
 			function limitedError(settings: ClaudeSettings) {
-				const reset = Math.min(
-					...(initialList ? candidates : listedProfiles(settings)).flatMap((p) => {
-						const mark = profileExhaustion.live(p, family, Date.now());
-						return mark ? [mark.reportedReset] : [];
-					}),
-				);
-				if (Number.isFinite(reset))
+				const cooling = (initialList ? candidates : listedProfiles(settings)).flatMap((p) => {
+					const mark = profileExhaustion.live(p, family, Date.now());
+					return mark ? [{ name: p.name, reset: mark.reportedReset }] : [];
+				});
+				const reset = Math.min(...cooling.map((p) => p.reset));
+				if (Number.isFinite(reset)) {
+					const names = initialList && !tried.size ? cooling.map((p) => p.name) : [...tried];
 					return new StreamFailureError(
-						`Claude usage limit reached for profiles ${[...tried].join(", ")}. Resets at ${new Date(reset).toISOString()}.`,
+						`Claude usage limit reached for profiles ${names.join(", ")}. Resets at ${new Date(reset).toISOString()}.`,
 						{ kind: "rate_limit", retryAfterMs: reset - Date.now() },
 					);
+				}
 				appendAssistantMessageDiagnostic(msg, {
 					type: "claude_sdk_profile_limited",
 					details: { profiles: [...tried] },
@@ -558,7 +559,10 @@ export class ClaudeSdkProvider {
 											const route = currentRoute(settings);
 											if (route && !route.some((p) => p.name === replayOn?.profile.name))
 												throw settingsChanged();
-											if (route) return selectProfile(settings, record, route);
+											if (route)
+												return record
+													? selectProfile(settings, record, route)
+													: { profile: replayOn.profile };
 										}
 										return selectProfile(settings, record);
 									}

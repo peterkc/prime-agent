@@ -7,7 +7,6 @@ import { ClaudeSdkProvider } from "../../src/core/extensions/builtin/claude-agen
 // Stop immediately before the contested record lock, after the provider has read active.
 const mode = process.argv[4];
 const restart = mode?.startsWith("restart-");
-const rejection = mode === "rejected" || mode === "fable-rejected";
 let locks = 0;
 const lock = lockfile.lock;
 if (!restart)
@@ -46,7 +45,7 @@ const provider = new ClaudeSdkProvider(process.argv[2], ({ options }) => {
 					event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "answer" } },
 				};
 				yield { type: "result", subtype: "success", is_error: false, stop_reason: "end_turn" };
-			} else if (rejection && options.env?.CLAUDE_CONFIG_DIR === (mode === "fable-rejected" ? "/two" : "/one"))
+			} else if (mode === "rejected" && options.env?.CLAUDE_CONFIG_DIR === "/one")
 				yield {
 					type: "rate_limit_event",
 					rate_limit_info: {
