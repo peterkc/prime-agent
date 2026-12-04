@@ -34,7 +34,8 @@ export interface InputTicket {
 export interface SessionInputPort {
 	readonly busy: () => boolean;
 	readonly transcript: () => readonly AgentMessage[];
-	/** Batch triggering inputs first, then held nextTurn notes in admission order. Notes must not start a run. */
+	/** Batch triggering inputs first, then held nextTurn notes in admission order. Return false if valid() fails
+	 * or only nextTurn notes remain: the host keeps them. True means the run finished or no inputs remain. */
 	readonly run: (inputs: readonly SessionInput[], valid: () => boolean) => Promise<boolean>;
 	/** Inject steering input only, not nextTurn or context-only notes. */
 	readonly inject: (inputs: readonly SessionInput[]) => Promise<void>;
@@ -43,11 +44,15 @@ export interface SessionInputPort {
 }
 
 /** Pi queue readers (pendingMessageCount, getSteeringMessages, getFollowUpMessages,
- * clearQueue and extension hasPendingMessages) do not see host-held input. */
+ * clearQueue and extension hasPendingMessages) do not see host-held input.
+ * The host owns its queue's idle state. Session waitForIdle() and abort() wait only for pi. */
 export interface SessionInputController {
 	bind(port: SessionInputPort): void;
 	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run. */
 	admit(input: SessionInput): InputTicket;
+	/** Pi awaits turn_end drain (and any port.inject it calls) inside the agent's turn_end listener.
+	 * Settled drain normally runs inside port.run, or after ordered submission of deferred prompts.
+	 * Do not await session.abort(), session.waitForIdle() or the host's own pump in either callback. */
 	drain(point: "turn_end" | "settled"): Promise<void>;
 	/** Report an input consumed by an input handler, or rejected during validation. Neither is delivered. */
 	notDelivered(input: SessionInput, result: { handled: true } | { error: unknown }): void;
@@ -55,6 +60,4 @@ export interface SessionInputController {
 	/** Called after append. Delivery is durable only for a session opened from a backend-written file. */
 	delivered(input: SessionInput, message: AgentMessage): void;
 	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void;
-	/** The host owns its queue's idle state. Session waitForIdle() and abort() wait only for pi. */
-	waitForIdle(): Promise<void>;
 }

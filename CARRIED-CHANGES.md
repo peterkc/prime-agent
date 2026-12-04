@@ -437,10 +437,10 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts from `next` at `71298115`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (2 added + 2 deleted = 4): Suspend host input before replacing or disposing of an outgoing session.
-  - `packages/coding-agent/src/core/agent-session.ts` (331 added + 51 deleted = 382): Offer model input to the host and report actual outcomes, delivery and session boundaries.
-  - `packages/coding-agent/src/core/input-controller.ts` (60 added + 0 deleted = 60): New fork-only file. Define the controller, session port and ticket.
+  - `packages/coding-agent/src/core/agent-session.ts` (382 added + 60 deleted = 442): Offer model input to the host and report actual outcomes, delivery and session boundaries.
+  - `packages/coding-agent/src/core/input-controller.ts` (63 added + 0 deleted = 63): New fork-only file. Define the controller, session port and ticket.
   - `packages/coding-agent/src/index.ts` (1 added + 0 deleted = 1): Export the controller types.
-  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1295 added + 2 deleted = 1297): Check admission, delivery order, cancellation and idle behavior with a host controller.
+  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1413 added + 2 deleted = 1415): Check admission, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (373 added + 0 deleted = 373): New fork-only test fixture. Exercise host policy with a real session.
   - `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` (36 added + 0 deleted = 36): Check the RPC response for intercepted input.

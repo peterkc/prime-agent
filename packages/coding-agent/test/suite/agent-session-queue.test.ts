@@ -533,6 +533,28 @@ describe("AgentSession queue characterization", () => {
 });
 
 describe("native session scheduling", () => {
+	it("emits only pi's custom message fields in JSON event order", async () => {
+		const harness = await createHarness();
+		try {
+			const note = { display: true, details: {}, content: "note", customType: "fyi", extensionId: "private" };
+			await harness.session.sendCustomMessage(note);
+			for (const type of ["message_start", "message_end"] as const) {
+				const events = harness.eventsOfType(type);
+				expect(events).toHaveLength(1);
+				expect(Object.keys(events[0].message)).toEqual([
+					"role",
+					"customType",
+					"content",
+					"display",
+					"details",
+					"timestamp",
+				]);
+			}
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("keeps a nextTurn note sent after the starting batch was prepared", async () => {
 		let sendNote: (() => void) | undefined;
 		const harness = await createHarness({
@@ -573,14 +595,20 @@ describe("native session scheduling", () => {
 		}
 	});
 
-	it("returns from idle abort after the pending session idle turn", async () => {
+	it("resumes the idle caller before the abort caller when a run settles", async () => {
 		const harness = await createHarness();
 		try {
 			const order: string[] = [];
-			const stopping = harness.session.abort().then(() => order.push("abort"));
-			await Promise.resolve().then(() => order.push("pending"));
-			await stopping;
-			expect(order).toEqual(["pending", "abort"]);
+			const callers: Promise<number>[] = [];
+			harness.session.subscribe((event) => {
+				if (event.type !== "agent_settled") return;
+				callers.push(harness.session.abort().then(() => order.push("abort")));
+				callers.push(harness.session.waitForIdle().then(() => order.push("idle")));
+			});
+			harness.setResponses([fauxAssistantMessage("done")]);
+			await harness.session.prompt("first");
+			await Promise.all(callers);
+			expect(order).toEqual(["idle", "abort"]);
 		} finally {
 			harness.cleanup();
 		}
@@ -1285,6 +1313,59 @@ describe("host-controlled session input", () => {
 		},
 	);
 
+	it("admits settled slash and plain prompts in order before draining and leaves failure on the ticket", async () => {
+		const failure = new Error("cannot load prompt templates");
+		const { host, harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					let sent = false;
+					pi.on("agent_settled", async () => {
+						if (sent) return;
+						sent = true;
+						templates.mockImplementationOnce(() => {
+							throw failure;
+						});
+						await harness.session.prompt("/not-an-extension-command");
+						await harness.session.prompt("plain", { expandPromptTemplates: false });
+					});
+				},
+			],
+		});
+		const templates = vi.spyOn(harness.session, "promptTemplates", "get");
+		const reported: string[] = [];
+		harness.session.extensionRunner.onError((error) => reported.push(error.error));
+		const pause = host.pause();
+		const drained = deferred();
+		let firstSettledAdmissions: string[] | undefined;
+		const drain = host.drain.bind(host);
+		host.drain = async (point) => {
+			if (point === "settled" && !firstSettledAdmissions) {
+				firstSettledAdmissions = host.admissions.map(inputText);
+				pause.release();
+				drained.resolve();
+			}
+			await drain(point);
+		};
+		onTestFinished(() => {
+			pause.release();
+			templates.mockRestore();
+		});
+		harness.setResponses([fauxAssistantMessage("first done"), fauxAssistantMessage("plain done")]);
+		// Start outside the host pump. Only the settled drain can start deferred work.
+		await expect(host.port!.run([user("first", "prompt")], () => true)).resolves.toBe(true);
+		await drained.promise;
+		await host.waitForIdle();
+
+		expect(firstSettledAdmissions).toEqual(["/not-an-extension-command", "plain"]);
+		expect(host.admissions.map(inputText)).toEqual(["/not-an-extension-command", "plain"]);
+		expect(getUserTexts(harness)).toEqual(["first", "plain"]);
+		expect(getAssistantTexts(harness)).toEqual(["first done", "plain done"]);
+		await expect(host.actions[0].ticket.delivered).rejects.toBe(failure);
+		await expect(host.actions[0].ticket.completed).rejects.toBe(failure);
+		await expect(host.actions[1].ticket.completed).resolves.toBeUndefined();
+		expect(reported).toEqual([]);
+	});
+
 	it("lets a host command wait for idle without joining its own queue", async () => {
 		const { host, harness, running, release } = await waiting();
 		const completed = deferred();
@@ -1620,6 +1701,43 @@ describe("host-controlled session input", () => {
 			await running;
 		}
 		expect(getUserTexts(harness)).toEqual(["start"]);
+	});
+
+	it("delivers a transformed prompt once when streaming ends during its input handler", async () => {
+		const handlerEntered = deferred();
+		const inputs: string[] = [];
+		const releaseHandler = deferred();
+		const { host, harness, running, release } = await waiting({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async ({ text }) => {
+						inputs.push(text);
+						if (text !== "extra") return;
+						handlerEntered.resolve();
+						await releaseHandler.promise;
+						return { action: "transform", text: "transformed extra" };
+					});
+				},
+			],
+		});
+		const delivered = vi.spyOn(host, "delivered");
+		harness.appendResponses([fauxAssistantMessage("extra done")]);
+		const submitted = harness.session.prompt("extra");
+		try {
+			await Promise.race([handlerEntered.promise, submitted]);
+			release.resolve();
+			await running;
+		} finally {
+			release.resolve();
+			releaseHandler.resolve();
+			await Promise.all([running, submitted]);
+		}
+		await host.waitForIdle();
+
+		expect(inputs).toEqual(["start", "extra"]);
+		expect(delivered.mock.calls.map(([, message]) => getMessageText(message))).toEqual(["transformed extra"]);
+		expect(getUserTexts(harness)).toEqual(["start", "transformed extra"]);
+		expect(getAssistantTexts(harness)).toEqual(["", "original done", "extra done"]);
 	});
 
 	it("rejects prompt admission during manual compaction", async () => {
