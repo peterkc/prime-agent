@@ -169,7 +169,7 @@ Prime Agent ships these built-in extensions:
 
   With `profileFallback` off, new sessions start on `active`, or on the first listed
   profile when `active` is absent. A session keeps its stored profile across edits,
-  compaction, reloads and restarts unless its profile is removed or fallback moves it.
+  compaction, reloads and restarts unless its profile is removed, fallback moves it, or a model-family list moves it.
   A fork, clone or subagent gets its own session ID and does not inherit the parent's
   stored or pinned profile.
   With no list, Prime uses one profile named `default`. At most one listed profile can omit
@@ -191,6 +191,24 @@ Prime Agent ships these built-in extensions:
   Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps
   its folder and login. A session pinned to a removed profile stops until you change or clear its pin;
   an unpinned session whose stored profile was removed takes the current default.
+
+  To route a model family, add `modelProfiles` to `claude-sdk.json`. For example,
+  `"modelProfiles": {"fable": ["work", "default"]}` sends Fable calls only to those profiles,
+  in that order. The requested model ID determines the family: `haiku` first, then `fable` or
+  `mythos` (both Fable), then `opus`. All other IDs count as `sonnet`. Each family key must be
+  exactly `haiku`, `fable`, `opus` or `sonnet`. Each list must be nonempty and name listed profiles
+  exactly, with no duplicates. An invalid value makes the enabled file invalid. An absent key or `{}`
+  changes nothing. Settings shows these lists but does not edit them.
+
+  A pin wins, even outside the list. Otherwise a routed session keeps its stored profile if it is
+  in the list; if not, Prime stores a list profile instead. This applies even with fallback off.
+  With fallback on, cooldowns and paid overage can move the session within the list, never outside it.
+  `active` does not lead a family list. Later calls keep the new profile unless another rule moves them.
+  A compaction or branch summary can also move the record. On a full replay, the destination login
+  receives the model-facing history, including tool results and images, and keeps its own transcript.
+  This can cost a cache miss. A matching checkpoint on the destination can resume instead.
+  Routing is not a spend cap: it uses the model you requested, not the model that answered after
+  Claude Code used `fallbackModel`.
 
   By default a rejected rate limit ends the turn on its own profile. Prime reports the reset time if
   Claude Code supplies a future one. A native Prime retry is a new provider call. An event reporting

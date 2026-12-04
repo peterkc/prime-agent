@@ -88,6 +88,7 @@ import {
 import {
 	type ClaudeProfile,
 	claudeConfigDir,
+	claudeFolderKey,
 	listedProfiles,
 	loginError,
 	type ProfileRecord,
@@ -392,17 +393,33 @@ export class ClaudeSdkProvider {
 			ctrl.signal.throwIfAborted();
 			const initialSettings = readTurnSettings(this.agentDir);
 			const { maxConcurrentQueries } = initialSettings;
-			const candidates = listedProfiles(initialSettings);
+			const family = claudeModelFamily(model.id);
+			const initialList = initialSettings.modelProfiles?.[family];
+			const listed = listedProfiles(initialSettings);
+			const candidates = initialList ? initialList.map((name) => listed.find((p) => p.name === name)!) : listed;
+			const currentRoute = (settings: ClaudeSettings) => {
+				if (!initialList) return;
+				const list = settings.modelProfiles?.[family];
+				const current = listedProfiles(settings);
+				return candidates.filter(
+					(p) =>
+						(!list || list.includes(p.name)) &&
+						current.some((c) => c.name === p.name && claudeFolderKey(c) === claudeFolderKey(p)),
+				);
+			};
+			const settingsChanged = () =>
+				new StreamFailureError("claude-sdk.json changed during this call; send the message again.", {
+					kind: "invalid_request",
+				});
 			const maxQueries = candidates.length + 1;
 			let queriesStarted = 0;
-			const family = claudeModelFamily(model.id);
 			const tried = new Set<string>();
 			const snapshots = new Map<string, ReturnType<typeof readFallbackLimits>>();
 			const snapshotErrors = new Set<string>();
 			let movingFrom: ClaudeLimitRejection | undefined;
 			function limitedError(settings: ClaudeSettings) {
 				const reset = Math.min(
-					...listedProfiles(settings).flatMap((p) => {
+					...(initialList ? candidates : listedProfiles(settings)).flatMap((p) => {
 						const mark = profileExhaustion.live(p, family, Date.now());
 						return mark ? [mark.reportedReset] : [];
 					}),
@@ -435,15 +452,20 @@ export class ClaudeSdkProvider {
 				}
 			};
 			const choose = (settings: ClaudeSettings, record?: ProfileRecord) => {
-				if (!initialSettings.profileFallback || !settings.profileFallback || record?.pinned) {
+				if (record?.pinned) {
 					if (movingFrom) throw movingFrom;
 					return selectProfile(settings, record);
 				}
-				if (note && !tried.size) tried.add(note.profile);
+				const route = currentRoute(settings);
+				if (movingFrom && !settings.profileFallback) throw movingFrom;
+				if (route && !route.length && !movingFrom) throw settingsChanged();
+				if (!initialSettings.profileFallback || !settings.profileFallback)
+					return selectProfile(settings, record, route);
+				if (note && !tried.size && (!initialList || initialList.includes(note.profile))) tried.add(note.profile);
 				snapshots.clear();
-				for (const profile of listedProfiles(settings)) loadSnapshot(profile.name);
+				for (const profile of route ?? listedProfiles(settings)) loadSnapshot(profile.name);
 				const { order, available, lastResort } = fallbackOrder(
-					settings,
+					route ? { profiles: route } : settings,
 					candidates,
 					family,
 					tried,
@@ -455,7 +477,11 @@ export class ClaudeSdkProvider {
 				const eligible = order.find(available);
 				const current = stored && available(stored) && !lastResort.has(stored.name) ? stored : undefined;
 				const profile = current ?? eligible ?? (!movingFrom && !note ? (stored ?? order[0]) : undefined);
-				if (!profile) throw limitedError(settings);
+				if (!profile) {
+					if (route && movingFrom && candidates.some(available)) throw settingsChanged();
+					throw limitedError(settings);
+				}
+				const selected = selectProfile(settings, record, route?.length ? route : undefined);
 				const from = movingFrom?.profile.name ?? stored?.name;
 				const reason = movingFrom
 					? (movingFrom.observation.rateLimitType ?? "unknown")
@@ -464,10 +490,8 @@ export class ClaudeSdkProvider {
 						"overage");
 				return {
 					profile,
-					removed:
-						record && !listedProfiles(settings).some((p) => p.name === record.profile)
-							? record.profile
-							: undefined,
+					removed: selected.removed,
+					routedFrom: movingFrom ? undefined : selected.routedFrom,
 					...(from && from !== profile.name ? { move: { from, reason } } : {}),
 				};
 			};
@@ -492,6 +516,7 @@ export class ClaudeSdkProvider {
 					});
 				}
 			};
+			let replayOn: { profile: ClaudeProfile; pinned: boolean } | undefined;
 			let secondQuery:
 				| "replay"
 				| {
@@ -515,20 +540,33 @@ export class ClaudeSdkProvider {
 					throw limitedError(settings);
 				}
 				const recovery = secondQuery && secondQuery !== "replay" ? secondQuery : undefined;
-				const { profile, pinned, removed, settings, move } = recovery
+				const { profile, pinned, removed, settings, move, routedFrom } = recovery
 					? {
 							profile: recovery.profile,
 							pinned: recovery.pinned,
 							removed: undefined,
+							routedFrom: undefined,
 							move: undefined,
 							settings: readTurnSettings(this.agentDir),
 						}
 					: await selectClaudeProfile(
 							this.agentDir,
 							primeSessionId,
-							secondQuery === "replay" && !movingFrom ? undefined : choose,
+							secondQuery === "replay" && !movingFrom
+								? (settings, record) => {
+										if (replayOn && !replayOn.pinned && !record?.pinned) {
+											const route = currentRoute(settings);
+											if (route && !route.some((p) => p.name === replayOn?.profile.name))
+												throw settingsChanged();
+											if (route) return selectProfile(settings, record, route);
+										}
+										return selectProfile(settings, record);
+									}
+								: choose,
 						);
 				ctrl.signal.throwIfAborted();
+				if (recovery && !pinned && initialList && !currentRoute(settings)?.some((p) => p.name === profile.name))
+					throw settingsChanged();
 				if (
 					recovery &&
 					(!settings.emptyTurnRecovery ||
@@ -538,14 +576,17 @@ export class ClaudeSdkProvider {
 				)
 					throw emptyTurnError();
 				const routing = initialSettings.profileFallback && settings.profileFallback && !pinned;
-				if (move) {
+				if (routedFrom || move) {
+					const from = routedFrom ?? move?.from;
 					appendAssistantMessageDiagnostic(msg, {
-						type: "claude_sdk_profile_fallback",
-						details: { from: move.from, to: profile.name, reason: move.reason },
+						type: routedFrom ? "claude_sdk_profile_routed" : "claude_sdk_profile_fallback",
+						details: { from, to: profile.name, ...(routedFrom ? { family } : { reason: move?.reason }) },
 						timestamp: Date.now(),
 					});
 					if (primeSessionId && sessions.get(primeSessionId) === session)
-						session?.getNotify?.()?.(`Claude SDK profile fallback: ${move.from} → ${profile.name}.`);
+						session?.getNotify?.()?.(
+							`Claude SDK profile ${routedFrom ? "routed" : "fallback"}: ${from} → ${profile.name}.`,
+						);
 				}
 				movingFrom = undefined;
 				tried.add(profile.name);
@@ -893,6 +934,7 @@ export class ClaudeSdkProvider {
 					) {
 						release();
 						await server.close();
+						replayOn = { profile, pinned };
 						secondQuery = "replay";
 						toolOrder.clear();
 						appendAssistantMessageDiagnostic(msg, { type: "claude_sdk_resume_fallback", timestamp: Date.now() });
@@ -920,8 +962,9 @@ export class ClaudeSdkProvider {
 							(primeSessionId && readClaudeProfileRecord(this.agentDir, primeSessionId)?.pinned)
 						)
 							throw rejection;
+						const route = currentRoute(current);
 						const next = fallbackOrder(
-							current,
+							route ? { profiles: route } : current,
 							candidates,
 							family,
 							new Set([profile.name]),
@@ -1008,6 +1051,7 @@ export class ClaudeSdkProvider {
 									this.agentDir,
 									beatOptions,
 									profile.name,
+									pinned,
 									matchesSession,
 									() => primeServer(tools),
 									signal,
