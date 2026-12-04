@@ -120,16 +120,15 @@ interface DaemonSnapshotAssembly {
 
 interface DaemonRestartRestoreOptions {
 	/**
-	 * Bound for reconnect and session discovery; the terminal close lands within
-	 * it (discovery requests are capped to the remaining time). A found
-	 * session's attach and snapshot may finish past it.
+	 * Discovery timeout for plain shutdown. After update transport returns, this is the
+	 * no-progress window, renewed by restore progress for the attached session.
 	 */
 	timeoutMs: number;
 	/** Poll delay between restore attempts. */
 	retryMs: number;
 	/**
-	 * Update-restart recovery: an update close outranks a plain-shutdown
-	 * recovery in flight, and the update flag clears on a restored session.
+	 * Update recovery outranks plain shutdown. Its hard cap starts at the update close
+	 * (startedAt) and closes even a stalled attach or snapshot, reporting lastError.
 	 */
 	updateRestart?: { startedAt: number; lastError?: unknown };
 }
@@ -161,6 +160,7 @@ const DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const DAEMON_RECONNECT_TIMEOUT_MS = 60_000;
 // Local patch: a plain shutdown is often followed by a manual restart from a fresh
 // shell (to reload the environment), so the window waits longer than a hiccup.
+// Update recovery also uses this as the hard cap, including transport reconnect.
 export const DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS = 10 * 60_000;
 // Local patch: stop re-sending a failing reopen; the loop keeps polling the list.
 const MAX_SHUTDOWN_REOPEN_FAILURES = 3;
@@ -2351,7 +2351,7 @@ export class DaemonAgentConnection implements AgentConnection {
 		const hardTimeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(
 				() => reject(updateRestart.lastError ?? new Error("the restored session did not become available")),
-				DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS,
+				updateRestart.startedAt + DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS - Date.now(),
 			);
 		});
 		const restore = reconnectDaemonTransportAfterUpdate(this.client).then(() =>
@@ -2488,7 +2488,8 @@ export class DaemonAgentConnection implements AgentConnection {
 		const startSessionRevision = this.sessionRevision;
 		let ownRevisionBumps = 0;
 		const update = options.updateRestart;
-		let deadline = (update?.startedAt ?? Date.now()) + options.timeoutMs;
+		const baseDeadline = Date.now() + options.timeoutMs;
+		let deadline = baseDeadline;
 		let queuedProgress: ReturnType<typeof readQueuedSessionProgress> | null = null;
 		let lastError: unknown;
 		let reopenFailures = 0;
@@ -2596,7 +2597,9 @@ export class DaemonAgentConnection implements AgentConnection {
 				if (update) update.lastError = error;
 			}
 			if (this.disposed || this.terminalCloseEmitted) return false;
-			await delay(options.retryMs);
+			const retryMs =
+				update && Date.now() >= baseDeadline ? Math.min(1000, Math.max(0, deadline - Date.now())) : options.retryMs;
+			await delay(retryMs);
 		}
 		if (this.disposed || this.terminalCloseEmitted) {
 			return false;

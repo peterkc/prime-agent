@@ -416,7 +416,10 @@ function readCoordinatorRecord(path: string): DaemonUpdateRestartCoordinatorReco
 	}
 }
 
-/** The coordinator restores manifest entries in order, one per completed or failed count. */
+/**
+ * restoreDaemonUpdateRestart processes one entry at a time in manifest order. The reachable-daemon
+ * path publishes counts.total before "restoring"; a zero total gives no queued extension.
+ */
 export function readQueuedSessionProgress(
 	socketPath: string,
 	sessionFile: string,
