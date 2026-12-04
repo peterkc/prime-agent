@@ -121,6 +121,7 @@ export async function runCacheBeat(
 	agentDir: string,
 	options: Options,
 	profile: string,
+	pinned: boolean,
 	matchesSession: () => boolean,
 	createServer: () => McpServer,
 	signal: AbortSignal,
@@ -143,9 +144,11 @@ export async function runCacheBeat(
 		const selected = listedProfiles(current).find(
 			(p) => p.name === profile && claudeConfigDir(p) === options.env?.CLAUDE_CONFIG_DIR,
 		);
-		if (!selected) return;
+		const family = claudeModelFamily(options.model ?? "");
+		const route = current.modelProfiles?.[family];
+		if (!selected || (!pinned && route && !route.includes(profile))) return;
 		if (current.profileFallback) {
-			if (profileExhaustion.live(selected, claudeModelFamily(options.model ?? ""), Date.now())) return;
+			if (profileExhaustion.live(selected, family, Date.now())) return;
 			try {
 				if (drawsExtraUsage(readFallbackLimits(agentDir, profile), Date.now())) return;
 			} catch (error) {

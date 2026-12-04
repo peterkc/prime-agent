@@ -59,3 +59,21 @@ it.each<[string, ClaudeProfile, string | undefined]>([
 	expect(claudeChildEnv(undefined, profile.config_dir).CLAUDE_CONFIG_DIR).toBe(folder);
 	expect(loginCommand(folder)).toBe(folder ? `CLAUDE_CONFIG_DIR=${folder} claude auth login` : "claude auth login");
 });
+
+it.each([
+	[undefined, false, "two", undefined],
+	["two", false, "two", undefined],
+	["one", false, "two", "one"],
+	["one", true, "one", undefined],
+	["gone", false, "two", undefined],
+] as const)(
+	"AC-74 AC-75 selects stored %s (pinned=%s) against an ordered family list",
+	(name, pinned, expected, routedFrom) => {
+		const chosen = selectProfile({ profiles: pair, active: "one" }, name ? { profile: name, pinned } : undefined, [
+			pair[1],
+		]);
+		expect(chosen.profile.name).toBe(expected);
+		expect(chosen.routedFrom).toBe(routedFrom);
+		expect(chosen.removed).toBe(name === "gone" ? "gone" : undefined);
+	},
+);

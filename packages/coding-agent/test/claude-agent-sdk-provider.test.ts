@@ -17,11 +17,12 @@ import {
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Type } from "typebox";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { getAgentDir } from "../src/config.js";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ClaudeSdkProvider } from "../src/core/extensions/builtin/claude-agent-sdk.js";
+import { profileExhaustion } from "../src/core/extensions/builtin/claude-agent-sdk-fallback.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { resolveCliModel } from "../src/core/model-resolver.js";
 import { providerStreamFailureDetails } from "../src/core/provider-retry.js";
@@ -3918,4 +3919,842 @@ it("AC-68 a rejected beat does not set a cooldown or write the session record", 
 		h.cleanup();
 		vi.useRealTimers();
 	}
+});
+
+const fable = "fixture-fable";
+const modelProfiles = { fable: ["two", "three"] };
+const routedType = "claude_sdk_profile_routed";
+function routeFixture(
+	generate: Fake = async function* () {
+		yield* normalTurn();
+	},
+	keys: Record<string, unknown> = {},
+) {
+	return fallbackFixture(generate, 3, { modelProfiles, ...keys });
+}
+type RouteMessage = Awaited<ReturnType<ReturnType<typeof routeFixture>["turn"]>>;
+function sessionUI(s: Awaited<ReturnType<typeof createHarness>>["session"]) {
+	const notify = vi.fn();
+	s.extensionRunner.setUIContext({ ...s.extensionRunner.getUIContext(), notify });
+	return { id: s.sessionId, notify };
+}
+async function boundRouteFixture(...args: Parameters<typeof routeFixture>) {
+	const f = routeFixture(...args);
+	const h = await createHarness({ extensionFactories: [f.provider.extension] });
+	onTestFinished(() => h.cleanup());
+	const s = h.session;
+	s.agent.sessionId = s.sessionId;
+	await s.bindExtensions({});
+	const ui = sessionUI(s);
+	seedRecord(f.dir, ui.id, "one");
+	const turn = (sessionId = ui.id, history = context, id = model.id) =>
+		getApiProvider(model.api)!
+			.streamSimple({ ...model, id }, history, { sessionId })
+			.result();
+	return { ...f, ...ui, turn };
+}
+function expectRouteCall(
+	f: { dir: string; id: string; notify: ReturnType<typeof vi.fn> },
+	message: RouteMessage,
+	id: string | undefined,
+	profile: string,
+	move?: { from: string; family?: string },
+	pinned = false,
+) {
+	if (id) expect.soft(record(f.dir, id)).toEqual({ profile, pinned });
+	else expect(existsSync(recordPath(f.dir, "undefined"))).toBe(false);
+	const diagnostics =
+		message.diagnostics?.filter((d) => d.type === routedType || d.type === "claude_sdk_profile_fallback") ?? [];
+	expect(diagnostics).toMatchObject(
+		move
+			? [{ type: move.family ? routedType : "claude_sdk_profile_fallback", details: { ...move, to: profile } }]
+			: [],
+	);
+	expect(f.notify).toHaveBeenCalledTimes(move && id === f.id ? 1 : 0);
+	f.notify.mockClear();
+}
+
+function finishCheckpoint(id: string) {
+	return { type: "assistant", session_id: sourceSession, uuid: checkpointAt, message: { model: id } };
+}
+it.each(
+	[undefined, {}, modelProfiles, { fable: ["three", "two"], opus: ["two"] }].map((routes, i) => ({
+		routes,
+		expected: ["one", "one", "two", "three"][i],
+	})),
+)("AC-73 routes $routes on $expected", async ({ routes, expected }) => {
+	const f = await boundRouteFixture(undefined, { modelProfiles: routes });
+	const m = await f.turn(f.id, context, fable);
+	expect(f.names()).toEqual([expected]);
+	expectRouteCall(f, m, f.id, expected, expected === "one" ? undefined : { from: "one", family: "fable" });
+});
+it.each([undefined, false])(
+	"AC-74 moves on fable and stays there on sonnet, profileFallback=%s",
+	async (profileFallback) => {
+		const prompts: SDKUserMessage[][] = [];
+		const f = await boundRouteFixture(
+			async function* ({ prompt, options }) {
+				prompts.push(await collectPrompt(prompt));
+				yield finishCheckpoint(options.model!);
+				yield* normalTurn();
+			},
+			{ profileFallback },
+		);
+		const first = await f.turn();
+		expectRouteCall(f, first, f.id, "one");
+		const history = {
+			...context,
+			messages: [...context.messages, first, { role: "user" as const, content: "again", timestamp: 1 }],
+		};
+		const moved = await f.turn(f.id, history, fable);
+		expect(f.names()).toEqual(["one", "two"]);
+		expect(f.query.mock.calls[1][0].options.resume).toBeUndefined();
+		expect(JSON.stringify(prompts[1])).toContain("Hello");
+		expectRouteCall(f, moved, f.id, "two", { from: "one", family: "fable" });
+		const next = {
+			...history,
+			messages: [...history.messages, moved, { role: "user" as const, content: "continue", timestamp: 2 }],
+		};
+		expectRouteCall(f, await f.turn(f.id, next, fable), f.id, "two");
+		expect(f.query.mock.calls[2][0].options.resume).toBe(sourceSession);
+		const sonnet = await f.turn(f.id, next);
+		expect(f.names()).toEqual(["one", "two", "two", "two"]);
+		expect(f.query.mock.calls[3][0].options.resume).toBeUndefined();
+		expect(JSON.stringify(prompts[3])).toContain("Hello");
+		expectRouteCall(f, sonnet, f.id, "two");
+	},
+);
+it.each([false, true].flatMap((profileFallback) => ["one", "three", "gone"].map((pin) => ({ profileFallback, pin }))))(
+	"AC-75 pinned $pin fallback=$profileFallback",
+	async ({ profileFallback, pin }) => {
+		let fail = false;
+		const f = await boundRouteFixture(
+			async function* () {
+				if (fail) yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				else yield* normalTurn();
+			},
+			{ profileFallback },
+		);
+		seedRecord(f.dir, f.id, pin, true);
+		const msg = await f.turn(f.id, context, fable);
+		expectRouteCall(f, msg, f.id, pin, undefined, true);
+		if (pin === "gone") {
+			expect(f.names()).toEqual([]);
+			expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
+			expect(msg.errorMessage).toContain(pin);
+			return;
+		}
+		expect(f.names()).toEqual([pin]);
+		fail = true;
+		const refusal = await f.turn(f.id, context, fable);
+		expect(providerStreamFailureDetails(refusal)?.kind).toBe("rate_limit");
+		expect(refusal.errorMessage).toContain(pin);
+		expectRouteCall(f, refusal, f.id, pin, undefined, true);
+		fail = false;
+		expectRouteCall(f, await f.turn("new"), "new", "one");
+		expect(f.names()).toEqual([pin, pin, "one"]);
+	},
+);
+it.each(["route", "move after rejection", "move at start"])(
+	"AC-75 AC-76 i/j checkpoint at destination: %s",
+	async (mode) => {
+		let reject = false;
+		const prompts: SDKUserMessage[][] = [];
+		const f = await boundRouteFixture(async function* ({ options, prompt }) {
+			prompts.push(await collectPrompt(prompt));
+			if (reject && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/two")) {
+				seedRecord(f.dir, f.id, "one");
+				yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				return;
+			}
+			yield finishCheckpoint(fable);
+			yield* normalTurn();
+		});
+		const dest = mode === "route" ? "two" : "three";
+		seedRecord(f.dir, f.id, dest);
+		const checkpoint = await f.turn(f.id, context, fable);
+		expectRouteCall(f, checkpoint, f.id, dest);
+		seedRecord(f.dir, f.id, mode === "route" ? "one" : "two");
+		reject = mode !== "route";
+		if (mode === "move at start") {
+			seedRecord(f.dir, "cooler", "two");
+			expectRouteCall(f, await f.turn("cooler", context, fable), "cooler", "three", { from: "two" });
+			seedRecord(f.dir, f.id, "two");
+		}
+		const before = f.names().length;
+		const m = await f.turn(
+			f.id,
+			{ ...context, messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }] },
+			fable,
+		);
+		expect(f.names().slice(before)).toEqual(mode === "move after rejection" ? ["two", "three"] : [dest]);
+		expect(record(f.dir, f.id).profile).toBe(dest);
+		expect(f.query.mock.calls.at(-1)?.[0].options.resume).toBe(mode === "route" ? sourceSession : undefined);
+		expect(JSON.stringify(prompts.at(-1)).includes("Hello")).toBe(mode !== "route");
+		expectRouteCall(f, m, f.id, dest, mode === "route" ? { from: "one", family: "fable" } : { from: "two" });
+	},
+);
+it.each([
+	"both reject",
+	"both cooling",
+	"after output",
+	"after output cooling",
+	"all cooling outside stored",
+	"overage",
+	"overage with other cooling",
+	"active",
+	"model-specific",
+])("AC-76 scoped order and limits: %s", async (mode) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	let run = false;
+	const f = await boundRouteFixture(
+		async function* ({ options }) {
+			const name = options.env?.CLAUDE_CONFIG_DIR?.split("/").at(-1);
+			if (run && (mode === "both reject" || mode === "both cooling" || mode.startsWith("after output"))) {
+				if (mode.startsWith("after output"))
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+				yield rejected(
+					mode.startsWith("after output")
+						? {}
+						: { rateLimitType: "five_hour", resetsAt: resetIn(name === "two" ? 3 * hour : 2 * hour) },
+				);
+				return;
+			}
+			yield* normalTurn();
+		},
+		{ active: mode === "active" ? "three" : undefined },
+	);
+	function cool(index: number, delay: number, family?: "sonnet" | "fable") {
+		profileExhaustion.mark(f.profiles[index], {
+			until: fallbackNow + delay,
+			reportedReset: fallbackNow + delay,
+			reason: "limit",
+			family,
+		});
+	}
+	if (mode === "both reject") cool(0, hour / 2);
+	if (mode === "both cooling" || mode === "all cooling outside stored") {
+		cool(1, 3 * hour, "fable");
+		cool(2, 2 * hour, "fable");
+	}
+	if (mode === "after output cooling" || mode === "overage with other cooling") cool(2, hour);
+	if (mode === "model-specific") cool(1, hour, "sonnet");
+	if (mode.startsWith("overage"))
+		limitFile(f, "two", {
+			five_hour: {
+				rateLimitType: "five_hour",
+				status: "allowed",
+				isUsingOverage: true,
+				seenAt: fallbackNow,
+				resetsAt: resetIn(hour),
+			},
+		});
+	const id = ["both cooling", "active"].includes(mode) ? "new" : f.id;
+	if (id === f.id && mode !== "all cooling outside stored") seedRecord(f.dir, id, "two");
+	run = true;
+	const m = await f.turn(id, context, mode === "model-specific" ? model.id : fable);
+	run = false;
+	if (mode === "both reject" || mode === "both cooling" || mode === "after output cooling") {
+		const expected = mode === "both reject" ? ["two", "three"] : ["two"];
+		const delay = mode === "after output cooling" ? hour : 2 * hour;
+		expect(f.names()).toEqual(expected);
+		expect(m.errorMessage).toBe(
+			`Claude usage limit reached for profiles ${expected.join(", ")}. Resets at ${new Date(fallbackNow + delay).toISOString()}.`,
+		);
+		expect(providerStreamFailureDetails(m)).toMatchObject({ kind: "rate_limit", retryAfterMs: delay });
+		expectRouteCall(f, m, id, expected.at(-1)!, mode === "both reject" ? { from: "two" } : undefined);
+		if (mode === "both cooling") {
+			expectRouteCall(f, await f.turn("sonnet"), "sonnet", "one");
+			expect(f.names().at(-1)).toBe("one");
+		}
+		return;
+	}
+	if (mode === "after output") {
+		expect(m.errorMessage).toBe("Claude usage limit reached on this profile.");
+		expect(providerStreamFailureDetails(m)?.retryAfterMs).toBeUndefined();
+		expectRouteCall(f, m, id, "two");
+		const retry = await f.turn(id, context, fable);
+		expect(f.names()).toEqual(["two", "three"]);
+		expectRouteCall(f, retry, id, "three", { from: "two" });
+		return;
+	}
+	const selected = mode === "model-specific" ? "one" : mode === "overage" ? "three" : "two";
+	expect(f.names()).toEqual([selected]);
+	expectRouteCall(
+		f,
+		m,
+		id,
+		selected,
+		mode === "model-specific" || mode === "overage"
+			? { from: "two" }
+			: mode === "all cooling outside stored"
+				? { from: "one", family: "fable" }
+				: undefined,
+	);
+	if (mode === "overage")
+		expect(limitDiagnostics(m, "claude_sdk_profile_fallback")).toMatchObject([{ details: { reason: "overage" } }]);
+	if (mode === "active") {
+		expectRouteCall(f, await f.turn("sonnet"), "sonnet", "three");
+		expect(f.names()).toEqual(["two", "three"]);
+	}
+	if (mode === "model-specific") {
+		const moved = await f.turn(id, context, fable);
+		expect(f.names()).toEqual(["one", "two"]);
+		expectRouteCall(f, moved, id, "two", { from: "one", family: "fable" });
+	}
+});
+
+it.each([
+	["fallback replace", ["one", "three"], false, "three"],
+	["fallback empty", ["two"], false, "changed"],
+	["fallback cooling", ["two"], false, "limited"],
+	["fallback delete", undefined, false, "three"],
+	["replay changed", ["three"], false, "changed"],
+	["replay unchanged", ["two", "three"], false, "two"],
+	["recovery changed", ["three"], false, "changed"],
+	["replay pinned", ["three"], true, "one"],
+	["recovery pinned", ["three"], true, "one"],
+] as const)("AC-80 AC-75 %s", async (mode, list, pinned, end) => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const fallback = mode.startsWith("fallback"),
+		recovery = mode.startsWith("recovery");
+	let editing = false,
+		edited = false;
+	const f = await boundRouteFixture(
+		async function* ({ options }) {
+			if (editing && !edited) {
+				edited = true;
+				configure(f, {
+					profiles: f.profiles,
+					modelProfiles: list ? { fable: list } : {},
+					profileFallback: fallback,
+					emptyTurnRecovery: recovery,
+				});
+				if (fallback) {
+					yield rejected();
+					return;
+				}
+				if (recovery) {
+					yield { ...result(), session_id: sourceSession };
+					return;
+				}
+				throw Error("No conversation found with session ID fixture");
+			}
+			yield finishCheckpoint(options.model!);
+			yield* normalTurn();
+		},
+		{ profileFallback: fallback, emptyTurnRecovery: recovery },
+	);
+	const name = pinned ? "one" : "two";
+	seedRecord(f.dir, f.id, name, pinned);
+	const checkpoint = await f.turn(f.id, context, fable);
+	expectRouteCall(f, checkpoint, f.id, name, undefined, pinned);
+	expect(f.names()).toEqual([name]);
+	if (end === "limited")
+		profileExhaustion.mark(f.profiles[2], {
+			until: fallbackNow + hour,
+			reportedReset: fallbackNow + hour,
+			reason: "five_hour",
+		});
+	const path = recordPath(f.dir, f.id);
+	const before = statSync(path);
+	editing = true;
+	const m = await f.turn(
+		f.id,
+		{ ...context, messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }] },
+		fable,
+	);
+	expect(f.query.mock.calls[1][0].options.resume).toBe(sourceSession);
+	if (end === "changed" || end === "limited") {
+		expect(f.names().slice(1)).toEqual([name]);
+		expect(statSync(path).ino).toBe(before.ino);
+		expectRouteCall(f, m, f.id, name, undefined, pinned);
+		if (end === "changed") {
+			expect(m.errorMessage).toBe("claude-sdk.json changed during this call; send the message again.");
+			expect(providerStreamFailureDetails(m)?.kind).toBe("invalid_request");
+			expect(providerStreamFailureDetails(m)?.retryAfterMs).toBeUndefined();
+		} else {
+			expect(m.errorMessage).toBe(
+				`Claude usage limit reached for profiles two. Resets at ${new Date(fallbackNow + hour).toISOString()}.`,
+			);
+			expect(providerStreamFailureDetails(m)).toMatchObject({ kind: "rate_limit", retryAfterMs: hour });
+		}
+	} else {
+		expect(f.names().slice(1)).toEqual([name, end]);
+		expect(f.query.mock.calls[2][0].options.resume).toBe(recovery ? sourceSession : undefined);
+		expectRouteCall(f, m, f.id, end, end === "three" ? { from: "two" } : undefined, pinned);
+		expect(m.stopReason).toBe("stop");
+	}
+});
+it("FR-7 replays on the routed profile without a session ID when the list head is cooling", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const f = routeFixture(async function* ({ options }) {
+		if (options.resume) throw Error("No conversation found with session ID fixture");
+		yield finishCheckpoint(fable);
+		yield* normalTurn();
+	});
+	profileExhaustion.mark(f.profiles[1], {
+		until: fallbackNow + hour,
+		reportedReset: fallbackNow + hour,
+		reason: "five_hour",
+	});
+	const routed = { ...model, id: fable };
+	const checkpoint = await f.provider.streamSimple(routed, context).result();
+	expect(checkpoint.stopReason).toBe("stop");
+	const reply = await f.provider
+		.streamSimple(routed, {
+			...context,
+			messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
+		})
+		.result();
+	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
+	expect(f.names()).toEqual(["three", "three", "three"]);
+	expect(reply.stopReason).toBe("stop");
+});
+it.each([
+	["in-list", "two", "claude-opus", undefined],
+	["out-of-list", "one", fable, hour],
+] as const)(
+	"AC-81 consumes a note (%s) even when the new family's list has no alternative",
+	async (_case, from, target, reset) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		let fail = true;
+		const f = await boundRouteFixture(
+			async function* () {
+				if (fail) {
+					yield raw("content_block_start", { index: 0, content_block: { type: "text", text: "partial" } });
+					yield rejected();
+				} else yield* normalTurn();
+			},
+			{ modelProfiles: { ...modelProfiles, opus: ["two"] } },
+		);
+		seedRecord(f.dir, f.id, from);
+		const limited = await f.turn();
+		expectRouteCall(f, limited, f.id, from);
+		expect(limited.errorMessage).toBe("Claude usage limit reached on this profile.");
+		if (reset !== undefined) {
+			for (const [profile, delay] of [
+				[f.profiles[1], reset],
+				[f.profiles[2], 2 * reset],
+			] as const) {
+				profileExhaustion.mark(profile, {
+					until: fallbackNow + delay,
+					reportedReset: fallbackNow + delay,
+					reason: "five_hour",
+				});
+			}
+		}
+		fail = false;
+		const unavailable = await f.turn(f.id, context, target);
+		expectRouteCall(f, unavailable, f.id, from);
+		expect(providerStreamFailureDetails(unavailable)?.kind).toBe("rate_limit");
+		expect(providerStreamFailureDetails(unavailable)?.retryAfterMs).toBe(reset);
+		expect(f.names()).toEqual([from]);
+		expect(unavailable.errorMessage).toBe(
+			reset === undefined
+				? "Claude usage limit reached."
+				: `Claude usage limit reached for profiles two, three. Resets at ${new Date(fallbackNow + reset).toISOString()}.`,
+		);
+		const next = await f.turn(f.id, context, target);
+		expectRouteCall(f, next, f.id, "two", from === "one" ? { from, family: "fable" } : undefined);
+		expect(next.stopReason).toBe("stop");
+		expect(f.names()).toEqual([from, "two"]);
+		expect(record(f.dir, f.id).profile).toBe("two");
+	},
+);
+it.each(["unknown", "unknown new", "anonymous", "removed", "known", "anonymous rejected", "known rejected"])(
+	"AC-74 AC-77 AC-81 notification and record: %s",
+	async (mode) => {
+		const f = routeFixture(
+			async function* ({ options }) {
+				if (mode.endsWith("rejected") && options.env?.CLAUDE_CONFIG_DIR?.endsWith("/two"))
+					yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+				else yield* normalTurn();
+			},
+			{ profileFallback: mode === "anonymous rejected" },
+		);
+		const h = await createHarness({ extensionFactories: [f.provider.extension] });
+		try {
+			const s = h.session;
+			s.agent.sessionId = s.sessionId;
+			await s.bindExtensions({});
+			const ui = { dir: f.dir, ...sessionUI(s) };
+			const id = mode.startsWith("unknown") ? "other" : mode.startsWith("anonymous") ? undefined : s.sessionId;
+			if (id && mode !== "unknown new")
+				seedRecord(f.dir, id, mode === "removed" ? "four" : mode === "known rejected" ? "two" : "one");
+			const m = await getApiProvider(model.api)!
+				.streamSimple({ ...model, id: fable }, context, { sessionId: id })
+				.result();
+			expect(f.names()).toEqual(mode === "anonymous rejected" ? ["two", "three"] : ["two"]);
+			expectRouteCall(
+				ui,
+				m,
+				id,
+				mode === "anonymous rejected" ? "three" : "two",
+				mode === "anonymous rejected"
+					? { from: "two" }
+					: mode === "known" || mode === "unknown"
+						? { from: "one", family: "fable" }
+						: undefined,
+			);
+			expect(limitDiagnostics(m, "claude_sdk_profile_removed")).toHaveLength(mode === "removed" ? 1 : 0);
+			if (mode === "known rejected") {
+				expect(providerStreamFailureDetails(m)?.kind).toBe("rate_limit");
+				expect(m.errorMessage).toContain("two");
+			} else expect(m.stopReason).toBe("stop");
+		} finally {
+			h.cleanup();
+		}
+	},
+);
+it.each([false, true])("AC-77 beat rereads the model list, pinned=%s", async (pinned) => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		seedRecord(f.dir, id, "one", pinned);
+		await h.session.setModel({ ...h.session.model!, id: "fixture-sonnet" });
+		const ui = { dir: f.dir, ...sessionUI(h.session) };
+		expectRouteCall(ui, await endKeepaliveTurn(h, id), id, "one", undefined, pinned);
+		configure(f, { profiles: pair, cacheKeepalive: true, modelProfiles: { sonnet: ["two"] } });
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(pinned ? 1 : 0);
+		if (pinned) {
+			expect(await f.beats[0].prompt).toHaveLength(1);
+			expect(f.beats[0].options.env?.CLAUDE_CONFIG_DIR).toBe("/one");
+		}
+		expect(ui.notify).not.toHaveBeenCalled();
+		expect(record(f.dir, id)).toEqual({ profile: "one", pinned });
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(
+	["compaction", "branch"].flatMap((kind) => [false, true].map((profileFallback) => ({ kind, profileFallback }))),
+)("AC-77 $kind routes with fallback=$profileFallback", async ({ kind, profileFallback }) => {
+	const f = routeFixture(undefined, { profileFallback });
+	const h = await createHarness({
+		persistSession: true,
+		settings: { compaction: { keepRecentTokens: 3 } },
+		extensionFactories: [f.provider.extension],
+	});
+	try {
+		const s = h.session;
+		s.agent.sessionId = s.sessionId;
+		await s.bindExtensions({});
+		await s.setModel({ ...s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!, id: fable });
+		const ui = { dir: f.dir, ...sessionUI(s) };
+		const providerCalls = vi.spyOn(f.provider, "streamSimple");
+		for (const text of ["first", "second", "third"]) {
+			await s.prompt(text);
+			expectRouteCall(ui, await providerCalls.mock.results.at(-1)!.value.result(), ui.id, "two");
+		}
+		seedRecord(f.dir, s.sessionId, "one");
+
+		const before = f.names().length;
+		if (kind === "compaction") await s.compact();
+		else {
+			const [root] = s.sessionManager.getTree();
+			expect((await s.navigateTree(root.entry.id, { summarize: true })).summaryEntry?.summary).toContain("yes");
+		}
+		expect(f.names().slice(before)).toEqual(["two"]);
+		expect(f.query.mock.calls[before][0].options.resume).toBeUndefined();
+		expectRouteCall(ui, await providerCalls.mock.results.at(-1)!.value.result(), ui.id, "two", {
+			from: "one",
+			family: "fable",
+		});
+	} finally {
+		h.cleanup();
+	}
+});
+it.each([false, true])("AC-79 native retry of list exhaustion, backup=%s", async (backup) => {
+	let n = 0;
+	const f = routeFixture(
+		async function* () {
+			if (++n <= 2) yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(n === 1 ? 90_000 : 60_000) });
+			else yield* normalTurn();
+		},
+		{ modelProfiles: { ...modelProfiles, sonnet: ["one"] } },
+	);
+	const h = await createHarness({
+		settings: backup ? { providerBackupModel: "claude-sdk/fixture-sonnet" } : {},
+		extensionFactories: [f.provider.extension],
+	});
+	try {
+		const s = h.session;
+		s.agent.sessionId = s.sessionId;
+		await s.bindExtensions({});
+		const registered = s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!;
+		const sonnet = { ...registered, id: "fixture-sonnet" };
+		const available = s.modelRegistry.getAvailable.bind(s.modelRegistry);
+		vi.spyOn(s.modelRegistry, "getAvailable").mockImplementation(() => [...available(), sonnet]);
+		await s.setModel({ ...registered, id: fable });
+		seedRecord(f.dir, s.sessionId, "two");
+		const ui = { dir: f.dir, ...sessionUI(s) };
+		const starts: number[] = [];
+		const original = f.provider.streamSimple;
+		const providerCalls = vi.spyOn(f.provider, "streamSimple").mockImplementation((...args) => {
+			starts.push(n);
+			return original(...args);
+		});
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		vi.setSystemTime(fallbackNow);
+		const ready = createDeferred<void>();
+		const unsub = s.subscribe((e) => {
+			if (e.type === "auto_retry_start") ready.resolve();
+		});
+		try {
+			const turn = s.prompt("question");
+			await Promise.race([
+				ready.promise,
+				turn.then(() => {
+					throw Error("no retry");
+				}),
+			]);
+			const [retry] = h.eventsOfType("auto_retry_start");
+			const failure = await providerCalls.mock.results[0].value.result();
+			expectRouteCall(ui, failure, ui.id, "three", { from: "two" });
+			expect(providerStreamFailureDetails(failure)).toMatchObject({ kind: "rate_limit", retryAfterMs: 60_000 });
+			await vi.advanceTimersByTimeAsync(retry.delayMs + 1);
+			await turn;
+			expect(retry.reason).toBe(backup ? "backup" : "usage");
+			if (!backup) expect(retry.delayMs).toBe(60_000);
+			expect(starts).toEqual([0, 2]);
+			expect(f.names()).toEqual(["two", "three", backup ? "one" : "three"]);
+			expectRouteCall(
+				ui,
+				await providerCalls.mock.results[1].value.result(),
+				ui.id,
+				backup ? "one" : "three",
+				backup ? { from: "three", family: "sonnet" } : undefined,
+			);
+			expect(f.query.mock.calls.map(([args]) => args.options.model)).toEqual([
+				fable,
+				fable,
+				backup ? sonnet.id : fable,
+			]);
+		} finally {
+			unsub();
+		}
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it.each(["resume", "drop cooldown"])("AC-77 process restart: %s", async (mode) => {
+	const f = await boundRouteFixture(async function* () {
+		yield finishCheckpoint(fable);
+		yield* normalTurn();
+	});
+	const checkpoint = await f.turn(f.id, context, fable);
+	expectRouteCall(f, checkpoint, f.id, "two", { from: "one", family: "fable" });
+	expect(f.names()).toEqual(["two"]);
+	const history = join(f.dir, "history.json");
+	writeFileSync(
+		history,
+		JSON.stringify({
+			...context,
+			messages: [...context.messages, checkpoint, { role: "user", content: "continue", timestamp: 1 }],
+		}),
+	);
+	if (mode === "drop cooldown") {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(fallbackNow);
+		profileExhaustion.mark(f.profiles[1], {
+			until: fallbackNow + hour,
+			reportedReset: fallbackNow + hour,
+			reason: "model",
+			family: "fable",
+		});
+		seedRecord(f.dir, f.id, "one");
+		const warm = await f.turn(f.id, context, fable);
+		expect(f.names()).toEqual(["two", "three"]);
+		expectRouteCall(f, warm, f.id, "three", { from: "one", family: "fable" });
+		seedRecord(f.dir, f.id, "one");
+	}
+	const child = fork(
+		new URL("./helpers/claude-sdk-delayed-query.ts", import.meta.url),
+		[f.dir, "query", "restart-fable", history, f.id],
+		{ execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"] },
+	);
+	const messages: unknown[] = [];
+	let stderr = "";
+	child.on("message", (m) => messages.push(m));
+	child.stderr?.on("data", (chunk) => {
+		stderr += chunk;
+	});
+	const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+	try {
+		expect(await closed, stderr).toBe(0);
+		expect(messages).toEqual([
+			{ folder: f.profiles[1].config_dir, resume: sourceSession },
+			{
+				stop: "stop",
+				diagnostics:
+					mode === "resume" ? [] : [{ type: routedType, details: { from: "one", to: "two", family: "fable" } }],
+			},
+		]);
+		expect(record(f.dir, f.id)).toEqual({ profile: "two", pinned: false });
+		expect(f.notify).not.toHaveBeenCalled();
+	} finally {
+		child.kill();
+		await closed;
+	}
+});
+it.each(["two", "three"])("AC-75 auxiliary haiku summary moves a session whose checkpoint is on %s", async (stored) => {
+	const prompts: SDKUserMessage[][] = [];
+	const f = routeFixture(
+		async function* ({ options, prompt }) {
+			prompts.push(await collectPrompt(prompt));
+			yield finishCheckpoint(options.model!);
+			yield* normalTurn();
+		},
+		{ modelProfiles: { ...modelProfiles, haiku: ["one"] } },
+	);
+	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
+	try {
+		const s = h.session;
+		s.agent.sessionId = s.sessionId;
+		await s.bindExtensions({});
+		const registered = s.modelRegistry.getAll().find((m) => m.provider === "claude-sdk")!;
+		await s.setModel({ ...registered, id: fable });
+		seedRecord(f.dir, s.sessionId, stored);
+		const ui = { dir: f.dir, ...sessionUI(s) };
+		const providerCalls = vi.spyOn(f.provider, "streamSimple");
+		for (const prompt of ["Hello", "again"]) {
+			await s.prompt(prompt);
+			expectRouteCall(ui, await providerCalls.mock.results.at(-1)!.value.result(), ui.id, stored);
+		}
+		const history: Context = { messages: [...context.messages] };
+		const checkpoint = await f.turn(s.sessionId, history, fable);
+		expectRouteCall(ui, checkpoint, ui.id, stored);
+		await s.setModel({ ...registered, id: "fixture-haiku" });
+		const before = f.names().length;
+		const [root] = s.sessionManager.getTree();
+		expect((await s.navigateTree(root.entry.id, { summarize: true })).summaryEntry?.summary).toContain("yes");
+		expectRouteCall(ui, await providerCalls.mock.results.at(-1)!.value.result(), ui.id, "one", {
+			from: stored,
+			family: "haiku",
+		});
+		const moved = await getApiProvider(model.api)!
+			.streamSimple(
+				{ ...model, id: fable },
+				{
+					...history,
+					messages: [...history.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
+				},
+				{ sessionId: s.sessionId },
+			)
+			.result();
+		expect(f.names().slice(before)).toEqual(["one", "two"]);
+		expectRouteCall(ui, moved, ui.id, "two", { from: "one", family: "fable" });
+		expect(f.query.mock.calls.at(-1)?.[0].options.resume).toBe(stored === "two" ? sourceSession : undefined);
+		expect(JSON.stringify(prompts.at(-1)).includes("Hello")).toBe(stored !== "two");
+	} finally {
+		h.cleanup();
+	}
+});
+it("AC-77 a model switch replaces the pending beat with the routed turn's profile", async () => {
+	const f = keepaliveFixture();
+	const { h, id } = await openKeepalive(f);
+	try {
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		const s = h.session;
+		const proto = s.model!;
+		seedRecord(f.dir, id, "one");
+		configure(f, { profiles: pair, modelProfiles: { fable: ["two"] }, cacheKeepalive: true });
+		await s.setModel({ ...proto, id: "fixture-sonnet" });
+		const ui = { dir: f.dir, ...sessionUI(s) };
+		expectRouteCall(ui, await endKeepaliveTurn(h, id), id, "one");
+		await s.setModel({ ...proto, id: fable });
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(0);
+		expectRouteCall(ui, await endKeepaliveTurn(h, id), id, "two", { from: "one", family: "fable" });
+		const before = statSync(recordPath(f.dir, id)).ino;
+		await vi.advanceTimersByTimeAsync(beatInterval);
+		expect(f.beats).toHaveLength(1);
+		expect(await f.beats[0].prompt).toHaveLength(1);
+		expect(f.beats[0].options.env?.CLAUDE_CONFIG_DIR).toBe("/two");
+		expect(statSync(recordPath(f.dir, id)).ino).toBe(before);
+		expect(ui.notify).not.toHaveBeenCalled();
+	} finally {
+		h.cleanup();
+		vi.useRealTimers();
+	}
+});
+
+it("AC-75 pin before fallback locked reread ends on the rejected profile", async () => {
+	const f = await boundRouteFixture(async function* () {
+		seedRecord(f.dir, f.id, "three", true);
+		yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(hour) });
+	});
+	seedRecord(f.dir, f.id, "two");
+	const m = await f.turn(f.id, context, fable);
+	expect(f.names()).toEqual(["two"]);
+	expectRouteCall(f, m, f.id, "three", undefined, true);
+	expect(providerStreamFailureDetails(m)?.kind).toBe("rate_limit");
+	expect(m.errorMessage).toContain("two");
+});
+
+it.each(
+	[
+		[],
+		"bad",
+		null,
+		{ Fable: ["two"] },
+		{ mythos: ["two"] },
+		{ fable: [] },
+		{ fable: [2] },
+		{ fable: ["four"] },
+		{ fable: ["Two"] },
+		{ fable: ["two", "two"] },
+	].map((value) => ({ value })),
+)("AC-73 invalid routes $value start no query", async ({ value }) => {
+	const f = await boundRouteFixture(undefined, { modelProfiles: value });
+	const m = await f.turn(f.id, context, fable);
+	expect(f.names()).toEqual([]);
+	expect(m.errorMessage).toContain("claude-sdk.json");
+	expect(providerStreamFailureDetails(m)?.kind).toBe("invalid_request");
+	expectRouteCall(f, m, f.id, "one");
+});
+it.each(["stored three", "new", "new active", "new sonnet"])("AC-74 fallback off: %s", async (mode) => {
+	const f = await boundRouteFixture(undefined, {
+		profileFallback: false,
+		active: mode.includes("active") || mode.includes("sonnet") ? "one" : undefined,
+	});
+	const id = "new";
+	if (mode === "stored three") seedRecord(f.dir, id, "three");
+	const selected = mode === "stored three" ? "three" : mode.includes("sonnet") ? "one" : "two";
+	const m = await f.turn(id, context, mode.includes("sonnet") ? model.id : fable);
+	expect(f.names()).toEqual([selected]);
+	expectRouteCall(f, m, id, selected);
+});
+it("AC-76 a cooling list head routes the session to the next list profile", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(fallbackNow);
+	const prompts: SDKUserMessage[][] = [];
+	const f = await boundRouteFixture(async function* ({ prompt }) {
+		prompts.push(await collectPrompt(prompt));
+		yield* normalTurn();
+	});
+	profileExhaustion.mark(f.profiles[1], {
+		until: fallbackNow + hour,
+		reportedReset: fallbackNow + hour,
+		reason: "model",
+		family: "fable",
+	});
+	const { history } = await checkpointFixture("one");
+	const m = await f.turn(f.id, history, fable);
+	expect(f.names()).toEqual(["three"]);
+	expect(record(f.dir, f.id).profile).toBe("three");
+	expect(f.query.mock.calls[0][0].options.resume).toBeUndefined();
+	expect(JSON.stringify(prompts)).toContain("Hello");
+	expectRouteCall(f, m, f.id, "three", { from: "one", family: "fable" });
 });

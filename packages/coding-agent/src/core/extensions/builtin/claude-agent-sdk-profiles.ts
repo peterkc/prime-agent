@@ -84,15 +84,23 @@ export function parseProfiles(value: Record<string, unknown>): ProfileSettings {
 export function selectProfile(
 	settings: ProfileSettings,
 	record?: ProfileRecord,
-): { readonly profile: ClaudeProfile; readonly removed?: string } {
+	route?: readonly ClaudeProfile[],
+): { readonly profile: ClaudeProfile; readonly removed?: string; readonly routedFrom?: string } {
 	const profiles = listedProfiles(settings);
 	const stored = profiles.find((p) => p.name === record?.profile);
-	if (stored) return { profile: stored };
+	if (stored) {
+		if (route && !record?.pinned && !route.some((p) => p.name === stored.name))
+			return { profile: route[0], routedFrom: stored.name };
+		return { profile: stored };
+	}
 	if (record?.pinned)
 		throw new StreamFailureError(`Pinned Claude profile ${record.profile} is no longer listed.`, {
 			kind: "invalid_request",
 		});
-	return { profile: profiles.find((p) => p.name === settings.active) ?? profiles[0], removed: record?.profile };
+	return {
+		profile: route?.[0] ?? profiles.find((p) => p.name === settings.active) ?? profiles[0],
+		removed: record?.profile,
+	};
 }
 /** The CLAUDE_CONFIG_DIR value claude sees for a profile: its config_dir, else the one Prime inherited. */
 export function claudeConfigDir(profile: ClaudeProfile): string | undefined {

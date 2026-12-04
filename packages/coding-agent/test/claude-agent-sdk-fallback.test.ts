@@ -71,4 +71,5 @@ it.each([
 	["claude-haiku", "haiku"],
 	["claude-opus", "opus"],
 	["claude-sonnet", "sonnet"],
-] as const)("AC-65 classifies %s", (model, family) => expect(claudeModelFamily(model)).toBe(family));
+	["unrecognized", "sonnet"],
+] as const)("AC-65 AC-73 classifies %s", (model, family) => expect(claudeModelFamily(model)).toBe(family));

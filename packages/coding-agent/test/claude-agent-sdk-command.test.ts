@@ -85,11 +85,13 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 				>[0],
 			) => QuestionnaireOutcome | undefined;
 			input?: string;
-			confirmed?: boolean;
+			confirmed?: boolean | (() => boolean);
 		} = {},
 	) {
 		const notify = vi.fn();
-		const confirm = vi.fn(async (_title: string, _text: string) => opts.confirmed ?? true);
+		const confirm = vi.fn(async (_title: string, _text: string) =>
+			typeof opts.confirmed === "function" ? opts.confirmed() : (opts.confirmed ?? true),
+		);
 		const select = vi.fn(async (_title: string, options: string[]) => {
 			const desired = selections.shift();
 			return desired === undefined ? undefined : options.find((option) => option.startsWith(desired));
@@ -640,4 +642,122 @@ it.each(["cancel", "broken file"])("AC-69 profileFallback save: %s", async (mode
 	await f.call();
 	expect(readFileSync(f.file, "utf8")).toBe(before);
 	if (mode === "broken file") expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(f.file), "error");
+});
+
+const routeSettings = { fable: ["two", "three"], opus: ["two"] };
+const routeProfiles = [...pair, { name: "three", config_dir: "/three" }];
+it.each([true, false])("AC-78 shows modelProfiles read-only (configured=%s)", async (configured) => {
+	const f = await fixture();
+	configure(f, { profiles: routeProfiles, modelProfiles: configured ? routeSettings : undefined });
+	const ui = await f.local(["Settings", "Edit one"]);
+	await f.call();
+	const [, settings, picker] = ui.select.mock.calls;
+	if (configured) {
+		expect(settings[0]).toContain("fable: two, three");
+		expect(settings[0]).toContain("opus: two");
+	} else expect(settings[0]).toMatch(/modelProfiles.*none/i);
+	expect(picker[1].some((s) => /modelProfiles|fable:|opus:/.test(s))).toBe(false);
+});
+it("AC-78 removes names and drops empty families with confirmation", async () => {
+	const f = await fixture();
+	configure(f, { profiles: routeProfiles, modelProfiles: routeSettings });
+	for (const name of ["two", "three"]) {
+		const ui = await f.local(["Profiles", name, "Remove"]);
+		await f.call();
+		const [, text] = ui.confirm.mock.calls[0];
+		expect(text).toContain("fable");
+		expect(text).toMatch(/every listed profile/);
+		if (name === "two") expect(text).toContain("opus");
+		const json = JSON.parse(readFileSync(f.file, "utf8"));
+		expect(json.modelProfiles).toEqual(name === "two" ? { fable: ["three"] } : {});
+		expect(json.profiles.map((p: { name: string }) => p.name)).toEqual(name === "two" ? ["one", "three"] : ["one"]);
+	}
+});
+it.each(["affected", "deleted"])("AC-78 refuses a stale remove after %s families change", async (kind) => {
+	const f = await fixture();
+	configure(f, { profiles: routeProfiles, modelProfiles: routeSettings });
+	const next = {
+		...JSON.parse(readFileSync(f.file, "utf8")),
+		modelProfiles:
+			kind === "affected" ? { ...routeSettings, sonnet: ["two", "three"] } : { ...routeSettings, fable: ["two"] },
+	};
+	const bytes = JSON.stringify(next, null, 1);
+	const ui = await f.local(["Profiles", "two", "Remove"], {
+		confirmed: () => {
+			writeFileSync(f.file, bytes);
+			return true;
+		},
+	});
+	await f.call();
+	expect(readFileSync(f.file, "utf8")).toBe(bytes);
+	expect(ui.notify).toHaveBeenCalledWith(
+		`Cannot read ${f.file}: Model profile lists changed; open /claude-sdk again.`,
+		"error",
+	);
+});
+
+it.each([
+	"cancel remove",
+	"Move up",
+	"Move down",
+	"Add profile",
+	"Pin to this session",
+	"Unpin this session",
+	"Set as active",
+	"edit all",
+	"edit one",
+])("AC-78 %s keeps modelProfiles", async (action) => {
+	const f = await fixture();
+	configure(f, { profiles: routeProfiles, modelProfiles: routeSettings });
+	const before = readFileSync(f.file, "utf8");
+	const steps =
+		action === "edit all"
+			? ["Settings", "Edit all"]
+			: action === "edit one"
+				? ["Settings", "Edit one", "debugLogging", "On"]
+				: action === "Add profile"
+					? ["Profiles", action]
+					: ["Profiles", "one", action === "cancel remove" ? "Remove" : action];
+	const ui = await f.local(steps, {
+		confirmed: action !== "cancel remove",
+		input: "four",
+		answer: (form) => ({
+			status: "submitted",
+			answers: { ...form.answers, debugLogging: { value: "true", wasCustom: false } },
+		}),
+	});
+	await f.call();
+	const bytes = readFileSync(f.file, "utf8"),
+		settings = JSON.parse(bytes);
+	expect(settings.modelProfiles).toEqual(routeSettings);
+	if (action.startsWith("edit")) expect(settings.debugLogging).toBe(true);
+	if (action === "cancel remove") expect(bytes).toBe(before);
+	if (action === "Set as active") {
+		expect(settings.active).toBe("one");
+		expect(ui.confirm.mock.calls[0][1]).toContain("lists");
+	}
+});
+it.each(
+	[
+		[],
+		"bad",
+		null,
+		{ Fable: ["one"] },
+		{ mythos: ["one"] },
+		{ fable: [] },
+		{ fable: [2] },
+		{ fable: ["four"] },
+		{ fable: ["Two"] },
+		{ fable: ["two", "two"] },
+	].map((value) => ({ value })),
+)("AC-73 refuses to edit invalid $value and reloads unavailable", async ({ value }) => {
+	const f = await fixture();
+	configure(f, { profiles: routeProfiles, modelProfiles: value });
+	const before = readFileSync(f.file, "utf8");
+	const ui = await f.local(["Settings", "Edit one", "debugLogging", "On"]);
+	await f.call();
+	expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("claude-sdk.json"), "error");
+	expect(readFileSync(f.file, "utf8")).toBe(before);
+	await f.runtime.session.reload();
+	expect(f.runtime.session.modelRegistry.getProviderMissingAuthMessage("claude-sdk")).toContain("modelProfiles");
 });

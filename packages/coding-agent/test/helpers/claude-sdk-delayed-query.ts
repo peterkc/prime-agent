@@ -1,12 +1,12 @@
+import { readFileSync } from "node:fs";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Context, Model } from "@earendil-works/pi-ai";
 import lockfile from "proper-lockfile";
 import { ClaudeSdkProvider } from "../../src/core/extensions/builtin/claude-agent-sdk.js";
 
 // Stop immediately before the contested record lock, after the provider has read active.
 const mode = process.argv[4];
 const restart = mode?.startsWith("restart-");
-const rejection = mode === "rejected";
 let locks = 0;
 const lock = lockfile.lock;
 if (!restart)
@@ -18,7 +18,7 @@ if (!restart)
 		return lock(path, options);
 	};
 const model: Model<string> = {
-	id: "fixture",
+	id: mode?.includes("fable") ? "fixture-fable" : "fixture",
 	name: "fixture",
 	api: "claude-agent-sdk",
 	provider: "claude-sdk",
@@ -30,7 +30,11 @@ const model: Model<string> = {
 	maxTokens: 128,
 };
 const provider = new ClaudeSdkProvider(process.argv[2], ({ options }) => {
-	process.send?.(options.env?.CLAUDE_CONFIG_DIR);
+	process.send?.(
+		mode === "restart-fable"
+			? { folder: options.env?.CLAUDE_CONFIG_DIR, resume: options.resume }
+			: options.env?.CLAUDE_CONFIG_DIR,
+	);
 	return Object.assign(
 		(async function* () {
 			if (mode === "restart-reject" && options.env?.CLAUDE_CONFIG_DIR === process.argv[5]) {
@@ -41,7 +45,7 @@ const provider = new ClaudeSdkProvider(process.argv[2], ({ options }) => {
 					event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "answer" } },
 				};
 				yield { type: "result", subtype: "success", is_error: false, stop_reason: "end_turn" };
-			} else if (rejection && options.env?.CLAUDE_CONFIG_DIR === "/one")
+			} else if (mode === "rejected" && options.env?.CLAUDE_CONFIG_DIR === "/one")
 				yield {
 					type: "rate_limit_event",
 					rate_limit_info: {
@@ -64,11 +68,21 @@ try {
 	const message = await provider
 		.streamSimple(
 			model,
-			{ messages: [{ role: "user", content: "test", timestamp: 0 }] },
+			mode === "restart-fable"
+				? (JSON.parse(readFileSync(process.argv[5], "utf8")) as Context)
+				: { messages: [{ role: "user", content: "test", timestamp: 0 }] },
 			{ sessionId: restart ? process.argv[6] : "shared" },
 		)
 		.result();
-	if (restart) process.send?.(message.stopReason);
+	if (restart)
+		process.send?.(
+			mode === "restart-fable"
+				? {
+						stop: message.stopReason,
+						diagnostics: message.diagnostics?.map(({ type, details }) => ({ type, details })) ?? [],
+					}
+				: message.stopReason,
+		);
 } finally {
 	process.disconnect();
 }

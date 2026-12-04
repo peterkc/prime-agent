@@ -5,6 +5,7 @@ import { StreamFailureError } from "@earendil-works/pi-ai";
 import lockfile from "proper-lockfile";
 import { writeFileAtomicSync } from "../../../utils/atomic-file.js";
 
+import type { ClaudeModelFamily } from "./claude-agent-sdk-fallback.js";
 import {
 	listedProfiles,
 	type ProfileRecord,
@@ -28,11 +29,32 @@ export interface ClaudeSettings extends ProfileSettings {
 	readonly emptyTurnRecovery?: boolean;
 	readonly cacheKeepalive?: boolean;
 	readonly profileFallback?: boolean;
+	readonly modelProfiles?: Partial<Record<ClaudeModelFamily, readonly string[]>>;
 }
 
 export type ClaudeSettingsPatch = {
-	-readonly [K in keyof Omit<ClaudeSettings, "enabled" | keyof ProfileSettings>]?: ClaudeSettings[K];
+	-readonly [K in keyof Omit<ClaudeSettings, "enabled" | "modelProfiles" | keyof ProfileSettings>]?: ClaudeSettings[K];
 };
+
+function parseModelProfiles(raw: unknown, settings: ProfileSettings): ClaudeSettings["modelProfiles"] {
+	if (raw === undefined) return;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("expected a modelProfiles object");
+	const result: NonNullable<ClaudeSettings["modelProfiles"]> = {};
+	const names = new Set(listedProfiles(settings).map((p) => p.name));
+	for (const [family, list] of Object.entries(raw)) {
+		if (family !== "haiku" && family !== "fable" && family !== "opus" && family !== "sonnet")
+			throw Error(`unknown modelProfiles family ${family}`);
+		if (
+			!Array.isArray(list) ||
+			!list.length ||
+			!list.every((name: unknown) => typeof name === "string" && names.has(name)) ||
+			new Set(list).size !== list.length
+		)
+			throw Error(`modelProfiles.${family} must be a nonempty list of distinct listed profile names`);
+		result[family] = list;
+	}
+	return result;
+}
 
 function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 	const enabled = "enabled" in value ? value.enabled : false;
@@ -65,8 +87,10 @@ function parseSettings(value: Record<string, unknown>): ClaudeSettings {
 		throw Error("expected a boolean cacheKeepalive");
 	if (profileFallback !== undefined && typeof profileFallback !== "boolean")
 		throw Error("expected a boolean profileFallback");
+	const profiles = parseProfiles(value);
 	return {
-		...parseProfiles(value),
+		...profiles,
+		modelProfiles: parseModelProfiles(value.modelProfiles, profiles),
 		enabled,
 		claudePath,
 		idleTimeoutSeconds,

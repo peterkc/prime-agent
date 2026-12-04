@@ -223,3 +223,61 @@ it.each(["pin", "assign"])("AC-67 honors concurrent %s at the contested move", a
 		await Promise.all([delayed.closed, winner?.closed]);
 	}
 });
+
+it.each(
+	[
+		[],
+		"invalid",
+		null,
+		{ Fable: ["two"] },
+		{ mythos: ["two"] },
+		{ fable: [] },
+		{ fable: "two" },
+		{ fable: [2] },
+		{ fable: ["four"] },
+		{ fable: ["Two"] },
+		{ fable: ["two", "two"] },
+	].map((modelProfiles) => ({ modelProfiles })),
+)("AC-73 rejects invalid modelProfiles: $modelProfiles", ({ modelProfiles }) => {
+	const dir = mkdtempSync(join(getAgentDir(), "model-routes-"));
+	configure({ dir, path: "/unused" }, { profiles: pair, modelProfiles });
+	expect(() => readClaudeSettings(dir)).toThrow(/claude-sdk\.json.*modelProfiles/);
+});
+it("AC-73 ignores invalid modelProfiles while disabled", () => {
+	const dir = mkdtempSync(join(getAgentDir(), "model-routes-"));
+	configure({ dir, path: "/unused" }, { enabled: false, modelProfiles: null });
+	expect(readClaudeSettings(dir).enabled).toBe(false);
+});
+
+it.each(
+	[false, true].flatMap((profileFallback) => ["pin", "inside", "outside"].map((mode) => ({ mode, profileFallback }))),
+)("AC-75 locked reread: $mode, fallback=$profileFallback", async ({ mode, profileFallback }) => {
+	const dir = mkdtempSync(join(getAgentDir(), "route-writers-"));
+	const f = { dir, path: join(dir, "fixture") };
+	writeFileSync(f.path, "fixture", { mode: 0o700 });
+	const profiles = [...pair, { name: "three", config_dir: "/three" }];
+	const active = mode === "inside" ? "three" : "one";
+	configure(f, { profiles, active, profileFallback, modelProfiles: { fable: ["two", "three"] } });
+	if (mode !== "outside") seedRecord(dir, "shared", "one");
+	const delayed = writer(dir, ["query", "fable"]);
+	let other: ReturnType<typeof writer> | undefined;
+	const messages: unknown[] = [];
+	delayed.child.on("message", (m) => messages.push(m));
+	try {
+		expect(await delayed.ready).toBe("before-lock");
+		if (mode === "inside") seedRecord(dir, "shared", "gone");
+		other = writer(dir, [mode === "pin" ? "pin" : "assign", active]);
+		await other.ready;
+		other.child.send("save");
+		expect(await other.closed, other.stderr()).toBe(0);
+		delayed.child.send("select");
+		expect(await delayed.closed, delayed.stderr()).toBe(0);
+		const name = mode === "outside" ? "two" : active;
+		expect(messages).toEqual(["before-lock", `/${name}`]);
+		expect(record(dir, "shared")).toEqual({ profile: name, pinned: mode === "pin" });
+	} finally {
+		delayed.child.kill();
+		other?.child.kill();
+		await Promise.all([delayed.closed, other?.closed]);
+	}
+});

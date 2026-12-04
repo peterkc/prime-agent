@@ -169,7 +169,7 @@ Prime Agent ships these built-in extensions:
 
   With `profileFallback` off, new sessions start on `active`, or on the first listed
   profile when `active` is absent. A session keeps its stored profile across edits,
-  compaction, reloads and restarts unless its profile is removed or fallback moves it.
+  compaction, reloads and restarts unless its profile is removed, fallback moves it, or a model-family list moves it.
   A fork, clone or subagent gets its own session ID and does not inherit the parent's
   stored or pinned profile.
   With no list, Prime uses one profile named `default`. At most one listed profile can omit
@@ -189,8 +189,28 @@ Prime Agent ships these built-in extensions:
   Select a profile to pin it to this session, or type `/claude-sdk pin <name>`. A changed profile starts
   a new Claude Code conversation with the session history. Unpinning keeps the stored profile.
   Reordering profiles or setting one as active affects only new assignments. Removing a profile keeps
-  its folder and login. A session pinned to a removed profile stops until you change or clear its pin;
-  an unpinned session whose stored profile was removed takes the current default.
+  its folder and login, removes its name from every `modelProfiles` list, and deletes a family if its
+  list becomes empty. A session pinned to a removed profile stops until you change or clear its pin.
+  An unpinned session whose profile was removed takes the current default for an unrouted call. A
+  routed call takes the first profile in its family's list, unless fallback selects another eligible profile.
+
+  To route a model family, add `modelProfiles` to `claude-sdk.json`. For example,
+  `"modelProfiles": {"fable": ["work", "default"]}` sends Fable calls only to those profiles,
+  in that order. The requested model ID determines the family: `haiku` first, then `fable` or
+  `mythos` (both Fable), then `opus`. All other IDs count as `sonnet`. Each family key must be
+  exactly `haiku`, `fable`, `opus` or `sonnet`. Each list must be nonempty and name listed profiles
+  exactly, with no duplicates. An invalid value makes the enabled file invalid. An absent key or `{}`
+  changes nothing. Settings shows these lists but does not edit them.
+
+  A pin wins, even outside the list. Otherwise a routed session keeps its stored profile if it is
+  in the list; if not, Prime stores a list profile instead. This applies even with fallback off.
+  With fallback on, cooldowns and paid overage can move the session within the list, never outside it.
+  `active` does not lead a family list. Later calls keep the new profile unless another rule moves them.
+  A compaction or branch summary can also move the record. On a full replay, the destination login
+  receives the model-facing history, including tool results and images, and keeps its own transcript.
+  This can cost a cache miss. A matching checkpoint on the destination can resume instead.
+  Routing is not a spend cap: it uses the model you requested, not the model that answered after
+  Claude Code used `fallbackModel`.
 
   By default a rejected rate limit ends the turn on its own profile. Prime reports the reset time if
   Claude Code supplies a future one. A native Prime retry is a new provider call. An event reporting
@@ -203,19 +223,24 @@ Prime Agent ships these built-in extensions:
   profile. The partial reply remains in the session log but is excluded from the retry's model history.
   A one-call note in memory prevents the immediate retry from using the rejecting profile again.
   All sessions in a Prime process share cooldowns. A limit in one session can move other unpinned
-  sessions on their next call and change where new sessions start. If every profile is limited,
-  the call ends with a usage error that names the earliest reported reset, when known.
+  sessions on their next call and change where new sessions start. If every candidate profile is
+  limited, the call ends with a usage error that names the earliest reported reset, when known.
+  A routed call ends this way when every profile in its family list is limited, even if a profile
+  outside the list still has allowance.
   Neither cooldowns nor the one-call note survive a Prime process restart. Cooldowns follow reported
   reset times and are capped at six hours for a five-hour window and eight days for a weekly window.
   Per-model weekly limits cool only that model family. Without a usable reset there is no cooldown.
   A moved session stays where it moved rather than moving back when the previous profile recovers.
   A turn that reports paid overage continues on its profile; future unpinned calls prefer eligible
   profiles with plan allowance. A keepalive does not send a prompt to a profile on cooldown or overage.
+  It also sends no prompt for an unpinned session whose profile is outside the list for the turn's model family.
 
   Use only logins you are authorized to use. Anthropic's Usage Policy prohibits bypassing product
-  restrictions and guardrails; automatic switching (and manual switching after a limit) can be subject
-  to that policy. This setting does not grant permission from Anthropic. A move replays the conversation,
-  including tool results and images, to the destination login, where Claude Code writes a transcript.
+  restrictions and guardrails. Switching after a limit, automatically with `profileFallback` or by
+  hand, can be subject to that policy. `modelProfiles` can also move a session to another login to
+  serve a model family. Neither setting grants permission from Anthropic. A full replay sends the
+  conversation, including tool results and images, to the destination login, where Claude Code
+  writes a transcript.
   Prime uses only reported SDK limits, not private quota or credential endpoints.
 
   When Claude Code reports that a limit is near, Prime shows one warning per limit

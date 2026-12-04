@@ -111,7 +111,11 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 	const settings = readClaudeSettings(agentDir);
 	const version = await claudeVersionSummary(settings.claudePath);
 	const labels = keys.map((key) => displaySetting(settings, key));
-	const choice = await ui.select(`Claude SDK Settings\n${version}\n${labels.join("\n")}`, [editAll, editOne]);
+	const routes = Object.entries(settings.modelProfiles ?? {}).map(([family, list]) => `${family}: ${list.join(", ")}`);
+	const choice = await ui.select(
+		`Claude SDK Settings\n${version}\n${labels.join("\n")}\nmodelProfiles (read-only): ${routes.length ? `\n${routes.join("\n")}` : "none"}`,
+		[editAll, editOne],
+	);
 	const patch: ClaudeSettingsPatch = {};
 	if (choice === editAll) {
 		const form = formFor(settings);
@@ -149,6 +153,16 @@ async function openSettings(ui: ExtensionUIContext, agentDir: string, unavailabl
 			: "Claude SDK settings saved for the next query.",
 		"info",
 	);
+}
+
+function removalImpact(settings: ClaudeSettings, name: string) {
+	const affected = Object.entries(settings.modelProfiles ?? {})
+		.filter(([, list]) => list.includes(name))
+		.sort(([a], [b]) => a.localeCompare(b));
+	return {
+		affected: affected.map(([family]) => family),
+		deleted: affected.filter(([, list]) => list.length === 1).map(([family]) => family),
+	};
 }
 
 async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string, cancelKeepalive: () => void) {
@@ -225,16 +239,23 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 			await unpinClaudeProfile(agentDir, id);
 			cancelKeepalive();
 			return;
-		case "Remove":
+		case "Remove": {
 			if (profiles.length === 1) throw Error("Cannot remove the last Claude profile.");
-			if (!(await ui.confirm(`Remove ${name}?`, `Keep its folder and login. Remove active if it names ${name}.`)))
-				return;
+			const { affected, deleted } = removalImpact(settings, name);
+			const prompt = [`Keep its folder and login. Remove active if it names ${name}.`];
+			if (affected.length) prompt.push(`Remove ${name} from ${affected.join(", ")}.`);
+			if (deleted.length) prompt.push(`Calls of ${deleted.join(", ")} then use every listed profile.`);
+			if (!(await ui.confirm(`Remove ${name}?`, prompt.join(" ")))) return;
 			break;
+		}
 		case "Set as active":
 			if (
 				!(await ui.confirm(
 					`Set ${name} as active?`,
-					"Only sessions without a stored profile start on it. Sessions with a stored profile keep theirs.",
+					"Only sessions without a stored profile start on it. Sessions with a stored profile keep theirs." +
+						(Object.keys(settings.modelProfiles ?? {}).length
+							? " Calls of families with modelProfiles lists use their lists instead."
+							: ""),
 				))
 			)
 				return;
@@ -252,8 +273,17 @@ async function openProfiles(ui: ExtensionUIContext, agentDir: string, id: string
 		if (action === "Set as active") return { active: name };
 		if (action === "Remove") {
 			if (entries.length === 1) throw Error("Cannot remove the last Claude profile.");
+			if (JSON.stringify(removalImpact(current, name)) !== JSON.stringify(removalImpact(settings, name)))
+				throw Error("Model profile lists changed; open /claude-sdk again.");
 			entries.splice(index, 1);
-			return { profiles: entries, active: current.active === name ? undefined : current.active };
+			const modelProfiles =
+				current.modelProfiles &&
+				Object.fromEntries(
+					Object.entries(current.modelProfiles)
+						.map(([family, list]) => [family, list.filter((n) => n !== name)] as const)
+						.filter(([, list]) => list.length),
+				);
+			return { profiles: entries, modelProfiles, active: current.active === name ? undefined : current.active };
 		}
 		const to = index + (action === "Move up" ? -1 : 1);
 		if (to >= 0 && to < entries.length) [entries[index], entries[to]] = [entries[to], entries[index]];
