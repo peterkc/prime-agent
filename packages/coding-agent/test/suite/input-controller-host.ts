@@ -1,5 +1,4 @@
 /** Host policy fixture for the input-controller frozen seeds. */
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { PromptDisposition } from "../../src/core/agent-session.ts";
 import type {
@@ -100,7 +99,6 @@ export class TestInputController implements SessionInputController {
 	goal: "active" | "paused" | "cleared" = "active";
 	pumping?: Promise<void>;
 	private injected: HostAction[] = [];
-	private readonly inCommand = new AsyncLocalStorage<boolean>();
 
 	bind(port: SessionInputPort): void {
 		this.port = port;
@@ -147,7 +145,13 @@ export class TestInputController implements SessionInputController {
 			ticket,
 		};
 		this.admissions.push(input);
-		if (this.suspension === "restart" && input.type === "custom" && input.triggerTurn && !options.restoring) {
+		if (
+			this.suspension === "restart" &&
+			input.type === "custom" &&
+			input.behavior !== "nextTurn" &&
+			input.triggerTurn &&
+			!options.restoring
+		) {
 			const error = new Error("queued session input is suspended");
 			accepted.settle("handled", error);
 			delivered.settle(undefined, error);
@@ -169,6 +173,20 @@ export class TestInputController implements SessionInputController {
 		}
 		this.actions.push(action);
 		this.byInput.set(input, action);
+		if (input.type === "custom" && input.behavior !== "nextTurn" && input.triggerTurn !== true) {
+			transition(action, "selected");
+			transition(action, "running");
+			try {
+				this.requiredPort().append(input);
+				action.accepted.settle("queued");
+			} catch (error) {
+				transition(action, "failed");
+				action.accepted.settle("handled", error);
+				action.delivered.settle(undefined, error);
+				action.completed.settle(undefined, error);
+			}
+			return action;
+		}
 		const started =
 			!this.port?.busy() && !this.pumping && !this.pauseCount && !this.suspension && input.behavior === "prompt";
 		if (!started) accepted.settle("queued");
@@ -252,6 +270,10 @@ export class TestInputController implements SessionInputController {
 		if (action) {
 			action.primary = message;
 			action.delivered.settle(undefined);
+			if (input.type === "custom" && input.behavior !== "nextTurn" && input.triggerTurn !== true) {
+				transition(action, "completed");
+				action.completed.settle(undefined);
+			}
 		}
 	}
 	async drain(point: "turn_end" | "settled"): Promise<void> {
@@ -270,7 +292,7 @@ export class TestInputController implements SessionInputController {
 		if (batch.length) await this.requiredPort().inject(batch.map((action) => action.input));
 	}
 	async waitForIdle(): Promise<void> {
-		if (!this.inCommand.getStore()) await this.pumping;
+		await this.pumping;
 	}
 	private requiredPort(): SessionInputPort {
 		if (!this.port) throw new Error("input-controller hook was bypassed: no bound port");
@@ -278,6 +300,7 @@ export class TestInputController implements SessionInputController {
 	}
 	private schedule(): void {
 		if (this.pumping || this.suspension || this.pauseCount || !this.port || this.port.busy()) return;
+		if (!this.pending().some((action) => action.state === "queued" && action.input.behavior !== "nextTurn")) return;
 		this.pumping = this.pump();
 		void this.finishPump();
 	}
@@ -289,11 +312,14 @@ export class TestInputController implements SessionInputController {
 		}
 	}
 	private select(): HostAction[] {
-		const queued = this.pending().filter((action) => action.state === "queued");
+		const pending = this.pending().filter((action) => action.state === "queued");
+		const queued = pending.filter((action) => action.input.behavior !== "nextTurn");
 		const boundary = queued.findIndex((action) => action.command !== undefined);
 		const head = boundary < 0 ? queued : boundary === 0 ? queued.slice(0, 1) : queued.slice(0, boundary);
 		const ordered = head.sort((a, b) => Number(a.priority === "background") - Number(b.priority === "background"));
-		return this.followAll && !ordered[0]?.command ? ordered : ordered.slice(0, 1);
+		const batch = this.followAll && !ordered[0]?.command ? ordered : ordered.slice(0, 1);
+		if (!batch.length || batch[0].command) return batch;
+		return [...batch, ...pending.filter((action) => action.input.behavior === "nextTurn")];
 	}
 	private async pump(): Promise<void> {
 		while (!this.suspension && !this.pauseCount && !this.requiredPort().busy()) {
@@ -317,7 +343,7 @@ export class TestInputController implements SessionInputController {
 						},
 					});
 					action.delivered.settle(undefined);
-					await this.inCommand.run(true, () => action.command?.());
+					await action.command?.();
 				} else {
 					const committed = await this.requiredPort().run(
 						batch.map((action) => action.input),

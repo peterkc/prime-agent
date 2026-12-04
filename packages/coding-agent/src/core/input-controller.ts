@@ -17,7 +17,9 @@ export type SessionInput =
 	| {
 			readonly type: "custom";
 			readonly message: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
+			/** Effective delivery intent at admission. Pi defaults to true while streaming, false while idle. */
 			readonly triggerTurn?: boolean;
+			/** nextTurn takes precedence over triggerTurn. Pi defaults to steer while streaming. */
 			readonly behavior?: "steer" | "followUp" | "nextTurn";
 	  };
 
@@ -32,8 +34,11 @@ export interface InputTicket {
 export interface SessionInputPort {
 	readonly busy: () => boolean;
 	readonly transcript: () => readonly AgentMessage[];
+	/** Batch triggering inputs first, then held nextTurn notes in admission order. Notes must not start a run. */
 	readonly run: (inputs: readonly SessionInput[], valid: () => boolean) => Promise<boolean>;
+	/** Inject steering input only, not nextTurn or context-only notes. */
 	readonly inject: (inputs: readonly SessionInput[]) => Promise<void>;
+	/** Append context without starting a run; pi defers delivery until safe if streaming. */
 	readonly append: (input: Extract<SessionInput, { type: "custom" }>) => void;
 }
 
@@ -41,6 +46,7 @@ export interface SessionInputPort {
  * clearQueue and extension hasPendingMessages) do not see host-held input. */
 export interface SessionInputController {
 	bind(port: SessionInputPort): void;
+	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run. */
 	admit(input: SessionInput): InputTicket;
 	drain(point: "turn_end" | "settled"): Promise<void>;
 	/** Report an input consumed by an input handler, or rejected during validation. Neither is delivered. */
@@ -49,6 +55,6 @@ export interface SessionInputController {
 	/** Called after append. Delivery is durable only for a session opened from a backend-written file. */
 	delivered(input: SessionInput, message: AgentMessage): void;
 	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void;
-	/** Join host work outside its own pump; a command cannot join the pump awaiting that command. */
+	/** The host owns its queue's idle state. Session waitForIdle() and abort() wait only for pi. */
 	waitForIdle(): Promise<void>;
 }
