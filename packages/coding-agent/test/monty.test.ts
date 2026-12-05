@@ -335,7 +335,16 @@ describe("monty", () => {
 		},
 	);
 	it("checks the current active tools before opening an outside mount", async () => {
-		const { session } = await setup();
+		const mark = vi.fn(async () => reply("marked"));
+		const { session } = await setup((pi) =>
+			pi.registerTool({
+				name: "mark",
+				label: "mark",
+				description: "Inert marker",
+				parameters: Type.Object({}),
+				execute: mark,
+			}),
+		);
 		session.setActiveToolsByName(["monty"]);
 		const m = tool(session);
 		const outside = mkdtempSync(`${dir}-sibling-`);
@@ -358,8 +367,14 @@ describe("monty", () => {
 			session.setActiveToolsByName(["monty", "ipython"]);
 			expect(text(await m.execute("outside", { code: "42", mount: outside }))).toBe("42");
 			session.setActiveToolsByName(["monty"]);
-			const checkout = vi.spyOn(Monty.prototype, "checkout");
+			const checkout = vi.spyOn(Monty.prototype, "checkout").mockRejectedValue(new Error("unexpected checkout"));
 			expect((await m.execute("revoked", { code: "42", mount: outside })).isError).toBe(true);
+			session.setActiveToolsByName(["monty", "mark"]);
+			const denied = await m.execute("no-read", { code: "print('script ran')\nawait call('mark')", mount: outside });
+			expect(denied.isError).toBe(true);
+			expect(text(denied)).toContain("mount outside the session cwd requires an active read, ipython, or bash tool");
+			expect(text(denied)).not.toContain("script ran");
+			expect(mark).not.toHaveBeenCalled();
 			expect(checkout).not.toHaveBeenCalled();
 		} finally {
 			rmSync(outside, { recursive: true, force: true });

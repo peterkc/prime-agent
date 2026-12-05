@@ -723,6 +723,10 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		const [rlm, guidelines] = session.agent.state.systemPrompt.split("# Additional Guidance\n\n");
 		const route = block("routing");
 		expect(session.agent.state.tools.find((t) => t.name === "monty")?.description).toBe(block("description"));
+		const mountRule =
+			"Mounting the session directory or a subfolder needs no extra tool. Mounting an outside directory requires an active read, ipython, or bash tool.";
+		expect(block("description")).toContain(mountRule);
+		expect(doc.split("## Model-visible description")[0]).toContain(mountRule);
 		expect(block("description")).toContain(route);
 		expect(rlm).toContain(route);
 		expect(rlm).toContain("no shell loops or heredocs");

@@ -422,7 +422,7 @@ export function createMontyToolDefinition(cwd: string, host?: MontyHost): ToolDe
 	return {
 		name: "monty",
 		label: "monty",
-		description: `Run a fresh sandboxed Python script. ${MONTY_ROUTING} Use text = await call(name, args) to call an active tool. Omitting args passes {}. The result is a masked string; a refusal or tool error raises a Python exception. The current directory or optional mount is an overlay at /workspace. Writes disappear after the run; nested tool effects are not undone. Print output and the last value return as text. When the script ends, monty stops accepting calls and waits for admitted work within the wall deadline.`,
+		description: `Run a fresh sandboxed Python script. ${MONTY_ROUTING} Use text = await call(name, args) to call an active tool. Omitting args passes {}. The result is a masked string; a refusal or tool error raises a Python exception. The current directory or optional mount is an overlay at /workspace. Mounting the session directory or a subfolder needs no extra tool. Mounting an outside directory requires an active read, ipython, or bash tool. Writes disappear after the run; nested tool effects are not undone. Print output and the last value return as text. When the script ends, monty stops accepting calls and waits for admitted work within the wall deadline.`,
 		parameters: schema,
 		executionMode: "sequential",
 		abortResultGraceMs: montyDefaults.abortResultGraceMs,
