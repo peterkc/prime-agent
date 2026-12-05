@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	AGENT_MESSAGE_SOURCE,
 	AgentSessionMessageRateLimiter,
@@ -6,6 +9,7 @@ import {
 	assertAgentMessageQueueCapacity,
 	assertAgentSessionNameAvailable,
 	assertDirectAgentMessageTarget,
+	checkAgentMessageCanWait,
 	createAgentMessageHostHandlers,
 	createAgentSessionMessagePrompt,
 	createAgentSessionMessageReceipt,
@@ -14,6 +18,10 @@ import {
 	selectAgentFamily,
 	sessionNameReservationKey,
 } from "../src/core/agent-messages.js";
+
+import { AuthStorage } from "../src/core/auth-storage.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
+import { ModelRegistry, type ResolvedRequestAuth } from "../src/core/model-registry.js";
 
 const root = { id: "root", depth: 0, status: "running" as const, sessionPath: "/root" };
 const child = {
@@ -188,6 +196,189 @@ describe("agent session bus", () => {
 			}),
 		).rejects.toThrow("broadcast cannot be combined with receiver_role/receiver_name");
 		expect(sendAgentMessage).not.toHaveBeenCalled();
+	});
+
+	describe("sender can_wait check", () => {
+		const message = "  private status  ";
+		const marked = { message, can_wait: true, receiver_role: "sibling", receiver_name: "sibling" };
+		const family = async () => [
+			{ relationship: "sibling" as const, entry: sibling },
+			{ relationship: "sibling" as const, entry: { ...sibling, id: "peer" } },
+			{ relationship: "child" as const, entry: child },
+			{ relationship: "parent" as const, entry: root },
+		];
+		const forward = vi.fn();
+		const server = createServer();
+		let registry: ModelRegistry;
+		let request = createDeferred<{
+			res: ServerResponse;
+			body: { model: string; reasoning_effort: string; messages: { role: string; content: string }[] };
+		}>();
+		const readRequest = vi.fn();
+		const captureLog = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+		let log: ReturnType<typeof captureLog>;
+		const send = createAgentMessageHostHandlers({
+			family,
+			sendAgentMessage: forward,
+			checkCanWait: (text, signal) => checkAgentMessageCanWait(registry, text, signal),
+		})["agent_message.send"]!;
+
+		beforeEach(async () => {
+			log = captureLog();
+			forward.mockClear().mockResolvedValue({ id: "receipt" });
+			readRequest.mockClear();
+			request = createDeferred();
+			server.on("request", async (req, res) => {
+				let body = "";
+				for await (const chunk of req) body += chunk;
+				readRequest(req.headers.authorization);
+				request.resolve({ res, body: JSON.parse(body) });
+			});
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			const address = server.address();
+			if (!address || typeof address === "string") throw new Error("No loopback port");
+			registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+			registry.registerProvider("codex-lb", {
+				baseUrl: `http://127.0.0.1:${address.port}`,
+				api: "openai-completions",
+				apiKey: "test-key",
+				models: [
+					{
+						id: "gpt-6.2-sol",
+						name: "Judge",
+						reasoning: true,
+						input: ["text"],
+						contextWindow: 4096,
+						maxTokens: 64,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					},
+				],
+			});
+		});
+		afterEach(async () => {
+			try {
+				server.closeAllConnections();
+				await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+			} finally {
+				server.removeAllListeners("request");
+				vi.useRealTimers();
+				log.mockRestore();
+			}
+		});
+		function answer(res: ServerResponse, text: string) {
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			res.end(
+				`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+			);
+		}
+		function expectLog(reason: string) {
+			const line = `^\\[agent_message\\.can_wait\\] outcome=${reason === "no" ? "kept" : "dropped"} reason=${reason} elapsedMs=\\d+$`;
+			expect(log.mock.calls).toEqual([[expect.stringMatching(new RegExp(line))]]);
+		}
+		it.each([
+			[" no ", "no"],
+			["YES", "yes"],
+			["maybe", "other"],
+			["", "other"],
+			["NO.", "other"],
+			["provider-error", "error"],
+		])("forwards after one verdict %j, logging only %s and timing", async (reply, reason) => {
+			const sending = send(marked);
+			const { res, body } = await request.promise;
+			expect(forward).not.toHaveBeenCalled();
+			if (reason === "error") res.writeHead(400).end("private provider failure");
+			else answer(res, reply);
+			expect(await sending).toEqual({ id: "receipt" });
+			expect(forward.mock.calls).toEqual([
+				[{ target: "sibling", receiverRole: "sibling", message, ...(reason === "no" ? { canWait: true } : {}) }],
+			]);
+			expect(readRequest.mock.calls).toEqual([["Bearer test-key"]]);
+			expect(body).toMatchObject({ model: "gpt-6.2-sol", reasoning_effort: "low" });
+			expectLog(reason);
+		});
+		it("does not pass message, prompt or reply text to its logger", async () => {
+			const sending = send(marked);
+			const { res, body } = await request.promise;
+			const reply = "private reply";
+			answer(res, reply);
+			await sending;
+			const logged = JSON.stringify(log.mock.calls);
+			for (const text of [message, body.messages[0]!.content.split("\n")[0]!, reply])
+				expect(logged).not.toContain(text);
+			expectLog("other");
+		});
+		it("uses the approved prompt and checks a name-only target", async () => {
+			const sending = send({ receiver_name: "peer", message: "{text}", can_wait: true });
+			const { res, body } = await request.promise;
+			answer(res, "YES");
+			await sending;
+			expect(forward.mock.calls).toEqual([[{ target: "peer", targetKind: "name", message: "{text}" }]]);
+			expect(body.messages.map((m) => m.role)).toEqual(["developer", "user"]);
+			expect(
+				createHash("sha256")
+					.update(body.messages.map((m) => m.content).join("\n---\n"))
+					.digest("hex"),
+			).toBe("bac95d5c1ec896baaf717b611c4aec7017abfa76c3a8f59def659252a8ead052");
+		});
+		it.each(["no-model", "no-auth"])("drops the mark without contacting the provider: %s", async (reason) => {
+			if (reason === "no-model") registry.unregisterProvider("codex-lb");
+			else vi.spyOn(registry, "getApiKeyAndHeaders").mockResolvedValue({ ok: false, error: "private auth failure" });
+			await send(marked);
+			expect(forward.mock.calls).toEqual([[{ target: "sibling", receiverRole: "sibling", message }]]);
+			expect(readRequest).not.toHaveBeenCalled();
+			expectLog(reason);
+		});
+		it.each(["auth deadline", "model deadline", "cell abort"])(
+			"forwards without a mark on %s, ignoring a late answer",
+			async (mode) => {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+				const cell = new AbortController();
+				const auth = createDeferred<ResolvedRequestAuth>();
+				if (mode === "auth deadline") vi.spyOn(registry, "getApiKeyAndHeaders").mockReturnValue(auth.promise);
+				const sending = send(marked, { toolCallId: "cell", calls: [], signal: cell.signal, terminate: vi.fn() });
+				const res = mode === "auth deadline" ? undefined : (await request.promise).res;
+				await vi.advanceTimersByTimeAsync(4999);
+				expect(forward).not.toHaveBeenCalled();
+				if (mode === "cell abort") cell.abort();
+				else await vi.advanceTimersByTimeAsync(1);
+				await sending;
+				auth.resolve({ ok: true, apiKey: "test-key" });
+				if (res) answer(res, "NO");
+				await vi.advanceTimersByTimeAsync(0);
+				expect(forward.mock.calls).toEqual([[{ target: "sibling", receiverRole: "sibling", message }]]);
+				expect(readRequest).toHaveBeenCalledTimes(mode === "auth deadline" ? 0 : 1);
+				expectLog(mode === "cell abort" ? "aborted" : "timeout");
+			},
+		);
+		it("applies one dropped verdict to the entire broadcast", async () => {
+			const sending = send({ target: "all", message, can_wait: true });
+			const { res } = await request.promise;
+			expect(forward).not.toHaveBeenCalled();
+			answer(res, "YES");
+			await sending;
+			expect(readRequest).toHaveBeenCalledTimes(1);
+			expect(forward.mock.calls).toEqual(
+				(await family()).map(({ entry, relationship }) => [
+					{ target: entry.id, receiverRole: relationship, message },
+				]),
+			);
+		});
+		it.each([
+			[{}, "sibling", {}],
+			[{ can_wait: false }, "sibling", { canWait: false }],
+			[{ can_wait: true, reply_to: "id" }, "sibling", { canWait: true, replyTo: "id" }],
+			[{ can_wait: true }, "parent", { canWait: true }],
+			[{ can_wait: true }, "child", { canWait: true }],
+		] as const)("preserves scheduling without a check for %j to %s", async (fields, role, scheduling) => {
+			const find = vi.spyOn(registry, "find").mockReturnValue(undefined);
+			await send({ message, receiver_role: role, ...(role === "parent" ? {} : { receiver_name: role }), ...fields });
+			expect(find).not.toHaveBeenCalled();
+			expect(forward.mock.calls).toEqual([
+				[{ message, target: role === "parent" ? "root" : role, receiverRole: role, ...scheduling }],
+			]);
+			expect(log).not.toHaveBeenCalled();
+		});
 	});
 
 	it("rejects non-all string targets and the removed roster call at the host boundary", async () => {

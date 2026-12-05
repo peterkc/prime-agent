@@ -64,6 +64,7 @@ if child is not None:
 - Before setting `can_wait=True`, ask: "Will someone stop, wait or come to harm
   until the recipient reads this?" Set it only when the answer is no. If uncertain,
   omit it. A message that needs no reply is not necessarily safe to delay.
+- A model check can drop a `can_wait` mark. The message then steers.
 - Never mark stop/cancel, relayed user instructions, a reply someone awaits,
   a request that starts work, a blocker or conflict, or a harmful time limit.
 - On supported Cotal receivers, a marked message waits outside the active run.
