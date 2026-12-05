@@ -1,0 +1,1 @@
+- Added an optional host input controller for direct `AgentSession` construction. `createAgentSession` does not yet accept it. With a controller, `steer()` and `followUp()` called during `agent_settled` return `"queued"` before admission and report admission or preparation errors through `extensionRunner.onError`. Outside `agent_settled`, those errors reject the call.

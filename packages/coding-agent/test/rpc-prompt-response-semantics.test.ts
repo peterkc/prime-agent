@@ -19,10 +19,12 @@ import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import type * as Shell from "../src/utils/shell.ts";
 import { killTrackedDetachedChildren } from "../src/utils/shell.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { TestInputController } from "./suite/input-controller-host.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
+	onWrite: undefined as (() => void) | undefined,
 	lineHandler: undefined as ((line: string) => void) | undefined,
 }));
 
@@ -32,6 +34,7 @@ vi.mock("../src/core/output-guard.js", () => ({
 	waitForRawStdoutBackpressure: vi.fn(async () => {}),
 	writeRawStdout: (line: string) => {
 		rpcIo.outputLines.push(line);
+		rpcIo.onWrite?.();
 	},
 }));
 
@@ -90,6 +93,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function createRuntimeHost(options: {
+	inputController?: TestInputController;
 	withAuth: boolean;
 	responseDelayMs: number;
 	model?: Model<any>;
@@ -134,6 +138,7 @@ async function createRuntimeHost(options: {
 	}
 
 	const session = new AgentSession({
+		inputController: options.inputController,
 		agent,
 		sessionManager,
 		settingsManager,
@@ -278,6 +283,78 @@ describe("RPC prompt response semantics", () => {
 			}
 			expect(parseOutputLines(rpcIo.outputLines).filter((line) => line.type === "agent_start")).toHaveLength(0);
 		} finally {
+			await cleanup();
+		}
+	});
+
+	it("writes the host-admitted started response before agent_start and message events", async () => {
+		const inputController = new TestInputController();
+		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0, inputController });
+		try {
+			const settled = new Promise<void>((resolve) => {
+				rpcIo.onWrite = () => {
+					if (parseOutputLines(rpcIo.outputLines).some((line) => line.type === "agent_settled")) resolve();
+				};
+			});
+			lineHandler(JSON.stringify({ id: "start", type: "prompt", message: "Hello" }));
+			await settled;
+			expect(inputController.admissions).toHaveLength(1);
+			expect(getPromptResponses(rpcIo.outputLines, "start")).toEqual([
+				{ id: "start", type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+			]);
+			const records = parseOutputLines(rpcIo.outputLines);
+			const response = records.findIndex((line) => line.type === "response" && line.id === "start");
+			for (const type of ["agent_start", "message_start", "message_end"]) {
+				expect(
+					records.findIndex((line) => line.type === type),
+					type,
+				).toBeGreaterThan(response);
+			}
+		} finally {
+			rpcIo.onWrite = undefined;
+			await cleanup();
+		}
+	});
+
+	it("reports a host-admitted intercepted prompt as handled without agent_settled", async () => {
+		const inputController = new TestInputController();
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			inputController,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("input", () => ({ action: "handled" }));
+				},
+			]),
+		});
+		try {
+			const response = new Promise<void>((resolve) => {
+				rpcIo.onWrite = () => {
+					if (getPromptResponses(rpcIo.outputLines, "intercept").length) resolve();
+				};
+			});
+			lineHandler(JSON.stringify({ id: "intercept", type: "prompt", message: "intercept me" }));
+			await response;
+			const state = new Promise<void>((resolve) => {
+				rpcIo.onWrite = () => {
+					if (
+						parseOutputLines(rpcIo.outputLines).some(
+							(line) => line.id === "state" && line.command === "get_state",
+						)
+					)
+						resolve();
+				};
+			});
+			lineHandler(JSON.stringify({ id: "state", type: "get_state" }));
+			await state;
+			expect(getPromptResponses(rpcIo.outputLines, "intercept")).toEqual([
+				{ id: "intercept", type: "response", command: "prompt", success: true, data: { disposition: "handled" } },
+			]);
+			expect(inputController.admissions).toHaveLength(1);
+			expect(parseOutputLines(rpcIo.outputLines).filter((line) => line.type === "agent_settled")).toEqual([]);
+		} finally {
+			rpcIo.onWrite = undefined;
 			await cleanup();
 		}
 	});
