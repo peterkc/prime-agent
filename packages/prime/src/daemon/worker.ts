@@ -1,5 +1,6 @@
 import {
 	type AgentSession,
+	AgentSessionRuntime,
 	createAgentSession,
 	DefaultResourceLoader,
 	getAgentDir,
@@ -29,15 +30,16 @@ export async function loadWorkerResources(cwd: string, agentDir: string) {
 async function serve() {
 	const inputController = new DaemonInput();
 	let session: AgentSession | undefined;
+	let runtime: AgentSessionRuntime | undefined;
 	let lease: SessionLease | undefined;
 	let closed = false;
 	async function close() {
 		closed = true;
 		try {
-			if (session) {
-				await session.abort({ reason: "restart" });
+			if (runtime) {
+				await runtime.dispose();
 				await inputController.waitForIdle();
-				session.dispose();
+				runtime = undefined;
 				session = undefined;
 			}
 		} finally {
@@ -73,12 +75,20 @@ async function serve() {
 					resourceLoader,
 				})
 			).session;
-			if (descriptor.model) {
+			runtime = new AgentSessionRuntime(
+				session,
+				{ cwd, agentDir, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
+				async () => {
+					throw new Error("Hosted session replacement is not supported");
+				},
+			);
+			if (command.create && descriptor.model) {
 				const result = resolveCliModel({ cliModel: descriptor.model, modelRuntime });
 				if (!result.model) throw new Error(result.error ?? "Unknown model");
 				await session.setModel(result.model);
 			}
-			if (descriptor.name && session.sessionName !== descriptor.name) session.setSessionName(descriptor.name);
+			if (command.create && descriptor.name && session.sessionName !== descriptor.name)
+				session.setSessionName(descriptor.name);
 			await session.bindExtensions({ mode: "rpc" });
 			return { opened: true };
 		}
@@ -119,4 +129,7 @@ async function serve() {
 	await new Promise<void>((resolve) => process.once("disconnect", resolve));
 	await close();
 }
-if (import.meta.main) await serve();
+if (import.meta.main) {
+	await serve();
+	process.exit(0);
+}

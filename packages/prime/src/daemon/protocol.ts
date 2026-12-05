@@ -71,7 +71,7 @@ export function decodeCommand(frame: unknown): { id: string; command: Command } 
 export type Reply =
 	| { id: string; success: true; data: unknown }
 	| { id: string; success: false; code: string; error: string };
-export function failure(id: string, error: unknown): Reply {
+export function failure(id: string, error: unknown): Extract<Reply, { success: false }> {
 	return {
 		id,
 		success: false,
@@ -87,7 +87,7 @@ export interface Descriptor {
 	model?: string;
 }
 export type WorkerCommand =
-	| { type: "open"; descriptor: Descriptor; create: boolean; transport: "cotal" | "native" }
+	| { type: "open"; descriptor: Descriptor; create: boolean }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "abort" | "wait_for_idle" | "close" };
 export interface WorkerRequest {

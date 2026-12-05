@@ -5,7 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync }
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import lockfile from "proper-lockfile";
 import {
 	type Command,
@@ -20,14 +20,37 @@ import {
 } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
-class RootWorker {
-	readonly child = fork(new URL("./worker.js", import.meta.url), [], {
+// Startup may initialize an SDK and global extensions before accepting commands.
+const OPEN_MS = 60_000;
+// Graceful shutdown may flush credentials and call extension shutdown handlers.
+const CLOSE_MS = 15_000;
+// Give disconnect and each signal time to take effect before escalating.
+const EXIT_MS = 5_000;
+async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new DaemonError("worker_timeout", label)), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+function launchWorker() {
+	return fork(new URL("./worker.js", import.meta.url), [], {
 		stdio: ["ignore", "ignore", "inherit", "ipc"],
 		execArgv: [],
 	});
+}
+class RootWorker {
 	readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 	readonly exited: Promise<void>;
-	constructor(onExit: () => void) {
+	readonly child: ReturnType<typeof launchWorker>;
+	constructor(child: ReturnType<typeof launchWorker>, onExit: () => void) {
+		this.child = child;
 		this.child.on("message", (reply: Reply) => {
 			const waiter = this.pending.get(reply.id);
 			if (!waiter) return;
@@ -37,18 +60,25 @@ class RootWorker {
 		});
 		this.exited = new Promise((done) => {
 			// After an explicit IPC disconnect Node can emit exit without close (there are no stdio pipes to drain).
-			this.child.once("exit", () => {
+			const finish = (error: Error) => {
 				onExit();
-				for (const waiter of this.pending.values())
-					waiter.reject(new DaemonError("command_result_uncertain", "Worker exited after dispatch"));
+				for (const waiter of this.pending.values()) waiter.reject(error);
 				this.pending.clear();
 				done();
+			};
+			this.child.once("exit", () =>
+				finish(new DaemonError("command_result_uncertain", "Worker exited after dispatch")),
+			);
+			this.child.on("error", (error) => {
+				if (this.child.pid === undefined) finish(new DaemonError("command_not_dispatched", error.message));
+				else if (this.child.exitCode !== null || this.child.signalCode !== null)
+					finish(new DaemonError("command_result_uncertain", error.message));
+				else {
+					for (const waiter of this.pending.values())
+						waiter.reject(new DaemonError("command_result_uncertain", error.message));
+					this.pending.clear();
+				}
 			});
-		});
-		this.child.on("error", (error) => {
-			for (const waiter of this.pending.values())
-				waiter.reject(new DaemonError("command_result_uncertain", error.message));
-			this.pending.clear();
 		});
 	}
 	send(command: WorkerCommand): Promise<unknown> {
@@ -61,12 +91,25 @@ class RootWorker {
 			});
 		});
 	}
+	async terminate() {
+		if (this.child.connected) this.child.disconnect();
+		for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+			try {
+				await bounded(this.exited, EXIT_MS, "Worker did not exit");
+				return;
+			} catch {
+				this.child.kill(signal);
+			}
+		}
+		await bounded(this.exited, EXIT_MS, "Worker survived SIGKILL");
+	}
 	async close() {
 		try {
-			await this.send({ type: "close" });
+			await bounded(this.send({ type: "close" }), CLOSE_MS, "Worker did not close");
+		} catch (error) {
+			if (!(error instanceof DaemonError && error.code === "worker_timeout")) throw error;
 		} finally {
-			if (this.child.connected) this.child.disconnect();
-			await this.exited;
+			await this.terminate();
 		}
 	}
 }
@@ -74,10 +117,14 @@ interface Root {
 	descriptor: Descriptor;
 	worker?: RootWorker;
 	opening?: Promise<RootWorker>;
-	closing?: boolean;
+	closing?: Promise<void>;
+	removing?: boolean;
 	lastError?: string;
 }
-export async function supervise() {
+export async function supervise(
+	launch = launchWorker,
+	ready: (pid: number) => void = (pid: number) => process.send?.({ ready: true, pid }),
+) {
 	const path = socketPath(),
 		dir = dirname(path),
 		roster = join(dir, "roster.json");
@@ -89,16 +136,6 @@ export async function supervise() {
 	const roots = new Map<string, Root>();
 	const clients = new Set<Socket>();
 	let stopping = false;
-	const transportSetting: unknown = SettingsManager.create(process.cwd(), getAgentDir(), {
-		projectTrusted: false,
-	}).getGlobalSettings();
-	const transport =
-		transportSetting &&
-		typeof transportSetting === "object" &&
-		"agentMessageTransport" in transportSetting &&
-		transportSetting.agentMessageTransport === "native"
-			? "native"
-			: "cotal";
 	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
 	const summary = (r: Root) => ({
 		...r.descriptor,
@@ -107,21 +144,26 @@ export async function supervise() {
 		error: r.lastError,
 	});
 	function open(root: Root, create: boolean): Promise<RootWorker> {
+		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
+			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
-		const worker = new RootWorker(() => {
+		const worker = new RootWorker(launch(), () => {
 			if (root.worker === worker) root.worker = undefined;
 		});
 		root.worker = worker;
 		root.opening = (async () => {
 			try {
-				await worker.send({ type: "open", descriptor: root.descriptor, create, transport });
+				await bounded(
+					worker.send({ type: "open", descriptor: root.descriptor, create }),
+					OPEN_MS,
+					"Worker did not open",
+				);
 				root.lastError = undefined;
 				return worker;
 			} catch (error) {
 				root.lastError = String(error);
-				if (worker.child.connected) worker.child.disconnect();
-				await worker.exited;
+				await worker.terminate();
 				throw error;
 			} finally {
 				root.opening = undefined;
@@ -129,14 +171,14 @@ export async function supervise() {
 		})();
 		return root.opening;
 	}
-	async function close(root: Root) {
-		root.closing = true;
-		try {
+	function close(root: Root) {
+		root.closing ??= (async () => {
 			const w = root.opening ? await root.opening : root.worker;
 			if (w) await w.close();
-		} finally {
-			root.closing = false;
-		}
+		})().finally(() => {
+			root.closing = undefined;
+		});
+		return root.closing;
 	}
 	async function dispatch(command: Command): Promise<unknown> {
 		if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
@@ -167,16 +209,31 @@ export async function supervise() {
 				persist();
 			} catch (error) {
 				roots.delete(id);
+				persist();
 				if (root.worker) await close(root);
 				throw error;
 			}
-			if (command.message) await worker.send({ type: "prompt", activeSessionId: id, message: command.message });
+			if (command.message) {
+				try {
+					await worker.send({ type: "prompt", activeSessionId: id, message: command.message });
+				} catch (error) {
+					const result = failure(id, error);
+					return { ...summary(root), promptError: { code: result.code, message: result.error } };
+				}
+			}
 			return summary(root);
 		}
 		const root = roots.get(command.activeSessionId);
-		if (!root || root.closing) throw new DaemonError("command_not_dispatched", "Session is not available");
+		if (!root || root.removing || (root.closing && command.type !== "kill"))
+			throw new DaemonError("command_not_dispatched", "Session is not available");
 		if (command.type === "kill") {
-			await close(root);
+			root.removing = true;
+			try {
+				await close(root);
+			} catch (error) {
+				root.removing = false;
+				throw error;
+			}
 			roots.delete(command.activeSessionId);
 			persist();
 			return { closed: true };
@@ -235,17 +292,14 @@ export async function supervise() {
 			const descriptors: Descriptor[] = JSON.parse(readFileSync(roster, "utf8"));
 			for (const descriptor of descriptors) roots.set(descriptor.activeSessionId, { descriptor });
 		}
-		for (const root of roots.values()) {
-			try {
-				await open(root, false);
-			} catch {
-				/* The roster holds the error; reopen on request. */
-			}
-		}
 		server.listen(path);
 		await once(server, "listening");
 		chmodSync(path, 0o600);
-		process.send?.({ ready: true, pid: process.pid });
+		ready(process.pid);
+		for (const root of roots.values())
+			void open(root, false).catch(() => {
+				/* open records the cause for status. */
+			});
 		process.once("SIGTERM", stop);
 		await stopped;
 	} finally {
@@ -264,7 +318,7 @@ if (import.meta.main) {
 	try {
 		await supervise();
 	} catch (error) {
-		process.send?.({ error: String(error) });
+		process.send?.({ error: String(error), code: (error as NodeJS.ErrnoException)?.code });
 		console.error(error);
 		process.exitCode = 1;
 	} finally {

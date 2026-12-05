@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 import { fork } from "node:child_process";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { APP_NAME, configureHttpDispatcher, type MainOptions, main } from "@earendil-works/pi-coding-agent";
+import {
+	APP_NAME,
+	configureHttpDispatcher,
+	ENV_AGENT_DIR,
+	type MainOptions,
+	main,
+} from "@earendil-works/pi-coding-agent";
 import { DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
@@ -19,8 +27,12 @@ async function daemon(args: string[]): Promise<unknown> {
 			return await new Promise((resolve, reject) => {
 				child.once("error", reject);
 				child.once("exit", (code) => reject(new Error(`Supervisor exited before ready: ${code}`)));
-				child.once("message", (message: { ready?: boolean; pid?: number; error?: string }) =>
-					message.ready ? resolve({ pid: message.pid }) : reject(new Error(message.error)),
+				child.once("message", (message: { ready?: boolean; pid?: number; error?: string; code?: string }) =>
+					message.ready
+						? resolve({ pid: message.pid })
+						: reject(
+								new DaemonError(message.code ?? "daemon_error", message.error ?? "Supervisor startup failed"),
+							),
 				);
 			});
 		} finally {
@@ -28,6 +40,8 @@ async function daemon(args: string[]): Promise<unknown> {
 			child.unref();
 		}
 	}
+	if (verb === "wait" && rest[0] === "--help")
+		return "Wait returns when no run is active, even if inputs are suspended or queued for a later turn.";
 	if (verb === "create") {
 		const { values, positionals } = parseArgs({
 			args: rest,
@@ -83,9 +97,29 @@ export async function run(
 	if (setupExitCode !== undefined) process.exitCode = setupExitCode;
 	else {
 		applyNetworkDefault(argv);
-		if (argv[0] === "daemon") {
+		// Match pi's global --agent-dir before dispatch, but leave normal pi arguments untouched.
+		let i = 0;
+		while (argv[i] === "--agent-dir" && argv[i + 1]) i += 2;
+		if (argv[i] === "daemon") {
 			try {
-				console.log(JSON.stringify(await daemon(argv.slice(1))));
+				const args: string[] = [];
+				for (let j = 0; j < argv.length; j++) {
+					if (j === i) continue;
+					if (argv[j] === "--") {
+						args.push(...argv.slice(j));
+						break;
+					}
+					if (argv[j] !== "--agent-dir") {
+						args.push(argv[j]);
+						continue;
+					}
+					const dir = argv[++j];
+					if (!dir) throw new Error("--agent-dir requires a directory");
+					process.env[ENV_AGENT_DIR] = resolve(
+						dir === "~" ? homedir() : dir.startsWith("~/") ? resolve(homedir(), dir.slice(2)) : dir,
+					);
+				}
+				console.log(JSON.stringify(await daemon(args)));
 			} catch (error) {
 				process.exitCode = 1;
 				console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : String(error));

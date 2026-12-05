@@ -16,9 +16,9 @@ prime-agent daemon kill ID
 prime-agent daemon stop
 ```
 
-Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer once the host input queue is idle. If a worker dies, `list` shows its session as stopped. The next request or supervisor start reopens it. `kill` removes it from the startup roster without deleting its transcript. Do not resend a command whose result is uncertain; inspect the transcript first.
+Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer when no run is active, even if inputs are suspended or queued for a later turn. If a worker dies, `list` shows its session as stopped. The next request or supervisor start reopens it. `kill` removes it from the startup roster without deleting its transcript. Do not resend a command whose result is uncertain; inspect the transcript first.
 
-Hosted sessions load global settings and extensions, including Prime’s built-in Python extension, but not project-local settings or extensions. Pi still reads context files such as `AGENTS.md` in the working directory and its parents.
+Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They do not load project settings, extensions, skills (including project `.pi/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md`.
 
 A daemon worker holds the writer lease for its transcript. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. Do not use `--session` or `-c` outside the daemon to write a hosted transcript. Interactive attach is planned for stage 2c.
 

@@ -5,6 +5,8 @@ import type {
 	SessionInputPort,
 } from "@earendil-works/pi-coding-agent";
 
+import { DaemonError } from "./protocol.ts";
+
 type Disposition = Awaited<InputTicket["accepted"]>;
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -130,7 +132,13 @@ export class DaemonInput implements SessionInputController {
 					() => epoch === this.epoch,
 				);
 				if (!committed) {
-					this.queue.unshift(...batch.filter((a) => this.actions.has(a.input)));
+					if (epoch !== this.epoch) {
+						for (const a of batch)
+							if (this.actions.has(a.input))
+								this.notDelivered(a.input, {
+									error: new DaemonError("input_not_delivered", "Input interrupted before delivery"),
+								});
+					} else this.queue.unshift(...batch.filter((a) => this.actions.has(a.input)));
 					return;
 				}
 				for (const a of [...batch, ...this.injected]) {
