@@ -40,7 +40,9 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 	const { request } = parsed;
 	const { providerRef } = request;
 
-	const provider = findMatchingProviders(modelRuntime.getProviders(), providerRef)[0];
+	const provider =
+		findMatchingProviders(modelRuntime.getProviders(), providerRef)[0] ??
+		modelRuntime.getHiddenLoginProvider(providerRef);
 	if (!provider) {
 		const loginProviders = modelRuntime
 			.getProviders()

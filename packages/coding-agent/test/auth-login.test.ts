@@ -112,7 +112,7 @@ const bothMethods: Provider["auth"] = {
 	},
 };
 
-async function setup(auth: Provider["auth"], providerId = PROVIDER_ID) {
+async function setup(auth: Provider["auth"]) {
 	const credentials = AuthStorage.inMemory();
 	const modelRuntime = await ModelRuntime.create({
 		credentials,
@@ -120,7 +120,7 @@ async function setup(auth: Provider["auth"], providerId = PROVIDER_ID) {
 		modelsStore: new InMemoryModelsStore(),
 		allowModelNetwork: false,
 	});
-	modelRuntime.registerNativeProvider(testProvider(auth, providerId));
+	modelRuntime.registerNativeProvider(testProvider(auth, PROVIDER_ID));
 	return { credentials, modelRuntime };
 }
 

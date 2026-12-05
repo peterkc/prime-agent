@@ -275,6 +275,16 @@ export class ModelRuntime implements Models {
 		try {
 			if (options.refreshOnCreate !== false) {
 				await runtime.refresh({ allowNetwork: refreshFromNetwork, signal });
+				// On later failures refresh keeps the last known visibility. At startup there is no snapshot yet.
+				const availabilityError = runtime.availabilityError;
+				if (availabilityError && !signal?.aborted && !runtime.hasRadiusCredential) {
+					const credential = await credentials.read(RADIUS_PROVIDER_ID, { signal }).catch(() => undefined);
+					if (credential && !signal?.aborted) {
+						runtime.configureRadiusProviders(true);
+						await runtime.refresh({ providers: [RADIUS_PROVIDER_ID], allowNetwork: false, signal });
+						runtime.availabilityError = availabilityError;
+					}
+				}
 			}
 		} finally {
 			if (timeout) clearTimeout(timeout);
@@ -286,7 +296,9 @@ export class ModelRuntime implements Models {
 		this.hasRadiusCredential = hasRadius;
 		this.builtins.clear();
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
-		if (!hasRadius && !this.config.getProvider(RADIUS_PROVIDER_ID)) this.builtins.delete(RADIUS_PROVIDER_ID);
+		if (!hasRadius && !this.config.getProvider(RADIUS_PROVIDER_ID) && !process.env.RADIUS_API_KEY) {
+			this.builtins.delete(RADIUS_PROVIDER_ID);
+		}
 		for (const providerId of this.config.getProviderIds()) {
 			const config = this.config.getProvider(providerId);
 			if (config?.oauth !== RADIUS_PROVIDER_ID || !config.baseUrl) continue;
@@ -453,6 +465,13 @@ export class ModelRuntime implements Models {
 			}
 			throw error;
 		}
+	}
+
+	/** A first-time CLI login can address Radius by id without listing it as configured. */
+	getHiddenLoginProvider(providerId: string): Provider | undefined {
+		return providerId === RADIUS_PROVIDER_ID && !this.getProvider(providerId)
+			? this.defaultBuiltins.get(providerId)
+			: undefined;
 	}
 
 	getProviders(): readonly Provider[] {
@@ -896,7 +915,10 @@ export class ModelRuntime implements Models {
 	): Promise<Credential> {
 		const signal = operationSignal(interaction.signal);
 		return this.enqueueCredentialOperation(providerId, signal, async () => {
-			const credential = await this.models.login(providerId, type, { ...interaction, signal }, options);
+			const hidden = this.getHiddenLoginProvider(providerId);
+			const models = hidden ? createModels({ credentials: this.credentials }) : this.models;
+			if (hidden) models.setProvider(hidden);
+			const credential = await models.login(providerId, type, { ...interaction, signal }, options);
 			await this.synchronizeCredentialState(providerId, "login", credential, signal);
 			return credential;
 		});

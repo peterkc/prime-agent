@@ -1,2 +1,2 @@
 - Removed automatic MCP server setup from CLI Radius login.
-- Changed Radius to appear only when configured or already signed in.
+- Changed Radius to appear only when configured in `models.json`, signed in, or given `RADIUS_API_KEY`.
