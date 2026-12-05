@@ -95,7 +95,9 @@ describe("monty", () => {
 	) {
 		const runtime = new MontyRuntime({ ...montyDefaults, ...limits }, load);
 		runtimes.push(runtime);
-		return wrapToolDefinition(createMontyToolDefinition(dir, { runtime, createDispatch, mask }));
+		return wrapToolDefinition(
+			createMontyToolDefinition(dir, { runtime, activeToolNames: () => ["monty"], createDispatch, mask }),
+		);
 	}
 	it("resolves the compiled worker from the configured package directory", () => {
 		vi.stubEnv("PI_PACKAGE_DIR", dir);
@@ -332,6 +334,37 @@ describe("monty", () => {
 			expect(row.details.calls).toHaveLength(1);
 		},
 	);
+	it("checks the current active tools before opening an outside mount", async () => {
+		const { session } = await setup();
+		session.setActiveToolsByName(["monty"]);
+		const m = tool(session);
+		const outside = mkdtempSync(`${dir}-sibling-`);
+		try {
+			mkdirSync(join(dir, "sub"));
+			symlinkSync(outside, join(dir, "link"));
+			const { Monty } = loadMonty();
+			const start = vi.spyOn(Monty, "create").mockRejectedValue(new Error("unexpected worker start"));
+			for (const mount of [outside, "link"]) {
+				const denied = await m.execute("denied", { code: "42", mount });
+				expect(denied.isError).toBe(true);
+				expect(text(denied)).toContain(
+					"mount outside the session cwd requires an active read, ipython, or bash tool",
+				);
+			}
+			expect(start).not.toHaveBeenCalled();
+			start.mockRestore();
+			for (const mount of [undefined, "sub"])
+				expect(text(await m.execute("inside", { code: "42", mount }))).toBe("42");
+			session.setActiveToolsByName(["monty", "ipython"]);
+			expect(text(await m.execute("outside", { code: "42", mount: outside }))).toBe("42");
+			session.setActiveToolsByName(["monty"]);
+			const checkout = vi.spyOn(Monty.prototype, "checkout");
+			expect((await m.execute("revoked", { code: "42", mount: outside })).isError).toBe(true);
+			expect(checkout).not.toHaveBeenCalled();
+		} finally {
+			rmSync(outside, { recursive: true, force: true });
+		}
+	});
 	it("isolates overlay writes across fresh checkouts and rejects invalid mounts before any call", async () => {
 		const alt = join(dir, "alt");
 		mkdirSync(alt);
@@ -696,6 +729,7 @@ except Exception as e:
 		runtimes.push(runtime);
 		const host = {
 			runtime,
+			activeToolNames: () => ["monty"],
 			createDispatch: () => async () => {
 				started.resolve();
 				return { text: "ok" };

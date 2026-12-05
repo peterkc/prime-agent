@@ -11442,6 +11442,7 @@ export class AgentSession {
 				},
 				monty: {
 					runtime: this._monty,
+					activeToolNames: () => this.getActiveToolNames(),
 					createDispatch: () => this._createPythonToolDispatch({ tail: Promise.resolve() }).call,
 					mask: (result) => this._maskToolOutput(result),
 				},

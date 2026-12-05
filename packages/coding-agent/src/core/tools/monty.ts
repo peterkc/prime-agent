@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inspect } from "node:util";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
@@ -48,11 +49,24 @@ export const montyDefaults = {
 const virtualPath = "/workspace";
 const schema = Type.Object({ code: Type.String(), mount: Type.Optional(Type.String()) });
 
-function parseMount(cwd: string, mount: unknown): string {
-	if (mount === undefined) return cwd;
+function parseMount(cwd: string, mount: unknown, activeTools: readonly string[]): string {
+	if (mount === undefined) return realpathSync.native(cwd);
 	if (typeof mount !== "string" || !mount.trim() || mount.includes("\0"))
 		throw new Error("mount must be a nonblank directory path without NUL");
-	return resolve(cwd, mount);
+	const path = resolve(cwd, mount);
+	let hostPath: string;
+	let fromCwd: string;
+	try {
+		hostPath = realpathSync.native(path);
+		fromCwd = relative(realpathSync.native(cwd), hostPath);
+	} catch (error) {
+		throw new Error(`mount ${path}: ${errorMessage(error)}`);
+	}
+	const outside = fromCwd === ".." || fromCwd.startsWith(`..${sep}`) || isAbsolute(fromCwd);
+	if (outside && !activeTools.some((name) => name === "read" || name === "ipython" || name === "bash")) {
+		throw new Error("mount outside the session cwd requires an active read, ipython, or bash tool");
+	}
+	return hostPath;
 }
 
 // Monty represents Python dictionaries as Maps, including dictionaries nested in lists.
@@ -162,6 +176,7 @@ interface Details {
 }
 export interface MontyHost {
 	readonly runtime: MontyRuntime;
+	activeToolNames(): readonly string[];
 	createDispatch(): (payload: Record<string, unknown>, context: PythonToolCallContext) => Promise<{ text: string }>;
 	mask(result: AgentToolResult<Details>): AgentToolResult<unknown>;
 }
@@ -245,7 +260,7 @@ export class MontyRuntime {
 			signal.throwIfAborted();
 			if (typeof code !== "string" || !code.trim() || code.includes("\0"))
 				throw new Error("code must be nonblank Python source without NUL");
-			const hostPath = parseMount(cwd, mount);
+			const hostPath = parseMount(cwd, mount, host.activeToolNames());
 			const { Monty, MountDir, CollectString, MontyRuntimeError, MontySyntaxError } = this.load();
 			const collector = new CollectString(limits.captureBytes);
 			capture = collector;
