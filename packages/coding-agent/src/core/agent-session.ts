@@ -367,14 +367,7 @@ import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
-import {
-	type CodemodeNestedCall,
-	codemodeCallableTools,
-	cut,
-	errorText,
-	resultText,
-	waitForQueue,
-} from "./tools/codemode.js";
+import { codemodeCallableTools, resultText, startNestedCall, waitForQueue } from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
 import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
@@ -11573,20 +11566,7 @@ export class AgentSession {
 				}
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
-				const started = performance.now();
-				const record: CodemodeNestedCall = {
-					id: `${cell.toolCallId}/${cell.calls.length + 1}`,
-					name,
-					args: cut(JSON.stringify(args), 200),
-					status: "running",
-					durationMs: 0,
-				};
-				cell.calls.push(record);
-				const cancel = () => {
-					record.status = "cancelled";
-					record.durationMs = performance.now() - started;
-				};
-				signal.addEventListener("abort", cancel, { once: true });
+				const call = startNestedCall(cell.toolCallId, cell.calls, name, args, signal);
 				let release: (() => void) | undefined;
 				try {
 					if (tool.executionMode === "sequential") {
@@ -11598,20 +11578,18 @@ export class AgentSession {
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
-					const outcome = await this.runNestedToolCall(record.id, name, args, signal);
+					const outcome = await this.runNestedToolCall(call.id, name, args, signal);
 					if (signal.aborted) throw new Error("Tool call aborted");
 					if (outcome.result.terminate) cell.terminate();
 					const text = resultText(outcome.result);
 					if (outcome.isError) throw new Error(text || `Tool "${name}" failed`);
-					record.status = "ok";
+					call.succeed();
 					return { text };
 				} catch (error) {
-					record.status = signal.aborted ? "cancelled" : "error";
-					record.error = cut(errorText(error), 500);
+					call.fail(error);
 					throw error;
 				} finally {
-					signal.removeEventListener("abort", cancel);
-					record.durationMs = performance.now() - started;
+					call.finish();
 					release?.();
 				}
 			},

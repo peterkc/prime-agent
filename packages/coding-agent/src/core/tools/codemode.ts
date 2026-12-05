@@ -92,7 +92,7 @@ function readStore(entries: readonly unknown[]): Record<string, unknown> {
 	return Object.fromEntries(values);
 }
 
-export function cut(text: string, length: number): string {
+function cut(text: string, length: number): string {
 	return text.length > length ? `${text.slice(0, length - 3)}...` : text;
 }
 
@@ -103,7 +103,7 @@ export function resultText(result: AgentToolResult<unknown>): string {
 		.join("\n");
 }
 
-export function errorText(error: unknown): string {
+function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
@@ -128,6 +128,43 @@ export function waitForQueue(queue: Promise<void>, signal: AbortSignal): Promise
 		signal.addEventListener("abort", aborted, { once: true });
 		void ready();
 	});
+}
+
+export function startNestedCall(
+	parentId: string,
+	calls: CodemodeNestedCall[],
+	name: string,
+	args: unknown,
+	signal: AbortSignal,
+) {
+	const startedAt = performance.now();
+	const record: CodemodeNestedCall = {
+		id: `${parentId}/${calls.length + 1}`,
+		name,
+		args: cut(JSON.stringify(args) ?? "", 200),
+		status: "running",
+		durationMs: 0,
+	};
+	calls.push(record);
+	function cancelled(): void {
+		record.status = "cancelled";
+		record.durationMs = performance.now() - startedAt;
+	}
+	signal.addEventListener("abort", cancelled, { once: true });
+	return {
+		id: record.id,
+		succeed() {
+			record.status = "ok";
+		},
+		fail(error: unknown) {
+			record.status = signal.aborted ? "cancelled" : "error";
+			record.error = cut(errorText(error), 500);
+		},
+		finish() {
+			signal.removeEventListener("abort", cancelled);
+			record.durationMs = performance.now() - startedAt;
+		},
+	};
 }
 
 /** Numbering, cancellation, and the sequential-tool queue live for exactly one script. */
@@ -158,20 +195,7 @@ class CodemodeRun {
 		generated: readonly CodemodeGeneratedTool[] = [],
 	): Promise<unknown> {
 		const signal = AbortSignal.any([callSignal, this.controller.signal]);
-		const startedAt = performance.now();
-		const record: CodemodeNestedCall = {
-			id: `${this.parentId}/${this.calls.length + 1}`,
-			name: tool.name,
-			args: cut(JSON.stringify(args) ?? "", 200),
-			status: "running",
-			durationMs: 0,
-		};
-		this.calls.push(record);
-		function cancelled(): void {
-			record.status = "cancelled";
-			record.durationMs = performance.now() - startedAt;
-		}
-		signal.addEventListener("abort", cancelled, { once: true });
+		const call = startNestedCall(this.parentId, this.calls, tool.name, args, signal);
 		this.publish();
 		let release: (() => void) | undefined;
 		const previous = this.queue;
@@ -185,7 +209,7 @@ class CodemodeRun {
 			if (tool.executionMode === "sequential") await waitForQueue(previous, signal);
 			if (signal.aborted) throw new Error("Tool call aborted");
 			const outcome = await this.host.runTool(
-				record.id,
+				call.id,
 				tool.name,
 				args as Record<string, unknown>,
 				signal,
@@ -198,7 +222,7 @@ class CodemodeRun {
 				const text = native?.redact?.(raw) ?? raw;
 				throw new Error(text || `Tool "${tool.name}" failed`);
 			}
-			record.status = "ok";
+			call.succeed();
 			if (!native) return raw;
 			let value: unknown;
 			try {
@@ -208,13 +232,11 @@ class CodemodeRun {
 			}
 			return native.redactValue ? native.redactValue(value) : value;
 		} catch (error) {
-			record.status = signal.aborted ? "cancelled" : "error";
-			record.error = cut(errorText(error), 500);
+			call.fail(error);
 			throw error;
 		} finally {
-			signal.removeEventListener("abort", cancelled);
 			release?.();
-			record.durationMs = performance.now() - startedAt;
+			call.finish();
 			this.publish();
 		}
 	}
