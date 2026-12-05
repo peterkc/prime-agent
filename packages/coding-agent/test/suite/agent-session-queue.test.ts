@@ -2098,6 +2098,41 @@ describe("host-controlled session input", () => {
 		},
 	);
 
+	it("starts a direct host command while paused without credentials", async () => {
+		const { harness, host } = await fixture({ withConfiguredAuth: false });
+		const pause = host.pause();
+		onTestFinished(() => pause.release());
+		host.commands.set("/goal clear", async () => {
+			host.goal = "cleared";
+		});
+		const run = vi.spyOn(host.port!, "run");
+		const notDelivered = vi.spyOn(host, "notDelivered");
+		const preflightResult = vi.fn();
+		await harness.session.prompt("/goal clear", { preflightResult });
+		expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
+		expect(host.goal).toBe("cleared");
+		expect(run).not.toHaveBeenCalled();
+		expect(notDelivered).not.toHaveBeenCalled();
+	});
+
+	it("rejects an explicitly queued host command without credentials", async () => {
+		const { harness, host } = await fixture({ withConfiguredAuth: false });
+		const pause = host.pause();
+		const command = vi.fn(async () => {});
+		host.commands.set("/goal clear", command);
+		const notDelivered = vi.spyOn(host, "notDelivered");
+		try {
+			await expect(harness.session.followUp("/goal clear")).rejects.toThrow("No API key found for faux");
+			expect(notDelivered).toHaveBeenCalledExactlyOnceWith(user("/goal clear"), {
+				error: expect.objectContaining({ message: expect.stringContaining("No API key found for faux") }),
+			});
+		} finally {
+			pause.release();
+			await host.waitForIdle();
+		}
+		expect(command).not.toHaveBeenCalled();
+	});
+
 	it("starts and completes an idle prompt with streamingBehavior", async () => {
 		const { harness, host } = await fixture();
 		const preflightResult = vi.fn();

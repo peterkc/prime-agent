@@ -24,7 +24,9 @@ export type SessionInput =
 	  };
 
 export interface InputTicket {
-	/** A direct prompt is started only once preparation succeeds. */
+	/** At admission, pi prepares every user input accepted as "queued": input handlers, template expansion,
+	 * and model/auth validation when idle. Pi trusts "started" without preparing the input again.
+	 * A host must accept its own commands as "started" to keep pi from preparing them like model input. */
 	readonly accepted: Promise<PromptDisposition>;
 	readonly delivered: Promise<void>;
 	readonly completed: Promise<void>;

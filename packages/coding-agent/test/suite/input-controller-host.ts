@@ -187,6 +187,11 @@ export class TestInputController implements SessionInputController {
 			}
 			return action;
 		}
+		// Run direct commands even while paused or pumping. Explicit steer/followUp stays queued for S1 ordering.
+		if (command && input.behavior === "prompt" && !this.suspension && (this.pauseCount || this.pumping)) {
+			void this.runCommand(action, command);
+			return action;
+		}
 		const started =
 			!this.port?.busy() && !this.pumping && !this.pauseCount && !this.suspension && input.behavior === "prompt";
 		if (!started) accepted.settle("queued");
@@ -321,38 +326,51 @@ export class TestInputController implements SessionInputController {
 		if (!batch.length || batch[0].command) return batch;
 		return [...batch, ...pending.filter((action) => action.input.behavior === "nextTurn")];
 	}
+	private async runCommand(action: HostAction, command: () => Promise<void>): Promise<void> {
+		transition(action, "selected");
+		transition(action, "preparing");
+		try {
+			this.started([action.input]);
+			this.requiredPort().append({
+				type: "custom",
+				message: {
+					customType: "session_slash_command",
+					content: inputText(action.input),
+					display: false,
+					details: { command: inputText(action.input) },
+				},
+			});
+			action.delivered.settle(undefined);
+			await command();
+			transition(action, "completed");
+			action.completed.settle(undefined);
+		} catch (error) {
+			transition(action, "failed");
+			action.accepted.settle("handled", error);
+			action.delivered.settle(undefined, error);
+			action.completed.settle(undefined, error);
+		}
+	}
 	private async pump(): Promise<void> {
 		while (!this.suspension && !this.pauseCount && !this.requiredPort().busy()) {
 			const batch = this.select();
 			if (!batch.length) return;
+			if (batch[0].command) {
+				await this.runCommand(batch[0], batch[0].command);
+				continue;
+			}
 			for (const action of batch) {
 				transition(action, "selected");
 				transition(action, "preparing");
 			}
 			try {
-				if (batch[0].command) {
-					const action = batch[0];
-					this.started([action.input]);
-					this.requiredPort().append({
-						type: "custom",
-						message: {
-							customType: "session_slash_command",
-							content: inputText(action.input),
-							display: false,
-							details: { command: inputText(action.input) },
-						},
-					});
-					action.delivered.settle(undefined);
-					await action.command?.();
-				} else {
-					const committed = await this.requiredPort().run(
-						batch.map((action) => action.input),
-						() => batch.every((action) => action.state === "preparing") && !this.suspension,
-					);
-					if (!committed) {
-						for (const action of batch) if (action.state === "preparing") transition(action, "queued");
-						continue;
-					}
+				const committed = await this.requiredPort().run(
+					batch.map((action) => action.input),
+					() => batch.every((action) => action.state === "preparing") && !this.suspension,
+				);
+				if (!committed) {
+					for (const action of batch) if (action.state === "preparing") transition(action, "queued");
+					continue;
 				}
 				for (const action of [...batch, ...this.injected]) {
 					if (action.state === "running") transition(action, "completed");
