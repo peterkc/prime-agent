@@ -23,8 +23,8 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
-from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, TextIO, TypeVar, cast
 
 from . import host_request
 from .mcp_base import (
@@ -83,7 +83,6 @@ _SECRET_KEY_PATTERN = re.compile(r"token|secret|password|credential|authorizatio
 
 class McpStartupError(RuntimeError):
     """A stdio server failed while completing the MCP startup handshake."""
-
 
 
 class McpDiscoveryError(RuntimeError):
@@ -250,18 +249,19 @@ class _Generation:
     def _startup_error(self, exc: Exception) -> McpStartupError:
         assert self._stderr is not None
         if self._stderr_disclosable:
-            original = _sanitize_diagnostic(
-                f"{type(exc).__name__}: {exc}",
-                self._stderr_secrets,
-                self._diagnostic_private_values,
-                byte_limit=1024,
-            ) or type(exc).__name__
+            original = (
+                _sanitize_diagnostic(
+                    f"{type(exc).__name__}: {exc}",
+                    self._stderr_secrets,
+                    self._diagnostic_private_values,
+                    byte_limit=1024,
+                )
+                or type(exc).__name__
+            )
         else:
             original = f"{type(exc).__name__}: details omitted for safe redaction"
         stderr = (
-            self._stderr.tail(self._stderr_secrets, self._diagnostic_private_values)
-            if self._stderr_disclosable
-            else ""
+            self._stderr.tail(self._stderr_secrets, self._diagnostic_private_values) if self._stderr_disclosable else ""
         )
         detail = f" Stderr tail:\n{stderr}" if stderr else ""
         return McpStartupError(f"MCP stdio server failed during startup ({original}).{detail}")
@@ -321,7 +321,7 @@ class _Generation:
         self._diagnostic_private_values = _private_config_values(self.config) + (os.getcwd(),)
         self._stderr = _StderrTail()
         params = StdioServerParameters(command=command, args=args, cwd=cwd, env=env)
-        return await self.stack.enter_async_context(stdio_client(params, errlog=self._stderr))
+        return await self.stack.enter_async_context(stdio_client(params, errlog=cast(TextIO, self._stderr)))
 
     async def discover(self) -> None:
         """Fetch the complete tool inventory, following tools/list cursors.
@@ -355,9 +355,7 @@ class _Generation:
             if cursor is None:
                 break
             if not isinstance(cursor, str) or not cursor:
-                raise McpDiscoveryError(
-                    f"MCP server '{self.server}' returned a malformed tools/list pagination cursor"
-                )
+                raise McpDiscoveryError(f"MCP server '{self.server}' returned a malformed tools/list pagination cursor")
             if cursor in cursors:
                 raise McpDiscoveryError(
                     f"MCP server '{self.server}' repeated a tools/list pagination cursor; "
@@ -482,9 +480,7 @@ class _Registry:
     async def tools(self, server: str) -> list[dict[str, Any]]:
         async def operation() -> list[dict[str, Any]]:
             generation = await self._get(server)
-            return [
-                copy.deepcopy(tool) for name, tool in generation.tools.items() if generation.allows(name)
-            ]
+            return [copy.deepcopy(tool) for name, tool in generation.tools.items() if generation.allows(name)]
 
         return await self._tracked(operation)
 
@@ -564,9 +560,7 @@ class _Registry:
 _registry = _Registry()
 
 
-async def _dispatch(
-    operation: Callable[[], Awaitable[_T]], *, timeout: float | None = None
-) -> _T:
+async def _dispatch(operation: Callable[[], Coroutine[Any, Any, _T]], *, timeout: float | None = None) -> _T:
     current = asyncio.get_running_loop()
     owner = _registry.bind_owner()
     if current is owner:
@@ -696,11 +690,7 @@ async def search_tools(
         _validate_name(connection_id, "connection")
         tools = await _dispatch(lambda: _registry.search(connection_id, needle, limit))
         return {"tools": tools, "searched": [connection_id], "unavailable": [], "truncated": len(tools) >= limit}
-    candidates = [
-        entry["connectionId"]
-        for entry in await list_connections()
-        if entry.get("status") == "connected"
-    ]
+    candidates = [entry["connectionId"] for entry in await list_connections() if entry.get("status") == "connected"]
     scoped = candidates[:_MAX_TOOL_SEARCH_SERVERS]
     tools: list[dict[str, Any]] = []
     searched: list[str] = []
@@ -800,9 +790,7 @@ def _match_tools(generation: _Generation, query: str, limit: int) -> list[dict[s
         haystack = f"{name}\n{tool.get('description') or ''}".lower()
         if needle not in haystack:
             continue
-        matches.append(
-            {"connectionId": generation.server, "name": name, "description": tool.get("description") or ""}
-        )
+        matches.append({"connectionId": generation.server, "name": name, "description": tool.get("description") or ""})
         if len(matches) >= limit:
             break
     return matches
@@ -829,7 +817,6 @@ def _bounded_error(exc: BaseException) -> str:
             hint = message
             break
     return f"{type(exc).__name__}: {hint}"
-
 
 
 def _validate_limit(value: Any, label: str, maximum: int) -> None:
@@ -964,7 +951,7 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
         return env
     for key, reference in raw.items():
         if not isinstance(key, str) or not isinstance(reference, dict) or set(reference) != {"env"}:
-            raise ValueError("MCP stdio env values must use {\"env\": \"NAME\"} references")
+            raise ValueError('MCP stdio env values must use {"env": "NAME"} references')
         source = reference["env"]
         if not isinstance(source, str) or source not in os.environ:
             raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
