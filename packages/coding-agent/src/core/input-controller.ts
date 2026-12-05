@@ -17,9 +17,9 @@ export type SessionInput =
 	| {
 			readonly type: "custom";
 			readonly message: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
-			/** Effective delivery intent at admission. Pi defaults to true while streaming, false while idle. */
+			/** Effective delivery intent at the call. Pi defaults to true while streaming, false while idle. */
 			readonly triggerTurn?: boolean;
-			/** nextTurn takes precedence over triggerTurn. Pi defaults to steer while streaming. */
+			/** Delivery mode at the call. nextTurn takes precedence over triggerTurn. Pi defaults to steer while streaming. */
 			readonly behavior?: "steer" | "followUp" | "nextTurn";
 	  };
 
@@ -52,7 +52,7 @@ export interface SessionInputController {
 	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run. */
 	admit(input: SessionInput): InputTicket;
 	/** Pi awaits turn_end drain (and any port.inject it calls) inside the agent's turn_end listener.
-	 * Settled drain can run inside port.run, after ordered submission of deferred prompts, or outside port.run
+	 * Settled drain can run inside port.run, after ordered submission of deferred inputs, or outside port.run
 	 * when compact() or navigateTree() finishes.
 	 * Do not await session.abort(), session.waitForIdle() or the host's own pump in either callback. */
 	drain(point: "turn_end" | "settled"): Promise<void>;

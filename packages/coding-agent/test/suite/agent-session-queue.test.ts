@@ -1497,6 +1497,113 @@ describe("host-controlled session input", () => {
 		},
 	);
 
+	it.each(["nextTurn", "context"] as const)("applies a settled %s note at the call after user A", async (mode) => {
+		let duringEmission: string[] | undefined;
+		const { host, harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", () => {
+						if (duringEmission) return;
+						pi.sendUserMessage("A");
+						pi.sendMessage(
+							{ customType: "note", content: "B", display: true },
+							mode === "nextTurn" ? { deliverAs: "nextTurn", triggerTurn: true } : { triggerTurn: false },
+						);
+						duringEmission = host.admissions.map(inputText);
+					});
+				},
+			],
+		});
+		harness.setResponses([fauxAssistantMessage("first done"), fauxAssistantMessage("A done")]);
+		await host.port!.run([user("first", "prompt")], () => true);
+		await host.waitForIdle();
+		expect(harness.session.messages.filter((message) => message.role !== "system").map(getMessageText)).toEqual([
+			"first",
+			"first done",
+			...(mode === "nextTurn" ? ["A", "B"] : ["B", "A"]),
+			"A done",
+		]);
+		expect(duringEmission).toEqual(["B"]);
+	});
+
+	it.each(["accepted", "completed"] as const)("reports a deferred custom ticket's rejected %s leg", async (leg) => {
+		let returned = false;
+		const { host, harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", async () => {
+						await harness.session.sendCustomMessage(
+							{ customType: "note", content: "note", display: true },
+							{ triggerTurn: true },
+						);
+						returned = true;
+					});
+				},
+			],
+		});
+		const reported = vi.fn();
+		harness.session.extensionRunner.onError(reported);
+		const refused = deferred<void>();
+		const accepted = deferred<"queued">();
+		vi.spyOn(host, "admit").mockImplementationOnce(() => {
+			if (leg === "accepted") accepted.reject(new Error("admission refused"));
+			else accepted.resolve("queued");
+			return { accepted: accepted.promise, delivered: Promise.resolve(), completed: refused.promise };
+		});
+		void refused.promise.catch(() => {}); // Like the test host, own the ticket even when pi does not observe it.
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await host.port!.run([user("first", "prompt")], () => true);
+		if (leg === "completed") refused.reject(new Error("completion refused"));
+		else refused.resolve();
+		await refused.promise.catch(() => {});
+		expect(returned).toBe(true);
+		expect(reported.mock.calls).toEqual([
+			[
+				expect.objectContaining({
+					extensionPath: "<runtime>",
+					event: "send_message",
+					error: leg === "accepted" ? "admission refused" : "completion refused",
+				}),
+			],
+		]);
+	});
+
+	it.each(["steer", "followUp"] as const)("reports a deferred %s when preparation prevents delivery", async (kind) => {
+		let disposition: string | undefined;
+		const { host, harness } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", (event) =>
+						event.text === "note" && kind === "steer" ? { action: "handled" } : { action: "continue" },
+					);
+					pi.on("agent_settled", async () => {
+						if (kind === "followUp") vi.spyOn(harness.session, "model", "get").mockReturnValue(undefined);
+						disposition = await harness.session[kind]("note");
+					});
+				},
+			],
+		});
+		const reported = vi.fn();
+		harness.session.extensionRunner.onError(reported);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await host.port!.run([user("first", "prompt")], () => true);
+		await host.waitForIdle();
+		expect(disposition).toBe("queued");
+		expect(reported.mock.calls).toEqual([
+			[
+				expect.objectContaining({
+					extensionPath: "<runtime>",
+					event: kind,
+					error:
+						kind === "steer"
+							? "Deferred steer input was handled before delivery"
+							: expect.stringContaining("No model selected."),
+				}),
+			],
+		]);
+		expect(getUserTexts(harness)).toEqual(["first"]);
+	});
+
 	it("finishes the host's started input when the prompt's preflight callback throws", async () => {
 		const { host, harness } = await fixture();
 		harness.setResponses([fauxAssistantMessage("first done"), fauxAssistantMessage("later done")]);

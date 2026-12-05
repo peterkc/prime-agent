@@ -1212,14 +1212,7 @@ export class AgentSession {
 	}
 
 	private async _submitSettledInputs(actions: Array<() => Promise<void>>): Promise<void> {
-		for (const submit of actions) {
-			try {
-				await submit();
-			} catch (error) {
-				// No ticket exists for a prompt rejected before admission.
-				this._extensionRunner.emitError({ extensionPath: "<runtime>", event: "prompt", error: String(error) });
-			}
-		}
+		for (const submit of actions) await submit();
 		if (this.isIdle) await this._drainInput("settled");
 	}
 
@@ -2426,13 +2419,33 @@ export class AgentSession {
 		return Promise.resolve();
 	}
 
-	private _submitOrDefer<T>(submit: (onAdmitted?: () => void) => Promise<T>, deferredResult: T): Promise<T> {
+	private _submitOrDefer<T>(
+		submit: (onAdmitted?: () => void) => Promise<T>,
+		deferredResult: T,
+		event?: string,
+	): Promise<T> {
 		if (!this._isEmittingAgentSettled) return submit();
 		// The host may wait for this port.run to return. Advance the chain on admission, not completion.
 		this._deferredSettledActions.push(
 			() =>
-				new Promise<void>((admitted, reject) => {
-					submit(admitted).then(() => admitted(), reject);
+				new Promise<void>((next) => {
+					let hasTicket = false;
+					submit(() => {
+						hasTicket = true;
+						next();
+					}).then(
+						() => next(),
+						(error) => {
+							// Direct prompts keep post-admission errors on their ticket.
+							if (!hasTicket || event)
+								this._extensionRunner.emitError({
+									extensionPath: "<runtime>",
+									event: event ?? "deferred_input",
+									error: error instanceof Error ? error.message : String(error),
+								});
+							next();
+						},
+					);
 				}),
 		);
 		return Promise.resolve(deferredResult);
@@ -2639,10 +2652,19 @@ export class AgentSession {
 
 	private _queueControlledUser(input: Extract<SessionInput, { type: "user" }>): Promise<QueuedInputDisposition> {
 		if (input.text.startsWith("/")) this._throwIfExtensionCommand(input.text);
-		return this._submitOrDefer<QueuedInputDisposition>(async (admitted) => {
-			const { disposition } = await this._admitUser(input, admitted);
-			return disposition === "handled" ? "handled" : "queued";
-		}, "queued");
+		return this._submitOrDefer<QueuedInputDisposition>(
+			async (admitted) => {
+				const { ticket, disposition } = await this._admitUser(input, admitted);
+				if (admitted) {
+					if (disposition === "handled")
+						throw new Error(`Deferred ${input.behavior} input was handled before delivery`);
+					await ticket.completed;
+				}
+				return disposition === "handled" ? "handled" : "queued";
+			},
+			"queued",
+			input.behavior,
+		);
 	}
 
 	private async _queueUserInput(
@@ -2679,6 +2701,8 @@ export class AgentSession {
 	 * Delivered after the current assistant turn finishes executing its tool calls,
 	 * before the next LLM call.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
+	 * With a host controller, calls during agent_settled return "queued" before admission.
+	 * The session reports later failures or handled input through extensionRunner.onError.
 	 * @param images Optional image attachments to include with the message
 	 * @param options Input source; defaults to interactive
 	 * @throws Error if text is an extension command
@@ -2698,6 +2722,8 @@ export class AgentSession {
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
+	 * With a host controller, calls during agent_settled return "queued" before admission.
+	 * The session reports later failures or handled input through extensionRunner.onError.
 	 * @param images Optional image attachments to include with the message
 	 * @param options Input source; defaults to interactive
 	 * @throws Error if text is an extension command
@@ -2804,11 +2830,13 @@ export class AgentSession {
 				triggerTurn: options?.triggerTurn ?? this.isStreaming,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
-			return this._submitOrDefer(async (admitted) => {
+			const submit = async (admitted?: () => void) => {
 				const ticket = controller.admit(input);
 				admitted?.();
-				if ((await ticket.accepted) === "started") await ticket.completed;
-			}, undefined);
+				if ((await ticket.accepted) === "started" || admitted) await ticket.completed;
+			};
+			if (input.behavior === "nextTurn" || !input.triggerTurn) return submit();
+			return this._submitOrDefer(submit, undefined, "send_message");
 		}
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {
