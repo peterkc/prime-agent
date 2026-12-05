@@ -1,0 +1,134 @@
+import { randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
+import { Check } from "typebox/value";
+
+export const protocol = { name: "prime.sdk.daemon", version: 1 } as const;
+export const capabilities = [
+	"list",
+	"create",
+	"prompt",
+	"abort",
+	"wait_for_idle",
+	"kill",
+	"restart",
+	"shutdown",
+] as const;
+export const socketPath = () => join(getAgentDir(), "daemon", "sdk-v1.sock");
+const text = Type.String({ minLength: 1 });
+const commandSchema = Type.Union([
+	Type.Object({ type: Type.Literal("list") }),
+	Type.Object({ type: Type.Literal("shutdown") }),
+	Type.Object({
+		type: Type.Literal("create"),
+		cwd: text,
+		sessionPath: Type.Optional(text),
+		name: Type.Optional(text),
+		model: Type.Optional(text),
+		message: Type.Optional(text),
+	}),
+	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }),
+	Type.Object({
+		type: Type.Union([
+			Type.Literal("abort"),
+			Type.Literal("wait_for_idle"),
+			Type.Literal("kill"),
+			Type.Literal("restart"),
+		]),
+		activeSessionId: text,
+	}),
+]);
+export type Command = Static<typeof commandSchema>;
+const protocolSchema = Type.Object({ name: Type.Literal(protocol.name), version: Type.Literal(protocol.version) });
+const envelope = Type.Object({
+	type: Type.Literal("command"),
+	id: text,
+	protocol: protocolSchema,
+	command: Type.Object({ type: text }),
+	requires: Type.Optional(Type.Array(text)),
+});
+const hello = Type.Object({ type: Type.Literal("hello"), protocol: protocolSchema, capabilities: Type.Array(text) });
+export const greeting = { type: "hello", protocol, capabilities };
+export class DaemonError extends Error {
+	readonly code: string;
+	constructor(code: string, message: string) {
+		super(message);
+		this.code = code;
+	}
+}
+export function decodeCommand(frame: unknown): { id: string; command: Command } {
+	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v1 command");
+	if (!capabilities.some((c) => c === frame.command.type))
+		throw new DaemonError("unknown_command", `Unknown command: ${frame.command.type}`);
+	if (frame.requires?.some((required) => !capabilities.some((c) => c === required)))
+		throw new DaemonError("unsupported_capability", "Required capability not advertised");
+	if (!Check(commandSchema, frame.command)) throw new DaemonError("invalid_command", "Invalid command arguments");
+	return { id: frame.id, command: frame.command };
+}
+export type Reply =
+	| { id: string; success: true; data: unknown }
+	| { id: string; success: false; code: string; error: string };
+export function failure(id: string, error: unknown): Reply {
+	return {
+		id,
+		success: false,
+		code: error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "daemon_error",
+		error: error instanceof Error ? error.message : String(error),
+	};
+}
+export interface Descriptor {
+	activeSessionId: string;
+	cwd: string;
+	sessionPath: string;
+	name?: string;
+	model?: string;
+}
+export type WorkerCommand =
+	| { type: "open"; descriptor: Descriptor; create: boolean; transport: "cotal" | "native" }
+	| Extract<Command, { type: "prompt" }>
+	| { type: "abort" | "wait_for_idle" | "close" };
+export interface WorkerRequest {
+	id: string;
+	command: WorkerCommand;
+}
+const reply = Type.Union([
+	Type.Object({ id: text, success: Type.Literal(true), data: Type.Unknown() }),
+	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
+]);
+
+/** One connection, one request. Losing a result never causes another send. */
+export async function request(command: Command): Promise<unknown> {
+	const socket = createConnection(socketPath());
+	const lines = createInterface({ input: socket, crlfDelay: Infinity });
+	let sent = false;
+	const id = randomUUID();
+	try {
+		for await (const line of lines) {
+			const frame: unknown = JSON.parse(line);
+			if (!sent) {
+				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
+				if (!frame.capabilities.includes(command.type))
+					throw new DaemonError("unsupported_capability", `Not advertised: ${command.type}`);
+				sent = true;
+				socket.write(`${JSON.stringify({ type: "command", id, protocol, command })}\n`);
+			} else {
+				if (!Check(reply, frame) || frame.id !== id) break;
+				if (!frame.success) throw new DaemonError(frame.code, frame.error);
+				return frame.data;
+			}
+		}
+	} catch (error) {
+		if (error instanceof DaemonError) throw error;
+		if (!sent) throw error;
+	} finally {
+		lines.close();
+		socket.destroy();
+	}
+	throw new DaemonError(
+		sent ? "command_result_uncertain" : "command_not_dispatched",
+		"Daemon connection closed without a result",
+	);
+}

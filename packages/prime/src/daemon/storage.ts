@@ -1,0 +1,226 @@
+import { randomUUID } from "node:crypto";
+import {
+	closeSync,
+	constants,
+	fchmodSync,
+	fstatSync,
+	fsyncSync,
+	ftruncateSync,
+	linkSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, resolve } from "node:path";
+import {
+	CURRENT_SESSION_VERSION,
+	type FileEntry,
+	type SessionEntry,
+	type SessionInfo,
+	type SessionRotationResult,
+	type SessionStorageBackend,
+} from "@earendil-works/pi-coding-agent";
+import { canonicalSessionPath, type SessionLease } from "./lease.ts";
+
+// Fork main's adjacent temporary file. A hard link publishes a complete new file without replacing a winner.
+function publish(path: string, data: string, mode: "create" | "replace"): void {
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	const fd = openSync(temporary, "wx", 0o600);
+	try {
+		try {
+			writeFileSync(fd, data);
+			fchmodSync(fd, 0o600);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		if (mode === "create") linkSync(temporary, path);
+		else renameSync(temporary, path);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
+	const directory = openSync(dirname(path), "r");
+	try {
+		fsyncSync(directory);
+	} finally {
+		closeSync(directory);
+	}
+}
+
+export function writeAtomic(path: string, data: string): void {
+	publish(path, data, "replace");
+}
+
+export class DaemonStorage implements SessionStorageBackend {
+	private readonly lease: SessionLease;
+
+	constructor(lease: SessionLease) {
+		this.lease = lease;
+	}
+
+	private writablePath(path: string): string {
+		this.lease.assertHeld();
+		if (canonicalSessionPath(path) !== this.lease.sessionPath) throw new Error(`No writer lease for ${path}`);
+		return this.lease.sessionPath;
+	}
+
+	prepareDirectory(path: string): void {
+		this.lease.assertHeld();
+		if (canonicalSessionPath(path) !== dirname(this.lease.sessionPath)) {
+			throw new Error(`Not the leased session directory: ${path}`);
+		}
+		mkdirSync(path, { recursive: true, mode: 0o700 });
+	}
+
+	createHeader(cwd: string, sessionId: string, depth: number, maxDepth: number, parentSession?: string): void {
+		const header = {
+			type: "session" as const,
+			version: CURRENT_SESSION_VERSION,
+			id: sessionId,
+			timestamp: new Date().toISOString(),
+			cwd: resolve(cwd),
+			parentSession,
+			rlmDepth: depth,
+			rlmMaxDepth: maxDepth,
+		};
+		this.rewrite(this.lease.sessionPath, [header], "create");
+	}
+
+	read(path: string): FileEntry[] | undefined {
+		let text: string;
+		try {
+			text = readFileSync(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			throw error;
+		}
+		if (!text) return [];
+		const entries: FileEntry[] = [];
+		const lines = text.split("\n");
+		for (const [index, line] of lines.entries()) {
+			if (!line.trim()) continue;
+			let entry: unknown;
+			try {
+				entry = JSON.parse(line);
+			} catch (error) {
+				// A killed append can end inside its final JSON object, never inside an earlier one.
+				if (entries.length && index === lines.length - 1) break;
+				throw new Error(`Invalid session JSON at ${path}:${index + 1}`, { cause: error });
+			}
+			if (!entry || typeof entry !== "object" || !("type" in entry) || typeof entry.type !== "string") {
+				throw new Error(`Invalid session entry at ${path}:${index + 1}`);
+			}
+			entries.push(entry as FileEntry);
+		}
+		const header = entries[0];
+		if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") {
+			throw new Error(`Missing session header: ${path}`);
+		}
+		return entries;
+	}
+
+	rewrite(path: string, entries: readonly FileEntry[], mode: "create" | "replace"): void {
+		publish(this.writablePath(path), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""), mode);
+	}
+
+	append(path: string, entry: SessionEntry): void {
+		const active = this.writablePath(path);
+		const fd = openSync(active, constants.O_RDWR | constants.O_APPEND);
+		try {
+			const size = fstatSync(fd).size;
+			const tail = Buffer.alloc(1);
+			if (!size) throw new Error(`Missing session header: ${active}`);
+			if (readSync(fd, tail, 0, 1, size - 1) !== 1) throw new Error(`Cannot read session tail: ${active}`);
+			if (tail[0] !== 10) {
+				const entries = this.read(active);
+				if (!entries?.length) throw new Error(`Missing session header: ${active}`);
+				this.rewrite(active, [...entries, entry], "replace");
+				return;
+			}
+			try {
+				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				fsyncSync(fd);
+			} catch (error) {
+				try {
+					ftruncateSync(fd, size);
+					fsyncSync(fd);
+				} catch (repair) {
+					throw new AggregateError([error, repair], `Could not roll back failed append: ${active}`);
+				}
+				throw error;
+			}
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	list(directory: string): SessionInfo[] {
+		const sessions: SessionInfo[] = [];
+		let names: string[];
+		try {
+			names = readdirSync(directory);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		}
+		for (const name of names) {
+			if (!name.endsWith(".jsonl")) continue;
+			const path = resolve(directory, name);
+			const entries = this.read(path);
+			const header = entries?.[0];
+			if (!entries || header?.type !== "session") continue;
+			let messageCount = 0;
+			let firstMessage = "";
+			let sessionName: string | undefined;
+			const messages: string[] = [];
+			for (const entry of entries) {
+				if (entry.type === "session_info") sessionName = entry.name?.trim() || undefined;
+				if (entry.type !== "message") continue;
+				messageCount++;
+				const { message } = entry;
+				if (message.role !== "user" && message.role !== "assistant") continue;
+				const text =
+					typeof message.content === "string"
+						? message.content
+						: message.content
+								.filter((block) => block.type === "text")
+								.map((block) => block.text)
+								.join(" ");
+				if (!text) continue;
+				messages.push(text);
+				if (!firstMessage && message.role === "user") firstMessage = text;
+			}
+			sessions.push({
+				path,
+				id: header.id,
+				cwd: resolve(header.cwd),
+				name: sessionName,
+				parentSessionPath: header.parentSession,
+				created: new Date(header.timestamp),
+				modified: statSync(path).mtime,
+				messageCount,
+				firstMessage: firstMessage || "(no messages)",
+				allMessagesText: messages.join(" "),
+			});
+		}
+		return sessions;
+	}
+
+	createEntryId(_path: string): string {
+		return randomUUID();
+	}
+
+	archive(_path: string): never {
+		throw new Error("A daemon worker cannot replace its leased session");
+	}
+
+	rotate(_path: string, _compactionId: string): SessionRotationResult {
+		return { status: "skipped", reason: "Daemon transcripts retain the complete session history" };
+	}
+}

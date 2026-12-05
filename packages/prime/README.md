@@ -2,6 +2,26 @@
 
 Management network requests are off by default. See [Prime Agent privacy](docs/privacy.md) for what still connects and how to turn it off.
 
+## Local daemon
+
+Start a supervisor with `prime-agent daemon start`. It listens on `daemon/sdk-v1.sock` inside the agent folder (mode `0600`), not on a TCP port.
+
+```sh
+prime-agent daemon create --name lead --model provider/model "First prompt"
+prime-agent daemon wait ID
+prime-agent daemon prompt ID "Next prompt"
+prime-agent daemon list
+prime-agent daemon status
+prime-agent daemon kill ID
+prime-agent daemon stop
+```
+
+Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer once the host input queue is idle. If a worker dies, `list` shows its session as stopped. The next request or supervisor start reopens it. `kill` removes it from the startup roster without deleting its transcript. Do not resend a command whose result is uncertain; inspect the transcript first.
+
+Hosted sessions load global settings and extensions, including Prime’s built-in Python extension, but not project-local settings or extensions. Pi still reads context files such as `AGENTS.md` in the working directory and its parents.
+
+A daemon worker holds the writer lease for its transcript. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. Do not use `--session` or `-c` outside the daemon to write a hosted transcript. Interactive attach is planned for stage 2c.
+
 ## Python tool
 
 The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/installation/) to set up its Python runtime. Run:

@@ -1,0 +1,2 @@
+- Added a local daemon that runs each root session in its own worker and accepts prompts over a private socket.
+- Added a restriction on hosted sessions: global settings and extensions load, but project-local settings and extensions do not.
