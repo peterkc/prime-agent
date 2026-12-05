@@ -257,6 +257,7 @@ export interface Settings {
 	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows)
 	quietStartup?: boolean;
 	codemode?: boolean;
+	monty?: boolean;
 	codemodeOpenAPI?: readonly CodemodeOpenAPIEntry[];
 	codemodeExcludeTools?: string[]; // Tool names excluded from codemode and rlm.tools, even when codemode is off
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
@@ -1226,6 +1227,10 @@ export class SettingsManager {
 		this.globalSettings.shellPath = path;
 		this.markModified("shellPath");
 		this.save();
+	}
+
+	getMonty(): boolean {
+		return this.settings.monty === true;
 	}
 
 	getCodemode(): boolean {

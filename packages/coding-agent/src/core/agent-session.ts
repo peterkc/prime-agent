@@ -376,6 +376,7 @@ import { type BashOperations, createLocalBashOperations } from "./tools/bash.js"
 import { codemodeCallableTools, resultText, startNestedCall, waitForQueue } from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
 import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
+import { MontyRuntime } from "./tools/monty.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
 import {
 	addAssistantUsage,
@@ -1845,6 +1846,7 @@ export class AgentSession {
 	// re-populate the retained map after it's been cleared.
 	private _disposing = false;
 	private _disposeAsyncPromise?: Promise<void>;
+	private readonly _monty = new MontyRuntime();
 	private _ipythonKernelProvisioner?: IpythonKernelProvisioner;
 	/** Artifact dir backing the current provisioner's kernel snapshot, if any. */
 	private _ipythonKernelSnapshotDir?: string;
@@ -2024,6 +2026,7 @@ export class AgentSession {
 		this._installAgentToolHooks();
 		this._installAgentTurnHook();
 		this._installAgentContinuationHook();
+		this.registerDisposeCallback(() => this._monty.dispose());
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -11413,6 +11416,11 @@ export class AgentSession {
 					appendEntry: (state) => this.sessionManager.appendCustomEntry("questionnaire_retry_state", state),
 					needsInput: (ctx) => this._eventBus?.emit("questionnaire:needs_input", { ctx }),
 				},
+				monty: {
+					runtime: this._monty,
+					createDispatch: () => this._createPythonToolDispatch({ tail: Promise.resolve() }).call,
+					mask: (result) => this._maskToolOutput(result),
+				},
 				codemode: {
 					openapi: () => this.settingsManager.getCodemodeOpenAPI(),
 					excludedTools: () => this.settingsManager.getCodemodeExcludeTools(),
@@ -11494,7 +11502,12 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["ipython", "questionnaire", ...(this.settingsManager.getCodemode() ? ["codemode"] : [])];
+			: [
+					"ipython",
+					"questionnaire",
+					...(this.settingsManager.getCodemode() ? ["codemode"] : []),
+					...(this.settingsManager.getMonty() ? ["monty"] : []),
+				];
 		const baseActiveToolNames = [...(options.activeToolNames ?? defaultActiveToolNames)];
 		if (this._goalState.status === "active" && this._includeGoals) {
 			// An active goal needs ipython so the model can reach the goal skill.
@@ -11547,7 +11560,7 @@ export class AgentSession {
 	}
 
 	private _createPythonToolDispatch(queue: { tail: Promise<void> }) {
-		const kernelToolNames = () => ["ipython", "codemode", ...this._acpMcpTools.map((tool) => tool.name)];
+		const kernelToolNames = () => ["ipython", "codemode", "monty", ...this._acpMcpTools.map((tool) => tool.name)];
 		const callableTools = () =>
 			codemodeCallableTools(this.agent.state.tools, [
 				...this.settingsManager.getCodemodeExcludeTools(),

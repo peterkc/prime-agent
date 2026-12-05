@@ -42,7 +42,12 @@ describe("regression #4428: remove legacy pi-mono built-in tools", () => {
 	});
 
 	it("registers no legacy pi-mono built-in tool and keeps legacy names parseable", () => {
-		expect(Object.keys(createAllToolDefinitions(process.cwd()))).toEqual(["ipython", "codemode", "questionnaire"]);
+		expect(Object.keys(createAllToolDefinitions(process.cwd()))).toEqual([
+			"ipython",
+			"codemode",
+			"monty",
+			"questionnaire",
+		]);
 		expect(parseArgs(["--tools", "bash,edit,ipython"])).toMatchObject({
 			tools: ["bash", "edit", "ipython"],
 			diagnostics: [],

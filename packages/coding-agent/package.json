@@ -53,6 +53,7 @@
 		"@earendil-works/pi-tui": "^0.9.8+fork.4",
 		"@modelcontextprotocol/sdk": "^1.30.0",
 		"@opencode/codemode": "2.0.26",
+		"@pydantic/monty": "1.7.0",
 		"@silvia-odwyer/photon-node": "^0.3.4",
 		"chalk": "^5.5.0",
 		"cli-highlight": "^2.1.11",
