@@ -2654,12 +2654,7 @@ export class AgentSession {
 		if (input.text.startsWith("/")) this._throwIfExtensionCommand(input.text);
 		return this._submitOrDefer<QueuedInputDisposition>(
 			async (admitted) => {
-				const { ticket, disposition } = await this._admitUser(input, admitted);
-				if (admitted) {
-					if (disposition === "handled")
-						throw new Error(`Deferred ${input.behavior} input was handled before delivery`);
-					await ticket.completed;
-				}
+				const { disposition } = await this._admitUser(input, admitted);
 				return disposition === "handled" ? "handled" : "queued";
 			},
 			"queued",
@@ -2702,7 +2697,7 @@ export class AgentSession {
 	 * before the next LLM call.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
-	 * The session reports later failures or handled input through extensionRunner.onError.
+	 * The session reports admission and preparation errors through extensionRunner.onError.
 	 * @param images Optional image attachments to include with the message
 	 * @param options Input source; defaults to interactive
 	 * @throws Error if text is an extension command
@@ -2723,7 +2718,7 @@ export class AgentSession {
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
-	 * The session reports later failures or handled input through extensionRunner.onError.
+	 * The session reports admission and preparation errors through extensionRunner.onError.
 	 * @param images Optional image attachments to include with the message
 	 * @param options Input source; defaults to interactive
 	 * @throws Error if text is an extension command
@@ -2833,7 +2828,7 @@ export class AgentSession {
 			const submit = async (admitted?: () => void) => {
 				const ticket = controller.admit(input);
 				admitted?.();
-				if ((await ticket.accepted) === "started" || admitted) await ticket.completed;
+				if ((await ticket.accepted) === "started") await ticket.completed;
 			};
 			if (input.behavior === "nextTurn" || !input.triggerTurn) return submit();
 			return this._submitOrDefer(submit, undefined, "send_message");
@@ -2922,9 +2917,17 @@ export class AgentSession {
 	 * @param options.deliverAs Delivery mode when streaming: "steer" or "followUp"
 	 * @param options.expandPromptTemplates Whether to dispatch extension commands and expand skill commands and prompt templates. Default: false.
 	 */
-	async sendUserMessage(
+	sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
 		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+	): Promise<void> {
+		return this._sendUserMessage(content, options);
+	}
+
+	private async _sendUserMessage(
+		content: string | (TextContent | ImageContent)[],
+		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
+		deferredEvent?: "send_user_message",
 	): Promise<void> {
 		// Normalize content to text string + optional images
 		let text: string;
@@ -2946,12 +2949,20 @@ export class AgentSession {
 			if (images.length === 0) images = undefined;
 		}
 
-		await this.prompt(text, {
+		const promptOptions = {
 			expandPromptTemplates: options?.expandPromptTemplates ?? false,
 			streamingBehavior: options?.deliverAs,
 			images,
 			source: "extension",
-		});
+		} satisfies PromptOptions;
+		if (deferredEvent) {
+			return this._submitOrDefer(
+				(admitted) => this._submitPrompt(text, promptOptions, admitted),
+				undefined,
+				deferredEvent,
+			);
+		}
+		await this.prompt(text, promptOptions);
 	}
 
 	/**
@@ -3950,7 +3961,11 @@ export class AgentSession {
 					});
 				},
 				sendUserMessage: (content, options) => {
-					this.sendUserMessage(content, options).catch((err) => {
+					const sending =
+						this._inputController && this._isEmittingAgentSettled
+							? this._sendUserMessage(content, options, "send_user_message")
+							: this.sendUserMessage(content, options);
+					sending.catch((err) => {
 						runner.emitError({
 							extensionPath: "<runtime>",
 							event: "send_user_message",

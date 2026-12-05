@@ -1,1 +1,1 @@
-- Added an optional host input controller for agent sessions. With a controller, `steer()` and `followUp()` called during `agent_settled` return `"queued"` before admission. The session reports later failures or handled input through `extensionRunner.onError`.
+- Added an optional host input controller for agent sessions. With a controller, `steer()` and `followUp()` called during `agent_settled` return `"queued"` before admission. The session reports admission and preparation errors through `extensionRunner.onError`.

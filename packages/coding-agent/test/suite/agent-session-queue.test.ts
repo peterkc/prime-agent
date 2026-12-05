@@ -1526,82 +1526,107 @@ describe("host-controlled session input", () => {
 		expect(duringEmission).toEqual(["B"]);
 	});
 
-	it.each(["accepted", "completed"] as const)("reports a deferred custom ticket's rejected %s leg", async (leg) => {
-		let returned = false;
-		const { host, harness } = await fixture({
-			extensionFactories: [
-				(pi) => {
-					pi.on("agent_settled", async () => {
-						await harness.session.sendCustomMessage(
-							{ customType: "note", content: "note", display: true },
-							{ triggerTurn: true },
-						);
-						returned = true;
-					});
-				},
-			],
-		});
-		const reported = vi.fn();
-		harness.session.extensionRunner.onError(reported);
-		const refused = deferred<void>();
-		const accepted = deferred<"queued">();
-		vi.spyOn(host, "admit").mockImplementationOnce(() => {
-			if (leg === "accepted") accepted.reject(new Error("admission refused"));
-			else accepted.resolve("queued");
-			return { accepted: accepted.promise, delivered: Promise.resolve(), completed: refused.promise };
-		});
-		void refused.promise.catch(() => {}); // Like the test host, own the ticket even when pi does not observe it.
-		harness.setResponses([fauxAssistantMessage("done")]);
-		await host.port!.run([user("first", "prompt")], () => true);
-		if (leg === "completed") refused.reject(new Error("completion refused"));
-		else refused.resolve();
-		await refused.promise.catch(() => {});
-		expect(returned).toBe(true);
-		expect(reported.mock.calls).toEqual([
-			[
-				expect.objectContaining({
+	it.each(["accepted", "completed"] as const)(
+		"matches direct custom error reporting for a deferred ticket's rejected %s leg",
+		async (leg) => {
+			let returned = false;
+			const { host, harness } = await fixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("agent_settled", async () => {
+							await harness.session.sendCustomMessage(
+								{ customType: "note", content: "note", display: true },
+								{ triggerTurn: true },
+							);
+							returned = true;
+						});
+					},
+				],
+			});
+			const reported = vi.fn();
+			harness.session.extensionRunner.onError(reported);
+			const refused = deferred<void>();
+			const accepted = deferred<"queued">();
+			vi.spyOn(host, "admit").mockImplementationOnce(() => {
+				if (leg === "accepted") accepted.reject(new Error("admission refused"));
+				else accepted.resolve("queued");
+				return { accepted: accepted.promise, delivered: Promise.resolve(), completed: refused.promise };
+			});
+			void refused.promise.catch(() => {}); // Like the test host, own the ticket even when pi does not observe it.
+			harness.setResponses([fauxAssistantMessage("done")]);
+			await host.port!.run([user("first", "prompt")], () => true);
+			if (leg === "completed") refused.reject(new Error("completion refused"));
+			else refused.resolve();
+			await refused.promise.catch(() => {});
+			expect(returned).toBe(true);
+			if (leg === "completed") expect(reported).not.toHaveBeenCalled();
+			else
+				expect(reported).toHaveBeenCalledExactlyOnceWith({
 					extensionPath: "<runtime>",
 					event: "send_message",
-					error: leg === "accepted" ? "admission refused" : "completion refused",
-				}),
-			],
-		]);
-	});
+					error: "admission refused",
+				});
+		},
+	);
 
-	it.each(["steer", "followUp"] as const)("reports a deferred %s when preparation prevents delivery", async (kind) => {
-		let disposition: string | undefined;
+	it.each(["steer", "followUp", "sendUserMessage"] as const)(
+		"matches direct error reporting when deferred %s preparation prevents delivery",
+		async (kind) => {
+			let disposition: string | undefined;
+			const { host, harness } = await fixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", (event) =>
+							event.text === "note" && kind === "steer" ? { action: "handled" } : { action: "continue" },
+						);
+						pi.on("agent_settled", async () => {
+							if (kind !== "steer") vi.spyOn(harness.session, "model", "get").mockReturnValue(undefined);
+							if (kind === "sendUserMessage") pi.sendUserMessage("note", { deliverAs: "followUp" });
+							else disposition = await harness.session[kind]("note");
+						});
+					},
+				],
+			});
+			const reported = vi.fn();
+			harness.session.extensionRunner.onError(reported);
+			harness.setResponses([fauxAssistantMessage("done")]);
+			await host.port!.run([user("first", "prompt")], () => true);
+			await host.waitForIdle();
+			if (kind !== "sendUserMessage") expect(disposition).toBe("queued");
+			expect(host.actions[0].state).toBe(kind === "steer" ? "cancelled" : "failed");
+			if (kind === "steer") expect(reported).not.toHaveBeenCalled();
+			else
+				expect(reported).toHaveBeenCalledExactlyOnceWith({
+					extensionPath: "<runtime>",
+					event: kind === "sendUserMessage" ? "send_user_message" : kind,
+					error: expect.stringContaining("No model selected."),
+				});
+			expect(getUserTexts(harness)).toEqual(["first"]);
+		},
+	);
+
+	it("does not report a deferred followUp that the host cancels after accepting it", async () => {
 		const { host, harness } = await fixture({
 			extensionFactories: [
 				(pi) => {
-					pi.on("input", (event) =>
-						event.text === "note" && kind === "steer" ? { action: "handled" } : { action: "continue" },
-					);
 					pi.on("agent_settled", async () => {
-						if (kind === "followUp") vi.spyOn(harness.session, "model", "get").mockReturnValue(undefined);
-						disposition = await harness.session[kind]("note");
+						await harness.session.followUp("note");
 					});
 				},
 			],
 		});
 		const reported = vi.fn();
 		harness.session.extensionRunner.onError(reported);
+		const pause = host.pause();
 		harness.setResponses([fauxAssistantMessage("done")]);
 		await host.port!.run([user("first", "prompt")], () => true);
+		const { ticket } = host.actions[0];
+		await expect(ticket.accepted).resolves.toBe("queued");
+		host.suspend("dispose");
+		pause.release();
+		await expect(ticket.completed).rejects.toThrow("cleared before delivery");
 		await host.waitForIdle();
-		expect(disposition).toBe("queued");
-		expect(reported.mock.calls).toEqual([
-			[
-				expect.objectContaining({
-					extensionPath: "<runtime>",
-					event: kind,
-					error:
-						kind === "steer"
-							? "Deferred steer input was handled before delivery"
-							: expect.stringContaining("No model selected."),
-				}),
-			],
-		]);
-		expect(getUserTexts(harness)).toEqual(["first"]);
+		expect(reported).not.toHaveBeenCalled();
 	});
 
 	it("finishes the host's started input when the prompt's preflight callback throws", async () => {
