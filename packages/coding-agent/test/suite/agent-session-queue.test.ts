@@ -1366,6 +1366,67 @@ describe("host-controlled session input", () => {
 		expect(reported).toEqual([]);
 	});
 
+	it("delivers a settled plain prompt after the held follow-up that starts during a slow command", async () => {
+		const releaseCommand = deferred();
+		const plainSubmitted = deferred();
+		const order: string[] = [];
+		const { host, harness, running, release } = await waiting({
+			extensionFactories: [
+				(pi) => {
+					pi.registerCommand("slow", {
+						description: "Wait for the held run",
+						handler: async () => {
+							order.push("command started");
+							await releaseCommand.promise;
+						},
+					});
+					let sent = false;
+					pi.on("agent_settled", async () => {
+						if (sent) return;
+						sent = true;
+						await harness.session.prompt("/slow");
+						await harness.session.prompt("plain", { preflightResult: () => plainSubmitted.resolve() });
+					});
+				},
+			],
+		});
+		const reported: string[] = [];
+		harness.session.extensionRunner.onError((error) => {
+			reported.push(`${error.extensionPath}: ${error.error}`);
+			plainSubmitted.resolve();
+		});
+		harness.appendResponses([
+			async () => {
+				order.push("held run started");
+				releaseCommand.resolve();
+				await plainSubmitted.promise;
+				return fauxAssistantMessage("held done");
+			},
+			fauxAssistantMessage("plain done"),
+		]);
+		onTestFinished(() => {
+			releaseCommand.resolve();
+			plainSubmitted.resolve();
+		});
+		try {
+			await harness.session.followUp("held");
+		} finally {
+			release.resolve();
+		}
+		await running;
+		await host.waitForIdle();
+		expect(order).toEqual(["command started", "held run started"]);
+		expect(reported).toEqual([]);
+		expect(host.admissions.at(-1)).toMatchObject(user("plain", "followUp"));
+		expect(harness.session.messages.map(getMessageText).slice(-4)).toEqual([
+			"held",
+			"held done",
+			"plain",
+			"plain done",
+		]);
+		expect(getUserTexts(harness)).toEqual(["start", "held", "plain"]);
+	});
+
 	it("lets a host command wait for idle without joining its own queue", async () => {
 		const { host, harness, running, release } = await waiting();
 		const completed = deferred();

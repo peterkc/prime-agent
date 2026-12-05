@@ -2429,14 +2429,14 @@ export class AgentSession {
 		}
 
 		if (this._inputController) {
-			const input: Extract<SessionInput, { type: "user" }> = {
+			const input = {
 				type: "user",
 				text,
 				images: options?.images,
 				source: options?.source,
 				expandPromptTemplates,
 				behavior: options?.streamingBehavior ?? "prompt",
-			};
+			} satisfies Extract<SessionInput, { type: "user" }>;
 			if (this.isStreaming && !options?.streamingBehavior) {
 				// Pi lets input handlers consume the prompt before rejecting a missing queue mode.
 				const processed = await this._runInputHandlers(text, options?.images, options?.source ?? "interactive");
@@ -2449,7 +2449,11 @@ export class AgentSession {
 					preflightResult?.("handled");
 					return;
 				}
-				if (this.isStreaming) throw new Error(streamingBehaviorError);
+				if (this.isStreaming) {
+					if (!onAdmitted) throw new Error(streamingBehaviorError);
+					// This settled prompt belongs after the run the host started while submission waited.
+					input.behavior = "followUp";
+				}
 				this._processedInputs.set(input, processed);
 			}
 			const { ticket, disposition } = await this._admitUser(input, onAdmitted);
