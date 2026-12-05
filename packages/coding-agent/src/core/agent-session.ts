@@ -193,7 +193,12 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { HostRequestHandlers, KernelSentAgentMessage, ScratchIndex } from "./kernel/index.js";
+import type {
+	HostRequestHandlers,
+	KernelSentAgentMessage,
+	PythonToolCallContext,
+	ScratchIndex,
+} from "./kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -11541,21 +11546,17 @@ export class AgentSession {
 		return skills;
 	}
 
-	private _createKernelHostHandlers(): HostRequestHandlers {
+	private _createPythonToolDispatch(queue: { tail: Promise<void> }) {
 		const kernelToolNames = () => ["ipython", "codemode", ...this._acpMcpTools.map((tool) => tool.name)];
 		const callableTools = () =>
 			codemodeCallableTools(this.agent.state.tools, [
 				...this.settingsManager.getCodemodeExcludeTools(),
 				...kernelToolNames(),
 			]);
-		let sequentialCalls = Promise.resolve();
-		const handlers: HostRequestHandlers = {
-			"tool.list": async () => ({
-				tools: callableTools().map(({ name, description, parameters }) => ({ name, description, parameters })),
-			}),
-			"tool.call": async (payload, cell) => {
-				if (!cell) throw new Error("Tool calls from Python require their originating cell to be active");
-				const { signal } = cell;
+		return {
+			callableTools,
+			call: async (payload: Record<string, unknown>, context: PythonToolCallContext) => {
+				const { signal } = context;
 				const { name, args } = payload;
 				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
 				if (!isObjectRecord(args)) throw new Error("Tool arguments must be an object");
@@ -11567,21 +11568,21 @@ export class AgentSession {
 				}
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
-				const call = startNestedCall(cell.toolCallId, cell.calls, name, args, signal);
+				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
 				let release: (() => void) | undefined;
 				try {
 					if (tool.executionMode === "sequential") {
-						const previous = sequentialCalls;
+						const previous = queue.tail;
 						const next = new Promise<void>((resolve) => {
 							release = resolve;
 						});
-						sequentialCalls = previous.then(() => next);
+						queue.tail = previous.then(() => next);
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
 					const outcome = await this.runNestedToolCall(call.id, name, args, signal);
 					if (signal.aborted) throw new Error("Tool call aborted");
-					if (outcome.result.terminate) cell.terminate();
+					if (outcome.result.terminate) context.terminate();
 					const text = resultText(outcome.result);
 					if (outcome.isError) throw new Error(text || `Tool "${name}" failed`);
 					call.succeed();
@@ -11593,6 +11594,21 @@ export class AgentSession {
 					call.finish();
 					release?.();
 				}
+			},
+		};
+	}
+
+	private _createKernelHostHandlers(): HostRequestHandlers {
+		const dispatch = this._createPythonToolDispatch({ tail: Promise.resolve() });
+		const handlers: HostRequestHandlers = {
+			"tool.list": async () => ({
+				tools: dispatch
+					.callableTools()
+					.map(({ name, description, parameters }) => ({ name, description, parameters })),
+			}),
+			"tool.call": async (payload, cell) => {
+				if (!cell) throw new Error("Tool calls from Python require their originating cell to be active");
+				return dispatch.call(payload, cell);
 			},
 			"decision_api.decide": createDecisionApiHostHandler({
 				getReference: () => this.settingsManager.getDecisionApiSystemOneModel(),
