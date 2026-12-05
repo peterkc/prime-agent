@@ -2219,7 +2219,7 @@ export class AgentSession {
 				try {
 					preflightResult("started");
 				} catch (error) {
-					// Reject the prompt caller without interrupting the host's run.
+					// The host already started this input. A notification failure rejects the caller, not the run.
 					report = () => {
 						throw error;
 					};
@@ -2418,18 +2418,24 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	prompt(text: string, options?: PromptOptions): Promise<void> {
-		if (!this._isEmittingAgentSettled) return this._submitPrompt(text, options);
-		if (!this._inputController) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
-			return Promise.resolve();
+		if (this._inputController) {
+			return this._submitOrDefer((admitted) => this._submitPrompt(text, options, admitted), undefined);
 		}
-		this._deferredSettledActions.push(() => {
-			// A host may start the next run only after this port.run returns or its settled drain fires.
-			return new Promise<void>((admitted, reject) => {
-				this._submitPrompt(text, options, admitted).then(admitted, reject);
-			});
-		});
+		if (!this._isEmittingAgentSettled) return this._submitPrompt(text, options);
+		this._deferredSettledActions.push(async () => await this.prompt(text, options));
 		return Promise.resolve();
+	}
+
+	private _submitOrDefer<T>(submit: (onAdmitted?: () => void) => Promise<T>, deferredResult: T): Promise<T> {
+		if (!this._isEmittingAgentSettled) return submit();
+		// The host may wait for this port.run to return. Advance the chain on admission, not completion.
+		this._deferredSettledActions.push(
+			() =>
+				new Promise<void>((admitted, reject) => {
+					submit(admitted).then(() => admitted(), reject);
+				}),
+		);
+		return Promise.resolve(deferredResult);
 	}
 
 	private async _submitPrompt(text: string, options?: PromptOptions, onAdmitted?: () => void): Promise<void> {
@@ -2631,6 +2637,14 @@ export class AgentSession {
 		}
 	}
 
+	private _queueControlledUser(input: Extract<SessionInput, { type: "user" }>): Promise<QueuedInputDisposition> {
+		if (input.text.startsWith("/")) this._throwIfExtensionCommand(input.text);
+		return this._submitOrDefer<QueuedInputDisposition>(async (admitted) => {
+			const { disposition } = await this._admitUser(input, admitted);
+			return disposition === "handled" ? "handled" : "queued";
+		}, "queued");
+	}
+
 	private async _queueUserInput(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -2675,15 +2689,7 @@ export class AgentSession {
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
 		if (this._inputController) {
-			if (text.startsWith("/")) this._throwIfExtensionCommand(text);
-			const { disposition } = await this._admitUser({
-				type: "user",
-				text,
-				images,
-				source: options?.source,
-				behavior: "steer",
-			});
-			return disposition === "handled" ? "handled" : "queued";
+			return this._queueControlledUser({ type: "user", text, images, source: options?.source, behavior: "steer" });
 		}
 		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
 	}
@@ -2702,15 +2708,13 @@ export class AgentSession {
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
 		if (this._inputController) {
-			if (text.startsWith("/")) this._throwIfExtensionCommand(text);
-			const { disposition } = await this._admitUser({
+			return this._queueControlledUser({
 				type: "user",
 				text,
 				images,
 				source: options?.source,
 				behavior: "followUp",
 			});
-			return disposition === "handled" ? "handled" : "queued";
 		}
 		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
 	}
@@ -2792,15 +2796,19 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
-		if (this._inputController) {
-			const ticket = this._inputController.admit({
+		const controller = this._inputController;
+		if (controller) {
+			const input = {
 				type: "custom",
 				message,
 				triggerTurn: options?.triggerTurn ?? this.isStreaming,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
-			});
-			if ((await ticket.accepted) === "started") await ticket.completed;
-			return;
+			} satisfies SessionInput;
+			return this._submitOrDefer(async (admitted) => {
+				const ticket = controller.admit(input);
+				admitted?.();
+				if ((await ticket.accepted) === "started") await ticket.completed;
+			}, undefined);
 		}
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {

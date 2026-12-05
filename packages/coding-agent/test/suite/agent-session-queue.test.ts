@@ -1444,6 +1444,80 @@ describe("host-controlled session input", () => {
 		expect(getUserTexts(harness)).toEqual(["start", "held", "plain"]);
 	});
 
+	it.each(["custom", "steer", "followUp"] as const)(
+		"admits a settled user message before the listener's %s input, after emission",
+		async (kind) => {
+			let duringEmission: string[] | undefined;
+			const { host, harness } = await fixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("agent_settled", async () => {
+							if (duringEmission) return;
+							pi.sendUserMessage("A");
+							if (kind === "custom") {
+								pi.sendMessage({ customType: "note", content: "B", display: true }, { triggerTurn: true });
+							} else {
+								await harness.session[kind]("B");
+							}
+							duringEmission = host.admissions.map(inputText);
+						});
+					},
+				],
+			});
+			const pause = host.pause();
+			onTestFinished(() => pause.release());
+			const drained = deferred();
+			const drain = host.drain.bind(host);
+			host.drain = async (point) => {
+				if (point === "settled") drained.resolve();
+				await drain(point);
+			};
+			harness.setResponses([
+				fauxAssistantMessage("first done"),
+				fauxAssistantMessage("A done"),
+				fauxAssistantMessage("B done"),
+			]);
+			await host.port!.run([user("first", "prompt")], () => true);
+			await drained.promise;
+			expect(duringEmission).toEqual([]);
+			expect(host.admissions.map(inputText)).toEqual(["A", "B"]);
+			expect(host.admissions[1]).toMatchObject(
+				kind === "custom" ? { type: "custom", triggerTurn: true } : user("B", kind),
+			);
+			pause.release();
+			await host.waitForIdle();
+			expect(harness.session.messages.filter((message) => message.role !== "system").map(getMessageText)).toEqual([
+				"first",
+				"first done",
+				"A",
+				"A done",
+				"B",
+				"B done",
+			]);
+		},
+	);
+
+	it("finishes the host's started input when the prompt's preflight callback throws", async () => {
+		const { host, harness } = await fixture();
+		harness.setResponses([fauxAssistantMessage("first done"), fauxAssistantMessage("later done")]);
+		const error = new Error("cannot report started");
+		const preflightResult = vi.fn(() => {
+			throw error;
+		});
+		await expect(harness.session.prompt("first", { preflightResult })).rejects.toBe(error);
+		expect(preflightResult.mock.calls).toEqual([["started"]]);
+		await expect(host.actions[0].ticket.completed).resolves.toBeUndefined();
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+		await host.waitForIdle();
+		await harness.session.prompt("later");
+		expect(harness.session.messages.filter((message) => message.role !== "system").map(getMessageText)).toEqual([
+			"first",
+			"first done",
+			"later",
+			"later done",
+		]);
+	});
+
 	it("lets a host command wait for idle without joining its own queue", async () => {
 		const { host, harness, running, release } = await waiting();
 		const completed = deferred();
