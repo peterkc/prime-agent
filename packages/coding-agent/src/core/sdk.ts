@@ -10,13 +10,19 @@ import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+import type { SessionInputController } from "./input-controller.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
-import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
+import {
+	getDefaultSessionDir,
+	getDefaultSessionDirPath,
+	SessionManager,
+	type SessionStorageBackend,
+} from "./session-manager.ts";
 import {
 	applyToolModifiers,
 	DEFAULT_TOOL_NAMES,
@@ -98,6 +104,10 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: SessionManager.create(cwd) */
 	sessionManager?: SessionManager;
+	/** Only createAgentSession takes this controller, not createAgentSessionFromServices. */
+	inputController?: SessionInputController;
+	/** Only createAgentSession takes this backend; it refuses a session manager with a different backend. */
+	storage?: SessionStorageBackend;
 
 	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
 	settingsManager?: SettingsManager;
@@ -191,6 +201,9 @@ function getDefaultAgentDir(): string {
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	const cwd = resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd());
 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getDefaultAgentDir();
+	if (options.storage && options.sessionManager && options.sessionManager.storage !== options.storage) {
+		throw new Error("Session manager does not use the supplied storage backend");
+	}
 	let resourceLoader = options.resourceLoader;
 
 	const authPath = options.agentDir ? join(agentDir, "auth.json") : undefined;
@@ -198,7 +211,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const modelRuntime = options.modelRuntime ?? (await ModelRuntime.create({ authPath, modelsPath }));
 
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
-	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
+	const sessionManager =
+		options.sessionManager ??
+		(options.storage
+			? SessionManager.create(cwd, getDefaultSessionDirPath(cwd, agentDir), { storage: options.storage })
+			: SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir)));
 
 	if (!resourceLoader) {
 		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -455,6 +472,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const session = new AgentSession({
 		agent,
 		sessionManager,
+		inputController: options.inputController,
 		settingsManager,
 		cwd,
 		scopedModels: options.scopedModels,

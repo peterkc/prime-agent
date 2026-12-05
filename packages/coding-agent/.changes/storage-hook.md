@@ -1,0 +1,2 @@
+- Added a host storage backend for session persistence, discovery, archiving, and rotation.
+- Added host input and storage options to `createAgentSession`, but not `createAgentSessionFromServices`. Sessions using host storage refuse runtime replacement.
