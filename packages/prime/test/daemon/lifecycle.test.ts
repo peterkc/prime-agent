@@ -68,7 +68,7 @@ async function fixture() {
 					baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
 					api: "openai-completions",
 					apiKey: "faux-key",
-					models: [{ id: "echo" }, { id: "other" }],
+					models: [{ id: "echo" }, { id: "other", reasoning: true }],
 				},
 			},
 		}),
@@ -240,6 +240,31 @@ describe("hosted roots", () => {
 			await rpc({ type: "kill", activeSessionId: root.activeSessionId });
 			expect(readFileSync(mark, "utf8")).toBe("quit");
 			expect(isProcessAlive(root.workerPid)).toBe(false);
+		});
+		it("restores the create model before the first message", async () => {
+			const root = await rpc({ type: "create", cwd: f.dir, model: "local/other" });
+			await rpc({ type: "restart", activeSessionId: root.activeSessionId });
+			expect(SessionManager.open(root.sessionPath).buildSessionContext()).toMatchObject({
+				model: { provider: "local", modelId: "other" },
+				messages: [],
+			});
+		});
+		it("restores the changed model and thinking before the first message", async () => {
+			const ext = join(f.agent, "extensions");
+			mkdirSync(ext);
+			const file = join(ext, "select.ts");
+			writeFileSync(
+				file,
+				`export default pi => {pi.on('session_start',async(_,ctx)=>{await pi.setModel(ctx.modelRegistry.find('local','other')); pi.setThinkingLevel('high');});}`,
+			);
+			const root = await rpc({ type: "create", cwd: f.dir, model: "local/echo" });
+			rmSync(file);
+			await rpc({ type: "restart", activeSessionId: root.activeSessionId });
+			expect(SessionManager.open(root.sessionPath).buildSessionContext()).toMatchObject({
+				model: { provider: "local", modelId: "other" },
+				thinkingLevel: "high",
+				messages: [],
+			});
 		});
 		it("preserves a changed model and name on reopen without adding model entries", async () => {
 			const root = await rpc({ type: "create", cwd: f.dir, model: "local/echo", name: "original", message: "one" });

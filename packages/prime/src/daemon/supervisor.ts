@@ -22,8 +22,10 @@ import { writeAtomic } from "./storage.ts";
 
 // Startup may initialize an SDK and global extensions before accepting commands.
 const OPEN_MS = 60_000;
-// Graceful shutdown may flush credentials and call extension shutdown handlers.
-const CLOSE_MS = 15_000;
+// Kernel shutdown can spend 5s each draining executions, snapshotting, draining host requests and exiting.
+// Allow 10s more for the remaining extension cleanup and credential writes before escalation.
+const CLOSE_MS = 30_000;
+const ROSTER_OPEN_CONCURRENCY = 2;
 // Give disconnect and each signal time to take effect before escalating.
 const EXIT_MS = 5_000;
 async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -173,7 +175,12 @@ export async function supervise(
 	}
 	function close(root: Root) {
 		root.closing ??= (async () => {
-			const w = root.opening ? await root.opening : root.worker;
+			const w = root.opening
+				? await root.opening.catch((error) => {
+						if (root.worker) throw error;
+						return undefined;
+					})
+				: root.worker;
 			if (w) await w.close();
 		})().finally(() => {
 			root.closing = undefined;
@@ -296,10 +303,17 @@ export async function supervise(
 		await once(server, "listening");
 		chmodSync(path, 0o600);
 		ready(process.pid);
-		for (const root of roots.values())
-			void open(root, false).catch(() => {
-				/* open records the cause for status. */
-			});
+		const pending = Array.from(roots.values()).values();
+		async function recover() {
+			for (const root of pending) {
+				if (stopping) return;
+				if (root.removing || !roots.has(root.descriptor.activeSessionId)) continue;
+				await open(root, false).catch(() => {
+					/* open records the cause for status. */
+				});
+			}
+		}
+		for (let i = 0; i < ROSTER_OPEN_CONCURRENCY; i++) void recover();
 		process.once("SIGTERM", stop);
 		await stopped;
 	} finally {

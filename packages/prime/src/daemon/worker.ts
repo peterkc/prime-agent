@@ -1,6 +1,7 @@
 import {
 	type AgentSession,
 	AgentSessionRuntime,
+	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
 	getAgentDir,
@@ -12,7 +13,7 @@ import {
 import ipython from "../ipython.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease, type SessionLease } from "./lease.ts";
-import { DaemonError, failure, type WorkerCommand, type WorkerRequest } from "./protocol.ts";
+import { DaemonError, failure, type Reply, type WorkerCommand, type WorkerRequest } from "./protocol.ts";
 import { DaemonStorage } from "./storage.ts";
 
 export async function loadWorkerResources(cwd: string, agentDir: string) {
@@ -27,14 +28,56 @@ export async function loadWorkerResources(cwd: string, agentDir: string) {
 	return { settingsManager, resourceLoader };
 }
 
+interface WorkerChannel {
+	connected: boolean;
+	on(event: "message", handler: (r: WorkerRequest) => void): unknown;
+	once(event: "disconnect", handler: () => void): unknown;
+	send?(reply: Reply, flushed: () => void): boolean;
+}
+export async function serveWorkerIpc(
+	channel: WorkerChannel,
+	handle: (command: WorkerCommand) => Promise<unknown>,
+	dispose: () => Promise<void>,
+) {
+	let closing: Promise<void> | undefined;
+	const close = () => {
+		closing ??= dispose();
+		return closing;
+	};
+	const writes = new Set<Promise<void>>();
+	channel.on("message", async ({ id, command }) => {
+		let reply: Reply;
+		try {
+			let data: unknown;
+			if (command.type === "close") {
+				await close();
+				data = { closed: true };
+			} else if (closing) throw new DaemonError("command_not_dispatched", "Session is not available");
+			else data = await handle(command);
+			reply = { id, success: true, data };
+		} catch (error) {
+			reply = failure(id, error);
+		}
+		if (!channel.connected || !channel.send) return;
+		const flushed = Promise.withResolvers<void>();
+		writes.add(flushed.promise);
+		try {
+			channel.send(reply, flushed.resolve);
+			await flushed.promise;
+		} finally {
+			writes.delete(flushed.promise);
+		}
+	});
+	await new Promise<void>((resolve) => channel.once("disconnect", resolve));
+	await close();
+	await Promise.all(writes);
+}
 async function serve() {
 	const inputController = new DaemonInput();
 	let session: AgentSession | undefined;
 	let runtime: AgentSessionRuntime | undefined;
 	let lease: SessionLease | undefined;
-	let closed = false;
-	async function close() {
-		closed = true;
+	async function dispose() {
 		try {
 			if (runtime) {
 				await runtime.dispose();
@@ -63,8 +106,20 @@ async function serve() {
 			} else if (!storage.read(lease.sessionPath)?.length) throw new Error("Missing hosted session");
 			const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
 			const modelRuntime = await ModelRuntime.create();
+			const selection: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel"> = {};
+			if (!command.create) {
+				const context = sessionManager.buildSessionContext();
+				if (!context.messages.length) {
+					selection.model =
+						(context.model && modelRuntime.getModel(context.model.provider, context.model.modelId)) ||
+						resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
+					const thinking = sessionManager.getBranch().findLast((entry) => entry.type === "thinking_level_change");
+					selection.thinkingLevel = thinking?.thinkingLevel as CreateAgentSessionOptions["thinkingLevel"];
+				}
+			}
 			session = (
 				await createAgentSession({
+					...selection,
 					cwd,
 					agentDir,
 					modelRuntime,
@@ -92,11 +147,7 @@ async function serve() {
 			await session.bindExtensions({ mode: "rpc" });
 			return { opened: true };
 		}
-		if (command.type === "close") {
-			await close();
-			return { closed: true };
-		}
-		if (!session || closed) throw new DaemonError("command_not_dispatched", "Session is not available");
+		if (!session) throw new DaemonError("command_not_dispatched", "Session is not available");
 		switch (command.type) {
 			case "prompt": {
 				const active = session;
@@ -118,16 +169,7 @@ async function serve() {
 				return { text: session.getLastAssistantText() };
 		}
 	}
-	process.on("message", async ({ id, command }: WorkerRequest) => {
-		try {
-			const data = await handle(command);
-			if (process.connected) process.send?.({ id, success: true, data });
-		} catch (error) {
-			if (process.connected) process.send?.(failure(id, error));
-		}
-	});
-	await new Promise<void>((resolve) => process.once("disconnect", resolve));
-	await close();
+	await serveWorkerIpc(process, handle, dispose);
 }
 if (import.meta.main) {
 	await serve();

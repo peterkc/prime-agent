@@ -1,4 +1,5 @@
 import { ChildProcess, fork } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
+import { serveWorkerIpc } from "../../src/daemon/worker.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
@@ -86,16 +88,85 @@ it("persists removal of a failed concurrent create before next start", async () 
 	await start();
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: good.activeSessionId }] });
 });
-it("opens the socket and other roots independently of stalled recovery", async () => {
-	const stalled = Promise.withResolvers<() => void>();
+function writeRoster(ids: string[]) {
 	mkdirSync(join(dir, "daemon"));
-	const ids = ["stalled", "good"];
 	writeFileSync(
 		roster(),
 		JSON.stringify(
 			ids.map((activeSessionId) => ({ activeSessionId, cwd: dir, sessionPath: join(dir, activeSessionId) })),
 		),
 	);
+}
+it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reopen", async (verb) => {
+	writeRoster(["deleted"]);
+	const held = Promise.withResolvers<() => void>();
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open") return;
+			held.resolve(() =>
+				child.emit("message", { id: r.id, success: false, code: "daemon_error", error: "Missing hosted session" }),
+			);
+			return true;
+		}),
+	);
+	const fail = await held.promise;
+	const result = request(verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
+	try {
+		if (verb === "kill") expect(await request({ type: "list" })).toMatchObject({ sessions: [{ state: "stopping" }] });
+		else await expect(request({ type: "list" })).rejects.toMatchObject({ code: "command_not_dispatched" });
+	} finally {
+		fail();
+	}
+	expect(await result).toEqual(verb === "kill" ? { closed: true } : { stopped: true });
+	if (verb === "kill") expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+	else await running;
+});
+it("bounds concurrent roster reopens", async () => {
+	const ids = ["a", "b", "c", "d", "e"];
+	writeRoster(ids);
+	const opened: string[] = [];
+	let active = 0,
+		peak = 0;
+	const finished = Promise.withResolvers<void>();
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open") return;
+			opened.push(r.command.descriptor.activeSessionId);
+			peak = Math.max(peak, ++active);
+			queueMicrotask(() => {
+				active--;
+				child.emit("message", { id: r.id, success: true, data: {} });
+				if (opened.length === ids.length && active === 0) finished.resolve();
+			});
+			return true;
+		}),
+	);
+	await finished.promise;
+	expect(opened).toEqual(ids);
+	expect(peak).toBe(2);
+});
+it("lets a healthy worker finish beyond the old close deadline", async () => {
+	const closing = Promise.withResolvers<() => void>();
+	const child = childFor((ch, r) => {
+		if (r.command.type !== "close") return;
+		closing.resolve(() => ch.emit("message", { id: r.id, success: true, data: { closed: true } }));
+		return true;
+	});
+	await start(() => child);
+	const { activeSessionId } = await create();
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const killed = request({ type: "kill", activeSessionId });
+	const finish = await closing.promise;
+	await vi.advanceTimersByTimeAsync(20_000);
+	const stillConnected = child.connected;
+	finish();
+	await killed;
+	expect(stillConnected).toBe(true);
+});
+it("opens the socket and other roots independently of stalled recovery", async () => {
+	const stalled = Promise.withResolvers<() => void>();
+	const ids = ["stalled", "good"];
+	writeRoster(ids);
 	await start(() =>
 		childFor((child, r) => {
 			if (r.command.type !== "open" || r.command.descriptor.activeSessionId !== ids[0]) return;
@@ -152,11 +223,52 @@ it.each(["kill", "shutdown"] as const)("escalates an unresponsive worker on %s",
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const result = request(verb === "kill" ? { type: verb, activeSessionId } : { type: verb });
 	await closing.promise;
-	await vi.advanceTimersByTimeAsync(25000);
+	await vi.advanceTimersByTimeAsync(40_000);
 	await result;
 	expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
 	if (verb === "kill") expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 	else await running;
+});
+it("disposes once when IPC disconnects during close", async () => {
+	const channel = Object.assign(new EventEmitter(), { connected: true });
+	const held = Promise.withResolvers<void>();
+	const dispose = vi.fn(() => held.promise);
+	const done = serveWorkerIpc(channel, async () => {}, dispose);
+	channel.emit("message", { id: "close", command: { type: "close" } });
+	expect(dispose).toHaveBeenCalledTimes(1);
+	channel.connected = false;
+	channel.emit("disconnect");
+	held.resolve();
+	await done;
+	expect(dispose).toHaveBeenCalledTimes(1);
+});
+it("flushes the final command reply before worker exit", async () => {
+	const sent = Promise.withResolvers<() => void>();
+	const events: string[] = [];
+	const channel = Object.assign(new EventEmitter(), {
+		connected: true,
+		send(reply: unknown, flush: () => void) {
+			sent.resolve(() => {
+				expect(reply).toEqual({ id: "close", success: true, data: { closed: true } });
+				events.push("reply");
+				flush();
+			});
+			return true;
+		},
+	});
+	const done = serveWorkerIpc(
+		channel,
+		async () => {},
+		async () => {},
+	).then(() => events.push("exit"));
+	channel.emit("message", { id: "close", command: { type: "close" } });
+	const deliver = await sent.promise;
+	channel.connected = false;
+	channel.emit("disconnect");
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	deliver();
+	await done;
+	expect(events).toEqual(["reply", "exit"]);
 });
 it("rejects admission invalidated during prompt preparation", async () => {
 	const controller = new DaemonInput();
