@@ -37,7 +37,8 @@ export interface SessionInputPort {
 	/** Batch triggering inputs first, then held nextTurn notes in admission order. Return false if valid() fails
 	 * or only nextTurn notes remain: the host keeps them. True means the run finished or no inputs remain. */
 	readonly run: (inputs: readonly SessionInput[], valid: () => boolean) => Promise<boolean>;
-	/** Inject steering input only, not nextTurn or context-only notes. */
+	/** Call only during drain("turn_end"), for steering input, not nextTurn or context-only notes.
+	 * A steer held during run startup misses the first model request; native pi can include it in that request. */
 	readonly inject: (inputs: readonly SessionInput[]) => Promise<void>;
 	/** Append context without starting a run; pi defers delivery until safe if streaming. */
 	readonly append: (input: Extract<SessionInput, { type: "custom" }>) => void;
@@ -51,7 +52,8 @@ export interface SessionInputController {
 	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run. */
 	admit(input: SessionInput): InputTicket;
 	/** Pi awaits turn_end drain (and any port.inject it calls) inside the agent's turn_end listener.
-	 * Settled drain normally runs inside port.run, or after ordered submission of deferred prompts.
+	 * Settled drain can run inside port.run, after ordered submission of deferred prompts, or outside port.run
+	 * when compact() or navigateTree() finishes.
 	 * Do not await session.abort(), session.waitForIdle() or the host's own pump in either callback. */
 	drain(point: "turn_end" | "settled"): Promise<void>;
 	/** Report an input consumed by an input handler, or rejected during validation. Neither is delivered. */

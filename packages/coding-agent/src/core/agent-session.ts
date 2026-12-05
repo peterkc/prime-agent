@@ -425,6 +425,7 @@ function customMessage(message: Pick<CustomMessage, "customType" | "content" | "
 
 export class AgentSession {
 	private readonly _inputController?: SessionInputController;
+	private readonly _inputStarted = new WeakMap<SessionInput, () => void>();
 	private readonly _processedInputs = new WeakMap<
 		SessionInput,
 		{ text: string; images: ImageContent[] | undefined }
@@ -2205,13 +2206,35 @@ export class AgentSession {
 	private async _admitUser(
 		input: Extract<SessionInput, { type: "user" }>,
 		onAdmitted?: () => void,
+		preflightResult?: PromptOptions["preflightResult"],
 	): Promise<{ ticket: InputTicket; disposition: PromptDisposition }> {
 		const controller = this._inputController!;
 		const ticket = controller.admit(input);
 		onAdmitted?.();
-		const admission = await ticket.accepted;
+		// A port run reports started before agent_start. Queued inputs and host commands report from the ticket.
+		let report = preflightResult;
+		if (preflightResult) {
+			this._inputStarted.set(input, () => {
+				report = undefined;
+				try {
+					preflightResult("started");
+				} catch (error) {
+					// Reject the prompt caller without interrupting the host's run.
+					report = () => {
+						throw error;
+					};
+				}
+			});
+		}
+		let admission: PromptDisposition;
+		try {
+			admission = await ticket.accepted;
+		} finally {
+			this._inputStarted.delete(input);
+		}
 		const disposition =
 			admission === "handled" || !(await this._prepareControlledUser(input)) ? "handled" : admission;
+		report?.(disposition);
 		return { ticket, disposition };
 	}
 
@@ -2248,6 +2271,7 @@ export class AgentSession {
 				} catch (error) {
 					this._reportControllerError("started", error);
 				}
+				for (const input of runnable) this._inputStarted.get(input)?.();
 			},
 			{
 				inputs: runnable,
@@ -2456,8 +2480,7 @@ export class AgentSession {
 				}
 				this._processedInputs.set(input, processed);
 			}
-			const { ticket, disposition } = await this._admitUser(input, onAdmitted);
-			preflightResult?.(disposition);
+			const { ticket, disposition } = await this._admitUser(input, onAdmitted, preflightResult);
 			if (disposition === "started") await ticket.completed;
 			return;
 		}

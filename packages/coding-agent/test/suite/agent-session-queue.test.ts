@@ -1143,6 +1143,23 @@ describe("host-controlled session input", () => {
 		},
 	);
 
+	it("keeps steering with the host when the provider ends the turn with an error", async () => {
+		const { host, harness } = await fixture();
+		const inject = vi.spyOn(host.port!, "inject");
+		harness.setResponses([
+			async () => {
+				await harness.session.steer("next run");
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" });
+			},
+			fauxAssistantMessage("recovered"),
+		]);
+		await harness.session.prompt("start");
+		await host.waitForIdle();
+		expect(inject).not.toHaveBeenCalled();
+		expect(getUserTexts(harness)).toEqual(["start", "next run"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(2);
+	});
+
 	it("keeps queued steering with the host until the aborted run settles", async () => {
 		const { host, harness, running, release } = await waiting();
 		const heldAtAbort: string[][] = [];

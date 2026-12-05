@@ -287,6 +287,35 @@ describe("RPC prompt response semantics", () => {
 		}
 	});
 
+	it("writes the host-admitted started response before agent_start and message events", async () => {
+		const inputController = new TestInputController();
+		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0, inputController });
+		try {
+			const settled = new Promise<void>((resolve) => {
+				rpcIo.onWrite = () => {
+					if (parseOutputLines(rpcIo.outputLines).some((line) => line.type === "agent_settled")) resolve();
+				};
+			});
+			lineHandler(JSON.stringify({ id: "start", type: "prompt", message: "Hello" }));
+			await settled;
+			expect(inputController.admissions).toHaveLength(1);
+			expect(getPromptResponses(rpcIo.outputLines, "start")).toEqual([
+				{ id: "start", type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+			]);
+			const records = parseOutputLines(rpcIo.outputLines);
+			const response = records.findIndex((line) => line.type === "response" && line.id === "start");
+			for (const type of ["agent_start", "message_start", "message_end"]) {
+				expect(
+					records.findIndex((line) => line.type === type),
+					type,
+				).toBeGreaterThan(response);
+			}
+		} finally {
+			rpcIo.onWrite = undefined;
+			await cleanup();
+		}
+	});
+
 	it("reports a host-admitted intercepted prompt as handled without agent_settled", async () => {
 		const inputController = new TestInputController();
 		const { lineHandler, cleanup } = await startRpcMode({
