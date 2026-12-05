@@ -2024,6 +2024,93 @@ describe("host-controlled session input", () => {
 		expect(getAssistantTexts(harness)).toEqual(["", "original done", "extra done"]);
 	});
 
+	it("holds a follow-up through the abort and end of manual compaction", async () => {
+		const { harness, host } = await fixture({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "saved history", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		const entered = deferred();
+		const release = deferred();
+		let request: string[] = [];
+		harness.setResponses([
+			fauxAssistantMessage("older answer"),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("interrupted");
+			},
+			(context) => {
+				request = context.messages.map(getMessageText);
+				return fauxAssistantMessage("answered follow-up");
+			},
+		]);
+		await harness.session.prompt("older input");
+		await host.waitForIdle();
+		const running = host.port!.run([user("active", "prompt")], () => true);
+		await entered.promise;
+		const run = vi.spyOn(host.port!, "run");
+		let runsAtEnd: number | undefined;
+		harness.session.subscribe((event) => {
+			if (event.type === "compaction_end") runsAtEnd = run.mock.calls.length;
+		});
+		try {
+			await harness.session.followUp("held");
+			const compacting = harness.session.compact();
+			release.resolve();
+			await compacting;
+		} finally {
+			release.resolve();
+			await running;
+			await host.waitForIdle();
+		}
+		expect(runsAtEnd).toBe(0);
+		expect(request).toContainEqual(expect.stringContaining("saved history"));
+		expect(request.at(-1)).toBe("held");
+	});
+
+	it.each(["continue", "handled"] as const)(
+		"does not prepare a started host command with a %s input handler",
+		async (action) => {
+			const { harness, host } = await fixture({
+				withConfiguredAuth: false,
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", () => ({ action }));
+					},
+				],
+			});
+			host.commands.set("/goal clear", async () => {
+				host.goal = "cleared";
+			});
+			const notDelivered = vi.spyOn(host, "notDelivered");
+			const preflightResult = vi.fn();
+			await harness.session.prompt("/goal clear", { preflightResult });
+			expect(host.goal).toBe("cleared");
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
+			expect(notDelivered).not.toHaveBeenCalled();
+			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		},
+	);
+
+	it("starts and completes an idle prompt with streamingBehavior", async () => {
+		const { harness, host } = await fixture();
+		const preflightResult = vi.fn();
+		harness.setResponses([fauxAssistantMessage("idle answer")]);
+		try {
+			await harness.session.prompt("idle", { streamingBehavior: "followUp", preflightResult });
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
+			expect(getAssistantTexts(harness)).toEqual(["idle answer"]);
+		} finally {
+			await host.waitForIdle();
+		}
+	});
+
 	it("rejects prompt admission during manual compaction", async () => {
 		const { harness, host } = await fixture({
 			settings: { compaction: { keepRecentTokens: 1 } },

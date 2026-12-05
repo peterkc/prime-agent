@@ -446,6 +446,7 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
+	private _pendingManualCompactions = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
@@ -590,7 +591,7 @@ export class AgentSession {
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
 		this._inputController?.bind({
-			busy: () => !this.isIdle || this._promptPreflightCount > 0,
+			busy: () => !this.isIdle || this._promptPreflightCount > 0 || this._pendingManualCompactions > 0,
 			transcript: () => this.messages,
 			run: (inputs, valid) => this._runControlledInputs(inputs, valid),
 			inject: (inputs) => this._injectControlledInputs(inputs),
@@ -2225,8 +2226,7 @@ export class AgentSession {
 		} finally {
 			this._inputStarted.delete(input);
 		}
-		const disposition =
-			admission === "handled" || !(await this._prepareControlledUser(input)) ? "handled" : admission;
+		const disposition = admission === "queued" && !(await this._prepareControlledUser(input)) ? "handled" : admission;
 		report?.(disposition);
 		return { ticket, disposition };
 	}
@@ -2478,7 +2478,7 @@ export class AgentSession {
 				images: options?.images,
 				source: options?.source,
 				expandPromptTemplates,
-				behavior: options?.streamingBehavior ?? "prompt",
+				behavior: this.isStreaming && options?.streamingBehavior ? options.streamingBehavior : "prompt",
 			} satisfies Extract<SessionInput, { type: "user" }>;
 			if (this.isStreaming && !options?.streamingBehavior) {
 				// Pi lets input handlers consume the prompt before rejecting a missing queue mode.
@@ -3330,7 +3330,13 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		// Block host runs while abort waits for pi to become idle. The compaction controller takes over below.
+		this._pendingManualCompactions++;
+		try {
+			await this.abort();
+		} finally {
+			this._pendingManualCompactions--;
+		}
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
