@@ -57,6 +57,7 @@ import {
 	assertAgentMessageQueueCapacity,
 	assertAgentSessionNameAvailable,
 	assertDirectAgentMessageTarget,
+	checkAgentMessageCanWait,
 	createAgentMessageHostHandlers,
 	DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
 	formatAgentSessionNameUnavailable,
@@ -11680,6 +11681,7 @@ export class AgentSession {
 			Object.assign(
 				handlers,
 				createAgentMessageHostHandlers({
+					checkCanWait: (message, signal) => checkAgentMessageCanWait(this._modelRegistry, message, signal),
 					family: async () => {
 						if (!messageController.family)
 							throw new Error("agent family roster is not available in this session");
