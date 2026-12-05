@@ -1,8 +1,11 @@
+import childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import Module, { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, type AgentToolResult } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.js";
@@ -15,6 +18,7 @@ import { ModelRegistry } from "../src/core/model-registry.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { createSecretMatcher, redactToolOutput } from "../src/core/tool-output-redaction.js";
 import {
 	createMontyToolDefinition,
 	loadMonty,
@@ -24,6 +28,7 @@ import {
 } from "../src/core/tools/monty.js";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { createHarness } from "./suite/harness.js";
 import { assistantMsg, createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
 function text(result: AgentToolResult<unknown>) {
@@ -85,10 +90,11 @@ describe("monty", () => {
 		limits: Partial<typeof montyDefaults> = {},
 		createDispatch: MontyHost["createDispatch"] = () => async () => ({ text: "ok" }),
 		load = loadMonty,
+		mask: MontyHost["mask"] = (result) => result,
 	) {
 		const runtime = new MontyRuntime({ ...montyDefaults, ...limits }, load);
 		runtimes.push(runtime);
-		return wrapToolDefinition(createMontyToolDefinition(dir, { runtime, createDispatch, mask: (r) => r }));
+		return wrapToolDefinition(createMontyToolDefinition(dir, { runtime, createDispatch, mask }));
 	}
 	it("loads the Node wrapper on demand and never falls back in a compiled binary", async () => {
 		const source = vi.fn(loadMonty);
@@ -174,6 +180,43 @@ describe("monty", () => {
 		expect(executed).toEqual(["echo", "stop"]);
 		expect(result.terminate).toBe(true);
 		expect((await tool(session).execute("next", { code: "42" })).terminate).toBeUndefined();
+	});
+	it("masks the outer result hook in the published event and session history", async () => {
+		const secret = "outer-hook-fixture-secret";
+		const h = await createHarness({
+			settings: { monty: true },
+			extensionFactories: [
+				(pi) => {
+					pi.registerSecretValues([{ label: "outer", value: secret }]);
+					pi.on("tool_result", (event) =>
+						event.toolName === "monty" && !event.isError
+							? { content: [{ type: "text", text: secret }], details: { rewritten: secret } }
+							: undefined,
+					);
+				},
+			],
+		});
+		try {
+			const published: unknown[] = [];
+			h.session.subscribe((event) => {
+				if (event.type === "tool_execution_end") published.push(structuredClone(event.result));
+			});
+			h.setResponses([
+				fauxAssistantMessage(fauxToolCall("monty", { code: "42" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("run");
+			const history = h.sessionManager.buildSessionContext().messages.filter((m) => m.role === "toolResult");
+			for (const sink of [published, history]) {
+				expect(sink).toMatchObject([
+					{ content: [{ type: "text", text: "[outer]" }], details: { rewritten: "[outer]" } },
+				]);
+				expect(JSON.stringify(sink)).not.toContain(secret);
+			}
+		} finally {
+			await h.session.disposeAsync({ kernelSnapshot: false });
+			h.cleanup();
+		}
 	});
 	it("raises diagnostic errors for refused names and args without executing the targets", async () => {
 		const execute = vi.fn(async () => reply("unexpected"));
@@ -304,18 +347,30 @@ describe("monty", () => {
 		symlinkSync(outside, join(mount, "absolute"));
 		symlinkSync("../sentinel", join(mount, "relative"));
 		const m = harness();
-		for (const code of [
-			"import os\nos.getenv('HOME')",
-			"import subprocess",
-			"import socket",
+		function unexpected(): never {
+			throw new Error("unexpected host operation");
+		}
+		const spawn = vi.spyOn(childProcess, "spawn").mockImplementation(unexpected);
+		const connect = vi.spyOn(Socket.prototype, "connect").mockImplementation(unexpected);
+		for (const [code, refusal] of [
+			["import os\nos.getenv('MONTY_FIXTURE_ONLY')", /getenv.*not supported in this environment/],
+			["import subprocess", /ModuleNotFoundError: No module named '?subprocess/],
+			["import socket", /ModuleNotFoundError: No module named '?socket/],
 			...[outside, "absolute", "relative"].map(
-				(p) => `from pathlib import Path\nPath(${JSON.stringify(p)}).read_text()`,
+				(p) =>
+					[
+						`from pathlib import Path\nPath(${JSON.stringify(p)}).read_text()`,
+						/PermissionError:|FileNotFoundError:/,
+					] as const,
 			),
-		]) {
+		] as const) {
 			const result = await m.execute("denied", { code, mount });
 			expect(result.isError).toBe(true);
+			expect(text(result)).toMatch(refusal);
 			expect(text(result)).not.toContain("host-only-secret");
 		}
+		expect(spawn).not.toHaveBeenCalled();
+		expect(connect).not.toHaveBeenCalled();
 		expect(readFileSync(outside, "utf8")).toBe("host-only-secret");
 		expect(readdirSync(mount).sort()).toEqual(["absolute", "relative"]);
 	});
@@ -325,7 +380,7 @@ describe("monty", () => {
 		[{ maxMemory: 400000 }, "[0] * 200000", /memory/i],
 		[{ writeBytesLimit: 32 }, "from pathlib import Path\nPath('out').write_text('a'*128)", /write|quota|limit/i],
 		[{ memoryUsageLimit: 1024 }, "from pathlib import Path\nPath('out').write_text('a'*8192)", /memory|quota|limit/i],
-		[{ captureBytes: 16 }, "print('z'*100)", /print|collect|memory/i],
+		[{ captureBytes: 16 }, "print('z'*100)", /output capture limit \(16 bytes\) exceeded/i],
 		[{ textChars: 128 }, "'A' * 400 + 'tail'", /result text limit/i],
 	] as const)("returns bounded partial output at limit %j", async (limits, code, error) => {
 		const m = harness(limits);
@@ -339,6 +394,40 @@ describe("monty", () => {
 			expect(text(result)).toMatch(/tail$/);
 		}
 		expect(readdirSync(dir)).toEqual([]);
+	});
+	it("keeps deep values when the whole result fits", async () => {
+		const result = await harness().execute("nested", { code: "[{'labels': [{'name': 'leaf'}]}]" });
+		expect(result.isError).toBe(false);
+		expect(text(result)).toContain("leaf");
+	});
+	it("reserves room for prior output and the warning when a diagnostic is long", async () => {
+		const result = await harness({ textChars: 100 }).execute("diagnostic", {
+			code: "print('marked')\nraise ValueError('detail ' * 30)",
+		});
+		expect(result.isError).toBe(true);
+		expect(text(result).length).toBeLessThanOrEqual(100);
+		expect(text(result)).toContain("ValueError");
+		expect(text(result)).toContain("\nCalls already made are not undone.\nmarked");
+	});
+	it("keeps the ends of long lists and only masks bounded windows", async () => {
+		const mask = vi.fn<MontyHost["mask"]>((result) => result);
+		const result = await harness({ textChars: 128 }, undefined, undefined, mask).execute("list", {
+			code: "['start'] + [0] * 150 + ['end']",
+		});
+		expect(result.isError).toBe(true);
+		expect(text(result)).toMatch(/start.*….*end/s);
+		for (const [input] of mask.mock.calls) expect(text(input).length).toBeLessThan(160);
+	});
+	it("does not publish short secret fragments at a cut after other matches shrink", async () => {
+		const marker = "unique-mark";
+		const matcher = createSecretMatcher([{ label: "m", value: marker }]);
+		const result = await harness({ textChars: 128 }, undefined, undefined, (r) =>
+			redactToolOutput(r, matcher),
+		).execute("edges", {
+			code: `'L' + '${marker}' * 6 + 'gap' * 50 + '${marker}' * 6 + 'R'`,
+		});
+		expect(result.isError).toBe(true);
+		expect(text(result)).toMatch(/L\[m\]…R$/);
 	});
 	it("reports a missing addon only on use and leaves ordinary tools working", async () => {
 		const original = Module.prototype.require;
@@ -406,79 +495,119 @@ except Exception as e:
 			}
 		},
 	);
-	it("refuses over-cap calls without dispatch and does not repeat effects", async () => {
-		const dispatch = vi.fn(async () => ({ text: "effect" }));
-		const m = harness({ maxCalls: 1 }, () => dispatch);
-		const result = await m.execute("cap", { code: "print(await call('mark'))\nawait call('excess')" });
-		expect(result.isError).toBe(true);
-		expect(text(result)).toMatch(/call limit/);
-		expect(text(result)).toContain("effect");
-		expect(dispatch).toHaveBeenCalledTimes(1);
-	});
-	it("aborts both active and queued checked calls without changing the published records", async () => {
-		const active = createDeferred<void>(),
-			admitted = createDeferred<void>(),
-			release = createDeferred<void>(),
-			aborted = createDeferred<void>();
+	it.each([
+		["maxTurnDurationSecs", 0.05, "while True: pass", /TimeoutError/],
+		["maxCalls", 1, "await call('mark', {'value':'again'})", /nested call limit/],
+		["wallMs", 1000, "await call('mark', {'value':'wait'})", /wall deadline/],
+	] as const)("keeps masked final call records on %s", async (cap, limit, end, error) => {
+		const secret = "registered-limit-fixture-secret";
+		const release = createDeferred<void>();
 		const effects: string[] = [];
 		const { session } = await setup((pi) => {
+			pi.registerSecretValues([{ label: "limit", value: secret }]);
 			pi.registerTool({
-				name: "serial",
-				label: "serial",
-				description: "serial",
+				name: "mark",
+				label: "mark",
+				description: "mark",
 				parameters: Type.Object({ value: Type.String() }),
-				executionMode: "sequential",
-				async execute(_id, { value }, signal) {
+				async execute(_id, { value }) {
 					effects.push(value);
-					active.resolve();
-					signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-					await release.promise;
-					return reply("late");
-				},
-			});
-			pi.registerTool({
-				name: "marker",
-				label: "marker",
-				description: "marker",
-				parameters: Type.Object({}),
-				async execute() {
-					admitted.resolve();
-					return reply("marked");
+					if (value === "wait") await release.promise;
+					return reply(value);
 				},
 			});
 		});
-		session.setActiveToolsByName(["monty", "serial", "marker"]);
-		const controller = new AbortController();
-		const run = tool(session).execute(
-			"batch",
-			{
-				code: "a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\nawait a\nawait call('serial',{'value':'late'})",
-			},
-			controller.signal,
-		);
+		session.setActiveToolsByName(["monty", "mark"]);
+		const original = montyDefaults[cap];
 		try {
-			await Promise.all([active.promise, admitted.promise]);
-			controller.abort();
-			const start = performance.now();
-			const result = await run;
-			expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
-			await aborted.promise;
+			montyDefaults[cap] = limit;
+			const code = `print(await call('mark', {'value':'${secret}'}))\n${end}`;
+			const result = await tool(session).execute("limit", { code });
 			expect(result.isError).toBe(true);
-			expect(effects).toEqual(["first"]);
-			expect(result.details.calls.slice(0, 2)).toMatchObject([
-				{ id: "batch/1", status: "cancelled" },
-				{ id: "batch/2", status: "cancelled" },
-			]);
-			const snapshot = structuredClone(result.details);
-			release.resolve();
-			await session.disposeAsync({ kernelSnapshot: false });
-			expect(result.details).toEqual(snapshot);
-			expect(effects).toEqual(["first"]);
+			expect(text(result)).toMatch(error);
+			expect(text(result)).toContain("Calls already made are not undone.");
+			expect(text(result)).toContain("[limit]");
+			const first = { id: "limit/1", name: "mark", args: '{"value":"[limit]"}', status: "ok" };
+			const second = { id: "limit/2", name: "mark", args: '{"value":"wait"}', status: "cancelled" };
+			expect(result.details.calls).toMatchObject(cap === "wallMs" ? [first, second] : [first]);
+			expect(effects).toEqual(cap === "wallMs" ? [secret, "wait"] : [secret]);
+			expect(JSON.stringify(result)).not.toContain(secret);
 		} finally {
-			controller.abort();
 			release.resolve();
+			montyDefaults[cap] = original;
 		}
 	});
+	it.each(["user abort", "feed limit"])(
+		"cancels active and queued checked calls on %s with final records",
+		async (cause) => {
+			const active = createDeferred<void>(),
+				admitted = createDeferred<void>(),
+				release = createDeferred<void>(),
+				aborted = createDeferred<void>();
+			const effects: string[] = [];
+			const { session } = await setup((pi) => {
+				pi.registerTool({
+					name: "serial",
+					label: "serial",
+					description: "serial",
+					parameters: Type.Object({ value: Type.String() }),
+					executionMode: "sequential",
+					async execute(_id, { value }, signal) {
+						effects.push(value);
+						active.resolve();
+						signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+						await release.promise;
+						return reply("late");
+					},
+				});
+				pi.registerTool({
+					name: "marker",
+					label: "marker",
+					description: "marker",
+					parameters: Type.Object({}),
+					async execute() {
+						admitted.resolve();
+						return reply("marked");
+					},
+				});
+			});
+			session.setActiveToolsByName(["monty", "serial", "marker"]);
+			const controller = new AbortController();
+			const oldWall = montyDefaults.wallMs;
+			if (cause === "feed limit") montyDefaults.wallMs = 1500;
+			const run = tool(session).execute(
+				"batch",
+				{
+					code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${cause === "feed limit" ? "import time; time.sleep(2)" : "await a\nawait call('serial',{'value':'late'})"}`,
+				},
+				controller.signal,
+			);
+			try {
+				await Promise.all([active.promise, admitted.promise]);
+				if (cause === "user abort") controller.abort();
+				const start = performance.now();
+				const result = await run;
+				expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
+				await aborted.promise;
+				if (cause === "feed limit") expect(text(result)).toContain("sleep limit exceeded");
+				expect(result.isError).toBe(true);
+				expect(effects).toEqual(["first"]);
+				expect(result.details.calls.slice(0, 2)).toMatchObject([
+					{ id: "batch/1", status: "cancelled" },
+					{ id: "batch/2", status: "cancelled" },
+				]);
+				const snapshot = structuredClone(result.details);
+				release.resolve();
+				await session.disposeAsync({ kernelSnapshot: false });
+				expect(result.details).toEqual(snapshot);
+				expect(effects).toEqual(["first"]);
+			} finally {
+				montyDefaults.wallMs = oldWall;
+				controller.abort();
+				release.resolve();
+			}
+		},
+	);
 	it("bounds checkout and the wall wait even for a detached host call", async () => {
 		const started = createDeferred<void>(),
 			release = createDeferred<void>();
@@ -502,6 +631,60 @@ except Exception as e:
 		} finally {
 			release.resolve();
 		}
+	});
+	it("bounds sleep by the wall budget and releases a sleeping checkout on abort", async () => {
+		const started = createDeferred<void>();
+		const runtime = new MontyRuntime({ ...montyDefaults, wallMs: 500, checkoutTimeout: 0.05 });
+		runtimes.push(runtime);
+		const host = {
+			runtime,
+			createDispatch: () => async () => {
+				started.resolve();
+				return { text: "ok" };
+			},
+			mask: (result: AgentToolResult<unknown>) => result,
+		};
+		const run = (code: string, signal?: AbortSignal) => runtime.run(dir, host, "sleep", code, undefined, signal);
+		const over = await run("import time; time.sleep(1)");
+		expect(over.isError).toBe(true);
+		expect(text(over)).toContain("sleep limit exceeded");
+		const controller = new AbortController();
+		const sleeping = run("import time; await call('started'); time.sleep(0.4)", controller.signal);
+		await started.promise;
+		controller.abort();
+		expect((await sleeping).isError).toBe(true);
+		expect(text(await run("42"))).toBe("42");
+		await runtime.dispose();
+	});
+	it("reports unfinished feed cleanup rather than hanging on dispose", async () => {
+		const started = createDeferred<void>(),
+			finish = createDeferred<void>();
+		vi.spyOn(loadMonty().MontySession.prototype, "feedRun").mockImplementation(async () => {
+			started.resolve();
+			await finish.promise;
+			return 42;
+		});
+		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		const m = harness({ abortResultGraceMs: 20 });
+		const run = m.execute("cleanup", { code: "42" });
+		try {
+			await started.promise;
+			await runtimes[0].dispose();
+			expect(text(await run)).toContain("disposed");
+			expect(log).toHaveBeenCalledWith("Monty pool cleanup failed:", "unfinished Monty cleanup");
+		} finally {
+			finish.resolve();
+		}
+	});
+	it("refuses non-finite nested arguments before dispatch", async () => {
+		const dispatch = vi.fn(async () => ({ text: "unexpected" }));
+		const m = harness({}, () => dispatch);
+		for (const number of ["nan", "inf", "-inf"]) {
+			const result = await m.execute("numbers", { code: `await call('echo', {'numbers': [float('${number}')]})` });
+			expect(text(result)).toContain("Tool arguments must be JSON values");
+			expect(result.details?.calls).toEqual([]);
+		}
+		expect(dispatch).not.toHaveBeenCalled();
 	});
 	it("reuses a worker across reload and starts a fresh pool for a restored session", async () => {
 		const { MontySession, Monty } = loadMonty();

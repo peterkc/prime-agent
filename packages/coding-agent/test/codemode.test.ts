@@ -138,6 +138,7 @@ describe("codemode", () => {
 		factory?: ExtensionFactory,
 		settings = SettingsManager.inMemory(),
 		mcpManager?: McpManager,
+		baseToolsOverride?: Record<string, AgentTool>,
 	) {
 		const extensionsResult = await createTestExtensionsResult(factory ? [factory] : [], dir);
 		const resourceLoader = createTestResourceLoader({ extensionsResult });
@@ -159,6 +160,7 @@ describe("codemode", () => {
 			resourceLoader,
 			includeGoals: false,
 			mcpManager,
+			baseToolsOverride,
 		});
 		sessions.push(session);
 		return { session, resourceLoader, settingsManager: settings, modelRegistry, authStorage, model };
@@ -723,6 +725,8 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		expect(session.agent.state.tools.find((t) => t.name === "monty")?.description).toBe(block("description"));
 		expect(block("description")).toContain(route);
 		expect(rlm).toContain(route);
+		expect(rlm).toContain("no shell loops or heredocs");
+		for (const use of ["Python skills", "data analysis", "long-running work"]) expect(guidelines).toContain(use);
 		expect(guidelines).toContain(`- ${route}`);
 		const codemode = createCodemodeToolDefinition(dir).promptGuidelines!;
 		expect(guidelines).toContain([block("codemode-routing"), ...codemode.slice(1)].map((g) => `- ${g}`).join("\n"));
@@ -730,6 +734,28 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		expect(rlm).not.toContain("prefer codemode when it is active");
 		session.setActiveToolsByName(["ipython", "codemode"]);
 		expect(session.agent.state.systemPrompt).toBe(inactive);
+	});
+
+	it("routes Monty-only batches without advertising kernel tools or packages", async () => {
+		const { session } = await makeSession();
+		session.setActiveToolsByName(["monty"]);
+		const prompt = session.agent.state.systemPrompt;
+		expect(prompt).toContain("Use monty for batches");
+		expect(prompt).not.toMatch(/ipython|Pre-installed Python packages|uv pip install/i);
+		expect(session.agent.state.tools[0].description).toContain("When ipython is active");
+	});
+
+	it.each(["extension", "base override"])("does not route to a %s tool named monty", async (source) => {
+		const monty = stub("monty", async (_id, args) => reply(args.value));
+		const { session } =
+			source === "extension"
+				? await makeSession((pi) => pi.registerTool(monty))
+				: await makeSession(undefined, undefined, undefined, { monty });
+		session.setActiveToolsByName([]);
+		const baseline = session.agent.state.systemPrompt;
+		session.setActiveToolsByName(["monty"]);
+		expect(session.agent.state.tools.map(({ description }) => description)).toEqual(["Stub monty"]);
+		expect(session.agent.state.systemPrompt).toBe(baseline);
 	});
 
 	it("leaves tools named in codemodeExcludeTools out of scripts", async () => {

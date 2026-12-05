@@ -33,6 +33,7 @@ export const montyDefaults = {
 	requestTimeout: 40,
 	checkoutTimeout: 10,
 	wallMs: 300_000,
+	maxTotalSleepSecs: 300,
 	maxCalls: 100,
 	memoryUsageLimit: 64 * 1024 ** 2,
 	writeBytesLimit: 16 * 1024 ** 2,
@@ -56,7 +57,7 @@ function message(error: unknown): string {
 
 // Monty represents Python dictionaries as Maps, including dictionaries nested in lists.
 function toolArgument(value: unknown): unknown {
-	if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number")
+	if (value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value))
 		return value;
 	if (Array.isArray(value)) return value.map(toolArgument);
 	if (value instanceof Map) {
@@ -68,6 +69,92 @@ function toolArgument(value: unknown): unknown {
 		);
 	}
 	throw new Error("Tool arguments must be JSON values");
+}
+
+// createSecretMatcher matches secrets up to 15 characters exactly, and longer ones in 12-character windows.
+const secretMaskMargin = 15;
+
+// Format only as far as a masking window reaches. Walking from the end of an array
+// does not visit the omitted middle. Maps and sets have no reverse iterator.
+function valueEdge(value: unknown, limit: number, tail: boolean) {
+	const parts: string[] = [];
+	let left = limit;
+	let cut = false;
+	let reverseEntries = limit;
+	const bigIntLimit = 1n << BigInt(4 * limit);
+	function* fragments(item: unknown, root = false): Generator<string | [unknown]> {
+		if (typeof item === "string") {
+			if (root) yield item;
+			else {
+				// Include an extra code unit before escaping to preserve visible surrogate pairs.
+				const piece = tail ? item.slice(-left - 1) : item.slice(0, left + 1);
+				const quoted = JSON.stringify(piece);
+				yield piece.length === item.length ? quoted : tail ? quoted.slice(1) : quoted.slice(0, -1);
+			}
+		} else if (Array.isArray(item) || item instanceof Uint8Array) {
+			const open = item instanceof Uint8Array ? `Uint8Array(${item.length}) [ ` : "[ ";
+			yield tail ? " ]" : open;
+			for (let i = 0; i < item.length; i++) {
+				if (i) yield ", ";
+				yield [item[tail ? item.length - i - 1 : i]];
+			}
+			yield tail ? open : " ]";
+		} else if (item !== null && typeof item === "object" && !(item instanceof Date)) {
+			const map = item instanceof Map;
+			const set = item instanceof Set;
+			const open = map || set ? `${map ? "Map" : "Set"}(${item.size}) { ` : "{ ";
+			yield tail ? " }" : open;
+			// Monty returns dictionaries as Maps; marker objects have fixed fields.
+			const entries = map || set ? item.entries() : Object.entries(item);
+			if (tail && (map || set) && item.size > reverseEntries) {
+				cut = true;
+				return;
+			}
+			if (tail && (map || set)) reverseEntries -= item.size;
+			let first = true;
+			for (const [key, child] of tail ? Array.from(entries).reverse() : entries) {
+				if (!first) yield ", ";
+				first = false;
+				if (!set) {
+					yield [tail ? child : key];
+					yield map ? " => " : ": ";
+				}
+				yield [tail && !set ? key : child];
+			}
+			yield tail ? open : " }";
+		} else if (typeof item === "bigint" && (item >= bigIntLimit || item <= -bigIntLimit)) {
+			cut = true;
+		} else {
+			yield inspect(item);
+		}
+	}
+	const stack = value == null ? [] : [fragments(value, true)];
+	while (stack.length && !cut) {
+		const next = stack[stack.length - 1].next();
+		if (next.done) stack.pop();
+		else if (typeof next.value !== "string") stack.push(fragments(next.value[0]));
+		else {
+			const text = next.value;
+			cut = text.length > left;
+			parts.push(cut ? (tail ? text.slice(text.length - left) : text.slice(0, left)) : text);
+			left -= Math.min(left, text.length);
+		}
+	}
+	return { text: (tail ? parts.reverse() : parts).join(""), cut };
+}
+
+// The session masks across text parts. Keep context in a separate part so a
+// replacement that shortens the text cannot move an unmasked fragment into view.
+function maskedEdge(host: MontyHost, text: string, cut: number, tail = false): string {
+	const result = host.mask({
+		content: [
+			{ type: "text", text: text.slice(0, cut) },
+			{ type: "text", text: text.slice(cut) },
+		],
+		details: { calls: [] },
+	});
+	const part = result.content[tail ? 1 : 0];
+	return part?.type === "text" ? part.text : "";
 }
 
 interface Details {
@@ -90,12 +177,23 @@ export class MontyRuntime {
 
 	async dispose(): Promise<void> {
 		this.closing.abort(new Error("Monty session disposed"));
+		const cleanup = Promise.all([this.pool?.then((pool) => pool.close()), Promise.allSettled(this.work)]);
+		let timeout: NodeJS.Timeout | undefined;
 		try {
-			await (await this.pool)?.close();
+			await Promise.race([
+				cleanup,
+				new Promise<never>((_, reject) => {
+					timeout = setTimeout(
+						() => reject(new Error("unfinished Monty cleanup")),
+						this.limits.abortResultGraceMs,
+					);
+				}),
+			]);
 		} catch (error) {
 			console.error("Monty pool cleanup failed:", message(error));
+		} finally {
+			clearTimeout(timeout);
 		}
-		await Promise.allSettled(this.work);
 	}
 
 	async run(cwd: string, host: MontyHost, toolCallId: string, code: string, mount: unknown, abort?: AbortSignal) {
@@ -117,6 +215,7 @@ export class MontyRuntime {
 			},
 		};
 		let capture: MontyModule.CollectString | undefined;
+		let refusedPrint: string | undefined;
 		async function call(name: unknown, args: unknown = new Map(), ...extra: unknown[]): Promise<string> {
 			signal.throwIfAborted();
 			if (!accepting) throw new Error("Monty feed has ended");
@@ -139,8 +238,9 @@ export class MontyRuntime {
 			if (typeof code !== "string" || !code.trim() || code.includes("\0"))
 				throw new Error("code must be nonblank Python source without NUL");
 			const hostPath = parseMount(cwd, mount);
-			const { Monty, MountDir, CollectString } = this.load();
-			capture = new CollectString(limits.captureBytes);
+			const { Monty, MountDir, CollectString, MontyRuntimeError, MontySyntaxError } = this.load();
+			const collector = new CollectString(limits.captureBytes);
+			capture = collector;
 			let directory: MontyModule.MountDir;
 			try {
 				directory = new MountDir({
@@ -170,26 +270,53 @@ export class MontyRuntime {
 						maxFeedDurationSecs: limits.maxFeedDurationSecs,
 						maxTurnDurationSecs: limits.maxTurnDurationSecs,
 						maxMemory: limits.maxMemory,
+						maxTotalSleepSecs: Math.min(limits.maxTotalSleepSecs, limits.wallMs / 1000),
 					},
 				});
+				let closing: Promise<void> | undefined;
+				const close = () => {
+					closing ??= session.close().catch((error) => {
+						console.error("Monty checkout cleanup failed:", message(error));
+						stop.abort(error);
+					});
+					return closing;
+				};
+				signal.addEventListener("abort", close, { once: true });
 				try {
 					signal.throwIfAborted();
 					return await session.feedRun(code, {
 						mount: directory,
 						cwd: virtualPath,
-						printCallback: capture,
+						printCallback: (stream, chunk) => {
+							try {
+								collector.write(stream, chunk);
+							} catch (error) {
+								if (!(error instanceof MontyRuntimeError) || error.exception.typeName !== "MemoryError")
+									throw error;
+								refusedPrint = chunk.slice(0, secretMaskMargin);
+								throw new Error(`output capture limit (${limits.captureBytes} bytes) exceeded`);
+							}
+						},
 						externalLookup: { call },
 					});
+				} catch (error) {
+					// Ordinary Python errors drain admitted calls. The mount write quota is an OSError in 1.7.
+					if (error instanceof MontyRuntimeError) {
+						const { typeName, message } = error.exception;
+						if (
+							typeName === "TimeoutError" ||
+							typeName === "MemoryError" ||
+							(typeName === "OSError" && message.startsWith("disk write limit of "))
+						)
+							stop.abort(error);
+					} else if (!(error instanceof MontySyntaxError)) stop.abort(error);
+					throw error;
 				} finally {
 					accepting = false;
 					if (!signal.aborted)
 						await Promise.race([Promise.allSettled(pending), stopped.promise.catch(() => undefined)]);
-					try {
-						await session.close();
-					} catch (error) {
-						console.error("Monty checkout cleanup failed:", message(error));
-						stop.abort(error);
-					}
+					await close();
+					signal.removeEventListener("abort", close);
 				}
 			} finally {
 				directory.close();
@@ -216,13 +343,25 @@ export class MontyRuntime {
 			clearTimeout(timeout);
 			signal.removeEventListener("abort", onAbort);
 		}
-		const last =
-			value == null
-				? ""
-				: typeof value === "string"
-					? value
-					: inspect(value, { maxStringLength: null, maxArrayLength: null });
-		const output = (capture?.output ?? "") + last;
+		const window = limits.textChars + secretMaskMargin;
+		const first = valueEdge(value, window, false);
+		const printed = capture?.output ?? "";
+		let output = printed + first.text;
+		if (refusedPrint !== undefined) {
+			// No more print callbacks after overflow. Withhold any boundary with
+			// insufficient context rather than publish part of a registered secret.
+			output = maskedEdge(
+				host,
+				printed + refusedPrint,
+				Math.max(0, printed.length + refusedPrint.length - secretMaskMargin),
+			);
+		} else if (first.cut) {
+			const half = Math.floor(limits.textChars / 2);
+			const head = output.slice(0, half + secretMaskMargin);
+			const last = valueEdge(value, half + secretMaskMargin, true).text;
+			output = `${maskedEdge(host, head, Math.max(0, head.length - secretMaskMargin))}…${maskedEdge(host, last, secretMaskMargin, true)}`;
+			errorText ??= `Monty result text limit (${limits.textChars}) exceeded`;
+		}
 		const result = host.mask({
 			content: [{ type: "text", text: output }],
 			details: { calls: calls.map((call) => ({ ...call })) },
@@ -231,14 +370,14 @@ export class MontyRuntime {
 		});
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		if (text.length > limits.textChars) errorText ??= `Monty result text limit (${limits.textChars}) exceeded`;
+		let header = "";
 		if (errorText) {
-			const error = host.mask({
-				content: [{ type: "text", text: `${errorText}\nCalls already made are not undone.\n` }],
-				details: { calls: [] },
-			});
-			errorText = error.content[0]?.type === "text" ? error.content[0].text : "Monty failed\n";
+			const warning = "\nCalls already made are not undone.\n";
+			const room = Math.max(0, limits.textChars - warning.length);
+			const budget = room - Math.min(text.length, Math.floor(room / 2));
+			const diagnostic = maskedEdge(host, errorText.slice(0, budget + secretMaskMargin), budget);
+			header = (diagnostic.slice(0, budget) + warning).slice(0, limits.textChars);
 		}
-		const header = (errorText ?? "").slice(0, limits.textChars);
 		const space = limits.textChars - header.length;
 		const head = Math.floor(space / 2);
 		const tail = Math.max(0, space - head - 1);

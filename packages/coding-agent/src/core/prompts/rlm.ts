@@ -27,15 +27,17 @@ const SIMPLIFIED_TECHNICAL_ENGLISH_PROMPT = [
 	"Treat this as clarity guidance, not a claim of formal ASD-STE100 compliance. Preserve a user-requested format, tone, terminology, and necessary precision.",
 ].join("\n");
 
-export const MONTY_ROUTING =
-	"Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. Use ipython for edits, shell commands, packages, MCP, or Python state that must persist.";
+const MONTY_BATCH_ROUTING =
+	"Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files.";
+export const MONTY_ROUTING = `${MONTY_BATCH_ROUTING} When ipython is active, use it for edits, shell commands, packages, Python skills, MCP, data analysis, long-running work, or Python state that must persist.`;
 
 const REPL_INTRO =
 	"The `ipython` tool is a persistent Python REPL — the agent's long-lived control environment for reasoning, context management, state, orchestration of tools and resources reachable through Python, and recursive subcalls. Top-level `await` works directly. Use it to keep intermediate variables, inspect and transform outputs, and write small helper functions. Compaction removes individual variables whose serialized form exceeds 16 MiB; keep large source data on disk and reload it when needed.";
-const REPL_ROUTING = [
-	"When the work also needs files, packages or kept Python state, orchestrate tools and resources in Python: use Python for loops, conditionals, parsing, and state. Use `bash()` to invoke programs, not to write shell programs — no shell loops or heredocs; do those in Python.",
-	"For chains of tool calls whose results you only filter, prefer codemode when it is active. When the work also needs files, packages or kept Python state, call native tools from Python with await rlm.tools.call(name, args); list them with await rlm.tools.list(). Call excluded tools directly, and use mcp for ACP MCP wrappers.",
-].join("\n");
+const REPL_ORCHESTRATION =
+	"When the work also needs files, packages or kept Python state, orchestrate tools and resources in Python: use Python for loops, conditionals, parsing, and state. Use `bash()` to invoke programs, not to write shell programs — no shell loops or heredocs; do those in Python.";
+const CODEMODE_ROUTING = "For chains of tool calls whose results you only filter, prefer codemode when it is active.";
+const REPL_TOOL_CALLS =
+	"When the work also needs files, packages or kept Python state, call native tools from Python with await rlm.tools.call(name, args); list them with await rlm.tools.list(). Call excluded tools directly, and use mcp for ACP MCP wrappers.";
 const REPL_CONTROL_PROMPT = [
 	"Do not assume the REPL is the native runtime of the external thing being investigated. A repository, package, service, dataset, paper, website, benchmark, or API may have its own environment and normal interface. Evaluate external systems through their own interface, then use the REPL to coordinate the process and analyze what comes back.",
 	"",
@@ -94,6 +96,7 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 	const depth = options.depth ?? 0;
 	const activeTools = options.activeTools ?? [];
 	const hasIpython = options.activeTools === undefined ? true : activeTools.includes("ipython");
+	const hasMonty = activeTools.includes("monty");
 	const canRunShellSkills = hasIpython || activeTools.includes("bash");
 	const parts = [
 		"You are a general purpose agent that uses code to solve tasks.",
@@ -108,9 +111,13 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		`Working directory: ${cwd}`,
 		`Conversation log: ${messagesPath}`,
 		`Recursive agent depth: ${depth}`,
-		`Pre-installed Python packages: ${DEFAULT_RLM_EXTRA_IMPORT_LABELS.join(", ")}.`,
-		"Install additional packages with `uv pip install <pkg>` (this is a uv-managed venv with no pip module).",
 	];
+	if (hasIpython || !hasMonty) {
+		parts.push(
+			`Pre-installed Python packages: ${DEFAULT_RLM_EXTRA_IMPORT_LABELS.join(", ")}.`,
+			"Install additional packages with `uv pip install <pkg>` (this is a uv-managed venv with no pip module).",
+		);
+	}
 
 	const childDoctrine = buildChildAgentDoctrine(options);
 	if (childDoctrine) {
@@ -193,14 +200,15 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		);
 	}
 
-	if (!hasIpython && activeTools.includes("monty")) parts.push("", MONTY_ROUTING);
+	if (!hasIpython && hasMonty) parts.push("", MONTY_BATCH_ROUTING);
 
 	if (hasIpython) {
 		parts.push(
 			"",
 			REPL_INTRO,
 			"",
-			activeTools.includes("monty") ? MONTY_ROUTING : REPL_ROUTING,
+			REPL_ORCHESTRATION,
+			`${hasMonty ? MONTY_ROUTING : CODEMODE_ROUTING} ${REPL_TOOL_CALLS}`,
 			"",
 			REPL_CONTROL_PROMPT,
 		);

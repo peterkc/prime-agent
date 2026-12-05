@@ -17,15 +17,15 @@ Use `await call(name, args)` only for tools active in the session. The same chec
 ## Model-visible description
 
 <!-- description:start -->
-Run a fresh sandboxed Python script. Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. Use ipython for edits, shell commands, packages, MCP, or Python state that must persist. Use text = await call(name, args) to call an active tool. Omitting args passes {}. The result is a masked string; a refusal or tool error raises a Python exception. The current directory or optional mount is an overlay at /workspace. Writes disappear after the run; nested tool effects are not undone. Print output and the last value return as text. When the script ends, monty stops accepting calls and waits for admitted work within the wall deadline.
+Run a fresh sandboxed Python script. Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. When ipython is active, use it for edits, shell commands, packages, Python skills, MCP, data analysis, long-running work, or Python state that must persist. Use text = await call(name, args) to call an active tool. Omitting args passes {}. The result is a masked string; a refusal or tool error raises a Python exception. The current directory or optional mount is an overlay at /workspace. Writes disappear after the run; nested tool effects are not undone. Print output and the last value return as text. When the script ends, monty stops accepting calls and waits for admitted work within the wall deadline.
 <!-- description:end -->
 
 ## Routing when Monty is active
 
-IPython and the RLM system prompt use this rule:
+With IPython active, the RLM system prompt and IPython guidelines use the full rule. Without IPython, the prompt includes only the first two sentences:
 
 <!-- routing:start -->
-Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. Use ipython for edits, shell commands, packages, MCP, or Python state that must persist.
+Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. When ipython is active, use it for edits, shell commands, packages, Python skills, MCP, data analysis, long-running work, or Python state that must persist.
 <!-- routing:end -->
 
 When codemode is also active, its first guideline is:
