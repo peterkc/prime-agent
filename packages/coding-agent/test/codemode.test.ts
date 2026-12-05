@@ -823,7 +823,9 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 			if (result.role !== "toolResult") throw new Error("expected tool result");
 			expect(result.isError).toBe(true);
 			expect(text(result)).toContain("done");
-			if (name === "codemode") expect(text(result)).toContain("Script aborted:");
+			expect(text(result)).toContain(
+				name === "codemode" ? "Script aborted:" : "Cell interrupted; tool calls already made are not undone.",
+			);
 			expect(result.details).toMatchObject({
 				calls: [
 					{ id: "outer/1", status: "ok" },

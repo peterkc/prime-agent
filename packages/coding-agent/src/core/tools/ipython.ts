@@ -748,6 +748,9 @@ export function createIpythonToolDefinition(
 				if (r.backgroundOutput) {
 					text += `${text ? "\n" : ""}[background output (unattributed)]\n${r.backgroundOutput}`;
 				}
+				if (r.status === "aborted") {
+					text += `${text ? "\n" : ""}Cell interrupted; tool calls already made are not undone.`;
+				}
 				if (kernelRestarted) {
 					text = text ? `${KERNEL_RESTART_NOTICE}\n\n${text}` : KERNEL_RESTART_NOTICE;
 				}

@@ -35,7 +35,7 @@ Python cells can list and call active native tools: `await rlm.tools.list()`
 returns names, descriptions and parameter schemas; `await rlm.tools.call(name, args)`
 returns text or raises `RuntimeError` on host failure. Non-JSON arguments raise
 `TypeError`; non-finite numbers and oversized arguments raise `ValueError`.
-The `ipython` result lists the cell’s nested tool calls in `details.calls`, even if the cell fails or stops.
+The `ipython` result lists the cell’s nested tool calls in `details.calls`, even if the cell fails or is interrupted.
 Non-text content is dropped, so an image-only result becomes `""`.
 Use `await rlm.tools.echo(value="hi")` or `await rlm.tools["my-tool"](value="hi")`
 for keyword arguments. Use item access or `.call()` for names `list`, `call`, or
@@ -201,7 +201,7 @@ Cancellation:
 ```
 
 Ending a script cancels running and queued calls. A queued aborted call rejects with `Tool call aborted` and never starts.
-Outer abort waits at most `abortResultGraceMs: 5000` for codemode's partial result. Other tools keep immediate abort handling.
+On abort, `codemode` and `ipython` have up to five seconds (`abortResultGraceMs: 5000`) to return a partial result. Other tools keep immediate abort handling.
 The after hook shares that deadline. If it misses the deadline, its late changes are ignored and the tool result gains:
 `Note: a tool_result handler did not finish before the abort deadline; its changes were not applied.`
 

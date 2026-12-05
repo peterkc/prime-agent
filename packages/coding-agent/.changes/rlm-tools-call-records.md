@@ -1,1 +1,2 @@
-- Added nested tool calls to `ipython` result details, including calls from failed or interrupted cells.
+- Added nested tool calls to `ipython` result details and changed hook events for `rlm.tools` calls to use `<ipython id>/<n>` instead of a UUID.
+- Changed interrupted `ipython` cells to wait for the kernel result (about one second, at most five) and report that earlier tool calls are not undone.
