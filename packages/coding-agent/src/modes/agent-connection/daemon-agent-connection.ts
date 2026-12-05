@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
+import { COORDINATOR_STATUS_HEARTBEAT_MS, readQueuedSessionProgress } from "../../cli/daemon-update-restart.js";
 import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
 import type { AgentSessionEvent } from "../../core/agent-session.js";
@@ -119,18 +120,18 @@ interface DaemonSnapshotAssembly {
 
 interface DaemonRestartRestoreOptions {
 	/**
-	 * Bound for reconnect and session discovery; the terminal close lands within
-	 * it (discovery requests are capped to the remaining time). A found
-	 * session's attach and snapshot may finish past it.
+	 * Discovery timeout for plain shutdown. After update transport returns, this is the
+	 * no-progress window, renewed by restore progress for the attached session.
 	 */
 	timeoutMs: number;
 	/** Poll delay between restore attempts. */
 	retryMs: number;
 	/**
-	 * Update-restart recovery: an update close outranks a plain-shutdown
-	 * recovery in flight, and the update flag clears on a restored session.
+	 * Update recovery outranks plain shutdown. The caller's 10-min timer starts at the
+	 * update close and closes even a stalled attach or snapshot; the loop reports its
+	 * last error into this object for that close.
 	 */
-	updateRestart?: boolean;
+	updateRestart?: { lastError?: unknown };
 }
 
 /**
@@ -160,6 +161,7 @@ const DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const DAEMON_RECONNECT_TIMEOUT_MS = 60_000;
 // Local patch: a plain shutdown is often followed by a manual restart from a fresh
 // shell (to reload the environment), so the window waits longer than a hiccup.
+// Update recovery also uses this as the hard cap, including transport reconnect.
 export const DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS = 10 * 60_000;
 // Local patch: stop re-sending a failing reopen; the loop keeps polling the list.
 const MAX_SHUTDOWN_REOPEN_FAILURES = 3;
@@ -2344,8 +2346,23 @@ export class DaemonAgentConnection implements AgentConnection {
 			status: "reconnecting",
 			error: "The Prime Agent daemon is restarting for an update.",
 		});
-		const reconnectPromise = reconnectDaemonTransportAfterUpdate(this.client)
-			.then(() => this.restoreConnectionAfterUpdate())
+		const updateRestart: NonNullable<DaemonRestartRestoreOptions["updateRestart"]> = {};
+		let timer: ReturnType<typeof setTimeout>;
+		// A found session may stall in attach or snapshot, not just in the discovery loop.
+		const hardTimeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(updateRestart.lastError ?? new Error("the restored session did not become available")),
+				DAEMON_SHUTDOWN_RECONNECT_TIMEOUT_MS,
+			);
+		});
+		const restore = reconnectDaemonTransportAfterUpdate(this.client).then(() =>
+			this.restoreConnectionAfterDaemonRestart({
+				timeoutMs: UPDATE_RECONNECT_TIMEOUT_MS,
+				retryMs: UPDATE_RECONNECT_RETRY_MS,
+				updateRestart,
+			}),
+		);
+		const reconnectPromise = Promise.race([restore, hardTimeout])
 			.then(() => {
 				if (this.disposed || this.terminalCloseEmitted) {
 					return;
@@ -2369,6 +2386,7 @@ export class DaemonAgentConnection implements AgentConnection {
 				}
 			})
 			.finally(() => {
+				clearTimeout(timer);
 				if (this.updateReconnectPromise === reconnectPromise) {
 					this.updateReconnectPromise = undefined;
 				}
@@ -2457,14 +2475,6 @@ export class DaemonAgentConnection implements AgentConnection {
 		return response.data;
 	}
 
-	private async restoreConnectionAfterUpdate(): Promise<boolean> {
-		return this.restoreConnectionAfterDaemonRestart({
-			timeoutMs: UPDATE_RECONNECT_TIMEOUT_MS,
-			retryMs: UPDATE_RECONNECT_RETRY_MS,
-			updateRestart: true,
-		});
-	}
-
 	private async restoreConnectionAfterDaemonRestart(options: DaemonRestartRestoreOptions): Promise<boolean> {
 		const sessionId = this.attachedSessionId;
 		const sessionFile = this.attachedSessionFile;
@@ -2478,7 +2488,11 @@ export class DaemonAgentConnection implements AgentConnection {
 		// that the update recovery restored the session and this loop yields.
 		const startSessionRevision = this.sessionRevision;
 		let ownRevisionBumps = 0;
-		const deadline = Date.now() + options.timeoutMs;
+		const update = options.updateRestart;
+		const baseDeadline = Date.now() + options.timeoutMs;
+		let deadline = baseDeadline;
+		let queuedProgress: ReturnType<typeof readQueuedSessionProgress>;
+		let nextQueueRead = 0;
 		let lastError: unknown;
 		let reopenFailures = 0;
 		while (!this.disposed && !this.terminalCloseEmitted && Date.now() < deadline) {
@@ -2516,6 +2530,18 @@ export class DaemonAgentConnection implements AgentConnection {
 						((sessionFile !== undefined && summary.sessionFile === sessionFile) ||
 							(sessionId !== undefined && summary.sessionId === sessionId)),
 				);
+				if (update) {
+					const hello = this.client.hello;
+					let progressAt: number | undefined;
+					if (restored?.workerState === "starting" || restored?.workerState === "recovering") {
+						progressAt = Date.now();
+					} else if (!restored && sessionFile && hello?.supervisorGeneration && Date.now() >= nextQueueRead) {
+						nextQueueRead = Date.now() + COORDINATOR_STATUS_HEARTBEAT_MS;
+						queuedProgress ??= readQueuedSessionProgress(hello.socketPath, sessionFile);
+						progressAt = queuedProgress?.(hello.supervisorGeneration);
+					}
+					if (progressAt !== undefined) deadline = Math.max(deadline, progressAt + options.timeoutMs);
+				}
 				// Local patch: a plain shutdown archive-stops every worker, so the restarted
 				// daemon never lists this session again. Reopen it from its saved file.
 				if (
@@ -2570,9 +2596,12 @@ export class DaemonAgentConnection implements AgentConnection {
 				}
 			} catch (error) {
 				lastError = error;
+				if (update) update.lastError = error;
 			}
 			if (this.disposed || this.terminalCloseEmitted) return false;
-			await delay(options.retryMs);
+			const retryMs =
+				update && Date.now() >= baseDeadline ? Math.min(1000, Math.max(0, deadline - Date.now())) : options.retryMs;
+			await delay(retryMs);
 		}
 		if (this.disposed || this.terminalCloseEmitted) {
 			return false;

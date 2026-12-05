@@ -1,8 +1,15 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import {
+	acquireDaemonUpdateRestartCoordinator,
+	DaemonUpdateRestartStatusWriter,
+} from "../src/cli/daemon-update-restart.js";
+import { getAgentDir, getDaemonUpdateRestartManifestPath } from "../src/config.js";
 import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
 import type {
 	AgentConnectionEvent,
@@ -1422,6 +1429,155 @@ describe("DaemonAgentConnection", () => {
 		expect(events.filter((event) => event.type === "session_resynced")).toHaveLength(0);
 		await connection.dispose();
 	}, 10_000);
+
+	async function observeUpdateRestart(
+		client: FakeDaemonClient,
+		verify: (events: AgentConnectionEvent[]) => Promise<void>,
+	) {
+		vi.useFakeTimers();
+		const connection = new DaemonAgentConnection(asDaemonClient(client), "active-original");
+		const events: AgentConnectionEvent[] = [];
+		connection.subscribe((event) => {
+			events.push(event);
+		});
+		try {
+			await connection.attach();
+			client.emitClose(new DaemonSocketClosedError("/tmp/prime-agent.sock", "update"));
+			await verify(events);
+		} finally {
+			await connection.dispose();
+			vi.useRealTimers();
+		}
+	}
+
+	it.each(["pending", "already processed", "different request", "different successor"])(
+		"waits beyond 120 seconds only for a pending restore: %s (pi-g958s.6)",
+		async (state) => {
+			const dir = mkdtempSync(join(getAgentDir(), "queued-"));
+			const socketPath = join(dir, "supervisor.sock");
+			const statusPath = join(dir, "status.json");
+			const requestId = "queued";
+			for (const key of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(key, dir);
+			let lease: Awaited<ReturnType<typeof acquireDaemonUpdateRestartCoordinator>> | undefined;
+			try {
+				lease = await acquireDaemonUpdateRestartCoordinator({ requestId, socketPath, statusPath });
+				const manifest = getDaemonUpdateRestartManifestPath(socketPath);
+				mkdirSync(dirname(manifest), { recursive: true });
+				const writer = new DaemonUpdateRestartStatusWriter(
+					statusPath,
+					state === "different request" ? "other" : requestId,
+					socketPath,
+				);
+				writer.update({
+					phase: "restoring",
+					successor: { pid: 1, supervisorGeneration: "new" },
+					counts: { total: 2, restored: 0, resumed: 0, failed: 0 },
+				});
+				const client = new FakeDaemonClient();
+				client.hello = {
+					...client.hello!,
+					socketPath,
+					supervisorGeneration: state === "different successor" ? "old" : "new",
+				};
+				await observeUpdateRestart(client, async (events) => {
+					// The first queue lookup runs before the manifest is available.
+					await vi.advanceTimersByTimeAsync(0);
+					writeFileSync(
+						manifest,
+						JSON.stringify({
+							formatVersion: 1,
+							sessions: [{ sessionFile: "/tmp/other.jsonl" }, { sessionFile: "/tmp/session-current.jsonl" }],
+						}),
+					);
+					await vi.advanceTimersByTimeAsync(90_000);
+					writer.update({
+						counts: { total: 2, restored: 1, resumed: 0, failed: state === "already processed" ? 1 : 0 },
+					});
+					if (state !== "pending") {
+						await vi.advanceTimersByTimeAsync(30_000);
+						expect(events.at(-1)).toMatchObject({
+							type: "closed",
+							error: expect.stringContaining("the restored session did not become available"),
+						});
+						return;
+					}
+					await vi.advanceTimersByTimeAsync(50_000);
+					const listCount = () => client.requests.filter((request) => request.type === "list").length;
+					const before = listCount();
+					await vi.advanceTimersByTimeAsync(10_000);
+					expect(listCount() - before).toBe(10);
+					client.updateRestartSessions = [{ activeSessionId: "restored", sessionId: "session-current" }];
+					await vi.advanceTimersByTimeAsync(1000);
+					expect(events).toContainEqual(
+						expect.objectContaining({
+							type: "session_resynced",
+							snapshot: expect.objectContaining({
+								state: expect.objectContaining({ activeSessionId: "restored" }),
+							}),
+						}),
+					);
+				});
+			} finally {
+				vi.unstubAllEnvs();
+				await lease?.release();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each(["other worker", "still starting"])("bounds update recovery with %s (pi-g958s.6)", async (state) => {
+		const client = new FakeDaemonClient();
+		client.reconnectError = new Error("daemon down");
+		await observeUpdateRestart(client, async (events) => {
+			await vi.advanceTimersByTimeAsync(59_999);
+			client.reconnectError = undefined;
+			client.updateRestartSessions = [
+				{
+					activeSessionId: "restored",
+					sessionId: state === "other worker" ? "other" : "session-current",
+					workerState: "starting",
+				},
+			];
+			client.attachResultFactory = () => {
+				throw new Error("Session worker is starting");
+			};
+			const timeout = state === "other worker" ? 180_000 : 600_000;
+			await vi.advanceTimersByTimeAsync(timeout - 60_000);
+			expect(events.map((event) => event.type)).toEqual(["connection_status"]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(events.at(-1)).toMatchObject({
+				type: "closed",
+				error: expect.stringContaining(
+					`before the recovery timeout expired. Last error: ${state === "other worker" ? "the restored session did not become available" : "Session worker is starting"}.`,
+				),
+			});
+		});
+	});
+
+	it("closes at the update hard cap during a stalled attach (pi-g958s.6)", async () => {
+		const client = new FakeDaemonClient();
+		client.updateRestartSessions = [{ activeSessionId: "active-restored", sessionId: "session-current" }];
+		let release!: () => void;
+		client.restoredAttachGate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await observeUpdateRestart(client, async (events) => {
+			await vi.advanceTimersByTimeAsync(599_999);
+			expect(events.map((event) => event.type)).toEqual(["connection_status"]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(events.at(-1)).toMatchObject({
+				type: "closed",
+				error: expect.stringContaining("recovery timeout expired"),
+			});
+			release();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(client.restoredAttachCompleted).toBe(1);
+			expect(
+				client.requests.filter((r) => r.type === "attach" && r.activeSessionId === "active-restored"),
+			).toHaveLength(1);
+			expect(events.map((event) => event.type)).toEqual(["connection_status", "closed"]);
+		});
+	});
 
 	it.each([false, true])("reattaches after an update restart (deferring=%s)", async (deferSessionEvents) => {
 		const fakeClient = new FakeDaemonClient();

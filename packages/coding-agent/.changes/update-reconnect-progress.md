@@ -1,0 +1,1 @@
+- Fixed windows timing out while their sessions were still waiting to restore after a daemon update.
