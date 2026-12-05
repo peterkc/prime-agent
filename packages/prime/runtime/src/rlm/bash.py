@@ -15,9 +15,12 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from . import _winjob
+
+if TYPE_CHECKING:
+    import asyncio
 
 # Boot-lean imports: asyncio, secrets, shutil, datetime, selectors, struct,
 # fcntl/termios, and atexit load on first use below so `import rlm` (and with
@@ -73,9 +76,7 @@ def _consume_notice_task(task: asyncio.Task[None]) -> None:
         task.exception()
 
 
-def _completion_reaches(
-    start: asyncio.Future[Any], targets: tuple[asyncio.Future[Any], ...]
-) -> bool:
+def _completion_reaches(start: asyncio.Future[Any], targets: tuple[asyncio.Future[Any], ...]) -> bool:
     """Follow asyncio's wrapper and TaskGroup ownership callbacks."""
     pending = [start]
     seen_futures: set[int] = set()
@@ -139,9 +140,7 @@ def _completion_reaches(
     return False
 
 
-def _creating_cell_waits_for(
-    owner: asyncio.Task[Any] | None, awaiter: asyncio.Task[Any] | None
-) -> bool:
+def _creating_cell_waits_for(owner: asyncio.Task[Any] | None, awaiter: asyncio.Task[Any] | None) -> bool:
     """Return whether the cell owner directly or transitively waits for awaiter."""
     if owner is None or awaiter is None:
         return False
@@ -293,9 +292,7 @@ class BashHandle:
             completion_token = secrets.token_hex(32)
             # Halves stop passive echoes; a deliberate forgery freezes only this call while later bytes stay live.
             token_midpoint = len(completion_token) // 2
-            self._completion_marker = (
-                _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
-            )
+            self._completion_marker = _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
             script = _status_script(
                 _with_prefix(command),
                 completion_token[:token_midpoint],
@@ -630,6 +627,7 @@ class BashHandle:
         import fcntl
         import struct
         import termios
+
         stdout = self._proc.stdout
         if stdout is None:
             return False
@@ -705,9 +703,7 @@ class BashHandle:
             raise
         task.add_done_callback(_consume_notice_task)
 
-    async def _notify_background_completion(
-        self, cell_finished: asyncio.Event, activity: dict[str, Any]
-    ) -> None:
+    async def _notify_background_completion(self, cell_finished: asyncio.Event, activity: dict[str, Any]) -> None:
         from . import repl
 
         try:
@@ -939,8 +935,7 @@ class BashHandle:
             return result
         finally:
             if (completed or owned) and (
-                creating_cell_waited
-                or _creating_cell_waits_for(self._creating_cell_task, current_task)
+                creating_cell_waited or _creating_cell_waits_for(self._creating_cell_task, current_task)
             ):
                 self._awaited_by_creating_cell = True
             if completed:
@@ -1161,7 +1156,7 @@ def _windows_process_start_id(pid: int) -> str | None:
     from ctypes import wintypes
 
     try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # ty: ignore[missing-attribute] -- Windows only.
         handle_type = wintypes.HANDLE
         time_ptr = ctypes.POINTER(wintypes.FILETIME)
         k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -1207,14 +1202,13 @@ def _process_start_id(pid: int) -> str | None:
         # Sandboxes may block setuid /bin/ps; use it only if libproc fails.
         darwin = sys.platform == "darwin"
         ps = "/bin/ps" if darwin else "ps"
-        env = (
-            {**os.environ, "LC_ALL": "C", "LC_TIME": "C",
-             "LANG": "C", "TZ": "UTC"}
-            if darwin else None
-        )
+        env = {**os.environ, "LC_ALL": "C", "LC_TIME": "C", "LANG": "C", "TZ": "UTC"} if darwin else None
         out = subprocess.run(
             [ps, "-p", str(pid), "-o", "lstart="],
-            capture_output=True, text=True, timeout=5, env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
         ).stdout.strip()
         return f"ps:{out}" if out else None
     except (OSError, subprocess.SubprocessError):

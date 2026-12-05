@@ -112,7 +112,9 @@ def _create_session_handle_from_payload(payload: Any) -> RLMCreateSessionHandle:
     name = payload.get("name")
     session_file = payload.get("session_file")
     model = payload.get("model")
-    if not all(isinstance(value, str) and value for value in (active_session_id, session_id, name, session_file, model)):
+    if not all(
+        isinstance(value, str) and value for value in (active_session_id, session_id, name, session_file, model)
+    ):
         raise RuntimeError("rlm.create_session returned an invalid payload structure")
     return RLMCreateSessionHandle(
         active_session_id=active_session_id,
@@ -414,9 +416,7 @@ async def collect(
     elif isinstance(targets, (list, tuple)):
         selectors = [_collect_target_selector(target) for target in targets]
     else:
-        raise TypeError(
-            f"targets must be None, a target, or a list of targets, got {type(targets).__name__}"
-        )
+        raise TypeError(f"targets must be None, a target, or a list of targets, got {type(targets).__name__}")
     payload = await host_request("rlm.collect", {"targets": selectors, "timeout_ms": timeout_ms})
     results = payload.get("results")
     if not isinstance(results, list):
@@ -471,9 +471,7 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
         if not selector:
             raise ValueError("target must not be empty")
     else:
-        raise TypeError(
-            f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}"
-        )
+        raise TypeError(f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}")
     payload = await host_request("rlm.delete_subagent", {"target": selector})
     return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
 

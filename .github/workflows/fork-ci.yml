@@ -66,6 +66,33 @@ jobs:
       - name: No formatting changes
         run: git diff --exit-code
 
+  python-check:
+    name: Check Prime runtime with Ruff and ty
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/prime/runtime
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.13.7"
+
+      - name: Ruff lint
+        run: uv run --locked --group dev ruff check
+
+      - name: Ruff format
+        run: uv run --locked --group dev ruff format --check
+
+      - name: ty
+        run: uv run --locked --group dev ty check
+
   # Tests are split across parallel jobs so the slowest suites do not run back to back.
   test:
     name: test (${{ matrix.name }})
