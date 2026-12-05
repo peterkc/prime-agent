@@ -438,12 +438,12 @@ New fork-only files are not changes to pi-owned files.
 - **Files** (line counts from `next` at `71298115`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (2 added + 2 deleted = 4): Suspend host input before replacing or disposing of an outgoing session.
   - `packages/coding-agent/src/core/agent-session.ts` (472 added + 66 deleted = 538): Offer model input to the host and report actual outcomes, delivery and session boundaries.
-  - `packages/coding-agent/src/core/input-controller.ts` (67 added + 0 deleted = 67): New fork-only file. Define the controller, session port and ticket.
+  - `packages/coding-agent/src/core/input-controller.ts` (79 added + 0 deleted = 79): New fork-only file. Define the controller, session port and ticket.
   - `packages/coding-agent/src/index.ts` (1 added + 0 deleted = 1): Export the controller types.
-  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1819 added + 2 deleted = 1821): Check admission, delivery order, cancellation and idle behavior with a host controller.
+  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1848 added + 2 deleted = 1850): Check admission, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
-  - `packages/coding-agent/test/suite/input-controller-host.ts` (391 added + 0 deleted = 391): New fork-only test fixture. Exercise host policy with a real session.
-  - `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` (65 added + 0 deleted = 65): Check intercepted input and the order of the started RPC response.
+  - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
+  - `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` (77 added + 0 deleted = 77): Check intercepted input and the order of the started RPC response.
 - **Reason:** Let a host schedule session input without copying pi's run loop.
   The session reports delivery after append. The append is durable only for a
   session opened from a backend-written file.

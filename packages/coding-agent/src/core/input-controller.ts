@@ -23,6 +23,16 @@ export type SessionInput =
 			readonly behavior?: "steer" | "followUp" | "nextTurn";
 	  };
 
+/** The host settles these promises, not pi. In the reference host:
+ * - If an input handler consumes the input, delivered rejects and completed resolves. Validation errors reject both.
+ * - Removing pending input (including on dispose) rejects both. A user-stop or restart holds existing queued input:
+ *   both can stay pending forever without resume or cancellation. A nextTurn note also needs a triggering input.
+ *   Restart rejects both for newly submitted triggering custom input (except nextTurn).
+ * - Delivery resolves after append. Context-only notes then complete; run inputs complete when port.run returns true.
+ *   A model error or abort need not reject port.run. Without an append report, delivered can stay pending forever.
+ * - A rejected run or command rejects completed and any still-pending delivered promise; it cannot undo delivery.
+ *   Steering injected into a run outside the host pump can stay pending on completed even after delivery.
+ */
 export interface InputTicket {
 	/** At admission, pi prepares every user input accepted as "queued": input handlers, template expansion,
 	 * and model/auth validation when idle. Pi trusts "started" without preparing the input again.
@@ -63,5 +73,7 @@ export interface SessionInputController {
 	started(inputs: readonly SessionInput[]): void;
 	/** Called after append. Delivery is durable only for a session opened from a backend-written file. */
 	delivered(input: SessionInput, message: AgentMessage): void;
+	/** Pi sends no resume. "abort" means pi is stopping the current run (public abort() or the start of manual
+	 * compaction), not that the host must pause its queue. The host decides whether to keep scheduling input. */
 	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void;
 }

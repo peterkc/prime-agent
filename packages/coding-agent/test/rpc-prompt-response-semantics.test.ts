@@ -336,6 +336,18 @@ describe("RPC prompt response semantics", () => {
 			});
 			lineHandler(JSON.stringify({ id: "intercept", type: "prompt", message: "intercept me" }));
 			await response;
+			const state = new Promise<void>((resolve) => {
+				rpcIo.onWrite = () => {
+					if (
+						parseOutputLines(rpcIo.outputLines).some(
+							(line) => line.id === "state" && line.command === "get_state",
+						)
+					)
+						resolve();
+				};
+			});
+			lineHandler(JSON.stringify({ id: "state", type: "get_state" }));
+			await state;
 			expect(getPromptResponses(rpcIo.outputLines, "intercept")).toEqual([
 				{ id: "intercept", type: "response", command: "prompt", success: true, data: { disposition: "handled" } },
 			]);

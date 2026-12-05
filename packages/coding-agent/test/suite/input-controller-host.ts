@@ -236,7 +236,7 @@ export class TestInputController implements SessionInputController {
 		return this.pending().map(({ input, key, machine, priority }) => ({ input, key, machine, priority }));
 	}
 	restore(rows: ReturnType<TestInputController["snapshot"]>): void {
-		for (const row of rows) this.enqueue(row.input, row);
+		for (const row of rows) this.enqueue(row.input, { ...row, restoring: true });
 	}
 	suspend(reason: "user-stop" | "restart" | "abort" | "dispose"): void {
 		if (reason === "dispose") {
@@ -307,14 +307,6 @@ export class TestInputController implements SessionInputController {
 		if (this.pumping || this.suspension || this.pauseCount || !this.port || this.port.busy()) return;
 		if (!this.pending().some((action) => action.state === "queued" && action.input.behavior !== "nextTurn")) return;
 		this.pumping = this.pump();
-		void this.finishPump();
-	}
-	private async finishPump(): Promise<void> {
-		try {
-			await this.pumping;
-		} finally {
-			this.pumping = undefined;
-		}
 	}
 	private select(): HostAction[] {
 		const pending = this.pending().filter((action) => action.state === "queued");
@@ -352,40 +344,45 @@ export class TestInputController implements SessionInputController {
 		}
 	}
 	private async pump(): Promise<void> {
-		while (!this.suspension && !this.pauseCount && !this.requiredPort().busy()) {
-			const batch = this.select();
-			if (!batch.length) return;
-			if (batch[0].command) {
-				await this.runCommand(batch[0], batch[0].command);
-				continue;
-			}
-			for (const action of batch) {
-				transition(action, "selected");
-				transition(action, "preparing");
-			}
-			try {
-				const committed = await this.requiredPort().run(
-					batch.map((action) => action.input),
-					() => batch.every((action) => action.state === "preparing") && !this.suspension,
-				);
-				if (!committed) {
-					for (const action of batch) if (action.state === "preparing") transition(action, "queued");
+		try {
+			while (!this.suspension && !this.pauseCount && !this.requiredPort().busy()) {
+				const batch = this.select();
+				if (!batch.length) return;
+				if (batch[0].command) {
+					await this.runCommand(batch[0], batch[0].command);
 					continue;
 				}
-				for (const action of [...batch, ...this.injected]) {
-					if (action.state === "running") transition(action, "completed");
-					action.completed.settle(undefined);
+				for (const action of batch) {
+					transition(action, "selected");
+					transition(action, "preparing");
 				}
-			} catch (error) {
-				for (const action of [...batch, ...this.injected]) {
-					if (action.state !== "cancelled" && action.state !== "failed") transition(action, "failed");
-					action.accepted.settle("handled", error);
-					action.delivered.settle(undefined, error);
-					action.completed.settle(undefined, error);
+				try {
+					const committed = await this.requiredPort().run(
+						batch.map((action) => action.input),
+						() => batch.every((action) => action.state === "preparing") && !this.suspension,
+					);
+					if (!committed) {
+						for (const action of batch) if (action.state === "preparing") transition(action, "queued");
+						continue;
+					}
+					for (const action of [...batch, ...this.injected]) {
+						if (action.state === "running") transition(action, "completed");
+						action.completed.settle(undefined);
+					}
+				} catch (error) {
+					for (const action of [...batch, ...this.injected]) {
+						if (action.state !== "cancelled" && action.state !== "failed") transition(action, "failed");
+						action.accepted.settle("handled", error);
+						action.delivered.settle(undefined, error);
+						action.completed.settle(undefined, error);
+					}
+				} finally {
+					this.injected = [];
 				}
-			} finally {
-				this.injected = [];
 			}
+		} finally {
+			this.pumping = undefined;
+			this.schedule();
 		}
 	}
 }

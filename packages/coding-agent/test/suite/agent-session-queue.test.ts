@@ -2133,6 +2133,35 @@ describe("host-controlled session input", () => {
 		expect(command).not.toHaveBeenCalled();
 	});
 
+	it("schedules input admitted after the previous pump returns", async () => {
+		const { host, harness } = await fixture();
+		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+		// The completion continuation runs after pump() finds its queue empty.
+		await host.admit(user("first")).completed;
+		host.admit(user("second"));
+		await host.waitForIdle();
+		expect(getUserTexts(harness)).toEqual(["first", "second"]);
+	});
+
+	it("restores a triggering custom input while suspended for restart", async () => {
+		const { host, harness } = await fixture();
+		const input = {
+			type: "custom",
+			message: { customType: "restored", content: "saved note", display: true },
+			triggerTurn: true,
+		} as const;
+		host.suspend("restart");
+		host.restore([{ input, priority: "normal" }]);
+		expect(host.pending().map((action) => action.input)).toEqual([input]);
+		expect(harness.session.messages).toEqual([]);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		host.resume();
+		await host.waitForIdle();
+		expect(harness.session.messages.filter((message) => message.role === "custom")).toMatchObject([
+			{ customType: "restored", content: "saved note" },
+		]);
+	});
+
 	it("starts and completes an idle prompt with streamingBehavior", async () => {
 		const { harness, host } = await fixture();
 		const preflightResult = vi.fn();
@@ -2192,7 +2221,7 @@ describe("host-controlled session input", () => {
 		for (const action of host.actions) await expect(action.ticket.delivered).rejects.toThrow("handled");
 	});
 
-	it.each(["handled", "validation error"] as const)(
+	it.each(["handled", "missing credentials"] as const)(
 		"preserves the %s outcome when notDelivered throws",
 		async (outcome) => {
 			const { host, harness } = await fixture({
