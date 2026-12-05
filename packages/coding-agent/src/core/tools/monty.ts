@@ -9,6 +9,7 @@ import { isBunBinary } from "../../config.js";
 import { loadBundledMonty } from "../../utils/monty-binary-binding.js";
 import type { ToolDefinition } from "../extensions/types.js";
 import { createDeferred, type PythonToolCallContext } from "../kernel/shared.js";
+import { MONTY_ROUTING } from "../prompts/rlm.js";
 import { type CodemodeNestedCall, createCodemodeToolDefinition } from "./codemode.js";
 import { replaceTabs, str } from "./render-utils.js";
 
@@ -257,8 +258,7 @@ export function createMontyToolDefinition(cwd: string, host?: MontyHost): ToolDe
 	return {
 		name: "monty",
 		label: "monty",
-		description:
-			"Run one fresh sandboxed Python script. Use await call(name, args) for active tools. The current folder or optional mount is an overlay at /workspace. Writes are temporary; nested tool effects are not undone. Print and the last expression return text.",
+		description: `Run a fresh sandboxed Python script. ${MONTY_ROUTING} Use text = await call(name, args) to call an active tool. Omitting args passes {}. The result is a masked string; a refusal or tool error raises a Python exception. The current directory or optional mount is an overlay at /workspace. Writes disappear after the run; nested tool effects are not undone. Print output and the last value return as text. When the script ends, monty stops accepting calls and waits for admitted work within the wall deadline.`,
 		parameters: schema,
 		executionMode: "sequential",
 		abortResultGraceMs: montyDefaults.abortResultGraceMs,

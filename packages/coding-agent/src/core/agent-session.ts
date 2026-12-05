@@ -373,9 +373,19 @@ import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
-import { codemodeCallableTools, resultText, startNestedCall, waitForQueue } from "./tools/codemode.js";
+import {
+	CODEMODE_WITH_MONTY_GUIDELINE,
+	codemodeCallableTools,
+	resultText,
+	startNestedCall,
+	waitForQueue,
+} from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
-import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
+import {
+	IPYTHON_WITH_MONTY_GUIDELINES,
+	IpythonKernelProvisioner,
+	type UnavailablePythonSkills,
+} from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
 import {
@@ -5740,6 +5750,9 @@ export class AgentSession {
 
 	private _rebuildSystemPrompt(toolNames: string[]): string {
 		const validToolNames = toolNames.filter((name) => this._toolRegistry.has(name));
+		const builtInMonty =
+			!this._baseToolsOverride && this._toolDefinitions.get("monty")?.sourceInfo.source === "builtin";
+		const hasMonty = builtInMonty && validToolNames.includes("monty");
 		const toolSnippets: Record<string, string> = {};
 		const promptGuidelines: string[] = [];
 		for (const name of validToolNames) {
@@ -5750,6 +5763,16 @@ export class AgentSession {
 
 			const toolGuidelines = this._toolPromptGuidelines.get(name);
 			if (toolGuidelines) {
+				if (hasMonty && this._toolDefinitions.get(name)?.sourceInfo.source === "builtin") {
+					if (name === "ipython") {
+						promptGuidelines.push(...IPYTHON_WITH_MONTY_GUIDELINES);
+						continue;
+					}
+					if (name === "codemode") {
+						promptGuidelines.push(CODEMODE_WITH_MONTY_GUIDELINE, ...toolGuidelines.slice(1));
+						continue;
+					}
+				}
 				promptGuidelines.push(...toolGuidelines);
 			}
 		}
@@ -5768,7 +5791,7 @@ export class AgentSession {
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
 			messagesPath: this.sessionManager.getSessionFile(),
-			selectedTools: validToolNames,
+			selectedTools: builtInMonty ? validToolNames : validToolNames.filter((name) => name !== "monty"),
 			toolSnippets,
 			promptGuidelines,
 			allowRecursion: this._rlmDepth < this._rlmMaxDepth,

@@ -708,6 +708,30 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		}
 	});
 
+	it("mirrors the active Monty routing and restores the ordinary prompt when it is inactive", async () => {
+		const { session } = await makeSession();
+		const doc = readFileSync(new URL("../docs/monty.md", import.meta.url), "utf8");
+		function block(name: string): string {
+			return doc.split(`<!-- ${name}:start -->\n`)[1].split(`\n<!-- ${name}:end -->`)[0];
+		}
+		session.setActiveToolsByName(["ipython", "codemode"]);
+		const inactive = session.agent.state.systemPrompt;
+		expect(inactive).not.toContain(block("routing"));
+		session.setActiveToolsByName(["ipython", "codemode", "monty"]);
+		const [rlm, guidelines] = session.agent.state.systemPrompt.split("# Additional Guidance\n\n");
+		const route = block("routing");
+		expect(session.agent.state.tools.find((t) => t.name === "monty")?.description).toBe(block("description"));
+		expect(block("description")).toContain(route);
+		expect(rlm).toContain(route);
+		expect(guidelines).toContain(`- ${route}`);
+		const codemode = createCodemodeToolDefinition(dir).promptGuidelines!;
+		expect(guidelines).toContain([block("codemode-routing"), ...codemode.slice(1)].map((g) => `- ${g}`).join("\n"));
+		expect(guidelines).not.toContain(codemode[0]);
+		expect(rlm).not.toContain("prefer codemode when it is active");
+		session.setActiveToolsByName(["ipython", "codemode"]);
+		expect(session.agent.state.systemPrompt).toBe(inactive);
+	});
+
 	it("leaves tools named in codemodeExcludeTools out of scripts", async () => {
 		const executed: string[] = [];
 		const { session } = await makeSession(

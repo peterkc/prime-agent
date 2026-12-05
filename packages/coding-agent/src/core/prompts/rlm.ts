@@ -27,12 +27,16 @@ const SIMPLIFIED_TECHNICAL_ENGLISH_PROMPT = [
 	"Treat this as clarity guidance, not a claim of formal ASD-STE100 compliance. Preserve a user-requested format, tone, terminology, and necessary precision.",
 ].join("\n");
 
-const REPL_CONTROL_PROMPT = [
-	"The `ipython` tool is a persistent Python REPL — the agent's long-lived control environment for reasoning, context management, state, orchestration of tools and resources reachable through Python, and recursive subcalls. Top-level `await` works directly. Use it to keep intermediate variables, inspect and transform outputs, and write small helper functions. Compaction removes individual variables whose serialized form exceeds 16 MiB; keep large source data on disk and reload it when needed.",
-	"",
+export const MONTY_ROUTING =
+	"Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. Use ipython for edits, shell commands, packages, MCP, or Python state that must persist.";
+
+const REPL_INTRO =
+	"The `ipython` tool is a persistent Python REPL — the agent's long-lived control environment for reasoning, context management, state, orchestration of tools and resources reachable through Python, and recursive subcalls. Top-level `await` works directly. Use it to keep intermediate variables, inspect and transform outputs, and write small helper functions. Compaction removes individual variables whose serialized form exceeds 16 MiB; keep large source data on disk and reload it when needed.";
+const REPL_ROUTING = [
 	"When the work also needs files, packages or kept Python state, orchestrate tools and resources in Python: use Python for loops, conditionals, parsing, and state. Use `bash()` to invoke programs, not to write shell programs — no shell loops or heredocs; do those in Python.",
 	"For chains of tool calls whose results you only filter, prefer codemode when it is active. When the work also needs files, packages or kept Python state, call native tools from Python with await rlm.tools.call(name, args); list them with await rlm.tools.list(). Call excluded tools directly, and use mcp for ACP MCP wrappers.",
-	"",
+].join("\n");
+const REPL_CONTROL_PROMPT = [
 	"Do not assume the REPL is the native runtime of the external thing being investigated. A repository, package, service, dataset, paper, website, benchmark, or API may have its own environment and normal interface. Evaluate external systems through their own interface, then use the REPL to coordinate the process and analyze what comes back.",
 	"",
 	"`bash(command)` starts a shell command in the background and returns a handle immediately: `h = bash('npm test')`. Use `h.pid` / `h.running` for liveness, `h.tail(n)` / `h.output()` for combined stdout+stderr so far, `h.poll()` for a non-blocking result, `h.kill()` to terminate (SIGTERM, escalating to SIGKILL; on Windows kill() uses taskkill /T and detached or reparented descendants may survive), and `await h` (or `await bash('cmd')`) for the completed result with exit_code, output, and duration. Prefer bash() for long-running commands so the turn keeps working. Run shell commands with `bash()`, not `subprocess`/`os.system`: subprocess calls block the kernel, show the user nothing while they run, and spawn processes the harness cannot see or stop.",
@@ -189,8 +193,17 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		);
 	}
 
+	if (!hasIpython && activeTools.includes("monty")) parts.push("", MONTY_ROUTING);
+
 	if (hasIpython) {
-		parts.push("", REPL_CONTROL_PROMPT);
+		parts.push(
+			"",
+			REPL_INTRO,
+			"",
+			activeTools.includes("monty") ? MONTY_ROUTING : REPL_ROUTING,
+			"",
+			REPL_CONTROL_PROMPT,
+		);
 		if (installedSkills.includes("refine")) {
 			parts.push(
 				"",

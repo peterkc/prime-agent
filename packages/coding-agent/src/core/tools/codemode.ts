@@ -364,6 +364,9 @@ async function executeCodemode(
 	};
 }
 
+export const CODEMODE_WITH_MONTY_GUIDELINE =
+	"Use monty for Python batches and filtering. Use codemode for JavaScript-specific work such as configured OpenAPI tools.";
+
 export function createCodemodeToolDefinition(
 	_cwd: string,
 	host?: CodemodeHost,

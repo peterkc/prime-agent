@@ -576,8 +576,9 @@ Inputs include default and configured resource roots, local package directories 
 manifests, context files, `SYSTEM.md`, `APPEND_SYSTEM.md`, explicit prompt files, and
 resources added by extensions. The reload-relevant settings are `packages`,
 `extensions`, `skills`, `prompts`, `themes`, `enableSkillCommands`, `enableBuiltinSkills`,
-`bundledSkills`, `codemode`, `codemodeOpenAPI`, `codemodeExcludeTools`, `mcpServers`,
+`bundledSkills`, `monty`, `codemode`, `codemodeOpenAPI`, `codemodeExcludeTools`, `mcpServers`,
 `mcpCatalogSources`, `shellPath`, `shellCommandPrefix` and `decisionApi`.
+Reload keeps the current active tool names. A changed `monty` default applies to new sessions without an explicit tool list.
 Other settings do not trigger reload. Neither do `auth.json`, `models.json`,
 `keybindings.json`, transitive extension imports or npm package internals.
 Dot entries, `node_modules`, `.git`, `__pycache__` and `.venv` below watched roots are excluded.
