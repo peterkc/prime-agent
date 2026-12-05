@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { isBunBinary } from "../../config.js";
 import { loadBundledMonty } from "../../utils/monty-binary-binding.js";
 import type { ToolDefinition } from "../extensions/types.js";
-import { createDeferred, type PythonToolCallContext } from "../kernel/shared.js";
+import { createDeferred, errorMessage, type PythonToolCallContext } from "../kernel/shared.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import { type CodemodeNestedCall, createCodemodeToolDefinition } from "./codemode.js";
 import { replaceTabs, str } from "./render-utils.js";
@@ -49,10 +49,6 @@ function parseMount(cwd: string, mount: unknown): string {
 	if (typeof mount !== "string" || !mount.trim() || mount.includes("\0"))
 		throw new Error("mount must be a nonblank directory path without NUL");
 	return resolve(cwd, mount);
-}
-
-function message(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 // Monty represents Python dictionaries as Maps, including dictionaries nested in lists.
@@ -190,7 +186,7 @@ export class MontyRuntime {
 				}),
 			]);
 		} catch (error) {
-			console.error("Monty pool cleanup failed:", message(error));
+			console.error("Monty pool cleanup failed:", errorMessage(error));
 		} finally {
 			clearTimeout(timeout);
 		}
@@ -251,7 +247,7 @@ export class MontyRuntime {
 					writeBytesLimit: limits.writeBytesLimit,
 				});
 			} catch (error) {
-				throw new Error(`mount ${hostPath}: ${message(error)}`);
+				throw new Error(`mount ${hostPath}: ${errorMessage(error)}`);
 			}
 			try {
 				this.pool ??= Monty.create({
@@ -276,7 +272,7 @@ export class MontyRuntime {
 				let closing: Promise<void> | undefined;
 				const close = () => {
 					closing ??= session.close().catch((error) => {
-						console.error("Monty checkout cleanup failed:", message(error));
+						console.error("Monty checkout cleanup failed:", errorMessage(error));
 						stop.abort(error);
 					});
 					return closing;
@@ -337,9 +333,8 @@ export class MontyRuntime {
 			);
 			value = await Promise.race([task, stopped.promise]);
 		} catch (error) {
-			errorText = `Monty: ${message(error)}`;
+			errorText = `Monty: ${errorMessage(error)}`;
 		} finally {
-			accepting = false;
 			clearTimeout(timeout);
 			signal.removeEventListener("abort", onAbort);
 		}
