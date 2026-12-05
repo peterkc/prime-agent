@@ -82,6 +82,7 @@ import {
 	resolveConfiguredModelHeaders,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
+import { RADIUS_PROVIDER_ID } from "./radius.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
@@ -175,6 +176,7 @@ export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
+	private hasRadiusCredential = false;
 	private readonly builtins = new Map<string, Provider>();
 	private readonly nativeExtensionProviders = new Map<string, Provider>();
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
@@ -227,7 +229,7 @@ export class ModelRuntime implements Models {
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
 		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
-			if (provider.id === "radius") return provider;
+			if (provider.id === RADIUS_PROVIDER_ID) return provider;
 			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
 			if (provider.id === "openrouter") {
 				return withPersonalizedCatalog(
@@ -247,7 +249,19 @@ export class ModelRuntime implements Models {
 			providers,
 			process.env.PI_OFFLINE === undefined,
 		);
-		runtime.configureRadiusProviders();
+		// Without a refresh, no availability snapshot will load the stored provider ids.
+		let hasRadius = false;
+		if (options.refreshOnCreate === false && !config.getProvider(RADIUS_PROVIDER_ID)) {
+			try {
+				hasRadius = (await credentials.list({ signal: options.signal })).some(
+					({ providerId }) => providerId === RADIUS_PROVIDER_ID,
+				);
+			} catch (error) {
+				if (!options.signal?.aborted)
+					runtime.availabilityError = error instanceof Error ? error.message : String(error);
+			}
+		}
+		runtime.configureRadiusProviders(hasRadius);
 		runtime.rebuildProviders();
 		const refreshFromNetwork = runtime.modelNetworkEnabled && options.allowModelNetwork === true;
 		const controller =
@@ -268,12 +282,14 @@ export class ModelRuntime implements Models {
 		return runtime;
 	}
 
-	private configureRadiusProviders(): void {
+	private configureRadiusProviders(hasRadius = this.hasRadiusCredential): void {
+		this.hasRadiusCredential = hasRadius;
 		this.builtins.clear();
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
+		if (!hasRadius && !this.config.getProvider(RADIUS_PROVIDER_ID)) this.builtins.delete(RADIUS_PROVIDER_ID);
 		for (const providerId of this.config.getProviderIds()) {
 			const config = this.config.getProvider(providerId);
-			if (config?.oauth !== "radius" || !config.baseUrl) continue;
+			if (config?.oauth !== RADIUS_PROVIDER_ID || !config.baseUrl) continue;
 			this.builtins.set(
 				providerId,
 				builtinProviderCatalog.radiusProvider({
@@ -605,6 +621,13 @@ export class ModelRuntime implements Models {
 	): Promise<void> {
 		try {
 			signal.throwIfAborted();
+			if (providerId === RADIUS_PROVIDER_ID) {
+				const hasRadius =
+					operation === "removeRuntimeApiKey"
+						? !!(await this.credentials.read(providerId, { signal }))
+						: credential !== undefined;
+				this.configureRadiusProviders(hasRadius);
+			}
 			this.recomposeProvider(providerId);
 			const compositionError = this.compositionErrors.get(providerId);
 			if (compositionError) throw new Error(compositionError);
@@ -923,6 +946,13 @@ export class ModelRuntime implements Models {
 		} else {
 			try {
 				await this.queueAvailabilityRefresh(options.signal);
+				const hasRadius = this.snapshot.storedProviders.has(RADIUS_PROVIDER_ID);
+				if (hasRadius !== this.hasRadiusCredential) {
+					this.configureRadiusProviders(hasRadius);
+					const radius = await this.refresh({ ...options, providers: [RADIUS_PROVIDER_ID] });
+					if (radius.aborted) return { aborted: true, errors };
+					for (const [id, error] of radius.errors) errors.set(id, error);
+				}
 			} catch {
 				// Availability errors are recorded by the latest pass; refreshed models remain usable.
 			}

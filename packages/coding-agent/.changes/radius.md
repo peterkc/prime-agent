@@ -1,0 +1,2 @@
+- Removed automatic MCP server setup from CLI Radius login.
+- Changed Radius to appear only when configured or already signed in.

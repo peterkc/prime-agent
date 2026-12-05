@@ -63,9 +63,9 @@ describe("pi auth logout", () => {
 
 	test("succeeds when nothing is stored, so it can be repeated", async () => {
 		const { lines, run } = await setup({});
-		expect(await run(["radius"])).toBe(0);
+		expect(await run(["openai"])).toBe(0);
 		expect(lines).toEqual([
-			"No stored credentials for Radius. Environment variables and models.json config are unchanged.",
+			"No stored credentials for OpenAI. Environment variables and models.json config are unchanged.",
 		]);
 	});
 

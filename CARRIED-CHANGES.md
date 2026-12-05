@@ -465,3 +465,15 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Let a host persist sessions and own crash recovery without copying pi's session manager.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi offers an equivalent per-session storage backend and safe runtime replacement.
+
+## Radius sign-up and visibility
+
+- **Files** (line counts from `next` at `71298115`):
+  - `packages/coding-agent/src/cli/auth-login.ts` (0 added + 22 deleted = 22): Leave MCP configuration unchanged after CLI login.
+  - `packages/coding-agent/src/core/model-runtime.ts` (34 added + 4 deleted = 38): Compose Radius only for an explicitly configured provider or an existing credential.
+  - `packages/coding-agent/test/auth-login.test.ts` (1 added + 49 deleted = 50): Remove tests for the automatic MCP setup that Prime no longer performs.
+  - `packages/coding-agent/test/auth-logout.test.ts` (2 added + 2 deleted = 4): Use a default provider to test logout without a stored credential.
+  - `packages/coding-agent/test/radius-hidden.test.ts` (72 added + 0 deleted = 72): Verify unchanged MCP configuration, default visibility, and explicit Radius access.
+- **Reason:** Keep Radius and its MCP server opt-in.
+- **Kind:** required integration
+- **Removal condition:** Remove when pi leaves MCP configuration unchanged after CLI login and offers Radius only when explicitly configured.
