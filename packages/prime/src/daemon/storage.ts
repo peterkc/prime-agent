@@ -172,7 +172,12 @@ export class DaemonStorage implements SessionStorageBackend {
 		for (const name of names) {
 			if (!name.endsWith(".jsonl")) continue;
 			const path = resolve(directory, name);
-			const entries = this.read(path);
+			let entries: FileEntry[] | undefined;
+			try {
+				entries = this.read(path);
+			} catch {
+				continue;
+			}
 			const header = entries?.[0];
 			if (!entries || header?.type !== "session") continue;
 			let messageCount = 0;
@@ -184,12 +189,12 @@ export class DaemonStorage implements SessionStorageBackend {
 				if (entry.type !== "message") continue;
 				messageCount++;
 				const { message } = entry;
-				if (message.role !== "user" && message.role !== "assistant") continue;
+				if (!message || (message.role !== "user" && message.role !== "assistant")) continue;
 				const text =
 					typeof message.content === "string"
 						? message.content
-						: message.content
-								.filter((block) => block.type === "text")
+						: (Array.isArray(message.content) ? message.content : [])
+								.filter((block) => block?.type === "text")
 								.map((block) => block.text)
 								.join(" ");
 				if (!text) continue;

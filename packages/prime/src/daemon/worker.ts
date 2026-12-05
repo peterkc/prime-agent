@@ -98,15 +98,21 @@ async function serve() {
 			const cwd = descriptor.cwd,
 				agentDir = getAgentDir();
 			const { settingsManager, resourceLoader } = await loadWorkerResources(cwd, agentDir);
+			const modelRuntime = await ModelRuntime.create();
+			const selection: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel"> = {};
 			if (command.create) {
+				if (descriptor.model) {
+					const result = resolveCliModel({ cliModel: descriptor.model, modelRuntime });
+					if (!result.model) throw new DaemonError("unknown_model", result.error ?? "Unknown model");
+					selection.model = result.model;
+				}
 				const settings = settingsManager.getSettings() as { rlmMaxDepth?: number };
 				const max = Number(settings.rlmMaxDepth ?? process.env.RLM_MAX_DEPTH ?? 2);
 				if (!Number.isInteger(max) || max < 0) throw new Error("Invalid rlmMaxDepth");
 				storage.createHeader(cwd, descriptor.activeSessionId, 0, max);
 			} else if (!storage.read(lease.sessionPath)?.length) throw new Error("Missing hosted session");
 			const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
-			const modelRuntime = await ModelRuntime.create();
-			const selection: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel"> = {};
+
 			if (!command.create) {
 				const context = sessionManager.buildSessionContext();
 				if (!context.messages.length) {
@@ -137,11 +143,6 @@ async function serve() {
 					throw new Error("Hosted session replacement is not supported");
 				},
 			);
-			if (command.create && descriptor.model) {
-				const result = resolveCliModel({ cliModel: descriptor.model, modelRuntime });
-				if (!result.model) throw new Error(result.error ?? "Unknown model");
-				await session.setModel(result.model);
-			}
 			if (command.create && descriptor.name && session.sessionName !== descriptor.name)
 				session.setSessionName(descriptor.name);
 			await session.bindExtensions({ mode: "rpc" });

@@ -76,11 +76,12 @@ async function daemon(args: string[]): Promise<unknown> {
 	if (activeSessionId) {
 		if (verb === "wait" || verb === "kill")
 			return request({ type: verb === "wait" ? "wait_for_idle" : "kill", activeSessionId });
+		if (verb === "prompt" && message[0] === "--") message.shift();
 		if (verb === "prompt" && message.length)
 			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
 	throw new Error(
-		"Usage: prime-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
+		"Usage: prime-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
 	);
 }
 

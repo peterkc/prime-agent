@@ -109,7 +109,12 @@ class RootWorker {
 		try {
 			await bounded(this.send({ type: "close" }), CLOSE_MS, "Worker did not close");
 		} catch (error) {
-			if (!(error instanceof DaemonError && error.code === "worker_timeout")) throw error;
+			if (
+				this.child.exitCode === null &&
+				this.child.signalCode === null &&
+				!(error instanceof DaemonError && error.code === "worker_timeout")
+			)
+				throw error;
 		} finally {
 			await this.terminate();
 		}

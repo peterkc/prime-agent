@@ -132,12 +132,10 @@ export class DaemonInput implements SessionInputController {
 					() => epoch === this.epoch,
 				);
 				if (!committed) {
+					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
+					for (const a of this.injected) this.notDelivered(a.input, { error });
 					if (epoch !== this.epoch) {
-						for (const a of batch)
-							if (this.actions.has(a.input))
-								this.notDelivered(a.input, {
-									error: new DaemonError("input_not_delivered", "Input interrupted before delivery"),
-								});
+						for (const a of batch) if (this.actions.has(a.input)) this.notDelivered(a.input, { error });
 					} else this.queue.unshift(...batch.filter((a) => this.actions.has(a.input)));
 					return;
 				}

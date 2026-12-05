@@ -75,8 +75,11 @@ export function failure(id: string, error: unknown): Extract<Reply, { success: f
 	return {
 		id,
 		success: false,
-		code: error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "daemon_error",
-		error: error instanceof Error ? error.message : String(error),
+		code:
+			error instanceof Error && "code" in error && typeof error.code === "string" && error.code
+				? error.code
+				: "daemon_error",
+		error: (error instanceof Error ? error.message : String(error)) || "Daemon command failed",
 	};
 }
 export interface Descriptor {

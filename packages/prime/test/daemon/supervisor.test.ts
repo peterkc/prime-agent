@@ -1,12 +1,14 @@
 import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
-import { request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
+import { failure, protocol, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
 
@@ -62,6 +64,30 @@ it("returns the created id alongside a rejected initial prompt", async () => {
 	expect(root).toMatchObject({ promptError: { code: "input_not_delivered" } });
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: root.activeSessionId }] });
 });
+it("removes a worker that exits before replying to close", async () => {
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "close") return;
+			Object.assign(child, { connected: false, exitCode: 1 });
+			child.emit("exit", 1, null);
+			return true;
+		}),
+	);
+	const { activeSessionId } = await create();
+	expect(await request({ type: "kill", activeSessionId })).toEqual({ closed: true });
+	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+});
+it("keeps empty error fields valid on the wire", async () => {
+	const error = Object.assign(new Error(""), { code: "" });
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open") return;
+			child.emit("message", failure(r.id, error));
+			return true;
+		}),
+	);
+	await expect(create()).rejects.toMatchObject({ code: "daemon_error", message: "Daemon command failed" });
+});
 it("rejects an open whose worker never spawned", async () => {
 	await start(() => fork("not-started.cjs", [], { execPath: join(dir, "does-not-exist"), silent: true }));
 	await expect(create()).rejects.toMatchObject({ code: "command_not_dispatched" });
@@ -110,14 +136,31 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 		}),
 	);
 	const fail = await held.promise;
-	const result = request(verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
+	const socket = createConnection(socketPath());
+	const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+	const read = async () => JSON.parse((await lines.next()).value);
+	const send = (id: string, command: object) =>
+		socket.write(`${JSON.stringify({ id, type: "command", protocol, command })}\n`);
 	try {
-		if (verb === "kill") expect(await request({ type: "list" })).toMatchObject({ sessions: [{ state: "stopping" }] });
-		else await expect(request({ type: "list" })).rejects.toMatchObject({ code: "command_not_dispatched" });
+		await read(); // greeting
+		send("closing", verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
+		send("barrier", { type: "list" });
+		const barrier = await read();
+		expect(barrier).toMatchObject(
+			verb === "kill"
+				? { id: "barrier", data: { sessions: [{ state: "stopping" }] } }
+				: { id: "barrier", code: "command_not_dispatched" },
+		);
+		fail();
+		expect(await read()).toMatchObject({
+			id: "closing",
+			success: true,
+			data: verb === "kill" ? { closed: true } : { stopped: true },
+		});
 	} finally {
 		fail();
+		socket.destroy();
 	}
-	expect(await result).toEqual(verb === "kill" ? { closed: true } : { stopped: true });
 	if (verb === "kill") expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 	else await running;
 });
@@ -295,6 +338,35 @@ it("flushes the final command reply before worker exit", async () => {
 	deliver();
 	await done;
 	expect(events).toEqual(["reply", "exit"]);
+});
+it.each([true, false])("settles an injected steer after an uncommitted run (interrupted: %s)", async (interrupted) => {
+	const controller = new DaemonInput();
+	const preparing = Promise.withResolvers<void>(),
+		resume = Promise.withResolvers<void>();
+	let attempt = 0;
+	controller.bind({
+		busy: () => false,
+		transcript: () => [],
+		inject: async () => {},
+		append: () => {},
+		run: async () => {
+			if (++attempt > 1) return true;
+			preparing.resolve();
+			await resume.promise;
+			return false;
+		},
+	});
+	controller.admit({ type: "user", behavior: "prompt", text: "one" });
+	await preparing.promise;
+	const steer = controller.admit({ type: "user", behavior: "steer", text: "change" });
+	await controller.drain("turn_end");
+	if (interrupted) controller.suspend("user-stop");
+	resume.resolve();
+	await controller.waitForIdle();
+	// Once the run is idle the ticket must already be settled.
+	await expect(Promise.race([steer.completed, Promise.resolve("pending")])).rejects.toMatchObject({
+		code: "input_not_delivered",
+	});
 });
 it("rejects admission invalidated during prompt preparation", async () => {
 	const controller = new DaemonInput();

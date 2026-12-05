@@ -170,16 +170,31 @@ describe("hosted roots", () => {
 		if (task.result?.state === "fail") f.reportFailure();
 		await f.clean();
 	});
+	it("rejects an unknown create model without a transcript", async () => {
+		await expect(
+			f.cli("create", "--model", "missing-provider-4a80993e/no-such-model-4a80993e"),
+		).rejects.toMatchObject({
+			stderr: expect.stringContaining("unknown_model:"),
+		});
+		expect(globSync("sessions/**/*.jsonl", { cwd: f.agent })).toEqual([]);
+	});
 	it("refuses to replace a live supervisor", async () => {
 		await expect(f.cli("start")).rejects.toMatchObject({ stderr: expect.stringContaining("ELOCKED:") });
 		expect(await f.cli("status")).toMatchObject({ pid });
 	});
 	it("listens on a private local socket without a TCP listener", () => {
 		expect(statSync(f.path).mode & 0o777).toBe(0o600);
-		const files = spawnSync("lsof", ["-nP", "-a", "-p", String(pid), "-F", "ntT"], { encoding: "utf8" });
-		expect(files.status).toBe(0);
-		expect(files.stdout).toContain(f.path);
-		expect(files.stdout).not.toContain("TST=LISTEN");
+		const forSupervisor = ["-nP", "-a", "-p", String(pid)];
+		const unix = spawnSync("lsof", [...forSupervisor, "-U", "-Fn"], { encoding: "utf8" });
+		if (unix.error) throw unix.error;
+		expect(unix.status, unix.stderr).toBe(0);
+		expect(unix.stdout).toContain(f.path);
+
+		const tcp = spawnSync("lsof", [...forSupervisor, "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
+		if (tcp.error) throw tcp.error;
+		expect(tcp.stdout).toBe("");
+		expect(tcp.stderr).toBe("");
+		expect(tcp.status).toBe(1); // lsof found no matching files.
 	});
 	describe("the CLI", () => {
 		let root: { activeSessionId: string; sessionPath: string; workerPid: number };
@@ -189,7 +204,7 @@ describe("hosted roots", () => {
 		it("answers both the first and a later prompt", async () => {
 			const id = root.activeSessionId;
 			expect(await f.cli("wait", id)).toEqual({ text: "answer: one" });
-			await f.cli("prompt", id, "two");
+			await f.cli("prompt", id, "--", "two");
 			expect(await f.cli("wait", id)).toEqual({ text: "answer: two" });
 			expect(f.calls).toEqual(["one", "two"]);
 			expect(JSON.parse(readFileSync(root.sessionPath, "utf8").split("\n")[0])).toMatchObject({ id, rlmDepth: 0 });

@@ -16,6 +16,7 @@ import { lockSync } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireSessionLease, isRenameTargetContention, SessionAlreadyActiveError } from "../../src/daemon/lease.ts";
 
+import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { getProcessStartId } from "../../src/orphan-process-journal.ts";
 
 const tempDirs: string[] = [];
@@ -47,6 +48,34 @@ function plantOwner(record: ReturnType<typeof fixture>, pid: number, processStar
 	);
 }
 
+describe("session listing", () => {
+	function listing() {
+		const dir = createTempDir();
+		const lease = acquireSessionLease(join(dir, "good.jsonl"));
+		const storage = new DaemonStorage(lease);
+		try {
+			storage.createHeader(dir, "good", 0, 1);
+		} finally {
+			lease.release();
+		}
+		return { dir, storage };
+	}
+	it("lists valid sessions beside unreadable transcripts", () => {
+		const { dir, storage } = listing();
+		writeFileSync(join(dir, "bad.jsonl"), "{broken\n{}\n");
+		writeFileSync(join(dir, "no-header.jsonl"), '{"type":"session_info"}\n');
+		expect(storage.list(dir).map((s) => s.id)).toEqual(["good"]);
+	});
+	it("summarizes valid text beside malformed messages", () => {
+		const { dir, storage } = listing();
+		const file = join(dir, "good.jsonl");
+		const messages = [undefined, { role: "user" }, { role: "user", content: "hello" }];
+		writeFileSync(file, messages.map((message) => JSON.stringify({ type: "message", message })).join("\n") + "\n", {
+			flag: "a",
+		});
+		expect(storage.list(dir)).toMatchObject([{ id: "good", firstMessage: "hello", allMessagesText: "hello" }]);
+	});
+});
 describe("session leases", () => {
 	it("refuses another daemon's agent folder without changing owner or transcript", () => {
 		const { sessionPath, ownerFile } = fixture();
