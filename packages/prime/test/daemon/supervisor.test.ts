@@ -121,6 +121,32 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 	if (verb === "kill") expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 	else await running;
 });
+it("continues recovery after a queued root is removed", async () => {
+	writeRoster(["a", "b", "removed", "next"]);
+	const release = Promise.withResolvers<void>();
+	const next = Promise.withResolvers<void>();
+	const opened: string[] = [];
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open") return;
+			const id = r.command.descriptor.activeSessionId;
+			opened.push(id);
+			if (id === "next") next.resolve();
+			void release.promise.then(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	try {
+		await request({ type: "kill", activeSessionId: "removed" });
+	} finally {
+		release.resolve();
+	}
+	await next.promise;
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: [{ state: "running" }, { state: "running" }, { activeSessionId: "next", state: "running" }],
+	});
+	expect(opened).toEqual(["a", "b", "next"]);
+});
 it("bounds concurrent roster reopens", async () => {
 	const ids = ["a", "b", "c", "d", "e"];
 	writeRoster(ids);

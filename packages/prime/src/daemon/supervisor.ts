@@ -145,7 +145,7 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
-	function open(root: Root, create: boolean): Promise<RootWorker> {
+	async function open(root: Root, create: boolean): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
@@ -306,8 +306,6 @@ export async function supervise(
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
 			for (const root of pending) {
-				if (stopping) return;
-				if (root.removing || !roots.has(root.descriptor.activeSessionId)) continue;
 				await open(root, false).catch(() => {
 					/* open records the cause for status. */
 				});
