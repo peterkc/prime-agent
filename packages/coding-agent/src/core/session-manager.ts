@@ -2075,9 +2075,9 @@ export class SessionManager {
 		if (storage) {
 			signal?.throwIfAborted();
 			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
-			const sessions = storage.list(dir).filter((info) => pathsEqual(info.cwd, resolvePath(cwd)));
+			const sessions = sortSessionInfos(storage.list(dir).filter((info) => pathsEqual(info.cwd, resolvePath(cwd))));
 			onProgress?.(sessions.length, sessions.length, sessions);
-			return sortSessionInfos(sessions);
+			return sessions;
 		}
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
@@ -2095,6 +2095,11 @@ export class SessionManager {
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async listAll(onProgress?: SessionListProgress, signal?: AbortSignal): Promise<SessionInfo[]>;
+	/**
+	 * With host storage, calls list() once on the supplied directory or the sessions root. For
+	 * cross-project discovery the host must include nested sessions in its root result: this port
+	 * cannot enumerate project directories.
+	 */
 	static async listAll(
 		sessionDir?: string,
 		onProgress?: SessionListProgress,
@@ -2121,9 +2126,9 @@ export class SessionManager {
 				: (onProgressOrSignal ?? signal);
 		abortSignal?.throwIfAborted();
 		if (storage) {
-			const sessions = storage.list(customSessionDir ?? getSessionsDir());
+			const sessions = sortSessionInfos(storage.list(customSessionDir ?? getSessionsDir()));
 			progress?.(sessions.length, sessions.length, sessions);
-			return sortSessionInfos(sessions);
+			return sessions;
 		}
 		if (customSessionDir) {
 			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal));

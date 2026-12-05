@@ -17,7 +17,6 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	buildContextEntries,
-	buildSessionContext,
 	type FileEntry,
 	parseSessionEntries,
 	type SessionEntry,
@@ -69,6 +68,29 @@ function atomicWrite(path: string, text: string, fault?: string): void {
 	} finally {
 		rmSync(temporary, { force: true });
 	}
+}
+
+function messageSummary(entries: readonly FileEntry[]) {
+	let messageCount = 0;
+	let firstMessage = "";
+	const allMessages: string[] = [];
+	for (const entry of entries) {
+		if (entry.type !== "message") continue;
+		messageCount++;
+		const { message } = entry;
+		if (message.role !== "user" && message.role !== "assistant") continue;
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: message.content
+						.filter((block) => block.type === "text")
+						.map((block) => block.text)
+						.join(" ");
+		if (!text) continue;
+		allMessages.push(text);
+		if (!firstMessage && message.role === "user") firstMessage = text;
+	}
+	return { messageCount, firstMessage: firstMessage || "(no messages)", allMessagesText: allMessages.join(" ") };
 }
 
 function totalUsage(entries: readonly SessionEntry[]): number {
@@ -174,21 +196,7 @@ export class FileStorageBackend implements SessionStorageBackend {
 			if (!entries) continue;
 			const header = entries[0];
 			if (header?.type !== "session") continue;
-			const messages = entries.filter((entry): entry is SessionEntry => entry.type !== "session");
-			const context = buildSessionContext(messages);
-			const text = context.messages.flatMap((message) =>
-				message.role === "user" || message.role === "assistant"
-					? [
-							typeof message.content === "string"
-								? message.content
-								: message.content
-										.filter((block) => block.type === "text")
-										.map((block) => block.text)
-										.join(" "),
-						]
-					: [],
-			);
-			const latestInfo = messages.findLast((entry) => entry.type === "session_info");
+			const latestInfo = entries.findLast((entry) => entry.type === "session_info");
 			sessions.push({
 				path,
 				id: header.id,
@@ -197,9 +205,7 @@ export class FileStorageBackend implements SessionStorageBackend {
 				parentSessionPath: header.parentSession,
 				created: new Date(header.timestamp),
 				modified: statSync(path).mtime,
-				messageCount: messages.filter((entry) => entry.type === "message").length,
-				firstMessage: text[0] ?? "(no messages)",
-				allMessagesText: text.join(" "),
+				...messageSummary(entries),
 			});
 		}
 		return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
@@ -303,7 +309,8 @@ export function virtualStorage() {
 			const text = files.get(path);
 			return text === undefined ? undefined : JSON.parse(text);
 		},
-		rewrite(path, entries) {
+		rewrite(path, entries, mode) {
+			if (mode === "create" && files.has(path)) throw new Error("session already exists");
 			files.set(path, JSON.stringify(entries));
 		},
 		append(path, entry) {
@@ -325,9 +332,7 @@ export function virtualStorage() {
 					cwd: header.cwd,
 					created: new Date(header.timestamp),
 					modified: new Date(header.timestamp),
-					messageCount: entries.length - 1,
-					firstMessage: "host-only",
-					allMessagesText: "host-only",
+					...messageSummary(entries),
 				});
 			}
 			return sessions;

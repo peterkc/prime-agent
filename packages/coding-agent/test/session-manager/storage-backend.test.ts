@@ -14,7 +14,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { type FileEntry, type SessionHeader, SessionManager } from "../../src/core/session-manager.ts";
+import {
+	type FileEntry,
+	type SessionHeader,
+	type SessionListProgress,
+	SessionManager,
+} from "../../src/core/session-manager.ts";
 import { FileStorageBackend, ROTATION_THRESHOLD, virtualStorage } from "../fixtures/host-storage-backend.ts";
 import { assistantMsg, userMsg } from "../utilities.ts";
 
@@ -461,6 +466,51 @@ SessionManager.open(process.argv[1], undefined, undefined, backend).appendCustom
 		expect(() => f.manager.createBranchedSession(f.assistant)).toThrow("session already exists");
 		expect(f.backend.read(destination)).toEqual([other]);
 		expect(f.manager.getSessionFile()).toBe(f.path);
+	});
+
+	it("keeps the virtual record when another create targets the same path", () => {
+		const { backend } = virtualStorage();
+		const header = SessionManager.inMemory().getHeader()!;
+		backend.rewrite("same.jsonl", [header], "create");
+		expect(() => backend.rewrite("same.jsonl", [{ ...header, id: "other" }], "create")).toThrow(
+			"session already exists",
+		);
+		expect(backend.read("same.jsonl")).toEqual([header]);
+	});
+
+	it.each(["file", "virtual"])("lists messages from all persisted branches (%s)", (kind) => {
+		const f = fixture();
+		const backend = kind === "file" ? f.backend : virtualStorage().backend;
+		const manager = SessionManager.inMemory(f.root);
+		manager.appendMessage(assistantMsg("intro"));
+		manager.appendMessage(userMsg("first user"));
+		manager.appendSessionInfo("not a message");
+		manager.resetLeaf();
+		manager.appendMessage(userMsg("other branch"));
+		backend.rewrite(f.path, [manager.getHeader()!, ...manager.getEntries()], "replace");
+		expect(backend.list(f.directory)).toMatchObject([
+			{
+				messageCount: 3,
+				firstMessage: "first user",
+				allMessagesText: "intro first user other branch",
+			},
+		]);
+	});
+
+	it.each(["list", "listAll"])("reports host sessions newest first during %s progress", async (method) => {
+		const f = fixture();
+		const [info] = f.backend.list(f.directory);
+		vi.spyOn(f.backend, "list").mockReturnValue([
+			{ ...info, id: "older", modified: new Date(1) },
+			{ ...info, id: "newer", modified: new Date(2) },
+		]);
+		const snapshots: string[][] = [];
+		const progress: SessionListProgress = (_loaded, _total, sessions) => {
+			if (sessions) snapshots.push(sessions.map((session) => session.id));
+		};
+		if (method === "list") await SessionManager.list(f.root, f.directory, progress, undefined, f.backend);
+		else await SessionManager.listAll(f.directory, progress, undefined, f.backend);
+		expect(snapshots).toEqual([["newer", "older"]]);
 	});
 
 	it("integrated session trace cannot bypass host persistence", async () => {

@@ -456,12 +456,12 @@ New fork-only files are not changes to pi-owned files.
 - **Files** (line counts from `next` at `71298115`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/sdk.ts` (20 added + 2 deleted = 22): Pass host input and storage into the session without creating its session directory.
-  - `packages/coding-agent/src/core/session-manager.ts` (197 added + 41 deleted = 238): Route persistent operations and entry IDs through the optional backend.
+  - `packages/coding-agent/src/core/session-manager.ts` (202 added + 41 deleted = 243): Route persistent operations and entry IDs through the optional backend.
   - `packages/coding-agent/src/index.ts` (3 added + 0 deleted = 3): The input hook exports controller types; the storage hook exports backend and rotation result types.
-  - `packages/coding-agent/test/fixtures/host-storage-backend.ts` (353 added + 0 deleted = 353): New fork-only test fixture. Supply file-backed and virtual storage hosts.
+  - `packages/coding-agent/test/fixtures/host-storage-backend.ts` (358 added + 0 deleted = 358): New fork-only test fixture. Supply file-backed and virtual storage hosts.
   - `packages/coding-agent/test/sdk-host-hooks.test.ts` (94 added + 0 deleted = 94): Check SDK hook routing, directory creation and side-effect-free refusal of replacement.
   - `packages/coding-agent/test/session-manager/header-fields.test.ts` (26 added + 0 deleted = 26): Check host header fields and bytes after open and reopen.
-  - `packages/coding-agent/test/session-manager/storage-backend.test.ts` (510 added + 0 deleted = 510): Exercise ordered state, refusals, crash recovery, ID allocation and the integrated storage trace.
+  - `packages/coding-agent/test/session-manager/storage-backend.test.ts` (560 added + 0 deleted = 560): Exercise ordered state, refusals, crash recovery, ID allocation and the integrated storage trace.
 - **Reason:** Let a host persist sessions and own crash recovery without copying pi's session manager.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi offers an equivalent per-session storage backend and safe runtime replacement.
