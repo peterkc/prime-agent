@@ -234,6 +234,47 @@ describe("codemode", () => {
 		expect(session.sessionManager.getEntries().filter((entry) => entry.type === "message")).toEqual([]);
 	});
 
+	it("records Python tool calls and their hook IDs when the cell ends with an error", async () => {
+		const seen: string[] = [];
+		const { session } = await makeSession((pi) => {
+			pi.registerTool(stub("echo", async (_id, args) => reply(args.value)));
+			pi.registerTool(
+				stub("fail", async () => {
+					throw new Error("tool exploded");
+				}),
+			);
+			pi.on("tool_call", (event) => {
+				seen.push(event.toolCallId);
+			});
+		});
+		session.setActiveToolsByName(["ipython", "echo", "fail"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const result = await ipython.execute("cell", {
+			code: `await rlm.tools.call("echo", {"value": "x" * 250})\nawait rlm.tools.call("fail", {"value": "oops"})`,
+		});
+		expect(result.isError, text(result)).toBe(true);
+		expect.soft(seen).toEqual(["cell/1", "cell/2"]);
+		expect(result.details).toMatchObject({
+			calls: [
+				{
+					id: "cell/1",
+					name: "echo",
+					args: `{"value":"${"x".repeat(187)}...`,
+					status: "ok",
+					durationMs: expect.any(Number),
+				},
+				{
+					id: "cell/2",
+					name: "fail",
+					args: '{"value":"oops"}',
+					status: "error",
+					durationMs: expect.any(Number),
+					error: "tool exploded",
+				},
+			],
+		});
+	});
+
 	it("Python calls native tools through validation and hooks and discovers the current callable set", async () => {
 		const executed: string[] = [];
 		const settings = SettingsManager.inMemory({ codemodeExcludeTools: ["excluded"] });
@@ -729,7 +770,10 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		).rejects.toThrow("codemode needs an agent session");
 	});
 
-	it("TM-19 records partial script output and completed/cancelled calls through the production session loop", async () => {
+	it.each([
+		["codemode", 'text(await tools.echo({value:"one"})); await tools.pending({value:"two"});'],
+		["ipython", 'print(await rlm.tools.echo(value="one"))\nawait rlm.tools.pending(value="two")'],
+	])("TM-19 %s records completed and cancelled calls on abort", async (name, code) => {
 		const started = deferred<void>();
 		const before = deferred<string>();
 		const after = deferred<string>();
@@ -749,11 +793,14 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 				}),
 			);
 		});
-		const code = 'text(await tools.echo({value:"one"})); await tools.pending({value:"two"});';
+		const ends: unknown[] = [];
+		const unsubscribe = session.agent.subscribe((event) => {
+			if (event.type === "tool_execution_end") ends.push(event.result);
+		});
 		const message = {
 			...assistantMsg(""),
 			stopReason: "toolUse" as const,
-			content: [{ type: "toolCall" as const, id: "outer", name: "codemode", arguments: { code } }],
+			content: [{ type: "toolCall" as const, id: "outer", name, arguments: { code } }],
 		};
 		session.agent.streamFn = () => {
 			const stream = createAssistantMessageEventStream();
@@ -776,15 +823,18 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 			if (result.role !== "toolResult") throw new Error("expected tool result");
 			expect(result.isError).toBe(true);
 			expect(text(result)).toContain("done");
-			expect(text(result)).toContain("Script aborted:");
+			if (name === "codemode") expect(text(result)).toContain("Script aborted:");
 			expect(result.details).toMatchObject({
 				calls: [
 					{ id: "outer/1", status: "ok" },
 					{ id: "outer/2", status: "cancelled" },
 				],
 			});
-			expect(createToolDefinitionFromAgentTool(sessionTool(session)).abortResultGraceMs).toBe(5000);
+			expect(ends).toMatchObject([{ details: result.details }]);
+			const tool = session.agent.state.tools.find((tool) => tool.name === name)!;
+			expect(createToolDefinitionFromAgentTool(tool).abortResultGraceMs).toBe(5000);
 		} finally {
+			unsubscribe();
 			never.resolve(reply("late"));
 			await session.abort();
 			await running;

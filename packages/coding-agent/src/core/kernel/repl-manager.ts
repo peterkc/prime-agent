@@ -19,6 +19,7 @@ import { StringDecoder } from "node:string_decoder";
 import { v4 as uuid } from "uuid";
 import { spawnHidden } from "../../utils/child-process.js";
 import { reapKernelOrphanProcesses, recordOrphanProcessState } from "../orphan-process-journal.js";
+import type { CodemodeNestedCall } from "../tools/codemode.js";
 import { ensureKernelPython } from "./bootstrap.js";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
@@ -125,6 +126,7 @@ interface ActiveExecution {
 	maxChars: number;
 	opts: ExecuteOptions;
 	toolCalls: AbortController;
+	calls: CodemodeNestedCall[];
 	terminate?: true;
 	stdout: string;
 	stderr: string;
@@ -1092,6 +1094,7 @@ export class ReplKernelManager {
 			maxChars,
 			opts,
 			toolCalls: new AbortController(),
+			calls: [],
 			stdout: "",
 			stderr: "",
 			stdoutTruncated: false,
@@ -1228,6 +1231,7 @@ export class ReplKernelManager {
 			}
 
 			execution.resolve({
+				calls: execution.calls.map((call) => ({ ...call })),
 				stdout,
 				stderr,
 				result,
@@ -1410,6 +1414,8 @@ export class ReplKernelManager {
 		const cell =
 			active && active.requestId === cellId && !active.opts.internal && !this.teardownInFlight
 				? {
+						toolCallId: active.opts.toolCallId ?? active.requestId,
+						calls: active.calls,
 						signal: active.toolCalls.signal,
 						terminate: () => {
 							if (!active.toolCalls.signal.aborted) active.terminate = true;

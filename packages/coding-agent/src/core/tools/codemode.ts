@@ -92,7 +92,7 @@ function readStore(entries: readonly unknown[]): Record<string, unknown> {
 	return Object.fromEntries(values);
 }
 
-function cut(text: string, length: number): string {
+export function cut(text: string, length: number): string {
 	return text.length > length ? `${text.slice(0, length - 3)}...` : text;
 }
 
@@ -103,7 +103,7 @@ export function resultText(result: AgentToolResult<unknown>): string {
 		.join("\n");
 }
 
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 

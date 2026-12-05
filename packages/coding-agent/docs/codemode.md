@@ -35,6 +35,7 @@ Python cells can list and call active native tools: `await rlm.tools.list()`
 returns names, descriptions and parameter schemas; `await rlm.tools.call(name, args)`
 returns text or raises `RuntimeError` on host failure. Non-JSON arguments raise
 `TypeError`; non-finite numbers and oversized arguments raise `ValueError`.
+The `ipython` result lists the cell’s nested tool calls in `details.calls`, even if the cell fails or stops.
 Non-text content is dropped, so an image-only result becomes `""`.
 Use `await rlm.tools.echo(value="hi")` or `await rlm.tools["my-tool"](value="hi")`
 for keyword arguments. Use item access or `.call()` for names `list`, `call`, or

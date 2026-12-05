@@ -1,0 +1,1 @@
+- Added nested tool calls to `ipython` result details, including calls from failed or interrupted cells.

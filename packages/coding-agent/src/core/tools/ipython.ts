@@ -21,6 +21,7 @@ import {
 } from "../kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
+import type { CodemodeNestedCall } from "./codemode.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 
 const RLM_BOOTSTRAP_HEADER_CODE = `
@@ -293,6 +294,7 @@ function setWorkingMessage(ctx: ExtensionContext | undefined, message?: string):
 export type IpythonToolInput = Static<typeof ipythonSchema>;
 
 export interface IpythonToolDetails {
+	calls?: CodemodeNestedCall[];
 	durationMs?: number;
 	status?: "ok" | "error" | "aborted" | "starting";
 	errorEname?: string;
@@ -645,6 +647,7 @@ async function executeWithBusyKernelChoice(
 		try {
 			return {
 				result: await m.execute(code, {
+					toolCallId,
 					signal,
 					onStream,
 					onLateSentAgentMessage: onLateSentAgentMessage
@@ -701,6 +704,8 @@ export function createIpythonToolDefinition(
 		],
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.
 		executionMode: "sequential",
+		// Give the kernel time to return its interrupted cell, including nested call records.
+		abortResultGraceMs: 5000,
 		parameters: ipythonSchema,
 		execute: async (toolCallId, params, signal, onUpdate, ctx) => {
 			let hasWorkingMessage = false;
@@ -753,6 +758,7 @@ export function createIpythonToolDefinition(
 				return {
 					content,
 					details: {
+						calls: r.calls ?? [],
 						durationMs: r.durationMs,
 						status: r.status,
 						errorEname: r.error?.ename,
