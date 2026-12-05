@@ -263,7 +263,7 @@ describe("monty", () => {
 			expect(text(fromMonty)).toContain(expected);
 		for (const spy of [...spies, execute]) expect(spy).not.toHaveBeenCalled();
 	});
-	it.each(["42", "raise ValueError('feed error')"])(
+	it.each(["42", "raise ValueError('feed error')", "raise TimeoutError('user')", "raise MemoryError('user')"])(
 		"drains a detached checked call before publishing: %s",
 		async (end) => {
 			const started = createDeferred<void>(),
@@ -537,7 +537,7 @@ except Exception as e:
 			montyDefaults[cap] = original;
 		}
 	});
-	it.each(["user abort", "feed limit"])(
+	it.each(["user abort", "feed limit", "writeBytesLimit", "memoryUsageLimit"] as const)(
 		"cancels active and queued checked calls on %s with final records",
 		async (cause) => {
 			const active = createDeferred<void>(),
@@ -573,12 +573,22 @@ except Exception as e:
 			});
 			session.setActiveToolsByName(["monty", "serial", "marker"]);
 			const controller = new AbortController();
-			const oldWall = montyDefaults.wallMs;
-			if (cause === "feed limit") montyDefaults.wallMs = 1500;
+			const oldLimits = { ...montyDefaults };
+			montyDefaults.wallMs = 1500;
+			const mountCap = cause === "writeBytesLimit" || cause === "memoryUsageLimit";
+			if (mountCap) montyDefaults[cause] = cause === "writeBytesLimit" ? 32 : 1024;
+			const mount = join(dir, "mount");
+			mkdirSync(mount);
+			const end = mountCap
+				? "from pathlib import Path; Path('blocked').write_text('X'*8192)"
+				: cause === "feed limit"
+					? "import time; time.sleep(2)"
+					: "await a\nawait call('serial',{'value':'late'})";
 			const run = tool(session).execute(
 				"batch",
 				{
-					code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${cause === "feed limit" ? "import time; time.sleep(2)" : "await a\nawait call('serial',{'value':'late'})"}`,
+					code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${end}`,
+					mount,
 				},
 				controller.signal,
 			);
@@ -590,6 +600,14 @@ except Exception as e:
 				expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
 				await aborted.promise;
 				if (cause === "feed limit") expect(text(result)).toContain("sleep limit exceeded");
+				if (mountCap) {
+					expect(text(result)).toContain(
+						cause === "writeBytesLimit"
+							? "disk write limit of 32 bytes exceeded"
+							: "mount memory usage limit of 1 KB exceeded",
+					);
+					expect(readdirSync(mount)).toEqual([]);
+				}
 				expect(result.isError).toBe(true);
 				expect(effects).toEqual(["first"]);
 				expect(result.details.calls.slice(0, 2)).toMatchObject([
@@ -602,7 +620,7 @@ except Exception as e:
 				expect(result.details).toEqual(snapshot);
 				expect(effects).toEqual(["first"]);
 			} finally {
-				montyDefaults.wallMs = oldWall;
+				Object.assign(montyDefaults, oldLimits);
 				controller.abort();
 				release.resolve();
 			}
@@ -634,7 +652,7 @@ except Exception as e:
 	});
 	it("bounds sleep by the wall budget and releases a sleeping checkout on abort", async () => {
 		const started = createDeferred<void>();
-		const runtime = new MontyRuntime({ ...montyDefaults, wallMs: 500, checkoutTimeout: 0.05 });
+		const runtime = new MontyRuntime({ ...montyDefaults, wallMs: 6000, checkoutTimeout: 1 });
 		runtimes.push(runtime);
 		const host = {
 			runtime,
@@ -645,11 +663,11 @@ except Exception as e:
 			mask: (result: AgentToolResult<unknown>) => result,
 		};
 		const run = (code: string, signal?: AbortSignal) => runtime.run(dir, host, "sleep", code, undefined, signal);
-		const over = await run("import time; time.sleep(1)");
+		const over = await run("import time; time.sleep(7)");
 		expect(over.isError).toBe(true);
 		expect(text(over)).toContain("sleep limit exceeded");
 		const controller = new AbortController();
-		const sleeping = run("import time; await call('started'); time.sleep(0.4)", controller.signal);
+		const sleeping = run("import time; await call('started'); time.sleep(3)", controller.signal);
 		await started.promise;
 		controller.abort();
 		expect((await sleeping).isError).toBe(true);
@@ -665,12 +683,14 @@ except Exception as e:
 			return 42;
 		});
 		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(loadMonty().Monty.prototype, "close").mockRejectedValueOnce(new Error("fixture pool close failed"));
 		const m = harness({ abortResultGraceMs: 20 });
 		const run = m.execute("cleanup", { code: "42" });
 		try {
 			await started.promise;
 			await runtimes[0].dispose();
 			expect(text(await run)).toContain("disposed");
+			expect(log).toHaveBeenCalledWith("Monty pool cleanup failed:", "fixture pool close failed");
 			expect(log).toHaveBeenCalledWith("Monty pool cleanup failed:", "unfinished Monty cleanup");
 		} finally {
 			finish.resolve();

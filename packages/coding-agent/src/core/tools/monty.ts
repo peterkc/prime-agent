@@ -173,7 +173,10 @@ export class MontyRuntime {
 
 	async dispose(): Promise<void> {
 		this.closing.abort(new Error("Monty session disposed"));
-		const cleanup = Promise.all([this.pool?.then((pool) => pool.close()), Promise.allSettled(this.work)]);
+		const closePool = this.pool
+			?.then((pool) => pool.close())
+			.catch((error) => console.error("Monty pool cleanup failed:", errorMessage(error)));
+		const cleanup = Promise.all([closePool, Promise.allSettled(this.work)]);
 		let timeout: NodeJS.Timeout | undefined;
 		try {
 			await Promise.race([
@@ -300,8 +303,11 @@ export class MontyRuntime {
 					if (error instanceof MontyRuntimeError) {
 						const { typeName, message } = error.exception;
 						if (
-							typeName === "TimeoutError" ||
-							typeName === "MemoryError" ||
+							(typeName === "TimeoutError" &&
+								(message.startsWith("time limit exceeded:") || message.startsWith("sleep limit exceeded:"))) ||
+							(typeName === "MemoryError" &&
+								(message.startsWith("memory limit exceeded:") ||
+									message.startsWith("mount memory usage limit of "))) ||
 							(typeName === "OSError" && message.startsWith("disk write limit of "))
 						)
 							stop.abort(error);
