@@ -1,4 +1,5 @@
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import type { CodemodeNestedCall } from "../tools/codemode.js";
 import type { KernelBootstrapProgressHandler, KernelPythonSkill } from "./bootstrap.js";
 import type { RestoreResult, SnapshotResult } from "./state-snapshot.js";
 
@@ -30,7 +31,12 @@ export class KernelBusyAfterInterruptError extends Error {
  */
 export type HostRequestHandler = (
 	payload: Record<string, unknown>,
-	cell?: { readonly signal: AbortSignal; readonly terminate: () => void },
+	cell?: {
+		readonly toolCallId: string;
+		readonly calls: CodemodeNestedCall[];
+		readonly signal: AbortSignal;
+		readonly terminate: () => void;
+	},
 ) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */
@@ -74,6 +80,7 @@ export interface KernelStartOptions {
 }
 
 export interface ExecuteOptions {
+	toolCallId?: string;
 	/** Aborting interrupts the kernel out-of-band. */
 	signal?: AbortSignal;
 	onStream?: (chunk: string, name: "stdout" | "stderr") => void;
@@ -137,6 +144,7 @@ export interface KernelSentAgentMessage {
 }
 
 export interface ExecuteResult {
+	calls?: CodemodeNestedCall[];
 	stdout: string;
 	stderr: string;
 	/** Text of the cell's trailing expression value, if the cell produced one. */
