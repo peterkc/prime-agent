@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { type FileEntry, type SessionHeader, SessionManager } from "../../src/core/session-manager.ts";
 import { FileStorageBackend, ROTATION_THRESHOLD, virtualStorage } from "../fixtures/host-storage-backend.ts";
 import { assistantMsg, userMsg } from "../utilities.ts";
@@ -370,6 +370,85 @@ SessionManager.open(process.argv[1], undefined, undefined, backend).appendCustom
 		const entry = manager.getEntries()[0];
 		expect(entry.id.startsWith(`host-${basename(path)}-`)).toBe(true);
 		expect(backend.read(path)?.[1]).toEqual(entry);
+	});
+
+	it("resumes the newest record even when the host lists the older one first", () => {
+		const f = fixture();
+		const { backend } = virtualStorage();
+		for (const [year, id] of [
+			[2020, "older"],
+			[2021, "newer"],
+		] as const) {
+			backend.rewrite(
+				join(f.directory, `${id}.jsonl`),
+				[{ ...f.manager.getHeader()!, id, timestamp: new Date(Date.UTC(year, 0)).toISOString() }],
+				"create",
+			);
+		}
+		expect(SessionManager.continueRecent(f.root, f.directory, backend).getSessionId()).toBe("newer");
+	});
+
+	it.each(["append", "branch label", "v1 migration"])("refuses a repeated host ID during %s", (operation) => {
+		const f = fixture();
+		const id = f.assistant;
+		f.manager.appendLabelChange(id, "pinned");
+		const before = readFileSync(f.path);
+		f.backend.createEntryId = () => id;
+		const legacy = join(f.directory, "legacy.jsonl");
+		if (operation === "v1 migration") {
+			writeEntries(legacy, [{ ...f.manager.getHeader()!, version: 1 }, ...f.manager.getEntries()]);
+		}
+		const legacyBefore = existsSync(legacy) ? readFileSync(legacy) : undefined;
+		const paths = readdirSync(f.directory);
+		expect(() => {
+			if (operation === "append") f.manager.appendCustomEntry("duplicate");
+			else if (operation === "branch label") f.manager.createBranchedSession(id);
+			else f.manager.setSessionFile(legacy);
+		}).toThrow(`Duplicate session entry ID: ${id}`);
+		expect(f.manager.getSessionFile()).toBe(f.path);
+		expect(readdirSync(f.directory)).toEqual(paths);
+		expect(readFileSync(f.path)).toEqual(before);
+		if (legacyBefore) expect(readFileSync(legacy)).toEqual(legacyBefore);
+	});
+
+	it("uses the process cwd when a host header has no cwd", () => {
+		const f = fixture();
+		const { cwd: _cwd, ...header } = f.manager.getHeader()!;
+		writeFileSync(f.path, `${JSON.stringify(header)}\n`);
+		expect(SessionManager.open(f.path, undefined, undefined, f.backend).getCwd()).toBe(process.cwd());
+	});
+
+	it("reads a missing host record once without creating it", () => {
+		const { backend, files } = virtualStorage();
+		const read = vi.spyOn(backend, "read");
+		SessionManager.open(join(tmpdir(), "missing.jsonl"), undefined, undefined, backend);
+		expect(read).toHaveBeenCalledTimes(1);
+		expect(files.size).toBe(0);
+	});
+
+	it("refuses to flush over a record created after open", () => {
+		const f = fixture();
+		const path = join(f.directory, "shared.jsonl");
+		const manager = SessionManager.open(path, undefined, undefined, f.backend);
+		f.backend.rewrite(path, [f.manager.getHeader()!], "create");
+		const before = readFileSync(path);
+		expect(() => manager.flushStorage()).toThrow("session already exists");
+		expect(readFileSync(path)).toEqual(before);
+	});
+
+	it("refuses to branch over an existing host record", () => {
+		const f = fixture();
+		const other = { ...f.manager.getHeader()!, id: "other" };
+		const rewrite = f.backend.rewrite.bind(f.backend);
+		let destination = "";
+		f.backend.rewrite = (path, entries, mode) => {
+			destination = path;
+			rewrite(path, [other], "create");
+			rewrite(path, entries, mode);
+		};
+		expect(() => f.manager.createBranchedSession(f.assistant)).toThrow("session already exists");
+		expect(f.backend.read(destination)).toEqual([other]);
+		expect(f.manager.getSessionFile()).toBe(f.path);
 	});
 
 	it("integrated session trace cannot bypass host persistence", async () => {

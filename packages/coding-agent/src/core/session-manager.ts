@@ -62,13 +62,21 @@ export type SessionRotationResult =
 
 /** Host-owned persistence. The host owns writer admission, atomicity, and recovery. */
 export interface SessionStorageBackend {
+	/** Prepare the directory for active sessions; reject paths the host does not admit. */
 	prepareDirectory(path: string): void;
+	/** Return detached entries, undefined only for a missing record, or [] only for an empty one; throw for unreadable or non-session data. */
 	read(path: string): FileEntry[] | undefined;
+	/** Append one entry before returning; on failure preserve earlier history and throw. */
 	append(path: string, entry: SessionEntry): void;
+	/** Write the whole snapshot atomically; "create" must fail if the record exists. */
 	rewrite(path: string, entries: readonly FileEntry[], mode: "create" | "replace"): void;
+	/** Return active sessions with absolute cwd paths in any order; pi sorts by modification time. */
 	list(directory: string): SessionInfo[];
+	/** Return an entry ID unique within the session at path. */
 	createEntryId(path: string): string;
+	/** Move the active session to its archive and return the archive path; throw on failure. */
 	archive(path: string): string;
+	/** Report "rotated" only after the new active session is committed and readable. */
 	rotate(path: string, compactionId: string): SessionRotationResult;
 }
 
@@ -302,7 +310,7 @@ function generateId(byId: { has(id: string): boolean }): string {
 }
 
 /** Migrate v1 → v2: add id/parentId tree structure. Mutates in place. */
-function migrateV1ToV2(entries: FileEntry[], createEntryId?: () => string): void {
+function migrateV1ToV2(entries: FileEntry[], createEntryId?: (ids: Set<string>) => string): void {
 	const ids = new Set<string>();
 	let prevId: string | null = null;
 
@@ -312,7 +320,8 @@ function migrateV1ToV2(entries: FileEntry[], createEntryId?: () => string): void
 			continue;
 		}
 
-		entry.id = createEntryId ? createEntryId() : generateId(ids);
+		entry.id = createEntryId ? createEntryId(ids) : generateId(ids);
+		if (createEntryId) ids.add(entry.id);
 		entry.parentId = prevId;
 		prevId = entry.id;
 
@@ -352,7 +361,7 @@ function migrateV2ToV3(entries: FileEntry[]): void {
  * Run all necessary migrations to bring entries to current version.
  * Mutates entries in place. Returns true if any migration was applied.
  */
-function migrateToCurrentVersion(entries: FileEntry[], createEntryId?: () => string): boolean {
+function migrateToCurrentVersion(entries: FileEntry[], createEntryId?: (ids: Set<string>) => string): boolean {
 	const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 	const version = header?.version ?? 1;
 
@@ -1034,7 +1043,7 @@ export class SessionManager {
 		sessionFile: string | undefined,
 		persist: boolean,
 		newSessionOptions?: NewSessionOptions,
-		preloadedFileEntries?: FileEntry[],
+		preloadedFileEntries?: FileEntry[] | null,
 		storage?: SessionStorageBackend,
 	) {
 		this.storage = persist ? (storage ?? newSessionOptions?.storage) : undefined;
@@ -1061,13 +1070,12 @@ export class SessionManager {
 		this._setSessionFile(sessionFile);
 	}
 
-	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[] | null): void {
 		if (this.storage) {
 			const path = resolvePath(sessionFile);
-			const entries = preloadedFileEntries ?? this.storage.read(path);
-			this.sessionFile = path;
+			const entries = preloadedFileEntries === undefined ? this.storage.read(path) : preloadedFileEntries;
 			if (entries?.length) {
-				this._loadEntries(entries);
+				this._loadEntries(entries, undefined, path);
 				this.flushed = true;
 			} else {
 				this.newSession();
@@ -1134,14 +1142,19 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
-	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions, path = this.sessionFile): void {
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
+			const migrated = migrateToCurrentVersion(
+				entries,
+				this.storage ? (ids) => this._createEntryId(path, ids) : undefined,
+			);
+			this.sessionFile = path;
 			this.fileEntries = entries;
 			this.sessionId = header.id;
 
-			if (migrateToCurrentVersion(this.fileEntries, this.storage ? () => this._createEntryId() : undefined)) {
+			if (migrated) {
 				this._rewriteFile();
 			}
 		} else {
@@ -1173,10 +1186,10 @@ export class SessionManager {
 		}
 	}
 
-	private _rewriteFile(): void {
+	private _rewriteFile(mode: "create" | "replace" = "replace"): void {
 		if (!this.persist || !this.sessionFile) return;
 		if (this.storage) {
-			this.storage.rewrite(this.sessionFile, this.fileEntries, "replace");
+			this.storage.rewrite(this.sessionFile, this.fileEntries, mode);
 			return;
 		}
 		const fd = openSync(this.sessionFile, "w");
@@ -1219,10 +1232,8 @@ export class SessionManager {
 	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
-	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
+	private _hasConversation(entries = this.fileEntries): boolean {
+		return entries.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"));
 	}
 
 	_persist(entry: SessionEntry): void {
@@ -1256,7 +1267,7 @@ export class SessionManager {
 
 	/** Force a durable snapshot, including setup-only state. */
 	flushStorage(): void {
-		this._rewriteFile();
+		this._rewriteFile(this.flushed ? "replace" : "create");
 		if (this.persist && this.sessionFile) this.flushed = true;
 	}
 
@@ -1281,8 +1292,11 @@ export class SessionManager {
 		return result;
 	}
 
-	private _createEntryId(): string {
-		return this.storage && this.sessionFile ? this.storage.createEntryId(this.sessionFile) : generateId(this.byId);
+	private _createEntryId(path = this.sessionFile, byId: { has(id: string): boolean } = this.byId): string {
+		if (!this.storage || !path) return generateId(byId);
+		const id = this.storage.createEntryId(path);
+		if (byId.has(id)) throw new Error(`Duplicate session entry ID: ${id}`);
+		return id;
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
@@ -1805,7 +1819,7 @@ export class SessionManager {
 			for (const { targetId, label, timestamp: labelTimestamp } of labelsToWrite) {
 				const labelEntry: LabelEntry = {
 					type: "label",
-					id: this.storage ? this.storage.createEntryId(newSessionFile) : generateId(new Set(pathEntryIds)),
+					id: this._createEntryId(newSessionFile, pathEntryIds),
 					parentId,
 					timestamp: labelTimestamp,
 					targetId,
@@ -1816,19 +1830,18 @@ export class SessionManager {
 				parentId = labelEntry.id;
 			}
 
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			const entries = [header, ...pathWithoutLabels, ...labelEntries];
+			const writeNow = this._hasConversation(entries);
+			if (writeNow) this.storage?.rewrite(newSessionFile, entries, "create");
+			this.fileEntries = entries;
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
 			this._buildIndex();
 
 			// Use the same rule as _persist(): write now if the branched path already
 			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
+			if (writeNow && !this.storage) this._rewriteFile();
+			this.flushed = writeNow;
 
 			return newSessionFile;
 		}
@@ -1884,9 +1897,10 @@ export class SessionManager {
 		if (storage) {
 			const entries = storage.read(resolvedPath);
 			const header = entries?.[0];
-			const cwd = cwdOverride ?? (header?.type === "session" ? header.cwd : process.cwd());
+			const cwd =
+				cwdOverride ?? (header?.type === "session" ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
 			const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
-			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries, storage);
+			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries ?? null, storage);
 		}
 		let header: SessionHeader | null = null;
 		let preloadedFileEntries: FileEntry[] | undefined;
@@ -1916,7 +1930,7 @@ export class SessionManager {
 	static continueRecent(cwd: string, sessionDir?: string, storage?: SessionStorageBackend): SessionManager {
 		if (storage) {
 			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
-			const recent = storage.list(dir).find((info) => pathsEqual(info.cwd, resolvePath(cwd)));
+			const recent = sortSessionInfos(storage.list(dir)).find((info) => pathsEqual(info.cwd, resolvePath(cwd)));
 			return new SessionManager(cwd, dir, recent?.path, true, undefined, undefined, storage);
 		}
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);

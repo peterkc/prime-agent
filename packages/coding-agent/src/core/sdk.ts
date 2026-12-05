@@ -104,8 +104,9 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: SessionManager.create(cwd) */
 	sessionManager?: SessionManager;
+	/** Only createAgentSession takes this controller, not createAgentSessionFromServices. */
 	inputController?: SessionInputController;
-	/** When passing an existing session manager, use its backend. */
+	/** Only createAgentSession takes this backend; it refuses a session manager with a different backend. */
 	storage?: SessionStorageBackend;
 
 	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
