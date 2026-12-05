@@ -139,9 +139,9 @@ print((await background)["owns"], (await host_request("test.owner"))["owns"])
 		expect(later.stdout.trim()).toBe("False True");
 	});
 
-	it.each(["cell finished", "shutdown"])("aborts a cell-owned host call when %s", async (end) => {
+	it.each(["cell finished", "interrupt", "shutdown"])("aborts a cell-owned host call when %s", async (end) => {
 		const started = createDeferred<void>();
-		let didAbort = false;
+		let reason: unknown;
 		const settle = createDeferred<void>();
 		manager = new ReplKernelManager({
 			python: python(),
@@ -152,7 +152,7 @@ print((await background)["owns"], (await host_request("test.owner"))["owns"])
 					cell.signal.addEventListener(
 						"abort",
 						() => {
-							didAbort = true;
+							reason = cell.signal.reason;
 							settle.resolve();
 						},
 						{ once: true },
@@ -177,22 +177,29 @@ pending = asyncio.create_task(host_request("test.block"))
 await host_request("test.finish")
 `);
 				expect(finished.status).toBe("ok");
-				expect(didAbort).toBe(true);
+				expect(reason).toMatchObject({ name: "AbortError", message: "Kernel cell ended" });
 				const result = await manager.execute('print((await pending)["aborted"])');
 				expect(result.stdout.trim()).toBe("True");
+			} else if (end === "interrupt") {
+				const controller = new AbortController();
+				const execution = manager.execute(call, { signal: controller.signal });
+				await started.promise;
+				controller.abort();
+				await execution;
+				expect(reason).toMatchObject({ name: "AbortError", message: "Kernel cell interrupted" });
 			} else {
 				const execution = manager.execute(call);
 				const rejection = execution.catch(() => undefined);
 				await started.promise;
 				const shutdown = manager.shutdown({ drainHostRequests: true });
-				const abortedBeforeDrain = didAbort;
+				const abortedBeforeDrain = reason !== undefined;
 				if (!abortedBeforeDrain) settle.resolve();
 				await shutdown;
 				await rejection;
 				expect(abortedBeforeDrain).toBe(true);
 			}
 			// Check immediately after shutdown/finish; do not accept an abort that didn't reach the tool.
-			expect(didAbort).toBe(true);
+			expect(reason).toMatchObject({ name: "AbortError" });
 		} finally {
 			settle.resolve();
 		}

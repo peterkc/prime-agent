@@ -3,6 +3,7 @@ import { aborted } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { completeSimple } from "@earendil-works/pi-ai";
 import type { HostRequestHandler } from "./kernel/index.js";
+import { KERNEL_CELL_ENDED } from "./kernel/shared.js";
 import type { CustomMessage } from "./messages.js";
 import {
 	ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
@@ -610,7 +611,7 @@ Question: under this rule, must this message NOT be marked "can wait"? Answer YE
 
 Answer with exactly one word: YES or NO.`;
 const CAN_WAIT_TIMEOUT_MS = 5000;
-type CanWaitReason = "no" | "yes" | "other" | "timeout" | "error" | "no-model" | "no-auth" | "aborted";
+type CanWaitReason = "no" | "yes" | "other" | "timeout" | "error" | "no-model" | "no-auth" | "aborted" | "cell-ended";
 
 export async function checkAgentMessageCanWait(
 	registry: ModelRegistry,
@@ -622,7 +623,7 @@ export async function checkAgentMessageCanWait(
 	const signal = cellSignal ? AbortSignal.any([cellSignal, deadline.signal]) : deadline.signal;
 	const timer = setTimeout(() => deadline.abort(), CAN_WAIT_TIMEOUT_MS);
 	function interruption(): CanWaitReason | undefined {
-		if (cellSignal?.aborted) return "aborted";
+		if (cellSignal?.aborted) return cellSignal.reason === KERNEL_CELL_ENDED ? "cell-ended" : "aborted";
 		if (deadline.signal.aborted || performance.now() - started >= CAN_WAIT_TIMEOUT_MS) return "timeout";
 		return undefined;
 	}
@@ -676,6 +677,7 @@ export async function checkAgentMessageCanWait(
 export function createAgentMessageHostHandlers(
 	controller: Pick<AgentSessionMessageController, "sendAgentMessage" | "awaitPendingChildPublication"> & {
 		family(): Promise<AgentFamilyMember[]>;
+		/** Without a check, applicable marks are dropped. */
 		checkCanWait?(message: string, signal?: AbortSignal): Promise<boolean>;
 	},
 ): Record<string, HostRequestHandler> {
@@ -687,14 +689,18 @@ export function createAgentMessageHostHandlers(
 			);
 		},
 		"agent_message.send": async (payload, cell) => {
-			const message = payload.message;
-			if (typeof message !== "string") {
+			if (typeof payload.message !== "string") {
 				throw new Error("agent_message.send message must be a string");
 			}
+			const message = normalizeAgentSessionMessage(payload.message);
 			const scheduling = parseAgentMessageScheduling({ canWait: payload.can_wait, replyTo: payload.reply_to });
 			const checkedScheduling = async (applies: boolean) => {
-				if (applies && !(await controller.checkCanWait?.(message, cell?.signal))) return {};
-				return scheduling;
+				if (!applies) return scheduling;
+				const keep = await controller.checkCanWait?.(message, cell?.signal);
+				if (cell?.signal.aborted && cell.signal.reason !== KERNEL_CELL_ENDED) {
+					throw new Error("agent_message.send was stopped before sending; nothing was sent");
+				}
+				return keep && !cell?.signal.aborted ? scheduling : {};
 			};
 			let target: string;
 			if (typeof payload.target === "string") {
@@ -733,6 +739,8 @@ export function createAgentMessageHostHandlers(
 				if (typeof payload.receiver_name !== "string" || !payload.receiver_name.trim()) {
 					throw new Error("agent_message.send receiver_name is required when receiver_role is omitted");
 				}
+				// Name-only targets are checked even if they later resolve to a parent or child.
+				// The transport resolves these names and checks capacity after the model check.
 				return (await controller.sendAgentMessage({
 					target: payload.receiver_name.trim(),
 					message,

@@ -20,7 +20,7 @@ import {
 } from "../src/core/agent-messages.js";
 
 import { AuthStorage } from "../src/core/auth-storage.js";
-import { createDeferred } from "../src/core/kernel/shared.js";
+import { createDeferred, KERNEL_CELL_ENDED, KERNEL_CELL_INTERRUPTED } from "../src/core/kernel/shared.js";
 import { ModelRegistry, type ResolvedRequestAuth } from "../src/core/model-registry.js";
 
 const root = { id: "root", depth: 0, status: "running" as const, sessionPath: "/root" };
@@ -199,8 +199,8 @@ describe("agent session bus", () => {
 	});
 
 	describe("sender can_wait check", () => {
-		const message = "  private status  ";
-		const marked = { message, can_wait: true, receiver_role: "sibling", receiver_name: "sibling" };
+		const message = "private status";
+		const marked = { message: `  ${message}  `, can_wait: true, receiver_role: "sibling", receiver_name: "sibling" };
 		const family = async () => [
 			{ relationship: "sibling" as const, entry: sibling },
 			{ relationship: "sibling" as const, entry: { ...sibling, id: "peer" } },
@@ -295,6 +295,7 @@ describe("agent session bus", () => {
 			]);
 			expect(readRequest.mock.calls).toEqual([["Bearer test-key"]]);
 			expect(body).toMatchObject({ model: "gpt-6.2-sol", reasoning_effort: "low" });
+			expect(body.messages[1]?.content).toBe(`<message>\n${message}\n</message>`);
 			expectLog(reason);
 		});
 		it("does not pass message, prompt or reply text to its logger", async () => {
@@ -329,28 +330,58 @@ describe("agent session bus", () => {
 			expect(readRequest).not.toHaveBeenCalled();
 			expectLog(reason);
 		});
-		it.each(["auth deadline", "model deadline", "cell abort"])(
+		it.each([
+			["empty", ""],
+			["whitespace", " \n"],
+			["over limit", "x".repeat(16_385)],
+		])("rejects %s text before checking or sending", async (_label, text) => {
+			const find = vi.spyOn(registry, "find").mockReturnValue(undefined);
+			await expect(send({ ...marked, message: text })).rejects.toThrow(
+				/Agent session message (cannot be empty|is too long)/,
+			);
+			expect(find).not.toHaveBeenCalled();
+			expect(forward).not.toHaveBeenCalled();
+		});
+		it.each(["auth deadline", "model deadline"])(
 			"forwards without a mark on %s, ignoring a late answer",
 			async (mode) => {
 				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-				const cell = new AbortController();
 				const auth = createDeferred<ResolvedRequestAuth>();
 				if (mode === "auth deadline") vi.spyOn(registry, "getApiKeyAndHeaders").mockReturnValue(auth.promise);
-				const sending = send(marked, { toolCallId: "cell", calls: [], signal: cell.signal, terminate: vi.fn() });
+				const sending = send(marked);
 				const res = mode === "auth deadline" ? undefined : (await request.promise).res;
 				await vi.advanceTimersByTimeAsync(4999);
 				expect(forward).not.toHaveBeenCalled();
-				if (mode === "cell abort") cell.abort();
-				else await vi.advanceTimersByTimeAsync(1);
+				await vi.advanceTimersByTimeAsync(1);
 				await sending;
 				auth.resolve({ ok: true, apiKey: "test-key" });
 				if (res) answer(res, "NO");
 				await vi.advanceTimersByTimeAsync(0);
 				expect(forward.mock.calls).toEqual([[{ target: "sibling", receiverRole: "sibling", message }]]);
 				expect(readRequest).toHaveBeenCalledTimes(mode === "auth deadline" ? 0 : 1);
-				expectLog(mode === "cell abort" ? "aborted" : "timeout");
+				expectLog("timeout");
 			},
 		);
+		it.each([
+			["interrupt", KERNEL_CELL_INTERRUPTED],
+			["unknown abort", undefined],
+			["cell-ended", KERNEL_CELL_ENDED],
+		] as const)("handles %s during a check", async (mode, cause) => {
+			const cell = new AbortController();
+			const sending = send(marked, { toolCallId: "cell", calls: [], signal: cell.signal, terminate: vi.fn() });
+			const { res } = await request.promise;
+			cell.abort(cause);
+			if (mode === "cell-ended") {
+				await sending;
+				expect(forward.mock.calls).toEqual([[{ target: "sibling", receiverRole: "sibling", message }]]);
+				expectLog("cell-ended");
+			} else {
+				await expect(sending).rejects.toThrow("agent_message.send was stopped before sending; nothing was sent");
+				expect(forward).not.toHaveBeenCalled();
+				expectLog("aborted");
+			}
+			answer(res, "NO");
+		});
 		it("applies one dropped verdict to the entire broadcast", async () => {
 			const sending = send({ target: "all", message, can_wait: true });
 			const { res } = await request.promise;

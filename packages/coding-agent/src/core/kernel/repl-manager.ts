@@ -39,6 +39,8 @@ import {
 	KERNEL_ABORT_GRACE_MS,
 	KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
 	KERNEL_BUSY_REUSE_WAIT_MS,
+	KERNEL_CELL_ENDED,
+	KERNEL_CELL_INTERRUPTED,
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
 	type KernelAttachment,
 	KernelBusyAfterInterruptError,
@@ -1128,7 +1130,7 @@ export class ReplKernelManager {
 			this.resolveExecution(execution, { clearActive: false });
 		};
 		const onAbort = () => {
-			execution.toolCalls.abort();
+			execution.toolCalls.abort(KERNEL_CELL_INTERRUPTED);
 			void this.interrupt().catch(() => undefined);
 			clearAbortTimer();
 			abortTimer = globalThis.setTimeout(forceAbort, KERNEL_ABORT_GRACE_MS);
@@ -1201,7 +1203,7 @@ export class ReplKernelManager {
 	}
 
 	private resolveExecution(execution: ActiveExecution, options: { clearActive: boolean }): void {
-		execution.toolCalls.abort();
+		execution.toolCalls.abort(KERNEL_CELL_ENDED);
 		const didClearActive = options.clearActive && this.activeExecution === execution;
 		if (options.clearActive && this.activeExecution === execution) {
 			this.activeExecution = undefined;
