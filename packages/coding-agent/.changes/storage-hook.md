@@ -1,0 +1,2 @@
+- Added a host storage backend for session persistence, discovery, archiving, and rotation.
+- Added SDK options for host input and storage. Sessions using host storage refuse runtime replacement.

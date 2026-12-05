@@ -312,6 +312,8 @@ export {
 	SessionManager,
 	type SessionMessageEntry,
 	type SessionProjection,
+	type SessionRotationResult,
+	type SessionStorageBackend,
 	type SessionTreeNode,
 	sessionEntryToContextMessages,
 	type ThinkingLevelChangeEntry,
