@@ -411,6 +411,18 @@ SessionManager.open(process.argv[1], undefined, undefined, backend).appendCustom
 		if (legacyBefore) expect(readFileSync(legacy)).toEqual(legacyBefore);
 	});
 
+	it("keeps the leaf and stored bytes when a branch summary receives a repeated host ID", () => {
+		const f = fixture();
+		const leaf = f.manager.getLeafId();
+		const before = readFileSync(f.path);
+		f.backend.createEntryId = () => f.assistant;
+		expect(() => f.manager.branchWithSummary(f.assistant, "summary")).toThrow(
+			`Duplicate session entry ID: ${f.assistant}`,
+		);
+		expect(f.manager.getLeafId()).toBe(leaf);
+		expect(readFileSync(f.path)).toEqual(before);
+	});
+
 	it("uses the process cwd when a host header has no cwd", () => {
 		const f = fixture();
 		const { cwd: _cwd, ...header } = f.manager.getHeader()!;

@@ -72,7 +72,7 @@ export interface SessionStorageBackend {
 	rewrite(path: string, entries: readonly FileEntry[], mode: "create" | "replace"): void;
 	/** Return active sessions with absolute cwd paths in any order; pi sorts by modification time. */
 	list(directory: string): SessionInfo[];
-	/** Return an entry ID unique within the session at path. */
+	/** Return a fresh, globally unique ID (for example, a UUID). The path may name a record that does not exist yet. */
 	createEntryId(path: string): string;
 	/** Move the active session to its archive and return the archive path; throw on failure. */
 	archive(path: string): string;
@@ -1729,10 +1729,11 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		const fromId = this.leafId ?? "root";
+		const id = this._createEntryId();
 		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
-			id: this._createEntryId(),
+			id,
 			parentId: branchFromId,
 			timestamp: new Date().toISOString(),
 			fromId,
