@@ -1,16 +1,6 @@
 import { execFile, fork, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import {
-	existsSync,
-	globSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	statSync,
-	utimesSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -426,9 +416,9 @@ describe("startup paths", () => {
 			await exited;
 		}
 		expect(statSync(f.path).isSocket()).toBe(true);
-		utimesSync(`${f.path}.lock`, 0, 0);
-		await f.cli("start");
-		expect((await f.cli("status")).sessions).toEqual([]);
+		const { pid } = await f.cli("start");
+		expect(pid).not.toBe(child.pid);
+		expect(await f.cli("status")).toMatchObject({ pid, sessions: [] });
 	});
 });
 it("keeps non-daemon CLI writes unleased and their header unchanged", async () => {

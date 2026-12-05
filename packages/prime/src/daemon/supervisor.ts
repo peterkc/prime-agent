@@ -6,7 +6,7 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import lockfile from "proper-lockfile";
+import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import {
 	type Command,
 	DaemonError,
@@ -139,7 +139,13 @@ export async function supervise(
 	const stat = lstatSync(dir);
 	if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error("Unsafe daemon socket directory");
 	chmodSync(dir, 0o700);
-	const release = await lockfile.lock(path, { realpath: false, retries: 0, stale: 5000, update: 1000 });
+	let lease: SessionLease;
+	try {
+		lease = acquireSessionLease(path);
+	} catch (error) {
+		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
+		throw error;
+	}
 	const roots = new Map<string, Root>();
 	const clients = new Set<Socket>();
 	let stopping = false;
@@ -327,7 +333,7 @@ export async function supervise(
 		try {
 			await Promise.allSettled(Array.from(roots.values(), close));
 		} finally {
-			await release();
+			lease.release();
 		}
 	}
 }
