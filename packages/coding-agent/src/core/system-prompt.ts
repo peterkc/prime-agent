@@ -11,6 +11,8 @@ export interface BuildSystemPromptOptions {
 	customPrompt?: string;
 	/** Active tools. Tool schemas carry tool descriptions outside the prompt body. */
 	selectedTools?: string[];
+	/** Whether the tool named monty is the built-in implementation. */
+	readonly builtInMonty?: boolean;
 	/** Optional one-line tool snippets keyed by tool name. Used only for custom prompts. */
 	toolSnippets?: Record<string, string>;
 	/** Additional guideline bullets appended to the system prompt. */
@@ -116,7 +118,10 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		cwd: promptCwd,
 		messagesPath: promptMessagesPath,
 		installedSkills: visiblePythonSkillImportNames,
-		activeTools: tools.filter((name) => name === "ipython" || name === "bash" || name === "edit" || name === "monty"),
+		activeTools: tools.filter(
+			(name) =>
+				name === "ipython" || name === "bash" || name === "edit" || (name === "monty" && options.builtInMonty),
+		),
 		allowRecursion,
 		depth: options.rlmDepth,
 		parentAgent: options.rlmParentAgent,

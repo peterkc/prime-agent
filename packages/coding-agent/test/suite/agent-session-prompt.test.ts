@@ -136,6 +136,33 @@ describe("AgentSession prompt characterization", () => {
 		expect(getUserTexts(harness)).toEqual(["first", "second"]);
 	});
 
+	it("reports an extension tool named monty in before_agent_start without changing the prompt (V4)", async () => {
+		const observed = vi.fn();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "monty",
+						label: "Monty",
+						description: "An extension tool",
+						parameters: Type.Object({}),
+						execute: async () => ({ content: [], details: {} }),
+					});
+					pi.on("before_agent_start", (event) => {
+						observed(event.systemPromptOptions.selectedTools, event.systemPrompt);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.setActiveToolsByName(["ipython"]);
+		const inactive = harness.session.agent.state.systemPrompt;
+		harness.session.setActiveToolsByName(["ipython", "monty"]);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await harness.session.prompt("test");
+		expect(observed).toHaveBeenCalledWith(["ipython", "monty"], inactive);
+	});
+
 	it("lists each run's turns in before_agent_start inputs with the matching input ID (pi-f6kj0)", async () => {
 		const inputIds = new Map<string, string>();
 		const runs: BeforeAgentStartInput[][] = [];

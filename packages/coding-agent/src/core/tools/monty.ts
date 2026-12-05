@@ -1,11 +1,11 @@
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
 import type * as MontyModule from "@pydantic/monty/node";
 import { Type } from "typebox";
-import { isBunBinary } from "../../config.js";
+import { getPackageDir, isBunBinary } from "../../config.js";
 import { loadBundledMonty } from "../../utils/monty-binary-binding.js";
 import type { ToolDefinition } from "../extensions/types.js";
 import { createDeferred, errorMessage, type PythonToolCallContext } from "../kernel/shared.js";
@@ -24,6 +24,10 @@ export function loadMonty(
 	const wrapper = compiled ? binding() : source();
 	if (!wrapper) throw new Error(`Monty is unsupported on ${process.platform}-${process.arch}`);
 	return wrapper;
+}
+
+export function montyWorkerPath(compiled = isBunBinary): string | undefined {
+	return compiled ? join(getPackageDir(), "monty", "monty") : undefined;
 }
 
 export const montyDefaults = {
@@ -215,10 +219,15 @@ export class MontyRuntime {
 		};
 		let capture: MontyModule.CollectString | undefined;
 		let refusedPrint: string | undefined;
-		async function call(name: unknown, args: unknown = new Map(), ...extra: unknown[]): Promise<string> {
+		async function call(...values: unknown[]): Promise<string> {
 			signal.throwIfAborted();
 			if (!accepting) throw new Error("Monty feed has ended");
-			if (extra.length) throw new Error("call takes a name and optional arguments");
+			// Monty appends keywords as a null-prototype record, unlike positional Python dicts (Map).
+			const last = values.at(-1);
+			if (last && typeof last === "object" && Object.getPrototypeOf(last) === null)
+				throw new Error("call takes positional name and args");
+			if (values.length > 2) throw new Error("call takes a name and optional arguments");
+			const [name, args = new Map()] = values;
 			if (++count > limits.maxCalls) {
 				const error = new Error(`Monty nested call limit (${limits.maxCalls}) reached`);
 				stop.abort(error);
@@ -257,7 +266,7 @@ export class MontyRuntime {
 					maxProcesses: 1,
 					requestTimeout: limits.requestTimeout,
 					checkoutTimeout: limits.checkoutTimeout,
-					...(isBunBinary ? { binaryPath: join(dirname(process.execPath), "monty", "monty") } : {}),
+					binaryPath: montyWorkerPath(),
 				}).catch((error) => {
 					this.pool = undefined;
 					throw error;

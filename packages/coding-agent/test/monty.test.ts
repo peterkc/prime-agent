@@ -25,6 +25,7 @@ import {
 	type MontyHost,
 	MontyRuntime,
 	montyDefaults,
+	montyWorkerPath,
 } from "../src/core/tools/monty.js";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
@@ -96,6 +97,25 @@ describe("monty", () => {
 		runtimes.push(runtime);
 		return wrapToolDefinition(createMontyToolDefinition(dir, { runtime, createDispatch, mask }));
 	}
+	it("resolves the compiled worker from the configured package directory", () => {
+		vi.stubEnv("PI_PACKAGE_DIR", dir);
+		try {
+			expect(montyWorkerPath(true)).toBe(join(dir, "monty", "monty"));
+			expect(montyWorkerPath(false)).toBeUndefined();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+	it("rejects keyword tool calls before dispatch", async () => {
+		const dispatch = vi.fn(async () => ({ text: "unexpected" }));
+		const m = harness({}, () => dispatch);
+		for (const args of ["'x', args={}", "name='x'", "'x', {}, extra=True"]) {
+			const result = await m.execute("kwargs", { code: `await call(${args})` });
+			expect(result.isError).toBe(true);
+			expect(text(result)).toContain("call takes positional name and args");
+		}
+		expect(dispatch).not.toHaveBeenCalled();
+	});
 	it("loads the Node wrapper on demand and never falls back in a compiled binary", async () => {
 		const source = vi.fn(loadMonty);
 		expect(() => loadMonty(true, () => null, source)).toThrow(/unsupported/);
@@ -418,6 +438,22 @@ describe("monty", () => {
 		expect(text(result)).toMatch(/start.*….*end/s);
 		for (const [input] of mask.mock.calls) expect(text(input).length).toBeLessThan(160);
 	});
+	it("masks a registered secret split at the print capture limit", async () => {
+		const secret = "abcdefghijklmnopqrstuv";
+		const { session } = await setup((pi) => pi.registerSecretValues([{ label: "cut", value: secret }]));
+		const original = montyDefaults.captureBytes;
+		try {
+			montyDefaults.captureBytes = 12;
+			const result = await tool(session).execute("capture", {
+				code: `print('ok:${secret.slice(0, 9)}', end='')\ntry:\n await call('missing')\nexcept Exception:\n pass\nprint('${secret.slice(9)}-tail')`,
+			});
+			expect(result.isError).toBe(true);
+			expect(text(result)).toContain("output capture limit");
+			expect(text(result)).toMatch(/ok:\[cut\]$/);
+		} finally {
+			montyDefaults.captureBytes = original;
+		}
+	});
 	it("does not publish short secret fragments at a cut after other matches shrink", async () => {
 		const marker = "unique-mark";
 		const matcher = createSecretMatcher([{ label: "m", value: marker }]);
@@ -537,7 +573,7 @@ except Exception as e:
 			montyDefaults[cap] = original;
 		}
 	});
-	it.each(["user abort", "feed limit", "writeBytesLimit", "memoryUsageLimit"] as const)(
+	it.each(["user abort", "feed limit", "VM memory", "writeBytesLimit", "memoryUsageLimit"] as const)(
 		"cancels active and queued checked calls on %s with final records",
 		async (cause) => {
 			const active = createDeferred<void>(),
@@ -576,6 +612,7 @@ except Exception as e:
 			const oldLimits = { ...montyDefaults };
 			montyDefaults.wallMs = 1500;
 			const mountCap = cause === "writeBytesLimit" || cause === "memoryUsageLimit";
+			if (cause === "VM memory") montyDefaults.maxMemory = 400_000;
 			if (mountCap) montyDefaults[cause] = cause === "writeBytesLimit" ? 32 : 1024;
 			const mount = join(dir, "mount");
 			mkdirSync(mount);
@@ -583,7 +620,9 @@ except Exception as e:
 				? "from pathlib import Path; Path('blocked').write_text('X'*8192)"
 				: cause === "feed limit"
 					? "import time; time.sleep(2)"
-					: "await a\nawait call('serial',{'value':'late'})";
+					: cause === "VM memory"
+						? "[0] * 100000"
+						: "await a\nawait call('serial',{'value':'late'})";
 			const run = tool(session).execute(
 				"batch",
 				{
@@ -599,6 +638,7 @@ except Exception as e:
 				const result = await run;
 				expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
 				await aborted.promise;
+				if (cause === "VM memory") expect(text(result)).toContain("memory limit exceeded:");
 				if (cause === "feed limit") expect(text(result)).toContain("sleep limit exceeded");
 				if (mountCap) {
 					expect(text(result)).toContain(
