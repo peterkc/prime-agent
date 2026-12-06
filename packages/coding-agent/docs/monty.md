@@ -2,6 +2,8 @@
 
 `monty` runs a fresh script in a sandboxed subset of Python. It does not run a shell, install packages, or keep variables between calls. Enable it with `"monty": true` in [settings](settings.md) or select it explicitly, for example with `--tools monty,ipython`.
 
+The standalone binary has no Monty binding. It lists `monty` when active, but calls fail with `Monty is unsupported on <platform>-<arch>`.
+
 For a mounted read, pass `code` such as:
 
 ```python
@@ -22,13 +24,13 @@ Run a fresh sandboxed Python script. Call a single tool directly. Use monty for 
 
 ## Routing when Monty is active
 
-With IPython active, the RLM system prompt and IPython guidelines use the full rule. Without IPython, the prompt includes only the first two sentences:
+When the built-in `ipython` tool is active alongside Monty, the native prompt replaces its entire guideline list. The replacement starts with the full routing rule below, then covers native tool calls, exclusions, MCP wrappers, and project environments. The RLM system prompt uses the full rule with IPython and only the first two sentences without it:
 
 <!-- routing:start -->
 Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files. When ipython is active, use it for edits, shell commands, packages, Python skills, MCP, data analysis, long-running work, or Python state that must persist.
 <!-- routing:end -->
 
-When codemode is also active, its first guideline is:
+When the built-in `codemode` tool is also active, the native prompt replaces only its first guideline. The remaining guidelines stay in order. The replacement is:
 
 <!-- codemode-routing:start -->
 Use monty for Python batches and filtering. Use codemode for JavaScript-specific work such as configured OpenAPI tools.

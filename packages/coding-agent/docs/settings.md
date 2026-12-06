@@ -368,6 +368,7 @@ An active-to-active action snapshot can drop a pending error notification. Quota
 `"monty": true` adds [Monty](monty.md) to the default tool list for new sessions. The default is `false`.
 An explicit CLI or SDK tool list decides which tools are active, regardless of this setting.
 For example, `--tools ipython,monty` enables both. `--no-tools` enables neither.
+The standalone binary lists `monty` when active, but calls fail with `Monty is unsupported on <platform>-<arch>`.
 
 ### Shell
 

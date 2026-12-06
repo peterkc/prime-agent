@@ -177,7 +177,7 @@ interface Details {
 export interface MontyHost {
 	readonly runtime: MontyRuntime;
 	activeToolNames(): readonly string[];
-	createDispatch(): (payload: Record<string, unknown>, context: PythonToolCallContext) => Promise<{ text: string }>;
+	dispatch(payload: Record<string, unknown>, context: PythonToolCallContext): Promise<{ text: string }>;
 	mask(result: AgentToolResult<Details>): AgentToolResult<unknown>;
 }
 
@@ -223,7 +223,6 @@ export class MontyRuntime {
 		let accepting = true;
 		let count = 0;
 		let terminate = false;
-		const dispatch = host.createDispatch();
 		const context = {
 			toolCallId,
 			calls,
@@ -248,7 +247,7 @@ export class MontyRuntime {
 				stop.abort(error);
 				throw error;
 			}
-			const task = dispatch({ name, args: toolArgument(args) }, context);
+			const task = host.dispatch({ name, args: toolArgument(args) }, context);
 			pending.add(task);
 			try {
 				return (await task).text;
@@ -328,7 +327,9 @@ export class MontyRuntime {
 						const { typeName, message } = error.exception;
 						if (
 							(typeName === "TimeoutError" &&
-								(message.startsWith("time limit exceeded:") || message.startsWith("sleep limit exceeded:"))) ||
+								(message.startsWith("time limit exceeded:") ||
+									message.startsWith("feed time limit exceeded:") ||
+									message.startsWith("sleep limit exceeded:"))) ||
 							(typeName === "MemoryError" &&
 								(message.startsWith("memory limit exceeded:") ||
 									message.startsWith("mount memory usage limit of "))) ||

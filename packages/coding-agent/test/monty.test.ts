@@ -89,14 +89,14 @@ describe("monty", () => {
 	}
 	function harness(
 		limits: Partial<typeof montyDefaults> = {},
-		createDispatch: MontyHost["createDispatch"] = () => async () => ({ text: "ok" }),
+		dispatch: MontyHost["dispatch"] = async () => ({ text: "ok" }),
 		load = loadMonty,
 		mask: MontyHost["mask"] = (result) => result,
 	) {
 		const runtime = new MontyRuntime({ ...montyDefaults, ...limits }, load);
 		runtimes.push(runtime);
 		return wrapToolDefinition(
-			createMontyToolDefinition(dir, { runtime, activeToolNames: () => ["monty"], createDispatch, mask }),
+			createMontyToolDefinition(dir, { runtime, activeToolNames: () => ["monty"], dispatch, mask }),
 		);
 	}
 	it("resolves the compiled worker from the configured package directory", () => {
@@ -110,7 +110,7 @@ describe("monty", () => {
 	});
 	it("rejects keyword tool calls before dispatch", async () => {
 		const dispatch = vi.fn(async () => ({ text: "unexpected" }));
-		const m = harness({}, () => dispatch);
+		const m = harness({}, dispatch);
 		for (const args of ["'x', args={}", "name='x'", "'x', {}, extra=True"]) {
 			const result = await m.execute("kwargs", { code: `await call(${args})` });
 			expect(result.isError).toBe(true);
@@ -386,7 +386,7 @@ describe("monty", () => {
 		writeFileSync(join(dir, "base"), "cwd");
 		writeFileSync(join(alt, "base"), "different");
 		const dispatch = vi.fn(async () => ({ text: "unexpected" }));
-		const m = harness({}, () => dispatch);
+		const m = harness({}, dispatch);
 		for (const [mount, expected] of [
 			[undefined, "cwd"],
 			["alt", "different"],
@@ -621,7 +621,68 @@ except Exception as e:
 			montyDefaults[cap] = original;
 		}
 	});
-	it.each(["user abort", "feed limit", "VM memory", "writeBytesLimit", "memoryUsageLimit"] as const)(
+	it("orders sequential calls across an aborted run and its successor", async () => {
+		const started = createDeferred<void>();
+		const release = createDeferred<void>();
+		const order: string[] = [];
+		const { session } = await setup((pi) => {
+			pi.registerTool({
+				name: "serial",
+				label: "serial",
+				description: "ordered fixture",
+				executionMode: "sequential",
+				parameters: Type.Object({ value: Type.String() }),
+				async execute(_id, { value }) {
+					order.push(value);
+					if (value === "first") {
+						started.resolve();
+						await release.promise;
+						order.push("finished");
+					}
+					return reply(value);
+				},
+			});
+			pi.registerTool({
+				name: "release",
+				label: "release",
+				description: "release fixture",
+				parameters: Type.Object({}),
+				async execute() {
+					release.resolve();
+					return reply("released");
+				},
+			});
+		});
+		session.setActiveToolsByName(["monty", "serial", "release"]);
+		const m = tool(session),
+			controller = new AbortController();
+		try {
+			const first = m.execute("one", { code: "await call('serial', {'value':'first'})" }, controller.signal);
+			await started.promise;
+			controller.abort();
+			expect((await first).details.calls).toMatchObject([{ id: "one/1", status: "cancelled" }]);
+			const oldWall = montyDefaults.wallMs;
+			try {
+				montyDefaults.wallMs = 250;
+				const waiting = await m.execute("waiting", { code: "await call('serial', {'value':'must-not-run'})" });
+				expect(waiting.isError).toBe(true);
+				expect(text(waiting)).toContain("Monty wall deadline exceeded");
+				expect(waiting.details.calls).toMatchObject([{ id: "waiting/1", status: "cancelled" }]);
+				expect(order).toEqual(["first"]);
+			} finally {
+				montyDefaults.wallMs = oldWall;
+			}
+			const second = await m.execute("two", {
+				code: "next = call('serial', {'value':'second'})\nawait call('release')\nawait next",
+			});
+			expect(text(second)).toBe("second");
+			expect(order).toEqual(["first", "finished", "second"]);
+		} finally {
+			controller.abort();
+			release.resolve();
+		}
+	});
+	it.each(["user abort", "sleep limit", "feed time", "VM memory", "writeBytesLimit", "memoryUsageLimit"] as const)(
 		"cancels active and queued checked calls on %s with final records",
 		async (cause) => {
 			const active = createDeferred<void>(),
@@ -660,17 +721,20 @@ except Exception as e:
 			const oldLimits = { ...montyDefaults };
 			montyDefaults.wallMs = 1500;
 			const mountCap = cause === "writeBytesLimit" || cause === "memoryUsageLimit";
+			if (cause === "feed time") montyDefaults.maxFeedDurationSecs = 0.1;
 			if (cause === "VM memory") montyDefaults.maxMemory = 400_000;
 			if (mountCap) montyDefaults[cause] = cause === "writeBytesLimit" ? 32 : 1024;
 			const mount = join(dir, "mount");
 			mkdirSync(mount);
 			const end = mountCap
 				? "from pathlib import Path; Path('blocked').write_text('X'*8192)"
-				: cause === "feed limit"
-					? "import time; time.sleep(2)"
-					: cause === "VM memory"
-						? "[0] * 100000"
-						: "await a\nawait call('serial',{'value':'late'})";
+				: cause === "feed time"
+					? "while True: pass"
+					: cause === "sleep limit"
+						? "import time; time.sleep(2)"
+						: cause === "VM memory"
+							? "[0] * 100000"
+							: "await a\nawait call('serial',{'value':'late'})";
 			const run = tool(session).execute(
 				"batch",
 				{
@@ -687,7 +751,8 @@ except Exception as e:
 				expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
 				await aborted.promise;
 				if (cause === "VM memory") expect(text(result)).toContain("memory limit exceeded:");
-				if (cause === "feed limit") expect(text(result)).toContain("sleep limit exceeded");
+				if (cause === "sleep limit") expect(text(result)).toContain("sleep limit exceeded");
+				if (cause === "feed time") expect(text(result)).toContain("time limit exceeded:");
 				if (mountCap) {
 					expect(text(result)).toContain(
 						cause === "writeBytesLimit"
@@ -722,7 +787,7 @@ except Exception as e:
 			await release.promise;
 			return { text: "late" };
 		});
-		const m = harness({ checkoutTimeout: 0.05, wallMs: 500 }, () => dispatch);
+		const m = harness({ checkoutTimeout: 0.05, wallMs: 500 }, dispatch);
 		const running = m.execute("first", { code: "print('partial')\na=call('blocked')\n42" });
 		try {
 			await started.promise;
@@ -745,7 +810,7 @@ except Exception as e:
 		const host = {
 			runtime,
 			activeToolNames: () => ["monty"],
-			createDispatch: () => async () => {
+			dispatch: async () => {
 				started.resolve();
 				return { text: "ok" };
 			},
@@ -787,7 +852,7 @@ except Exception as e:
 	});
 	it("refuses non-finite nested arguments before dispatch", async () => {
 		const dispatch = vi.fn(async () => ({ text: "unexpected" }));
-		const m = harness({}, () => dispatch);
+		const m = harness({}, dispatch);
 		for (const number of ["nan", "inf", "-inf"]) {
 			const result = await m.execute("numbers", { code: `await call('echo', {'numbers': [float('${number}')]})` });
 			expect(text(result)).toContain("Tool arguments must be JSON values");
@@ -856,7 +921,7 @@ except Exception as e:
 		});
 		const controller = new AbortController(),
 			dispatch = vi.fn(async () => ({ text: "once" }));
-		const m = harness({ requestTimeout: 0.5 }, () => dispatch);
+		const m = harness({ requestTimeout: 0.5 }, dispatch);
 		const run = m.execute(
 			"compute",
 			{ code: "await call('once')\nprint('computing')\nwhile True: pass" },

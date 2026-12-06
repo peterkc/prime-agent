@@ -1857,6 +1857,7 @@ export class AgentSession {
 	private _disposing = false;
 	private _disposeAsyncPromise?: Promise<void>;
 	private readonly _monty = new MontyRuntime();
+	private readonly _montyDispatch = this._createPythonToolDispatch({ tail: Promise.resolve() }, true);
 	private _ipythonKernelProvisioner?: IpythonKernelProvisioner;
 	/** Artifact dir backing the current provisioner's kernel snapshot, if any. */
 	private _ipythonKernelSnapshotDir?: string;
@@ -5555,6 +5556,7 @@ export class AgentSession {
 		args: Record<string, unknown>,
 		signal?: AbortSignal,
 		additionalTools: readonly AgentTool[] = [],
+		onExecution?: (task: Promise<unknown>) => void,
 	): Promise<{ result: AgentToolResult<unknown>; isError: boolean }> {
 		const assistantMessage = this._findLastAssistantMessage();
 		if (!assistantMessage) {
@@ -5563,13 +5565,27 @@ export class AgentSession {
 				isError: true,
 			};
 		}
+		const tools = codemodeCallableTools(
+			[...this.agent.state.tools, ...additionalTools],
+			this.settingsManager.getCodemodeExcludeTools(),
+		).filter((tool) => tool.name !== "codemode");
 		const outcome = await runToolCall(
 			{ type: "toolCall", id: callId, name, arguments: args },
 			{
-				tools: codemodeCallableTools(
-					[...this.agent.state.tools, ...additionalTools],
-					this.settingsManager.getCodemodeExcludeTools(),
-				).filter((tool) => tool.name !== "codemode"),
+				tools: onExecution
+					? tools.map((tool) =>
+							tool.name !== name
+								? tool
+								: {
+										...tool,
+										execute: (...args: Parameters<AgentTool["execute"]>) => {
+											const task = tool.execute(...args);
+											onExecution(task);
+											return task;
+										},
+									},
+						)
+					: tools,
 				context: this.agent.state,
 				assistantMessage,
 				beforeToolCall: this.agent.beforeToolCall,
@@ -11443,7 +11459,7 @@ export class AgentSession {
 				monty: {
 					runtime: this._monty,
 					activeToolNames: () => this.getActiveToolNames(),
-					createDispatch: () => this._createPythonToolDispatch({ tail: Promise.resolve() }).call,
+					dispatch: this._montyDispatch.call,
 					mask: (result) => this._maskToolOutput(result),
 				},
 				codemode: {
@@ -11584,7 +11600,7 @@ export class AgentSession {
 		return skills;
 	}
 
-	private _createPythonToolDispatch(queue: { tail: Promise<void> }) {
+	private _createPythonToolDispatch(queue: { tail: Promise<void> }, waitForExecution = false) {
 		const kernelToolNames = () => ["ipython", "codemode", "monty", ...this._acpMcpTools.map((tool) => tool.name)];
 		const callableTools = () =>
 			codemodeCallableTools(this.agent.state.tools, [
@@ -11608,6 +11624,7 @@ export class AgentSession {
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
 				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
 				let release: (() => void) | undefined;
+				let execution: Promise<unknown> | undefined;
 				try {
 					if (tool.executionMode === "sequential") {
 						const previous = queue.tail;
@@ -11618,7 +11635,13 @@ export class AgentSession {
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
-					const outcome = await this.runNestedToolCall(call.id, name, args, signal);
+					const track =
+						release && waitForExecution
+							? (task: Promise<unknown>) => {
+									execution = task;
+								}
+							: undefined;
+					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], track);
 					if (signal.aborted) throw new Error("Tool call aborted");
 					if (outcome.result.terminate) context.terminate();
 					const text = resultText(outcome.result);
@@ -11630,7 +11653,9 @@ export class AgentSession {
 					throw error;
 				} finally {
 					call.finish();
-					release?.();
+					// An aborted checked call can return before its tool stops executing.
+					if (execution && release) void execution.then(release, release);
+					else release?.();
 				}
 			},
 		};

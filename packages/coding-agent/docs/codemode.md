@@ -24,7 +24,7 @@ store("lastAnswer", 42);
 
 Use this example only when the session has an active `echo` tool. For a single call, call `echo` directly.
 
-The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Use `"codemodeExcludeTools": ["name", ...]` for tools that need their own turn or a guarded, visible action. `codemode`, `monty`, and `rlm.tools` cannot call excluded tools. They do not appear in bridge discovery. The setting also applies when codemode is off.
+The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Use `"codemodeExcludeTools": ["name", ...]` for tools that need their own turn or a guarded, visible action. This is also the only setting that keeps an otherwise callable tool out of `rlm.tools`, even when codemode is off. Excluded tools do not appear in bridge discovery. `codemode`, `monty`, and `rlm.tools` cannot call them.
 An explicit CLI `--tools` or SDK tool list decides alone. For example, `--tools ipython` excludes it.
 Use `Promise.allSettled` for independent calls. Sequential tools, including `ipython`, share one queue per script.
 Python skills and MCP servers remain available through `ipython`, not as direct script tools.
@@ -83,7 +83,7 @@ Run JavaScript that calls other tools. Pass {code: "..."} with raw JavaScript as
 
 ## Native tool-use guidance
 
-The native system prompt includes these ordered guidelines while the corresponding tool is active and Monty is not. See [Monty routing](monty.md#routing-when-monty-is-active) for the active Monty variant. Custom system prompts retain their existing rendering contract.
+The native system prompt includes these ordered guidelines while the corresponding tool is active and Monty is not. With [Monty active](monty.md#routing-when-monty-is-active), the prompt replaces only codemode’s first guideline and replaces the entire IPython guideline list. Custom system prompts retain their existing rendering contract.
 
 Codemode:
 
