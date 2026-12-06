@@ -363,6 +363,13 @@ A retry cancelled by another client still notifies an error.
 An initial error outside an active session action notifies immediately; an automatic retry could still follow in that case.
 An active-to-active action snapshot can drop a pending error notification. Quota-park heartbeat failures can each notify.
 
+### Monty
+
+`"monty": true` adds [Monty](monty.md) to the default tool list for new sessions. The default is `false`.
+An explicit CLI or SDK tool list decides which tools are active, regardless of this setting.
+For example, `--tools ipython,monty` enables both. `--no-tools` enables neither.
+The standalone binary lists `monty` when active, but calls fail with `Monty is unsupported on <platform>-<arch>`.
+
 ### Shell
 
 | Setting | Type | Default | Description |

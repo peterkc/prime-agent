@@ -26,6 +26,13 @@ export class KernelBusyAfterInterruptError extends Error {
 	}
 }
 
+export interface PythonToolCallContext {
+	readonly toolCallId: string;
+	readonly calls: CodemodeNestedCall[];
+	readonly signal: AbortSignal;
+	readonly terminate: () => void;
+}
+
 /**
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
@@ -33,12 +40,7 @@ export class KernelBusyAfterInterruptError extends Error {
  */
 export type HostRequestHandler = (
 	payload: Record<string, unknown>,
-	cell?: {
-		readonly toolCallId: string;
-		readonly calls: CodemodeNestedCall[];
-		readonly signal: AbortSignal;
-		readonly terminate: () => void;
-	},
+	cell?: PythonToolCallContext,
 ) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */

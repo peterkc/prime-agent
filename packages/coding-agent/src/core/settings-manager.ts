@@ -257,8 +257,9 @@ export interface Settings {
 	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows)
 	quietStartup?: boolean;
 	codemode?: boolean;
+	monty?: boolean;
 	codemodeOpenAPI?: readonly CodemodeOpenAPIEntry[];
-	codemodeExcludeTools?: string[]; // Tool names excluded from codemode and rlm.tools, even when codemode is off
+	codemodeExcludeTools?: string[]; // Tool names excluded from codemode, monty, and rlm.tools, even when codemode is off
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
 	mcpServers?: Record<string, McpServerConfig>; // User-declared MCP servers (name → config); built-ins are in the ai/mcp catalog
@@ -1226,6 +1227,10 @@ export class SettingsManager {
 		this.globalSettings.shellPath = path;
 		this.markModified("shellPath");
 		this.save();
+	}
+
+	getMonty(): boolean {
+		return this.settings.monty === true;
 	}
 
 	getCodemode(): boolean {

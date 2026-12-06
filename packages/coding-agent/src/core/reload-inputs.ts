@@ -26,6 +26,7 @@ export const RELOAD_SETTINGS_KEYS = [
 	"enableBuiltinExtensions",
 	"bundledExtensions",
 	"codemode",
+	"monty",
 	"codemodeOpenAPI",
 	"codemodeExcludeTools",
 	"mcpServers",

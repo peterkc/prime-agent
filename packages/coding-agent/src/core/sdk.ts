@@ -269,7 +269,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			? [...options.tools]
 			: options.noTools
 				? []
-				: ["ipython", "questionnaire", ...(settingsManager.getCodemode() ? ["codemode"] : [])]);
+				: [
+						"ipython",
+						"questionnaire",
+						...(settingsManager.getCodemode() ? ["codemode"] : []),
+						...(settingsManager.getMonty() ? ["monty"] : []),
+					]);
 
 	let agent: Agent;
 

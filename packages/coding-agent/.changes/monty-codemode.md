@@ -1,0 +1,1 @@
+- Added the opt-in `monty` tool to run sandboxed Python with temporary file writes and checked calls to active tools.

@@ -24,13 +24,13 @@ store("lastAnswer", 42);
 
 Use this example only when the session has an active `echo` tool. For a single call, call `echo` directly.
 
-The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Use `"codemodeExcludeTools": ["name", ...]` to keep tools that need their own turn or a guarded, visible action out of codemode. This is also the only setting that keeps an otherwise callable tool out of `rlm.tools`, even when codemode is off. Excluded tools are absent from discovery and cannot be called through either bridge.
+The tool is active by default with `ipython`. Set `"codemode": false` in global or project settings to remove it from defaults. Use `"codemodeExcludeTools": ["name", ...]` for tools that need their own turn or a guarded, visible action. This is also the only setting that keeps an otherwise callable tool out of `rlm.tools`, even when codemode is off. Excluded tools do not appear in bridge discovery. `codemode`, `monty`, and `rlm.tools` cannot call them.
 An explicit CLI `--tools` or SDK tool list decides alone. For example, `--tools ipython` excludes it.
 Use `Promise.allSettled` for independent calls. Sequential tools, including `ipython`, share one queue per script.
 Python skills and MCP servers remain available through `ipython`, not as direct script tools.
 
-Prefer codemode for pure tool chains whose results you only filter; use `rlm.tools`
-when the work also needs files, packages, or kept Python state.
+When [Monty](monty.md) is active, use it for Python batches, filtering, and mounted reads. Use codemode for JavaScript-specific work, such as configured OpenAPI tools.
+Without Monty, prefer codemode for tool chains whose results you only filter. When you need file access, packages, or persistent Python state, use `rlm.tools` in an active `ipython` session.
 Python cells can list and call active native tools: `await rlm.tools.list()`
 returns names, descriptions and parameter schemas; `await rlm.tools.call(name, args)`
 returns text or raises `RuntimeError` on host failure. Non-JSON arguments raise
@@ -43,7 +43,7 @@ names starting with `_`. Parallel tools can run together with `asyncio.gather`.
 Sequential tool calls wait for earlier sequential calls. Tool calls are cancelled
 when their cell ends, stops, or the kernel shuts down. Asyncio tasks that outlive
 their cell and threads cannot call tools through `rlm.tools`.
-`ipython`, `codemode`, and ACP MCP wrappers
+`ipython`, `codemode`, `monty`, and ACP MCP wrappers
 are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
 MCP from Python. Configured OpenAPI tools remain codemode-only.
 
@@ -83,7 +83,7 @@ Run JavaScript that calls other tools. Pass {code: "..."} with raw JavaScript as
 
 ## Native tool-use guidance
 
-The native system prompt includes these ordered guidelines only while the corresponding tool is active. Custom system prompts retain their existing rendering contract.
+The native system prompt includes these ordered guidelines while the corresponding tool is active and Monty is not. With [Monty active](monty.md#routing-when-monty-is-active), the prompt replaces only codemode’s first guideline and replaces the entire IPython guideline list. Custom system prompts retain their existing rendering contract.
 
 Codemode:
 

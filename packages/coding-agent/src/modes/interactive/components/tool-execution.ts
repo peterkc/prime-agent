@@ -57,7 +57,7 @@ function createReplayBuiltInToolDefinition(
 	cwd: string,
 	toolDefinition: ToolExecutionDefinition | undefined,
 ): ToolDefinition<any, any> | undefined {
-	if (toolName === "ipython" || toolName === "codemode") {
+	if (toolName === "ipython" || toolName === "codemode" || toolName === "monty") {
 		return createAllToolDefinitions(cwd)[toolName];
 	}
 	switch (toolName) {

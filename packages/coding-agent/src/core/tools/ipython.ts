@@ -20,6 +20,7 @@ import {
 	type ScratchIndex,
 } from "../kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
+import { MONTY_ROUTING } from "../prompts/rlm.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 import type { CodemodeNestedCall } from "./codemode.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
@@ -684,6 +685,15 @@ export function imageBlocksFromAttachments(attachments: readonly KernelAttachmen
 		.map((a) => ({ type: "image", data: a.data, mimeType: a.mimeType }));
 }
 
+const PROJECT_ENVIRONMENT_GUIDELINE =
+	"Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel.";
+
+export const IPYTHON_WITH_MONTY_GUIDELINES = [
+	MONTY_ROUTING,
+	"In ipython, call native tools with await rlm.tools.call(name, args) and list them with await rlm.tools.list(). Call excluded tools directly and use mcp for ACP MCP wrappers.",
+	PROJECT_ENVIRONMENT_GUIDELINE,
+];
+
 export function createIpythonToolDefinition(
 	cwd: string,
 	options?: IpythonToolOptions,
@@ -700,7 +710,7 @@ export function createIpythonToolDefinition(
 			"Use ipython for files, shell commands, Python skills, MCP servers, data analysis, long-running work, and state that must last across calls.",
 			"Orchestrate tools and resources reachable through Python in ipython when the work also needs files, packages or kept Python state.",
 			"When the work also needs files, packages or kept Python state, call native tools with await rlm.tools.call(name, args); list them with await rlm.tools.list(). For chains of tool calls whose results you only filter, prefer codemode when it is active. Call excluded tools directly. Use mcp for ACP MCP wrappers.",
-			"Run project imports, tests, scripts, CLIs, and dependency checks through the target project's own environment, not by importing the project into the kernel.",
+			PROJECT_ENVIRONMENT_GUIDELINE,
 		],
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.
 		executionMode: "sequential",

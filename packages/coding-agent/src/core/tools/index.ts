@@ -42,17 +42,19 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ToolDefinition } from "../extensions/types.js";
 import { type CodemodeHost, createCodemodeToolDefinition } from "./codemode.js";
 import { createIpythonToolDefinition, type IpythonToolOptions } from "./ipython.js";
+import { createMontyToolDefinition, type MontyHost } from "./monty.js";
 import { createQuestionnaireToolDefinition, type QuestionnaireHost } from "./questionnaire.js";
 
 export { type CodemodeHost, createCodemodeToolDefinition } from "./codemode.js";
 
 export type Tool = AgentTool<any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName = "ipython" | "codemode" | "questionnaire";
+export type ToolName = "ipython" | "codemode" | "monty" | "questionnaire";
 
 export interface ToolsOptions {
 	ipython?: IpythonToolOptions;
 	codemode?: CodemodeHost;
+	monty?: MontyHost;
 	questionnaire?: QuestionnaireHost;
 }
 
@@ -60,6 +62,7 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 	return {
 		ipython: createIpythonToolDefinition(cwd, options?.ipython),
 		codemode: createCodemodeToolDefinition(cwd, options?.codemode),
+		monty: createMontyToolDefinition(cwd, options?.monty),
 		questionnaire: createQuestionnaireToolDefinition(cwd, options?.questionnaire),
 	};
 }

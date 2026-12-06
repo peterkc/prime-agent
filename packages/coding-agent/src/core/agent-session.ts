@@ -193,7 +193,12 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { HostRequestHandlers, KernelSentAgentMessage, ScratchIndex } from "./kernel/index.js";
+import type {
+	HostRequestHandlers,
+	KernelSentAgentMessage,
+	PythonToolCallContext,
+	ScratchIndex,
+} from "./kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -368,9 +373,20 @@ import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
-import { codemodeCallableTools, resultText, startNestedCall, waitForQueue } from "./tools/codemode.js";
+import {
+	CODEMODE_WITH_MONTY_GUIDELINE,
+	codemodeCallableTools,
+	resultText,
+	startNestedCall,
+	waitForQueue,
+} from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
-import { IpythonKernelProvisioner, type UnavailablePythonSkills } from "./tools/ipython.js";
+import {
+	IPYTHON_WITH_MONTY_GUIDELINES,
+	IpythonKernelProvisioner,
+	type UnavailablePythonSkills,
+} from "./tools/ipython.js";
+import { MontyRuntime } from "./tools/monty.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
 import {
 	addAssistantUsage,
@@ -1840,6 +1856,8 @@ export class AgentSession {
 	// re-populate the retained map after it's been cleared.
 	private _disposing = false;
 	private _disposeAsyncPromise?: Promise<void>;
+	private readonly _monty = new MontyRuntime();
+	private readonly _montyDispatch = this._createPythonToolDispatch({ tail: Promise.resolve() }, true);
 	private _ipythonKernelProvisioner?: IpythonKernelProvisioner;
 	/** Artifact dir backing the current provisioner's kernel snapshot, if any. */
 	private _ipythonKernelSnapshotDir?: string;
@@ -2019,6 +2037,7 @@ export class AgentSession {
 		this._installAgentToolHooks();
 		this._installAgentTurnHook();
 		this._installAgentContinuationHook();
+		this.registerDisposeCallback(() => this._monty.dispose());
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -5537,6 +5556,7 @@ export class AgentSession {
 		args: Record<string, unknown>,
 		signal?: AbortSignal,
 		additionalTools: readonly AgentTool[] = [],
+		onExecution?: (task: Promise<unknown>) => void,
 	): Promise<{ result: AgentToolResult<unknown>; isError: boolean }> {
 		const assistantMessage = this._findLastAssistantMessage();
 		if (!assistantMessage) {
@@ -5545,13 +5565,27 @@ export class AgentSession {
 				isError: true,
 			};
 		}
+		const tools = codemodeCallableTools(
+			[...this.agent.state.tools, ...additionalTools],
+			this.settingsManager.getCodemodeExcludeTools(),
+		).filter((tool) => tool.name !== "codemode");
 		const outcome = await runToolCall(
 			{ type: "toolCall", id: callId, name, arguments: args },
 			{
-				tools: codemodeCallableTools(
-					[...this.agent.state.tools, ...additionalTools],
-					this.settingsManager.getCodemodeExcludeTools(),
-				).filter((tool) => tool.name !== "codemode"),
+				tools: onExecution
+					? tools.map((tool) =>
+							tool.name !== name
+								? tool
+								: {
+										...tool,
+										execute: (...args: Parameters<AgentTool["execute"]>) => {
+											const task = Promise.resolve(tool.execute(...args));
+											onExecution(task);
+											return task;
+										},
+									},
+						)
+					: tools,
 				context: this.agent.state,
 				assistantMessage,
 				beforeToolCall: this.agent.beforeToolCall,
@@ -5732,6 +5766,9 @@ export class AgentSession {
 
 	private _rebuildSystemPrompt(toolNames: string[]): string {
 		const validToolNames = toolNames.filter((name) => this._toolRegistry.has(name));
+		const builtInMonty =
+			!this._baseToolsOverride && this._toolDefinitions.get("monty")?.sourceInfo.source === "builtin";
+		const hasMonty = builtInMonty && validToolNames.includes("monty");
 		const toolSnippets: Record<string, string> = {};
 		const promptGuidelines: string[] = [];
 		for (const name of validToolNames) {
@@ -5742,6 +5779,16 @@ export class AgentSession {
 
 			const toolGuidelines = this._toolPromptGuidelines.get(name);
 			if (toolGuidelines) {
+				if (hasMonty && this._toolDefinitions.get(name)?.sourceInfo.source === "builtin") {
+					if (name === "ipython") {
+						promptGuidelines.push(...IPYTHON_WITH_MONTY_GUIDELINES);
+						continue;
+					}
+					if (name === "codemode") {
+						promptGuidelines.push(CODEMODE_WITH_MONTY_GUIDELINE, ...toolGuidelines.slice(1));
+						continue;
+					}
+				}
 				promptGuidelines.push(...toolGuidelines);
 			}
 		}
@@ -5761,6 +5808,7 @@ export class AgentSession {
 			appendSystemPrompt,
 			messagesPath: this.sessionManager.getSessionFile(),
 			selectedTools: validToolNames,
+			builtInMonty,
 			toolSnippets,
 			promptGuidelines,
 			allowRecursion: this._rlmDepth < this._rlmMaxDepth,
@@ -11408,6 +11456,12 @@ export class AgentSession {
 					appendEntry: (state) => this.sessionManager.appendCustomEntry("questionnaire_retry_state", state),
 					needsInput: (ctx) => this._eventBus?.emit("questionnaire:needs_input", { ctx }),
 				},
+				monty: {
+					runtime: this._monty,
+					activeToolNames: () => this.getActiveToolNames(),
+					dispatch: this._montyDispatch.call,
+					mask: (result) => this._maskToolOutput(result),
+				},
 				codemode: {
 					openapi: () => this.settingsManager.getCodemodeOpenAPI(),
 					excludedTools: () => this.settingsManager.getCodemodeExcludeTools(),
@@ -11489,7 +11543,12 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["ipython", "questionnaire", ...(this.settingsManager.getCodemode() ? ["codemode"] : [])];
+			: [
+					"ipython",
+					"questionnaire",
+					...(this.settingsManager.getCodemode() ? ["codemode"] : []),
+					...(this.settingsManager.getMonty() ? ["monty"] : []),
+				];
 		const baseActiveToolNames = [...(options.activeToolNames ?? defaultActiveToolNames)];
 		if (this._goalState.status === "active" && this._includeGoals) {
 			// An active goal needs ipython so the model can reach the goal skill.
@@ -11541,21 +11600,17 @@ export class AgentSession {
 		return skills;
 	}
 
-	private _createKernelHostHandlers(): HostRequestHandlers {
-		const kernelToolNames = () => ["ipython", "codemode", ...this._acpMcpTools.map((tool) => tool.name)];
+	private _createPythonToolDispatch(queue: { tail: Promise<void> }, waitForExecution = false) {
+		const kernelToolNames = () => ["ipython", "codemode", "monty", ...this._acpMcpTools.map((tool) => tool.name)];
 		const callableTools = () =>
 			codemodeCallableTools(this.agent.state.tools, [
 				...this.settingsManager.getCodemodeExcludeTools(),
 				...kernelToolNames(),
 			]);
-		let sequentialCalls = Promise.resolve();
-		const handlers: HostRequestHandlers = {
-			"tool.list": async () => ({
-				tools: callableTools().map(({ name, description, parameters }) => ({ name, description, parameters })),
-			}),
-			"tool.call": async (payload, cell) => {
-				if (!cell) throw new Error("Tool calls from Python require their originating cell to be active");
-				const { signal } = cell;
+		return {
+			callableTools,
+			call: async (payload: Record<string, unknown>, context: PythonToolCallContext) => {
+				const { signal } = context;
 				const { name, args } = payload;
 				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
 				if (!isObjectRecord(args)) throw new Error("Tool arguments must be an object");
@@ -11567,21 +11622,28 @@ export class AgentSession {
 				}
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
-				const call = startNestedCall(cell.toolCallId, cell.calls, name, args, signal);
+				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
 				let release: (() => void) | undefined;
+				let execution: Promise<unknown> | undefined;
 				try {
 					if (tool.executionMode === "sequential") {
-						const previous = sequentialCalls;
+						const previous = queue.tail;
 						const next = new Promise<void>((resolve) => {
 							release = resolve;
 						});
-						sequentialCalls = previous.then(() => next);
+						queue.tail = previous.then(() => next);
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
-					const outcome = await this.runNestedToolCall(call.id, name, args, signal);
+					const track =
+						release && waitForExecution
+							? (task: Promise<unknown>) => {
+									execution = task;
+								}
+							: undefined;
+					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], track);
 					if (signal.aborted) throw new Error("Tool call aborted");
-					if (outcome.result.terminate) cell.terminate();
+					if (outcome.result.terminate) context.terminate();
 					const text = resultText(outcome.result);
 					if (outcome.isError) throw new Error(text || `Tool "${name}" failed`);
 					call.succeed();
@@ -11591,8 +11653,25 @@ export class AgentSession {
 					throw error;
 				} finally {
 					call.finish();
-					release?.();
+					// An aborted checked call can return before its tool stops executing.
+					if (execution && release) void execution.then(release, release);
+					else release?.();
 				}
+			},
+		};
+	}
+
+	private _createKernelHostHandlers(): HostRequestHandlers {
+		const dispatch = this._createPythonToolDispatch({ tail: Promise.resolve() });
+		const handlers: HostRequestHandlers = {
+			"tool.list": async () => ({
+				tools: dispatch
+					.callableTools()
+					.map(({ name, description, parameters }) => ({ name, description, parameters })),
+			}),
+			"tool.call": async (payload, cell) => {
+				if (!cell) throw new Error("Tool calls from Python require their originating cell to be active");
+				return dispatch.call(payload, cell);
 			},
 			"decision_api.decide": createDecisionApiHostHandler({
 				getReference: () => this.settingsManager.getDecisionApiSystemOneModel(),

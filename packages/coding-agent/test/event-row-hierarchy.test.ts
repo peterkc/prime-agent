@@ -106,13 +106,16 @@ describe("conversation event row hierarchy", () => {
 		expect(raw).toContain(theme.fg("dim", "src/foo.ts"));
 	});
 
-	it("TM-16 rebuilds the codemode renderer from daemon metadata and shows the script and nested calls", () => {
+	it.each([
+		["codemode", 'text("answer");'],
+		["monty", 'print("answer")'],
+	])("rebuilds the %s renderer from daemon metadata and shows the script and nested calls", (name, code) => {
 		const row = new ToolExecutionComponent(
-			"codemode",
+			name,
 			"script",
-			{ code: 'text("answer");' },
+			{ code },
 			{},
-			{ name: "codemode", label: "codemode", description: "Run script", parameters: {} },
+			{ name, label: name, description: "Run script", parameters: {} },
 			createTuiStub(),
 			"/tmp",
 		);
@@ -130,7 +133,7 @@ describe("conversation event row hierarchy", () => {
 			},
 		});
 		const rendered = row.render(100).join("\n");
-		expect(rendered).toContain('text("answer");');
+		expect(rendered).toContain(code);
 		expect(rendered).toContain("nested-echo");
 		expect(rendered).toContain('{"value":42} ok 12ms');
 		expect(rendered).not.toContain("Script completed");
