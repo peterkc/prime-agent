@@ -72,35 +72,44 @@ export async function serveWorkerIpc(
 	await close();
 	await Promise.all(writes);
 }
-async function serve() {
+export async function serveWorker(channel: WorkerChannel) {
 	const inputController = new DaemonInput();
 	let session: AgentSession | undefined;
 	let runtime: AgentSessionRuntime | undefined;
 	let lease: SessionLease | undefined;
-	let heldPath: string | undefined;
+	let opening: Promise<unknown> | undefined;
 	let opened = false;
 	async function dispose() {
-		try {
-			if (runtime && session && heldPath) {
-				await session.abort({ reason: "restart" });
-				await inputController.waitForIdle();
-				if (opened) inputController.hold(heldPath);
-				await runtime.dispose();
-				session.sessionManager.flushStorage();
-				runtime = undefined;
-				session = undefined;
+		inputController.suspend("restart");
+		// Keep the lease until a disconnected open has stopped using it.
+		await opening?.catch(() => {});
+		const errors: string[] = [];
+		async function step(label: string, run: () => void | Promise<void>) {
+			try {
+				await run();
+			} catch (error) {
+				const message = `${label}: ${String(error)}`;
+				console.error(message);
+				errors.push(message);
 			}
-		} finally {
-			lease?.release();
-			lease = undefined;
 		}
+		const active = session,
+			owner = runtime,
+			heldLease = lease;
+		if (active && owner && heldLease) {
+			await step("Abort session", () => active.abort({ reason: "restart" }));
+			await step("Drain session input", () => inputController.waitForIdle());
+			if (opened) await step("Hold session input", () => inputController.hold(heldLease));
+			await step("Dispose session", () => owner.dispose());
+		}
+		if (heldLease) await step("Release session lease", () => heldLease.release());
+		if (errors.length) throw new Error(errors.join("; "));
 	}
 	async function handle(command: WorkerCommand) {
 		if (command.type === "open") {
 			const { descriptor } = command;
 			lease = acquireSessionLease(descriptor.sessionPath);
 			const storage = new DaemonStorage(lease);
-			heldPath = `${lease.sessionPath}.held-inputs.json`;
 			const cwd = descriptor.cwd,
 				agentDir = getAgentDir();
 			const { settingsManager, resourceLoader } = await loadWorkerResources(cwd, agentDir);
@@ -117,8 +126,13 @@ async function serve() {
 				if (!Number.isInteger(max) || max < 0) throw new Error("Invalid rlmMaxDepth");
 				storage.createHeader(cwd, descriptor.activeSessionId, 0, max);
 			} else {
-				storage.repair(lease.sessionPath);
-				if (!storage.read(lease.sessionPath)?.length) throw new Error("Missing hosted session");
+				try {
+					storage.repair(lease.sessionPath);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT")
+						throw new Error("Missing hosted session", { cause: error });
+					throw error;
+				}
 			}
 			const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
 
@@ -155,7 +169,7 @@ async function serve() {
 			if (command.create && descriptor.name && session.sessionName !== descriptor.name)
 				session.setSessionName(descriptor.name);
 			await session.bindExtensions({ mode: "rpc" });
-			if (!command.create) inputController.recover(heldPath);
+			if (!command.create) inputController.recover(lease);
 			opened = true;
 			return { opened: true };
 		}
@@ -181,9 +195,21 @@ async function serve() {
 				return { text: session.getLastAssistantText() };
 		}
 	}
-	await serveWorkerIpc(process, handle, dispose);
+	await serveWorkerIpc(
+		channel,
+		async (command) => {
+			if (command.type !== "open") return handle(command);
+			opening = handle(command);
+			try {
+				return await opening;
+			} finally {
+				opening = undefined;
+			}
+		},
+		dispose,
+	);
 }
 if (import.meta.main) {
-	await serve();
+	await serveWorker(process);
 	process.exit(0);
 }

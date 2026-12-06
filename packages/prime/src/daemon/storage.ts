@@ -146,7 +146,7 @@ export class DaemonStorage implements SessionStorageBackend {
 			const size = fstatSync(fd).size;
 			if (!size) throw new Error(`Missing session header: ${active}`);
 			const length = Math.min(size, 1024 * 1024);
-			const tail = Buffer.alloc(length);
+			const tail = Buffer.allocUnsafe(length);
 			if (readSync(fd, tail, 0, length, size - length) !== length)
 				throw new Error(`Cannot read session tail: ${active}`);
 			const previous = tail.lastIndexOf(10, length - 2);
@@ -174,10 +174,18 @@ export class DaemonStorage implements SessionStorageBackend {
 
 	append(path: string, entry: SessionEntry): void {
 		const active = this.writablePath(path);
-		this.repair(active);
 		const fd = openSync(active, constants.O_RDWR | constants.O_APPEND);
 		try {
 			const size = fstatSync(fd).size;
+			const tail = Buffer.alloc(1);
+			if (!size) throw new Error(`Missing session header: ${active}`);
+			if (readSync(fd, tail, 0, 1, size - 1) !== 1) throw new Error(`Cannot read session tail: ${active}`);
+			if (tail[0] !== 10) {
+				const entries = this.read(active);
+				if (!entries?.length) throw new Error(`Missing session header: ${active}`);
+				this.rewrite(active, [...entries, entry], "replace");
+				return;
+			}
 			try {
 				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
 				fsyncSync(fd);
