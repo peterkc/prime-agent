@@ -309,8 +309,8 @@ let signalHandlersInstalled = false;
 
 registerSessionResourceCleanup((sessionId) => {
 	for (const k of liveKernels) {
-		if (sessionId === undefined || k.ownerSessionId === sessionId) {
-			// Direct session disposal must stop idle kernels without racing the extension's final flush.
+		if (sessionId === undefined) {
+			// Session-specific cleanup belongs to the extension that owns the runtime.
 			if (!k.isShuttingDown) void k.shutdown({ snapshot: false });
 		}
 	}

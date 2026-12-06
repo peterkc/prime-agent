@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import type {
 	InputTicket,
 	SessionInput,
@@ -5,7 +7,13 @@ import type {
 	SessionInputPort,
 } from "@earendil-works/pi-coding-agent";
 
+import { Type } from "typebox";
+import { Check } from "typebox/value";
+import type { SessionLease } from "./lease.ts";
 import { DaemonError } from "./protocol.ts";
+import { writeAtomic } from "./storage.ts";
+
+const sessionDisposed = new Error("Session disposed");
 
 type Disposition = Awaited<InputTicket["accepted"]>;
 function deferred<T>() {
@@ -18,8 +26,58 @@ function deferred<T>() {
 	void promise.catch(() => {});
 	return { promise, resolve, reject };
 }
-function action(input: SessionInput) {
-	return { input, accepted: deferred<Disposition>(), delivered: deferred<void>(), completed: deferred<void>() };
+const image = Type.Object({ type: Type.Literal("image"), data: Type.String(), mimeType: Type.String() });
+const text = Type.Object({ type: Type.Literal("text"), text: Type.String() });
+const inputSchema = Type.Union([
+	Type.Object({
+		type: Type.Literal("user"),
+		text: Type.String(),
+		images: Type.Optional(Type.Array(image)),
+		source: Type.Optional(Type.Union([Type.Literal("interactive"), Type.Literal("rpc"), Type.Literal("extension")])),
+		expandPromptTemplates: Type.Optional(Type.Boolean()),
+		behavior: Type.Union([Type.Literal("prompt"), Type.Literal("steer"), Type.Literal("followUp")]),
+	}),
+	Type.Object({
+		type: Type.Literal("custom"),
+		message: Type.Object({
+			customType: Type.String(),
+			content: Type.Union([Type.String(), Type.Array(Type.Union([text, image]))]),
+			display: Type.Optional(Type.Boolean()),
+			details: Type.Optional(Type.Unknown()),
+		}),
+		triggerTurn: Type.Optional(Type.Boolean()),
+		behavior: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp"), Type.Literal("nextTurn")])),
+	}),
+]);
+const heldSchema = Type.Array(
+	Type.Object({
+		kind: Type.Literal("local"),
+		id: Type.String({ minLength: 1 }),
+		input: inputSchema,
+		paused: Type.Optional(Type.Boolean()),
+	}),
+);
+
+function decodeHeldInputs(raw: string) {
+	const held: unknown = JSON.parse(raw);
+	if (!Check(heldSchema, held)) throw new Error("Invalid held input file");
+	const ids = new Set<string>();
+	for (const item of held) {
+		if (ids.has(item.id)) throw new Error(`Duplicate held input id: ${item.id}`);
+		ids.add(item.id);
+	}
+	return held;
+}
+
+function action(input: SessionInput, id: string) {
+	return {
+		held: { kind: "local" as const, id, input },
+		input,
+		written: false,
+		accepted: deferred<Disposition>(),
+		delivered: deferred<void>(),
+		completed: deferred<void>(),
+	};
 }
 type Action = ReturnType<typeof action>;
 
@@ -30,15 +88,19 @@ export class DaemonInput implements SessionInputController {
 	private queue: Action[] = [];
 	private injected: Action[] = [];
 	private running?: Promise<void>;
-	private suspended?: "restart" | "user-stop" | "dispose";
+	private suspended?: "restart" | "dispose";
+	private paused = false;
 	private epoch = 0;
 	bind(port: SessionInputPort) {
 		this.port = port;
 	}
 	admit(input: SessionInput): InputTicket {
-		if (this.suspended === "dispose" || this.suspended === "restart") throw new Error("Session input is suspended");
-		if (input.behavior === "prompt" && this.suspended === "user-stop") this.suspended = undefined;
-		const a = action(input);
+		if (!this.suspended && input.behavior === "prompt") this.paused = false;
+		return this.admitLocal(input, randomUUID());
+	}
+	private admitLocal(input: SessionInput, id: string): InputTicket {
+		if (this.suspended) throw new Error("Session input is suspended");
+		const a = action(input, id);
 		this.actions.set(input, a);
 		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
 			try {
@@ -48,7 +110,7 @@ export class DaemonInput implements SessionInputController {
 				this.notDelivered(input, { error });
 			}
 		} else {
-			if (this.running || this.suspended || this.port.busy() || input.behavior !== "prompt")
+			if (this.running || this.suspended || this.paused || this.port.busy() || input.behavior !== "prompt")
 				a.accepted.resolve("queued");
 			this.queue.push(a);
 			this.schedule();
@@ -61,6 +123,7 @@ export class DaemonInput implements SessionInputController {
 	delivered(input: SessionInput) {
 		const a = this.actions.get(input);
 		if (!a) return;
+		a.written = true;
 		a.delivered.resolve();
 		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
 			a.completed.resolve();
@@ -84,22 +147,82 @@ export class DaemonInput implements SessionInputController {
 	}
 	suspend(reason: "restart" | "user-stop" | "abort" | "dispose") {
 		if (reason === "abort") return;
-		this.suspended = reason;
+		if (reason === "user-stop") this.paused = true;
+		else this.suspended = reason;
 		this.epoch++;
 		if (reason === "dispose")
-			for (const a of this.actions.values()) this.notDelivered(a.input, { error: new Error("Session disposed") });
+			for (const a of this.actions.values()) this.notDelivered(a.input, { error: sessionDisposed });
 	}
 	async drain(point: "turn_end" | "settled") {
 		if (point === "settled") {
 			this.schedule();
 			return;
 		}
-		if (this.suspended) return;
+		if (this.suspended || this.paused) return;
 		const i = this.queue.findIndex((a) => a.input.behavior === "steer");
 		if (i < 0) return;
 		const [a] = this.queue.splice(i, 1);
 		this.injected.push(a);
 		await this.port.inject([a.input]);
+	}
+	/** Snapshot only admitted local work whose transcript append has not completed. */
+	hold(lease: SessionLease) {
+		const pending = Array.from(this.actions.values())
+			.filter((a) => !a.written)
+			.map(({ held }) => {
+				const input = held.input;
+				return {
+					...held,
+					input:
+						input.type === "custom"
+							? { ...input, message: { ...input.message, content: input.message.content ?? [] } }
+							: input,
+					paused: this.paused,
+				};
+			});
+		lease.assertHeld();
+		writeAtomic(`${lease.sessionPath}.held-inputs.json`, JSON.stringify(pending));
+	}
+	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
+	recover(lease: SessionLease) {
+		const path = `${lease.sessionPath}.held-inputs.json`;
+		let raw: string;
+		try {
+			raw = readFileSync(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw error;
+		}
+		let held: ReturnType<typeof decodeHeldInputs>;
+		try {
+			held = decodeHeldInputs(raw);
+		} catch (error) {
+			lease.assertHeld();
+			const rejected = `${path}.rejected`;
+			const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
+			renameSync(path, destination);
+			console.error(`Held input file moved to ${destination}: ${String(error)}`);
+			return;
+		}
+		this.paused ||= held.some((item) => item.paused);
+		for (const [index, item] of held.entries()) {
+			if (this.suspended) throw new Error("Session input is suspended");
+			lease.assertHeld();
+			writeAtomic(path, JSON.stringify(held.slice(index + 1)));
+			let ticket: InputTicket;
+			try {
+				// Pi takes display as given at runtime, even when an untyped extension omits it.
+				ticket = this.admitLocal(item.input as SessionInput, item.id);
+			} catch (error) {
+				lease.assertHeld();
+				writeAtomic(path, JSON.stringify(held.slice(index)));
+				throw error;
+			}
+			// Preparation and run failures reject completed even if accepted already settled.
+			void ticket.completed.catch((error) => {
+				if (error !== sessionDisposed) console.error(`Recovered input ${item.id} failed: ${String(error)}`);
+			});
+		}
 	}
 	async waitForIdle() {
 		while (this.running) await this.running;
@@ -108,6 +231,7 @@ export class DaemonInput implements SessionInputController {
 		if (
 			this.running ||
 			this.suspended ||
+			this.paused ||
 			this.port.busy() ||
 			!this.queue.some((a) => a.input.behavior !== "nextTurn")
 		)
@@ -120,7 +244,7 @@ export class DaemonInput implements SessionInputController {
 			});
 	}
 	private async run() {
-		while (!this.suspended && !this.port.busy()) {
+		while (!this.suspended && !this.paused && !this.port.busy()) {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
 			if (i < 0) return;
 			const batch = this.queue.splice(i, 1).concat(this.queue.filter((a) => a.input.behavior === "nextTurn"));
@@ -132,6 +256,7 @@ export class DaemonInput implements SessionInputController {
 					() => epoch === this.epoch,
 				);
 				if (!committed) {
+					if (this.suspended === "restart") return;
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
 					if (epoch !== this.epoch) {
@@ -140,6 +265,7 @@ export class DaemonInput implements SessionInputController {
 					return;
 				}
 				for (const a of [...batch, ...this.injected]) {
+					if (this.suspended === "restart" && !a.written) continue;
 					a.completed.resolve();
 					this.actions.delete(a.input);
 				}

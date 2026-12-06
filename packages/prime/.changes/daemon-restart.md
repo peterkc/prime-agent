@@ -1,0 +1,2 @@
+- Added recovery of held local inputs and final kernel snapshots on controlled daemon stops and worker restarts.
+- Fixed kernel shutdown ownership and repair of torn session appends.

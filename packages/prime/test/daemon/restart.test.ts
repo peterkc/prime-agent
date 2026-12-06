@@ -1,0 +1,759 @@
+import { fork } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import fs, {
+	existsSync,
+	globSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	AgentSession,
+	CURRENT_SESSION_VERSION,
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
+	type SessionInputPort,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DaemonInput } from "../../src/daemon/input.ts";
+import { acquireSessionLease } from "../../src/daemon/lease.ts";
+import { type Descriptor, type Reply, request, type WorkerCommand } from "../../src/daemon/protocol.ts";
+import { DaemonStorage } from "../../src/daemon/storage.ts";
+import { supervise } from "../../src/daemon/supervisor.ts";
+import { serveWorker } from "../../src/daemon/worker.ts";
+import ipython from "../../src/ipython.ts";
+import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+
+const kernelVenvVariable = `${ENV_PREFIX}_KERNEL_VENV`;
+let dir: string;
+let trace: { label: string; ms: number }[];
+let bodyStart = 0;
+async function timed<T>(label: string, action: () => Promise<T>) {
+	const start = performance.now();
+	try {
+		return await action();
+	} finally {
+		trace.push({ label, ms: Math.round(performance.now() - start) });
+	}
+}
+const cleanups: (() => void | Promise<void>)[] = [];
+beforeEach(() => {
+	trace = [];
+	bodyStart = performance.now();
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-restart-")));
+	vi.stubEnv(ENV_AGENT_DIR, join(dir, "a"));
+	vi.stubEnv(
+		kernelVenvVariable,
+		process.env[kernelVenvVariable] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+	);
+	mkdirSync(join(dir, "a"));
+	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+});
+afterEach(async ({ task }) => {
+	const body = Math.round(performance.now() - bodyStart);
+	const start = performance.now();
+	try {
+		while (cleanups.length) await cleanups.pop()!();
+	} finally {
+		vi.restoreAllMocks();
+		syncBuiltinESMExports();
+		vi.unstubAllEnvs();
+		console.info("restart timing", task.name, { body, cleanup: Math.round(performance.now() - start), trace });
+	}
+});
+
+type Root = { activeSessionId: string; sessionPath: string; workerPid: number };
+const heldPath = (root: Pick<Root, "sessionPath">) => `${root.sessionPath}.held-inputs.json`;
+function transcript(root: Pick<Root, "sessionPath">) {
+	return SessionManager.open(root.sessionPath).buildSessionContext().messages;
+}
+function users(root: Pick<Root, "sessionPath">) {
+	return transcript(root)
+		.filter((m) => m.role === "user")
+		.map((m) =>
+			typeof m.content === "string" ? m.content : m.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
+		);
+}
+async function localModel() {
+	const agent = join(dir, "a");
+	const held = Promise.withResolvers<void>();
+	const preflight = Promise.withResolvers<void>();
+	const server = createServer(async (req, res) => {
+		if (req.url === "/preflight") {
+			preflight.resolve();
+			return;
+		}
+		let body = "";
+		for await (const piece of req) body += piece;
+		const last = JSON.parse(body).messages.at(-1);
+		const content = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
+		if (content === "hold") {
+			held.resolve();
+			return;
+		}
+		const code =
+			last.role === "user"
+				? content === "set"
+					? "restart_value = 41"
+					: content === "read"
+						? "print(restart_value + 1)"
+						: undefined
+				: undefined;
+		const delta = code
+			? {
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_kernel",
+							type: "function",
+							function: { name: "ipython", arguments: JSON.stringify({ code }) },
+						},
+					],
+				}
+			: { content: `answer: ${content}` };
+		res.setHeader("content-type", "text/event-stream");
+		res.end(
+			`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk", model: "echo", choices: [{ index: 0, delta, finish_reason: code ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+		);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	cleanups.push(async () => {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	writeFileSync(
+		join(agent, "models.json"),
+		JSON.stringify({
+			providers: {
+				local: { baseUrl: `${url}/v1`, api: "openai-completions", apiKey: "faux-key", models: [{ id: "echo" }] },
+			},
+		}),
+	);
+	writeFileSync(
+		join(agent, "settings.json"),
+		JSON.stringify({
+			defaultProvider: "local",
+			defaultModel: "echo",
+			retry: { enabled: false, provider: { maxRetries: 0 } },
+		}),
+	);
+	mkdirSync(join(agent, "extensions"));
+	writeFileSync(
+		join(agent, "extensions", "barrier.ts"),
+		`import { existsSync } from 'node:fs'; export default pi => {pi.on('before_agent_start', async e=>{if(e.prompt === 'crash' && existsSync(${JSON.stringify(join(dir, "arm"))})){await fetch(${JSON.stringify(`${url}/preflight`)});}});};`,
+	);
+	return { held: held.promise, preflight: preflight.promise };
+}
+
+async function daemonFixture() {
+	const model = await localModel();
+	let running: Promise<void> | undefined;
+	const stop = async () => {
+		if (running) {
+			await request({ type: "shutdown" });
+			await running;
+			running = undefined;
+		}
+	};
+	cleanups.push(stop);
+	const start = async () => {
+		const ready = Promise.withResolvers<void>();
+		running = supervise(
+			() =>
+				fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+					stdio: ["ignore", "ignore", "inherit", "ipc"],
+					execArgv: [],
+				}),
+			() => ready.resolve(),
+		);
+		await Promise.race([ready.promise, running]);
+	};
+	await start();
+	const root = (await timed("create", () => request({ type: "create", cwd: dir, name: "lead" }))) as Root;
+	const prompt = (message: string) =>
+		timed(`prompt ${message}`, () => request({ type: "prompt", activeSessionId: root.activeSessionId, message }));
+	const wait = () => timed("wait", () => request({ type: "wait_for_idle", activeSessionId: root.activeSessionId }));
+	const restart = () => timed("restart", () => request({ type: "restart", activeSessionId: root.activeSessionId }));
+	return { root, prompt, wait, start, stop, restart, ...model };
+}
+
+describe("daemon recovery", () => {
+	let f: Awaited<ReturnType<typeof daemonFixture>>;
+	beforeEach(async () => {
+		f = await timed("fixture", daemonFixture);
+		bodyStart = performance.now();
+	});
+	it.each(["shutdown", "restart"] as const)(
+		"holds local inputs and restores one transcript and kernel after %s",
+		async (mode) => {
+			await f.prompt("set");
+			await f.wait();
+			await f.prompt("hold");
+			await f.held;
+			await f.prompt("one");
+			await f.prompt("two");
+			if (mode === "shutdown") {
+				await timed("stop", f.stop);
+				const held = JSON.parse(readFileSync(heldPath(f.root), "utf8"));
+				expect(held.map((e: { input: { text: string } }) => e.input.text)).toEqual(["one", "two"]);
+				expect(new Set(held.map((e: { id: string }) => e.id)).size).toBe(2);
+				expect(statSync(heldPath(f.root)).mode & 0o777).toBe(0o600);
+				await timed("start", f.start);
+			} else await f.restart();
+			await f.wait();
+			expect(users(f.root)).toEqual(["set", "hold", "one", "two"]);
+			expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual([]);
+			const manager = SessionManager.open(f.root.sessionPath);
+			expect(manager.getSessionId()).toBe(f.root.activeSessionId);
+			expect(manager.getSessionName()).toBe("lead");
+			expect(manager.getHeader()).toMatchObject({ rlmDepth: 0 });
+			expect(transcript(f.root)).toContainEqual(
+				expect.objectContaining({ role: "assistant", stopReason: "aborted" }),
+			);
+			await f.prompt("read");
+			await f.wait();
+			expect(transcript(f.root)).toContainEqual(
+				expect.objectContaining({
+					role: "toolResult",
+					content: [expect.objectContaining({ type: "text", text: expect.stringContaining("42") })],
+				}),
+			);
+		},
+	);
+
+	it.each(["admission", "recovery"] as const)("does not replay after SIGKILL during %s", async (when) => {
+		if (when === "recovery") {
+			await f.prompt("hold");
+			await f.held;
+			await f.prompt("crash");
+			await timed("stop", f.stop);
+			writeFileSync(join(dir, "arm"), "");
+			await timed("start", f.start);
+		} else writeFileSync(join(dir, "arm"), "");
+		const waiting = when === "admission" ? f.prompt("crash") : f.wait();
+		const uncertain = expect(waiting).rejects.toMatchObject({ code: "command_result_uncertain" });
+		await f.preflight;
+		const list = (await request({ type: "list" })) as { sessions: Root[] };
+		try {
+			if (when === "recovery") expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual([]);
+		} finally {
+			process.kill(list.sessions[0].workerPid, "SIGKILL");
+			await uncertain;
+		}
+		rmSync(join(dir, "arm"));
+		await f.wait();
+		expect(users(f.root)).not.toContain("crash");
+	});
+});
+
+const disposalCases = ["runtime", "session", "empty-ID runtime"] as const;
+it.each(disposalCases)("closing one %s keeps another equal-ID kernel alive", async (mode) => {
+	const faux = fauxProvider();
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(dir, "auth.json"),
+		modelsPath: join(dir, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const factory = async ({ sessionManager }: { sessionManager: SessionManager }) => {
+		const services = await createAgentSessionServices({
+			cwd: dir,
+			modelRuntime,
+			settingsManager: SettingsManager.inMemory({
+				compaction: { enabled: false },
+				cacheWarming: "off",
+				retry: { enabled: false },
+			}),
+			resourceLoaderOptions: {
+				extensionFactories: [ipython],
+				noExtensions: true,
+				noSkills: true,
+				noContextFiles: true,
+			},
+		});
+		return {
+			...(await createAgentSessionFromServices({
+				services,
+				sessionManager,
+				model: faux.getModel(),
+				tools: ["ipython"],
+			})),
+			services,
+			diagnostics: services.diagnostics,
+		};
+	};
+	const open = async (sessionManager: SessionManager) => {
+		const runtime = await createAgentSessionRuntime(factory, {
+			cwd: dir,
+			agentDir: join(dir, "a"),
+			sessionManager,
+		});
+		await runtime.session.bindExtensions({});
+		cleanups.push(() => runtime.dispose());
+		return runtime;
+	};
+	const empty = () =>
+		SessionManager.inMemory(dir, undefined, [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "",
+				timestamp: new Date().toISOString(),
+				cwd: dir,
+			},
+		]);
+	const firstManager = mode === "empty-ID runtime" ? empty() : SessionManager.create(dir, join(dir, "sessions"));
+	const path = firstManager.getSessionFile();
+	if (path) {
+		firstManager.appendSessionInfo("lead");
+		firstManager.flushStorage();
+	}
+	const first = await open(firstManager);
+	const second = await open(path ? SessionManager.open(path) : empty());
+	expect(first.session.sessionId).toBe(second.session.sessionId);
+	if (mode === "empty-ID runtime") expect(first.session.sessionId).toBe("");
+	async function cell(runtime: typeof first, code: string) {
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await runtime.session.prompt("execute cell");
+		const result = runtime.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(result?.isError).toBe(false);
+		return result?.content;
+	}
+	await cell(first, "first_value = 1");
+	await cell(second, "second_value = 41");
+	if (mode === "session") first.session.dispose();
+	else await first.dispose();
+	expect(await cell(second, "print(second_value + 1)")).toEqual([
+		expect.objectContaining({ type: "text", text: expect.stringContaining("42") }),
+	]);
+});
+
+it.each(["success", "repair failure"] as const)("repairs torn append before writing (%s)", async (mode) => {
+	const path = join(dir, "transcript.jsonl");
+	const lease = acquireSessionLease(path);
+	cleanups.push(() => lease.release());
+	const storage = new DaemonStorage(lease);
+	storage.createHeader(dir, "id", 0, 2);
+	const before = readFileSync(path);
+	const writer = join(dir, "writer.cjs");
+	writeFileSync(
+		writer,
+		`require('node:fs').appendFileSync(process.argv[2], '{"type":"custom",\\n');process.send('torn');process.on('message',()=>{});`,
+	);
+	const child = fork(writer, [path], { execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
+	const exited = once(child, "exit");
+	try {
+		await once(child, "message");
+	} finally {
+		child.kill("SIGKILL");
+		await exited;
+	}
+	lease.release();
+	const damaged = readFileSync(path);
+	const rename = fs.renameSync;
+	const fault =
+		mode === "repair failure"
+			? vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+					if (to === path) throw new Error("repair failed");
+					rename(from, to);
+				})
+			: undefined;
+	syncBuiltinESMExports();
+	const worker = workerFixture(path);
+	const entry = {
+		type: "custom" as const,
+		customType: "next",
+		id: "entry",
+		parentId: null,
+		timestamp: new Date().toISOString(),
+	};
+	if (fault) {
+		try {
+			expect(await worker.open(false)).toMatchObject({ success: false, error: "repair failed" });
+			expect(readFileSync(path)).toEqual(damaged);
+		} finally {
+			fault.mockRestore();
+			syncBuiltinESMExports();
+		}
+	} else {
+		expect(await worker.open(false)).toMatchObject({ success: true });
+		await worker.close();
+		const reopenedLease = acquireSessionLease(path);
+		cleanups.push(() => reopenedLease.release());
+		const reopened = new DaemonStorage(reopenedLease);
+		reopened.append(path, entry);
+		expect(readFileSync(path).subarray(0, before.length)).toEqual(before);
+		expect(reopened.read(path)?.at(-1)).toEqual(entry);
+	}
+});
+
+it("appends without joining a complete entry that lost its final newline", () => {
+	const lease = acquireSessionLease(join(dir, "fallback.jsonl"));
+	cleanups.push(() => lease.release());
+	const path = lease.sessionPath;
+	const storage = new DaemonStorage(lease);
+	storage.createHeader(dir, "fallback", 0, 2);
+	storage.repair(path);
+	const before = storage.read(path);
+	expect(before).toMatchObject([{ type: "session", id: "fallback" }]);
+	const entry = {
+		type: "custom" as const,
+		customType: "fixture",
+		id: "first",
+		parentId: null,
+		timestamp: "2026-12-06T00:00:00.000Z",
+	};
+	storage.append(path, entry);
+	writeFileSync(path, readFileSync(path, "utf8").trimEnd());
+	const next = { ...entry, id: "second", parentId: entry.id };
+	storage.append(path, next);
+	expect(storage.read(path)).toEqual([...before!, entry, next]);
+});
+
+function workerFixture(sessionPath = join(dir, "session.jsonl")) {
+	const root: Descriptor = { activeSessionId: "worker-test", cwd: dir, sessionPath };
+	const channel = Object.assign(new EventEmitter(), {
+		connected: true,
+		send(reply: Reply, flushed: () => void) {
+			channel.emit(reply.id, reply);
+			flushed();
+			return true;
+		},
+	});
+	const disconnectSignal = new AbortController();
+	const running = serveWorker(channel);
+	// A failed close is reported to its requester and also rejects worker exit.
+	void running.catch(() => {});
+	function disconnect() {
+		if (channel.connected) {
+			channel.connected = false;
+			channel.emit("disconnect");
+			disconnectSignal.abort();
+		}
+		return running;
+	}
+	cleanups.push(async () => {
+		await disconnect().catch(() => {});
+	});
+	let next = 0;
+	async function send(command: WorkerCommand): Promise<Reply> {
+		const id = String(++next);
+		const response = once(channel, id, { signal: disconnectSignal.signal });
+		channel.emit("message", { id, command });
+		const [reply] = await response;
+		return reply;
+	}
+	return {
+		root,
+		disconnect,
+		open: (create: boolean) => send({ type: "open", descriptor: root, create }),
+		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
+		wait: () => send({ type: "wait_for_idle" }),
+		abort: () => send({ type: "abort" }),
+		close: async () => {
+			const reply = await send({ type: "close" });
+			await disconnect().catch(() => {});
+			return reply;
+		},
+	};
+}
+
+function heldPrompt(text: string, id = "held-id") {
+	return { kind: "local", id, input: { type: "user", text, behavior: "followUp" } };
+}
+function makeTranscript(worker: ReturnType<typeof workerFixture>) {
+	const lease = acquireSessionLease(worker.root.sessionPath);
+	try {
+		new DaemonStorage(lease).createHeader(dir, worker.root.activeSessionId, 0, 2);
+	} finally {
+		lease.release();
+	}
+	return heldPath(worker.root);
+}
+
+it("disconnect during extension bind leaves the held input untouched and reopen delivers it once", async () => {
+	await localModel();
+	const worker = workerFixture();
+	const path = makeTranscript(worker);
+	const held = JSON.stringify([heldPrompt("saved")]);
+	writeFileSync(path, held);
+	const entering = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const closing = Promise.withResolvers<void>();
+	const bind = AgentSession.prototype.bindExtensions;
+	vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		...args
+	) {
+		await bind.apply(this, args);
+		entering.resolve();
+		await release.promise;
+	});
+	const suspend = DaemonInput.prototype.suspend;
+	vi.spyOn(DaemonInput.prototype, "suspend").mockImplementationOnce(function (this: DaemonInput, reason) {
+		suspend.call(this, reason);
+		closing.resolve();
+	});
+	const rename = fs.renameSync;
+	const heldWrites: string[] = [];
+	vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (to === path) heldWrites.push(readFileSync(from, "utf8"));
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	void worker.open(false).catch(() => {});
+	await entering.promise;
+	const disconnected = worker.disconnect();
+	await closing.promise;
+	release.resolve();
+	await disconnected;
+	expect(heldWrites).toEqual([]);
+	expect(readFileSync(path, "utf8")).toBe(held);
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open(false)).toMatchObject({ success: true });
+	await reopened.wait();
+	expect(users(worker.root)).toEqual(["saved"]);
+});
+
+it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure in %s", async (fault) => {
+	const model = await localModel();
+	const worker = workerFixture();
+	expect(await worker.open(true)).toMatchObject({ success: true });
+	await worker.prompt("set");
+	await worker.wait();
+	const stopKernel = vi.spyOn(ReplKernelManager.prototype, "shutdown");
+	let shutdown: Promise<Reply>;
+	if (fault === "hold") {
+		vi.spyOn(DaemonInput.prototype, "hold").mockImplementationOnce(() => {
+			throw new Error("disk refused");
+		});
+		shutdown = worker.close();
+	} else {
+		await worker.prompt("hold");
+		await model.held;
+		await worker.prompt("saved");
+		await worker.abort();
+		vi.spyOn(AgentSession.prototype, "abort").mockRejectedValueOnce(new Error("abort rejected"));
+		shutdown = worker.close();
+	}
+	const error = vi.spyOn(console, "error");
+	const result = await shutdown;
+	const reason = fault === "hold" ? "Hold session input: Error: disk refused" : "Abort session: Error: abort rejected";
+	expect(result).toMatchObject({ success: false, error: reason });
+	expect(error).toHaveBeenCalledWith(reason);
+	expect(stopKernel).toHaveBeenCalledWith(expect.objectContaining({ snapshot: true }));
+	expect(existsSync(join(dir, "a", "session-artifacts", worker.root.activeSessionId, "kernel-state.dill"))).toBe(true);
+	if (fault === "abort")
+		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toMatchObject([
+			{ input: { text: "saved" }, paused: true },
+		]);
+});
+
+it("a user-stopped queue remains paused until a new prompt after reopen", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	expect(await worker.open(true)).toMatchObject({ success: true });
+	await worker.prompt("hold");
+	await model.held;
+	await worker.prompt("saved");
+	await worker.abort();
+	await worker.close();
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open(false)).toMatchObject({ success: true });
+	await reopened.wait();
+	expect(users(worker.root)).toEqual(["hold"]);
+	await reopened.prompt("resume");
+	await reopened.wait();
+	expect(users(worker.root)).toEqual(["hold", "saved", "resume"]);
+});
+
+it.each(["schema mismatch", "duplicate ID"] as const)("opens after quarantining held file: %s", async (kind) => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const path = makeTranscript(worker);
+	const data =
+		kind === "schema mismatch" ? '[{"kind":"invalid"}]\n' : JSON.stringify([heldPrompt("one"), heldPrompt("two")]);
+	writeFileSync(path, data);
+	const rejected = `${path}.rejected`;
+	if (kind === "duplicate ID") writeFileSync(rejected, "previous rejection");
+	const error = vi.spyOn(console, "error");
+	expect(await worker.open(false)).toMatchObject({ success: true });
+	const moved = kind === "schema mismatch" ? rejected : globSync(`${rejected}.*`)[0];
+	expect(moved, "rejected held file").toBeDefined();
+	expect(readFileSync(moved, "utf8")).toBe(data);
+	if (kind === "duplicate ID") expect(readFileSync(rejected, "utf8")).toBe("previous rejection");
+	expect(error.mock.calls.filter(([line]) => String(line).includes("Held input file moved"))).toHaveLength(1);
+	await worker.prompt("hold");
+	await model.held;
+	await worker.prompt("new input");
+	await worker.close();
+	expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ input: { text: "new input" } }]);
+});
+
+it("replays a queued custom message without display on the next prompt", async () => {
+	await localModel();
+	const extension = join(dir, "a", "extensions", "next-turn.ts");
+	writeFileSync(
+		extension,
+		`export default pi => pi.on("session_start", async () => {
+		await pi.sendMessage({ customType: "queued-note", content: "held note" }, { deliverAs: "nextTurn" });
+	});`,
+	);
+	const worker = workerFixture();
+	expect(await worker.open(true)).toMatchObject({ success: true });
+	expect(await worker.close()).toMatchObject({ success: true });
+	const path = heldPath(worker.root);
+	const pending = JSON.parse(readFileSync(path, "utf8"));
+	expect(pending).toMatchObject([
+		{ input: { behavior: "nextTurn", message: { customType: "queued-note", content: "held note" } } },
+	]);
+	expect(pending[0].input.message).not.toHaveProperty("display");
+	rmSync(extension);
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open(false)).toMatchObject({ success: true });
+	expect(existsSync(`${path}.rejected`)).toBe(false);
+	await reopened.prompt("continue");
+	await reopened.wait();
+	expect(transcript(worker.root).filter((entry) => entry.role === "custom")).toMatchObject([
+		{ customType: "queued-note", content: "held note" },
+	]);
+});
+
+it("logs recovered input preparation failure without replay", async () => {
+	const worker = workerFixture();
+	const path = makeTranscript(worker);
+	writeFileSync(path, JSON.stringify([heldPrompt("no model available")]));
+	const error = vi.spyOn(console, "error");
+	expect(await worker.open(false)).toMatchObject({ success: true });
+	await worker.wait();
+	expect(error).toHaveBeenCalledWith(expect.stringMatching(/Recovered input held-id failed: .*model/i));
+	expect(users(worker.root)).toEqual([]);
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+});
+
+it("reports a missing transcript with the original reopen error", async () => {
+	const worker = workerFixture();
+	expect(await worker.open(false)).toMatchObject({
+		success: false,
+		code: "daemon_error",
+		error: "Missing hosted session",
+	});
+});
+
+function controllerFixture(port: Partial<SessionInputPort> = {}) {
+	const lease = acquireSessionLease(join(dir, "input.jsonl"));
+	cleanups.push(() => lease.release());
+	const controller = new DaemonInput();
+	controller.bind({
+		busy: () => false,
+		transcript: () => [],
+		run: async () => true,
+		inject: async () => {},
+		append: () => {},
+		...port,
+	});
+	const messages = () =>
+		JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
+			(item: { input: { text: string } }) => item.input.text,
+		);
+	return { lease, controller, messages };
+}
+
+it("holds the in-flight prompt that is interrupted during preparation", async () => {
+	const preparing = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const f = controllerFixture({
+		run: async (_, valid) => {
+			preparing.resolve();
+			await finish.promise;
+			return valid();
+		},
+	});
+	f.controller.admit({ type: "user", behavior: "prompt", text: "preparing" });
+	await preparing.promise;
+	f.controller.suspend("restart");
+	finish.resolve();
+	await f.controller.waitForIdle();
+	f.controller.hold(f.lease);
+	expect(f.messages()).toEqual(["preparing"]);
+});
+
+it("holds an undelivered steer when the interrupted run completes", async () => {
+	const running = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const f = controllerFixture({
+		run: async () => {
+			running.resolve();
+			await finish.promise;
+			return true;
+		},
+	});
+	const prompt = { type: "user", behavior: "prompt", text: "already written" } as const;
+	f.controller.admit(prompt);
+	await running.promise;
+	f.controller.delivered(prompt);
+	f.controller.admit({ type: "user", behavior: "steer", text: "injected" });
+	await f.controller.drain("turn_end");
+	f.controller.suspend("restart");
+	finish.resolve();
+	await f.controller.waitForIdle();
+	f.controller.hold(f.lease);
+	expect(f.messages()).toEqual(["injected"]);
+});
+
+it("does not hold a written input still tracked by its running ticket", () => {
+	const f = controllerFixture({ busy: () => true });
+	const prompt = { type: "user", behavior: "prompt", text: "written" } as const;
+	f.controller.admit(prompt);
+	f.controller.delivered(prompt);
+	f.controller.suspend("restart");
+	f.controller.hold(f.lease);
+	expect(f.messages()).toEqual([]);
+});
+
+it("restores the file if synchronous submission fails after a durable dequeue", () => {
+	const f = controllerFixture({
+		busy: () => {
+			throw new Error("cannot submit");
+		},
+	});
+	const path = `${f.lease.sessionPath}.held-inputs.json`;
+	const data = JSON.stringify([heldPrompt("saved")]);
+	writeFileSync(path, data);
+	expect(() => f.controller.recover(f.lease)).toThrow("cannot submit");
+	expect(readFileSync(path, "utf8")).toBe(data);
+});
+
+it("durably removes an input before its synchronous submission", () => {
+	const f = controllerFixture({
+		busy: () => {
+			expect(f.messages()).toEqual([]);
+			return true;
+		},
+	});
+	const path = `${f.lease.sessionPath}.held-inputs.json`;
+	writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
+	f.controller.recover(f.lease);
+	expect(f.messages()).toEqual([]);
+});

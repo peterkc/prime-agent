@@ -1167,15 +1167,17 @@ finally:
 			expect(otherManager.ownerSessionId).toBe(runtime.session.sessionId);
 			expect(emptyManager.ownerSessionId).toBe("");
 			cleanupSessionResources(mode === "empty" ? "" : undefined);
-			expect(stops.mock.contexts).toContain(emptyManager);
 			if (mode === "empty") {
+				expect(stops.mock.contexts).not.toContain(emptyManager);
 				expect(stops.mock.contexts).not.toContain(otherManager);
 				expect(text(await cell("x + 1", runtime)).trim()).toBe("42");
+				expect(text(await cell("x + 1", empty)).trim()).toBe("8");
 			} else {
+				expect(stops.mock.contexts).toContain(emptyManager);
 				expect(stops.mock.contexts).toContain(otherManager);
 				expect((await cell("x + 1", runtime)).isError).toBe(true);
+				expect((await cell("x + 1", empty)).isError).toBe(true);
 			}
-			expect((await cell("x + 1", empty)).isError).toBe(true);
 		},
 	);
 
