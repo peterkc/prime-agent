@@ -1,0 +1,357 @@
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { createConnection, createServer, type Socket } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
+import {
+	type Command,
+	DaemonError,
+	type Descriptor,
+	decodeCommand,
+	failure,
+	greeting,
+	type Reply,
+	socketPath,
+	type WorkerCommand,
+} from "./protocol.ts";
+import { writeAtomic } from "./storage.ts";
+
+// Startup may initialize an SDK and global extensions before accepting commands.
+const OPEN_MS = 60_000;
+// Kernel shutdown can spend 5s each draining executions, snapshotting, draining host requests and exiting.
+// Allow 10s more for the remaining extension cleanup and credential writes before escalation.
+const CLOSE_MS = 30_000;
+const ROSTER_OPEN_CONCURRENCY = 2;
+// Give disconnect and each signal time to take effect before escalating.
+const EXIT_MS = 5_000;
+async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new DaemonError("worker_timeout", label)), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+function launchWorker() {
+	return fork(new URL("./worker.js", import.meta.url), [], {
+		stdio: ["ignore", "ignore", "inherit", "ipc"],
+		execArgv: [],
+	});
+}
+class RootWorker {
+	readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+	readonly exited: Promise<void>;
+	readonly child: ReturnType<typeof launchWorker>;
+	constructor(child: ReturnType<typeof launchWorker>, onExit: () => void) {
+		this.child = child;
+		this.child.on("message", (reply: Reply) => {
+			const waiter = this.pending.get(reply.id);
+			if (!waiter) return;
+			this.pending.delete(reply.id);
+			if (reply.success) waiter.resolve(reply.data);
+			else waiter.reject(new DaemonError(reply.code, reply.error));
+		});
+		this.exited = new Promise((done) => {
+			// After an explicit IPC disconnect Node can emit exit without close (there are no stdio pipes to drain).
+			const finish = (error: Error) => {
+				onExit();
+				for (const waiter of this.pending.values()) waiter.reject(error);
+				this.pending.clear();
+				done();
+			};
+			this.child.once("exit", () =>
+				finish(new DaemonError("command_result_uncertain", "Worker exited after dispatch")),
+			);
+			this.child.on("error", (error) => {
+				if (this.child.pid === undefined) finish(new DaemonError("command_not_dispatched", error.message));
+				else if (this.child.exitCode !== null || this.child.signalCode !== null)
+					finish(new DaemonError("command_result_uncertain", error.message));
+				else {
+					for (const waiter of this.pending.values())
+						waiter.reject(new DaemonError("command_result_uncertain", error.message));
+					this.pending.clear();
+				}
+			});
+		});
+	}
+	send(command: WorkerCommand): Promise<unknown> {
+		if (!this.child.connected) throw new DaemonError("command_not_dispatched", "Worker is disconnected");
+		return new Promise((resolve, reject) => {
+			const id = randomUUID();
+			this.pending.set(id, { resolve, reject });
+			this.child.send({ id, command }, (error) => {
+				if (error && this.pending.delete(id)) reject(new DaemonError("command_result_uncertain", error.message));
+			});
+		});
+	}
+	async terminate() {
+		if (this.child.connected) this.child.disconnect();
+		for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+			try {
+				await bounded(this.exited, EXIT_MS, "Worker did not exit");
+				return;
+			} catch {
+				this.child.kill(signal);
+			}
+		}
+		await bounded(this.exited, EXIT_MS, "Worker survived SIGKILL");
+	}
+	async close() {
+		try {
+			await bounded(this.send({ type: "close" }), CLOSE_MS, "Worker did not close");
+		} catch (error) {
+			if (
+				this.child.exitCode === null &&
+				this.child.signalCode === null &&
+				!(error instanceof DaemonError && error.code === "worker_timeout")
+			)
+				throw error;
+		} finally {
+			await this.terminate();
+		}
+	}
+}
+interface Root {
+	descriptor: Descriptor;
+	worker?: RootWorker;
+	opening?: Promise<RootWorker>;
+	closing?: Promise<void>;
+	removing?: boolean;
+	lastError?: string;
+}
+export async function supervise(
+	launch = launchWorker,
+	ready: (pid: number) => void = (pid: number) => process.send?.({ ready: true, pid }),
+) {
+	const path = socketPath(),
+		dir = dirname(path),
+		roster = join(dir, "roster.json");
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const stat = lstatSync(dir);
+	if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error("Unsafe daemon socket directory");
+	chmodSync(dir, 0o700);
+	let lease: SessionLease;
+	try {
+		lease = acquireSessionLease(path);
+	} catch (error) {
+		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
+		throw error;
+	}
+	const roots = new Map<string, Root>();
+	const clients = new Set<Socket>();
+	let stopping = false;
+	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
+	const summary = (r: Root) => ({
+		...r.descriptor,
+		state: r.closing ? "stopping" : r.opening ? "starting" : r.worker ? "running" : "stopped",
+		workerPid: r.worker?.child.pid,
+		error: r.lastError,
+	});
+	async function open(root: Root, create: boolean): Promise<RootWorker> {
+		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
+			throw new DaemonError("command_not_dispatched", "Session is closing");
+		if (root.opening) return root.opening;
+		if (root.worker) return Promise.resolve(root.worker);
+		const worker = new RootWorker(launch(), () => {
+			if (root.worker === worker) root.worker = undefined;
+		});
+		root.worker = worker;
+		root.opening = (async () => {
+			try {
+				await bounded(
+					worker.send({ type: "open", descriptor: root.descriptor, create }),
+					OPEN_MS,
+					"Worker did not open",
+				);
+				root.lastError = undefined;
+				return worker;
+			} catch (error) {
+				root.lastError = String(error);
+				await worker.terminate();
+				throw error;
+			} finally {
+				root.opening = undefined;
+			}
+		})();
+		return root.opening;
+	}
+	function close(root: Root) {
+		root.closing ??= (async () => {
+			const w = root.opening
+				? await root.opening.catch((error) => {
+						if (root.worker) throw error;
+						return undefined;
+					})
+				: root.worker;
+			if (w) await w.close();
+		})().finally(() => {
+			root.closing = undefined;
+		});
+		return root.closing;
+	}
+	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
+		if (command.type === "list") return { pid: process.pid, sessions: Array.from(roots.values(), summary) };
+		if (command.type === "create") {
+			const id = randomUUID(),
+				cwd = resolve(command.cwd);
+			const path = command.sessionPath
+				? resolve(cwd, command.sessionPath)
+				: join(
+						getAgentDir(),
+						"sessions",
+						`--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
+						`${id}.jsonl`,
+					);
+			const root: Root = {
+				descriptor: { activeSessionId: id, cwd, sessionPath: path, name: command.name, model: command.model },
+			};
+			roots.set(id, root);
+			let worker: RootWorker;
+			try {
+				worker = await open(root, !command.sessionPath);
+				persist();
+			} catch (error) {
+				roots.delete(id);
+				persist();
+				if (root.worker) await close(root);
+				throw error;
+			}
+			if (command.message) {
+				try {
+					await worker.send({ type: "prompt", activeSessionId: id, message: command.message });
+				} catch (error) {
+					const result = failure(id, error);
+					return { ...summary(root), promptError: { code: result.code, message: result.error } };
+				}
+			}
+			return summary(root);
+		}
+		const root = roots.get(command.activeSessionId);
+		if (!root || root.removing || (root.closing && command.type !== "kill"))
+			throw new DaemonError("command_not_dispatched", "Session is not available");
+		if (command.type === "kill") {
+			root.removing = true;
+			try {
+				await close(root);
+			} catch (error) {
+				root.removing = false;
+				throw error;
+			}
+			roots.delete(command.activeSessionId);
+			persist();
+			return { closed: true };
+		}
+		if (command.type === "restart") await close(root);
+		const worker = await open(root, false);
+		if (command.type === "restart") return summary(root);
+		return worker.send(command.type === "prompt" ? command : { type: command.type });
+	}
+	let shutdown: { socket: Socket; id: string } | undefined;
+	let stop!: () => void;
+	const stopped = new Promise<void>((resolve) => {
+		stop = resolve;
+	});
+	const server = createServer((socket) => {
+		clients.add(socket);
+		socket.on("close", () => clients.delete(socket));
+		socket.on("error", () => socket.destroy());
+		socket.write(`${JSON.stringify(greeting)}\n`);
+		const lines = createInterface({ input: socket, crlfDelay: Infinity });
+		lines.on("line", async (line) => {
+			let id = "invalid";
+			let reply: Reply;
+			try {
+				const frame: unknown = JSON.parse(line);
+				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
+					id = frame.id;
+				const { command } = decodeCommand(frame);
+				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
+				if (command.type === "shutdown") {
+					stopping = true;
+					shutdown = { socket, id };
+					stop();
+					return;
+				}
+				const data = await dispatch(command);
+				reply = { id, success: true, data };
+			} catch (error) {
+				reply = failure(id, error);
+			}
+			if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+		});
+	});
+	try {
+		if (existsSync(path)) {
+			if (!lstatSync(path).isSocket()) throw new Error("Daemon path is not a socket");
+			const probe = createConnection(path);
+			try {
+				await once(probe, "connect");
+				throw new Error("Daemon socket already in use");
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "ECONNREFUSED")) throw error;
+			} finally {
+				probe.destroy();
+			}
+			unlinkSync(path);
+		}
+		if (existsSync(roster)) {
+			const descriptors: Descriptor[] = JSON.parse(readFileSync(roster, "utf8"));
+			for (const descriptor of descriptors) roots.set(descriptor.activeSessionId, { descriptor });
+		}
+		server.listen(path);
+		await once(server, "listening");
+		chmodSync(path, 0o600);
+		ready(process.pid);
+		const pending = Array.from(roots.values()).values();
+		async function recover() {
+			for (const root of pending) {
+				await open(root, false).catch(() => {
+					/* open records the cause for status. */
+				});
+			}
+		}
+		for (let i = 0; i < ROSTER_OPEN_CONCURRENCY; i++) void recover();
+		process.once("SIGTERM", stop);
+		await stopped;
+	} finally {
+		stopping = true;
+		process.off("SIGTERM", stop);
+		const results = await Promise.allSettled(Array.from(roots.values(), close));
+		// Closing the listener unlinks its Unix socket without closing the shutdown connection.
+		if (server.listening) server.close();
+		for (const socket of clients) if (socket !== shutdown?.socket) socket.destroy();
+		if (!shutdown) lease.release();
+		else {
+			const { socket, id } = shutdown;
+			let reply: Reply;
+			try {
+				lease.release();
+				const failed = results.find((result) => result.status === "rejected");
+				reply = failed ? failure(id, failed.reason) : { id, success: true, data: { stopped: true } };
+			} catch (error) {
+				reply = failure(id, error);
+			}
+			if (!socket.destroyed) socket.end(`${JSON.stringify(reply)}\n`, () => socket.destroy());
+		}
+	}
+}
+if (import.meta.main) {
+	try {
+		await supervise();
+	} catch (error) {
+		process.send?.({ error: String(error), code: (error as NodeJS.ErrnoException)?.code });
+		console.error(error);
+		process.exitCode = 1;
+	} finally {
+		if (process.connected) process.disconnect();
+	}
+}
