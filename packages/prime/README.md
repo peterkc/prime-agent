@@ -16,7 +16,7 @@ prime-agent daemon kill ID
 prime-agent daemon stop
 ```
 
-Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer when no run is active, even if inputs are suspended or queued for a later turn. If a worker dies, `list` shows its session as stopped. The next request or supervisor start reopens it. `kill` removes it from the startup roster without deleting its transcript. Do not resend a command whose result is uncertain; inspect the transcript first.
+Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer when no run is active, even if inputs are suspended or queued for a later turn. On a controlled supervisor stop or worker restart, the worker aborts the current turn, saves admitted local input that is not yet in the transcript, and saves a final Python kernel snapshot. Reopening the session submits those held inputs in order, once each. An unexpected worker exit drops admitted input that did not reach the transcript; a crash during recovery may also drop a held input, but will not replay it twice. `list` shows a dead worker as stopped. The next request or supervisor start reopens the session. `kill` removes it from the startup roster without deleting its transcript. Do not resend a command whose result is uncertain; inspect the transcript first.
 
 Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They skip resources from the project: settings, extensions, skills (including `.pi/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` and `APPEND_SYSTEM.md`.
 
@@ -42,5 +42,6 @@ To use an existing compatible Python interpreter instead, set `PRIME_AGENT_KERNE
 
 ## Python kernel limits
 
-- **Shared session ID:** If two runtimes in the same Prime Agent process use the same persisted session ID, closing either one stops the other runtime's Python kernel without a final snapshot. The other runtime's `ipython` tool refuses calls until you reload it. Plan 2b addresses this limit.
-- **External SIGINT:** Sending `SIGINT` to the Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush. Plan 2b addresses the `SIGINT` limit.
+Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.
+
+**External SIGINT without a daemon:** Sending `SIGINT` to a standalone Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush.

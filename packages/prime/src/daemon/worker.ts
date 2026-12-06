@@ -77,11 +77,16 @@ async function serve() {
 	let session: AgentSession | undefined;
 	let runtime: AgentSessionRuntime | undefined;
 	let lease: SessionLease | undefined;
+	let heldPath: string | undefined;
+	let opened = false;
 	async function dispose() {
 		try {
-			if (runtime) {
-				await runtime.dispose();
+			if (runtime && session && heldPath) {
+				await session.abort({ reason: "restart" });
 				await inputController.waitForIdle();
+				if (opened) inputController.hold(heldPath);
+				await runtime.dispose();
+				session.sessionManager.flushStorage();
 				runtime = undefined;
 				session = undefined;
 			}
@@ -95,6 +100,7 @@ async function serve() {
 			const { descriptor } = command;
 			lease = acquireSessionLease(descriptor.sessionPath);
 			const storage = new DaemonStorage(lease);
+			heldPath = `${lease.sessionPath}.held-inputs.json`;
 			const cwd = descriptor.cwd,
 				agentDir = getAgentDir();
 			const { settingsManager, resourceLoader } = await loadWorkerResources(cwd, agentDir);
@@ -110,7 +116,10 @@ async function serve() {
 				const max = Number(settings.rlmMaxDepth ?? process.env.RLM_MAX_DEPTH ?? 2);
 				if (!Number.isInteger(max) || max < 0) throw new Error("Invalid rlmMaxDepth");
 				storage.createHeader(cwd, descriptor.activeSessionId, 0, max);
-			} else if (!storage.read(lease.sessionPath)?.length) throw new Error("Missing hosted session");
+			} else {
+				storage.repair(lease.sessionPath);
+				if (!storage.read(lease.sessionPath)?.length) throw new Error("Missing hosted session");
+			}
 			const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
 
 			if (!command.create) {
@@ -146,6 +155,8 @@ async function serve() {
 			if (command.create && descriptor.name && session.sessionName !== descriptor.name)
 				session.setSessionName(descriptor.name);
 			await session.bindExtensions({ mode: "rpc" });
+			if (!command.create) inputController.recover(heldPath);
+			opened = true;
 			return { opened: true };
 		}
 		if (!session) throw new DaemonError("command_not_dispatched", "Session is not available");

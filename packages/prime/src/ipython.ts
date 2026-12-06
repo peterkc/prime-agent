@@ -60,8 +60,19 @@ class IpythonKernelProvisioner {
 				? join(this.agentDir, "session-artifacts", this.sessionId)
 				: undefined;
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
-			if ((sessionId === undefined || sessionId === this.sessionId) && !this.stopping)
+			if (this.stopping) return;
+			if (sessionId === undefined || (sessionId === "" && this.sessionId === "")) {
 				void this.shutdown({ snapshot: false });
+				return;
+			}
+			if (sessionId !== this.sessionId) return;
+			// Pi invalidates the disposing runtime's extension context before the ID-only cleanup broadcast.
+			// A still-active context belongs to another runtime, even when both share the same session ID.
+			try {
+				void ctx.sessionManager;
+			} catch {
+				void this.shutdown({ snapshot: false });
+			}
 		});
 	}
 
