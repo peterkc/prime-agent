@@ -1,10 +1,12 @@
-import { ChildProcess, fork } from "node:child_process";
+import { ChildProcess, execFile, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
@@ -51,6 +53,12 @@ async function start(launch = () => childFor()) {
 	await Promise.race([ready.promise, running]);
 }
 const create = (name = "ok") => request({ type: "create", cwd: dir, name }) as Promise<{ activeSessionId: string }>;
+const cli = (verb: string) =>
+	promisify(execFile)(process.execPath, [
+		fileURLToPath(new URL("../../dist/cli.js", import.meta.url)),
+		"daemon",
+		verb,
+	]);
 const roster = () => join(dir, "daemon", "roster.json");
 it("returns the created id alongside a rejected initial prompt", async () => {
 	await start(() =>
@@ -147,8 +155,11 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 		send("barrier", { type: "list" });
 		const barrier = await read();
 		if (verb === "shutdown") {
-			expect(existsSync(socketPath())).toBe(false);
-			expect(existsSync(`${socketPath()}.lock/owner.json`)).toBe(true);
+			await expect(cli("status")).rejects.toMatchObject({
+				code: 1,
+				stderr: expect.stringContaining("command_not_dispatched: Supervisor is shutting down"),
+			});
+			await expect(cli("start")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("ELOCKED:") });
 		}
 		expect(barrier).toMatchObject(
 			verb === "kill"
@@ -161,13 +172,29 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 			success: true,
 			data: verb === "kill" ? { closed: true } : { stopped: true },
 		});
-		if (verb === "shutdown") expect(existsSync(`${socketPath()}.lock`)).toBe(false);
+		if (verb === "shutdown") {
+			expect(existsSync(socketPath())).toBe(false);
+			expect(existsSync(`${socketPath()}.lock`)).toBe(false);
+		}
 	} finally {
 		fail();
 		socket.destroy();
 	}
 	if (verb === "kill") expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 	else await running;
+});
+it("reports a failed worker close on daemon stop after releasing its socket and lease", async () => {
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "close") return;
+			child.emit("message", { id: r.id, success: false, code: "x", error: "y" });
+			return true;
+		}),
+	);
+	await create();
+	await expect(cli("stop")).rejects.toMatchObject({ code: 1, stderr: "x: y\n" });
+	expect(existsSync(socketPath())).toBe(false);
+	expect(existsSync(`${socketPath()}.lock`)).toBe(false);
 });
 it("continues recovery after a queued root is removed", async () => {
 	writeRoster(["a", "b", "removed", "next"]);

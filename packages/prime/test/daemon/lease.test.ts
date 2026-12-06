@@ -66,6 +66,23 @@ describe("session listing", () => {
 		writeFileSync(join(dir, "no-header.jsonl"), '{"type":"session_info"}\n');
 		expect(storage.list(dir).map((s) => s.id)).toEqual(["good"]);
 	});
+	it("ignores a non-string session name", () => {
+		const { dir, storage } = listing();
+		writeFileSync(join(dir, "good.jsonl"), '{"type":"session_info","name":42}\n', { flag: "a" });
+		expect(storage.list(dir)).toMatchObject([{ id: "good", name: undefined }]);
+	});
+	it("lists other sessions when a transcript disappears after read", () => {
+		const { dir, storage } = listing();
+		const gone = join(dir, "gone.jsonl");
+		writeFileSync(gone, readFileSync(join(dir, "good.jsonl")));
+		const read = storage.read.bind(storage);
+		vi.spyOn(storage, "read").mockImplementation((path) => {
+			const entries = read(path);
+			if (path === gone) rmSync(gone);
+			return entries;
+		});
+		expect(storage.list(dir).map((s) => s.path)).toEqual([join(dir, "good.jsonl")]);
+	});
 	it("summarizes valid text beside malformed messages", () => {
 		const { dir, storage } = listing();
 		const file = join(dir, "good.jsonl");

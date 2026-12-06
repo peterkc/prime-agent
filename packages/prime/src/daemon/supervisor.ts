@@ -325,9 +325,9 @@ export async function supervise(
 	} finally {
 		stopping = true;
 		process.off("SIGTERM", stop);
+		const results = await Promise.allSettled(Array.from(roots.values(), close));
 		// Closing the listener unlinks its Unix socket without closing the shutdown connection.
 		if (server.listening) server.close();
-		const results = await Promise.allSettled(Array.from(roots.values(), close));
 		for (const socket of clients) if (socket !== shutdown?.socket) socket.destroy();
 		if (!shutdown) lease.release();
 		else {

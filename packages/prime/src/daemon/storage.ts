@@ -173,8 +173,10 @@ export class DaemonStorage implements SessionStorageBackend {
 			if (!name.endsWith(".jsonl")) continue;
 			const path = resolve(directory, name);
 			let entries: FileEntry[] | undefined;
+			let modified: Date;
 			try {
 				entries = this.read(path);
+				modified = statSync(path).mtime;
 			} catch {
 				continue;
 			}
@@ -185,7 +187,8 @@ export class DaemonStorage implements SessionStorageBackend {
 			let sessionName: string | undefined;
 			const messages: string[] = [];
 			for (const entry of entries) {
-				if (entry.type === "session_info") sessionName = entry.name?.trim() || undefined;
+				if (entry.type === "session_info" && typeof entry.name === "string")
+					sessionName = entry.name.trim() || undefined;
 				if (entry.type !== "message") continue;
 				messageCount++;
 				const { message } = entry;
@@ -208,7 +211,7 @@ export class DaemonStorage implements SessionStorageBackend {
 				name: sessionName,
 				parentSessionPath: header.parentSession,
 				created: new Date(header.timestamp),
-				modified: statSync(path).mtime,
+				modified,
 				messageCount,
 				firstMessage: firstMessage || "(no messages)",
 				allMessagesText: messages.join(" "),
