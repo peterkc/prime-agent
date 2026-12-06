@@ -6,6 +6,7 @@ import fs, {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -52,7 +53,7 @@ const cleanups: (() => void | Promise<void>)[] = [];
 beforeEach(() => {
 	trace = [];
 	bodyStart = performance.now();
-	dir = mkdtempSync(join(tmpdir(), "pd-restart-"));
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-restart-")));
 	vi.stubEnv(ENV_AGENT_DIR, join(dir, "a"));
 	mkdirSync(join(dir, "a"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -381,6 +382,29 @@ it.each(["success", "repair failure"] as const)("repairs torn append before writ
 	}
 });
 
+it("appends without joining a complete entry that lost its final newline", () => {
+	const lease = acquireSessionLease(join(dir, "fallback.jsonl"));
+	cleanups.push(() => lease.release());
+	const path = lease.sessionPath;
+	const storage = new DaemonStorage(lease);
+	storage.createHeader(dir, "fallback", 0, 2);
+	storage.repair(path);
+	const before = storage.read(path);
+	expect(before).toMatchObject([{ type: "session", id: "fallback" }]);
+	const entry = {
+		type: "custom" as const,
+		customType: "fixture",
+		id: "first",
+		parentId: null,
+		timestamp: "2026-12-06T00:00:00.000Z",
+	};
+	storage.append(path, entry);
+	writeFileSync(path, readFileSync(path, "utf8").trimEnd());
+	const next = { ...entry, id: "second", parentId: entry.id };
+	storage.append(path, next);
+	expect(storage.read(path)).toEqual([...before!, entry, next]);
+});
+
 function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	const root: Descriptor = { activeSessionId: "worker-test", cwd: dir, sessionPath };
 	const channel = Object.assign(new EventEmitter(), {
@@ -559,6 +583,35 @@ it.each(["schema mismatch", "duplicate ID"] as const)("opens after quarantining 
 	await worker.prompt("new input");
 	await worker.close();
 	expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ input: { text: "new input" } }]);
+});
+
+it("replays a queued custom message without display on the next prompt", async () => {
+	await localModel();
+	const extension = join(dir, "a", "extensions", "next-turn.ts");
+	writeFileSync(
+		extension,
+		`export default pi => pi.on("session_start", async () => {
+		await pi.sendMessage({ customType: "queued-note", content: "held note" }, { deliverAs: "nextTurn" });
+	});`,
+	);
+	const worker = workerFixture();
+	expect(await worker.open(true)).toMatchObject({ success: true });
+	expect(await worker.close()).toMatchObject({ success: true });
+	const path = heldPath(worker.root);
+	const pending = JSON.parse(readFileSync(path, "utf8"));
+	expect(pending).toMatchObject([
+		{ input: { behavior: "nextTurn", message: { customType: "queued-note", content: "held note" } } },
+	]);
+	expect(pending[0].input.message).not.toHaveProperty("display");
+	rmSync(extension);
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open(false)).toMatchObject({ success: true });
+	expect(existsSync(`${path}.rejected`)).toBe(false);
+	await reopened.prompt("continue");
+	await reopened.wait();
+	expect(transcript(worker.root).filter((entry) => entry.role === "custom")).toMatchObject([
+		{ customType: "queued-note", content: "held note" },
+	]);
 });
 
 it("logs recovered input preparation failure without replay", async () => {

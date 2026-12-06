@@ -42,7 +42,7 @@ const inputSchema = Type.Union([
 		message: Type.Object({
 			customType: Type.String(),
 			content: Type.Union([Type.String(), Type.Array(Type.Union([text, image]))]),
-			display: Type.Boolean(),
+			display: Type.Optional(Type.Boolean()),
 			details: Type.Optional(Type.Unknown()),
 		}),
 		triggerTurn: Type.Optional(Type.Boolean()),
@@ -211,7 +211,8 @@ export class DaemonInput implements SessionInputController {
 			writeAtomic(path, JSON.stringify(held.slice(index + 1)));
 			let ticket: InputTicket;
 			try {
-				ticket = this.admitLocal(item.input, item.id);
+				// Pi takes display as given at runtime, even when an untyped extension omits it.
+				ticket = this.admitLocal(item.input as SessionInput, item.id);
 			} catch (error) {
 				lease.assertHeld();
 				writeAtomic(path, JSON.stringify(held.slice(index)));
