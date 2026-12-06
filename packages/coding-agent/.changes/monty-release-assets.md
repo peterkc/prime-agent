@@ -1,0 +1,1 @@
+- Added Monty support to the Darwin arm64 standalone binary. Other standalone targets still run without Monty.

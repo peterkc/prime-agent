@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releasePlatforms } from "../../../scripts/release-platforms.mjs";
 import { writeClipboardBinaryBinding } from "./clipboard-binary-binding.mjs";
 import { copyBinaryAssets, forkBinaryVersion, setBinaryVersion, validateBinaryAssets } from "./copy-binary-assets.mjs";
 import { signMacosBinary } from "./macos-signature.mjs";
+import { montyPlatform, writeMontyBinaryBinding } from "./monty-binary-binding.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const packageDir = join(root, "packages/coding-agent");
@@ -17,6 +18,13 @@ if (args.length !== 0 && (args.length !== 2 || args[0] !== "--platform")) {
 	throw new Error(`Usage: npm run build:binary -- [--platform ${[...platforms, "all"].join("|")}]`);
 }
 if (platform !== "all" && !platforms.includes(platform)) throw new Error(`Unsupported binary platform: ${platform}`);
+
+if (
+	(platform === "all" || platform === montyPlatform) &&
+	!existsSync(join(root, "node_modules/@pydantic/monty-darwin-arm64/monty.darwin-arm64.node"))
+) {
+	throw new Error("Building darwin-arm64 requires @pydantic/monty-darwin-arm64. Run npm ci on an Apple silicon Mac.");
+}
 
 const bun = process.env.BUN_BINARY || "bun";
 const bunVersion = execFileSync(bun, ["--version"], { encoding: "utf8" }).trim();
@@ -51,32 +59,15 @@ for (const target of platform === "all" ? platforms : [platform]) {
 	const staging = mkdtempSync(join(outputRoot, ".build-"));
 	try {
 		writeClipboardBinaryBinding(join(packageDir, "dist/utils/clipboard-binary-binding.js"), target);
-		execFileSync(
-			bun,
-			[
-				"build",
-				"--compile",
-				"--minify",
-				"--keep-names",
-				"--bytecode",
-				"--format=esm",
-				"--external",
-				"koffi",
-				"--no-compile-autoload-dotenv",
-				"--no-compile-autoload-bunfig",
-				"--define",
-				`__PI_BUILD_ID__=${JSON.stringify(buildId)}`,
-				`--target=bun-${target}`,
-				"./dist/bun/cli.js",
-				"--outfile",
-				join(staging, "prime-agent"),
-			],
-			{ cwd: packageDir, stdio: "inherit" },
-		);
+		writeMontyBinaryBinding(join(packageDir, "dist/utils/monty-binary-binding.js"), target);
+		execFileSync(bun, ["run", "scripts/monty-binary-binding.mjs", target, join(staging, "prime-agent"), buildId], {
+			cwd: packageDir,
+			stdio: "inherit",
+		});
 		signMacosBinary(join(staging, "prime-agent"), target);
-		copyBinaryAssets(staging);
+		copyBinaryAssets(staging, target);
 		setBinaryVersion(staging, binaryVersion);
-		validateBinaryAssets(staging);
+		validateBinaryAssets(staging, target);
 		const destination = join(outputRoot, target);
 		rmSync(destination, { recursive: true, force: true });
 		renameSync(staging, destination);

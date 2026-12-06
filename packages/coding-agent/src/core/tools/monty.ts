@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { inspect } from "node:util";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Text } from "@earendil-works/pi-tui";
@@ -10,6 +10,7 @@ import { getPackageDir, isBunBinary } from "../../config.js";
 import { loadBundledMonty } from "../../utils/monty-binary-binding.js";
 import type { ToolDefinition } from "../extensions/types.js";
 import { createDeferred, errorMessage, type PythonToolCallContext } from "../kernel/shared.js";
+import { createDefaultPlatformProbe, detectLibc } from "../platform-fidelity.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import { type CodemodeNestedCall, createCodemodeToolDefinition } from "./codemode.js";
 import { replaceTabs, str } from "./render-utils.js";
@@ -27,8 +28,17 @@ export function loadMonty(
 	return wrapper;
 }
 
-export function montyWorkerPath(compiled = isBunBinary): string | undefined {
-	return compiled ? join(getPackageDir(), "monty", "monty") : undefined;
+export function montyWorkerPath(compiled = isBunBinary): string {
+	if (compiled) return resolve(getPackageDir(), "monty", "monty");
+	let platform = `${process.platform}-${process.arch}`;
+	if (process.platform === "linux") {
+		const { libc } = detectLibc(createDefaultPlatformProbe());
+		if (libc !== "musl" && libc !== "glibc") throw new Error("Monty cannot determine Linux libc for its worker");
+		platform += libc === "musl" ? "-musl" : "-gnu";
+	}
+	if (process.platform === "win32") platform += "-msvc";
+	const file = process.platform === "win32" ? "monty.exe" : "monty";
+	return createRequire(require.resolve("@pydantic/monty/node")).resolve(`@pydantic/monty-${platform}/${file}`);
 }
 
 export const montyDefaults = {

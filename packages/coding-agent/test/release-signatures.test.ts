@@ -175,6 +175,11 @@ function binaryAssets(directory: string, binary: Buffer): void {
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "prime-agent"), binary, { mode: 0o755 });
 	const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	if (directory.endsWith("/darwin-arm64")) {
+		mkdirSync(join(directory, "monty"));
+		copyFileSync(join(repository, "node_modules/@pydantic/monty-darwin-arm64/monty"), join(directory, "monty/monty"));
+		copyFileSync(join(repository, "node_modules/@pydantic/monty/LICENSE"), join(directory, "monty/LICENSE"));
+	}
 	for (const asset of ["models.bundled.json", "mcp-services.bundled.json"]) {
 		copyFileSync(join(packageDir, "dist", asset), join(directory, asset));
 	}
@@ -210,7 +215,8 @@ interface BinaryManifest {
 describe.skipIf(process.platform === "win32")("release archive executable identity", () => {
 	it("keeps every executable's bytes identical across stable and beta metadata rewrites", () => {
 		const binaries = join(root, "binaries");
-		const targets = [...NATIVE_PLATFORMS];
+		// Only Darwin arm64 hosts have the pinned optional package needed for this success row.
+		const targets = NATIVE_PLATFORMS.filter((target) => target !== "darwin-arm64" || platform === target);
 		for (const target of targets) binaryAssets(join(binaries, target), Buffer.from(`unchanged ${target} executable`));
 		for (const version of ["1.2.3", "1.2.3-beta.4.1.abcdef0"]) {
 			const output = join(root, version);
@@ -279,6 +285,7 @@ describe.skipIf(process.platform !== "darwin")("final native macOS validation", 
 			executableSha256: sha256(signedFixture()),
 		});
 		expect(evidence.signature).toContain("Signature=adhoc");
+		if (platform === "darwin-arm64") expect(result.stderr).toContain("monty/monty: valid on disk");
 		expect(evidence.manifestSha256).toBe(sha256(join(artifacts, "binaries.json")));
 		expect(evidence.inventorySha256).toBe(sha256(join(artifacts, "SHA256SUMS")));
 	});

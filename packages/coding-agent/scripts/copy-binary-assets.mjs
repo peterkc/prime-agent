@@ -1,10 +1,16 @@
+import { createHash } from "node:crypto";
 import { cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateBundledCatalogDir } from "./catalog-assets.mjs";
+import { montyPlatform } from "./monty-binary-binding.mjs";
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const root = resolve(packageDir, "../..");
+// Executable shipped in @pydantic/monty-darwin-arm64 1.7.0.
+const MONTY_WORKER_SHA256 = "b3d4f60e0c1211e003d685c527c6b341baac8a209462f1bdfbb3e180644b8718";
+// Full composite license from the pinned @pydantic/monty 1.7.0 package.
+const MONTY_LICENSE_SHA256 = "c11b12ac4d52e01d8446a52d2b3b1ca5fe3b36fc0edb643a8bbf6e1d7e377281";
 const excluded = new Set([
 	"node_modules",
 	".venv",
@@ -16,7 +22,7 @@ const excluded = new Set([
 	".DS_Store",
 ]);
 
-export const binaryAssets = [
+const commonAssets = [
 	"package.json",
 	"install.sh",
 	"README.md",
@@ -34,15 +40,36 @@ export const binaryAssets = [
 	"mcp-services.bundled.json",
 ];
 
+export function binaryAssets(platform) {
+	return platform === montyPlatform ? [...commonAssets, "monty/monty", "monty/LICENSE"] : commonAssets;
+}
+
+function checkMontyDirectory(directory, platform) {
+	const dir = join(directory, "monty");
+	const stat = lstatSync(dir, { throwIfNoEntry: false });
+	if (!stat) return;
+	if (platform !== montyPlatform || !stat.isDirectory()) throw new Error(`Unexpected Monty asset: ${dir}`);
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		if (!entry.isFile() || (entry.name !== "monty" && entry.name !== "LICENSE")) {
+			throw new Error(`Unexpected Monty asset: ${join(dir, entry.name)}`);
+		}
+	}
+}
+
 function includeBinaryAsset(source) {
 	return !source
 		.split(/[\\/]/)
 		.some((part) => excluded.has(part) || part.endsWith(".pyc") || part.endsWith(".egg-info"));
 }
 
-export function copyBinaryAssets(destination) {
+export function copyBinaryAssets(destination, platform) {
+	checkMontyDirectory(destination, platform);
 	mkdirSync(destination, { recursive: true });
+	const monty = join(root, "node_modules/@pydantic/monty-darwin-arm64");
+	if (platform === montyPlatform && !lstatSync(monty).isDirectory()) throw new Error(`Unexpected Monty asset: ${monty}`);
 	const sources = {
+		"monty/monty": join(monty, "monty"),
+		"monty/LICENSE": join(monty, "LICENSE"),
 		"package.json": join(packageDir, "package.json"),
 		"install.sh": join(root, "install.sh"),
 		"README.md": join(packageDir, "README.md"),
@@ -59,7 +86,8 @@ export function copyBinaryAssets(destination) {
 		"models.bundled.json": join(packageDir, "dist/models.bundled.json"),
 		"mcp-services.bundled.json": join(packageDir, "dist/mcp-services.bundled.json"),
 	};
-	for (const [name, source] of Object.entries(sources)) {
+	for (const name of binaryAssets(platform)) {
+		const source = sources[name];
 		const target = join(destination, name);
 		rmSync(target, { recursive: true, force: true });
 		cpSync(source, target, {
@@ -75,8 +103,23 @@ export function copyBinaryAssets(destination) {
 	}
 }
 
-export function validateBinaryAssets(directory) {
-	for (const name of binaryAssets) lstatSync(join(directory, name));
+export function validateBinaryAssets(directory, platform) {
+	checkMontyDirectory(directory, platform);
+	if (platform === montyPlatform) {
+		const worker = join(directory, "monty/monty");
+		if (!(lstatSync(worker).mode & 0o100)) throw new Error("Expected an owner-executable Monty worker: monty/monty");
+		const license = join(directory, "monty/LICENSE");
+		if (
+			!lstatSync(license).isFile() ||
+			createHash("sha256").update(readFileSync(license)).digest("hex") !== MONTY_LICENSE_SHA256
+		) {
+			throw new Error("Invalid Monty license: monty/LICENSE");
+		}
+		if (createHash("sha256").update(readFileSync(worker)).digest("hex") !== MONTY_WORKER_SHA256) {
+			throw new Error("Wrong Monty worker for darwin-arm64: monty/monty");
+		}
+	}
+	for (const name of binaryAssets(platform)) lstatSync(join(directory, name));
 	validateBundledCatalogDir(directory);
 	for (const name of [
 		"prime-agent-runtime/pyproject.toml",
@@ -119,5 +162,7 @@ export function setBinaryVersion(directory, version) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	copyBinaryAssets(resolve(process.argv[2] ?? join(packageDir, "dist")));
+	const [destination = join(packageDir, "dist"), platform = `${process.platform}-${process.arch}`] =
+		process.argv.slice(2);
+	copyBinaryAssets(resolve(destination), platform);
 }

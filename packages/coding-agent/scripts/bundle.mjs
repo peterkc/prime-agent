@@ -56,6 +56,7 @@ const result = await build({
 	// node_modules at runtime (and are loaded via createRequire/lazily anyway).
 	external: [
 		"koffi",
+		"@pydantic/monty",
 		"undici",
 		"@silvia-odwyer/photon-node",
 		"@mariozechner/clipboard",

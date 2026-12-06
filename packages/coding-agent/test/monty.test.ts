@@ -15,6 +15,7 @@ import type { ExtensionFactory } from "../src/core/extensions/types.js";
 import { createDeferred } from "../src/core/kernel/shared.js";
 import type { McpManager } from "../src/core/mcp/mcp-manager.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
+import * as platformFidelity from "../src/core/platform-fidelity.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
@@ -103,9 +104,19 @@ describe("monty", () => {
 		vi.stubEnv("PI_PACKAGE_DIR", dir);
 		try {
 			expect(montyWorkerPath(true)).toBe(join(dir, "monty", "monty"));
-			expect(montyWorkerPath(false)).toBeUndefined();
+			expect(montyWorkerPath(false)).toMatch(/node_modules[/\\]@pydantic[/\\]monty-[^/\\]+[/\\]monty(?:\.exe)?$/);
 		} finally {
 			vi.unstubAllEnvs();
+		}
+	});
+	it("refuses an unknown Linux libc instead of selecting a GNU worker", () => {
+		const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+		vi.spyOn(platformFidelity, "detectLibc").mockReturnValue({ libc: "unknown", version: "unknown" });
+		try {
+			Object.defineProperty(process, "platform", { value: "linux" });
+			expect(() => montyWorkerPath(false)).toThrow(/cannot determine Linux libc/i);
+		} finally {
+			Object.defineProperty(process, "platform", original);
 		}
 	});
 	it("rejects keyword tool calls before dispatch", async () => {
@@ -131,7 +142,12 @@ describe("monty", () => {
 		session.setActiveToolsByName(["monty"]);
 		expect(require.cache[entry]).toBe(initial);
 		expect(loaded).not.toHaveBeenCalledWith("@pydantic/monty/node");
-		expect(text(await tool(session).execute("first", { code: "20 + 22" }))).toBe("42");
+		vi.stubEnv("MONTY_BIN", dir); // An existing non-executable path would win Monty's default search.
+		try {
+			expect(text(await tool(session).execute("first", { code: "20 + 22" }))).toBe("42");
+		} finally {
+			vi.unstubAllEnvs();
+		}
 		expect(require.cache[entry]).toBeDefined();
 		expect(loaded).toHaveBeenCalledWith("@pydantic/monty/node");
 	});

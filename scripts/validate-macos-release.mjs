@@ -23,10 +23,11 @@ export function validateMacosRelease(artifactsDir, platform, referenceManifest, 
 		mkdirSync(extracted);
 		mkdirSync(home);
 		execFileSync("tar", ["-xzf", join(artifactsDir, release.file), "-C", extracted], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-		validateBinaryAssets(extracted);
+		validateBinaryAssets(extracted, platform);
 		const binary = join(extracted, "prime-agent");
 		if (sha256File(binary) !== release.executableSha256) throw new Error("Extracted executable checksum mismatch");
 		verifyMacosBinary(binary, platform);
+		if (platform === "darwin-arm64") verifyMacosBinary(join(extracted, "monty/monty"), platform);
 		const display = spawnSync("/usr/bin/codesign", ["--display", "--verbose=4", binary], { encoding: "utf8" });
 		if (display.status !== 0) throw new Error(`Cannot inspect signature: ${display.stderr}`);
 		const signature = display.stderr;
