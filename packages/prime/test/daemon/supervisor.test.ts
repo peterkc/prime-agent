@@ -146,6 +146,10 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 		send("closing", verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
 		send("barrier", { type: "list" });
 		const barrier = await read();
+		if (verb === "shutdown") {
+			expect(existsSync(socketPath())).toBe(false);
+			expect(existsSync(`${socketPath()}.lock/owner.json`)).toBe(true);
+		}
 		expect(barrier).toMatchObject(
 			verb === "kill"
 				? { id: "barrier", data: { sessions: [{ state: "stopping" }] } }
@@ -157,6 +161,7 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 			success: true,
 			data: verb === "kill" ? { closed: true } : { stopped: true },
 		});
+		if (verb === "shutdown") expect(existsSync(`${socketPath()}.lock`)).toBe(false);
 	} finally {
 		fail();
 		socket.destroy();

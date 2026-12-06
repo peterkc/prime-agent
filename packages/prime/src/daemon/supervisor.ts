@@ -198,14 +198,8 @@ export async function supervise(
 		});
 		return root.closing;
 	}
-	async function dispatch(command: Command): Promise<unknown> {
-		if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
+	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
 		if (command.type === "list") return { pid: process.pid, sessions: Array.from(roots.values(), summary) };
-		if (command.type === "shutdown") {
-			stopping = true;
-			await Promise.all(Array.from(roots.values(), close));
-			return { stopped: true };
-		}
 		if (command.type === "create") {
 			const id = randomUUID(),
 				cwd = resolve(command.cwd);
@@ -261,6 +255,7 @@ export async function supervise(
 		if (command.type === "restart") return summary(root);
 		return worker.send(command.type === "prompt" ? command : { type: command.type });
 	}
+	let shutdown: { socket: Socket; id: string } | undefined;
 	let stop!: () => void;
 	const stopped = new Promise<void>((resolve) => {
 		stop = resolve;
@@ -273,23 +268,25 @@ export async function supervise(
 		const lines = createInterface({ input: socket, crlfDelay: Infinity });
 		lines.on("line", async (line) => {
 			let id = "invalid";
-			let shutdown = false;
 			let reply: Reply;
 			try {
 				const frame: unknown = JSON.parse(line);
 				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
 					id = frame.id;
 				const { command } = decodeCommand(frame);
-				shutdown = command.type === "shutdown" && !stopping;
+				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
+				if (command.type === "shutdown") {
+					stopping = true;
+					shutdown = { socket, id };
+					stop();
+					return;
+				}
 				const data = await dispatch(command);
 				reply = { id, success: true, data };
 			} catch (error) {
 				reply = failure(id, error);
 			}
-			if (shutdown) {
-				socket.end(`${JSON.stringify(reply)}\n`, stop);
-				if (socket.destroyed) stop();
-			} else if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+			if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
 		});
 	});
 	try {
@@ -328,12 +325,22 @@ export async function supervise(
 	} finally {
 		stopping = true;
 		process.off("SIGTERM", stop);
-		for (const socket of clients) socket.destroy();
-		if (server.listening) await new Promise<void>((done) => server.close(() => done()));
-		try {
-			await Promise.allSettled(Array.from(roots.values(), close));
-		} finally {
-			lease.release();
+		// Closing the listener unlinks its Unix socket without closing the shutdown connection.
+		if (server.listening) server.close();
+		const results = await Promise.allSettled(Array.from(roots.values(), close));
+		for (const socket of clients) if (socket !== shutdown?.socket) socket.destroy();
+		if (!shutdown) lease.release();
+		else {
+			const { socket, id } = shutdown;
+			let reply: Reply;
+			try {
+				lease.release();
+				const failed = results.find((result) => result.status === "rejected");
+				reply = failed ? failure(id, failed.reason) : { id, success: true, data: { stopped: true } };
+			} catch (error) {
+				reply = failure(id, error);
+			}
+			if (!socket.destroyed) socket.end(`${JSON.stringify(reply)}\n`, () => socket.destroy());
 		}
 	}
 }

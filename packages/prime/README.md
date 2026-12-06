@@ -22,7 +22,7 @@ Hosted sessions load global resources, including Prime’s built-in Python exten
 
 If a global extension tries to create, fork or switch sessions, the hosted root becomes unusable until you restart it.
 
-A daemon worker holds the writer lease for its transcript. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. Do not use `--session` or `-c` outside the daemon to write a hosted transcript. Interactive attach is planned for stage 2c.
+A daemon worker holds the writer lease for its transcript. After a supervisor crash, a session whose old worker is still shutting down reports `session_already_active` until that worker exits, and the next request reopens it. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. Do not use `--session` or `-c` outside the daemon to write a hosted transcript. Interactive attach is planned for stage 2c.
 
 ## Python tool
 

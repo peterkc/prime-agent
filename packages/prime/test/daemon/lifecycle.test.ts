@@ -168,6 +168,12 @@ describe("hosted roots", () => {
 		});
 		expect(globSync("sessions/**/*.jsonl", { cwd: f.agent })).toEqual([]);
 	});
+	it("starts a new supervisor immediately after stop", async () => {
+		await f.cli("stop");
+		expect(existsSync(f.path)).toBe(false);
+		expect(existsSync(`${f.path}.lock`)).toBe(false);
+		expect((await f.cli("start")).pid).not.toBe(pid);
+	});
 	it("refuses to replace a live supervisor", async () => {
 		await expect(f.cli("start")).rejects.toMatchObject({ stderr: expect.stringContaining("ELOCKED:") });
 		expect(await f.cli("status")).toMatchObject({ pid });
@@ -180,7 +186,7 @@ describe("hosted roots", () => {
 		expect(unix.status, unix.stderr).toBe(0);
 		expect(unix.stdout).toContain(f.path);
 
-		const tcp = spawnSync("lsof", [...forSupervisor, "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
+		const tcp = spawnSync("lsof", [...forSupervisor, "-w", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
 		if (tcp.error) throw tcp.error;
 		expect(tcp.stdout).toBe("");
 		expect(tcp.stderr).toBe("");
