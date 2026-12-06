@@ -309,7 +309,7 @@ let signalHandlersInstalled = false;
 
 registerSessionResourceCleanup((sessionId) => {
 	for (const k of liveKernels) {
-		if (sessionId === undefined || (sessionId === "" && k.ownerSessionId === "")) {
+		if (sessionId === undefined) {
 			// Session-specific cleanup belongs to the extension that owns the runtime.
 			if (!k.isShuttingDown) void k.shutdown({ snapshot: false });
 		}

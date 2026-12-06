@@ -16,13 +16,16 @@ import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	AgentSession,
+	CURRENT_SESSION_VERSION,
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
 	ENV_AGENT_DIR,
+	ENV_PREFIX,
 	ModelRuntime,
 	type SessionInputPort,
 	SessionManager,
@@ -38,6 +41,7 @@ import { serveWorker } from "../../src/daemon/worker.ts";
 import ipython from "../../src/ipython.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 
+const kernelVenvVariable = `${ENV_PREFIX}_KERNEL_VENV`;
 let dir: string;
 let trace: { label: string; ms: number }[];
 let bodyStart = 0;
@@ -55,6 +59,10 @@ beforeEach(() => {
 	bodyStart = performance.now();
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-restart-")));
 	vi.stubEnv(ENV_AGENT_DIR, join(dir, "a"));
+	vi.stubEnv(
+		kernelVenvVariable,
+		process.env[kernelVenvVariable] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+	);
 	mkdirSync(join(dir, "a"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 });
@@ -257,7 +265,8 @@ describe("daemon recovery", () => {
 	});
 });
 
-it.each(["runtime", "session"] as const)("closing one %s keeps another equal-ID kernel alive", async (mode) => {
+const disposalCases = ["runtime", "session", "empty-ID runtime"] as const;
+it.each(disposalCases)("closing one %s keeps another equal-ID kernel alive", async (mode) => {
 	const faux = fauxProvider();
 	const modelRuntime = await ModelRuntime.create({
 		authPath: join(dir, "auth.json"),
@@ -291,19 +300,36 @@ it.each(["runtime", "session"] as const)("closing one %s keeps another equal-ID 
 			diagnostics: services.diagnostics,
 		};
 	};
-	const firstManager = SessionManager.create(dir, join(dir, "sessions"));
-	firstManager.appendSessionInfo("lead");
-	firstManager.flushStorage();
-	const path = firstManager.getSessionFile()!;
 	const open = async (sessionManager: SessionManager) => {
-		const runtime = await createAgentSessionRuntime(factory, { cwd: dir, agentDir: join(dir, "a"), sessionManager });
+		const runtime = await createAgentSessionRuntime(factory, {
+			cwd: dir,
+			agentDir: join(dir, "a"),
+			sessionManager,
+		});
 		await runtime.session.bindExtensions({});
 		cleanups.push(() => runtime.dispose());
 		return runtime;
 	};
+	const empty = () =>
+		SessionManager.inMemory(dir, undefined, [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "",
+				timestamp: new Date().toISOString(),
+				cwd: dir,
+			},
+		]);
+	const firstManager = mode === "empty-ID runtime" ? empty() : SessionManager.create(dir, join(dir, "sessions"));
+	const path = firstManager.getSessionFile();
+	if (path) {
+		firstManager.appendSessionInfo("lead");
+		firstManager.flushStorage();
+	}
 	const first = await open(firstManager);
-	const second = await open(SessionManager.open(path));
+	const second = await open(path ? SessionManager.open(path) : empty());
 	expect(first.session.sessionId).toBe(second.session.sessionId);
+	if (mode === "empty-ID runtime") expect(first.session.sessionId).toBe("");
 	async function cell(runtime: typeof first, code: string) {
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" }),
@@ -316,8 +342,8 @@ it.each(["runtime", "session"] as const)("closing one %s keeps another equal-ID 
 	}
 	await cell(first, "first_value = 1");
 	await cell(second, "second_value = 41");
-	if (mode === "runtime") await first.dispose();
-	else first.session.dispose();
+	if (mode === "session") first.session.dispose();
+	else await first.dispose();
 	expect(await cell(second, "print(second_value + 1)")).toEqual([
 		expect.objectContaining({ type: "text", text: expect.stringContaining("42") }),
 	]);

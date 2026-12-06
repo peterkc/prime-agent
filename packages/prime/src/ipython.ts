@@ -61,7 +61,7 @@ class IpythonKernelProvisioner {
 				: undefined;
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
 			if (this.stopping) return;
-			if (sessionId === undefined || (sessionId === "" && this.sessionId === "")) {
+			if (sessionId === undefined) {
 				void this.shutdown({ snapshot: false });
 				return;
 			}
