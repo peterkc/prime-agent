@@ -35,19 +35,20 @@ export function assembleBinaryArchives({ binaryDir, artifactsDir, version, requi
 	const archives = [];
 	for (const platform of targets) {
 		const source = join(binaryDir, platform);
-		validateBinaryAssets(source);
+		validateBinaryAssets(source, platform);
+		const assets = binaryAssets(platform);
 		const binary = join(source, "prime-agent");
 		if (!statSync(binary).isFile() || !(statSync(binary).mode & 0o111))
 			throw new Error(`Missing executable: ${binary}`);
 		const staging = mkdtempSync(join(tmpdir(), "prime-agent-archive-"));
 		try {
-			for (const name of ["prime-agent", ...binaryAssets])
+			for (const name of ["prime-agent", ...assets])
 				cpSync(join(source, name), join(staging, name), { recursive: true });
 			setBinaryVersion(staging, version);
 			chmodSync(join(staging, "prime-agent"), 0o755);
 			const file = `prime-agent-${version}-${platform}.tar.gz`;
 			const output = join(artifactsDir, file);
-			execFileSync("tar", ["-czf", output, "-C", staging, "prime-agent", ...binaryAssets], {
+			execFileSync("tar", ["-czf", output, "-C", staging, "prime-agent", ...assets], {
 				env: { ...process.env, COPYFILE_DISABLE: "1" },
 			});
 			archives.push({

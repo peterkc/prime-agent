@@ -23,7 +23,7 @@ export function validateMacosRelease(artifactsDir, platform, referenceManifest, 
 		mkdirSync(extracted);
 		mkdirSync(home);
 		execFileSync("tar", ["-xzf", join(artifactsDir, release.file), "-C", extracted], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-		validateBinaryAssets(extracted);
+		validateBinaryAssets(extracted, platform);
 		const binary = join(extracted, "prime-agent");
 		if (sha256File(binary) !== release.executableSha256) throw new Error("Extracted executable checksum mismatch");
 		verifyMacosBinary(binary, platform);

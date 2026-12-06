@@ -103,7 +103,7 @@ describe("monty", () => {
 		vi.stubEnv("PI_PACKAGE_DIR", dir);
 		try {
 			expect(montyWorkerPath(true)).toBe(join(dir, "monty", "monty"));
-			expect(montyWorkerPath(false)).toBeUndefined();
+			expect(montyWorkerPath(false)).toMatch(/node_modules[/\\]@pydantic[/\\]monty-[^/\\]+[/\\]monty(?:\.exe)?$/);
 		} finally {
 			vi.unstubAllEnvs();
 		}
@@ -131,7 +131,12 @@ describe("monty", () => {
 		session.setActiveToolsByName(["monty"]);
 		expect(require.cache[entry]).toBe(initial);
 		expect(loaded).not.toHaveBeenCalledWith("@pydantic/monty/node");
-		expect(text(await tool(session).execute("first", { code: "20 + 22" }))).toBe("42");
+		vi.stubEnv("MONTY_BIN", dir); // An existing non-executable path would win Monty's default search.
+		try {
+			expect(text(await tool(session).execute("first", { code: "20 + 22" }))).toBe("42");
+		} finally {
+			vi.unstubAllEnvs();
+		}
 		expect(require.cache[entry]).toBeDefined();
 		expect(loaded).toHaveBeenCalledWith("@pydantic/monty/node");
 	});

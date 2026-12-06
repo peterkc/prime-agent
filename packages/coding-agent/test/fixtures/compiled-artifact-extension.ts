@@ -1,7 +1,10 @@
+import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, getApiProvider, registerFauxProvider } from "@earendil-works/pi-ai";
 import { DefaultResourceLoader, type ExtensionAPI, getAgentDir, initTheme } from "@earendil-works/pi-coding-agent";
+
+import { Type } from "typebox";
 
 export default function artifactExtension(pi: ExtensionAPI): void {
 	const faux = registerFauxProvider({
@@ -40,6 +43,30 @@ export default function artifactExtension(pi: ExtensionAPI): void {
 				return fauxAssistantMessage(JSON.stringify(results));
 			},
 		]);
+	} else if (process.env.PRIME_AGENT_ARTIFACT_CASE === "monty") {
+		pi.registerTool({
+			name: "artifact_ping",
+			label: "Ping",
+			description: "Return the fixture number.",
+			parameters: Type.Object({}),
+			async execute() {
+				return { content: [{ type: "text", text: "21" }], details: {} };
+			},
+		});
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("monty", { code: 'int(await call("artifact_ping", {})) * 2' }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("artifact_ping", {}), { stopReason: "toolUse" }),
+			(context) => {
+				const results = context.messages.filter((message) => message.role === "toolResult");
+				const worker = join(process.env.PI_PACKAGE_DIR ?? dirname(process.execPath), "monty/monty");
+				const running = execFileSync("ps", ["-axww", "-o", "command="], { encoding: "utf8" })
+					.split("\n")
+					.some((line) => line === worker || line.startsWith(`${worker} `));
+				return fauxAssistantMessage(JSON.stringify({ results, running }));
+			},
+		]);
 	} else {
 		faux.setResponses([
 			(context) => {
@@ -64,7 +91,10 @@ export default function artifactExtension(pi: ExtensionAPI): void {
 		const skills = resources.getSkills().skills;
 		if (
 			!skills.length ||
-			skills.some((skill) => !skill.filePath.startsWith(join(dirname(process.execPath), "skills")))
+			skills.some(
+				(skill) =>
+					!skill.filePath.startsWith(join(process.env.PI_PACKAGE_DIR ?? dirname(process.execPath), "skills")),
+			)
 		) {
 			throw new Error("Bundled skills did not resolve from the extracted archive");
 		}

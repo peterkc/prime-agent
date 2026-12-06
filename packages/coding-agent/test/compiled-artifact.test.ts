@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
 	closeSync,
 	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -278,6 +279,44 @@ writeFileSync(join(process.cwd(), "hot-runtime.json"), JSON.stringify({ value, e
 			expect((await client.request({ type: "list" })).success).toBe(true);
 		} finally {
 			client.close();
+		}
+	});
+
+	it.each(["present", "missing"])("uses only the packaged Monty worker: %s", async (asset) => {
+		const supported = process.platform === "darwin" && process.arch === "arm64";
+		const packageDir = asset === "missing" ? join(home, "package") : extracted;
+		const worker = join(packageDir, "monty/monty");
+		const decoyDir = join(home, "decoy");
+		mkdirSync(decoyDir);
+		const decoy = join(decoyDir, "monty");
+		writeFileSync(decoy, '#!/bin/sh\nprintf started > "$HOME/decoy-started"\nexit 1\n', { mode: 0o755 });
+		if (asset === "missing") {
+			cpSync(extracted, packageDir, { recursive: true });
+			rmSync(worker, { force: true });
+		}
+		const result = await run([...sessionArgs(), "--tools", "monty,artifact_ping", "-p", "artifact monty"], {
+			PRIME_AGENT_ARTIFACT_CASE: "monty",
+			PI_PACKAGE_DIR: packageDir,
+			MONTY_BIN: asset === "missing" ? decoy : join(decoyDir, "absent"),
+			PATH: `${decoyDir}:${environment.PATH}`,
+		});
+		expect(result.code, result.stderr).toBe(0);
+		const { results, running } = JSON.parse(result.stdout);
+		expect(results).toHaveLength(2);
+		expect(results[1]).toMatchObject({ toolName: "artifact_ping", isError: false, content: [{ text: "21" }] });
+		expect(existsSync(join(home, "decoy-started"))).toBe(false);
+		if (supported && asset === "present") {
+			expect(results[0]).toMatchObject({
+				toolName: "monty",
+				isError: false,
+				content: [{ text: "42" }],
+				details: { calls: [{ name: "artifact_ping", status: "ok" }] },
+			});
+			expect(running).toBe(true);
+		} else {
+			expect(results[0]).toMatchObject({ toolName: "monty", isError: true });
+			expect(results[0].content[0].text).toContain(supported ? worker : "Monty is unsupported");
+			expect(running).toBe(false);
 		}
 	});
 

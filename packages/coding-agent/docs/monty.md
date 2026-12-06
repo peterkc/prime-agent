@@ -2,7 +2,7 @@
 
 `monty` runs a fresh script in a sandboxed subset of Python. It does not run a shell, install packages, or keep variables between calls. Enable it with `"monty": true` in [settings](settings.md) or select it explicitly, for example with `--tools monty,ipython`.
 
-The standalone binary has no Monty binding. It lists `monty` when active, but calls fail with `Monty is unsupported on <platform>-<arch>`.
+The Darwin arm64 standalone archive includes Monty. Other standalone binaries list `monty` when active, but calls fail with `Monty is unsupported on <platform>-<arch>`.
 
 For a mounted read, pass `code` such as:
 

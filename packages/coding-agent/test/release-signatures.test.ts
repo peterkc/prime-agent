@@ -175,6 +175,11 @@ function binaryAssets(directory: string, binary: Buffer): void {
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "prime-agent"), binary, { mode: 0o755 });
 	const packageDir = dirname(dirname(fileURLToPath(import.meta.url)));
+	if (directory.endsWith("/darwin-arm64")) {
+		mkdirSync(join(directory, "monty"));
+		writeFileSync(join(directory, "monty/monty"), binary, { mode: 0o755 });
+		copyFileSync(join(repository, "node_modules/@pydantic/monty/LICENSE"), join(directory, "monty/LICENSE"));
+	}
 	for (const asset of ["models.bundled.json", "mcp-services.bundled.json"]) {
 		copyFileSync(join(packageDir, "dist", asset), join(directory, asset));
 	}
