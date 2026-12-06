@@ -67,9 +67,9 @@ it("copies Monty assets through the CLI for the host or an explicit target", () 
 	for (const targetArgs of [[], [target]]) {
 		const dir = join(root, targetArgs[0] ?? "host");
 		execFileSync("npm", ["run", "copy-binary-assets", "--", dir, ...targetArgs], { cwd: pkg, stdio: "pipe" });
-		expect(existsSync(join(dir, "monty/monty"))).toBe(
-			targetArgs.length === 0 && process.platform === "darwin" && process.arch === "arm64",
-		);
+		const hasMonty = targetArgs.length === 0 && process.platform === "darwin" && process.arch === "arm64";
+		expect(existsSync(join(dir, "monty/monty"))).toBe(hasMonty);
+		expect(existsSync(join(dir, "monty/LICENSE"))).toBe(hasMonty);
 	}
 	if (process.platform !== "darwin" || process.arch !== "arm64") {
 		const dir = join(root, "darwin-arm64");

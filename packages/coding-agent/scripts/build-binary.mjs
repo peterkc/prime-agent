@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releasePlatforms } from "../../../scripts/release-platforms.mjs";
 import { writeClipboardBinaryBinding } from "./clipboard-binary-binding.mjs";
 import { copyBinaryAssets, forkBinaryVersion, setBinaryVersion, validateBinaryAssets } from "./copy-binary-assets.mjs";
 import { signMacosBinary } from "./macos-signature.mjs";
-import { writeMontyBinaryBinding } from "./monty-binary-binding.mjs";
+import { montyPlatform, writeMontyBinaryBinding } from "./monty-binary-binding.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const packageDir = join(root, "packages/coding-agent");
@@ -18,6 +18,13 @@ if (args.length !== 0 && (args.length !== 2 || args[0] !== "--platform")) {
 	throw new Error(`Usage: npm run build:binary -- [--platform ${[...platforms, "all"].join("|")}]`);
 }
 if (platform !== "all" && !platforms.includes(platform)) throw new Error(`Unsupported binary platform: ${platform}`);
+
+if (
+	(platform === "all" || platform === montyPlatform) &&
+	!existsSync(join(root, "node_modules/@pydantic/monty-darwin-arm64/monty.darwin-arm64.node"))
+) {
+	throw new Error("Building darwin-arm64 requires @pydantic/monty-darwin-arm64. Run npm ci on an Apple silicon Mac.");
+}
 
 const bun = process.env.BUN_BINARY || "bun";
 const bunVersion = execFileSync(bun, ["--version"], { encoding: "utf8" }).trim();

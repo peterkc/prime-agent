@@ -31,8 +31,11 @@ export function loadMonty(
 export function montyWorkerPath(compiled = isBunBinary): string {
 	if (compiled) return resolve(getPackageDir(), "monty", "monty");
 	let platform = `${process.platform}-${process.arch}`;
-	if (process.platform === "linux")
-		platform += detectLibc(createDefaultPlatformProbe()).libc === "musl" ? "-musl" : "-gnu";
+	if (process.platform === "linux") {
+		const { libc } = detectLibc(createDefaultPlatformProbe());
+		if (libc !== "musl" && libc !== "glibc") throw new Error("Monty cannot determine Linux libc for its worker");
+		platform += libc === "musl" ? "-musl" : "-gnu";
+	}
 	if (process.platform === "win32") platform += "-msvc";
 	const file = process.platform === "win32" ? "monty.exe" : "monty";
 	return createRequire(require.resolve("@pydantic/monty/node")).resolve(`@pydantic/monty-${platform}/${file}`);

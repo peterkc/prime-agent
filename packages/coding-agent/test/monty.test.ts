@@ -16,6 +16,7 @@ import { createDeferred } from "../src/core/kernel/shared.js";
 import type { McpManager } from "../src/core/mcp/mcp-manager.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { createAgentSession } from "../src/core/sdk.js";
+import * as platformFidelity from "../src/core/platform-fidelity.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { createSecretMatcher, redactToolOutput } from "../src/core/tool-output-redaction.js";
@@ -106,6 +107,16 @@ describe("monty", () => {
 			expect(montyWorkerPath(false)).toMatch(/node_modules[/\\]@pydantic[/\\]monty-[^/\\]+[/\\]monty(?:\.exe)?$/);
 		} finally {
 			vi.unstubAllEnvs();
+		}
+	});
+	it("refuses an unknown Linux libc instead of selecting a GNU worker", () => {
+		const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+		vi.spyOn(platformFidelity, "detectLibc").mockReturnValue({ libc: "unknown", version: "unknown" });
+		try {
+			Object.defineProperty(process, "platform", { value: "linux" });
+			expect(() => montyWorkerPath(false)).toThrow(/cannot determine Linux libc/i);
+		} finally {
+			Object.defineProperty(process, "platform", original);
 		}
 	});
 	it("rejects keyword tool calls before dispatch", async () => {

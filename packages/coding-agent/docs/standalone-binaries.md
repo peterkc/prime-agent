@@ -41,6 +41,7 @@ npm run build:binary -- --platform all
 ```
 
 The first command builds the host platform; the second cross-compiles every release target listed in `scripts/release-platforms.mjs`. A single target can also be selected with `--platform linux-x64-musl`. Both commands compile the workspace TypeScript packages using the committed model catalog, then bundle the existing Bun CLI entry. They do not install dependencies or change the lockfile. Output goes to `packages/coding-agent/binaries/<platform>/`.
+Building `darwin-arm64`, including through `--platform all`, needs the pinned `@pydantic/monty-darwin-arm64` package that `npm ci` installs on Apple silicon Macs.
 
 Assemble local archives from the repository root:
 
