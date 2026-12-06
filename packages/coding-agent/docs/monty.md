@@ -14,7 +14,7 @@ lines[:5]
 
 By default `/workspace` shows the session's current directory. Use `mount` to select an existing directory. Mounting the session directory or a subfolder needs no extra tool. Mounting an outside directory requires an active read, ipython, or bash tool. Relative paths resolve from the session directory. Writes go to an in-memory overlay and disappear after the call. If a write or overlay allocation exceeds its quota, the operation fails without changing the host. The script may catch that refusal and continue. An uncaught refusal fails the call.
 
-Use `await call(name, args)` only for tools active in the session. The same checks, hooks, exclusions and registered-secret masking apply as in `rlm.tools`. You cannot call `ipython`, `codemode`, `monty` or ACP MCP wrappers from the script. The overlay does not contain or undo the effects of tools you call. Results include the final status of nested calls. Sequential tool calls in the same session wait for earlier sequential calls to finish, even across Monty runs when a tool ignores cancellation.
+Use `await call(name, args)` only for tools active in the session. The same checks, hooks, exclusions and registered-secret masking apply as in `rlm.tools`. You cannot call `ipython`, `codemode`, `monty` or ACP MCP wrappers from the script. The overlay does not contain or undo the effects of tools you call. Results include the final status of nested calls. Sequential tools that Monty scripts call in the same session wait for earlier ones to finish, even across Monty runs when a tool ignores cancellation.
 
 ## Model-visible description
 

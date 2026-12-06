@@ -11654,7 +11654,7 @@ export class AgentSession {
 				} finally {
 					call.finish();
 					// An aborted checked call can return before its tool stops executing.
-					if (execution && release) void Promise.resolve(execution).then(release, release);
+					if (execution && release) void execution.then(release, release);
 					else release?.();
 				}
 			},
