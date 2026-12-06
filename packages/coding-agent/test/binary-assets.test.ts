@@ -71,6 +71,12 @@ it("copies Monty assets through the CLI for the host or an explicit target", () 
 			targetArgs.length === 0 && process.platform === "darwin" && process.arch === "arm64",
 		);
 	}
+	if (process.platform !== "darwin" || process.arch !== "arm64") {
+		const dir = join(root, "darwin-arm64");
+		expect(() =>
+			execFileSync("npm", ["run", "copy-binary-assets", "--", dir, "darwin-arm64"], { cwd: pkg, stdio: "pipe" }),
+		).toThrow(/ENOENT[^\n]*@pydantic[/\\]monty-darwin-arm64/);
+	}
 });
 
 it.each(["stale", "linked directory", "linked worker", "linked license"])("rejects %s before copying", (fault) => {
