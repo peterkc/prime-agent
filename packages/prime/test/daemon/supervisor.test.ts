@@ -1,22 +1,19 @@
-import { ChildProcess, execFile, fork } from "node:child_process";
+import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
-import { failure, protocol, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
+import { failure, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
+import { wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "pd-unit-"));
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-unit-")));
 	vi.stubEnv(ENV_AGENT_DIR, dir);
 });
 afterEach(async () => {
@@ -53,13 +50,80 @@ async function start(launch = () => childFor()) {
 	await Promise.race([ready.promise, running]);
 }
 const create = (name = "ok") => request({ type: "create", cwd: dir, name }) as Promise<{ activeSessionId: string }>;
-const cli = (verb: string) =>
-	promisify(execFile)(process.execPath, [
-		fileURLToPath(new URL("../../dist/cli.js", import.meta.url)),
-		"daemon",
-		verb,
-	]);
 const roster = () => join(dir, "daemon", "roster.json");
+
+it("refuses to replace a live supervisor", async () => {
+	await start();
+	await expect(supervise()).rejects.toMatchObject({ code: "ELOCKED" });
+	expect(await request({ type: "list" })).toEqual({ pid: process.pid, sessions: [] });
+});
+
+it("preserves a non-socket at the startup path", async () => {
+	mkdirSync(join(dir, "daemon"));
+	writeFileSync(socketPath(), "ordinary");
+	try {
+		await expect(supervise()).rejects.toThrow("not a socket");
+		expect(readFileSync(socketPath(), "utf8")).toBe("ordinary");
+	} finally {
+		rmSync(socketPath(), { force: true });
+	}
+});
+
+it("advertises eight commands and rejects unknown or unsupported requests before dispatch", async () => {
+	const launch = vi.fn(() => childFor());
+	await start(launch);
+	const c = await wire(socketPath());
+	try {
+		expect(c.hello).toEqual({
+			type: "hello",
+			protocol: { name: "prime.sdk.daemon", version: 1 },
+			capabilities: ["list", "create", "prompt", "abort", "wait_for_idle", "kill", "restart", "shutdown"],
+		});
+		c.send("unknown", { type: "invalid" });
+		expect(await c.read()).toMatchObject({ id: "unknown", code: "unknown_command" });
+		c.send("cap", { type: "create", cwd: dir }, ["missing"]);
+		expect(await c.read()).toMatchObject({ id: "cap", code: "unsupported_capability" });
+		c.send("missing", { type: "prompt", activeSessionId: "missing", message: "missing" });
+		expect(await c.read()).toMatchObject({ id: "missing", code: "command_not_dispatched" });
+		expect(launch).not.toHaveBeenCalled();
+	} finally {
+		c.close();
+	}
+});
+
+it("recovers at startup after worker exit or restart but not after kill", async () => {
+	const launches: ChildProcess[] = [];
+	await start(() => {
+		const child = childFor();
+		launches.push(child);
+		return child;
+	});
+	const a = await create("removed");
+	const b = await create("recoverable");
+	expect(await request({ type: "restart", activeSessionId: b.activeSessionId })).toMatchObject({
+		activeSessionId: b.activeSessionId,
+		state: "running",
+	});
+	expect(launches).toHaveLength(3);
+	// Model a worker exit without a kill command: its descriptor must stay on disk.
+	const crashed = launches[2];
+	Object.assign(crashed, { connected: false, signalCode: "SIGKILL" });
+	crashed.emit("exit", null, "SIGKILL");
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: a.activeSessionId, state: "running" },
+			{ activeSessionId: b.activeSessionId, state: "stopped" },
+		],
+	});
+	await request({ type: "kill", activeSessionId: a.activeSessionId });
+	await request({ type: "shutdown" });
+	await running;
+	await start();
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: b.activeSessionId, state: "running" }],
+	});
+});
+
 it("returns the created id alongside a rejected initial prompt", async () => {
 	await start(() =>
 		childFor((child, r) => {
@@ -144,22 +208,17 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 		}),
 	);
 	const fail = await held.promise;
-	const socket = createConnection(socketPath());
-	const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
-	const read = async () => JSON.parse((await lines.next()).value);
-	const send = (id: string, command: object) =>
-		socket.write(`${JSON.stringify({ id, type: "command", protocol, command })}\n`);
+	const c = await wire(socketPath());
 	try {
-		await read(); // greeting
-		send("closing", verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
-		send("barrier", { type: "list" });
-		const barrier = await read();
+		c.send("closing", verb === "kill" ? { type: verb, activeSessionId: "deleted" } : { type: verb });
+		c.send("barrier", { type: "list" });
+		const barrier = await c.read();
 		if (verb === "shutdown") {
-			await expect(cli("status")).rejects.toMatchObject({
-				code: 1,
-				stderr: expect.stringContaining("command_not_dispatched: Supervisor is shutting down"),
+			await expect(request({ type: "list" })).rejects.toMatchObject({
+				code: "command_not_dispatched",
+				message: "Supervisor is shutting down",
 			});
-			await expect(cli("start")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("ELOCKED:") });
+			await expect(supervise()).rejects.toMatchObject({ code: "ELOCKED" });
 		}
 		expect(barrier).toMatchObject(
 			verb === "kill"
@@ -167,7 +226,7 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 				: { id: "barrier", code: "command_not_dispatched" },
 		);
 		fail();
-		expect(await read()).toMatchObject({
+		expect(await c.read()).toMatchObject({
 			id: "closing",
 			success: true,
 			data: verb === "kill" ? { closed: true } : { stopped: true },
@@ -178,10 +237,13 @@ it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reope
 		}
 	} finally {
 		fail();
-		socket.destroy();
+		try {
+			if (verb === "shutdown") await running;
+		} finally {
+			c.close();
+		}
 	}
 	if (verb === "kill") expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
-	else await running;
 });
 it("reports a failed worker close on daemon stop after releasing its socket and lease", async () => {
 	await start(() =>
@@ -192,7 +254,7 @@ it("reports a failed worker close on daemon stop after releasing its socket and 
 		}),
 	);
 	await create();
-	await expect(cli("stop")).rejects.toMatchObject({ code: 1, stderr: "x: y\n" });
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject({ code: "x", message: "y" });
 	expect(existsSync(socketPath())).toBe(false);
 	expect(existsSync(`${socketPath()}.lock`)).toBe(false);
 });
