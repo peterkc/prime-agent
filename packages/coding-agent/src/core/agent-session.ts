@@ -5579,7 +5579,7 @@ export class AgentSession {
 								: {
 										...tool,
 										execute: (...args: Parameters<AgentTool["execute"]>) => {
-											const task = tool.execute(...args);
+											const task = Promise.resolve(tool.execute(...args));
 											onExecution(task);
 											return task;
 										},
@@ -11654,7 +11654,7 @@ export class AgentSession {
 				} finally {
 					call.finish();
 					// An aborted checked call can return before its tool stops executing.
-					if (execution && release) void execution.then(release, release);
+					if (execution && release) void Promise.resolve(execution).then(release, release);
 					else release?.();
 				}
 			},

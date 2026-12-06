@@ -328,8 +328,9 @@ export class MontyRuntime {
 						if (
 							(typeName === "TimeoutError" &&
 								(message.startsWith("time limit exceeded:") ||
-									message.startsWith("feed time limit exceeded:") ||
+									/^(feed|turn) time limit exceeded:/.test(message) ||
 									message.startsWith("sleep limit exceeded:"))) ||
+							(typeName === "RuntimeError" && message.startsWith("suspension limit ")) ||
 							(typeName === "MemoryError" &&
 								(message.startsWith("memory limit exceeded:") ||
 									message.startsWith("mount memory usage limit of "))) ||

@@ -621,6 +621,24 @@ except Exception as e:
 			montyDefaults[cap] = original;
 		}
 	});
+	it("releases sequential calls after a plain JavaScript result", async () => {
+		const { session } = await setup((pi) => {
+			pi.registerTool({
+				name: "serial",
+				label: "serial",
+				description: "serial",
+				parameters: Type.Object({}),
+				executionMode: "sequential",
+				// @ts-expect-error JavaScript tools can return a result without wrapping it in a Promise.
+				execute: (id) => reply(id),
+			});
+		});
+		session.setActiveToolsByName(["monty", "serial"]);
+		for (const id of ["first", "second"]) {
+			const result = await tool(session).execute(id, { code: "await call('serial')" });
+			expect(text(result)).toBe(`${id}/1`);
+		}
+	});
 	it("orders sequential calls across an aborted run and its successor", async () => {
 		const started = createDeferred<void>();
 		const release = createDeferred<void>();
@@ -682,103 +700,114 @@ except Exception as e:
 			release.resolve();
 		}
 	});
-	it.each(["user abort", "sleep limit", "feed time", "VM memory", "writeBytesLimit", "memoryUsageLimit"] as const)(
-		"cancels active and queued checked calls on %s with final records",
-		async (cause) => {
-			const active = createDeferred<void>(),
-				admitted = createDeferred<void>(),
-				release = createDeferred<void>(),
-				aborted = createDeferred<void>();
-			const effects: string[] = [];
-			const { session } = await setup((pi) => {
-				pi.registerTool({
-					name: "serial",
-					label: "serial",
-					description: "serial",
-					parameters: Type.Object({ value: Type.String() }),
-					executionMode: "sequential",
-					async execute(_id, { value }, signal) {
-						effects.push(value);
-						active.resolve();
-						signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-						await release.promise;
-						return reply("late");
-					},
-				});
-				pi.registerTool({
-					name: "marker",
-					label: "marker",
-					description: "marker",
-					parameters: Type.Object({}),
-					async execute() {
-						admitted.resolve();
-						return reply("marked");
-					},
-				});
+	const cancelCauses = [
+		"user abort",
+		"sleep limit",
+		"feed time",
+		"turn time",
+		"suspension limit",
+		"VM memory",
+		"writeBytesLimit",
+		"memoryUsageLimit",
+	] as const;
+	it.each(cancelCauses)("cancels active and queued checked calls on %s with final records", async (cause) => {
+		const active = createDeferred<void>(),
+			admitted = createDeferred<void>(),
+			release = createDeferred<void>(),
+			aborted = createDeferred<void>();
+		const effects: string[] = [];
+		const { session } = await setup((pi) => {
+			pi.registerTool({
+				name: "serial",
+				label: "serial",
+				description: "serial",
+				parameters: Type.Object({ value: Type.String() }),
+				executionMode: "sequential",
+				async execute(_id, { value }, signal) {
+					effects.push(value);
+					active.resolve();
+					signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+					await release.promise;
+					return reply("late");
+				},
 			});
-			session.setActiveToolsByName(["monty", "serial", "marker"]);
-			const controller = new AbortController();
-			const oldLimits = { ...montyDefaults };
-			montyDefaults.wallMs = 1500;
-			const mountCap = cause === "writeBytesLimit" || cause === "memoryUsageLimit";
-			if (cause === "feed time") montyDefaults.maxFeedDurationSecs = 0.1;
-			if (cause === "VM memory") montyDefaults.maxMemory = 400_000;
-			if (mountCap) montyDefaults[cause] = cause === "writeBytesLimit" ? 32 : 1024;
-			const mount = join(dir, "mount");
-			mkdirSync(mount);
-			const end = mountCap
-				? "from pathlib import Path; Path('blocked').write_text('X'*8192)"
-				: cause === "feed time"
+			pi.registerTool({
+				name: "marker",
+				label: "marker",
+				description: "marker",
+				parameters: Type.Object({}),
+				async execute() {
+					admitted.resolve();
+					return reply("marked");
+				},
+			});
+		});
+		session.setActiveToolsByName(["monty", "serial", "marker"]);
+		const controller = new AbortController();
+		const oldLimits = { ...montyDefaults };
+		montyDefaults.wallMs = 1500;
+		const mountCap = cause === "writeBytesLimit" || cause === "memoryUsageLimit";
+		if (cause === "feed time") montyDefaults.maxFeedDurationSecs = 0.1;
+		if (cause === "turn time") montyDefaults.maxTurnDurationSecs = 0.1;
+		if (cause === "VM memory") montyDefaults.maxMemory = 400_000;
+		if (mountCap) montyDefaults[cause] = cause === "writeBytesLimit" ? 32 : 1024;
+		const mount = join(dir, "mount");
+		mkdirSync(mount);
+		const end = mountCap
+			? "from pathlib import Path; Path('blocked').write_text('X'*8192)"
+			: cause === "suspension limit"
+				? "from pathlib import Path\np = Path('missing')\nfor _ in range(1001): p.exists()"
+				: cause === "feed time" || cause === "turn time"
 					? "while True: pass"
 					: cause === "sleep limit"
 						? "import time; time.sleep(2)"
 						: cause === "VM memory"
 							? "[0] * 100000"
 							: "await a\nawait call('serial',{'value':'late'})";
-			const run = tool(session).execute(
-				"batch",
-				{
-					code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${end}`,
-					mount,
-				},
-				controller.signal,
-			);
-			try {
-				await Promise.all([active.promise, admitted.promise]);
-				if (cause === "user abort") controller.abort();
-				const start = performance.now();
-				const result = await run;
-				expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
-				await aborted.promise;
-				if (cause === "VM memory") expect(text(result)).toContain("memory limit exceeded:");
-				if (cause === "sleep limit") expect(text(result)).toContain("sleep limit exceeded");
-				if (cause === "feed time") expect(text(result)).toContain("time limit exceeded:");
-				if (mountCap) {
-					expect(text(result)).toContain(
-						cause === "writeBytesLimit"
-							? "disk write limit of 32 bytes exceeded"
-							: "mount memory usage limit of 1 KB exceeded",
-					);
-					expect(readdirSync(mount)).toEqual([]);
-				}
-				expect(result.isError).toBe(true);
-				expect(effects).toEqual(["first"]);
-				expect(result.details.calls.slice(0, 2)).toMatchObject([
-					{ id: "batch/1", status: "cancelled" },
-					{ id: "batch/2", status: "cancelled" },
-				]);
-				const snapshot = structuredClone(result.details);
-				release.resolve();
-				await session.disposeAsync({ kernelSnapshot: false });
-				expect(result.details).toEqual(snapshot);
-				expect(effects).toEqual(["first"]);
-			} finally {
-				Object.assign(montyDefaults, oldLimits);
-				controller.abort();
-				release.resolve();
+		const run = tool(session).execute(
+			"batch",
+			{
+				code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${end}`,
+				mount,
+			},
+			controller.signal,
+		);
+		try {
+			await Promise.all([active.promise, admitted.promise]);
+			if (cause === "user abort") controller.abort();
+			const start = performance.now();
+			const result = await run;
+			expect(performance.now() - start).toBeLessThan(montyDefaults.abortResultGraceMs);
+			await aborted.promise;
+			if (cause === "VM memory") expect(text(result)).toContain("memory limit exceeded:");
+			if (cause === "sleep limit") expect(text(result)).toContain("sleep limit exceeded");
+			if (cause === "feed time" || cause === "turn time") expect(text(result)).toContain(`${cause} limit exceeded:`);
+			if (cause === "suspension limit") expect(text(result)).toContain("suspension limit 1000 exceeded");
+			if (mountCap) {
+				expect(text(result)).toContain(
+					cause === "writeBytesLimit"
+						? "disk write limit of 32 bytes exceeded"
+						: "mount memory usage limit of 1 KB exceeded",
+				);
+				expect(readdirSync(mount)).toEqual([]);
 			}
-		},
-	);
+			expect(result.isError).toBe(true);
+			expect(effects).toEqual(["first"]);
+			expect(result.details.calls.slice(0, 2)).toMatchObject([
+				{ id: "batch/1", status: "cancelled" },
+				{ id: "batch/2", status: "cancelled" },
+			]);
+			const snapshot = structuredClone(result.details);
+			release.resolve();
+			await session.disposeAsync({ kernelSnapshot: false });
+			expect(result.details).toEqual(snapshot);
+			expect(effects).toEqual(["first"]);
+		} finally {
+			Object.assign(montyDefaults, oldLimits);
+			controller.abort();
+			release.resolve();
+		}
+	});
 	it("bounds checkout and the wall wait even for a detached host call", async () => {
 		const started = createDeferred<void>(),
 			release = createDeferred<void>();
