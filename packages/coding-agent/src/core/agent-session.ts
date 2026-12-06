@@ -7659,8 +7659,6 @@ export class AgentSession {
 					if (executionPolicy.runBeforeAgentStart) {
 						this._appendBeforeAgentStartMessages(preparedMessages, prepared?.result);
 						this._applyPreparedSystemPrompt(prepared, executionPolicy.preserveEmptyExtensionPrompt);
-					} else if (executionPolicy.nextTurnContextTiming !== "skip") {
-						this.agent.state.systemPrompt = this._baseSystemPrompt;
 					}
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();

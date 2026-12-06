@@ -163,6 +163,53 @@ describe("AgentSession prompt characterization", () => {
 		expect(observed).toHaveBeenCalledWith(["ipython", "monty"], inactive);
 	});
 
+	it("keeps the latest extension system prompt on direct agent messages and retry", async () => {
+		const hookPrompts: string[] = [];
+		const harness = await createHarness({
+			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						hookPrompts.push(event.prompt);
+						return { systemPrompt: `${event.systemPrompt}\nExtension rule: ${event.prompt}` };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const requests: (string[] | undefined)[] = [];
+		const done = fauxAssistantMessage("done");
+		harness.setResponses(
+			[
+				done,
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+				done,
+				done,
+				done,
+			].map((response) => (context) => {
+				requests.push(context.systemPrompt?.split("\n").filter((line) => line.startsWith("Extension rule: ")));
+				return response;
+			}),
+		);
+
+		await harness.session.prompt("first");
+		await harness.session.acceptAgentMessagePrompt("direct message");
+		await harness.session.waitForIdle();
+		await harness.session.prompt("fresh");
+		await harness.session.acceptAgentMessagePrompt("next direct message");
+		await harness.session.waitForIdle();
+
+		expect(harness.eventsOfType("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
+		expect(hookPrompts).toEqual(["first", "fresh"]);
+		expect(requests).toEqual([
+			["Extension rule: first"],
+			["Extension rule: first"],
+			["Extension rule: first"],
+			["Extension rule: fresh"],
+			["Extension rule: fresh"],
+		]);
+	});
+
 	it("lists each run's turns in before_agent_start inputs with the matching input ID (pi-f6kj0)", async () => {
 		const inputIds = new Map<string, string>();
 		const runs: BeforeAgentStartInput[][] = [];

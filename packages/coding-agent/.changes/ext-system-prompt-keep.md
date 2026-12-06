@@ -1,0 +1,1 @@
+- Fixed idle agent messages and their retries dropping system prompt text added by extensions.
