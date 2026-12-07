@@ -5958,15 +5958,19 @@ export class AgentSession {
 		preparation: PreparedPromptPreparation | undefined,
 		preserveEmptyExtensionPrompt: boolean,
 	): void {
+		const model = this.model;
 		const extensionPrompt = preparation?.result?.systemPrompt;
 		const hasExtensionPrompt = preserveEmptyExtensionPrompt
 			? extensionPrompt !== undefined
 			: Boolean(extensionPrompt);
 		this.agent.state.systemPrompt =
-			hasExtensionPrompt && extensionPrompt !== undefined && preparation !== undefined
+			hasExtensionPrompt &&
+			extensionPrompt !== undefined &&
+			preparation !== undefined &&
+			modelsAreEqual(preparation.model, model)
 				? this._refreshExtensionSystemPrompt(extensionPrompt, preparation.basePromptSnapshot)
 				: this._baseSystemPrompt;
-		this._lastPreparedSystemPromptModel = preparation?.model;
+		this._lastPreparedSystemPromptModel = model;
 	}
 
 	private _canStartSessionActionImmediately(): boolean {

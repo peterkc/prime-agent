@@ -242,6 +242,42 @@ describe("AgentSession prompt characterization", () => {
 		]);
 	});
 
+	it("uses only the base prompt when the model changes before a prepared turn commits (#151)", async () => {
+		const paused = createDeferred<{ release(): void }>();
+		const harness = await createHarness({
+			models: [{ id: "first-model" }, { id: "second-model" }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event, ctx) => {
+						const pause = harness.session.acquireQueuedWorkPause();
+						onTestFinished(() => pause.release());
+						paused.resolve(pause);
+						return { systemPrompt: `${event.systemPrompt}\nExtension rule for ${ctx.model?.id}` };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const basePrompt = harness.session.agent.state.systemPrompt;
+		const requests: { model: string; prompt: string | undefined }[] = [];
+		harness.setResponses([
+			(context, _options, _state, model) => {
+				requests.push({ model: model.id, prompt: context.systemPrompt });
+				return fauxAssistantMessage("done");
+			},
+		]);
+
+		await harness.session.followUp("prepared turn", undefined, { resumeIfIdle: true });
+		const pause = await paused.promise;
+		// Let the pump cache the prepared prompt and park the turn before switching models.
+		await harness.session.waitForSessionInputIdle();
+		await harness.session.setModel(harness.models[1]);
+		pause.release();
+		await harness.session.waitForIdle();
+
+		expect(requests).toEqual([{ model: "second-model", prompt: basePrompt }]);
+	});
+
 	it("keeps the extension system prompt when an agent message continues after compaction", async () => {
 		const extensionRule = "Extension rule for direct messages";
 		const harness = await createHarness({
