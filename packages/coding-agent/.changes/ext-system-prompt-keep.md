@@ -1,0 +1,1 @@
+- Fixed idle agent messages and their retries to keep extension system prompt text from the last full turn on the same model. These messages still use the base prompt if no full turn has run since session start, resume, fork, daemon restart, reload, or an active-tool change.
