@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from importlib import import_module
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -619,6 +620,8 @@ _LAZY_MCP = {"McpIntegration", "McpToolError", "NotEnabled"}
 
 
 def __getattr__(name: str) -> Any:  # noqa: D401 - module-level lazy attr hook
+    if name == "mcp":
+        return import_module(".mcp", __name__)
     if name in _LAZY_MCP:
         from . import mcp_base
 

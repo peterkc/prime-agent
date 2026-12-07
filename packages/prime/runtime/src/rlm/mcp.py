@@ -23,9 +23,7 @@ import threading
 import time
 from contextlib import AsyncExitStack
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
-from typing import Any, TextIO, TypeVar, cast
-
-import httpx2
+from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeVar, cast
 
 from . import host_request
 from .mcp_base import (
@@ -33,6 +31,9 @@ from .mcp_base import (
     McpToolError,
     _parse_result,
 )
+
+if TYPE_CHECKING:
+    import httpx2
 
 __all__ = [
     "McpCredentialsUnavailable",
@@ -164,7 +165,6 @@ class _Generation:
         self.config = config
         self.stack = AsyncExitStack()
         self.session: Any = None
-        self._oauth: _OAuth | None = None
         self.tools: dict[str, dict[str, Any]] = {}
         self.closed = False
         self._call_lock = asyncio.Lock()
@@ -199,14 +199,9 @@ class _Generation:
                 await asyncio.shield(self._lifecycle)
             except BaseException:
                 pass
-            if not isinstance(exc, asyncio.CancelledError) or ready.done():
-                self._raise_auth_failure()
+            if self.session is not None:
+                _raise_auth_failure(self.server, exc)
             raise
-
-    def _raise_auth_failure(self) -> None:
-        if self._oauth and self._oauth.failure:
-            # Only a fixed message crosses back from the SDK's background task.
-            raise McpCredentialsUnavailable(self._oauth.failure) from None
 
     async def _run_lifecycle(self, ready: asyncio.Future[None]) -> None:
         startup_failure: Exception | None = None
@@ -281,6 +276,7 @@ class _Generation:
         raise ValueError(f"MCP server '{self.server}' has unsupported transport {kind!r}")
 
     async def _open_http(self):
+        import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
         url = self.config.get("url")
@@ -288,16 +284,14 @@ class _Generation:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
         if self.config.get("auth"):
             raise McpCredentialsUnavailable("Python MCP does not use pi provider logins; use pi's MCP tools")
-        if self.config.get("usesOAuth"):
-            self._oauth = _OAuth(self.server, url)
-        client = await self.stack.enter_async_context(
-            httpx2.AsyncClient(
-                headers=self.config.get("headers"),
-                auth=self._oauth,
-                timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
-                follow_redirects=False,
-            )
+        timeout = httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0))
+        headers = self.config.get("headers")
+        transport_client = (
+            _oauth_client(self.server, url, headers, timeout)
+            if self.config.get("usesOAuth")
+            else httpx2.AsyncClient(headers=headers, timeout=timeout, follow_redirects=False)
         )
+        client = await self.stack.enter_async_context(transport_client)
         streams = await self.stack.enter_async_context(streamable_http_client(url, http_client=client))
         return streams[0], streams[1]
 
@@ -395,8 +389,8 @@ class _Generation:
             try:
                 async with asyncio.timeout(self.call_timeout):
                     result = await self.session.call_tool(tool, arguments)
-            except Exception:
-                self._raise_auth_failure()
+            except Exception as exc:
+                _raise_auth_failure(self.server, exc)
                 raise
         return _parse_result(result)
 
@@ -851,56 +845,110 @@ async def _config(server: str) -> dict[str, Any]:
     return reply
 
 
-def _auth_hint(server: str) -> str:
-    return f"MCP server '{server}' requires sign-in. Run /mcp to sign in."
+_AUTH_ERROR = -32098
+_AuthReason = Literal["sign-in", "endpoint", "secret-reference"]
 
 
-class _OAuth(httpx2.Auth):
-    def __init__(self, server: str, url: str) -> None:
-        self.server = server
-        self.url = url
-        self.failure: str | None = None
+class _AuthFailure(Exception):
+    def __init__(self, reason: _AuthReason):
+        super().__init__(reason)
+        self.reason = reason
 
-    async def _refresh(self, stale: str) -> str:
-        reply = await host_request(
-            "mcp.refresh",
-            {"server": self.server, "url": self.url, "staleAccessToken": stale},
-        )
-        return self._endpoint_token(reply)
 
-    def _endpoint_token(self, reply: dict[str, Any]) -> str:
-        if reply.get("url") != self.url:
-            raise McpCredentialsUnavailable("MCP server changed endpoint")
-        token = reply.get("accessToken")
-        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token):
-            raise McpCredentialsUnavailable(_auth_hint(self.server))
-        return token
+def _secret_reference_message(server: str) -> str:
+    return f'MCP server "{server}" oauth.clientSecret uses a reference; sign in with pi\'s /mcp'
 
-    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        try:
-            async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-                reply = await host_request("mcp.config", {"server": self.server})
-                token = self._endpoint_token(reply)
-                expires = reply.get("expiresAt")
-                if isinstance(expires, (int, float)) and expires <= (time.time() + _EXPIRY_SKEW_SECONDS) * 1000:
-                    token = await self._refresh(token)
-            request.headers["Authorization"] = f"Bearer {token}"
-            response = yield request
-            if response.status_code == 401:
+
+def _raise_auth_failure(server: str, error: BaseException) -> None:
+    from mcp.shared.exceptions import MCPError
+
+    if not isinstance(error, MCPError) or error.code != _AUTH_ERROR:
+        return
+    if error.data == "endpoint":
+        raise McpCredentialsUnavailable("MCP server changed endpoint") from None
+    if error.data == "secret-reference":
+        raise McpCredentialsUnavailable(_secret_reference_message(server)) from None
+    if error.data == "sign-in":
+        raise McpCredentialsUnavailable(f"MCP server '{server}' requires sign-in. Run /mcp to sign in.") from None
+
+
+def _endpoint_token(reply: dict[str, Any], url: str) -> str | None:
+    if reply.get("url") != url:
+        raise _AuthFailure("endpoint")
+    token = reply.get("accessToken")
+    if token is not None and (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token)):
+        raise _AuthFailure("sign-in")
+    return token
+
+
+async def _refresh(server: str, url: str, stale: str) -> str:
+    try:
+        reply = await host_request("mcp.refresh", {"server": server, "url": url, "staleAccessToken": stale})
+    except RuntimeError as error:
+        if str(error) == _secret_reference_message(server):
+            raise _AuthFailure("secret-reference") from None
+        raise
+    token = _endpoint_token(reply, url)
+    if token is None:
+        raise _AuthFailure("sign-in")
+    return token
+
+
+def _oauth_client(server: str, url: str, headers: dict[str, str] | None, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+    import httpx2
+
+    class OAuth(httpx2.Auth):
+        async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            try:
                 async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-                    token = await self._refresh(token)
-                request.headers["Authorization"] = f"Bearer {token}"
+                    reply = await host_request("mcp.config", {"server": server})
+                    token = _endpoint_token(reply, url)
+                    expires = reply.get("expiresAt")
+                    if (
+                        token
+                        and isinstance(expires, (int, float))
+                        and expires <= (time.time() + _EXPIRY_SKEW_SECONDS) * 1000
+                    ):
+                        token = await _refresh(server, url, token)
+                if token:
+                    request.headers["Authorization"] = f"Bearer {token}"
                 response = yield request
                 if response.status_code == 401:
-                    raise McpCredentialsUnavailable(_auth_hint(self.server))
-        except McpCredentialsUnavailable as error:
-            self.failure = str(error)
-            raise
-        except (RuntimeError, TimeoutError):
-            self.failure = _auth_hint(self.server)
-            raise McpCredentialsUnavailable(self.failure) from None
-        finally:
-            request.headers.pop("Authorization", None)
+                    if not token:
+                        raise _AuthFailure("sign-in")
+                    async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
+                        token = await _refresh(server, url, token)
+                    request.headers["Authorization"] = f"Bearer {token}"
+                    response = yield request
+                    if response.status_code == 401:
+                        raise _AuthFailure("sign-in")
+            except (RuntimeError, TimeoutError):
+                raise _AuthFailure("sign-in") from None
+            finally:
+                request.headers.pop("Authorization", None)
+
+    class Client(httpx2.AsyncClient):
+        async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+            try:
+                return await super().send(request, **kwargs)
+            except _AuthFailure as error:
+                # The MCP client correlates a JSON-RPC error in a non-2xx body
+                # to this request. Raising here would close its background task.
+                return httpx2.Response(
+                    401,
+                    request=request,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "error": {
+                            "code": _AUTH_ERROR,
+                            "message": "MCP credential request failed",
+                            "data": error.reason,
+                        },
+                    },
+                )
+
+    return Client(headers=headers, timeout=timeout, follow_redirects=False, auth=OAuth())
 
 
 def _stdio_env(config: dict[str, Any]) -> dict[str, str]:

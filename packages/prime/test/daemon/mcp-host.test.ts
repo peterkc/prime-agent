@@ -44,6 +44,7 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 	let access = initial;
 	let rejection: "none" | "initial" | "all" = "none";
 	let refreshError: string | undefined;
+	let clientSecret: string | undefined;
 	const calledTools: string[] = [];
 	let origin = "";
 	const server = createServer(async (req, res) => {
@@ -60,7 +61,7 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 				authorization_endpoint: `${origin}/authorize`,
 				token_endpoint: `${origin}/token`,
 				response_types_supported: ["code"],
-				token_endpoint_auth_methods_supported: ["none"],
+				token_endpoint_auth_methods_supported: clientSecret ? ["client_secret_post"] : ["none"],
 			});
 			return;
 		}
@@ -70,7 +71,12 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 				return;
 			}
 			const form = new URLSearchParams(text);
-			if (form.get("grant_type") !== "refresh_token" || form.get("refresh_token") !== grant || access !== initial) {
+			if (
+				form.get("grant_type") !== "refresh_token" ||
+				form.get("refresh_token") !== grant ||
+				access !== initial ||
+				(clientSecret && form.get("client_secret") !== clientSecret)
+			) {
 				res.writeHead(400).end();
 				return;
 			}
@@ -79,13 +85,15 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 			return;
 		}
 		const isStatic = req.url === "/static";
-		const isMcp = isStatic || req.url === "/mcp";
+		const isAnonymous = req.url === "/anonymous";
+		const isMcp = isAnonymous || isStatic || req.url === "/mcp";
 		if (!isMcp || req.method !== "POST") {
 			res.writeHead(isMcp ? 405 : 404).end();
 			return;
 		}
 		const rejected = !isStatic && (rejection === "all" || (rejection === "initial" && access === initial));
-		if (rejected || req.headers.authorization !== (isStatic ? staticAuthorization : `Bearer ${access}`)) {
+		const authorization = isAnonymous ? undefined : isStatic ? staticAuthorization : `Bearer ${access}`;
+		if (rejected || req.headers.authorization !== authorization) {
 			res.writeHead(401).end();
 			return;
 		}
@@ -120,6 +128,12 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 				return;
 			case "tools/call":
 				calledTools.push(params.name);
+				if (params.arguments?.bad === true) {
+					res.writeHead(400, { "content-type": "application/json" }).end(
+						JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "Bad tool arguments" } }),
+					);
+					return;
+				}
 				json({
 					jsonrpc: "2.0",
 					id,
@@ -161,6 +175,9 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 		reject(mode: "initial" | "all") {
 			rejection = mode;
 		},
+		requireClientSecret(value: string) {
+			clientSecret = value;
+		},
 		failRefreshWith(value: string) {
 			refreshError = value;
 		},
@@ -195,6 +212,7 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 					oauth: { ...config, ...overrides },
 					disabled: { ...config, enabled: false },
 					static: { url: `${stub.origin}/static`, headers: { Authorization: staticAuthorization } },
+					anonymous: { url: `${stub.origin}/anonymous` },
 				},
 			}),
 		);
@@ -303,11 +321,13 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 		dropToken: () => new McpOAuthCredentialStore().remove("oauth", stub.url),
 		storeBytes: () => readFileSync(join(agentDir, "mcp-auth.json")),
 		expire: () => store.save({ ...grant, tokensExpireAt: 0 }),
+		restore: () => store.save(grant),
 	};
 }
 
 const call = 'await rlm.mcp.call_tool("oauth", "check")';
 const firstCell = "fresh kernel exposes rlm.mcp without importing it";
+const noSdk = "plain Python and bash work without the optional MCP dependencies";
 
 function refreshError(server: string, expected: string, url?: string): string {
 	return `
@@ -364,7 +384,21 @@ describe.each(["worker", "standalone"] as const)("%s Python MCP", (mode) => {
 		setupStarted = performance.now();
 		f = await fixture(mode, cleanups);
 		// Only the first-cell row owns cold startup. Other rows exercise an initialized kernel.
-		if (task.name !== firstCell) await f.cell("from mcp.client import streamable_http as _warm_mcp_transport");
+		if (task.name === noSdk) {
+			writeFileSync(
+				join(f.dir, "sitecustomize.py"),
+				`
+import sys
+class WithoutMcp:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("mcp", "httpx2"):
+            raise ModuleNotFoundError(name)
+sys.meta_path.insert(0, WithoutMcp())`,
+			);
+			vi.stubEnv("PYTHONPATH", f.dir);
+		} else if (task.name !== firstCell) {
+			await f.cell("from mcp.client import streamable_http as _warm_mcp_transport");
+		}
 		bodyStarted = performance.now();
 	});
 	afterEach(async ({ task }) => {
@@ -383,6 +417,19 @@ describe.each(["worker", "standalone"] as const)("%s Python MCP", (mode) => {
 
 	it(firstCell, async () => {
 		expect(await f.cell("print(callable(rlm.mcp.list_tools))")).toBe("True");
+	});
+
+	it(noSdk, async () => {
+		expect(
+			await f.cell(`
+import importlib.util
+for dependency in ("mcp", "httpx2"):
+    try:
+        importlib.util.find_spec(dependency)
+    except ModuleNotFoundError:
+        print("unavailable")
+print((await bash("printf kernel-ready")).output)`),
+		).toBe("unavailable\nunavailable\nkernel-ready");
 	});
 
 	it("returns resolved config with the endpoint token, without connecting", async () => {
@@ -411,7 +458,7 @@ print(await check_config())`),
 		expect(
 			await f.cell(`
 async def after_refresh():
-    original = mcp.host_request
+    original = rlm.mcp.host_request
     checked = False
     async def observe(method, payload):
         nonlocal checked
@@ -420,21 +467,21 @@ async def after_refresh():
             value = result.get("accessToken", "")
             checked = hashlib.sha256(value.encode()).hexdigest() == "${digest}"
         return result
-    mcp.host_request = observe
+    rlm.mcp.host_request = observe
     try:
-        result = await mcp.call_tool("oauth", "check")
+        result = await rlm.mcp.call_tool("oauth", "check")
         return (result, checked)
     except Exception:
         return ("MCP call failed", checked)
     finally:
-        mcp.host_request = original
+        rlm.mcp.host_request = original
 print(await after_refresh())`),
 		).toBe("('refreshed', True)");
 		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
 	});
 
 	it("authenticates with a literal Authorization header", async () => {
-		expect(await f.cell('print(await mcp.call_tool("static", "check"))')).toBe("static bearer");
+		expect(await f.cell('print(await rlm.mcp.call_tool("static", "check"))')).toBe("static bearer");
 		expect(f.stub.arrivals).not.toContain("POST /token");
 	});
 
@@ -499,10 +546,16 @@ ${blockedTool("check_private")}`),
 		expect(f.stub.calledTools).toEqual(["check_exact"]);
 	});
 
-	it("refuses a missing OAuth token before any connection", async () => {
+	it("uses an anonymous server without an access token", async () => {
+		expect(await f.cell('print(await rlm.mcp.call_tool("anonymous", "check"))')).toBe("signed in");
+		expect(f.stub.arrivals).toContain("POST /anonymous");
+		expect(f.stub.arrivals).not.toContain("POST /token");
+	});
+
+	it("reports missing OAuth credentials after the server responds 401", async () => {
 		f.dropToken();
 		expect(await f.cell(signInError)).toBe("MCP server 'oauth' requires sign-in. Run /mcp to sign in.");
-		expect(f.stub.arrivals).toEqual([]);
+		expect(f.stub.arrivals).toEqual(["POST /mcp"]);
 	});
 
 	it("refreshes a rejected OAuth token and sends the call once after 401", async () => {
@@ -656,13 +709,103 @@ else:
 		expect(f.stub.arrivals).toEqual([]);
 	});
 
+	it("keeps later tool errors separate from an earlier reconnect auth failure", async () => {
+		expect(
+			await f.cell(`
+from contextlib import asynccontextmanager
+from mcp.client import streamable_http
+original_stream = streamable_http.streamable_http_client
+@asynccontextmanager
+async def capture_stream(*args, **kwargs):
+    global connected_client
+    connected_client = kwargs["http_client"]
+    async with original_stream(*args, **kwargs) as result:
+        yield result
+streamable_http.streamable_http_client = capture_stream
+try:
+    print(${call})
+finally:
+    streamable_http.streamable_http_client = original_stream`),
+		).toBe("signed in");
+		await f.expire();
+		f.stub.failRefreshWith(f.stub.initial);
+		expect(await f.cell(`print((await connected_client.get(${JSON.stringify(f.stub.url)})).status_code)`)).toBe(
+			"401",
+		);
+		await f.restore();
+		expect(await f.cell(`print(${call})`)).toBe("signed in");
+		expect(
+			await f.cell(`
+from mcp.shared.exceptions import MCPError
+try:
+    await rlm.mcp.call_tool("oauth", "check", {"bad": True})
+except MCPError as error:
+    print(error.message)`),
+		).toBe("Bad tool arguments");
+	});
+
+	it("surfaces the host's client-secret reference refusal on a Python call", async () => {
+		f.configureOAuth({
+			oauth: {
+				clientId: "fixture",
+				clientSecret: `\${MCP_FIXTURE_SECRET}`,
+				authServerMetadataUrl: `${f.stub.origin}/metadata`,
+			},
+		});
+		await f.expire();
+		expect(await f.cell(signInError)).toBe(
+			'MCP server "oauth" oauth.clientSecret uses a reference; sign in with pi\'s /mcp',
+		);
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("honors an explicit direct tool on a hidden server", async () => {
+		f.configureOAuth({ exposure: "hidden", toolExposure: { check_exact: "direct" } });
+		expect(
+			await f.cell(`
+print([tool["name"] for tool in await rlm.mcp.list_tools("oauth")])
+print(await rlm.mcp.call_tool("oauth", "check_exact"))
+${blockedTool("check")}`),
+		).toBe("['check_exact']\nsigned in\nrefused");
+		expect(f.stub.calledTools).toEqual(["check_exact"]);
+	});
+
+	it("preserves ordinary header and env characters that are not references", async () => {
+		f.configureOAuth({ headers: { "X-Tag": "a!b" } });
+		expect(await f.cell('print((await host_request("mcp.config", {"server": "oauth"}))["headers"]["X-Tag"])')).toBe(
+			"a!b",
+		);
+		f.configureOAuth({
+			url: undefined,
+			oauth: undefined,
+			command: "not-run",
+			env: { PRICE: "$5", INVALID: `\${bad-name}` },
+		});
+		expect(
+			await f.cell(`
+config = await host_request("mcp.config", {"server": "oauth"})
+print(config["env"]["PRICE"], config["env"]["INVALID"])`),
+		).toBe(`$5 \${bad-name}`);
+	});
+
+	it("refreshes with a literal configured client secret", async () => {
+		const value = "fixture-literal-client-secret";
+		f.stub.requireClientSecret(value);
+		f.configureOAuth({
+			oauth: { clientId: "fixture", clientSecret: value, authServerMetadataUrl: `${f.stub.origin}/metadata` },
+		});
+		await f.expire();
+		expect(await f.cell(`print(${call})`)).toBe("refreshed");
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+	});
+
 	it("does not persist tokens from either call in a normal snapshot, logs or sessions", async () => {
 		expect(await f.cell(`print(${call})`)).toBe("signed in");
 		await f.expire();
 		expect(
 			await f.cell(`
 print(${call})
-retained_config = mcp._registry._generations["oauth"].config`),
+retained_config = rlm.mcp._registry._generations["oauth"].config`),
 		).toBe("refreshed");
 		await f.close();
 		expect(existsSync(f.snapshot)).toBe(true);
