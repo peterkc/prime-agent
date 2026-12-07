@@ -210,6 +210,78 @@ describe("AgentSession prompt characterization", () => {
 		]);
 	});
 
+	it("uses only the base prompt for a direct agent message after switching models", async () => {
+		const harness = await createHarness({
+			models: [{ id: "first-model" }, { id: "second-model" }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event, ctx) => ({
+						systemPrompt: `${event.systemPrompt}\nExtension rule for ${ctx.model?.id}`,
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const basePrompt = harness.session.agent.state.systemPrompt;
+		const requests: { model: string; prompt: string | undefined }[] = [];
+		harness.setResponses(
+			["first done", "message done"].map((text) => (context, _options, _state, model) => {
+				requests.push({ model: model.id, prompt: context.systemPrompt });
+				return fauxAssistantMessage(text);
+			}),
+		);
+
+		await harness.session.prompt("first");
+		await harness.session.setModel(harness.models[1]);
+		await harness.session.acceptAgentMessagePrompt("direct message");
+		await harness.session.waitForIdle();
+
+		expect(requests).toEqual([
+			{ model: "first-model", prompt: `${basePrompt}\nExtension rule for first-model` },
+			{ model: "second-model", prompt: basePrompt },
+		]);
+	});
+
+	it("keeps the extension system prompt when an agent message continues after compaction", async () => {
+		const extensionRule = "Extension rule for direct messages";
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n${extensionRule}` }));
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "compacted",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const prompts: (string | undefined)[] = [];
+		const done = fauxAssistantMessage("done");
+		harness.setResponses([
+			done,
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			(context) => {
+				prompts.push(context.systemPrompt);
+				return done;
+			},
+		]);
+
+		await harness.session.prompt("first");
+		await harness.session.acceptAgentMessagePrompt("direct message");
+		await harness.session.waitForHeadlessIdle();
+
+		expect(harness.eventsOfType("compaction_end")).toEqual([
+			expect.objectContaining({ reason: "overflow", result: expect.objectContaining({ summary: "compacted" }) }),
+		]);
+		expect(prompts).toEqual([expect.stringContaining(extensionRule)]);
+	});
+
 	it("lists each run's turns in before_agent_start inputs with the matching input ID (pi-f6kj0)", async () => {
 		const inputIds = new Map<string, string>();
 		const runs: BeforeAgentStartInput[][] = [];

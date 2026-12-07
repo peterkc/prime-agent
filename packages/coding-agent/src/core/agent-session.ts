@@ -769,6 +769,7 @@ type QueuedSessionAction = SessionAction<PreparedTurnPayload | PreparedCommandPa
 interface PreparedPromptPreparation {
 	result: Awaited<ReturnType<ExtensionRunner["emitBeforeAgentStart"]>>;
 	basePromptSnapshot: string;
+	readonly model: Model<string> | undefined;
 }
 
 class DeferredSessionInputError extends Error {}
@@ -1923,6 +1924,7 @@ export class AgentSession {
 
 	private _baseSystemPrompt = "";
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
+	private _lastPreparedSystemPromptModel?: Model<string>;
 	private _assistantTurnsSinceAutoRefine = 0;
 	private _lastAutoRefineReviewAt = 0;
 	private _autoRefineInProgress = false;
@@ -5964,6 +5966,7 @@ export class AgentSession {
 			hasExtensionPrompt && extensionPrompt !== undefined && preparation !== undefined
 				? this._refreshExtensionSystemPrompt(extensionPrompt, preparation.basePromptSnapshot)
 				: this._baseSystemPrompt;
+		this._lastPreparedSystemPromptModel = preparation?.model;
 	}
 
 	private _canStartSessionActionImmediately(): boolean {
@@ -7577,6 +7580,7 @@ export class AgentSession {
 						const preparationAction = batch.at(-1);
 						if (!preparationAction) return undefined;
 						const basePromptSnapshot = this._baseSystemPrompt;
+						const model = this.model;
 						const result = await this._extensionRunner.emitBeforeAgentStart(
 							preparationAction.payload.text,
 							preparationAction.payload.images,
@@ -7588,7 +7592,7 @@ export class AgentSession {
 						);
 						// inputs must describe the delivered batch, so any cancellation re-runs the hooks.
 						if (activeTurns().length !== batch.length) continue;
-						const prepared = { result, basePromptSnapshot };
+						const prepared = { result, basePromptSnapshot, model };
 						for (const action of activeTurns()) action.payload.prepared = prepared;
 					}
 					if (this._isSessionInputHandoffDeferred(epoch)) {
@@ -7659,6 +7663,11 @@ export class AgentSession {
 					if (executionPolicy.runBeforeAgentStart) {
 						this._appendBeforeAgentStartMessages(preparedMessages, prepared?.result);
 						this._applyPreparedSystemPrompt(prepared, executionPolicy.preserveEmptyExtensionPrompt);
+					} else if (
+						executionPolicy.nextTurnContextTiming !== "skip" &&
+						!modelsAreEqual(this.model, this._lastPreparedSystemPromptModel)
+					) {
+						this.agent.state.systemPrompt = this._baseSystemPrompt;
 					}
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();
