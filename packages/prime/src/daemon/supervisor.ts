@@ -120,6 +120,10 @@ class RootWorker {
 		}
 	}
 }
+// Match SessionManager.appendSessionInfo and getSessionName for names in the daemon roster.
+function normalizeStoredSessionName(name?: string): string | undefined {
+	return name?.replace(/[\r\n]+/g, " ").trim() || undefined;
+}
 interface Root {
 	descriptor: Descriptor;
 	worker?: RootWorker;
@@ -259,24 +263,25 @@ export async function supervise(
 						`--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
 						`${id}.jsonl`,
 					);
+			const name = normalizeStoredSessionName(command.name);
 			const root: Root = {
 				descriptor: {
 					activeSessionId: id,
 					cwd,
 					sessionPath: path,
-					name: command.name,
+					name,
 					model: command.model,
 					thinking: command.thinking,
 				},
 			};
-			const name = command.name?.toLowerCase();
 			if (name) {
+				const key = name.toLowerCase();
 				// A starting root already owns its name. Check and insert before awaiting worker open.
 				for (const existing of roots.values()) {
-					if (existing.descriptor.name?.toLowerCase() === name)
+					if (normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
 						throw new DaemonError(
 							"session_name_in_use",
-							`Agent name "${command.name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
+							`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
 						);
 				}
 			}
