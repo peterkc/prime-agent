@@ -94,7 +94,8 @@ shows the form title and when it was asked. Select a form to read the agent’s
 message before the questionnaire, followed by the questions and options.
 The message uses the same Markdown formatting as chat. Use Page Up and Page Down
 to scroll inside the panel. If the panel says **Message shortened**, see chat
-for the full text.
+for the full text. When many forms are open, the list counts older messages it
+omits. You can still review and act on those forms.
 
 Choose **Reply** to put a `Re: <form title> [<form ID>] — ` reference before any
 existing draft. The ID distinguishes forms with the same title. Nothing is sent
@@ -103,6 +104,13 @@ a message that still contains the reference, not when it queues the message. If
 you remove the reference or the message never arrives, the form stays open. If
 two queued messages contain the same reference, the first one delivered closes
 the form.
+
+Two trial actions are available. **Discuss in chat** uses the same reply flow and
+prefills a request to walk through the decision again. **Open as Markdown** saves
+one file per form under `session-artifacts/<sessionId>/questions/` in the agent
+directory. The file includes the full agent message, when available. The action
+replaces the previous export and tries to open the file on macOS or Linux. If it
+cannot open the file, it shows the path. Exporting does not close the form.
 
 Choose **Mark answered** if you already answered, or **Dismiss** if no answer is
 needed. Escape returns to the list and then to the editor. Submitting the

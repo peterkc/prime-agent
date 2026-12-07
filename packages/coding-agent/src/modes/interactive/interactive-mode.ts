@@ -337,6 +337,7 @@ import {
 	withOpenDialog,
 } from "./program-status.js";
 import type { ClientPromptStashStore, PromptStash, PromptStashState } from "./prompt-stash-state.js";
+import { openQuestionnaireMarkdown } from "./questionnaire-markdown.js";
 import { QueueSelection, type QueueSelectionItem } from "./queue-selection.js";
 import { formatResumeHint } from "./resume-hint.js";
 import {
@@ -7121,7 +7122,8 @@ export class InteractiveMode {
 				if (panel.focused) this.focusEditor();
 				else this.ui.requestRender();
 			},
-			(form, request) => this.prefillDeferredQuestionnaireReply(form, request),
+			(form, request, prefill) => this.prefillDeferredQuestionnaireReply(form, request, prefill),
+			(form, sessionId) => void this.openDeferredQuestionnaireMarkdown(form, sessionId),
 		);
 		this.deferredQuestionsPanel = panel;
 		this.deferredQuestionsContainer.addChild(panel);
@@ -7129,12 +7131,30 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private prefillDeferredQuestionnaireReply(form: OpenQuestionnaire, request: ResolveDeferredQuestionnaire): void {
+	private async openDeferredQuestionnaireMarkdown(form: OpenQuestionnaire, sessionId: string): Promise<void> {
+		try {
+			const pathToOpen = await openQuestionnaireMarkdown(form, sessionId, this.agentConnection);
+			if (pathToOpen) this.showWarning(`Could not open Markdown automatically. Open this file: ${pathToOpen}`);
+		} catch (error) {
+			this.showError(`Could not export Questions: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	private prefillDeferredQuestionnaireReply(
+		form: OpenQuestionnaire,
+		request: ResolveDeferredQuestionnaire,
+		prefill?: string,
+	): void {
 		const title = truncateToWidth(deferredQuestionnaireTitle(form), 80, "…");
 		const reference = `Re: ${title} [${request.openedId}] —`;
 		this.deferredQuestionnaireReplies.set(request.openedId, { reference, request });
 		const draft = this.editor.getText();
-		if (!draft.startsWith(reference)) this.editor.setText(`${reference} ${draft}`);
+		if (prefill) {
+			const existing = draft.startsWith(reference) ? draft.slice(reference.length).trimStart() : draft;
+			if (!draft.startsWith(`${reference} ${prefill}`)) {
+				this.editor.setText(`${reference} ${prefill}${existing ? `\n\n${existing}` : ""}`);
+			}
+		} else if (!draft.startsWith(reference)) this.editor.setText(`${reference} ${draft}`);
 		this.ui.requestRender();
 	}
 

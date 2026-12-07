@@ -8,6 +8,7 @@ import {
 
 export const QUESTIONNAIRE_OPEN_STATE = "questionnaire_open_state/v1";
 const MAX_CONTEXT_MESSAGE_LENGTH = 16_384;
+const MAX_LISTED_MESSAGES = 32;
 
 interface QuestionnaireMessageContext {
 	readonly message: string;
@@ -19,13 +20,17 @@ export interface OpenQuestionnaire {
 	readonly formKey: string;
 	readonly questions: readonly Question[];
 	readonly completed: number;
-	readonly context?: { readonly askedAt: string } & Partial<QuestionnaireMessageContext>;
+	readonly context?: {
+		readonly askedAt: string;
+		readonly messageOmitted?: true;
+	} & Partial<QuestionnaireMessageContext>;
 }
 
 export interface DeferredQuestionnaires {
 	readonly sessionId: string;
 	readonly leafId: string | null;
 	readonly forms: readonly OpenQuestionnaire[];
+	readonly omittedMessageCount?: number;
 }
 
 export interface ResolveDeferredQuestionnaire {
@@ -45,7 +50,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): OpenQuestionnaire[] {
+export function projectOpenQuestionnaires(
+	entries: readonly SessionEntry[],
+	messageLimit = MAX_CONTEXT_MESSAGE_LENGTH,
+): OpenQuestionnaire[] {
 	const open = new Map<string, OpenQuestionnaire>();
 	const asks = new Map<string, NonNullable<OpenQuestionnaire["context"]>>();
 	let lastAssistantMessage: QuestionnaireMessageContext | undefined;
@@ -60,11 +68,11 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 					if (!text) continue;
 					const message = current ? `${current.message}\n\n${text}` : text;
 					current =
-						message.length <= MAX_CONTEXT_MESSAGE_LENGTH
+						message.length <= messageLimit
 							? { message }
 							: {
 									message: message
-										.slice(0, MAX_CONTEXT_MESSAGE_LENGTH)
+										.slice(0, messageLimit)
 										.replace(/[\uD800-\uDBFF]$/u, "")
 										.trimEnd(),
 									messageShortened: true,
@@ -114,6 +122,18 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 		}
 	}
 	return [...open.values()].reverse();
+}
+
+export function listOpenQuestionnaires(
+	entries: readonly SessionEntry[],
+): Pick<DeferredQuestionnaires, "forms" | "omittedMessageCount"> {
+	let messageCount = 0;
+	const forms = projectOpenQuestionnaires(entries).map((form): OpenQuestionnaire => {
+		if (!form.context?.message || ++messageCount <= MAX_LISTED_MESSAGES) return form;
+		return { ...form, context: { askedAt: form.context.askedAt, messageOmitted: true } };
+	});
+	const omittedMessageCount = messageCount - MAX_LISTED_MESSAGES;
+	return { forms, ...(omittedMessageCount > 0 ? { omittedMessageCount } : {}) };
 }
 
 export function parseCommittedQuestionnaire(

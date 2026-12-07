@@ -22,7 +22,7 @@ export function deferredQuestionnaireTitle(form: OpenQuestionnaire): string {
 		.trim();
 }
 
-function askedAge(askedAt: string | undefined, now: number): string | undefined {
+export function askedAge(askedAt: string | undefined, now: number): string | undefined {
 	if (!askedAt) return;
 	const minutes = Math.floor((now - Date.parse(askedAt)) / 60_000);
 	if (!Number.isFinite(minutes)) return;
@@ -48,7 +48,12 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		private readonly redraw: () => void,
 		private readonly rows: () => number,
 		readonly close: () => void,
-		private readonly reply: (form: OpenQuestionnaire, request: ResolveDeferredQuestionnaire) => void,
+		private readonly reply: (
+			form: OpenQuestionnaire,
+			request: ResolveDeferredQuestionnaire,
+			prefill?: string,
+		) => void,
+		private readonly openMarkdown: (form: OpenQuestionnaire, sessionId: string) => void,
 	) {
 		super({ title: "Deferred questions", inline: true });
 		void this.refresh();
@@ -65,12 +70,14 @@ export class DeferredQuestionsPanel extends MenuPanel {
 				this.show("The Questions tray is unavailable.", []);
 				return;
 			}
-			const { forms, sessionId, leafId } = inventory;
+			const { forms, sessionId, leafId, omittedMessageCount } = inventory;
 			const form = forms.find((entry) => entry.openedId === openedId);
 			const list = () => {
 				const now = Date.now();
 				this.show(
-					forms.length ? "Select a form to review." : "No open forms on this branch.",
+					forms.length
+						? `Select a form to review.${omittedMessageCount ? ` ${omittedMessageCount} older ${omittedMessageCount === 1 ? "message" : "messages"} not shown.` : ""}`
+						: "No open forms on this branch.",
 					forms.map((entry) => ({
 						value: entry.openedId,
 						label: deferredQuestionnaireTitle(entry),
@@ -88,13 +95,22 @@ export class DeferredQuestionsPanel extends MenuPanel {
 				`${keyText("tui.select.pageUp")}/${keyText("tui.select.pageDown")} scroll · ${keyText("tui.select.cancel")} back`,
 				[
 					{ value: "reply", label: "Reply" },
+					// Trial actions; keep the existing reply and resolve paths.
+					{ value: "discuss", label: "Discuss in chat" },
+					{ value: "markdown", label: "Open as Markdown" },
 					{ value: "answered", label: "Mark answered" },
 					{ value: "dismissed", label: "Dismiss" },
 				],
 				({ value }) => {
-					if (value === "reply") {
+					if (value === "reply" || value === "discuss") {
 						this.close();
-						this.reply(form, { ...target, resolution: "answered" });
+						this.reply(
+							form,
+							{ ...target, resolution: "answered" },
+							value === "discuss" ? "walk me through this decision again in chat." : undefined,
+						);
+					} else if (value === "markdown") {
+						this.openMarkdown(form, sessionId);
 					} else if (value === "answered" || value === "dismissed") {
 						void this.resolve(() =>
 							this.connection.resolveDeferredQuestionnaire({ ...target, resolution: value }),
@@ -178,10 +194,13 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		this.addChild({
 			invalidate: () => message?.invalidate(),
 			render: (width) => {
-				const notice =
+				const note =
 					context?.messageShortened === true
-						? wrapTextWithAnsi(theme.fg("dim", "Message shortened. See chat for the full text."), width)
-						: [];
+						? "Message shortened. See chat for the full text."
+						: context?.messageOmitted === true
+							? "Older message not shown. See chat for the full text."
+							: undefined;
+				const notice = note ? wrapTextWithAnsi(theme.fg("dim", note), width) : [];
 				const lines = [...notice, ...(message?.render(width) ?? []), ...wrapTextWithAnsi(detail, width)];
 				const size = this.detailRows();
 				this.scroll = Math.min(this.scroll, Math.max(0, lines.length - size));
@@ -195,7 +214,7 @@ export class DeferredQuestionsPanel extends MenuPanel {
 	}
 
 	private detailRows(): number {
-		return Math.max(1, this.panelRows() - 7);
+		return Math.max(1, this.panelRows() - 9);
 	}
 
 	override render(width: number): string[] {

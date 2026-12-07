@@ -307,6 +307,36 @@ describe("committed deferred questionnaire inventory", () => {
 		expect(form.context?.messageShortened).toBe(true);
 	});
 
+	it("PR #155 keeps every open form but bounds total listed Markdown to 32 recent messages", async () => {
+		const { session } = await sessionFor();
+		const manager = session.sessionManager;
+		const longMessage = `A${"\u0001".repeat(16_383)}`;
+		for (let i = 0; i < 35; i++) {
+			manager.appendMessage({
+				...assistantMsg(""),
+				content: [
+					{ type: "text", text: longMessage },
+					{ type: "toolCall", id: "form", name: "questionnaire", arguments: {} },
+				],
+			});
+			await commitForm(session, { ...deferredDetails, questions: [{ ...questions[0], prompt: `Choice ${i}` }] });
+		}
+		const result = session.getDeferredQuestionnaires();
+		expect(result.omittedMessageCount).toBe(3);
+		expect(result.forms).toHaveLength(35);
+		expect(result.forms.filter(({ context }) => context?.message !== undefined)).toHaveLength(32);
+		expect(
+			result.forms.slice(32).map(({ questions, context }) => [questions[0].prompt, context?.messageOmitted]),
+		).toEqual([
+			["Choice 2", true],
+			["Choice 1", true],
+			["Choice 0", true],
+		]);
+		const payloadBytes = Buffer.byteLength(JSON.stringify(result));
+		expect(payloadBytes).toBeGreaterThan(3_140_000);
+		expect(payloadBytes).toBeLessThan(3_170_000);
+	});
+
 	it("records only committed valid results, coalesces identical forms and closes on exact submission", async () => {
 		const { session, execute, ui } = await sessionFor();
 		ui.questionnaire.mockResolvedValueOnce({ status: "deferred", answers: {} });
