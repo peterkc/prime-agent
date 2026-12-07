@@ -7133,8 +7133,13 @@ export class InteractiveMode {
 
 	private async openDeferredQuestionnaireMarkdown(form: OpenQuestionnaire, sessionId: string): Promise<void> {
 		try {
-			const pathToOpen = await openQuestionnaireMarkdown(form, sessionId, this.agentConnection);
-			if (pathToOpen) this.showWarning(`Could not open Markdown automatically. Open this file: ${pathToOpen}`);
+			// The in-process host and the daemon's local socket share this client's filesystem.
+			const localSession = this.localSessionHost || this.options.daemonSocketPath;
+			const state = this.connectionState;
+			const sessionFile = localSession && state?.sessionId === sessionId ? state.sessionFile : undefined;
+			const { file, opened } = await openQuestionnaireMarkdown(form, sessionId, this.agentConnection, sessionFile);
+			if (opened) this.showStatus(`Questions exported to: ${file}`);
+			else this.showWarning(`Could not open Markdown automatically. Open this file: ${file}`);
 		} catch (error) {
 			this.showError(`Could not export Questions: ${error instanceof Error ? error.message : String(error)}`);
 		}

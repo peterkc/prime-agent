@@ -7,7 +7,7 @@ import { DynamicBorder } from "./dynamic-border.js";
 import { keyText } from "./keybinding-hints.js";
 import { MenuPanel } from "./menu-panel.js";
 
-function display(text: string, markdown = false): string {
+export function display(text: string, markdown = false): string {
 	return [...stripAnsi(text)]
 		.filter((char) => {
 			const code = char.charCodeAt(0);

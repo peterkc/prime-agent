@@ -107,10 +107,11 @@ the form.
 
 Two trial actions are available. **Discuss in chat** uses the same reply flow and
 prefills a request to walk through the decision again. **Open as Markdown** saves
-one file per form under `session-artifacts/<sessionId>/questions/` in the agent
-directory. The file includes the full agent message, when available. The action
-replaces the previous export and tries to open the file on macOS or Linux. If it
-cannot open the file, it shows the path. Exporting does not close the form.
+one file per form in the session’s artifact folder under `questions/`. Without a
+local session file, it saves to `session-artifacts/<sessionId>/questions/` next
+to the client’s sessions directory. The file includes the full agent message,
+when available. The action replaces the previous export and tries to open the
+file on macOS or Linux. It always shows the path. Exporting does not close the form.
 
 Choose **Mark answered** if you already answered, or **Dismiss** if no answer is
 needed. Escape returns to the list and then to the editor. Submitting the

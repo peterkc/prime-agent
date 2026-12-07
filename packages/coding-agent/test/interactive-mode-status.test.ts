@@ -1,13 +1,23 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import { type Component, Container, type OverlayHandle, Text, TUI } from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.js";
-import { ENV_AGENT_DIR } from "../src/config.js";
+import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../src/config.js";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { ExtensionUIDialogOptions } from "../src/core/extensions/index.js";
@@ -1743,6 +1753,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 			deferredQuestionnaireReplies: new Map(),
 			footerSlot: new Container(),
 			isInitialized: true,
+			options: {},
 			connectionState: createConnectionState({ messageCount: 1 }),
 			queueSelection: new QueueSelection(),
 			chatContainer: new Container(),
@@ -1762,7 +1773,8 @@ describe("InteractiveMode extension dialog ownership", () => {
 			showError: vi.fn(),
 		}) as unknown as DialogHarness & {
 			openDeferredQuestions(): void;
-			openDeferredQuestionnaireMarkdown(): Promise<void>;
+			openDeferredQuestionnaireMarkdown(form: OpenQuestionnaire, sessionId: string): Promise<void>;
+			chatContainer: Container;
 			getPromptDockComponents(): Component[];
 			deferredQuestionsPanel: DeferredQuestionsPanel;
 			handleEvent(event: AgentConnectionSessionEvent): Promise<void>;
@@ -1777,7 +1789,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 				type: "message_end",
 				message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
 			});
-		return { mode, sent, started, deliver, ...agentConnection };
+		return { mode, sent, started, deliver, agentConnection, ...agentConnection };
 	}
 
 	test("PR #155 Questions renders a frame below the editor and manage tray", async () => {
@@ -1922,6 +1934,8 @@ describe("InteractiveMode extension dialog ownership", () => {
 		async (platform, command, fails) => {
 			const dir = realpathSync(mkdtempSync(join(tmpdir(), "prime-questions-export-")));
 			vi.stubEnv(ENV_AGENT_DIR, dir);
+			vi.stubEnv(ENV_SESSION_DIR, undefined);
+			vi.stubEnv(ENV_LEGACY_SESSION_DIR, undefined);
 			const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue(platform);
 			const opener = vi
 				.spyOn(childProcess, "execFileHidden")
@@ -1956,18 +1970,22 @@ describe("InteractiveMode extension dialog ownership", () => {
 				});
 				if (opened?.status !== "opened") throw new Error("Expected a deferred form fixture");
 				const openedId = manager.appendCustomEntry(QUESTIONNAIRE_OPEN_STATE, opened);
-				const { mode, resolveDeferredQuestionnaire } = openQuestions([
+				const { mode, resolveDeferredQuestionnaire, agentConnection } = openQuestions([
 					{
 						...questionFixture,
 						openedId,
 						formKey: opened.formKey,
-						context: { askedAt, message: "a prefix only", messageShortened: true },
+						context:
+							platform === "win32"
+								? { askedAt, messageOmitted: true }
+								: { askedAt, message: "a prefix only", messageShortened: true },
 					},
 				]);
 				const warn = vi.fn();
 				Object.assign(mode, { showWarning: warn });
-				const connection = (mode as unknown as { agentConnection: object }).agentConnection;
-				Object.assign(connection, { getSessionTree: async () => ({ tree: manager.getTree(), leafId: openedId }) });
+				Object.assign(agentConnection, {
+					getSessionTree: async () => ({ tree: manager.getTree(), leafId: openedId }),
+				});
 				const exportForm = vi.spyOn(mode, "openDeferredQuestionnaireMarkdown");
 				const panel = mode.deferredQuestionsPanel;
 				await panel.refresh(openedId);
@@ -1976,6 +1994,8 @@ describe("InteractiveMode extension dialog ownership", () => {
 				panel.handleInput("\r");
 				await exportForm.mock.results[0].value;
 				const file = join(dir, "session-artifacts", "session", "questions", `${openedId}.md`);
+				expect(statSync(file).mode & 0o777).toBe(0o600);
+				expect(statSync(dirname(file)).mode & 0o777).toBe(0o700);
 				expect(readFileSync(file, "utf8")).toMatch(/^# Scope\n\nasked \d+ days ago\n\n## Trade-offs/m);
 				expect(readFileSync(file, "utf8")).toContain(
 					`${message}\n\n## Questions\n\n### Scope\n\nChoose scope\n\n- Small\n`,
@@ -1989,7 +2009,10 @@ describe("InteractiveMode extension dialog ownership", () => {
 					);
 				else expect(opener).not.toHaveBeenCalled();
 				if (fails || !command) expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(file));
-				else expect(warn).not.toHaveBeenCalled();
+				else {
+					expect(warn).not.toHaveBeenCalled();
+					expect(stripAnsi(renderAll(mode.chatContainer, 300))).toContain(`Questions exported to: ${file}`);
+				}
 				writeFileSync(file, "stale export");
 				panel.handleInput("\r");
 				await exportForm.mock.results[1].value;
@@ -2003,6 +2026,106 @@ describe("InteractiveMode extension dialog ownership", () => {
 				rmSync(dir, { recursive: true, force: true });
 			}
 		},
+	);
+
+	async function withMarkdownExport(run: (dir: string) => Promise<void>): Promise<void> {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "prime-questions-export-")));
+		vi.stubEnv(ENV_AGENT_DIR, dir);
+		vi.stubEnv(ENV_SESSION_DIR, undefined);
+		vi.stubEnv(ENV_LEGACY_SESSION_DIR, undefined);
+		const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+		try {
+			await run(dir);
+		} finally {
+			platform.mockRestore();
+			vi.unstubAllEnvs();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	test("PR #155 Questions Markdown strips terminal controls but keeps Markdown tabs", () =>
+		withMarkdownExport(async (dir) => {
+			const clipboard = "\x1b]52;c;c2FtcGxl\x07";
+			const link = (text: string) => `\x1b]8;;https://example.invalid\x1b\\${text}\x1b]8;;\x1b\\`;
+			const question = questionFixture.questions[0];
+			const form = {
+				...questionFixture,
+				context: {
+					askedAt: "2020-01-01T00:00:00.000Z",
+					message: `**Trade-offs**${clipboard}\n\t${link("Sample")}`,
+				},
+				questions: [
+					{
+						...question,
+						label: link("Scope"),
+						prompt: `Choose${clipboard} scope`,
+						options: [{ value: "small", label: link("Small"), description: `One${clipboard} day` }],
+					},
+				],
+			};
+			const { mode } = openQuestions([form]);
+			await mode.openDeferredQuestionnaireMarkdown(form, "session");
+			const markdown = readFileSync(join(dir, "session-artifacts", "session", "questions", "open.md"), "utf8");
+			expect(markdown).not.toContain("\x1b");
+			expect(markdown).toContain(
+				"**Trade-offs**\n\tSample\n\n## Questions\n\n### Scope\n\nChoose scope\n\n- Small — One day\n",
+			);
+		}));
+
+	test.each([
+		["in-process custom session", "custom", { localSessionHost: {} }],
+		["daemon child session", "session-artifacts/parent", { options: { daemonSocketPath: "daemon.sock" } }],
+		["client sessions override without a local transcript", "override", {}],
+	] as const)("PR #155 Questions Markdown uses the artifact folder for %s", (_name, storage, modeOptions) =>
+		withMarkdownExport(async (dir) => {
+			const { mode } = openQuestions();
+			const storageRoot = join(dir, storage);
+			const sessionFile = join(dir, storage === "override" ? "remote" : storage, "sessions", "session.jsonl");
+			vi.stubEnv(ENV_LEGACY_SESSION_DIR, join(dir, "override", "sessions"));
+			Object.assign(mode, modeOptions, {
+				connectionState: createConnectionState({ sessionId: "session", sessionFile }),
+			});
+			await mode.openDeferredQuestionnaireMarkdown(questionFixture, "session");
+			const file = join(storageRoot, "session-artifacts", "session", "questions", "open.md");
+			expect(readFileSync(file, "utf8")).toContain("### Scope\n");
+		}),
+	);
+
+	test.each([
+		["an invalid openedId", /Invalid session or form ID/],
+		["a symlinked session folder", /export directory is a symlink/],
+		["a symlinked questions folder", /export directory is a symlink/],
+		["a tree without the form", /The full agent message is unavailable/],
+	] as const)("PR #155 Questions Markdown writes no file for %s", (name, error) =>
+		withMarkdownExport(async (dir) => {
+			const { mode, agentConnection } = openQuestions();
+			let form: OpenQuestionnaire = questionFixture;
+			const artifacts = join(dir, "session-artifacts", "session");
+			if (name === "an invalid openedId") form = { ...questionFixture, openedId: "../outside" };
+			else if (name === "a tree without the form") {
+				const manager = SessionManager.inMemory(dir);
+				const openedId = manager.appendCustomEntry("unrelated", {});
+				form = {
+					...questionFixture,
+					openedId,
+					context: { askedAt: "2020-01-01T00:00:00.000Z", messageOmitted: true },
+				};
+				Object.assign(agentConnection, {
+					getSessionTree: async () => ({ tree: manager.getTree(), leafId: openedId }),
+				});
+			} else {
+				const link = name === "a symlinked session folder" ? artifacts : join(artifacts, "questions");
+				const target = join(dir, "target");
+				mkdirSync(target);
+				mkdirSync(dirname(link), { recursive: true });
+				symlinkSync(target, link, "junction");
+			}
+			await mode.openDeferredQuestionnaireMarkdown(form, "session");
+			expect(readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".md"))).toEqual(
+				[],
+			);
+			expect(mode.showError).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(error));
+		}),
 	);
 
 	test("PR #155 Questions Reply waits for side bash without discarding the draft", async () => {

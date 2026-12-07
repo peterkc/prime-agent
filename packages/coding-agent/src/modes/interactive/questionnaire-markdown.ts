@@ -1,13 +1,17 @@
 import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { getAgentDir } from "../../config.js";
-import { getSessionArtifactPath, type SessionEntry } from "../../core/session-manager.js";
+import { dirname, join, relative, resolve } from "node:path";
+import { getSessionsDir } from "../../config.js";
+import {
+	getSessionArtifactPath,
+	getSessionArtifactPathForFile,
+	type SessionEntry,
+} from "../../core/session-manager.js";
 import { canonicalStoragePath } from "../../core/session-storage-paths.js";
 import { type OpenQuestionnaire, projectOpenQuestionnaires } from "../../core/tools/questionnaire-open-state.js";
 import { writeFileAtomicSync } from "../../utils/atomic-file.js";
 import { execFileHidden } from "../../utils/child-process.js";
 import type { AgentConnection } from "../agent-connection/types.js";
-import { askedAge, deferredQuestionnaireTitle } from "./components/deferred-questions.js";
+import { askedAge, deferredQuestionnaireTitle, display } from "./components/deferred-questions.js";
 
 async function fullMessage(
 	form: OpenQuestionnaire,
@@ -48,39 +52,45 @@ export async function openQuestionnaireMarkdown(
 	form: OpenQuestionnaire,
 	sessionId: string,
 	connection: Pick<AgentConnection, "getSessionTree">,
-): Promise<string | undefined> {
+	sessionFile: string | undefined,
+): Promise<{ file: string; opened: boolean }> {
 	if (![sessionId, form.openedId].every((id) => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id))) {
 		throw new Error("Invalid session or form ID for Questions export.");
 	}
-	const root = canonicalStoragePath(getAgentDir());
-	const file = join(getSessionArtifactPath(join(root, "sessions"), sessionId), "questions", `${form.openedId}.md`);
+	const artifactDir = sessionFile
+		? getSessionArtifactPathForFile(resolve(sessionFile), sessionId)
+		: getSessionArtifactPath(resolve(getSessionsDir()), sessionId);
+	// Configured storage parents can be aliases; do not follow links into the artifact folders.
+	const storageRoot = dirname(dirname(artifactDir));
+	const directory = join(canonicalStoragePath(storageRoot), relative(storageRoot, artifactDir), "questions");
+	const file = join(directory, `${form.openedId}.md`);
 	const message = await fullMessage(form, connection);
-	if (canonicalStoragePath(dirname(file)) !== dirname(file)) {
+	if (canonicalStoragePath(directory) !== directory) {
 		throw new Error("Questions export directory is a symlink.");
 	}
 	const age = askedAge(form.context?.askedAt, Date.now());
 	const lines = [`# ${deferredQuestionnaireTitle(form)}`, ""];
 	if (age) lines.push(age, "");
-	if (message) lines.push(message, "");
+	if (message) lines.push(display(message, true), "");
 	lines.push("## Questions", "");
 	for (const question of form.questions) {
-		lines.push(`### ${question.label}`, "", question.prompt, "");
+		lines.push(`### ${display(question.label)}`, "", display(question.prompt), "");
 		for (const option of question.options) {
 			lines.push(
-				`- ${option.label}${option.recommended ? " (recommended)" : ""}${option.description ? ` — ${option.description}` : ""}`,
+				`- ${display(option.label)}${option.recommended ? " (recommended)" : ""}${option.description ? ` — ${display(option.description)}` : ""}`,
 			);
 		}
 		if (question.allowOther) lines.push("- Other answer allowed");
 		lines.push("");
 	}
-	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	writeFileAtomicSync(file, lines.join("\n"), { mode: 0o600 });
 
 	const opener = process.platform === "darwin" ? "open" : process.platform === "linux" ? "xdg-open" : undefined;
-	if (!opener) return file;
-	return new Promise((resolve) => {
+	if (!opener) return { file, opened: false };
+	return new Promise((resolveResult) => {
 		execFileHidden(opener, [file], { encoding: "utf8", timeout: 5_000 }, (error) =>
-			resolve(error ? file : undefined),
+			resolveResult({ file, opened: !error }),
 		);
 	});
 }
