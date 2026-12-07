@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
@@ -999,6 +999,19 @@ except RuntimeError as e:
 		expect(payload(await f.cellIn(reopened, `print('RESULT=' + pack(await rlm.list_subagents()))`))).toEqual([]);
 	});
 
+	it("names the unreadable ledger without quarantine instructions", async () => {
+		const f = await host();
+		await f.close("restart");
+		const ledger = `${f.descriptor.sessionPath}.rlm-children.json`;
+		mkdirSync(ledger);
+		const { rlm } = await reopenForHostRequests(f);
+		const refusal = rlm.handlers["rlm.list_subagents"]({});
+		await expect(refusal).rejects.toThrow(ledger);
+		await expect(refusal).rejects.not.toThrow(".rejected");
+		expect(existsSync(ledger)).toBe(true);
+		expect(existsSync(`${ledger}.rejected`)).toBe(false);
+	});
+
 	it("coalesces a concurrent delete by name even after a replacement claims that name", async () => {
 		const f = await host();
 		const old = payload(
@@ -1162,6 +1175,93 @@ print('RESULT=' + pack([rejected, by_name.session_name, deleted.session_name]))`
 		await reopened.close("restart");
 		const again = await reopenWithNotice(f);
 		expect(terminalNotices(again.session)).toEqual(terminalNotices(reopened.session));
+	});
+
+	it("delivers the completion and reopen failure in order and acknowledges each status separately", async () => {
+		const f = await host();
+		await f.close("restart");
+		const parentPath = f.descriptor.sessionPath;
+		const child = {
+			id: `sub-${randomUUID()}`,
+			sessionId: randomUUID(),
+			name: "worker-a",
+			label: "work",
+			depth: 1,
+			maxDepth: 2,
+			startedAt: Date.now(),
+			status: "done",
+			answer_preview: "finished",
+			noticePending: { name: "worker-a", status: "done" },
+		};
+		const childPath = childSessionPath(parentPath, child.id);
+		mkdirSync(dirname(childPath), { recursive: true });
+		writeFileSync(childPath, "not a transcript\n");
+		writeFileSync(`${parentPath}.rlm-children.json`, JSON.stringify({ version: 1, children: [child] }));
+
+		const completionStarted = Promise.withResolvers<void>();
+		const failureStarted = Promise.withResolvers<"failure">();
+		const releaseCompletion = Promise.withResolvers<void>();
+		const releaseFailure = Promise.withResolvers<void>();
+		const reopenedChild = Promise.withResolvers<void>();
+		const bind = DaemonInput.prototype.bind;
+		const gate = vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+			async function holdNotices(inputs: Parameters<typeof port.run>[0]) {
+				for (const input of inputs) {
+					if (input.type !== "custom") continue;
+					if (input.message.customType === "rlm_child_terminal_notice") {
+						completionStarted.resolve();
+						await releaseCompletion.promise;
+					} else if (input.message.customType === "rlm_child_failure") {
+						failureStarted.resolve("failure");
+						await releaseFailure.promise;
+					}
+				}
+			}
+			bind.call(this, {
+				...port,
+				run: async (inputs, valid) => {
+					await holdNotices(inputs);
+					return port.run(inputs, valid);
+				},
+				inject: async (inputs) => {
+					await holdNotices(inputs);
+					return port.inject(inputs);
+				},
+			});
+		});
+		try {
+			f.faux.setResponses([fauxAssistantMessage("saw completion"), fauxAssistantMessage("saw failure")]);
+			const reopened = await f.open(undefined, (open) =>
+				completionStarted.promise.then(open).finally(reopenedChild.resolve),
+			);
+			await reopenedChild.promise;
+			expect(readChildLedger(parentPath)[0].noticePending?.status).toBe("error");
+			releaseCompletion.resolve();
+			const reached = await Promise.race([
+				failureStarted.promise,
+				reopened.inputController.waitForIdle().then(() => "idle"),
+			]);
+			expect(readChildLedger(parentPath)[0].noticePending?.status).toBe("error");
+			expect(reached).toBe("failure");
+			releaseFailure.resolve();
+			await reopened.inputController.waitForIdle();
+			expect(reopened.session.messages.filter((m) => m.role === "custom")).toEqual([
+				expect.objectContaining({
+					customType: "rlm_child_terminal_notice",
+					content: expect.stringContaining("finished"),
+				}),
+				expect.objectContaining({
+					customType: "rlm_child_failure",
+					content: expect.stringContaining("Missing session header"),
+				}),
+			]);
+			expect(readChildLedger(parentPath)[0].noticePending).toBeUndefined();
+		} finally {
+			completionStarted.resolve();
+			releaseFailure.resolve();
+			releaseCompletion.resolve();
+			gate.mockRestore();
+		}
 	});
 
 	it("recovers one cancelled notice when delete finishes during parent close", async () => {

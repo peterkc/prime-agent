@@ -47,6 +47,7 @@ interface LiveChild {
 	run?: Promise<void>;
 	runtime?: ChildRuntime;
 }
+type TerminalStatus = NonNullable<ChildRecord["noticePending"]>["status"];
 type TerminalResult = { status: "done" | "error"; answer_preview?: string; error?: string };
 type DeleteReceipt = { subagent: ReturnType<RlmHost["rosterEntry"]>; outcome: "deleted" };
 
@@ -136,16 +137,20 @@ export class RlmHost {
 			for (const record of readChildLedger(this.lease.sessionPath)) this.records.set(record.id, record);
 			this.ledgerError = undefined;
 		} catch (error) {
+			let quarantined = error instanceof DaemonError && error.code === "rlm_ledger_rejected";
 			if (error instanceof DaemonError && error.code === "rlm_ledger_invalid") {
 				try {
 					quarantineChildLedger(this.lease);
+					quarantined = true;
 				} catch (failure) {
 					console.error(`Could not quarantine RLM child ledger: ${errorMessage(failure)}`);
 				}
 			}
 			this.ledgerError = new DaemonError(
 				"rlm_ledger_rejected",
-				`RLM child ledger unavailable: ${errorMessage(error)}. Fix the .rejected file (or its suffixed copy) and rename it back to the original ledger path, or write {"version":1,"children":[]} there to start an empty roster. An empty roster orphans the old child directories.`,
+				quarantined
+					? `RLM child ledger unavailable: ${errorMessage(error)}. Fix the .rejected file (or its suffixed copy) and rename it back to the original ledger path, or write {"version":1,"children":[]} there to start an empty roster. An empty roster orphans the old child directories.`
+					: `RLM child ledger unavailable at ${this.lease.sessionPath}.rlm-children.json: ${errorMessage(error)}`,
 			);
 		}
 	}
@@ -189,20 +194,23 @@ export class RlmHost {
 	recover(recovered: ChildRuntime["recovered"] = []): void {
 		for (const { input, ticket } of recovered) {
 			if (input.type !== "custom") continue;
-			const id = terminalNoticeId(input.message.customType, input.message.details);
-			if (id) this.trackNotice(id, ticket);
+			const notice = terminalNoticeIdentity(input.message.customType, input.message.details);
+			if (notice) this.trackNotice(notice.id, notice.status, ticket);
 		}
-		const pending = [...this.records.values()].filter((record) => record.noticePending);
+		const pending = [...this.records.values()].flatMap((record) =>
+			record.noticePending ? [{ record, status: record.noticePending.status }] : [],
+		);
 		if (pending.length) {
 			const written = new Set(
 				this.parent.sessionManager.getEntries().flatMap((entry) => {
-					const id =
-						entry.type === "custom_message" ? terminalNoticeId(entry.customType, entry.details) : undefined;
-					return id ? [id] : [];
+					const notice =
+						entry.type === "custom_message" ? terminalNoticeIdentity(entry.customType, entry.details) : undefined;
+					return notice ? [terminalNoticeKey(notice.id, notice.status)] : [];
 				}),
 			);
-			for (const record of pending) {
-				if (written.has(record.id)) this.ackNotice(record.id);
+			for (const { record, status } of pending) {
+				const key = terminalNoticeKey(record.id, status);
+				if (written.has(key)) this.ackNotice(record.id, key);
 				else this.notice(record);
 			}
 		}
@@ -419,7 +427,8 @@ export class RlmHost {
 
 	private notice(record: ChildRecord): void {
 		const pending = record.noticePending;
-		if (!pending || this.closing || this.noticesInFlight.has(record.id) || record.cleanupPending) return;
+		if (!pending || this.closing || record.cleanupPending) return;
+		if (this.noticesInFlight.has(terminalNoticeKey(record.id, pending.status))) return;
 		const name = pending.name.replace(/[\s,:[\]]+/g, " ").trim();
 		const failed = pending.status === "error";
 		const kind = pending.status === "cancelled" ? "cancelled" : "completed_without_reply";
@@ -436,6 +445,7 @@ export class RlmHost {
 		try {
 			this.trackNotice(
 				record.id,
+				pending.status,
 				this.input.admit({
 					type: "custom",
 					behavior: "steer",
@@ -453,40 +463,25 @@ export class RlmHost {
 		}
 	}
 
-	private trackNotice(id: string, ticket: InputTicket): void {
-		this.noticesInFlight.add(id);
-		// Admission can precede a crash. Clear the ledger only after the transcript append.
+	private trackNotice(id: string, status: TerminalStatus, ticket: InputTicket): void {
+		const key = terminalNoticeKey(id, status);
+		this.noticesInFlight.add(key);
+		// Admission can precede a crash. Clear only the notice that reached the transcript.
 		void ticket.delivered
-			.then(() => this.ackNotice(id))
+			.then(() => this.ackNotice(id, key))
 			.catch((error) => console.error(`RLM terminal notice: ${errorMessage(error)}`))
-			.finally(() => this.noticesInFlight.delete(id));
+			.finally(() => this.noticesInFlight.delete(key));
 	}
 
-	private ackNotice(id: string): void {
+	private ackNotice(id: string, key: string): void {
 		const record = this.records.get(id);
-		if (!record?.noticePending) return;
+		if (!record?.noticePending || terminalNoticeKey(id, record.noticePending.status) !== key) return;
 		try {
 			this.save({ ...record, noticePending: undefined });
 		} catch (error) {
 			// The transcript already has the notice. An acknowledgement failure must not stop reopen.
 			console.error(`RLM terminal notice acknowledgement: ${errorMessage(error)}`);
 		}
-	}
-
-	private sendNotice(record: ChildRecord, content: string, failed: boolean, details: Record<string, unknown>): void {
-		if (this.closing) return;
-		// The parent may be collecting in its current cell; never wait for that turn to finish.
-		void this.parent
-			.sendCustomMessage(
-				{
-					customType: failed ? "rlm_child_failure" : "rlm_child_terminal_notice",
-					content,
-					display: true,
-					details: { childId: record.id, sessionName: this.childName(record), ...details },
-				},
-				{ triggerTurn: true, deliverAs: "steer" },
-			)
-			.catch((error) => console.error(`RLM terminal notice: ${errorMessage(error)}`));
 	}
 
 	private async createSession({ prompt, name, model, thinking, cwd }: ReturnType<typeof parseRun>) {
@@ -657,7 +652,19 @@ export class RlmHost {
 	private reportCleanupFailure(record: ChildRecord, error: unknown): void {
 		const message = `RLM child ${record.id} deletion cleanup failed: ${errorMessage(error)}. Retry by child ID.`;
 		console.error(message);
-		this.sendNotice(record, message, true, { error: errorMessage(error) });
+		if (this.closing) return;
+		// The parent may be collecting in its current cell; never wait for that turn to finish.
+		void this.parent
+			.sendCustomMessage(
+				{
+					customType: "rlm_child_failure",
+					content: message,
+					display: true,
+					details: { childId: record.id, sessionName: this.childName(record), error: errorMessage(error) },
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			)
+			.catch((error) => console.error(`RLM terminal notice: ${errorMessage(error)}`));
 	}
 
 	private cleanupDeleted(path: string, sessionId: string) {
@@ -675,11 +682,21 @@ export class RlmHost {
 	}
 }
 
-function terminalNoticeId(customType: string, details: unknown): string | undefined {
-	if (customType !== "rlm_child_terminal_notice" && customType !== "rlm_child_failure") return undefined;
-	return isRecord(details) && details.terminalNotice === true && typeof details.childId === "string"
-		? details.childId
-		: undefined;
+function terminalNoticeKey(id: string, status: TerminalStatus): string {
+	return `${id}:${status}`;
+}
+
+function terminalNoticeIdentity(
+	customType: string,
+	details: unknown,
+): { id: string; status: TerminalStatus } | undefined {
+	if (!isRecord(details) || details.terminalNotice !== true || typeof details.childId !== "string") return undefined;
+	// Derive the status from existing transcript and held-input fields.
+	if (customType === "rlm_child_failure") return { id: details.childId, status: "error" };
+	if (customType !== "rlm_child_terminal_notice") return undefined;
+	if (details.kind === "cancelled") return { id: details.childId, status: "cancelled" };
+	if (details.kind === "completed_without_reply") return { id: details.childId, status: "done" };
+	return undefined;
 }
 
 function settled(record: ChildRecord): boolean {
