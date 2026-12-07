@@ -44,12 +44,15 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 	const asks = new Map<string, NonNullable<OpenQuestionnaire["context"]>>();
 	let lastAssistantText: string | undefined;
 	for (const [index, entry] of entries.entries()) {
-		if (entry.type === "message" && entry.message.role === "assistant") {
+		if (entry.type === "message" && entry.message.role === "user") {
+			lastAssistantText = undefined;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
 			for (const block of entry.message.content) {
 				if (block.type === "text" && block.text.trim()) {
 					lastAssistantText = block.text.trim().slice(0, 320);
 				} else if (block.type === "toolCall" && block.name === "questionnaire") {
 					asks.set(block.id, { askedAt: entry.timestamp, why: lastAssistantText });
+					lastAssistantText = undefined;
 				}
 			}
 		}

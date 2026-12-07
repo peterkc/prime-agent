@@ -79,6 +79,7 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // and command_not_dispatched failure info for mesh_notify refusals before dispatch.
 // Revision 38 adds optional repository-root metadata to daemon greetings.
 // Revision 39 adds optional, capability-gated mesh scheduling and transient held-follow-up state.
+// Revision 40 adds the optional deferred questionnaires tray.
 // Revision 41 adds optional context to the deferred questionnaire list response.
 export const DAEMON_SCHEMA_REVISION = 41;
 export const DAEMON_SCHEMA_ID = "protocol-7-schema-41-deferred-questionnaire-context";
@@ -755,8 +756,6 @@ type DaemonCommandName = DaemonCommand["type"];
 export interface DaemonCommandCompatibility {
 	minProtocol: number;
 	minSchemaRevision?: number;
-	/** Schema that adds optional response fields, without raising the command minimum. */
-	responseSchemaRevision?: number;
 	capability?: DaemonServerCapability;
 }
 
@@ -926,7 +925,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	delete_saved_session: LEGACY_DAEMON_COMMAND,
 	get_session_context: LEGACY_DAEMON_COMMAND,
 	get_session_tree: FLAT_SESSION_TREE_COMMAND,
-	list_deferred_questionnaires: { ...DEFERRED_QUESTIONNAIRES_COMPATIBILITY, responseSchemaRevision: 41 },
+	list_deferred_questionnaires: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 	resolve_deferred_questionnaire: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 	get_user_messages_for_forking: LEGACY_DAEMON_COMMAND,
 	get_last_assistant_text: LEGACY_DAEMON_COMMAND,

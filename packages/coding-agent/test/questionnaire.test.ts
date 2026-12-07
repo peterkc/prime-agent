@@ -269,6 +269,26 @@ const scopeAnswer = { id: "scope", value: "small", label: "Small", wasCustom: fa
 const priorityAnswer = { id: "priority", value: "private answer", label: "private answer", wasCustom: true };
 
 describe("committed deferred questionnaire inventory", () => {
+	it.each(["next user turn", "second questionnaire"] as const)(
+		"PR #155 does not reuse old Why text for a %s",
+		async (scenario) => {
+			const { session } = await sessionFor();
+			const manager = session.sessionManager;
+			const call = (id: string) => ({ type: "toolCall" as const, id, name: "questionnaire", arguments: {} });
+			const explained = assistantMsg("Reason for the earlier work.");
+			manager.appendMessage({
+				...explained,
+				content: scenario === "second questionnaire" ? [...explained.content, call("earlier")] : explained.content,
+			});
+			if (scenario === "next user turn") manager.appendMessage(userMsg("Ask me something else"));
+			const ask = manager.appendMessage({ ...assistantMsg(""), content: [call("form")] });
+			await commitForm(session, deferredDetails);
+			expect(session.getDeferredQuestionnaires().forms.map(({ context }) => context)).toEqual([
+				{ askedAt: manager.getEntry(ask)?.timestamp },
+			]);
+		},
+	);
+
 	it("records only committed valid results, coalesces identical forms and closes on exact submission", async () => {
 		const { session, execute, ui } = await sessionFor();
 		ui.questionnaire.mockResolvedValueOnce({ status: "deferred", answers: {} });

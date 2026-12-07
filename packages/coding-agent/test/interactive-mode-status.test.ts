@@ -23,6 +23,7 @@ import type {
 	AgentConnectionModel,
 	AgentConnectionModelCatalog,
 	AgentConnectionSessionContext,
+	AgentConnectionSessionEvent,
 	AgentConnectionSnapshot,
 	AgentConnectionState,
 } from "../src/modes/agent-connection/types.js";
@@ -1714,7 +1715,11 @@ describe("InteractiveMode extension dialog ownership", () => {
 		const agentConnection = {
 			prompt,
 			resolveDeferredQuestionnaire,
-			listDeferredQuestionnaires: async () => ({ sessionId: "session", leafId: "latest", forms: [questionFixture] }),
+			listDeferredQuestionnaires: vi.fn(async () => ({
+				sessionId: "session",
+				leafId: "latest",
+				forms: [questionFixture],
+			})),
 		};
 		const tray = new Container();
 		tray.addChild(new Text("MANAGE TRAY", 0, 0));
@@ -1724,6 +1729,13 @@ describe("InteractiveMode extension dialog ownership", () => {
 			subagentSummaryLine: tray,
 			deferredQuestionsContainer: new Container(),
 			footerSlot: new Container(),
+			isInitialized: true,
+			connectionState: createConnectionState({ messageCount: 1 }),
+			queueSelection: new QueueSelection(),
+			chatContainer: new Container(),
+			activityTracker: { handleEvent: vi.fn() },
+			updateWorkingLoaderMessage: vi.fn(),
+			updateSubagentSummaryLine: vi.fn(),
 			inputSubmissionGeneration: 0,
 			inputSubmissionsPending: 0,
 			pendingPromptStashReleases: [],
@@ -1739,13 +1751,19 @@ describe("InteractiveMode extension dialog ownership", () => {
 			openDeferredQuestions(): void;
 			getPromptDockComponents(): Component[];
 			deferredQuestionsPanel: DeferredQuestionsPanel;
+			handleEvent(event: AgentConnectionSessionEvent): Promise<void>;
 			setupEditorSubmitHandler(): void;
 			defaultEditor: { onSubmit(text: string): Promise<void> };
 			showError: ReturnType<typeof vi.fn>;
 		};
 		mode.setupEditorSubmitHandler();
 		mode.openDeferredQuestions();
-		return { mode, sent, started, prompt, resolveDeferredQuestionnaire };
+		const deliver = (text: string) =>
+			mode.handleEvent({
+				type: "message_end",
+				message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
+			});
+		return { mode, sent, started, deliver, ...agentConnection };
 	}
 
 	test("PR #155 Questions renders a frame below the editor and manage tray", async () => {
@@ -1811,36 +1829,106 @@ describe("InteractiveMode extension dialog ownership", () => {
 		}
 	});
 
-	test.each(["accepted", "reference removed", "send rejected"] as const)(
-		"PR #155 Questions Reply preserves the draft and handles a %s submission",
-		async (scenario) => {
-			const { mode, sent, started, prompt, resolveDeferredQuestionnaire } = openQuestions();
-			await mode.deferredQuestionsPanel.refresh("open");
-			mode.deferredQuestionsPanel.handleInput("\r");
-			expect(mode.editor.focused).toBe(true);
-			expect(mode.editor.getText()).toBe("Re: Scope — draft");
-			expect(mode.deferredQuestionsPanel).toBeUndefined();
-			const text = scenario === "reference removed" ? "draft" : mode.editor.getText();
-			const submitting = mode.defaultEditor.onSubmit(text);
-			await Promise.race([started.promise, submitting]);
-			expect(prompt).toHaveBeenCalledWith(text, expect.objectContaining({ queueIfBusy: true }));
+	test("PR #155 Questions can regain focus after an inline extension dialog closes", async () => {
+		const { mode } = openQuestions();
+		const panel = mode.deferredQuestionsPanel;
+		await panel.refresh();
+		expect(panel.focused).toBe(true);
+		const dialog = mode.showExtensionSelector("Pick one", ["One"]);
+		expect(panel.focused).toBe(false);
+		mode.terminal.sendInput("\r");
+		await dialog;
+		mode.openDeferredQuestions();
+		expect(panel.focused).toBe(true);
+		mode.terminal.sendInput("\x1b");
+		expect(mode.deferredQuestionsPanel).toBeUndefined();
+		expect(mode.editor.focused).toBe(true);
+	});
+
+	test("PR #155 Questions Reply waits for side bash without discarding the draft", async () => {
+		const { mode, sent, prompt } = openQuestions();
+		await mode.deferredQuestionsPanel.refresh("open");
+		mode.deferredQuestionsPanel.handleInput("\r");
+		const text = mode.editor.getText();
+		const showWarning = vi.fn();
+		const clearSideQuestion = vi.fn();
+		Object.assign(mode, {
+			sideQuestionComponent: {},
+			sideQuestionBash: { runId: "bash" },
+			showWarning,
+			clearSideQuestion,
+		});
+		mode.editor.setText("");
+		sent.resolve();
+		await mode.defaultEditor.onSubmit(text);
+		expect(mode.editor.getText()).toBe(text);
+		expect(showWarning).toHaveBeenCalledOnce();
+		expect(clearSideQuestion).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		"queued then delivered",
+		"queued then deleted",
+		"queued then edited",
+		"reference removed",
+		"send rejected",
+		"form closed elsewhere",
+	] as const)("PR #155 Questions Reply handles a %s submission", async (scenario) => {
+		const { mode, sent, started, prompt, deliver, resolveDeferredQuestionnaire, listDeferredQuestionnaires } =
+			openQuestions();
+		await mode.deferredQuestionsPanel.refresh("open");
+		mode.deferredQuestionsPanel.handleInput("\r");
+		expect(mode.editor.focused).toBe(true);
+		expect(mode.editor.getText()).toBe("Re: Scope — draft");
+		expect(mode.deferredQuestionsPanel).toBeUndefined();
+		const reference = mode.editor.getText();
+		const text = scenario === "reference removed" ? "draft" : reference;
+		const submitting = mode.defaultEditor.onSubmit(text);
+		await Promise.race([started.promise, submitting]);
+		expect(prompt).toHaveBeenCalledWith(text, expect.objectContaining({ queueIfBusy: true }));
+		const reportQueue = (...steering: string[]) =>
+			mode.handleEvent({
+				type: "session_action_update",
+				actions: { queuedCount: steering.length, steering, followUps: [] },
+			});
+		if (scenario === "send rejected") sent.reject(new Error("send rejected"));
+		else {
+			if (scenario.startsWith("queued")) await reportQueue(text);
+			sent.resolve();
+		}
+		await submitting;
+		expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
+		if (scenario === "queued then deleted") {
+			await reportQueue();
+		} else if (scenario === "queued then edited") {
+			await reportQueue("edited draft");
+			await reportQueue();
+			await deliver("edited draft");
+		} else if (scenario === "form closed elsewhere") {
+			listDeferredQuestionnaires.mockResolvedValue({
+				sessionId: "session",
+				leafId: "closed",
+				forms: [{ ...questionFixture, openedId: "replaced" }],
+			});
+			await mode.handleEvent({ type: "deferred_questionnaires_changed", count: 1 });
+			await deliver(reference);
+		} else if (scenario !== "send rejected") {
+			await deliver(text);
+		}
+		if (scenario === "queued then delivered") {
+			await deliver(text);
+			expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
+				sessionId: "session",
+				leafId: "latest",
+				openedId: "open",
+				resolution: "answered",
+			});
+		} else {
 			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
-			if (scenario === "send rejected") sent.reject(new Error("send rejected"));
-			else sent.resolve();
-			await submitting;
-			if (scenario === "accepted") {
-				expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
-					sessionId: "session",
-					leafId: "latest",
-					openedId: "open",
-					resolution: "answered",
-				});
-			} else {
-				expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
-				if (scenario === "send rejected") expect(mode.showError).toHaveBeenCalledWith("send rejected");
-			}
-		},
-	);
+			if (scenario === "send rejected") expect(mode.showError).toHaveBeenCalledWith("send rejected");
+		}
+	});
 
 	test("Questions review reads the form without sending anything until an explicit close action", async () => {
 		const committed = createDeferred<void>();

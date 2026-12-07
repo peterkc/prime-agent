@@ -331,7 +331,6 @@ describe("daemon protocol helpers", () => {
 				minProtocol: 7,
 				minSchemaRevision: 40,
 				capability: "deferred_questionnaires",
-				...(type === "list_deferred_questionnaires" ? { responseSchemaRevision: 41 } : {}),
 			});
 			expect(isSessionPlaneDaemonCommand(type)).toBe(true);
 		}

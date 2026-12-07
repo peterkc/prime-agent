@@ -95,8 +95,10 @@ asked, if that text is still in the session, and read its questions and options.
 
 Choose **Reply** to put a `Re: <form title> — ` reference before any existing
 draft. Nothing is sent until you send the message. The form is marked answered
-when the session accepts a message that still contains the reference. If you
-remove the reference or the message is not accepted, the form stays open.
+when the session receives a message that still contains the reference, not when
+it queues the message. If you remove the reference or the message never arrives,
+the form stays open. If two queued messages contain the reference, the first one
+delivered closes the form.
 
 Choose **Mark answered** if you already answered, or **Dismiss** if no answer is
 needed. Escape returns to the list and then to the editor. Submitting the

@@ -5886,18 +5886,15 @@ export class InteractiveMode {
 					return;
 				}
 
+				// Keep the draft if submitting would interrupt a running side command.
+				if (this.sideQuestionComponent && this.sideQuestionBash) {
+					this.editor.setText(text);
+					this.showWarning("Wait for the running command to finish or cancel it first.");
+					return;
+				}
 				// An open side-question pane captures replies as follow-up side
 				// questions. A Questions Reply is explicitly for the main thread.
 				if (this.sideQuestionComponent && !reply) {
-					// A follow-up submitted mid-bash would seed the transcript ahead of
-					// the output it reacts to; make it wait like a running side turn.
-					// The editor cleared its buffer before onSubmit fired, so blocked
-					// paths put the draft back rather than merely skip clearing it.
-					if (this.sideQuestionBash) {
-						this.editor.setText(text);
-						this.showWarning("Wait for the running command to finish or cancel it first.");
-						return;
-					}
 					if (this.activeSideQuestionId) {
 						this.editor.setText(text);
 						await this.handleSideQuestion(text);
@@ -5983,16 +5980,6 @@ export class InteractiveMode {
 					}
 					this.showError(error instanceof Error ? error.message : String(error));
 					return;
-				}
-				if (reply && this.deferredQuestionnaireReply === reply) {
-					this.deferredQuestionnaireReply = undefined;
-					try {
-						await this.agentConnection.resolveDeferredQuestionnaire(reply.request);
-					} catch (error) {
-						this.showError(
-							`Reply sent, but could not mark the form answered: ${error instanceof Error ? error.message : String(error)}`,
-						);
-					}
 				}
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
@@ -6539,7 +6526,10 @@ export class InteractiveMode {
 				break;
 
 			case "message_end":
-				if (event.message.role === "user") break;
+				if (event.message.role === "user") {
+					await this.resolveDeliveredQuestionnaireReply(event.message.content);
+					break;
+				}
 				if (event.message.role === "assistant") {
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
@@ -6794,15 +6784,30 @@ export class InteractiveMode {
 				break;
 			}
 
-			case "deferred_questionnaires_changed":
+			case "deferred_questionnaires_changed": {
 				this.patchConnectionState({ deferredQuestionnaireCount: event.count });
 				if (event.branchChanged) {
 					this.deferredQuestionsPanel?.close();
 					this.deferredQuestionnaireReply = undefined;
-				} else void this.deferredQuestionsPanel?.refresh();
+				} else {
+					void this.deferredQuestionsPanel?.refresh();
+					const reply = this.deferredQuestionnaireReply;
+					if (reply) {
+						// A failed or superseded list read does not establish that the form closed.
+						const inventory = await this.agentConnection.listDeferredQuestionnaires().catch(() => undefined);
+						if (
+							inventory &&
+							this.deferredQuestionnaireReply === reply &&
+							!inventory.forms.some(({ openedId }) => openedId === reply.request.openedId)
+						) {
+							this.deferredQuestionnaireReply = undefined;
+						}
+					}
+				}
 				this.updateSubagentSummaryLine();
 				this.ui.requestRender();
 				break;
+			}
 			case "rlm_child_update":
 				this.updateSubagentSummary(event.child);
 				break;
@@ -7095,7 +7100,11 @@ export class InteractiveMode {
 	}
 
 	private openDeferredQuestions(): void {
-		if (this.deferredQuestionsPanel) return;
+		if (this.deferredQuestionsPanel) {
+			this.ui.setFocus(this.deferredQuestionsPanel);
+			this.ui.requestRender();
+			return;
+		}
 		const panel = new DeferredQuestionsPanel(
 			this.agentConnection,
 			() => this.ui.requestRender(),
@@ -7121,6 +7130,27 @@ export class InteractiveMode {
 		const draft = this.editor.getText();
 		if (!draft.startsWith(reference)) this.editor.setText(`${reference} ${draft}`);
 		this.ui.requestRender();
+	}
+
+	private async resolveDeliveredQuestionnaireReply(
+		content: Extract<Message, { role: "user" }>["content"],
+	): Promise<void> {
+		const reply = this.deferredQuestionnaireReply;
+		if (!reply) return;
+		// If two queued messages contain the reference, the first delivered one closes the form.
+		const matches =
+			typeof content === "string"
+				? content.includes(reply.reference)
+				: content.some((block) => block.type === "text" && block.text.includes(reply.reference));
+		if (!matches) return;
+		this.deferredQuestionnaireReply = undefined;
+		try {
+			await this.agentConnection.resolveDeferredQuestionnaire(reply.request);
+		} catch (error) {
+			this.showError(
+				`Reply sent, but could not mark the form answered: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	private async openScopedAgentsView(): Promise<void> {
