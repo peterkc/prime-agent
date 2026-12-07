@@ -164,6 +164,7 @@ class _Generation:
         self.config = config
         self.stack = AsyncExitStack()
         self.session: Any = None
+        self._oauth: _OAuth | None = None
         self.tools: dict[str, dict[str, Any]] = {}
         self.closed = False
         self._call_lock = asyncio.Lock()
@@ -189,7 +190,7 @@ class _Generation:
         self._lifecycle = asyncio.create_task(self._run_lifecycle(ready))
         try:
             await asyncio.shield(ready)
-        except BaseException:
+        except BaseException as exc:
             if ready.done():
                 self._close_requested.set()
             else:
@@ -198,7 +199,14 @@ class _Generation:
                 await asyncio.shield(self._lifecycle)
             except BaseException:
                 pass
+            if not isinstance(exc, asyncio.CancelledError) or ready.done():
+                self._raise_auth_failure()
             raise
+
+    def _raise_auth_failure(self) -> None:
+        if self._oauth and self._oauth.failure:
+            # Only a fixed message crosses back from the SDK's background task.
+            raise McpCredentialsUnavailable(self._oauth.failure) from None
 
     async def _run_lifecycle(self, ready: asyncio.Future[None]) -> None:
         startup_failure: Exception | None = None
@@ -280,10 +288,12 @@ class _Generation:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
         if self.config.get("auth"):
             raise McpCredentialsUnavailable("Python MCP does not use pi provider logins; use pi's MCP tools")
+        if self.config.get("usesOAuth"):
+            self._oauth = _OAuth(self.server, url)
         client = await self.stack.enter_async_context(
             httpx2.AsyncClient(
                 headers=self.config.get("headers"),
-                auth=_OAuth(self.server, url) if self.config.get("usesOAuth") else None,
+                auth=self._oauth,
                 timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
                 follow_redirects=False,
             )
@@ -367,11 +377,14 @@ class _Generation:
         return await self.session.list_tools(params=PaginatedRequestParams(cursor=cursor))
 
     def allows(self, tool: str) -> bool:
-        enabled = self.config.get("enabledTools")
-        disabled = self.config.get("disabledTools")
-        if isinstance(enabled, list) and tool not in enabled:
-            return False
-        return not (isinstance(disabled, list) and tool in disabled)
+        # Match pi: exact name, first matching * pattern, then the server default.
+        overrides = self.config.get("toolExposure", {})
+        if tool in overrides:
+            return overrides[tool] != "hidden"
+        for pattern, exposure in overrides.items():
+            if "*" in pattern and re.fullmatch(".*".join(re.escape(part) for part in pattern.split("*")), tool):
+                return exposure != "hidden"
+        return self.config.get("exposure") != "hidden"
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
         if not self.allows(tool):
@@ -379,8 +392,12 @@ class _Generation:
         if tool not in self.tools:
             raise KeyError(f"MCP server '{self.server}' has no tool '{tool}'")
         async with self._call_lock:
-            async with asyncio.timeout(self.call_timeout):
-                result = await self.session.call_tool(tool, arguments)
+            try:
+                async with asyncio.timeout(self.call_timeout):
+                    result = await self.session.call_tool(tool, arguments)
+            except Exception:
+                self._raise_auth_failure()
+                raise
         return _parse_result(result)
 
     async def close(self) -> None:
@@ -702,8 +719,8 @@ async def describe_tool(connection_id: str, tool: str) -> dict[str, Any]:
     """One live tool's ``{"name", "description", "inputSchema"}``.
 
     Raises ``KeyError`` when the tool or connection is unknown and
-    ``PermissionError`` when policy (``enabledTools``/``disabledTools``)
-    excludes the tool. Schemas pass through unmodified.
+    ``PermissionError`` when exposure policy hides the tool.
+    Schemas pass through unmodified.
     """
     _validate_name(connection_id, "connection")
     _validate_name(tool, "tool")
@@ -834,29 +851,54 @@ async def _config(server: str) -> dict[str, Any]:
     return reply
 
 
+def _auth_hint(server: str) -> str:
+    return f"MCP server '{server}' requires sign-in. Run /mcp to sign in."
+
+
 class _OAuth(httpx2.Auth):
     def __init__(self, server: str, url: str) -> None:
         self.server = server
         self.url = url
+        self.failure: str | None = None
+
+    async def _refresh(self, stale: str) -> str:
+        reply = await host_request(
+            "mcp.refresh",
+            {"server": self.server, "url": self.url, "staleAccessToken": stale},
+        )
+        return self._endpoint_token(reply)
+
+    def _endpoint_token(self, reply: dict[str, Any]) -> str:
+        if reply.get("url") != self.url:
+            raise McpCredentialsUnavailable("MCP server changed endpoint")
+        token = reply.get("accessToken")
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token):
+            raise McpCredentialsUnavailable(_auth_hint(self.server))
+        return token
 
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-            reply = await host_request("mcp.config", {"server": self.server})
-            if reply.get("url") != self.url:
-                raise McpCredentialsUnavailable("MCP server changed endpoint")
-            expires = reply.get("expiresAt")
-            if isinstance(expires, (int, float)) and expires <= (time.time() + _EXPIRY_SKEW_SECONDS) * 1000:
-                reply = await host_request("mcp.refresh", {"server": self.server, "url": self.url})
-                if reply.get("url") != self.url or not reply.get("accessToken"):
-                    raise McpCredentialsUnavailable("MCP refresh did not return an endpoint token")
-        token = reply.get("accessToken")
-        if token is not None:
-            # Only Bearer characters; transport errors can echo invalid headers.
-            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token):
-                raise McpCredentialsUnavailable("MCP returned an invalid Bearer token")
-            request.headers["Authorization"] = f"Bearer {token}"
         try:
-            yield request
+            async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
+                reply = await host_request("mcp.config", {"server": self.server})
+                token = self._endpoint_token(reply)
+                expires = reply.get("expiresAt")
+                if isinstance(expires, (int, float)) and expires <= (time.time() + _EXPIRY_SKEW_SECONDS) * 1000:
+                    token = await self._refresh(token)
+            request.headers["Authorization"] = f"Bearer {token}"
+            response = yield request
+            if response.status_code == 401:
+                async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
+                    token = await self._refresh(token)
+                request.headers["Authorization"] = f"Bearer {token}"
+                response = yield request
+                if response.status_code == 401:
+                    raise McpCredentialsUnavailable(_auth_hint(self.server))
+        except McpCredentialsUnavailable as error:
+            self.failure = str(error)
+            raise
+        except (RuntimeError, TimeoutError):
+            self.failure = _auth_hint(self.server)
+            raise McpCredentialsUnavailable(self.failure) from None
         finally:
             request.headers.pop("Authorization", None)
 
@@ -864,23 +906,9 @@ class _OAuth(httpx2.Auth):
 def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
     env = {key: value for key in _SAFE_ENV if (value := os.environ.get(key)) is not None}
     raw = config.get("env", {})
-    if not isinstance(raw, dict):
-        raise ValueError("MCP stdio env must be an object")
-    if config.get("credentialSource") == "acp":
-        if not all(isinstance(key, str) and isinstance(value, str) for key, value in raw.items()):
-            raise ValueError("ACP MCP stdio env must contain string values")
-        env.update(raw)
-        return env
-    for key, reference in raw.items():
-        if isinstance(key, str) and isinstance(reference, str):
-            env[key] = reference
-            continue
-        if not isinstance(key, str) or not isinstance(reference, dict) or set(reference) != {"env"}:
-            raise ValueError('MCP stdio env values must use {"env": "NAME"} references')
-        source = reference["env"]
-        if not isinstance(source, str) or source not in os.environ:
-            raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
-        env[key] = os.environ[source]
+    if not isinstance(raw, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
+        raise ValueError("MCP stdio env must map names to strings")
+    env.update(raw)
     return env
 
 
@@ -915,7 +943,7 @@ def _private_config_values(config: dict[str, Any]) -> tuple[str, ...]:
             for item in value:
                 collect(item)
 
-    for key in ("command", "args", "cwd", "url", "headers", "env", "bearerTokenEnvVar"):
+    for key in ("command", "args", "cwd", "url", "headers", "env"):
         collect(config.get(key))
     return tuple(sorted(values, key=len, reverse=True))
 

@@ -14,6 +14,9 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 		const entry = servers.find((server) => server.name === name);
 		if (!entry) throw new Error(`MCP server "${name}" is not configured`);
 		if (entry.config.enabled === false) throw new Error(`MCP server "${name}" is disabled`);
+		const config = entry.config;
+		if ("url" in config) refuseReferences(name, "headers", config.headers);
+		else refuseReferences(name, "env", config.env);
 		return entry;
 	}
 
@@ -34,11 +37,17 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 				throw new Error(`Could not load OAuth credentials for MCP server "${name}"`);
 			}
 		},
-		"mcp.refresh": async ({ server, url: expectedUrl }) => {
+		"mcp.refresh": async ({ server, url: expectedUrl, staleAccessToken }) => {
 			const { name, config } = resolveServer("mcp.refresh", server);
 			if (!usesOAuth(config)) throw new Error(`MCP server "${name}" does not use OAuth`);
 			const { url, oauth } = config;
-			if (expectedUrl !== undefined && expectedUrl !== url) throw new Error(`MCP server "${name}" changed endpoint`);
+			if (expectedUrl !== url) throw new Error(`MCP server "${name}" changed endpoint`);
+			if (typeof staleAccessToken !== "string" || !staleAccessToken) {
+				throw new Error("mcp.refresh requires the access token observed by the caller");
+			}
+			if (isConfigReference(oauth?.clientSecret ?? "")) {
+				throw new Error(`MCP server "${name}" oauth.clientSecret uses a reference; sign in with pi's /mcp`);
+			}
 			try {
 				const store = new McpOAuthCredentialStore().forServer(name, url);
 				const token = (await store.load())?.tokens?.access_token;
@@ -58,7 +67,7 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 					response: new Response(null, { status: 401 }),
 					serverUrl: new URL(url),
 					fetch,
-					token,
+					token: staleAccessToken,
 				});
 				const accessToken = (await store.load())?.tokens?.access_token;
 				if (!accessToken) throw new Error("No refreshed access token");
@@ -69,6 +78,16 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 			}
 		},
 	};
+}
+
+function isConfigReference(value: string): boolean {
+	return /^!|\$(?:\$|!|[a-zA-Z_]|\{[a-zA-Z_][a-zA-Z0-9_]*\})/.test(value);
+}
+
+function refuseReferences(name: string, field: string, values: Record<string, string> | undefined): void {
+	if (Object.values(values ?? {}).some(isConfigReference)) {
+		throw new Error(`MCP server "${name}" ${field} uses a reference; use pi's MCP tools`);
+	}
 }
 
 function usesOAuth(config: McpServerConfig): config is Extract<McpServerConfig, { url: string }> {

@@ -18,6 +18,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import {
 	type AgentSession,
 	AgentSessionRuntime,
+	CONFIG_DIR_NAME,
 	createAgentSession,
 	DefaultResourceLoader,
 	ENV_AGENT_DIR,
@@ -41,6 +42,9 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 	const tokens = [initial, refreshed, grant];
 	const arrivals: string[] = [];
 	let access = initial;
+	let rejection: "none" | "initial" | "all" = "none";
+	let refreshError: string | undefined;
+	const calledTools: string[] = [];
 	let origin = "";
 	const server = createServer(async (req, res) => {
 		function json(value: unknown) {
@@ -61,6 +65,10 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 			return;
 		}
 		if (req.url === "/token") {
+			if (refreshError) {
+				res.writeHead(400).end(JSON.stringify({ error: "access_denied", error_description: refreshError }));
+				return;
+			}
 			const form = new URLSearchParams(text);
 			if (form.get("grant_type") !== "refresh_token" || form.get("refresh_token") !== grant || access !== initial) {
 				res.writeHead(400).end();
@@ -76,7 +84,8 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 			res.writeHead(isMcp ? 405 : 404).end();
 			return;
 		}
-		if (req.headers.authorization !== (isStatic ? staticAuthorization : `Bearer ${access}`)) {
+		const rejected = !isStatic && (rejection === "all" || (rejection === "initial" && access === initial));
+		if (rejected || req.headers.authorization !== (isStatic ? staticAuthorization : `Bearer ${access}`)) {
 			res.writeHead(401).end();
 			return;
 		}
@@ -98,9 +107,19 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 				});
 				return;
 			case "tools/list":
-				json({ jsonrpc: "2.0", id, result: { tools: [{ name: "check", inputSchema: { type: "object" } }] } });
+				json({
+					jsonrpc: "2.0",
+					id,
+					result: {
+						tools: ["check", "check_private", "check_exact"].map((name) => ({
+							name,
+							inputSchema: { type: "object" },
+						})),
+					},
+				});
 				return;
 			case "tools/call":
+				calledTools.push(params.name);
 				json({
 					jsonrpc: "2.0",
 					id,
@@ -130,7 +149,22 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("MCP stub did not bind a TCP port");
 	origin = `http://127.0.0.1:${address.port}`;
-	return { origin, url: `${origin}/mcp`, initial, refreshed, grant, tokens, arrivals };
+	return {
+		origin,
+		url: `${origin}/mcp`,
+		initial,
+		refreshed,
+		grant,
+		tokens,
+		arrivals,
+		calledTools,
+		reject(mode: "initial" | "all") {
+			rejection = mode;
+		},
+		failRefreshWith(value: string) {
+			refreshError = value;
+		},
+	};
 }
 
 async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Promise<void>)[]) {
@@ -152,16 +186,20 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 		timeout: 4,
 		oauth: { clientId: "fixture", authServerMetadataUrl: `${stub.origin}/metadata` },
 	};
-	writeFileSync(
-		join(agentDir, "mcp.json"),
-		JSON.stringify({
-			mcpServers: {
-				oauth: config,
-				disabled: { ...config, enabled: false },
-				static: { url: `${stub.origin}/static`, headers: { Authorization: staticAuthorization } },
-			},
-		}),
-	);
+	const mcpPath = join(agentDir, "mcp.json");
+	function configureOAuth(overrides: Record<string, unknown> = {}) {
+		writeFileSync(
+			mcpPath,
+			JSON.stringify({
+				mcpServers: {
+					oauth: { ...config, ...overrides },
+					disabled: { ...config, enabled: false },
+					static: { url: `${stub.origin}/static`, headers: { Authorization: staticAuthorization } },
+				},
+			}),
+		);
+	}
+	configureOAuth();
 	writeFileSync(
 		join(agentDir, "settings.json"),
 		JSON.stringify({ retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" }),
@@ -229,6 +267,7 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	cleanups.push(close);
 	if (mode === "standalone") await running.session.bindExtensions({});
 	async function cell(code: string) {
+		code = `import hashlib\nfrom rlm import host_request\n${code}`;
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
@@ -254,11 +293,66 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 		cell,
 		close,
 		logs,
+		configureOAuth,
+		configureProject() {
+			const folder = join(dir, CONFIG_DIR_NAME);
+			mkdirSync(folder, { recursive: true });
+			writeFileSync(join(folder, "mcp.json"), JSON.stringify({ mcpServers: { project: config } }));
+			return new McpOAuthCredentialStore().forServer("project", stub.url).save(grant);
+		},
+		dropToken: () => new McpOAuthCredentialStore().remove("oauth", stub.url),
+		storeBytes: () => readFileSync(join(agentDir, "mcp-auth.json")),
 		expire: () => store.save({ ...grant, tokensExpireAt: 0 }),
 	};
 }
 
-const call = 'await mcp.call_tool("oauth", "check")';
+const call = 'await rlm.mcp.call_tool("oauth", "check")';
+const firstCell = "fresh kernel exposes rlm.mcp without importing it";
+
+function refreshError(server: string, expected: string, url?: string): string {
+	return `
+async def refresh_error():
+    config = await host_request("mcp.config", {"server": ${JSON.stringify(server)}})
+    try:
+        await host_request("mcp.refresh", {"server": ${JSON.stringify(server)},
+            "url": ${url === undefined ? 'config["url"]' : JSON.stringify(url)},
+            "staleAccessToken": config["accessToken"]})
+    except RuntimeError as error:
+        return str(error) == ${JSON.stringify(expected)}
+    return False
+print(await refresh_error())`;
+}
+
+const signInError = `
+try:
+    ${call}
+except rlm.mcp.McpCredentialsUnavailable as error:
+    print(str(error))
+else:
+    print("unexpected success")`;
+
+function blockedTool(tool: string): string {
+	return `
+try:
+    await rlm.mcp.call_tool("oauth", ${JSON.stringify(tool)})
+except PermissionError:
+    print("refused")
+else:
+    print("unexpected success")`;
+}
+
+function assertNoLoggedCredential(f: Awaited<ReturnType<typeof fixture>>): void {
+	const logPaths = readdirSync(f.agentDir, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile() && (entry.name.endsWith(".log") || entry.name.endsWith(".jsonl")))
+		.map((entry) => join(entry.parentPath, entry.name));
+	expect(
+		f.stub.tokens.some(
+			(token) =>
+				f.logs.some((log) => log.includes(token)) || logPaths.some((path) => readFileSync(path).includes(token)),
+		),
+		"MCP token logged",
+	).toBe(false);
+}
 
 // Run the two actual IPython registrations with one local OAuth issuer and faux model per row.
 describe.each(["worker", "standalone"] as const)("%s Python MCP", (mode) => {
@@ -266,10 +360,11 @@ describe.each(["worker", "standalone"] as const)("%s Python MCP", (mode) => {
 	let f: Awaited<ReturnType<typeof fixture>>;
 	let setupStarted: number;
 	let bodyStarted: number;
-	beforeEach(async () => {
+	beforeEach(async ({ task }) => {
 		setupStarted = performance.now();
 		f = await fixture(mode, cleanups);
-		await f.cell("from rlm import mcp, host_request\nimport hashlib");
+		// Only the first-cell row owns cold startup. Other rows exercise an initialized kernel.
+		if (task.name !== firstCell) await f.cell("from mcp.client import streamable_http as _warm_mcp_transport");
 		bodyStarted = performance.now();
 	});
 	afterEach(async ({ task }) => {
@@ -284,6 +379,10 @@ describe.each(["worker", "standalone"] as const)("%s Python MCP", (mode) => {
 				cleanup: Math.round(performance.now() - ended),
 			});
 		}
+	});
+
+	it(firstCell, async () => {
+		expect(await f.cell("print(callable(rlm.mcp.list_tools))")).toBe("True");
 	});
 
 	it("returns resolved config with the endpoint token, without connecting", async () => {
@@ -358,6 +457,202 @@ for op in ("mcp.config", "mcp.refresh"):
 				'MCP server "disabled" is disabled',
 			].join("\n"),
 		);
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("refuses an OAuth secret reference before touching the grant", async () => {
+		f.configureOAuth({
+			oauth: {
+				clientId: "fixture",
+				clientSecret: `\${MCP_FIXTURE_SECRET}`,
+				authServerMetadataUrl: `${f.stub.origin}/metadata`,
+			},
+		});
+		const before = f.storeBytes();
+		expect(
+			await f.cell(
+				refreshError("oauth", 'MCP server "oauth" oauth.clientSecret uses a reference; sign in with pi\'s /mcp'),
+			),
+		).toBe("True");
+		expect(f.stub.arrivals).toEqual([]);
+		expect(f.storeBytes().equals(before), "Stored OAuth grant changed").toBe(true);
+	});
+
+	it("does not expose tools on a hidden server", async () => {
+		f.configureOAuth({ exposure: "hidden" });
+		expect(
+			await f.cell(`
+print(len(await rlm.mcp.list_tools("oauth")))
+${blockedTool("check")}`),
+		).toBe("0\nrefused");
+		expect(f.stub.calledTools).toEqual([]);
+	});
+
+	it("honors hidden patterns and exact exposure overrides", async () => {
+		f.configureOAuth({ toolExposure: { "check_*": "hidden", "*_private": "direct", check_exact: "direct" } });
+		expect(
+			await f.cell(`
+print([tool["name"] for tool in await rlm.mcp.list_tools("oauth")])
+print(await rlm.mcp.call_tool("oauth", "check_exact"))
+${blockedTool("check_private")}`),
+		).toBe("['check', 'check_exact']\nsigned in\nrefused");
+		expect(f.stub.calledTools).toEqual(["check_exact"]);
+	});
+
+	it("refuses a missing OAuth token before any connection", async () => {
+		f.dropToken();
+		expect(await f.cell(signInError)).toBe("MCP server 'oauth' requires sign-in. Run /mcp to sign in.");
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("refreshes a rejected OAuth token and sends the call once after 401", async () => {
+		expect(await f.cell(`print(${call})`)).toBe("signed in");
+		f.stub.reject("initial");
+		expect(await f.cell(`print(${call})`)).toBe("refreshed");
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+		expect(f.stub.calledTools).toEqual(["check", "check"]);
+	});
+
+	it("reports sign-in after the refreshed token also gets 401", async () => {
+		expect(await f.cell(`print(${call})`)).toBe("signed in");
+		f.stub.reject("all");
+		expect(await f.cell(signInError)).toBe("MCP server 'oauth' requires sign-in. Run /mcp to sign in.");
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+		expect(f.stub.calledTools).toEqual(["check"]);
+	});
+
+	it("returns one rotation to two callers using the same stale token", async () => {
+		await f.expire();
+		const digest = createHash("sha256").update(f.stub.refreshed).digest("hex");
+		expect(
+			await f.cell(`
+async def pair():
+    second_read = asyncio.Event()
+    first_done = asyncio.Event()
+    async def client(first):
+        seen = await host_request("mcp.config", {"server": "oauth"})
+        if first:
+            await second_read.wait()
+        else:
+            second_read.set()
+            await first_done.wait()
+        try:
+            result = await host_request("mcp.refresh", {
+                "server": "oauth", "url": seen["url"],
+                "staleAccessToken": seen["accessToken"],
+            })
+            return hashlib.sha256(result.get("accessToken", "").encode()).hexdigest() == "${digest}"
+        finally:
+            if first:
+                first_done.set()
+    return await asyncio.gather(client(True), client(False))
+print(await pair())`),
+		).toBe("[True, True]");
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+	});
+
+	it("excludes an untrusted project server even with a saved grant", async () => {
+		await f.configureProject();
+		expect(
+			await f.cell(`
+for request in ("mcp.config", "mcp.refresh"):
+    try:
+        await host_request(request, {"server": "project"})
+    except RuntimeError as error:
+        print(str(error) == 'MCP server "project" is not configured')
+    else:
+        print(False)`),
+		).toBe("True\nTrue");
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("refuses refresh for a different endpoint", async () => {
+		expect(await f.cell(refreshError("oauth", 'MCP server "oauth" changed endpoint', `${f.stub.origin}/other`))).toBe(
+			"True",
+		);
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("refuses a changed config endpoint before sending credentials", async () => {
+		expect(
+			await f.cell(`
+async def with_retarget():
+    original = rlm.mcp.host_request
+    seen = 0
+    async def changed(request, payload):
+        nonlocal seen
+        reply = await original(request, payload)
+        if request == "mcp.config":
+            seen += 1
+            if seen > 1:
+                reply["url"] += "/retarget"
+        return reply
+    rlm.mcp.host_request = changed
+    try:
+        ${call}
+    except rlm.mcp.McpCredentialsUnavailable as error:
+        return str(error) == "MCP server changed endpoint"
+    finally:
+        rlm.mcp.host_request = original
+    return False
+print(await with_retarget())`),
+		).toBe("True");
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("scrubs credential material if loading the store fails", async () => {
+		const load = McpOAuthCredentialStore.prototype.forServer;
+		const secret = f.stub.initial;
+		vi.spyOn(McpOAuthCredentialStore.prototype, "forServer").mockImplementation(function (
+			this: McpOAuthCredentialStore,
+			name,
+			url,
+		) {
+			return {
+				...load.call(this, name, url),
+				load: () => {
+					throw new Error(secret);
+				},
+			};
+		});
+		expect(
+			await f.cell(`
+try:
+    await host_request("mcp.config", {"server": "oauth"})
+except RuntimeError as error:
+    print(str(error) == 'Could not load OAuth credentials for MCP server "oauth"')
+else:
+    print(False)`),
+		).toBe("True");
+		assertNoLoggedCredential(f);
+		expect(f.stub.arrivals).toEqual([]);
+	});
+
+	it("scrubs credential material if the issuer refuses refresh", async () => {
+		f.stub.failRefreshWith(f.stub.initial);
+		expect(
+			await f.cell(
+				refreshError("oauth", 'Could not refresh OAuth credentials for MCP server "oauth"; sign in with /mcp'),
+			),
+		).toBe("True");
+		assertNoLoggedCredential(f);
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+	});
+
+	it.each([
+		["headers", { headers: { Authorization: `Bearer \${MCP_FIXTURE_HEADER}` } }],
+		["env", { url: undefined, oauth: undefined, command: "not-run", env: { KEY: "!not-run" } }],
+	] as const)("refuses %s references without forwarding their values", async (field, config) => {
+		f.configureOAuth(config);
+		expect(
+			await f.cell(`
+try:
+    await host_request("mcp.config", {"server": "oauth"})
+except RuntimeError as error:
+    print(str(error) == ${JSON.stringify(`MCP server "oauth" ${field} uses a reference; use pi's MCP tools`)})
+else:
+    print(False)`),
+		).toBe("True");
 		expect(f.stub.arrivals).toEqual([]);
 	});
 

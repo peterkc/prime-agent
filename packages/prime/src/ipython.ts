@@ -29,7 +29,7 @@ import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 const schema = Type.Object({
 	code: Type.String({ description: "Python code to execute in the persistent Python REPL." }),
 });
-const bootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
+const bootstrapCode = "import asyncio\nfrom rlm import bash, mcp\nimport rlm";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 

@@ -46,6 +46,12 @@ Setup installs the Python runtime from the installed `prime-agent` package in ed
 
 To use an existing compatible Python interpreter instead, set `PRIME_AGENT_KERNEL_PYTHON`.
 
+### Python MCP
+
+Use `await rlm.mcp.list_tools("server")` or `await rlm.mcp.call_tool("server", "tool", arguments)` with a configured server. The helper uses pi's stored OAuth access token or a literal `Authorization` header. Use pi's own MCP tools for provider logins or for config references such as `${NAME}` or `!command` in headers and stdio environment values. Python refuses these references instead of sending them. The Python bridge also refuses to refresh an OAuth client secret that uses a reference. Use pi's `/mcp` to renew that sign-in.
+
+For stdio, use absolute paths for `command` and `cwd` if they depend on the session directory. The Python helper does not expand `~` in the command, arguments or working directory. Relative `cwd` resolves against the kernel's current working directory, which a cell can change.
+
 ## Python kernel limits
 
 Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.
