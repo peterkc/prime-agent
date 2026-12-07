@@ -2208,7 +2208,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 			await deliver(text);
 		}
 		if (scenario === "queued then delivered") {
-			await deliver(text);
 			expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
 				sessionId: "session",
 				leafId: "latest",

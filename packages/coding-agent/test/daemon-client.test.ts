@@ -280,6 +280,31 @@ describe("DaemonClient", () => {
 		},
 	);
 
+	it.each([true, false])(
+		"honors client ownership when the attach handshake times out (closeClientOnDispose=%s)",
+		async (closeClientOnDispose) => {
+			vi.useFakeTimers();
+			const client = new DaemonClient("/tmp/prime-agent.sock");
+			try {
+				const connect = client.connect();
+				const socket = netMock.sockets[0]!;
+				socket.emit("connect");
+				await connect;
+
+				const rejected = expect(
+					DaemonAgentConnection.attach(client, "active-1", { closeClientOnDispose }),
+				).rejects.toThrow("waiting for the Prime Agent daemon handshake");
+				await vi.runOnlyPendingTimersAsync();
+				await rejected;
+
+				expect(socket.destroyed).toBe(closeClientOnDispose);
+				expect(socket.writes).toEqual([]);
+			} finally {
+				client.close();
+			}
+		},
+	);
+
 	it("rejects unsupported optional commands without writing them to an older daemon", async () => {
 		const client = new DaemonClient("/tmp/prime-agent.sock");
 		const connect = client.connect();

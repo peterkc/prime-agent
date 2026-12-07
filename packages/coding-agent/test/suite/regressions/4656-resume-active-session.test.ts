@@ -7,6 +7,7 @@ import type {
 	DaemonClient,
 	DaemonClientCloseListener,
 	DaemonClientMessageListener,
+	DaemonHello,
 } from "../../../src/modes/daemon/daemon-client.js";
 import {
 	DAEMON_PROTOCOL_INFO,
@@ -100,6 +101,17 @@ class ResumeDaemonClient {
 			return { type: "response", command: command.type, success: true };
 		}
 		throw new Error(`Unexpected command: ${command.type}`);
+	}
+
+	// Model a connected client whose daemon hello has already arrived.
+	async waitForHello(): Promise<DaemonHello> {
+		return {
+			type: "daemon_hello",
+			socketPath: "/tmp/prime-agent.sock",
+			protocol: DAEMON_PROTOCOL_INFO,
+			clientId: "client-1",
+			serverCapabilities: [],
+		};
 	}
 
 	supportsServerCapability(): boolean {

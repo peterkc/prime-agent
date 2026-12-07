@@ -4538,7 +4538,7 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
-	it("PR #155 delivers Defer and Dismiss on the same worker attachment", async () => {
+	it("lists deferred form context and publishes counts on open and dismiss over one worker attachment", async () => {
 		const { live, h, state } = await liveFixture();
 		Object.assign(state.runtime, { diagnostics: [] });
 		const { session, sessionManager: manager } = live;

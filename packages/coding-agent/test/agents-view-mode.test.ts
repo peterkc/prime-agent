@@ -1675,6 +1675,7 @@ describe("waitThroughDaemonUpdateRestart", () => {
 			() => new Error("Failed to connect to the Prime Agent daemon: connect ENOENT"),
 			() => Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
 			() => new Error("Connection to the Prime Agent daemon closed."),
+			() => new Error("Cannot wait for the Prime Agent daemon handshake because the daemon is not connected."),
 			() => new Error('Timed out after 30000ms waiting for the Prime Agent daemon response to "create".'),
 			() => new DaemonControlPlaneTransportError(new Error("Connection to the Prime Agent daemon closed.")),
 			() => new Error("Unknown active session: update-restart-session"),
