@@ -117,6 +117,30 @@ describe("manage tray", () => {
 		}
 	});
 
+	it("keeps a focused Subagents tray active when the override hint appears", () => {
+		initTheme("dark", false);
+		const previous = getKeybindings();
+		setKeybindings(new KeybindingsManager());
+		try {
+			let override: string | undefined;
+			const tray = new SubagentSummaryLine(undefined, undefined, () => override);
+			const open = vi.fn();
+			const cancel = vi.fn(() => {
+				tray.focused = false;
+			});
+			tray.onCancel = cancel;
+			tray.setGroups([subagentsManageGroup({ total: 1, running: 1, idle: 0, inactive: 0 }, open)]);
+			tray.focused = true;
+			override = "to queue message";
+			expect(tray.render(80).join("\n")).toContain(override);
+			tray.handleInput("\r");
+			expect(cancel).not.toHaveBeenCalled();
+			expect(open).toHaveBeenCalledOnce();
+		} finally {
+			setKeybindings(previous);
+		}
+	});
+
 	it("keeps Subagents-only bindings and does not focus display-only or hidden groups", () => {
 		initTheme("dark", false);
 		const previous = getKeybindings();

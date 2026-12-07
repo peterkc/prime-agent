@@ -7069,7 +7069,7 @@ export class InteractiveMode {
 	}
 
 	private focusManageTray(): boolean {
-		if (!this.subagentSummaryLine.isSelectable(this.ui.terminal.columns)) return false;
+		if (this.getTrayOverrideLabel() || !this.subagentSummaryLine.isSelectable(this.ui.terminal.columns)) return false;
 		this.subagentSummaryLine.selectFirst();
 		this.ui.setFocus(this.subagentSummaryLine);
 		this.ui.requestRender();

@@ -295,7 +295,7 @@ describe("committed deferred questionnaire inventory", () => {
 	});
 
 	it.each(["answered", "dismissed"] as const)(
-		"records explicit %s only at its pinned session and branch leaf",
+		"records explicit %s only for a form open on the reviewed branch",
 		async (resolution) => {
 			const { session, execute } = await sessionFor((pi) =>
 				pi.registerTool({
@@ -314,7 +314,9 @@ describe("committed deferred questionnaire inventory", () => {
 			await session.navigateTree(before);
 			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
 			const sibling = session.sessionManager.appendCustomEntry("sibling");
-			await expect(session.resolveDeferredQuestionnaire(request)).rejects.toThrow(/changed/i);
+			await expect(session.resolveDeferredQuestionnaire({ ...request, leafId: sibling })).rejects.toThrow(
+				/changed/i,
+			);
 			expect(session.sessionManager.getLeafId()).toBe(sibling);
 			await session.navigateTree(form.openedId);
 			const messages = session.messages.slice();
@@ -331,6 +333,33 @@ describe("committed deferred questionnaire inventory", () => {
 			expect(session.getDeferredQuestionnaires().forms).toEqual([form]);
 			await session.navigateTree(closed);
 			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+		},
+	);
+
+	it.each(["same-branch append", "sibling branch", "different session"] as const)(
+		"pins an explicit close after a %s",
+		async (change) => {
+			const { session } = await sessionFor();
+			await commitForm(session, deferredDetails);
+			const {
+				sessionId,
+				forms: [form],
+			} = session.getDeferredQuestionnaires();
+			const manager = session.sessionManager;
+			const reviewedLeaf = manager.appendCustomEntry("reviewed");
+			let request = { sessionId, leafId: reviewedLeaf, openedId: form.openedId, resolution: "dismissed" } as const;
+			if (change === "sibling branch") await session.navigateTree(form.openedId);
+			if (change !== "different session") manager.appendCustomEntry("advanced");
+			else request = { ...request, sessionId: "another-session" };
+			expect(session.getDeferredQuestionnaires().forms).toEqual([form]);
+			if (change === "same-branch append") {
+				await session.resolveDeferredQuestionnaire(request);
+				expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			} else {
+				const entries = manager.getEntries();
+				await expect(session.resolveDeferredQuestionnaire(request)).rejects.toThrow(/changed/i);
+				expect(manager.getEntries()).toEqual(entries);
+			}
 		},
 	);
 

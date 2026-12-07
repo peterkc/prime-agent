@@ -1648,7 +1648,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 			subagentSnapshots: new Map([
 				["child", { id: "child", label: "child", status: "running", sessionDir: "/tmp/child" }],
 			]),
-			getTrayOverrideLabel: () => undefined,
+			getTrayOverrideLabel: vi.fn<() => string | undefined>(),
 			openDeferredQuestions: vi.fn(),
 			openScopedAgentsView: vi.fn(),
 		}) as unknown as {
@@ -1656,15 +1656,21 @@ describe("InteractiveMode extension dialog ownership", () => {
 			updateSubagentSummaryLine(): void;
 			isInlinePickerOpen(): boolean;
 			focusEditor(): void;
+			getTrayOverrideLabel: ReturnType<typeof vi.fn<() => string | undefined>>;
 			openDeferredQuestions: () => void;
 			openScopedAgentsView: () => void;
 			subagentSummaryLine: SubagentSummaryLine;
 		};
-		const tray = new SubagentSummaryLine(undefined, undefined, undefined, () => mode.isInlinePickerOpen());
+		const tray = new SubagentSummaryLine(undefined, undefined, mode.getTrayOverrideLabel, () =>
+			mode.isInlinePickerOpen(),
+		);
 		tray.onCancel = () => mode.focusEditor();
 		mode.subagentSummaryLine = tray;
 		mode.setupKeyHandlers();
 		mode.updateSubagentSummaryLine();
+		mode.getTrayOverrideLabel.mockReturnValueOnce("to queue message");
+		editor.handleInput("\x1ba");
+		expect(editor.focused).toBe(true);
 		editor.handleInput("\x1b[B");
 		expect(tray.focused).toBe(true);
 		tray.handleInput("\r");
@@ -1717,6 +1723,34 @@ describe("InteractiveMode extension dialog ownership", () => {
 		} finally {
 			panel.dispose();
 			committed.resolve();
+		}
+	});
+
+	test("Questions review renders only one set of details when switching forms", async () => {
+		const forms = ["Scope", "Priority"].map((label) => ({
+			openedId: label,
+			formKey: label,
+			completed: 0,
+			questions: [{ id: label, label, prompt: `Choose ${label}`, options: [], allowOther: true }],
+		}));
+		const panel = new DeferredQuestionsPanel(
+			{
+				listDeferredQuestionnaires: async () => ({ sessionId: "session", leafId: "latest", forms }),
+				resolveDeferredQuestionnaire: vi.fn(),
+			},
+			() => {},
+			() => 24,
+			vi.fn(),
+		);
+		try {
+			for (const { openedId } of forms) {
+				await panel.refresh(openedId);
+				const detailLines = panel.render(60).filter((line) => line.includes(": Choose "));
+				expect(detailLines).toHaveLength(1);
+				expect(detailLines[0]).toContain(`${openedId}: Choose ${openedId}`);
+			}
+		} finally {
+			panel.dispose();
 		}
 	});
 

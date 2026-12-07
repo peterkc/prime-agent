@@ -2313,13 +2313,13 @@ export class AgentSession {
 	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
 		const fence = await this._acquireSessionActionCommitFence();
 		try {
-			const { sessionId, leafId, forms } = this.getDeferredQuestionnaires();
-			const form = forms.find(({ openedId }) => openedId === request.openedId);
+			const branch = this.sessionManager.getBranch();
+			const form = projectOpenQuestionnaires(branch).find(({ openedId }) => openedId === request.openedId);
 			if (
 				this._disposed ||
 				this._disposing ||
-				request.sessionId !== sessionId ||
-				request.leafId !== leafId ||
+				request.sessionId !== this.sessionId ||
+				!branch.some(({ id }) => id === request.leafId) ||
 				!form
 			) {
 				throw new Error("The session branch or deferred form changed. Review the current forms again.");

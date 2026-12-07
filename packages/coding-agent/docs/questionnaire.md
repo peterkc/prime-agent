@@ -99,7 +99,9 @@ of the identical form also removes it. Cancel and chat replies alone do not.
 
 The tray tracks only new deferrals. Identical forms share one open item on a
 branch. Moving to a point before a deferral or its closure restores the state
-at that point. Marking or dismissing a form does not remove saved retry answers.
+at that point. Returning in `/tree` to the deferred questionnaire’s own tool
+result removes the form from Questions. Ask for the same form again and defer
+it to add it back. Marking or dismissing a form does not remove saved retry answers.
 
 ## Extension cutover
 

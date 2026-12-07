@@ -18,6 +18,7 @@ import type { DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
+import { subagentsManageGroup } from "../src/modes/interactive/components/subagent-summary-line.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 
 const tempDirs: string[] = [];
@@ -327,7 +328,8 @@ describe("supervisor roster subscription", () => {
 			await barClient.connect();
 			await barClient.waitForHello();
 			const connection = new DaemonAgentConnection(barClient, "parent-active");
-			const setSubagentCounts = vi.fn();
+			const setGroups = vi.fn();
+			const running = subagentsManageGroup({ total: 1, running: 1, idle: 0, inactive: 0 });
 			const bar = Object.assign(Object.create(InteractiveMode.prototype), {
 				agentConnection: connection,
 				connectionState: { activeSessionId: "parent-active", sessionId: "parent" },
@@ -337,7 +339,8 @@ describe("supervisor roster subscription", () => {
 				]),
 				rlmNodeId: undefined,
 				heartbeatCatalog: [],
-				subagentSummaryLine: { setSubagentCounts, isSelectable: () => false, focused: false },
+				options: {},
+				subagentSummaryLine: { setGroups, isSelectable: () => false, focused: false },
 				scheduleHeartbeatManagerRefresh: vi.fn(),
 				updateWorkingPulse: vi.fn(),
 				syncWorkingLoader: vi.fn(),
@@ -351,12 +354,14 @@ describe("supervisor roster subscription", () => {
 			};
 			try {
 				await bar.subscribeToRosterBar();
-				expect(setSubagentCounts).toHaveBeenLastCalledWith({ total: 1, running: 1, idle: 0, inactive: 0 });
+				expect(setGroups).toHaveBeenLastCalledWith([running]);
 				bar.ui.requestRender.mockClear();
 
 				internals.writeRosterEntry(barChild("child-b", { sessionFile: "/tmp/child-b.jsonl" }));
 				await vi.waitFor(() =>
-					expect(setSubagentCounts).toHaveBeenLastCalledWith({ total: 2, running: 1, idle: 0, inactive: 1 }),
+					expect(setGroups).toHaveBeenLastCalledWith([
+						subagentsManageGroup({ total: 2, running: 1, idle: 0, inactive: 1 }),
+					]),
 				);
 				// A push with no accompanying session event must still repaint.
 				expect(bar.ui.requestRender).toHaveBeenCalled();
@@ -364,7 +369,7 @@ describe("supervisor roster subscription", () => {
 				// A client-owned session has no public roster row: the bar falls back to snapshots.
 				bar.connectionState = { activeSessionId: "owned-active", sessionId: "owned" };
 				bar.updateSubagentSummaryLine();
-				expect(setSubagentCounts).toHaveBeenLastCalledWith({ total: 1, running: 1, idle: 0, inactive: 0 });
+				expect(setGroups).toHaveBeenLastCalledWith([running]);
 
 				// A public parent whose children all left the roster shows zero, never stale snapshots.
 				bar.connectionState = { activeSessionId: "parent2-active", sessionId: "parent2" };
@@ -373,9 +378,7 @@ describe("supervisor roster subscription", () => {
 						summary({ id: "parent2-active", sessionId: "parent2", activeSessionId: "parent2-active" }),
 					),
 				);
-				await vi.waitFor(() =>
-					expect(setSubagentCounts).toHaveBeenLastCalledWith({ total: 0, running: 0, idle: 0, inactive: 0 }),
-				);
+				await vi.waitFor(() => expect(setGroups).toHaveBeenLastCalledWith([]));
 			} finally {
 				barClient.close();
 			}

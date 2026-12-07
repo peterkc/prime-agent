@@ -4461,6 +4461,13 @@ describe("DaemonAgentConnection deferred session events", () => {
 				const attach = client.requests[0];
 				if (attach.type !== "attach") throw new Error("Expected attach");
 				expect(attach.capabilities?.includes("deferred_questionnaires")).toBe(supported);
+				const updates: AgentConnectionEvent[] = [];
+				connection.subscribe((event) => {
+					updates.push(event);
+				});
+				const changed = { type: "deferred_questionnaires_changed", count: 1 } as const;
+				client.emitMessage({ type: "session_event", activeSessionId: "active-1", event: changed });
+				expect(updates).toEqual(supported ? [{ type: "session_event", event: changed }] : []);
 				const close = { sessionId: "session-1", leafId: "leaf", openedId: "open", resolution: "answered" } as const;
 				if (supported) {
 					expect(await connection.listDeferredQuestionnaires()).toEqual(inventory);

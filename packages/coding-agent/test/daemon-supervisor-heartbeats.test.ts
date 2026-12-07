@@ -617,7 +617,11 @@ describe("daemon supervisor runtime reload delivery", () => {
 		async (path) => {
 			const supervisor = createSupervisorHarness();
 			const requestWorker = vi.fn(async () => success(undefined, "attach"));
-			const target = { ...worker("ready"), client: { requestWorker }, snapshotCache: new Map() };
+			const target = {
+				...worker("ready"),
+				client: { requestWorker, supportsServerCapability: () => false },
+				snapshotCache: new Map(),
+			};
 			await (
 				supervisor as unknown as { subscribeWorker(worker: unknown, id: string): Promise<void> }
 			).subscribeWorker(target, "active-1");

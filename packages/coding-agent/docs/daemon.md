@@ -648,6 +648,14 @@ cancelled with an error note. They never submit answers. A client-set change,
 disconnect, or abort cancels a pending native request. The tool falls back to
 standard dialogs unless the call was aborted.
 
+Schema revision 40 adds the separate `deferred_questionnaires` capability on
+protocol version 7. A capable client uses `list_deferred_questionnaires` to read
+open forms on the current branch and `resolve_deferred_questionnaire` to mark a
+form answered or dismissed. The daemon sends `deferred_questionnaires_changed`
+only to clients that opt in. Older clients keep their existing dialogs and do
+not receive the event. A new TUI connected to an older daemon hides the Questions
+tray group and does not send the new commands.
+
 See [Questionnaire](questionnaire.md) for tool parameters, controls, saved
 progress, and extension cutover.
 

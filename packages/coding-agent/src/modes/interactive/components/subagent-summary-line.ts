@@ -137,9 +137,7 @@ export class SubagentSummaryLine implements Component, Focusable {
 	}
 
 	isSelectable(width = Infinity): boolean {
-		return (
-			!this.getPickerOpen() && !this.getOverrideLabel() && (this.legacy || width > 2) && this.groups.some(actionable)
-		);
+		return !this.getPickerOpen() && (this.legacy || width > 2) && this.groups.some(actionable);
 	}
 
 	handleInput(data: string): void {
