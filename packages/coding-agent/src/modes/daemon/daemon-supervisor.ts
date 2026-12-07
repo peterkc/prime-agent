@@ -6402,15 +6402,17 @@ export class DaemonSupervisor {
 						const response = await workerClient.request({
 							type: "attach",
 							activeSessionId,
-							capabilities: client.capabilities.has("chunked_snapshot")
-								? [
-										"attach_snapshot",
-										"event_sequence",
-										"slim_attach",
-										"chunked_snapshot",
-										"runtime_reload_events",
-									]
-								: ["attach_snapshot", "event_sequence", "slim_attach", "runtime_reload_events"],
+							capabilities: [
+								"attach_snapshot",
+								"event_sequence",
+								"slim_attach",
+								...(client.capabilities.has("chunked_snapshot") ? (["chunked_snapshot"] as const) : []),
+								"runtime_reload_events",
+								// Snapshot attach replaces the worker socket's subscription capabilities.
+								...(workerClient.supportsServerCapability("deferred_questionnaires")
+									? (["deferred_questionnaires"] as const)
+									: []),
+							],
 							supportsExtensionUi: false,
 							env: command.env ?? collectDaemonClientEnv(),
 						});

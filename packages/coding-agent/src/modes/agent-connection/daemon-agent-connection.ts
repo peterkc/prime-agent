@@ -458,6 +458,7 @@ export class DaemonAgentConnection implements AgentConnection {
 		activeSessionId: string,
 		options?: DaemonAgentConnectionOptions,
 	): Promise<DaemonAgentConnection> {
+		await client.waitForHello();
 		const transport = await createDaemonSessionTransport(
 			client,
 			activeSessionId,
