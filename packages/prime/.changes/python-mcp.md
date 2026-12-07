@@ -1,0 +1,1 @@
+- Added Python MCP support for configured servers and endpoint-bound OAuth credentials in daemon and standalone sessions.

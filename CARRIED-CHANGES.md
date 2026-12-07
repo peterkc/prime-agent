@@ -439,7 +439,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/agent-session.ts` (472 added + 66 deleted = 538): Offer model input to the host and report actual outcomes, delivery and session boundaries.
   - `packages/coding-agent/src/core/input-controller.ts` (79 added + 0 deleted = 79): New fork-only file. Define the controller, session port and ticket.
-  - `packages/coding-agent/src/index.ts` (3 added + 0 deleted = 3): The input hook exports controller types; the storage hook exports backend and rotation result types.
+  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1848 added + 2 deleted = 1850): Check admission, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
@@ -457,7 +457,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/sdk.ts` (20 added + 2 deleted = 22): Pass host input and storage into the session without creating its session directory.
   - `packages/coding-agent/src/core/session-manager.ts` (202 added + 41 deleted = 243): Route persistent operations and entry IDs through the optional backend.
-  - `packages/coding-agent/src/index.ts` (3 added + 0 deleted = 3): The input hook exports controller types; the storage hook exports backend and rotation result types.
+  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/fixtures/host-storage-backend.ts` (358 added + 0 deleted = 358): New fork-only test fixture. Supply file-backed and virtual storage hosts.
   - `packages/coding-agent/test/sdk-host-hooks.test.ts` (94 added + 0 deleted = 94): Check SDK hook routing, directory creation and side-effect-free refusal of replacement.
   - `packages/coding-agent/test/session-manager/header-fields.test.ts` (26 added + 0 deleted = 26): Check host header fields and bytes after open and reopen.
@@ -477,3 +477,11 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Keep Radius and its MCP server opt-in.
 - **Kind:** required integration
 - **Removal condition:** Remove when pi leaves MCP configuration unchanged after CLI login and offers Radius only when explicitly configured.
+
+## Python MCP SDK exports
+
+- **Files** (line counts from `next` at `71298115`):
+  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
+- **Reason:** Let Prime resolve MCP configurations and refresh endpoint-bound OAuth through pi's store.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove when pi exports the same APIs.

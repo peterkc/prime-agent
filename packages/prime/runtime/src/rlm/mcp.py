@@ -16,24 +16,22 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
 import io
 import os
 import re
 import threading
 import time
 from contextlib import AsyncExitStack
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from typing import Any, TextIO, TypeVar, cast
+
+import httpx2
 
 from . import host_request
 from .mcp_base import (
     _EXPIRY_SKEW_SECONDS,
     McpToolError,
     _parse_result,
-    _read_auth,
-    _resolve_config_value,
-    _resolve_streamable_http,
 )
 
 __all__ = [
@@ -275,30 +273,22 @@ class _Generation:
         raise ValueError(f"MCP server '{self.server}' has unsupported transport {kind!r}")
 
     async def _open_http(self):
-        import inspect
+        from mcp.client.streamable_http import streamable_http_client
 
         url = self.config.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
-        headers = await _headers(self.server, self.config)
-        transport = _resolve_streamable_http()
-        # SDK signatures vary: some take headers=, others only http_client=.
-        if "headers" in inspect.signature(transport).parameters:
-            streams = await self.stack.enter_async_context(transport(url, headers=headers))
-        else:
-            # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
-            import httpx2
-
-            # SDK-factory timeouts (30s ops / 300s SSE reads); reads must also outlast the session-enforced call timeout.
-            # No redirects: a redirecting endpoint must not receive configured secret headers.
-            client = await self.stack.enter_async_context(
-                httpx2.AsyncClient(
-                    headers=headers,
-                    timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
-                    follow_redirects=False,
-                )
+        if self.config.get("auth"):
+            raise McpCredentialsUnavailable("Python MCP does not use pi provider logins; use pi's MCP tools")
+        client = await self.stack.enter_async_context(
+            httpx2.AsyncClient(
+                headers=self.config.get("headers"),
+                auth=_OAuth(self.server, url) if self.config.get("usesOAuth") else None,
+                timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
+                follow_redirects=False,
             )
-            streams = await self.stack.enter_async_context(transport(url, http_client=client))
+        )
+        streams = await self.stack.enter_async_context(streamable_http_client(url, http_client=client))
         return streams[0], streams[1]
 
     async def _open_stdio(self):
@@ -835,108 +825,40 @@ def _validate_name(value: str, label: str) -> None:
 
 
 async def _config(server: str) -> dict[str, Any]:
-    try:
+    async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
+        reply = await host_request("mcp.config", {"server": server})
+    # The generation retains connection configuration, never a token or its
+    # expiry. The transport requests a token only when it is about to send.
+    reply.pop("accessToken", None)
+    reply.pop("expiresAt", None)
+    return reply
+
+
+class _OAuth(httpx2.Auth):
+    def __init__(self, server: str, url: str) -> None:
+        self.server = server
+        self.url = url
+
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-            config = await host_request("mcp.config", {"server": server})
-    except Exception as exc:
-        raise RuntimeError(f"Could not load MCP configuration for '{server}'") from exc
-    if not config:
-        raise KeyError(f"MCP server '{server}' is not declared in user settings")
-    if config.get("enabled") is False:
-        raise RuntimeError(f"MCP server '{server}' is disabled")
-    if config.get("type") == "http":
-        config = dict(config)
-        if config.get("credentialSource") != "acp":
-            config["_authIdentity"] = await _auth_identity(server, config)
-    return config
-
-
-def _bound_auth(provider: str, config: dict[str, Any]) -> dict[str, Any] | None:
-    """The stored credential, only when bound to this exact endpoint: a token
-    that is unbound or bound elsewhere (login finished after a retarget) must
-    never be attached — re-login is required. Exact match: both strings come
-    from the same settings entry, so any difference means the entry changed."""
-    cred = _read_auth(provider)
-    if cred is None:
-        return None
-    endpoint = cred.get("endpoint")
-    if not isinstance(endpoint, str) or endpoint != str(config.get("url", "")):
-        return None
-    return cred
-
-
-def _credentials_unavailable(server: str) -> McpCredentialsUnavailable:
-    return McpCredentialsUnavailable(
-        f"MCP credentials for '{server}' are not available. Ask the user to connect it "
-        f"(/plugins or /mcp login {server}); do not ask them to set environment variables."
-    )
-
-
-async def _auth_identity(server: str, config: dict[str, Any]) -> str:
-    if config.get("credentialSource") == "static-token":
-        # A pasted static token has no refresh concept: it either resolves from
-        # the bound stored credential or the connection fails closed.
-        token = _static_token(server, config)
-        if not token:
-            raise _credentials_unavailable(server)
-        return hashlib.sha256(token.encode()).hexdigest()
-    env_name = config.get("bearerTokenEnvVar")
-    token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
-    if config.get("oauth") is True and not token:
-        provider = f"mcp:{server}"
-        cred = _bound_auth(provider, config)
-        expires = (cred or {}).get("expires")
-        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_SECONDS * 1000:
-            try:
-                await host_request("mcp.refresh", {"server": server})
-            except Exception as exc:
-                raise RuntimeError(f"Could not refresh MCP credentials for '{server}'") from exc
-            cred = _bound_auth(provider, config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
-    if not token:
-        if config.get("oauth") is True or env_name:
-            raise _credentials_unavailable(server)
-        return "anonymous"
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def _static_token(server: str, config: dict[str, Any]) -> str:
-    """The pasted static token for a ``static-token`` connection.
-
-    Only the endpoint-BOUND stored credential counts (``_bound_auth``): a token
-    pasted for another endpoint never attaches here. The bearer is a literal
-    pasted value — never resolved as an env-var name or a ``!command``.
-    """
-    cred = _bound_auth(f"mcp:{server}", config)
-    bearer = (cred or {}).get("bearer")
-    if not isinstance(bearer, str):
-        return ""
-    return bearer.strip()
-
-
-async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
-    raw = config.get("headers", {})
-    if not isinstance(raw, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
-        raise ValueError("MCP HTTP headers must contain strings")
-    headers = dict(raw)
-    if config.get("credentialSource") == "acp":
-        return headers
-    if config.get("credentialSource") == "static-token":
-        token = _static_token(server, config)
-        if not token:
-            raise _credentials_unavailable(server)
-        headers["Authorization"] = f"Bearer {token}"
-        return headers
-    env_name = config.get("bearerTokenEnvVar")
-    token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
-    if config.get("oauth") is True and not token:
-        cred = _bound_auth(f"mcp:{server}", config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    elif config.get("oauth") is True or env_name:
-        raise _credentials_unavailable(server)
-    return headers
+            reply = await host_request("mcp.config", {"server": self.server})
+            if reply.get("url") != self.url:
+                raise McpCredentialsUnavailable("MCP server changed endpoint")
+            expires = reply.get("expiresAt")
+            if isinstance(expires, (int, float)) and expires <= (time.time() + _EXPIRY_SKEW_SECONDS) * 1000:
+                reply = await host_request("mcp.refresh", {"server": self.server, "url": self.url})
+                if reply.get("url") != self.url or not reply.get("accessToken"):
+                    raise McpCredentialsUnavailable("MCP refresh did not return an endpoint token")
+        token = reply.get("accessToken")
+        if token is not None:
+            # Only Bearer characters; transport errors can echo invalid headers.
+            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token):
+                raise McpCredentialsUnavailable("MCP returned an invalid Bearer token")
+            request.headers["Authorization"] = f"Bearer {token}"
+        try:
+            yield request
+        finally:
+            request.headers.pop("Authorization", None)
 
 
 def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
@@ -950,6 +872,9 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
         env.update(raw)
         return env
     for key, reference in raw.items():
+        if isinstance(key, str) and isinstance(reference, str):
+            env[key] = reference
+            continue
         if not isinstance(key, str) or not isinstance(reference, dict) or set(reference) != {"env"}:
             raise ValueError('MCP stdio env values must use {"env": "NAME"} references')
         source = reference["env"]

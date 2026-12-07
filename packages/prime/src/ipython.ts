@@ -9,6 +9,7 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { mcpHostHandlers } from "./daemon/mcp-host.ts";
 import { withKernelBootPermit } from "./kernel/boot-gate.ts";
 import { ReplKernelManager } from "./kernel/repl-manager.ts";
 import {
@@ -42,7 +43,7 @@ class IpythonKernelProvisioner {
 	private readonly cwd: string;
 	private readonly agentDir: string;
 	private readonly sessionId: string;
-	private readonly hostHandlers: HostRequestHandlers | undefined;
+	private readonly hostHandlers: HostRequestHandlers;
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
 	private managerPromise?: Promise<ReplKernelManager>;
@@ -53,9 +54,9 @@ class IpythonKernelProvisioner {
 	private stopping = false;
 
 	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
-		this.hostHandlers = hostHandlers;
 		this.cwd = ctx.cwd;
 		this.agentDir = getAgentDir();
+		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.agentDir) };
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
@@ -277,10 +278,10 @@ function createIpythonToolDefinition(
 		executionMode: "sequential",
 		parameters: schema,
 		description:
-			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. " +
+			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers
 				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root."
-				: "Host services such as subagents, messaging, goals and MCP are unavailable."),
+				: "Daemon host services such as subagents are unavailable."),
 		execute: async (_id, params, signal, onUpdate, ctx) => {
 			const provisioner = getProvisioner(ctx);
 			const manager = await provisioner.ensure(signal);
