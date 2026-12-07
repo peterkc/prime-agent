@@ -29,7 +29,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
+import * as daemonProtocol from "../../src/daemon/protocol.ts";
 import { decodeCommand, protocol, request, THINKING_LEVELS } from "../../src/daemon/protocol.ts";
+import { RlmHost } from "../../src/daemon/rlm-host.ts";
+import * as childStorage from "../../src/daemon/storage.ts";
 import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
@@ -146,13 +149,17 @@ async function host(options: { depth?: number; inherited?: number; settings?: Re
 	await supervisor();
 	const { faux, runtime } = await modelFixture();
 	const descriptor = { activeSessionId: randomUUID(), cwd: dir, sessionPath: join(dir, "lead.jsonl"), name: "lead" };
-	const open = async (create?: { depth: number; maxDepth?: number }) => {
+	const open = async (
+		create?: { depth: number; maxDepth?: number },
+		scheduleChildReopen?: Parameters<typeof openHostedSession>[0]["scheduleChildReopen"],
+	) => {
 		const hosted = await openHostedSession({
 			descriptor,
 			agentDir: agent,
 			modelRuntime: runtime,
 			create,
 			selection: { model: faux.getModel() },
+			scheduleChildReopen,
 		});
 		cleanups.push(() => hosted.close("restart"));
 		return hosted;
@@ -815,7 +822,7 @@ describe("review regressions", () => {
 		const release = Promise.withResolvers<void>();
 		const bind = DaemonInput.prototype.bind;
 		let prepInput: DaemonInput | undefined;
-		vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+		const gate = vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
 			bind.call(this, {
 				...port,
 				run: async (inputs, valid) => {
@@ -831,12 +838,15 @@ describe("review regressions", () => {
 		let abortSeen = false;
 		let abortBeforeDrain: boolean | undefined;
 		const abort = AgentSession.prototype.abort;
-		vi.spyOn(AgentSession.prototype, "abort").mockImplementation(function (this: AgentSession, ...args) {
+		const observeAbort = vi.spyOn(AgentSession.prototype, "abort").mockImplementation(function (
+			this: AgentSession,
+			...args
+		) {
 			if (this.sessionName === "worker-a") abortSeen = true;
 			return abort.apply(this, args);
 		});
 		const wait = DaemonInput.prototype.waitForIdle;
-		vi.spyOn(DaemonInput.prototype, "waitForIdle").mockImplementation(function (this: DaemonInput) {
+		const drain = vi.spyOn(DaemonInput.prototype, "waitForIdle").mockImplementation(function (this: DaemonInput) {
 			if (this === prepInput && abortBeforeDrain === undefined) {
 				abortBeforeDrain = abortSeen;
 				release.resolve();
@@ -855,6 +865,9 @@ describe("review regressions", () => {
 			expect(abortBeforeDrain).toBe(true);
 		} finally {
 			release.resolve();
+			drain.mockRestore();
+			observeAbort.mockRestore();
+			gate.mockRestore();
 		}
 		const [child] = readChildLedger(f.descriptor.sessionPath);
 		const path = childSessionPath(f.descriptor.sessionPath, child.id);
@@ -975,6 +988,9 @@ except RuntimeError as e:
     print(e)`,
 		);
 		expect(refused).toContain("RLM child ledger unavailable");
+		expect(refused).toContain("Fix the .rejected file (or its suffixed copy) and rename it back");
+		expect(refused).toContain('write {"version":1,"children":[]}');
+		expect(refused).toContain("An empty roster orphans the old child directories");
 		expect(existsSync(ledger)).toBe(false);
 		expect(readFileSync(`${ledger}.rejected`, "utf8")).toBe("older rejection");
 		const [unique] = globSync("lead.jsonl.rlm-children.json.rejected.*", { cwd: dir });
@@ -1114,6 +1130,238 @@ print('RESULT=' + pack([rejected, by_name.session_name, deleted.session_name]))`
 		expect(existsSync(`${path}.rlm-children.json`)).toBe(false);
 	});
 
+	it("recovers one terminal notice when a child settles after parent input suspends", async () => {
+		const f = await host();
+		const child = await startHeldChild(f);
+		const settled = Promise.withResolvers<void>();
+		const write = childStorage.writeChildLedger;
+		const save = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			write(lease, records);
+			if (lease.sessionPath === f.descriptor.sessionPath && records.some((record) => record.status === "done"))
+				settled.resolve();
+		});
+		const wait = f.inputController.waitForIdle.bind(f.inputController);
+		const drain = vi.spyOn(f.inputController, "waitForIdle").mockImplementation(async () => {
+			child.release();
+			await settled.promise;
+			await wait();
+		});
+		try {
+			await f.close("restart");
+		} finally {
+			drain.mockRestore();
+			save.mockRestore();
+		}
+		const [record] = readChildLedger(f.descriptor.sessionPath);
+		expect(record).toMatchObject({ status: "done", answer_preview: "released answer" });
+		expect(terminalNotices(f.session)).toEqual([]);
+		const reopened = await reopenWithNotice(f);
+		expect(terminalNotices(reopened.session)).toEqual([
+			expect.stringContaining("[child-exited: no-reply child:worker-a]"),
+		]);
+		await reopened.close("restart");
+		const again = await reopenWithNotice(f);
+		expect(terminalNotices(again.session)).toEqual(terminalNotices(reopened.session));
+	});
+
+	it("recovers one cancelled notice when delete finishes during parent close", async () => {
+		const f = await host();
+		const child = await startHeldChild(f);
+		const aborting = Promise.withResolvers<void>();
+		const releaseAbort = Promise.withResolvers<void>();
+		const abort = AgentSession.prototype.abort;
+		const stop = vi.spyOn(AgentSession.prototype, "abort").mockImplementation(async function (
+			this: AgentSession,
+			...args
+		) {
+			if (this.sessionName === "worker-a") {
+				aborting.resolve();
+				await releaseAbort.promise;
+			}
+			return abort.apply(this, args);
+		});
+		const close = RlmHost.prototype.close;
+		const hostClose = vi.spyOn(RlmHost.prototype, "close").mockImplementation(function (this: RlmHost, reason) {
+			const closed = close.call(this, reason);
+			if (reason === "restart") {
+				child.release();
+				releaseAbort.resolve();
+			}
+			return closed;
+		});
+		try {
+			await f.cell(`import asyncio\nremoval = asyncio.create_task(rlm.delete_subagent(a))\nprint('started')`);
+			await aborting.promise;
+			await f.close("restart");
+		} finally {
+			child.release();
+			releaseAbort.resolve();
+			stop.mockRestore();
+			hostClose.mockRestore();
+		}
+		expect(readChildLedger(f.descriptor.sessionPath)[0]).toMatchObject({ status: "cancelled" });
+		expect(terminalNotices(f.session)).toEqual([]);
+		const reopened = await reopenWithNotice(f);
+		expect(terminalNotices(reopened.session)).toEqual([
+			expect.stringContaining("[child-exited: cancelled child:worker-a]"),
+		]);
+	});
+
+	it.each(["held", "written", "legacy"])(
+		"does not duplicate or backfill terminal notices from %s state",
+		async (state) => {
+			const f = await host();
+			const child = await startHeldChild(f);
+			const write = childStorage.writeChildLedger;
+			const finished = Promise.withResolvers<void>();
+			const save = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+				write(lease, records);
+				if (records.some((record) => record.status === "done")) finished.resolve();
+			});
+			try {
+				if (state !== "written") f.inputController.suspend("user-stop");
+				child.release();
+				await finished.promise;
+				await f.inputController.waitForIdle();
+			} finally {
+				save.mockRestore();
+			}
+			const path = f.descriptor.sessionPath;
+			const [record] = readChildLedger(path);
+			expect(terminalNotices(f.session)).toHaveLength(state === "written" ? 1 : 0);
+			await f.close("restart");
+			if (state === "written") {
+				// Model a process exit between transcript append and the ledger acknowledgement.
+				writeFileSync(
+					`${path}.rlm-children.json`,
+					JSON.stringify({
+						version: 1,
+						children: [
+							{
+								...record,
+								noticePending: { status: "done", name: record.name },
+							},
+						],
+					}),
+				);
+			} else if (state === "legacy") {
+				// A lost notice in a ledger written before this field is not backfilled.
+				rmSync(`${path}.held-inputs.json`);
+				writeFileSync(
+					`${path}.rlm-children.json`,
+					JSON.stringify({
+						version: 1,
+						children: [
+							{
+								...record,
+								noticePending: undefined,
+							},
+						],
+					}),
+				);
+			}
+			const reopened = await reopenWithNotice(f);
+			if (state === "held") await f.cellIn(reopened, "print('resume held notice')");
+			expect(terminalNotices(reopened.session)).toHaveLength(state === "legacy" ? 0 : 1);
+			expect(readChildLedger(path)[0].noticePending).toBeUndefined();
+		},
+	);
+
+	it("admits only one concurrent create_session with the same name", async () => {
+		const f = await host();
+		await f.close("restart");
+		const { rlm } = await reopenForHostRequests(f);
+		const selecting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const available = f.runtime.getAvailable.bind(f.runtime);
+		const crossing = vi.spyOn(f.runtime, "getAvailable").mockImplementation(async () => {
+			selecting.resolve();
+			await release.promise;
+			return available();
+		});
+		const stored: object[] = [];
+		const create = vi.spyOn(daemonProtocol, "request").mockImplementation(async (command) => {
+			if (command.type !== "create") return requestBeforeSpy(command);
+			const root = {
+				activeSessionId: randomUUID(),
+				name: command.name,
+				sessionPath: join(dir, "new-root.jsonl"),
+				state: "running",
+				workerPid: 1,
+			};
+			stored.push(root);
+			return root;
+		});
+		const args = { prompt: "independent", kwargs: { name: "Researcher", model: childModel } };
+		try {
+			const first = rlm.handlers["rlm.create_session"](args);
+			await selecting.promise;
+			const second = rlm.handlers["rlm.create_session"]({ ...args, kwargs: { ...args.kwargs, name: "researcher" } });
+			release.resolve();
+			const [accepted, refused] = await Promise.allSettled([first, second]);
+			expect(accepted).toMatchObject({ status: "fulfilled", value: { name: "Researcher" } });
+			expect(refused).toMatchObject({ status: "rejected", reason: expect.any(Error) });
+			expect(stored).toHaveLength(1);
+		} finally {
+			release.resolve();
+			create.mockRestore();
+			crossing.mockRestore();
+		}
+	});
+
+	it("skips a recovered cleanup superseded by an exact delete before the scheduled callback", async () => {
+		const f = await settledSiblings();
+		await f.close("restart");
+		const path = f.descriptor.sessionPath;
+		const [child, sibling] = readChildLedger(path);
+		const childDir = join(`${path}.rlm`, child.id);
+		writeFileSync(
+			`${path}.rlm-children.json`,
+			JSON.stringify({ version: 1, children: [{ ...child, status: "cancelled", cleanupPending: true }, sibling] }),
+		);
+		const release = Promise.withResolvers<void>();
+		const { rlm } = await reopenForHostRequests(f, (open) => release.promise.then(open));
+		const rm = fs.rmSync;
+		let cleanups = 0;
+		const trace = vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+			if (target === childDir) cleanups++;
+			rm(target, options);
+		});
+		syncBuiltinESMExports();
+		try {
+			const deletion = rlm.handlers["rlm.delete_subagent"]({ target: child.id });
+			release.resolve();
+			await expect(deletion).resolves.toMatchObject({ outcome: "deleted" });
+			expect(existsSync(childDir)).toBe(false);
+			expect(cleanups).toBe(1);
+			expect(readChildLedger(path)[0].cleanupPending).toBeUndefined();
+		} finally {
+			release.resolve();
+			trace.mockRestore();
+			syncBuiltinESMExports();
+		}
+	});
+
+	it.each(["invalid", "quarantined"])("deletes a child directory when the descendant ledger is %s", async (state) => {
+		const f = await settledSiblings();
+		const [child, sibling] = readChildLedger(f.descriptor.sessionPath);
+		const path = childSessionPath(f.descriptor.sessionPath, child.id);
+		const bad = `${path}.rlm-children.json${state === "quarantined" ? ".rejected" : ""}`;
+		writeFileSync(bad, "invalid JSON");
+		expect(await f.cell("print((await rlm.delete_subagent(a)).session_name)")).toBe("worker-a");
+		expect(existsSync(path)).toBe(false);
+		expect(existsSync(bad)).toBe(false);
+		expect(existsSync(childSessionPath(f.descriptor.sessionPath, sibling.id))).toBe(true);
+		expect(readChildLedger(f.descriptor.sessionPath)[0].cleanupPending).toBeUndefined();
+		await f.close("restart");
+		const reopened = await reopenWithNotice(f);
+		expect(
+			reopened.session.messages.some(
+				(entry) => entry.role === "custom" && String(entry.content).includes("cleanup failed"),
+			),
+		).toBe(false);
+	});
+
 	it("accepts each validator thinking level on the daemon wire", () => {
 		for (const thinking of THINKING_LEVELS) {
 			const command = { type: "create", cwd: dir, thinking };
@@ -1121,6 +1369,47 @@ print('RESULT=' + pack([rejected, by_name.session_name, deleted.session_name]))`
 		}
 	});
 });
+
+const requestBeforeSpy = request;
+function terminalNotices(session: AgentSession) {
+	return session.messages.flatMap((entry) =>
+		entry.role === "custom" && entry.customType === "rlm_child_terminal_notice" ? [entry.content] : [],
+	);
+}
+
+async function startHeldChild(f: Awaited<ReturnType<typeof host>>) {
+	const running = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	cleanups.push(release.resolve);
+	await f.cell(`${startChild}\nprint(a.name)`, async () => {
+		running.resolve();
+		await release.promise;
+		return fauxAssistantMessage("released answer");
+	});
+	await running.promise;
+	return { release: release.resolve };
+}
+
+async function reopenWithNotice(f: Awaited<ReturnType<typeof host>>) {
+	f.faux.setResponses([fauxAssistantMessage("noticed")]);
+	const reopened = await f.open();
+	await reopened.inputController.waitForIdle();
+	return reopened;
+}
+
+async function reopenForHostRequests(f: Awaited<ReturnType<typeof host>>, schedule?: Parameters<typeof f.open>[1]) {
+	const recover = RlmHost.prototype.recover;
+	let rlm!: RlmHost;
+	const spy = vi.spyOn(RlmHost.prototype, "recover").mockImplementation(function (this: RlmHost, ...args) {
+		rlm = this;
+		return recover.apply(this, args);
+	});
+	try {
+		return { ...(await f.open(undefined, schedule)), rlm };
+	} finally {
+		spy.mockRestore();
+	}
+}
 
 async function settledSiblings() {
 	const f = await host();

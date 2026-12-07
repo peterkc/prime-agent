@@ -47,6 +47,7 @@ interface LiveChild {
 	run?: Promise<void>;
 	runtime?: ChildRuntime;
 }
+type TerminalResult = { status: "done" | "error"; answer_preview?: string; error?: string };
 type DeleteReceipt = { subagent: ReturnType<RlmHost["rosterEntry"]>; outcome: "deleted" };
 
 type OpenChild = (record: ChildRecord, path: string, selection?: Selection) => Promise<ChildRuntime>;
@@ -90,6 +91,7 @@ export class RlmHost {
 	private readonly live = new Map<string, LiveChild>();
 	private readonly reservations = new Set<string>();
 	private readonly deleting = new Map<string, Promise<DeleteReceipt>>();
+	private readonly noticesInFlight = new Set<string>();
 	private readonly scheduleReopen: (open: () => Promise<void>) => Promise<void>;
 	private closing = false;
 	private lastNoteAt?: number;
@@ -98,6 +100,7 @@ export class RlmHost {
 		parent: AgentSession,
 		lease: SessionLease,
 		models: ModelRuntime,
+		input: DaemonInput,
 		openChild: OpenChild,
 		note: (note: string) => void,
 		scheduleReopen: (open: () => Promise<void>) => Promise<void>,
@@ -105,6 +108,7 @@ export class RlmHost {
 		this.parent = parent;
 		this.lease = lease;
 		this.models = models;
+		this.input = input;
 		this.openChild = openChild;
 		this.note = note;
 		this.scheduleReopen = scheduleReopen;
@@ -123,6 +127,7 @@ export class RlmHost {
 	private readonly parent: AgentSession;
 	private readonly lease: SessionLease;
 	private readonly models: ModelRuntime;
+	private readonly input: DaemonInput;
 	private readonly openChild: OpenChild;
 	private readonly note: (note: string) => void;
 
@@ -140,7 +145,7 @@ export class RlmHost {
 			}
 			this.ledgerError = new DaemonError(
 				"rlm_ledger_rejected",
-				`RLM child ledger unavailable: ${errorMessage(error)}`,
+				`RLM child ledger unavailable: ${errorMessage(error)}. Fix the .rejected file (or its suffixed copy) and rename it back to the original ledger path, or write {"version":1,"children":[]} there to start an empty roster. An empty roster orphans the old child directories.`,
 			);
 		}
 	}
@@ -181,25 +186,47 @@ export class RlmHost {
 	};
 
 	// Start each child after the parent opens. Queued opens are shared across the worker tree.
-	recover(): void {
+	recover(recovered: ChildRuntime["recovered"] = []): void {
+		for (const { input, ticket } of recovered) {
+			if (input.type !== "custom") continue;
+			const id = terminalNoticeId(input.message.customType, input.message.details);
+			if (id) this.trackNotice(id, ticket);
+		}
+		const pending = [...this.records.values()].filter((record) => record.noticePending);
+		if (pending.length) {
+			const written = new Set(
+				this.parent.sessionManager.getEntries().flatMap((entry) => {
+					const id =
+						entry.type === "custom_message" ? terminalNoticeId(entry.customType, entry.details) : undefined;
+					return id ? [id] : [];
+				}),
+			);
+			for (const record of pending) {
+				if (written.has(record.id)) this.ackNotice(record.id);
+				else this.notice(record);
+			}
+		}
 		for (const record of this.records.values()) {
 			if (record.status === "cancelled" && !record.cleanupPending) continue;
 			const path = childSessionPath(this.lease.sessionPath, record.id);
 			const live: LiveChild = {};
 			this.live.set(record.id, live);
 			live.opening = this.scheduleReopen(async () => {
-				if (this.closing || (this.records.get(record.id)?.status === "cancelled" && record.status !== "cancelled"))
-					return;
+				const current = this.records.get(record.id);
+				if (this.closing || !current || this.deleting.has(record.id)) return;
 				try {
-					if (record.status === "cancelled") {
-						this.cleanupDeleted(path, record.sessionId);
-						this.save({ ...record, cleanupPending: undefined });
+					if (current.status === "cancelled") {
+						if (!current.cleanupPending) return;
+						this.cleanupDeleted(path, current.sessionId);
+						const cleaned = { ...current, cleanupPending: undefined };
+						this.save(cleaned);
 						this.live.delete(record.id);
+						this.notice(cleaned);
 					} else {
-						live.runtime = await this.openChild(record, path);
+						live.runtime = await this.openChild(current, path);
 					}
 				} catch (error) {
-					if (record.status === "cancelled") this.reportCleanupFailure(record, error);
+					if (current.status === "cancelled") this.reportCleanupFailure(current, error);
 					else this.finish(record.id, live, { status: "error", error: errorMessage(error) });
 				}
 			});
@@ -360,7 +387,7 @@ export class RlmHost {
 	}
 
 	private async settleRun(id: string, live: LiveChild, run: () => Promise<void>): Promise<void> {
-		let result: Partial<ChildRecord>;
+		let result: TerminalResult;
 		try {
 			await run();
 			const session = live.runtime?.session;
@@ -375,13 +402,14 @@ export class RlmHost {
 		this.finish(id, live, result);
 	}
 
-	private finish(id: string, live: LiveChild, result: Partial<ChildRecord>): void {
+	private finish(id: string, live: LiveChild, result: TerminalResult): void {
 		const record = this.records.get(id)!;
 		// Closing may dispose a ticket after holding its unwritten input. Recovery owns that result.
 		if (record.status === "cancelled" || this.closing) return;
 		const final = {
 			...record,
 			...result,
+			noticePending: { name: this.childName(record), status: result.status, error: result.error },
 			duration_ms: Date.now() - record.startedAt,
 			tool_use_count: live.runtime?.session.messages.filter((m) => m.role === "toolResult").length,
 		};
@@ -390,26 +418,59 @@ export class RlmHost {
 	}
 
 	private notice(record: ChildRecord): void {
-		const name = this.childName(record)
-			.replace(/[\s,:[\]]+/g, " ")
-			.trim();
-		const failed = record.status === "error";
-		const kind = record.status === "cancelled" ? "cancelled" : "completed_without_reply";
+		const pending = record.noticePending;
+		if (!pending || this.closing || this.noticesInFlight.has(record.id) || record.cleanupPending) return;
+		const name = pending.name.replace(/[\s,:[\]]+/g, " ").trim();
+		const failed = pending.status === "error";
+		const kind = pending.status === "cancelled" ? "cancelled" : "completed_without_reply";
 		const content = failed
-			? `[child-failed child:${name}]\n\n${record.error}`
+			? `[child-failed child:${name}]\n\n${pending.error}`
 			: kind === "cancelled"
-				? `[child-exited: cancelled child:${name}]\n\n${record.error}`
+				? `[child-exited: cancelled child:${name}]\n\n${pending.error}`
 				: `[child-exited: no-reply child:${name}]${record.answer_preview ? `\n\nLast assistant text: ${record.answer_preview}` : ""}`;
-		this.sendNotice(
-			record,
-			content,
-			failed,
-			failed
-				? { error: record.error }
-				: kind === "cancelled"
-					? { kind, reason: record.error }
-					: { kind, lastAssistantTextPreview: record.answer_preview },
-		);
+		const details = failed
+			? { error: pending.error }
+			: kind === "cancelled"
+				? { kind, reason: pending.error }
+				: { kind, lastAssistantTextPreview: record.answer_preview };
+		try {
+			this.trackNotice(
+				record.id,
+				this.input.admit({
+					type: "custom",
+					behavior: "steer",
+					triggerTurn: true,
+					message: {
+						customType: failed ? "rlm_child_failure" : "rlm_child_terminal_notice",
+						content,
+						display: true,
+						details: { ...details, childId: record.id, sessionName: pending.name, terminalNotice: true },
+					},
+				}),
+			);
+		} catch (error) {
+			console.error(`RLM terminal notice: ${errorMessage(error)}`);
+		}
+	}
+
+	private trackNotice(id: string, ticket: InputTicket): void {
+		this.noticesInFlight.add(id);
+		// Admission can precede a crash. Clear the ledger only after the transcript append.
+		void ticket.delivered
+			.then(() => this.ackNotice(id))
+			.catch((error) => console.error(`RLM terminal notice: ${errorMessage(error)}`))
+			.finally(() => this.noticesInFlight.delete(id));
+	}
+
+	private ackNotice(id: string): void {
+		const record = this.records.get(id);
+		if (!record?.noticePending) return;
+		try {
+			this.save({ ...record, noticePending: undefined });
+		} catch (error) {
+			// The transcript already has the notice. An acknowledgement failure must not stop reopen.
+			console.error(`RLM terminal notice acknowledgement: ${errorMessage(error)}`);
+		}
 	}
 
 	private sendNotice(record: ChildRecord, content: string, failed: boolean, details: Record<string, unknown>): void {
@@ -432,26 +493,34 @@ export class RlmHost {
 		if (!prompt.trim()) throw new Error("rlm.create_session prompt must not be empty");
 		if (sessionDepth(this.parent) !== 0)
 			throw new Error("rlm.create_session is available only from a depth-0 session");
-		if (name) await this.assertTopLevelNameAvailable(name);
-		const selection = await this.selectModel(model, thinking, "top-level session");
-		if (this.closing) throw new Error("Cannot create a top-level session after the current session was disposed");
-		const raw = await request({
-			type: "create",
-			name,
-			model: selector(selection.model),
-			thinking: selection.thinkingLevel,
-			cwd: resolve(this.parent.sessionManager.getHeader()!.cwd, cwd ?? "."),
-			message: prompt,
-		});
-		if (!Check(rootCreated, raw)) throw new Error("Invalid daemon create reply");
-		if (raw.promptError) throw new Error(raw.promptError.message);
-		return {
-			active_session_id: raw.activeSessionId,
-			session_id: raw.activeSessionId,
-			name: raw.name ?? raw.activeSessionId,
-			session_file: raw.sessionPath,
-			model: selector(selection.model),
-		};
+		const key = name?.toLowerCase();
+		if (key && this.reservations.has(key))
+			throw new Error(`Agent name "${name}" is already reserved under this parent`);
+		if (key) this.reservations.add(key);
+		try {
+			if (name) await this.assertTopLevelNameAvailable(name);
+			const selection = await this.selectModel(model, thinking, "top-level session");
+			if (this.closing) throw new Error("Cannot create a top-level session after the current session was disposed");
+			const raw = await request({
+				type: "create",
+				name,
+				model: selector(selection.model),
+				thinking: selection.thinkingLevel,
+				cwd: resolve(this.parent.sessionManager.getHeader()!.cwd, cwd ?? "."),
+				message: prompt,
+			});
+			if (!Check(rootCreated, raw)) throw new Error("Invalid daemon create reply");
+			if (raw.promptError) throw new Error(raw.promptError.message);
+			return {
+				active_session_id: raw.activeSessionId,
+				session_id: raw.activeSessionId,
+				name: raw.name ?? raw.activeSessionId,
+				session_file: raw.sessionPath,
+				model: selector(selection.model),
+			};
+		} finally {
+			if (key) this.reservations.delete(key);
+		}
 	}
 
 	private rosterEntry(record: ChildRecord) {
@@ -552,6 +621,9 @@ export class RlmHost {
 			error: DELETED_BY_PARENT,
 			deletedSessionName: subagent.session_name,
 			cleanupPending: true,
+			noticePending: settled(record)
+				? record.noticePending
+				: { name: subagent.session_name, status: "cancelled", error: DELETED_BY_PARENT },
 		};
 		this.save(cancelled);
 		const child = this.live.get(record.id);
@@ -565,8 +637,9 @@ export class RlmHost {
 				}
 				await child?.run;
 				this.cleanupDeleted(childSessionPath(this.lease.sessionPath, record.id), record.sessionId);
-				this.save({ ...cancelled, cleanupPending: undefined });
-				if (!settled(record)) this.notice(cancelled);
+				const cleaned = { ...this.records.get(record.id)!, cleanupPending: undefined };
+				this.save(cleaned);
+				this.notice(cleaned);
 				return { subagent, outcome: "deleted" as const };
 			} catch (error) {
 				this.reportCleanupFailure(cancelled, error);
@@ -589,10 +662,24 @@ export class RlmHost {
 
 	private cleanupDeleted(path: string, sessionId: string) {
 		this.lease.assertHeld();
-		for (const child of readChildLedger(path)) this.cleanupDeleted(childSessionPath(path, child.id), child.sessionId);
+		let children: readonly ChildRecord[] = [];
+		try {
+			children = readChildLedger(path);
+		} catch (error) {
+			// The directory is still ours to remove; the unreadable roster cannot identify descendant artifacts.
+			console.error(`Cannot scan child ledger during deletion: ${errorMessage(error)}`);
+		}
+		for (const child of children) this.cleanupDeleted(childSessionPath(path, child.id), child.sessionId);
 		rmSync(join(getAgentDir(), "session-artifacts", sessionId), { recursive: true, force: true });
 		rmSync(dirname(path), { recursive: true, force: true });
 	}
+}
+
+function terminalNoticeId(customType: string, details: unknown): string | undefined {
+	if (customType !== "rlm_child_terminal_notice" && customType !== "rlm_child_failure") return undefined;
+	return isRecord(details) && details.terminalNotice === true && typeof details.childId === "string"
+		? details.childId
+		: undefined;
 }
 
 function settled(record: ChildRecord): boolean {

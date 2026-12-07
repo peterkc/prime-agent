@@ -192,6 +192,7 @@ export async function openHostedSession({
 			session,
 			lease,
 			modelRuntime,
+			inputController,
 			(record, path, childSelection) =>
 				openHostedSession({
 					descriptor: { activeSessionId: record.sessionId, cwd, sessionPath: path, name: record.name },
@@ -212,7 +213,7 @@ export async function openHostedSession({
 		await session.bindExtensions({ mode: "rpc" });
 		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
-		if (!create) rlm.recover();
+		if (!create) rlm.recover(recovered);
 		return { session, inputController, close, recovered };
 	} catch (error) {
 		try {

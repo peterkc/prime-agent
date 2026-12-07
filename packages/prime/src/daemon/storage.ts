@@ -288,6 +288,14 @@ const childSchema = Type.Object({
 	name: Type.String(),
 	deletedSessionName: Type.Optional(Type.String()),
 	cleanupPending: Type.Optional(Type.Literal(true)),
+	// Legacy records have no pending notice and must not replay one.
+	noticePending: Type.Optional(
+		Type.Object({
+			name: Type.String(),
+			status: Type.Union([Type.Literal("done"), Type.Literal("error"), Type.Literal("cancelled")]),
+			error: Type.Optional(Type.String()),
+		}),
+	),
 	label: Type.String(),
 	depth: Type.Integer({ minimum: 1 }),
 	maxDepth: Type.Integer({ minimum: 0 }),
