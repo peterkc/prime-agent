@@ -175,6 +175,28 @@ it("rejects an open whose worker never spawned", async () => {
 	await start(() => fork("not-started.cjs", [], { execPath: join(dir, "does-not-exist"), silent: true }));
 	await expect(create()).rejects.toMatchObject({ code: "command_not_dispatched" });
 });
+it("refuses a case-variant name while a concurrent root create is opening", async () => {
+	const opening = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open" || r.command.descriptor.name !== "Researcher") return;
+			opening.resolve();
+			void release.promise.then(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	const first = create("Researcher");
+	try {
+		await opening.promise;
+		await expect(create("researcher")).rejects.toMatchObject({ code: "session_name_in_use" });
+	} finally {
+		release.resolve();
+		await first;
+	}
+	const { activeSessionId } = await first;
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, name: "Researcher" }] });
+});
 it("persists removal of a failed concurrent create before next start", async () => {
 	const rejected = Promise.withResolvers<() => void>();
 	await start(() =>

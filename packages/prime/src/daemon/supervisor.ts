@@ -269,6 +269,17 @@ export async function supervise(
 					thinking: command.thinking,
 				},
 			};
+			const name = command.name?.toLowerCase();
+			if (name) {
+				// A starting root already owns its name. Check and insert before awaiting worker open.
+				for (const existing of roots.values()) {
+					if (existing.descriptor.name?.toLowerCase() === name)
+						throw new DaemonError(
+							"session_name_in_use",
+							`Agent name "${command.name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
+						);
+				}
+			}
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {
