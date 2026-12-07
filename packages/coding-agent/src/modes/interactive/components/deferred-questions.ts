@@ -1,7 +1,16 @@
-import { getKeybindings, type SelectItem, SelectList, Text, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+	getKeybindings,
+	type SelectItem,
+	SelectList,
+	Text,
+	truncateToWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
+import type { OpenQuestionnaire, ResolveDeferredQuestionnaire } from "../../../core/tools/questionnaire-open-state.js";
 import type { AgentConnection } from "../../agent-connection/types.js";
-import { getSelectListTheme } from "../theme/theme.js";
+import { getSelectListTheme, theme } from "../theme/theme.js";
+import { DynamicBorder } from "./dynamic-border.js";
 import { keyText } from "./keybinding-hints.js";
 import { MenuPanel } from "./menu-panel.js";
 
@@ -14,7 +23,26 @@ function display(text: string): string {
 		.join("");
 }
 
+export function deferredQuestionnaireTitle(form: OpenQuestionnaire): string {
+	return display(form.questions.map(({ label }) => label).join(", "))
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function askedAge(askedAt: string | undefined, now: number): string | undefined {
+	if (!askedAt) return;
+	const minutes = Math.floor((now - Date.parse(askedAt)) / 60_000);
+	if (!Number.isFinite(minutes)) return;
+	if (minutes < 1) return "asked just now";
+	if (minutes < 60) return `asked ${minutes} min ago`;
+	if (minutes < 1440) return `asked ${Math.floor(minutes / 60)} hr ago`;
+	const days = Math.floor(minutes / 1440);
+	return `asked ${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
 export class DeferredQuestionsPanel extends MenuPanel {
+	focused = false;
+	private readonly bottomBorder = new DynamicBorder((line) => theme.fg("borderMuted", line));
 	private selector?: SelectList;
 	private generation = 0;
 	private resolving = false;
@@ -27,8 +55,9 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		private readonly redraw: () => void,
 		private readonly rows: () => number,
 		readonly close: () => void,
+		private readonly reply: (form: OpenQuestionnaire, request: ResolveDeferredQuestionnaire) => void,
 	) {
-		super({ title: "Deferred questions" });
+		super({ title: "Deferred questions", inline: true });
 		void this.refresh();
 	}
 
@@ -45,61 +74,43 @@ export class DeferredQuestionsPanel extends MenuPanel {
 			}
 			const { forms, sessionId, leafId } = inventory;
 			const form = forms.find((entry) => entry.openedId === openedId);
-			const list = () =>
+			const list = () => {
+				const now = Date.now();
 				this.show(
-					forms.length ? "Answer in chat, then mark the form answered here." : "No open forms on this branch.",
+					forms.length ? "Select a form to review." : "No open forms on this branch.",
 					forms.map((entry) => ({
 						value: entry.openedId,
-						label: `${entry.completed}/${entry.questions.length} completed · ${display(entry.questions.map(({ label }) => label).join(", ")).replaceAll("\n", " ")}`,
+						label: deferredQuestionnaireTitle(entry),
+						description: askedAge(entry.context?.askedAt, now),
 					})),
 					(item) => void this.refresh(item.value),
 				);
+			};
 			if (!form) {
 				list();
 				return;
 			}
+			const target = { sessionId, leafId, openedId: form.openedId };
 			this.show(
-				`${keyText("tui.select.pageUp")}/${keyText("tui.select.pageDown")} scroll · Answer in chat`,
+				`${keyText("tui.select.pageUp")}/${keyText("tui.select.pageDown")} scroll · ${keyText("tui.select.cancel")} back`,
 				[
-					{ value: "back", label: "Back to forms" },
+					{ value: "reply", label: "Reply" },
 					{ value: "answered", label: "Mark answered" },
 					{ value: "dismissed", label: "Dismiss" },
 				],
 				({ value }) => {
-					if (value === "back") list();
-					else if (value === "answered" || value === "dismissed") {
+					if (value === "reply") {
+						this.close();
+						this.reply(form, { ...target, resolution: "answered" });
+					} else if (value === "answered" || value === "dismissed") {
 						void this.resolve(() =>
-							this.connection.resolveDeferredQuestionnaire({
-								sessionId,
-								leafId,
-								openedId: form.openedId,
-								resolution: value,
-							}),
+							this.connection.resolveDeferredQuestionnaire({ ...target, resolution: value }),
 						);
 					}
 				},
+				form,
 			);
 			this.back = list;
-			this.detail = form.questions
-				.flatMap((question) => [
-					display(`${question.label}: ${question.prompt}`),
-					...question.options.map(
-						(option) =>
-							`  • ${display(option.label)}${option.recommended ? " (recommended)" : ""}${option.description ? ` — ${display(option.description)}` : ""}`,
-					),
-					...(question.allowOther ? ["  • Other answer allowed"] : []),
-					"",
-				])
-				.join("\n");
-			this.addChild({
-				invalidate() {},
-				render: (width) => {
-					const lines = this.detail!.split("\n").flatMap((line) => wrapTextWithAnsi(line, width));
-					const size = this.detailRows();
-					this.scroll = Math.min(this.scroll, Math.max(0, lines.length - size));
-					return lines.slice(this.scroll, this.scroll + size);
-				},
-			});
 		} catch (error) {
 			if (generation === this.generation) this.showError(error);
 		}
@@ -128,14 +139,20 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		);
 	}
 
-	private show(message: string, rows: SelectItem[], select?: (item: SelectItem) => void): void {
+	private show(
+		message: string,
+		rows: SelectItem[],
+		select?: (item: SelectItem) => void,
+		form?: OpenQuestionnaire,
+	): void {
 		this.clear();
 		this.back = undefined;
 		this.detail = undefined;
 		this.scroll = 0;
 		this.addChild(new Text(message, 0, 0));
+		if (form) this.addDetails(form);
 		this.selector = rows.length
-			? new SelectList(rows, Math.max(1, this.rows() - 8), getSelectListTheme())
+			? new SelectList(rows, form ? rows.length : Math.max(1, this.panelRows() - 5), getSelectListTheme())
 			: undefined;
 		if (this.selector) {
 			this.selector.onSelect = select;
@@ -144,8 +161,44 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		this.redraw();
 	}
 
+	private addDetails(form: OpenQuestionnaire): void {
+		const why = typeof form.context?.why === "string" ? display(form.context.why).trim().replace(/\s+/g, " ") : "";
+		const detail = [
+			...(form.completed === 0 ? [] : [`${form.completed} ${form.completed === 1 ? "answer" : "answers"} saved`]),
+			...form.questions.flatMap((question) => [
+				display(`${question.label}: ${question.prompt}`),
+				...question.options.map(
+					(option) =>
+						`  • ${display(option.label)}${option.recommended ? " (recommended)" : ""}${option.description ? ` — ${display(option.description)}` : ""}`,
+				),
+				...(question.allowOther ? ["  • Other answer allowed"] : []),
+				"",
+			]),
+		].join("\n");
+		this.detail = detail;
+		this.addChild({
+			invalidate() {},
+			render: (width) => {
+				const context = why ? wrapTextWithAnsi(`Why: ${why}`, width) : [];
+				if (context.length > 2) context[1] = truncateToWidth(`${context[1]}…`, width, "…");
+				const lines = [...context.slice(0, 2), ...wrapTextWithAnsi(detail, width)];
+				const size = this.detailRows();
+				this.scroll = Math.min(this.scroll, Math.max(0, lines.length - size));
+				return lines.slice(this.scroll, this.scroll + size);
+			},
+		});
+	}
+
+	private panelRows(): number {
+		return Math.floor(this.rows() / 2);
+	}
+
 	private detailRows(): number {
-		return Math.max(1, this.rows() - 10);
+		return Math.max(1, this.panelRows() - 7);
+	}
+
+	override render(width: number): string[] {
+		return [...super.render(width), ...this.bottomBorder.render(width)];
 	}
 
 	handleInput(key: string): void {

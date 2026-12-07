@@ -4533,7 +4533,7 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
-	it("lists and resolves deferred forms through the worker, rejecting invalid closes without appending", async () => {
+	it("PR #155 lists and resolves deferred forms through the worker, rejecting invalid closes without appending", async () => {
 		const { live, h } = await liveFixture();
 		try {
 			const { session, sessionManager: manager } = live;
@@ -4544,6 +4544,25 @@ describe("mesh worker persistence", () => {
 				deferred: true,
 			});
 			if (opened?.status !== "opened") throw new Error("Expected open form fixture");
+			const askId = manager.appendMessage(
+				fauxAssistantMessage(
+					[
+						{ type: "text", text: "Earlier assistant text." },
+						{ type: "text", text: "We need the scope to estimate the work." },
+						fauxToolCall("questionnaire", {}, { id: "questionnaire-call" }),
+						{ type: "text", text: "Text after the call." },
+					],
+					{ stopReason: "toolUse" },
+				),
+			);
+			manager.appendMessage({
+				role: "toolResult",
+				toolName: "questionnaire",
+				toolCallId: "questionnaire-call",
+				isError: false,
+				content: [],
+				timestamp: Date.now(),
+			});
 			const openedId = manager.appendCustomEntry(QUESTIONNAIRE_OPEN_STATE, opened);
 			const send = async (command: Record<string, unknown>) => {
 				h.written.length = 0;
@@ -4554,12 +4573,26 @@ describe("mesh worker persistence", () => {
 				return h.frames().find((message) => message.type === "response");
 			};
 			const list = () => send({ type: "list_deferred_questionnaires" });
-			expect(await list()).toMatchObject({
+			const listed = await list();
+			// A schema-40 client can read the original fields without any new negotiation.
+			expect(listed).toMatchObject({
 				success: true,
 				data: {
 					sessionId: session.sessionId,
 					leafId: openedId,
 					forms: [{ openedId, questions: opened.questions, completed: 0 }],
+				},
+			});
+			expect(listed).toMatchObject({
+				data: {
+					forms: [
+						{
+							context: {
+								askedAt: manager.getEntry(askId)?.timestamp,
+								why: "We need the scope to estimate the work.",
+							},
+						},
+					],
 				},
 			});
 			const resolve = (resolution: string) =>

@@ -13,6 +13,7 @@ export interface OpenQuestionnaire {
 	readonly formKey: string;
 	readonly questions: readonly Question[];
 	readonly completed: number;
+	readonly context?: { readonly askedAt: string; readonly why?: string };
 }
 
 export interface DeferredQuestionnaires {
@@ -28,7 +29,7 @@ export interface ResolveDeferredQuestionnaire {
 	readonly resolution: "answered" | "dismissed";
 }
 
-type OpenState = Omit<OpenQuestionnaire, "openedId"> & { readonly status: "opened" };
+type OpenState = Omit<OpenQuestionnaire, "openedId" | "context"> & { readonly status: "opened" };
 type ResolvedState = Pick<OpenQuestionnaire, "openedId" | "formKey"> & {
 	readonly status: "resolved";
 	readonly resolution: ResolveDeferredQuestionnaire["resolution"];
@@ -40,7 +41,18 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): OpenQuestionnaire[] {
 	const open = new Map<string, OpenQuestionnaire>();
-	for (const entry of entries) {
+	const asks = new Map<string, NonNullable<OpenQuestionnaire["context"]>>();
+	let lastAssistantText: string | undefined;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			for (const block of entry.message.content) {
+				if (block.type === "text" && block.text.trim()) {
+					lastAssistantText = block.text.trim().slice(0, 320);
+				} else if (block.type === "toolCall" && block.name === "questionnaire") {
+					asks.set(block.id, { askedAt: entry.timestamp, why: lastAssistantText });
+				}
+			}
+		}
 		if (entry.type !== "custom" || entry.customType !== QUESTIONNAIRE_OPEN_STATE) continue;
 		const data = record(entry.data);
 		if (typeof data?.formKey !== "string") continue;
@@ -59,8 +71,22 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 				questionnaireFormKey(parsed.questions) !== formKey
 			)
 				continue;
+			// The open marker is appended immediately after the committed tool result.
+			const previous = entries[index - 1];
+			const ask =
+				previous?.type === "message" &&
+				previous.message.role === "toolResult" &&
+				previous.message.toolName === "questionnaire"
+					? asks.get(previous.message.toolCallId)
+					: undefined;
 			open.delete(formKey);
-			open.set(formKey, { formKey, questions: parsed.questions, completed, openedId: entry.id });
+			open.set(formKey, {
+				formKey,
+				questions: parsed.questions,
+				completed,
+				openedId: entry.id,
+				context: ask ?? { askedAt: entry.timestamp },
+			});
 		}
 	}
 	return [...open.values()].reverse();

@@ -331,14 +331,15 @@ describe("daemon protocol helpers", () => {
 				minProtocol: 7,
 				minSchemaRevision: 40,
 				capability: "deferred_questionnaires",
+				...(type === "list_deferred_questionnaires" ? { responseSchemaRevision: 41 } : {}),
 			});
 			expect(isSessionPlaneDaemonCommand(type)).toBe(true);
 		}
 	});
 
 	it("TM-18 declares runtime reload events without gating the existing reload command", () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(40);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-40-deferred-questionnaires");
+		expect(DAEMON_SCHEMA_REVISION).toBe(41);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-41-deferred-questionnaire-context");
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.daemon_hello).toEqual({ minProtocol: 7 });
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.session_runtime_reloaded).toEqual({
 			minProtocol: 7,

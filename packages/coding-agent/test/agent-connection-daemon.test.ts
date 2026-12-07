@@ -4449,7 +4449,19 @@ describe("DaemonAgentConnection deferred session events", () => {
 			const client = new FakeDaemonClient();
 			if (supported) client.serverCapabilities.add("deferred_questionnaires");
 			const originalRequest = client.request.bind(client);
-			const inventory = { sessionId: "session-1", leafId: "leaf", forms: [] };
+			if (client.hello) client.hello.schemaRevision = 40;
+			const inventory = {
+				sessionId: "session-1",
+				leafId: "leaf",
+				forms: [
+					{
+						openedId: "open",
+						formKey: "form",
+						completed: 0,
+						questions: [{ id: "scope", label: "Scope", prompt: "Choose scope", options: [], allowOther: true }],
+					},
+				],
+			};
 			const requests = vi.spyOn(client, "request").mockImplementation(async (command, timeout, options) => {
 				if (command.type === "list_deferred_questionnaires") return success(command.id, command.type, inventory);
 				if (command.type === "resolve_deferred_questionnaire") return success(command.id, command.type);

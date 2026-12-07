@@ -1,6 +1,7 @@
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import { type Component, Container, type OverlayHandle, Text, TUI } from "@earendil-works/pi-tui";
+import stripAnsi from "strip-ansi";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.js";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
@@ -1686,6 +1687,161 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(editor.getText()).toBe("keep this draft");
 	});
 
+	const questionFixture = {
+		openedId: "open",
+		formKey: "form",
+		completed: 0,
+		questions: [
+			{
+				id: "scope",
+				label: "Scope",
+				prompt: "Choose scope",
+				options: [{ value: "small", label: "Small" }],
+				allowOther: false,
+			},
+		],
+	};
+
+	function openQuestions() {
+		const context = createDialogContext();
+		const sent = createDeferred<void>();
+		const started = createDeferred<void>();
+		const prompt = vi.fn(() => {
+			started.resolve();
+			return sent.promise;
+		});
+		const resolveDeferredQuestionnaire = vi.fn(async () => {});
+		const agentConnection = {
+			prompt,
+			resolveDeferredQuestionnaire,
+			listDeferredQuestionnaires: async () => ({ sessionId: "session", leafId: "latest", forms: [questionFixture] }),
+		};
+		const tray = new Container();
+		tray.addChild(new Text("MANAGE TRAY", 0, 0));
+		const mode = Object.assign(context, {
+			agentConnection,
+			recapContainer: new Container(),
+			subagentSummaryLine: tray,
+			deferredQuestionsContainer: new Container(),
+			footerSlot: new Container(),
+			inputSubmissionGeneration: 0,
+			inputSubmissionsPending: 0,
+			pendingPromptStashReleases: [],
+			promptStashState: {},
+			pastedImages: new Map(),
+			flushPendingBashComponents: vi.fn(),
+			clearSideQuestion: vi.fn(),
+			clearShortcutGuide: vi.fn(),
+			snapshotPromptStash: (text: string) => ({ text }),
+			updatePendingMessagesDisplay: vi.fn(),
+			showError: vi.fn(),
+		}) as unknown as DialogHarness & {
+			openDeferredQuestions(): void;
+			getPromptDockComponents(): Component[];
+			deferredQuestionsPanel: DeferredQuestionsPanel;
+			setupEditorSubmitHandler(): void;
+			defaultEditor: { onSubmit(text: string): Promise<void> };
+			showError: ReturnType<typeof vi.fn>;
+		};
+		mode.setupEditorSubmitHandler();
+		mode.openDeferredQuestions();
+		return { mode, sent, started, prompt, resolveDeferredQuestionnaire };
+	}
+
+	test("PR #155 Questions renders a frame below the editor and manage tray", async () => {
+		const { mode } = openQuestions();
+		await mode.deferredQuestionsPanel.refresh();
+		const rows = mode
+			.getPromptDockComponents()
+			.flatMap((part) => part.render(80))
+			.map(stripAnsi);
+		const editor = rows.findIndex((line) => line.includes("EDITOR"));
+		const tray = rows.findIndex((line) => line.includes("MANAGE TRAY"));
+		const title = rows.findIndex((line) => line.includes("Deferred questions"));
+		expect(editor).toBeGreaterThanOrEqual(0);
+		expect(tray).toBeGreaterThan(editor);
+		expect(title).toBeGreaterThan(tray);
+		expect(rows[title - 1]).toMatch(/^─+$/);
+		expect(rows.at(-1)).toMatch(/^─+$/);
+		expect(mode.ui.hasOverlay()).toBe(false);
+	});
+
+	test("PR #155 Questions shows age in the list and context and options before the actions", async () => {
+		const panel = new DeferredQuestionsPanel(
+			{
+				listDeferredQuestionnaires: async () => ({
+					sessionId: "session",
+					leafId: "latest",
+					forms: [
+						{
+							...questionFixture,
+							context: {
+								askedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
+								why: "So we can estimate the work.",
+							},
+						},
+					],
+				}),
+				resolveDeferredQuestionnaire: vi.fn(),
+			},
+			() => {},
+			() => 24,
+			vi.fn(),
+			vi.fn(),
+		);
+		try {
+			await panel.refresh();
+			const list = panel.render(80).map(stripAnsi).join("\n");
+			expect(list).toMatch(/Scope.*asked 12 min ago/);
+			await panel.refresh("open");
+			const detail = panel.render(80).map(stripAnsi);
+			const ordered = [
+				"Why: So we can estimate the work.",
+				"Choose scope",
+				"Small",
+				"Reply",
+				"Mark answered",
+				"Dismiss",
+			].map((text) => detail.findIndex((line) => line.includes(text)));
+			expect(ordered[0]).toBeGreaterThanOrEqual(0);
+			for (let i = 1; i < ordered.length; i++) expect(ordered[i]).toBeGreaterThan(ordered[i - 1]);
+			expect(detail.join("\n")).not.toMatch(/0\/1 completed|answers? saved/i);
+		} finally {
+			panel.dispose();
+		}
+	});
+
+	test.each(["accepted", "reference removed", "send rejected"] as const)(
+		"PR #155 Questions Reply preserves the draft and handles a %s submission",
+		async (scenario) => {
+			const { mode, sent, started, prompt, resolveDeferredQuestionnaire } = openQuestions();
+			await mode.deferredQuestionsPanel.refresh("open");
+			mode.deferredQuestionsPanel.handleInput("\r");
+			expect(mode.editor.focused).toBe(true);
+			expect(mode.editor.getText()).toBe("Re: Scope — draft");
+			expect(mode.deferredQuestionsPanel).toBeUndefined();
+			const text = scenario === "reference removed" ? "draft" : mode.editor.getText();
+			const submitting = mode.defaultEditor.onSubmit(text);
+			await Promise.race([started.promise, submitting]);
+			expect(prompt).toHaveBeenCalledWith(text, expect.objectContaining({ queueIfBusy: true }));
+			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
+			if (scenario === "send rejected") sent.reject(new Error("send rejected"));
+			else sent.resolve();
+			await submitting;
+			if (scenario === "accepted") {
+				expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
+					sessionId: "session",
+					leafId: "latest",
+					openedId: "open",
+					resolution: "answered",
+				});
+			} else {
+				expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
+				if (scenario === "send rejected") expect(mode.showError).toHaveBeenCalledWith("send rejected");
+			}
+		},
+	);
+
 	test("Questions review reads the form without sending anything until an explicit close action", async () => {
 		const committed = createDeferred<void>();
 		const choose = {
@@ -1704,13 +1860,14 @@ describe("InteractiveMode extension dialog ownership", () => {
 			() => {},
 			() => 24,
 			close,
+			vi.fn(),
 		);
 		try {
 			await panel.refresh("open");
 			expect(panel.render(60).join("\n")).toContain("Small (recommended) — Quick");
-			panel.handleInput("\r");
+			panel.handleInput("\x1b");
 			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
-			expect(panel.render(60).join("\n")).toContain("0/1 completed");
+			expect(panel.render(60).join("\n")).not.toContain("Choose scope");
 			await panel.refresh("open");
 			panel.handleInput("\x1b[B");
 			panel.handleInput("\r");
@@ -1740,6 +1897,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 			},
 			() => {},
 			() => 24,
+			vi.fn(),
 			vi.fn(),
 		);
 		try {

@@ -185,6 +185,7 @@ import {
 	type QuestionnaireForm,
 	type QuestionnaireOutcome,
 } from "../../core/tools/questionnaire.js";
+import type { OpenQuestionnaire, ResolveDeferredQuestionnaire } from "../../core/tools/questionnaire-open-state.js";
 import { type TruncationResult, truncateTail } from "../../core/tools/truncate.js";
 import { PRIME_COMPACT_BUTTERFLY_LOGO } from "../../themes/prime-logo.js";
 import { getChangelogPath, parseChangelog } from "../../utils/changelog.js";
@@ -249,7 +250,7 @@ import { CountdownTimer } from "./components/countdown-timer.js";
 import { CustomEditor } from "./components/custom-editor.js";
 import { CustomMessageComponent } from "./components/custom-message.js";
 import { DaxnutsComponent } from "./components/daxnuts.js";
-import { DeferredQuestionsPanel } from "./components/deferred-questions.js";
+import { DeferredQuestionsPanel, deferredQuestionnaireTitle } from "./components/deferred-questions.js";
 import { DynamicBorder } from "./components/dynamic-border.js";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.js";
 import { type FileChangeSummary, formatTotalChangeSummary, mergeTurnFileChanges } from "./components/edit-summary.js";
@@ -1383,7 +1384,9 @@ export class InteractiveMode {
 
 	// One summary line below the editor, backed by the existing child-status stream.
 	private subagentSummaryLine: SubagentSummaryLine;
+	private readonly deferredQuestionsContainer = new Container();
 	private deferredQuestionsPanel?: DeferredQuestionsPanel;
+	private deferredQuestionnaireReply?: { reference: string; request: ResolveDeferredQuestionnaire };
 	private deferredQuestionsDisconnected = false;
 	private subagentSnapshots = new Map<string, AgentConnectionRlmChildAgentSnapshot>();
 	private rlmNodeId: string | undefined;
@@ -1910,6 +1913,7 @@ export class InteractiveMode {
 		this.mainContainer.addChild(this.recapContainer);
 		this.mainContainer.addChild(this.editorContainer);
 		this.mainContainer.addChild(this.subagentSummaryLine);
+		this.mainContainer.addChild(this.deferredQuestionsContainer);
 		this.mainContainer.addChild(this.widgetContainerBelow);
 		this.footerSlot.addChild(this.footer);
 		this.mainContainer.addChild(this.footerSlot);
@@ -4170,6 +4174,7 @@ export class InteractiveMode {
 
 	private resetExtensionUI(): void {
 		this.deferredQuestionsPanel?.close();
+		this.deferredQuestionnaireReply = undefined;
 		// Close inline auth panels before the configuration menu so a restored
 		// menu is still torn down by the closeConfigurationMenu call below.
 		// Innermost panels close first, ending at the pre-login content.
@@ -5396,6 +5401,8 @@ export class InteractiveMode {
 			}
 			text = text.trim();
 			if (!text) return;
+			const pendingReply = this.deferredQuestionnaireReply;
+			const reply = pendingReply && text.includes(pendingReply.reference) ? pendingReply : undefined;
 			const submissionGeneration = ++this.inputSubmissionGeneration;
 			this.inputSubmissionsPending++;
 			this.clearShortcutGuide();
@@ -5880,9 +5887,8 @@ export class InteractiveMode {
 				}
 
 				// An open side-question pane captures replies as follow-up side
-				// questions; ! bash routed above and slash commands were rejected
-				// earlier with a notice. Esc returns to the main thread.
-				if (this.sideQuestionComponent) {
+				// questions. A Questions Reply is explicitly for the main thread.
+				if (this.sideQuestionComponent && !reply) {
 					// A follow-up submitted mid-bash would seed the transcript ahead of
 					// the output it reacts to; make it wait like a running side turn.
 					// The editor cleared its buffer before onSubmit fired, so blocked
@@ -5977,6 +5983,16 @@ export class InteractiveMode {
 					}
 					this.showError(error instanceof Error ? error.message : String(error));
 					return;
+				}
+				if (reply && this.deferredQuestionnaireReply === reply) {
+					this.deferredQuestionnaireReply = undefined;
+					try {
+						await this.agentConnection.resolveDeferredQuestionnaire(reply.request);
+					} catch (error) {
+						this.showError(
+							`Reply sent, but could not mark the form answered: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					}
 				}
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
@@ -6780,8 +6796,10 @@ export class InteractiveMode {
 
 			case "deferred_questionnaires_changed":
 				this.patchConnectionState({ deferredQuestionnaireCount: event.count });
-				if (event.branchChanged) this.deferredQuestionsPanel?.close();
-				else void this.deferredQuestionsPanel?.refresh();
+				if (event.branchChanged) {
+					this.deferredQuestionsPanel?.close();
+					this.deferredQuestionnaireReply = undefined;
+				} else void this.deferredQuestionsPanel?.refresh();
 				this.updateSubagentSummaryLine();
 				this.ui.requestRender();
 				break;
@@ -7038,7 +7056,7 @@ export class InteractiveMode {
 								this.showWarning("Questions are unavailable while the daemon reconnects.");
 							},
 						}
-					: { kind: "ready", open: () => void this.openDeferredQuestions() },
+					: { kind: "ready", open: () => this.openDeferredQuestions() },
 			});
 		this.subagentSummaryLine.setGroups(groups);
 		if (this.subagentSummaryLine.focused && !this.subagentSummaryLine.isSelectable(this.ui.terminal.columns))
@@ -7076,30 +7094,33 @@ export class InteractiveMode {
 		return true;
 	}
 
-	private async openDeferredQuestions(): Promise<void> {
-		this.focusEditor();
-		try {
-			await this.showExtensionCustom<void>(
-				(tui, _theme, _keys, done) => {
-					const close = () => {
-						this.deferredQuestionsPanel = undefined;
-						done();
-					};
-					const panel = new DeferredQuestionsPanel(
-						this.agentConnection,
-						() => tui.requestRender(),
-						() => tui.terminal.rows,
-						close,
-					);
-					this.deferredQuestionsPanel = panel;
-					return panel;
-				},
-				{ overlay: true, overlayOptions: { width: "85%" } },
-			);
-		} catch (error) {
-			this.deferredQuestionsPanel = undefined;
-			this.showError(`Could not open Questions: ${error instanceof Error ? error.message : String(error)}`);
-		}
+	private openDeferredQuestions(): void {
+		if (this.deferredQuestionsPanel) return;
+		const panel = new DeferredQuestionsPanel(
+			this.agentConnection,
+			() => this.ui.requestRender(),
+			() => this.ui.terminal.rows,
+			() => {
+				this.deferredQuestionsPanel = undefined;
+				this.deferredQuestionsContainer.removeChild(panel);
+				panel.dispose();
+				if (panel.focused) this.focusEditor();
+				else this.ui.requestRender();
+			},
+			(form, request) => this.prefillDeferredQuestionnaireReply(form, request),
+		);
+		this.deferredQuestionsPanel = panel;
+		this.deferredQuestionsContainer.addChild(panel);
+		this.ui.setFocus(panel);
+		this.ui.requestRender();
+	}
+
+	private prefillDeferredQuestionnaireReply(form: OpenQuestionnaire, request: ResolveDeferredQuestionnaire): void {
+		const reference = `Re: ${truncateToWidth(deferredQuestionnaireTitle(form), 80, "…")} —`;
+		this.deferredQuestionnaireReply = { reference, request };
+		const draft = this.editor.getText();
+		if (!draft.startsWith(reference)) this.editor.setText(`${reference} ${draft}`);
+		this.ui.requestRender();
 	}
 
 	private async openScopedAgentsView(): Promise<void> {
@@ -8421,7 +8442,13 @@ export class InteractiveMode {
 	}
 
 	private getPromptDockComponents(): Component[] {
-		return [this.recapContainer, this.editorContainer, this.subagentSummaryLine, this.footerSlot];
+		return [
+			this.recapContainer,
+			this.editorContainer,
+			this.subagentSummaryLine,
+			this.deferredQuestionsContainer,
+			this.footerSlot,
+		];
 	}
 
 	/** Enter or leave fullscreen rendering without touching the persisted setting. */
