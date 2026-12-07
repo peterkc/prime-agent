@@ -1703,7 +1703,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 		],
 	};
 
-	function openQuestions() {
+	function openQuestions(forms = [questionFixture]) {
 		const context = createDialogContext();
 		const sent = createDeferred<void>();
 		const started = createDeferred<void>();
@@ -1718,7 +1718,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 			listDeferredQuestionnaires: vi.fn(async () => ({
 				sessionId: "session",
 				leafId: "latest",
-				forms: [questionFixture],
+				forms,
 			})),
 		};
 		const tray = new Container();
@@ -1728,6 +1728,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 			recapContainer: new Container(),
 			subagentSummaryLine: tray,
 			deferredQuestionsContainer: new Container(),
+			deferredQuestionnaireReplies: new Map(),
 			footerSlot: new Container(),
 			isInitialized: true,
 			connectionState: createConnectionState({ messageCount: 1 }),
@@ -1874,13 +1875,15 @@ describe("InteractiveMode extension dialog ownership", () => {
 		"reference removed",
 		"send rejected",
 		"form closed elsewhere",
+		"branch changed",
+		"UI reset",
 	] as const)("PR #155 Questions Reply handles a %s submission", async (scenario) => {
 		const { mode, sent, started, prompt, deliver, resolveDeferredQuestionnaire, listDeferredQuestionnaires } =
 			openQuestions();
 		await mode.deferredQuestionsPanel.refresh("open");
 		mode.deferredQuestionsPanel.handleInput("\r");
 		expect(mode.editor.focused).toBe(true);
-		expect(mode.editor.getText()).toBe("Re: Scope — draft");
+		expect(mode.editor.getText()).toBe("Re: Scope [open] — draft");
 		expect(mode.deferredQuestionsPanel).toBeUndefined();
 		const reference = mode.editor.getText();
 		const text = scenario === "reference removed" ? "draft" : reference;
@@ -1913,6 +1916,12 @@ describe("InteractiveMode extension dialog ownership", () => {
 			});
 			await mode.handleEvent({ type: "deferred_questionnaires_changed", count: 1 });
 			await deliver(reference);
+		} else if (scenario === "branch changed") {
+			await mode.handleEvent({ type: "deferred_questionnaires_changed", count: 1, branchChanged: true });
+			await deliver(reference);
+		} else if (scenario === "UI reset") {
+			mode.resetExtensionUI();
+			await deliver(reference);
 		} else if (scenario !== "send rejected") {
 			await deliver(text);
 		}
@@ -1929,6 +1938,52 @@ describe("InteractiveMode extension dialog ownership", () => {
 			if (scenario === "send rejected") expect(mode.showError).toHaveBeenCalledWith("send rejected");
 		}
 	});
+
+	test.each(["equal", "different"])(
+		"PR #155 queued Questions replies close only their own forms with %s titles",
+		async (titles) => {
+			const otherForm = {
+				...questionFixture,
+				openedId: "other",
+				formKey: "other-form",
+				questions: questionFixture.questions.map((question) => ({
+					...question,
+					label: titles === "equal" ? question.label : "Timing",
+					prompt: "Choose timing",
+				})),
+			};
+			const { mode, sent, deliver, prompt, resolveDeferredQuestionnaire, listDeferredQuestionnaires } =
+				openQuestions([questionFixture, otherForm]);
+			sent.resolve();
+			const queued: string[] = [];
+			for (const [index, form] of [questionFixture, otherForm].entries()) {
+				mode.openDeferredQuestions();
+				await mode.deferredQuestionsPanel.refresh(form.openedId);
+				mode.deferredQuestionsPanel.handleInput("\r");
+				const text = `${mode.editor.getText().trimEnd()} answer ${index + 1}`;
+				await mode.defaultEditor.onSubmit(text);
+				expect(prompt).toHaveBeenNthCalledWith(index + 1, text, expect.objectContaining({ queueIfBusy: true }));
+				queued.push(text);
+				await mode.handleEvent({
+					type: "session_action_update",
+					actions: { queuedCount: queued.length, steering: queued, followUps: [] },
+				});
+			}
+			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
+			await deliver(queued[0]);
+			expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ openedId: "open", resolution: "answered" }),
+			);
+			listDeferredQuestionnaires.mockResolvedValue({ sessionId: "session", leafId: "latest", forms: [otherForm] });
+			await mode.handleEvent({ type: "deferred_questionnaires_changed", count: 1 });
+			await deliver(queued[1]);
+			expect(resolveDeferredQuestionnaire).toHaveBeenCalledTimes(2);
+			expect(resolveDeferredQuestionnaire).toHaveBeenNthCalledWith(
+				2,
+				expect.objectContaining({ openedId: "other", resolution: "answered" }),
+			);
+		},
+	);
 
 	test("Questions review reads the form without sending anything until an explicit close action", async () => {
 		const committed = createDeferred<void>();

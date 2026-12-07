@@ -93,12 +93,13 @@ between them. Press Enter on Questions to open a list below the tray. Each row
 shows the form title and when it was asked. Select a form to see why it was
 asked, if that text is still in the session, and read its questions and options.
 
-Choose **Reply** to put a `Re: <form title> — ` reference before any existing
-draft. Nothing is sent until you send the message. The form is marked answered
-when the session receives a message that still contains the reference, not when
-it queues the message. If you remove the reference or the message never arrives,
-the form stays open. If two queued messages contain the reference, the first one
-delivered closes the form.
+Choose **Reply** to put a `Re: <form title> [<form ID>] — ` reference before any
+existing draft. The ID distinguishes forms with the same title. Nothing is sent
+until you send the message. The form is marked answered when the session receives
+a message that still contains the reference, not when it queues the message. If
+you remove the reference or the message never arrives, the form stays open. If
+two queued messages contain the same reference, the first one delivered closes
+the form.
 
 Choose **Mark answered** if you already answered, or **Dismiss** if no answer is
 needed. Escape returns to the list and then to the editor. Submitting the
