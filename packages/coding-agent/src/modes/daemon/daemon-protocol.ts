@@ -80,8 +80,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 38 adds optional repository-root metadata to daemon greetings.
 // Revision 39 adds optional, capability-gated mesh scheduling and transient held-follow-up state.
 // Revision 40 adds the optional deferred questionnaires tray.
-export const DAEMON_SCHEMA_REVISION = 40;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-40-deferred-questionnaires";
+// Revision 41 adds optional age and bounded Markdown context to the deferred questionnaire list response.
+export const DAEMON_SCHEMA_REVISION = 41;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-41-deferred-questionnaire-context";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;

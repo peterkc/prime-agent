@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
 import type { DaemonHello } from "../src/modes/daemon/daemon-client.js";
 import {
 	DaemonClient,
@@ -12,6 +13,7 @@ import {
 } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
 import { listDaemonHeartbeats } from "../src/modes/daemon/heartbeat-catalog.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 const netMock = vi.hoisted(() => {
 	type Listener = (...args: unknown[]) => void;
@@ -221,6 +223,87 @@ describe("DaemonClient", () => {
 
 		client.close();
 	});
+
+	it.each([true, false])(
+		"PR #155 negotiates Questions when hello arrives after attach starts (supported=%s)",
+		async (supported) => {
+			const client = new DaemonClient("/tmp/prime-agent.sock");
+			const connect = client.connect();
+			const socket = netMock.sockets[0]!;
+			socket.emit("connect");
+			await connect;
+
+			const helloRequested = createDeferred();
+			const waitForHello = client.waitForHello.bind(client);
+			vi.spyOn(client, "waitForHello").mockImplementation((timeoutMs) => {
+				helloRequested.resolve();
+				return waitForHello(timeoutMs);
+			});
+			const written = createDeferred<string>();
+			vi.spyOn(socket, "write").mockImplementation((line) => {
+				written.resolve(line.toString());
+				return true;
+			});
+			const attaching = DaemonAgentConnection.attach(client, "active-1");
+			try {
+				await helloRequested.promise;
+				emitHello(
+					socket,
+					DAEMON_PROTOCOL_VERSION,
+					supported ? ["deferred_questionnaires"] : [],
+					DAEMON_SCHEMA_REVISION,
+				);
+				const { id, command } = JSON.parse(await written.promise) as {
+					id: string;
+					command: { type: string; capabilities: string[] };
+				};
+				socket.emit(
+					"data",
+					`${JSON.stringify({
+						id,
+						type: "response",
+						command: "attach",
+						success: true,
+						data: { activeSessionId: "active-1", sessionId: "session-1", cwd: "/tmp" },
+					})}\n`,
+				);
+				await attaching;
+				expect(command.type).toBe("attach");
+				expect(command.capabilities.includes("deferred_questionnaires")).toBe(supported);
+			} finally {
+				client.close();
+				await attaching.then(
+					(connection) => connection.dispose(),
+					() => undefined,
+				);
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"honors client ownership when the attach handshake times out (closeClientOnDispose=%s)",
+		async (closeClientOnDispose) => {
+			vi.useFakeTimers();
+			const client = new DaemonClient("/tmp/prime-agent.sock");
+			try {
+				const connect = client.connect();
+				const socket = netMock.sockets[0]!;
+				socket.emit("connect");
+				await connect;
+
+				const rejected = expect(
+					DaemonAgentConnection.attach(client, "active-1", { closeClientOnDispose }),
+				).rejects.toThrow("waiting for the Prime Agent daemon handshake");
+				await vi.runOnlyPendingTimersAsync();
+				await rejected;
+
+				expect(socket.destroyed).toBe(closeClientOnDispose);
+				expect(socket.writes).toEqual([]);
+			} finally {
+				client.close();
+			}
+		},
+	);
 
 	it("rejects unsupported optional commands without writing them to an older daemon", async () => {
 		const client = new DaemonClient("/tmp/prime-agent.sock");

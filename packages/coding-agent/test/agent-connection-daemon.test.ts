@@ -4443,13 +4443,29 @@ describe("DaemonAgentConnection deferred session events", () => {
 		}
 	});
 
-	it.each([false, true])(
-		"uses the negotiated Questions tray without replaying closes (supported=%s)",
-		async (supported) => {
+	it.each([39, 40, 41])(
+		"uses the negotiated Questions tray without replaying deferred questionnaire closes (schema=%s)",
+		async (schema) => {
 			const client = new FakeDaemonClient();
+			const supported = schema >= 40;
 			if (supported) client.serverCapabilities.add("deferred_questionnaires");
 			const originalRequest = client.request.bind(client);
-			const inventory = { sessionId: "session-1", leafId: "leaf", forms: [] };
+			if (client.hello) client.hello.schemaRevision = schema;
+			const inventory = {
+				sessionId: "session-1",
+				leafId: "leaf",
+				forms: [
+					{
+						openedId: "open",
+						formKey: "form",
+						completed: 0,
+						questions: [{ id: "scope", label: "Scope", prompt: "Choose scope", options: [], allowOther: true }],
+						...(schema === 41
+							? { context: { askedAt: "2026-01-01T00:00:00.000Z", message: "## Scope\n\nTrade-offs" } }
+							: {}),
+					},
+				],
+			};
 			const requests = vi.spyOn(client, "request").mockImplementation(async (command, timeout, options) => {
 				if (command.type === "list_deferred_questionnaires") return success(command.id, command.type, inventory);
 				if (command.type === "resolve_deferred_questionnaire") return success(command.id, command.type);

@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
-import { Agent, type AgentMessage } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,7 +57,7 @@ import {
 	SessionManager,
 } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
-import { parseCommittedQuestionnaire, QUESTIONNAIRE_OPEN_STATE } from "../src/core/tools/questionnaire-open-state.js";
+import { parseCommittedQuestionnaire } from "../src/core/tools/questionnaire-open-state.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { MeshEndpoints } from "../src/modes/daemon/cotal/mesh-endpoints.js";
@@ -3595,7 +3595,11 @@ describe("daemon snapshot transfers", () => {
 
 	interface SnapshotWorkerHarness {
 		descriptor: { workerId: string; rootActiveSessionId: string; lifecycle: "ready"; pid: number };
-		client?: { close: ReturnType<typeof vi.fn>; request: ReturnType<typeof vi.fn> };
+		client?: {
+			close: ReturnType<typeof vi.fn>;
+			request: ReturnType<typeof vi.fn>;
+			supportsServerCapability: () => boolean;
+		};
 		summaries: Map<string, SessionSummary>;
 		snapshotCache: Map<string, DaemonAttachResult>;
 		transcriptCaches: Map<string, SnapshotTranscriptCache>;
@@ -3674,7 +3678,7 @@ describe("daemon snapshot transfers", () => {
 				lifecycle: "ready",
 				pid: 4677,
 			},
-			client: { close, request },
+			client: { close, request, supportsServerCapability: () => false },
 			summaries: new Map([[snapshotSessionId, result.snapshot.summary]]),
 			snapshotCache: transcript ? new Map([[snapshotSessionId, result]]) : new Map(),
 			transcriptCaches: transcript ? new Map([[snapshotSessionId, transcript]]) : new Map(),
@@ -3978,6 +3982,7 @@ describe("daemon snapshot transfers", () => {
 		});
 		worker.client = {
 			close: vi.fn(),
+			supportsServerCapability: () => false,
 			request: vi.fn(
 				() =>
 					new Promise<{ success: true; data: DaemonAttachResult }>((resolve) => {
@@ -4533,18 +4538,27 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
-	it("lists and resolves deferred forms through the worker, rejecting invalid closes without appending", async () => {
-		const { live, h } = await liveFixture();
+	it("lists deferred form context and publishes counts on open and dismiss over one worker attachment", async () => {
+		const { live, h, state } = await liveFixture();
+		Object.assign(state.runtime, { diagnostics: [] });
+		const { session, sessionManager: manager } = live;
+		const daemon = h.internals as unknown as {
+			broadcastToSession(state: ActiveSessionState, event: DaemonOutbound): void;
+		};
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type === "deferred_questionnaires_changed") {
+				daemon.broadcastToSession(state, { type: "session_event", activeSessionId: "target", event });
+			}
+		});
 		try {
-			const { session, sessionManager: manager } = live;
-			const opened = parseCommittedQuestionnaire({
+			const deferred = {
 				questions: [{ id: "scope", label: "Scope", prompt: "Choose scope", options: [], allowOther: true }],
 				answers: [],
 				cancelled: false,
 				deferred: true,
-			});
+			};
+			const opened = parseCommittedQuestionnaire(deferred);
 			if (opened?.status !== "opened") throw new Error("Expected open form fixture");
-			const openedId = manager.appendCustomEntry(QUESTIONNAIRE_OPEN_STATE, opened);
 			const send = async (command: Record<string, unknown>) => {
 				h.written.length = 0;
 				await h.internals.handleLine(
@@ -4554,12 +4568,63 @@ describe("mesh worker persistence", () => {
 				return h.frames().find((message) => message.type === "response");
 			};
 			const list = () => send({ type: "list_deferred_questionnaires" });
-			expect(await list()).toMatchObject({
+			const counts = () =>
+				h
+					.frames()
+					.flatMap((message) =>
+						message.type === "session_event" && message.event.type === "deferred_questionnaires_changed"
+							? [message.event.count]
+							: [],
+					);
+			const subscribed = await send({ type: "worker_subscribe", capabilities: ["deferred_questionnaires"] });
+			expect(subscribed, subscribed?.error).toMatchObject({ success: true });
+			expect(await list()).toMatchObject({ success: true, data: { forms: [] } });
+			const askId = manager.appendMessage(
+				fauxAssistantMessage(
+					[
+						{ type: "text", text: "Earlier assistant text." },
+						{ type: "text", text: "We need the scope to estimate the work." },
+						fauxToolCall("questionnaire", {}, { id: "questionnaire-call" }),
+						{ type: "text", text: "Text after the call." },
+					],
+					{ stopReason: "toolUse" },
+				),
+			);
+			const host = session as unknown as { _processAgentEvent(event: AgentEvent): Promise<void> };
+			await host._processAgentEvent({
+				type: "message_end",
+				message: {
+					role: "toolResult",
+					toolName: "questionnaire",
+					toolCallId: "questionnaire-call",
+					isError: false,
+					content: [],
+					details: deferred,
+					timestamp: Date.now(),
+				},
+			});
+			expect(counts()).toEqual([1]);
+			const openedId = manager.getLeafId();
+			const listed = await list();
+			// A schema-40 client can read the original fields without any new negotiation.
+			expect(listed).toMatchObject({
 				success: true,
 				data: {
 					sessionId: session.sessionId,
 					leafId: openedId,
 					forms: [{ openedId, questions: opened.questions, completed: 0 }],
+				},
+			});
+			expect(listed).toMatchObject({
+				data: {
+					forms: [
+						{
+							context: {
+								askedAt: manager.getEntry(askId)?.timestamp,
+								message: "Earlier assistant text.\n\nWe need the scope to estimate the work.",
+							},
+						},
+					],
 				},
 			});
 			const resolve = (resolution: string) =>
@@ -4574,8 +4639,10 @@ describe("mesh worker persistence", () => {
 			});
 			expect(manager.getEntries()).toEqual(entries);
 			expect(await resolve("dismissed")).toMatchObject({ success: true });
+			expect(counts()).toEqual([0]);
 			expect(await list()).toMatchObject({ success: true, data: { forms: [] } });
 		} finally {
+			unsubscribe();
 			live.cleanup();
 		}
 	});

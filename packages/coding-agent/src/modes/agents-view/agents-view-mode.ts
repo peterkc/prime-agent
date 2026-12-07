@@ -394,8 +394,11 @@ function isDaemonUpdateRestartTransientError(error: unknown): boolean {
 		error.message.startsWith("Connection to the Prime Agent daemon closed.") ||
 		// Connect failures while the successor socket is not listening yet.
 		error.message.startsWith("Failed to connect to the Prime Agent daemon:") ||
-		// A request attempted while the transport is down between daemon processes.
+		// A request or handshake attempted while the transport is down between daemon processes.
 		error.message.startsWith("Cannot send daemon command") ||
+		error.message.startsWith(
+			"Cannot wait for the Prime Agent daemon handshake because the daemon is not connected.",
+		) ||
 		// Transport timeouts while the daemon exits and its successor boots:
 		// connect, handshake, and in-flight requests (e.g. create) that cannot
 		// get a response until the successor is ready.

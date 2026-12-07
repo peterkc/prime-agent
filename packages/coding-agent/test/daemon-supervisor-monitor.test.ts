@@ -12,11 +12,17 @@ import type { DaemonSocketClient } from "../src/modes/daemon/active-session-stat
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
-import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
+import {
+	AgentDaemon,
+	setDaemonClientSessionCapabilities,
+	shouldSendDaemonOutboundToClient,
+} from "../src/modes/daemon/daemon-mode.js";
 import {
 	createDaemonCommandEnvelope,
 	DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 	type DaemonAttachResult,
+	type DaemonCommand,
+	type DaemonResponse,
 	success,
 } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
@@ -4121,25 +4127,89 @@ describe("daemon worker supervisor monitoring", () => {
 		});
 	});
 
-	it("fans out Questions changes to the capable client but not its schema-39 peer", () => {
+	it.each([false, true])("PR #155 delivers Questions after a snapshot cache miss (chunked=%s)", async (chunked) => {
 		const activeSessionId = "active-1";
+		const summary: SessionSummary = {
+			id: activeSessionId,
+			activeSessionId,
+			sessionId: "session-1",
+			lifecycle: "live",
+			activity: "idle",
+			isSessionActive: false,
+			cwd: "/tmp/project",
+			isStreaming: false,
+			isCompacting: false,
+			attachedClients: 2,
+			messageCount: 0,
+			sessionActions: { queuedCount: 0, steering: [], followUps: [] },
+		};
 		const clients = [true, false].map((supported) => ({
+			id: supported ? "capable" : "legacy",
 			socket: { destroyed: false, write: vi.fn(() => true) },
 			attachedActiveSessionIds: new Set([activeSessionId]),
 			capabilities: new Set(supported ? ["deferred_questionnaires"] : ["questionnaire_ui"]),
 		}));
+		const workerSocket = {
+			capabilities: new Set(),
+			attachedActiveSessionIds: new Set([activeSessionId]),
+		} as DaemonSocketClient;
+		setDaemonClientSessionCapabilities(workerSocket, activeSessionId, new Set(["deferred_questionnaires"]));
+		const state = { activeSessionId, pendingAttaches: 0, clients: new Set([workerSocket]) };
+		const daemon = Object.assign(Object.create(AgentDaemon.prototype), {
+			sessions: new Map([[activeSessionId, state]]),
+			bindingSessions: new Map(),
+			closingSessions: new Map(),
+			adoptClientEnv: () => undefined,
+			createAttachResult: async () => ({
+				activeSessionId,
+				client: {},
+				snapshot: { summary, messages: [] },
+			}),
+		}) as { handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse> };
+		const worker = {
+			descriptor: { workerId: "worker-1", lifecycle: "ready", pid: 1234 },
+			summaries: new Map([[activeSessionId, summary]]),
+			snapshotCache: new Map(),
+			snapshotLoads: new Map(),
+			client: {
+				request: (command: DaemonCommand) => daemon.handleCommand(workerSocket, command),
+				supportsServerCapability: (capability: string) => capability === "deferred_questionnaires",
+			},
+		};
+		const newcomer = { id: "newcomer", attachedActiveSessionIds: new Set<string>() };
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			clients: new Set(clients),
-		}) as { handleWorkerFrame(worker: object, frame: PrivateFrame<DaemonWorkerFrameHeader>): void };
-		const event = { type: "deferred_questionnaires_changed", count: 1 } as const;
-		const payload = Buffer.from(`${JSON.stringify({ type: "session_event", activeSessionId, event })}\n`);
-		supervisor.handleWorkerFrame(
-			{ snapshotCache: new Map(), snapshotLoads: new Map(), transcriptCaches: new Map() },
-			{
-				header: { kind: "outbound", outboundType: "session_event", activeSessionId, sessionEventType: event.type },
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			getOrCreateTranscriptCache: () => ({ retain: () => () => undefined }),
+			// Observe delivery before the worker subscription can be restored.
+			syncWorkerExtensionUi: () => undefined,
+		}) as {
+			attachClient(client: typeof newcomer, command: DaemonCommand): Promise<unknown>;
+			handleWorkerFrame(worker: object, frame: PrivateFrame<DaemonWorkerFrameHeader>): void;
+		};
+		seedSupervisorRoster(supervisor, worker);
+		await supervisor.attachClient(newcomer, {
+			type: "attach",
+			activeSessionId,
+			capabilities: chunked ? ["chunked_snapshot"] : [],
+		});
+		const message = {
+			type: "session_event",
+			activeSessionId,
+			event: { type: "deferred_questionnaires_changed", count: 1 },
+		} as const;
+		const payload = Buffer.from(`${JSON.stringify(message)}\n`);
+		if (shouldSendDaemonOutboundToClient(workerSocket, message)) {
+			supervisor.handleWorkerFrame(worker, {
+				header: {
+					kind: "outbound",
+					outboundType: "session_event",
+					activeSessionId,
+					sessionEventType: message.event.type,
+				},
 				payload,
-			},
-		);
+			});
+		}
 		expect(clients[0].socket.write).toHaveBeenCalledExactlyOnceWith(payload);
 		expect(clients[1].socket.write).not.toHaveBeenCalled();
 	});
@@ -4169,6 +4239,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const worker = {
 			descriptor: { workerId: "worker-1", lifecycle: "ready", pid: 1234 },
 			client: {
+				supportsServerCapability: () => false,
 				request: vi.fn(async () => {
 					throw new Error("snapshot failed");
 				}),

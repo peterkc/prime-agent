@@ -89,13 +89,34 @@ bus. Extensions such as terminal alerts can keep listening for this event.
 After you defer a form, the **Questions** group below the editor shows the open
 forms on the current branch. Press Down at the end of the draft or Alt+A to
 focus the manage tray. When both groups are visible, use Left and Right to move
-between them. Press Enter on Questions to list forms, then select one to read
-its prompts and options.
+between them. Press Enter on Questions to open a list below the tray. Each row
+shows the form title and when it was asked. Select a form to read the agent’s
+message before the questionnaire, followed by the questions and options.
+The message uses the same Markdown formatting as chat. Use Page Up and Page Down
+to scroll inside the panel. If the panel says **Message shortened**, see chat
+for the full text. When many forms are open, the list counts older messages it
+omits. You can still review and act on those forms.
 
-Answer in normal chat. The review panel does not send replies or start a turn.
-Choose **Mark answered** after answering in chat, or **Dismiss** if no answer is
-needed. Escape returns to the list and then to the editor. A normal submission
-of the identical form also removes it. Cancel and chat replies alone do not.
+Choose **Reply** to put a `Re: <form title> [<form ID>] — ` reference before any
+existing draft. The ID distinguishes forms with the same title. Nothing is sent
+until you send the message. The form is marked answered when the session receives
+a message that still contains the reference, not when it queues the message. If
+you remove the reference or the message never arrives, the form stays open. If
+two queued messages contain the same reference, the first one delivered closes
+the form.
+
+Two trial actions are available. **Discuss in chat** uses the same reply flow and
+prefills a request to walk through the decision again. **Open as Markdown** saves
+one file per form in the session’s artifact folder under `questions/`. Without a
+local session file, it saves to `session-artifacts/<sessionId>/questions/` next
+to the client’s sessions directory. The file includes the full agent message,
+when available. The action replaces the previous export and tries to open the
+file on macOS or Linux. It shows the path after a successful export. Exporting
+does not close the form.
+
+Choose **Mark answered** if you already answered, or **Dismiss** if no answer is
+needed. Escape returns to the list and then to the editor. Submitting the
+identical form also removes it. Cancel and chat replies without a reference do not.
 
 The tray tracks only new deferrals. Identical forms share one open item on a
 branch. Moving to a point before a deferral or its closure restores the state

@@ -7,18 +7,30 @@ import {
 } from "./questionnaire.js";
 
 export const QUESTIONNAIRE_OPEN_STATE = "questionnaire_open_state/v1";
+const MAX_CONTEXT_MESSAGE_LENGTH = 16_384;
+const MAX_LISTED_MESSAGES = 32;
+
+interface QuestionnaireMessageContext {
+	readonly message: string;
+	readonly messageShortened?: true;
+}
 
 export interface OpenQuestionnaire {
 	readonly openedId: string;
 	readonly formKey: string;
 	readonly questions: readonly Question[];
 	readonly completed: number;
+	readonly context?: {
+		readonly askedAt: string;
+		readonly messageOmitted?: true;
+	} & Partial<QuestionnaireMessageContext>;
 }
 
 export interface DeferredQuestionnaires {
 	readonly sessionId: string;
 	readonly leafId: string | null;
 	readonly forms: readonly OpenQuestionnaire[];
+	readonly omittedMessageCount?: number;
 }
 
 export interface ResolveDeferredQuestionnaire {
@@ -28,7 +40,7 @@ export interface ResolveDeferredQuestionnaire {
 	readonly resolution: "answered" | "dismissed";
 }
 
-type OpenState = Omit<OpenQuestionnaire, "openedId"> & { readonly status: "opened" };
+type OpenState = Omit<OpenQuestionnaire, "openedId" | "context"> & { readonly status: "opened" };
 type ResolvedState = Pick<OpenQuestionnaire, "openedId" | "formKey"> & {
 	readonly status: "resolved";
 	readonly resolution: ResolveDeferredQuestionnaire["resolution"];
@@ -38,9 +50,41 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): OpenQuestionnaire[] {
+export function projectOpenQuestionnaires(
+	entries: readonly SessionEntry[],
+	messageLimit = MAX_CONTEXT_MESSAGE_LENGTH,
+): OpenQuestionnaire[] {
 	const open = new Map<string, OpenQuestionnaire>();
-	for (const entry of entries) {
+	const asks = new Map<string, NonNullable<OpenQuestionnaire["context"]>>();
+	let lastAssistantMessage: QuestionnaireMessageContext | undefined;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type === "message" && entry.message.role === "user") {
+			lastAssistantMessage = undefined;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			let current: QuestionnaireMessageContext | undefined;
+			for (const block of entry.message.content) {
+				if (block.type === "text" && !current?.messageShortened) {
+					const text = block.text.trim();
+					if (!text) continue;
+					const message = current ? `${current.message}\n\n${text}` : text;
+					current =
+						message.length <= messageLimit
+							? { message }
+							: {
+									message: message
+										.slice(0, messageLimit)
+										.replace(/[\uD800-\uDBFF]$/u, "")
+										.trimEnd(),
+									messageShortened: true,
+								};
+					lastAssistantMessage = current;
+				} else if (block.type === "toolCall" && block.name === "questionnaire") {
+					asks.set(block.id, { askedAt: entry.timestamp, ...lastAssistantMessage });
+					current = undefined;
+					lastAssistantMessage = undefined;
+				}
+			}
+		}
 		if (entry.type !== "custom" || entry.customType !== QUESTIONNAIRE_OPEN_STATE) continue;
 		const data = record(entry.data);
 		if (typeof data?.formKey !== "string") continue;
@@ -59,11 +103,37 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 				questionnaireFormKey(parsed.questions) !== formKey
 			)
 				continue;
+			// The open marker is appended immediately after the committed tool result.
+			const previous = entries[index - 1];
+			const ask =
+				previous?.type === "message" &&
+				previous.message.role === "toolResult" &&
+				previous.message.toolName === "questionnaire"
+					? asks.get(previous.message.toolCallId)
+					: undefined;
 			open.delete(formKey);
-			open.set(formKey, { formKey, questions: parsed.questions, completed, openedId: entry.id });
+			open.set(formKey, {
+				formKey,
+				questions: parsed.questions,
+				completed,
+				openedId: entry.id,
+				context: ask ?? { askedAt: entry.timestamp },
+			});
 		}
 	}
 	return [...open.values()].reverse();
+}
+
+export function listOpenQuestionnaires(
+	entries: readonly SessionEntry[],
+): Pick<DeferredQuestionnaires, "forms" | "omittedMessageCount"> {
+	let messageCount = 0;
+	const forms = projectOpenQuestionnaires(entries).map((form): OpenQuestionnaire => {
+		if (!form.context?.message || ++messageCount <= MAX_LISTED_MESSAGES) return form;
+		return { ...form, context: { askedAt: form.context.askedAt, messageOmitted: true } };
+	});
+	const omittedMessageCount = messageCount - MAX_LISTED_MESSAGES;
+	return { forms, ...(omittedMessageCount > 0 ? { omittedMessageCount } : {}) };
 }
 
 export function parseCommittedQuestionnaire(
