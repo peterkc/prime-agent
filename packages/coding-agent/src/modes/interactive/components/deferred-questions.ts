@@ -1,24 +1,17 @@
-import {
-	getKeybindings,
-	type SelectItem,
-	SelectList,
-	Text,
-	truncateToWidth,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import { getKeybindings, Markdown, type SelectItem, SelectList, Text, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
 import type { OpenQuestionnaire, ResolveDeferredQuestionnaire } from "../../../core/tools/questionnaire-open-state.js";
 import type { AgentConnection } from "../../agent-connection/types.js";
-import { getSelectListTheme, theme } from "../theme/theme.js";
+import { getMarkdownTheme, getSelectListTheme, theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 import { keyText } from "./keybinding-hints.js";
 import { MenuPanel } from "./menu-panel.js";
 
-function display(text: string): string {
+function display(text: string, markdown = false): string {
 	return [...stripAnsi(text)]
 		.filter((char) => {
 			const code = char.charCodeAt(0);
-			return char === "\n" || (code >= 32 && (code < 127 || code > 159));
+			return char === "\n" || (markdown && char === "\t") || (code >= 32 && (code < 127 || code > 159));
 		})
 		.join("");
 }
@@ -162,7 +155,13 @@ export class DeferredQuestionsPanel extends MenuPanel {
 	}
 
 	private addDetails(form: OpenQuestionnaire): void {
-		const why = typeof form.context?.why === "string" ? display(form.context.why).trim().replace(/\s+/g, " ") : "";
+		const context = form.context;
+		const message =
+			typeof context?.message === "string"
+				? new Markdown(display(context.message, true), 1, 0, getMarkdownTheme(), {
+						color: (text) => theme.fg("mdBody", text),
+					})
+				: undefined;
 		const detail = [
 			...(form.completed === 0 ? [] : [`${form.completed} ${form.completed === 1 ? "answer" : "answers"} saved`]),
 			...form.questions.flatMap((question) => [
@@ -177,11 +176,13 @@ export class DeferredQuestionsPanel extends MenuPanel {
 		].join("\n");
 		this.detail = detail;
 		this.addChild({
-			invalidate() {},
+			invalidate: () => message?.invalidate(),
 			render: (width) => {
-				const context = why ? wrapTextWithAnsi(`Why: ${why}`, width) : [];
-				if (context.length > 2) context[1] = truncateToWidth(`${context[1]}…`, width, "…");
-				const lines = [...context.slice(0, 2), ...wrapTextWithAnsi(detail, width)];
+				const notice =
+					context?.messageShortened === true
+						? wrapTextWithAnsi(theme.fg("dim", "Message shortened. See chat for the full text."), width)
+						: [];
+				const lines = [...notice, ...(message?.render(width) ?? []), ...wrapTextWithAnsi(detail, width)];
 				const size = this.detailRows();
 				this.scroll = Math.min(this.scroll, Math.max(0, lines.length - size));
 				return lines.slice(this.scroll, this.scroll + size);

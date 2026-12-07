@@ -4621,7 +4621,7 @@ describe("mesh worker persistence", () => {
 						{
 							context: {
 								askedAt: manager.getEntry(askId)?.timestamp,
-								why: "We need the scope to estimate the work.",
+								message: "Earlier assistant text.\n\nWe need the scope to estimate the work.",
 							},
 						},
 					],

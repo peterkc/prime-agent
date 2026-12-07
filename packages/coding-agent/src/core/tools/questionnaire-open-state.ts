@@ -7,13 +7,19 @@ import {
 } from "./questionnaire.js";
 
 export const QUESTIONNAIRE_OPEN_STATE = "questionnaire_open_state/v1";
+const MAX_CONTEXT_MESSAGE_LENGTH = 16_384;
+
+interface QuestionnaireMessageContext {
+	readonly message: string;
+	readonly messageShortened?: true;
+}
 
 export interface OpenQuestionnaire {
 	readonly openedId: string;
 	readonly formKey: string;
 	readonly questions: readonly Question[];
 	readonly completed: number;
-	readonly context?: { readonly askedAt: string; readonly why?: string };
+	readonly context?: { readonly askedAt: string } & Partial<QuestionnaireMessageContext>;
 }
 
 export interface DeferredQuestionnaires {
@@ -42,17 +48,32 @@ function record(value: unknown): Record<string, unknown> | undefined {
 export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): OpenQuestionnaire[] {
 	const open = new Map<string, OpenQuestionnaire>();
 	const asks = new Map<string, NonNullable<OpenQuestionnaire["context"]>>();
-	let lastAssistantText: string | undefined;
+	let lastAssistantMessage: QuestionnaireMessageContext | undefined;
 	for (const [index, entry] of entries.entries()) {
 		if (entry.type === "message" && entry.message.role === "user") {
-			lastAssistantText = undefined;
+			lastAssistantMessage = undefined;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			let current: QuestionnaireMessageContext | undefined;
 			for (const block of entry.message.content) {
-				if (block.type === "text" && block.text.trim()) {
-					lastAssistantText = block.text.trim().slice(0, 320);
+				if (block.type === "text" && !current?.messageShortened) {
+					const text = block.text.trim();
+					if (!text) continue;
+					const message = current ? `${current.message}\n\n${text}` : text;
+					current =
+						message.length <= MAX_CONTEXT_MESSAGE_LENGTH
+							? { message }
+							: {
+									message: message
+										.slice(0, MAX_CONTEXT_MESSAGE_LENGTH)
+										.replace(/[\uD800-\uDBFF]$/u, "")
+										.trimEnd(),
+									messageShortened: true,
+								};
+					lastAssistantMessage = current;
 				} else if (block.type === "toolCall" && block.name === "questionnaire") {
-					asks.set(block.id, { askedAt: entry.timestamp, why: lastAssistantText });
-					lastAssistantText = undefined;
+					asks.set(block.id, { askedAt: entry.timestamp, ...lastAssistantMessage });
+					current = undefined;
+					lastAssistantMessage = undefined;
 				}
 			}
 		}

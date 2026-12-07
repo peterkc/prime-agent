@@ -270,7 +270,7 @@ const priorityAnswer = { id: "priority", value: "private answer", label: "privat
 
 describe("committed deferred questionnaire inventory", () => {
 	it.each(["next user turn", "second questionnaire"] as const)(
-		"PR #155 does not reuse old Why text for a %s",
+		"PR #155 does not reuse the previous agent message for a %s",
 		async (scenario) => {
 			const { session } = await sessionFor();
 			const manager = session.sessionManager;
@@ -288,6 +288,24 @@ describe("committed deferred questionnaire inventory", () => {
 			]);
 		},
 	);
+
+	it("PR #155 caps questionnaire context across blocks without splitting an emoji", async () => {
+		const { session } = await sessionFor();
+		const prefix = "A".repeat(16_381);
+		session.sessionManager.appendMessage({
+			...assistantMsg(""),
+			content: [
+				{ type: "text", text: prefix },
+				{ type: "text", text: "🙂not sent" },
+				{ type: "toolCall", id: "form", name: "questionnaire", arguments: {} },
+			],
+		});
+		await commitForm(session, deferredDetails);
+		const [form] = session.getDeferredQuestionnaires().forms;
+		expect(form.context?.message?.length).toBe(16_381);
+		expect(form.context?.message === prefix).toBe(true);
+		expect(form.context?.messageShortened).toBe(true);
+	});
 
 	it("records only committed valid results, coalesces identical forms and closes on exact submission", async () => {
 		const { session, execute, ui } = await sessionFor();

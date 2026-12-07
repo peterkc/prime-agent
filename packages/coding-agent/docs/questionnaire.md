@@ -90,8 +90,11 @@ After you defer a form, the **Questions** group below the editor shows the open
 forms on the current branch. Press Down at the end of the draft or Alt+A to
 focus the manage tray. When both groups are visible, use Left and Right to move
 between them. Press Enter on Questions to open a list below the tray. Each row
-shows the form title and when it was asked. Select a form to see why it was
-asked, if that text is still in the session, and read its questions and options.
+shows the form title and when it was asked. Select a form to read the agent’s
+message before the questionnaire, followed by the questions and options.
+The message uses the same Markdown formatting as chat. Use Page Up and Page Down
+to scroll inside the panel. If the panel says **Message shortened**, see chat
+for the full text.
 
 Choose **Reply** to put a `Re: <form title> [<form ID>] — ` reference before any
 existing draft. The ID distinguishes forms with the same title. Nothing is sent

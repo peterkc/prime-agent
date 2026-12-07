@@ -1785,7 +1785,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(mode.ui.hasOverlay()).toBe(false);
 	});
 
-	test("PR #155 Questions shows age in the list and context and options before the actions", async () => {
+	test("PR #155 Questions shows age and scrolls through the agent message before the form", async () => {
 		const panel = new DeferredQuestionsPanel(
 			{
 				listDeferredQuestionnaires: async () => ({
@@ -1796,7 +1796,20 @@ describe("InteractiveMode extension dialog ownership", () => {
 							...questionFixture,
 							context: {
 								askedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
-								why: "So we can estimate the work.",
+								message: [
+									"## Compare options",
+									"",
+									"| Plan | Effort |",
+									"| --- | --- |",
+									"| Small | One day |",
+									"",
+									"```text",
+									"draft",
+									"  |",
+									"  v",
+									"review",
+									"```",
+								].join("\n"),
 							},
 						},
 					],
@@ -1804,7 +1817,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 				resolveDeferredQuestionnaire: vi.fn(),
 			},
 			() => {},
-			() => 24,
+			() => 28,
 			vi.fn(),
 			vi.fn(),
 		);
@@ -1813,18 +1826,30 @@ describe("InteractiveMode extension dialog ownership", () => {
 			const list = panel.render(80).map(stripAnsi).join("\n");
 			expect(list).toMatch(/Scope.*asked 12 min ago/);
 			await panel.refresh("open");
-			const detail = panel.render(80).map(stripAnsi);
-			const ordered = [
-				"Why: So we can estimate the work.",
-				"Choose scope",
-				"Small",
-				"Reply",
-				"Mark answered",
-				"Dismiss",
-			].map((text) => detail.findIndex((line) => line.includes(text)));
+			const render = () => panel.render(80).map(stripAnsi);
+			const firstPage = render();
+			expect(firstPage.some((line) => line.trim() === "Compare options")).toBe(true);
+			expect(firstPage.some((line) => /│ Small +│ One day +│/.test(line))).toBe(true);
+			expect(firstPage.join("\n")).not.toContain("Choose scope");
+			panel.handleInput("\x1b[6~");
+			const detail = render();
+			const diagram = detail.findIndex((line) => line.trimEnd().endsWith("draft"));
+			const indent = detail[diagram]?.indexOf("draft");
+			expect(diagram).toBeGreaterThanOrEqual(0);
+			expect(detail.slice(diagram, diagram + 4).map((line) => line.slice(indent).trimEnd())).toEqual([
+				"draft",
+				"  |",
+				"  v",
+				"review",
+			]);
+			const ordered = ["review", "Choose scope", "Small", "Reply", "Mark answered", "Dismiss"].map((text) =>
+				detail.findIndex((line) => line.includes(text)),
+			);
 			expect(ordered[0]).toBeGreaterThanOrEqual(0);
 			for (let i = 1; i < ordered.length; i++) expect(ordered[i]).toBeGreaterThan(ordered[i - 1]);
 			expect(detail.join("\n")).not.toMatch(/0\/1 completed|answers? saved/i);
+			panel.handleInput("\x1b[5~");
+			expect(render()).toEqual(firstPage);
 		} finally {
 			panel.dispose();
 		}
@@ -1994,7 +2019,17 @@ describe("InteractiveMode extension dialog ownership", () => {
 			options: [{ value: "small", label: "Small", recommended: true, description: "Quick" }],
 			allowOther: false,
 		};
-		const form = { openedId: "open", formKey: "form", completed: 0, questions: [choose] };
+		const form = {
+			openedId: "open",
+			formKey: "form",
+			completed: 0,
+			questions: [choose],
+			context: {
+				askedAt: new Date(0).toISOString(),
+				message: "```text\nA visible prefix",
+				messageShortened: true as const,
+			},
+		};
 		const listDeferredQuestionnaires = vi.fn(async () => ({ sessionId: "session", leafId: "latest", forms: [form] }));
 		const resolveDeferredQuestionnaire = vi.fn(() => committed.promise);
 		const close = vi.fn();
@@ -2007,7 +2042,9 @@ describe("InteractiveMode extension dialog ownership", () => {
 		);
 		try {
 			await panel.refresh("open");
-			expect(panel.render(60).join("\n")).toContain("Small (recommended) — Quick");
+			const review = panel.render(60).map(stripAnsi).join("\n");
+			expect(review).toContain("Message shortened");
+			expect(review).toContain("A visible prefix");
 			panel.handleInput("\x1b");
 			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
 			expect(panel.render(60).join("\n")).not.toContain("Choose scope");
@@ -2031,7 +2068,15 @@ describe("InteractiveMode extension dialog ownership", () => {
 			openedId: label,
 			formKey: label,
 			completed: 0,
-			questions: [{ id: label, label, prompt: `Choose ${label}`, options: [], allowOther: true }],
+			questions: [
+				{
+					id: label,
+					label,
+					prompt: `Choose ${label}`,
+					options: [{ value: "quick", label: "Quick", recommended: true, description: "One day" }],
+					allowOther: true,
+				},
+			],
 		}));
 		const panel = new DeferredQuestionsPanel(
 			{
@@ -2046,7 +2091,10 @@ describe("InteractiveMode extension dialog ownership", () => {
 		try {
 			for (const { openedId } of forms) {
 				await panel.refresh(openedId);
-				const detailLines = panel.render(60).filter((line) => line.includes(": Choose "));
+				const detail = panel.render(60).map(stripAnsi);
+				const detailLines = detail.filter((line) => line.includes(": Choose "));
+				expect(detail.join("\n")).toContain("Quick (recommended) — One day");
+				expect(detail.join("\n")).not.toContain("Message shortened");
 				expect(detailLines).toHaveLength(1);
 				expect(detailLines[0]).toContain(`${openedId}: Choose ${openedId}`);
 			}
