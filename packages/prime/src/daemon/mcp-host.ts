@@ -14,10 +14,14 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 		const entry = servers.find((server) => server.name === name);
 		if (!entry) throw new Error(`MCP server "${name}" is not configured`);
 		if (entry.config.enabled === false) throw new Error(`MCP server "${name}" is disabled`);
-		const config = entry.config;
-		if ("url" in config) refuseReferences(name, "headers", config.headers);
-		else refuseReferences(name, "env", config.env);
-		return entry;
+		const { config } = entry;
+		return {
+			name,
+			config:
+				"url" in config
+					? { ...config, headers: literalConfigValues(name, "headers", config.headers) }
+					: { ...config, env: literalConfigValues(name, "env", config.env) },
+		};
 	}
 
 	return {
@@ -45,9 +49,13 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 			if (typeof staleAccessToken !== "string" || !staleAccessToken) {
 				throw new Error("mcp.refresh requires the access token observed by the caller");
 			}
-			if (isConfigReference(oauth?.clientSecret ?? "")) {
-				throw new Error(`MCP server "${name}" oauth.clientSecret uses a reference; sign in with pi's /mcp`);
-			}
+			const clientSecret =
+				oauth?.clientSecret === undefined
+					? undefined
+					: literalConfigValue(
+							oauth.clientSecret,
+							`MCP server "${name}" oauth.clientSecret uses a reference; sign in with pi's /mcp`,
+						);
 			try {
 				const store = new McpOAuthCredentialStore().forServer(name, url);
 				const token = (await store.load())?.tokens?.access_token;
@@ -57,6 +65,7 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 					store,
 					settings: () => ({
 						...oauth,
+						clientSecret,
 						authServerMetadataUrl: oauth?.authServerMetadataUrl
 							? new URL(oauth.authServerMetadataUrl)
 							: undefined,
@@ -80,14 +89,23 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 	};
 }
 
-function isConfigReference(value: string): boolean {
-	return /^!|\$(?:\$|!|[a-zA-Z_]|\{[a-zA-Z_][a-zA-Z0-9_]*\})/.test(value);
+function literalConfigValue(value: string, referenceError: string): string {
+	if (value.startsWith("!")) throw new Error(referenceError);
+	// Match pi's resolve-config-value.ts grammar. Consume even invalid braced names
+	// as one literal, and do not rescan the result of a dollar escape.
+	return value.replace(
+		/\$(?:([$!])|([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})|\{[^}]*\})/g,
+		(match: string, escaped: string | undefined, reference: string | undefined) => {
+			if (reference !== undefined) throw new Error(referenceError);
+			return escaped ?? match;
+		},
+	);
 }
 
-function refuseReferences(name: string, field: string, values: Record<string, string> | undefined): void {
-	if (Object.values(values ?? {}).some(isConfigReference)) {
-		throw new Error(`MCP server "${name}" ${field} uses a reference; use pi's MCP tools`);
-	}
+function literalConfigValues(name: string, field: string, values: Record<string, string> | undefined) {
+	if (values === undefined) return undefined;
+	const message = `MCP server "${name}" ${field} uses a reference; use pi's MCP tools`;
+	return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, literalConfigValue(value, message)]));
 }
 
 function usesOAuth(config: McpServerConfig): config is Extract<McpServerConfig, { url: string }> {

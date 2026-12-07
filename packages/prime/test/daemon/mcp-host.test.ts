@@ -788,11 +788,30 @@ print(config["env"]["PRICE"], config["env"]["INVALID"])`),
 		).toBe(`$5 \${bad-name}`);
 	});
 
+	it("decodes escaped header and stdio env values exactly once", async () => {
+		const values = { DOLLAR: "$$HOME", BANG: "$!x", BRACED: `\${bad-$HOME}` };
+		f.configureOAuth({ headers: values });
+		expect(
+			await f.cell(`
+config = await host_request("mcp.config", {"server": "oauth"})
+print(*(config["headers"][key] for key in ("DOLLAR", "BANG", "BRACED")))`),
+		).toBe(`$HOME !x \${bad-$HOME}`);
+		f.configureOAuth({ url: undefined, oauth: undefined, command: "not-run", env: values });
+		expect(
+			await f.cell(`
+config = await host_request("mcp.config", {"server": "oauth"})
+print(*(config["env"][key] for key in ("DOLLAR", "BANG", "BRACED")))`),
+		).toBe(`$HOME !x \${bad-$HOME}`);
+	});
+
 	it("refreshes with a literal configured client secret", async () => {
-		const value = "fixture-literal-client-secret";
-		f.stub.requireClientSecret(value);
+		f.stub.requireClientSecret("fixture-$HOME-!x");
 		f.configureOAuth({
-			oauth: { clientId: "fixture", clientSecret: value, authServerMetadataUrl: `${f.stub.origin}/metadata` },
+			oauth: {
+				clientId: "fixture",
+				clientSecret: "fixture-$$HOME-$!x",
+				authServerMetadataUrl: `${f.stub.origin}/metadata`,
+			},
 		});
 		await f.expire();
 		expect(await f.cell(`print(${call})`)).toBe("refreshed");
