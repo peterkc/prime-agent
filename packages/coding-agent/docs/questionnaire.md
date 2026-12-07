@@ -84,6 +84,23 @@ form key.
 A valid form emits `questionnaire:needs_input` once on the shared extension event
 bus. Extensions such as terminal alerts can keep listening for this event.
 
+## Review deferred forms
+
+After you defer a form, the **Questions** group below the editor shows the open
+forms on the current branch. Press Down at the end of the draft or Alt+A to
+focus the manage tray. When both groups are visible, use Left and Right to move
+between them. Press Enter on Questions to list forms, then select one to read
+its prompts and options.
+
+Answer in normal chat. The review panel does not send replies or start a turn.
+Choose **Mark answered** after answering in chat, or **Dismiss** if no answer is
+needed. Escape returns to the list and then to the editor. A normal submission
+of the identical form also removes it. Cancel and chat replies alone do not.
+
+The tray tracks only new deferrals. Identical forms share one open item on a
+branch. Moving to a point before a deferral or its closure restores the state
+at that point. Marking or dismissing a form does not remove saved retry answers.
+
 ## Extension cutover
 
 A loaded extension tool named `questionnaire` still overrides the built-in.

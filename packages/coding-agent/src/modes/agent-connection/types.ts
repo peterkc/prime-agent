@@ -29,6 +29,10 @@ import type {
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import type { QuestionnaireOutcome } from "../../core/tools/questionnaire.js";
+import type {
+	DeferredQuestionnaires,
+	ResolveDeferredQuestionnaire,
+} from "../../core/tools/questionnaire-open-state.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
 import type { SessionSummary } from "../daemon/daemon-session-list.js";
 
@@ -330,6 +334,7 @@ export interface AgentConnectionModelCycleResult {
 }
 
 export interface AgentConnectionState {
+	deferredQuestionnaireCount?: number;
 	activeSessionId?: string;
 	cwd: string;
 	model?: AgentConnectionModel;
@@ -629,6 +634,7 @@ export type AgentConnectionSessionEvent =
 	| { type: "rlm_progress_note"; message: string; timestamp: number }
 	| { type: "recap_update"; recap: string | undefined }
 	| { type: "goal_update"; goal: GoalState }
+	| { type: "deferred_questionnaires_changed"; count: number; branchChanged?: true }
 	| { type: "bash_start"; command: string; excludeFromContext: boolean; transient?: boolean; runId?: string }
 	| { type: "bash_output"; chunk: string }
 	| {
@@ -698,6 +704,8 @@ export interface AgentConnection {
 	getSessionStats(): Promise<SessionStats>;
 	getContextTree(): Promise<ContextTreeNode>;
 	getSessionContext(): Promise<AgentConnectionSessionContext>;
+	listDeferredQuestionnaires(): Promise<DeferredQuestionnaires | undefined>;
+	resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void>;
 	getSessionTree(): Promise<{ tree: AgentConnectionSessionTreeNode[]; leafId: string | null }>;
 	listSavedSessions(
 		scope: AgentConnectionSavedSessionScope,

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentEvent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { getKeybindings, setKeybindings } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
@@ -10,7 +10,8 @@ import { createEventBus } from "../src/core/event-bus.js";
 import type { ExtensionFactory, ExtensionUIContext } from "../src/core/extensions/types.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
-import { SessionManager } from "../src/core/session-manager.js";
+import { acquireSessionLease, bindSessionWriterLease, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
+import { SESSION_ROTATION_THRESHOLD_BYTES, SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import {
 	createQuestionnaireToolDefinition,
@@ -19,10 +20,11 @@ import {
 	type QuestionnaireResult,
 	type questionnaireSchema,
 } from "../src/core/tools/questionnaire.js";
+import { projectOpenQuestionnaires } from "../src/core/tools/questionnaire-open-state.js";
 import { QuestionnaireComponent } from "../src/modes/interactive/components/questionnaire.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
-import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
+import { assistantMsg, createTestExtensionsResult, createTestResourceLoader, userMsg } from "./utilities.js";
 
 const questions = [
 	{
@@ -48,7 +50,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function sessionFor(factory?: ExtensionFactory) {
+async function sessionFor(factory?: ExtensionFactory, persist = false) {
 	const dir = mkdtempSync(join(tmpdir(), "prime-questionnaire-"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 	const authStorage = AuthStorage.inMemory();
@@ -61,7 +63,7 @@ async function sessionFor(factory?: ExtensionFactory) {
 		cwd: dir,
 		agentDir: dir,
 		eventBus,
-		sessionManager: SessionManager.inMemory(dir),
+		sessionManager: persist ? SessionManager.create(dir, join(dir, "sessions")) : SessionManager.inMemory(dir),
 		settingsManager: SettingsManager.inMemory(),
 		modelRegistry: ModelRegistry.create(authStorage, join(dir, "models.json")),
 		resourceLoader: createTestResourceLoader({ extensionsResult }),
@@ -242,5 +244,153 @@ describe("native questionnaire", () => {
 		expect(result.details.answers.map((answer) => answer.value)).toEqual(["large", "now"]);
 		expect(event).toHaveBeenCalledTimes(1);
 		expect(ui.select).toHaveBeenCalledTimes(5);
+	});
+});
+
+function commitMessage(session: AgentSession, message: Extract<AgentEvent, { type: "message_end" }>["message"]) {
+	const host = session as unknown as { _processAgentEvent(event: AgentEvent): Promise<void> };
+	return host._processAgentEvent({ type: "message_end", message });
+}
+
+function commitForm(session: AgentSession, details: unknown, isError = false) {
+	return commitMessage(session, {
+		role: "toolResult",
+		toolName: "questionnaire",
+		toolCallId: "form",
+		content: [],
+		details,
+		isError,
+		timestamp: 1,
+	});
+}
+
+const deferredDetails = { questions, answers: [], cancelled: false, deferred: true };
+const scopeAnswer = { id: "scope", value: "small", label: "Small", wasCustom: false };
+const priorityAnswer = { id: "priority", value: "private answer", label: "private answer", wasCustom: true };
+
+describe("committed deferred questionnaire inventory", () => {
+	it("records only committed valid results, coalesces identical forms and closes on exact submission", async () => {
+		const { session, execute, ui } = await sessionFor();
+		ui.questionnaire.mockResolvedValueOnce({ status: "deferred", answers: {} });
+		const result = await execute();
+		expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+		await commitForm(session, result.details);
+		const [zero] = session.getDeferredQuestionnaires().forms;
+		expect(zero.completed).toBe(0);
+		const other = [{ ...questions[0], prompt: "Different scope" }];
+		await commitForm(session, { ...deferredDetails, questions: other });
+		await commitForm(session, { ...deferredDetails, answers: [priorityAnswer] });
+		const partial = session.getDeferredQuestionnaires().forms;
+		expect(partial.map((form) => form.completed)).toEqual([1, 0]);
+		expect(partial[0].openedId).not.toBe(zero.openedId);
+		expect(JSON.stringify(partial)).not.toContain("private answer");
+		await commitForm(session, { ...deferredDetails, answers: [scopeAnswer], deferred: false });
+		await commitForm(session, { ...deferredDetails, answers: [scopeAnswer, scopeAnswer] });
+		await commitForm(session, { ...deferredDetails, cancelled: true, deferred: false });
+		await commitForm(session, deferredDetails, true);
+		await commitMessage(session, { role: "user", content: "Small, later", timestamp: 1 });
+		expect(session.getDeferredQuestionnaires().forms).toEqual(partial);
+		await commitForm(session, { ...deferredDetails, answers: [scopeAnswer, priorityAnswer], deferred: false });
+		expect(session.getDeferredQuestionnaires().forms).toEqual([partial[1]]);
+	});
+
+	it.each(["answered", "dismissed"] as const)(
+		"records explicit %s only at its pinned session and branch leaf",
+		async (resolution) => {
+			const { session, execute } = await sessionFor((pi) =>
+				pi.registerTool({
+					...createQuestionnaireToolDefinition("."),
+					execute: async () => ({ content: [], details: deferredDetails, terminate: true }),
+				}),
+			);
+			const before = session.sessionManager.appendCustomEntry("fixture");
+			await commitForm(session, (await execute()).details);
+			const {
+				sessionId,
+				leafId,
+				forms: [form],
+			} = session.getDeferredQuestionnaires();
+			const request = { sessionId, leafId, openedId: form.openedId, resolution };
+			await session.navigateTree(before);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			const sibling = session.sessionManager.appendCustomEntry("sibling");
+			await expect(session.resolveDeferredQuestionnaire(request)).rejects.toThrow(/changed/i);
+			expect(session.sessionManager.getLeafId()).toBe(sibling);
+			await session.navigateTree(form.openedId);
+			const messages = session.messages.slice();
+			await session.resolveDeferredQuestionnaire({ ...request, leafId: session.sessionManager.getLeafId() });
+			expect(session.messages).toEqual(messages);
+			expect(session.isStreaming).toBe(false);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			expect(session.sessionManager.getLeafEntry()).toMatchObject({
+				type: "custom",
+				data: { openedId: form.openedId, resolution },
+			});
+			const closed = session.sessionManager.getLeafId()!;
+			await session.navigateTree(form.openedId);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([form]);
+			await session.navigateTree(closed);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+		},
+	);
+
+	it("recovers a new deferral after rotation and reopening, without importing older results", async () => {
+		const { session } = await sessionFor(undefined, true);
+		const manager = session.sessionManager;
+		manager.appendMessage(userMsg("ask"));
+		manager.appendMessage(assistantMsg("form"));
+		const path = manager.getSessionFile()!;
+		const dir = manager.getCwd();
+		const lease = acquireSessionLease(path, dir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+		bindSessionWriterLease(manager, lease);
+		try {
+			const old = { ...deferredDetails, questions: [{ ...questions[0], prompt: "Old question" }] };
+			manager.appendMessage({
+				role: "toolResult",
+				toolName: "questionnaire",
+				toolCallId: "old",
+				content: [],
+				details: old,
+				isError: false,
+				timestamp: 1,
+			});
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			await commitForm(session, deferredDetails);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "pad",
+				toolName: "fixture",
+				content: [{ type: "text", text: "x".repeat(SESSION_ROTATION_THRESHOLD_BYTES) }],
+				isError: false,
+				timestamp: 1,
+			});
+			const keep = manager.appendMessage(userMsg("continue"));
+			manager.appendMessage(assistantMsg("answer"));
+			const compact = manager.appendCompaction("summary", keep, 100);
+			expect(manager.rotateAfterCompaction(compact, dir).status).toBe("rotated");
+		} finally {
+			lease?.release();
+		}
+		const reopened = SessionManager.open(path, join(dir, "sessions"));
+		expect(
+			reopened.getBranch().some((entry) => entry.type === "message" && entry.message.role === "toolResult"),
+		).toBe(false);
+		expect(projectOpenQuestionnaires(reopened.getBranch())).toMatchObject([{ completed: 0, questions }]);
+	});
+
+	it("retains the result but reports a failed inventory write", async () => {
+		const { session, ui } = await sessionFor();
+		const flush = vi.spyOn(session.sessionManager, "flushNow").mockImplementationOnce(() => {
+			throw new Error("disk full");
+		});
+		try {
+			await commitForm(session, deferredDetails);
+			const leaf = session.sessionManager.getLeafEntry();
+			expect(leaf).toMatchObject({ type: "message", message: { role: "toolResult", details: deferredDetails } });
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("could not be saved"), "warning");
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+		} finally {
+			flush.mockRestore();
+		}
 	});
 });

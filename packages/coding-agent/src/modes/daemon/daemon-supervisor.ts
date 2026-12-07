@@ -126,6 +126,7 @@ import {
 	DAEMON_PROTOCOL_INFO,
 	DAEMON_SCHEMA_ID,
 	DAEMON_SCHEMA_REVISION,
+	DAEMON_SESSION_EVENT_COMPATIBILITY,
 	DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 	type DaemonAttachResult,
 	type DaemonClientCapability,
@@ -4570,6 +4571,9 @@ export class DaemonSupervisor {
 			uiClients.length > 0 &&
 			uiClients.every((client) => client.capabilities.has("questionnaire_ui")) &&
 			worker.client.supportsServerCapability("questionnaire_ui");
+		const deferredQuestionnaires = worker.client.supportsServerCapability("deferred_questionnaires")
+			? (["deferred_questionnaires"] as const)
+			: [];
 		const response = await worker.client.requestWorker({
 			type: "worker_subscribe",
 			activeSessionId,
@@ -4582,8 +4586,16 @@ export class DaemonSupervisor {
 						"slim_attach",
 						"chunked_snapshot",
 						"runtime_reload_events",
+						...deferredQuestionnaires,
 					]
-				: ["attach_snapshot", "event_sequence", "slim_attach", "chunked_snapshot", "runtime_reload_events"],
+				: [
+						"attach_snapshot",
+						"event_sequence",
+						"slim_attach",
+						"chunked_snapshot",
+						"runtime_reload_events",
+						...deferredQuestionnaires,
+					],
 			supportsExtensionUi,
 		});
 		if (!response.success) {
@@ -6300,7 +6312,11 @@ export class DaemonSupervisor {
 			await worker.recovery;
 		}
 		const client = this.requireAvailableWorkerClient(worker, command.type === "kill");
-		const response = await client.request(withoutCommandId(command), timeoutMs);
+		const response = await client.request(
+			withoutCommandId(command),
+			timeoutMs,
+			command.type === "resolve_deferred_questionnaire" ? { recoverable: false } : undefined,
+		);
 		if (command.type === "get_state" && response.success && isSessionSummary(response.data)) {
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}
@@ -7265,12 +7281,18 @@ export class DaemonSupervisor {
 			activeSessionId,
 			outboundType === "session_replaced" ||
 				outboundType === "session_closed" ||
+				sessionEventType === "deferred_questionnaires_changed" ||
 				isFinalizedTranscriptEvent(sessionEventType),
 		);
 		for (const client of this.clients) {
 			if (!client.attachedActiveSessionIds.has(activeSessionId)) {
 				continue;
 			}
+			if (
+				sessionEventType === "deferred_questionnaires_changed" &&
+				!client.capabilities.has(DAEMON_SESSION_EVENT_COMPATIBILITY[sessionEventType].capability)
+			)
+				continue;
 			if (outboundType === "session_runtime_reloaded") {
 				if (
 					!client.capabilities.has("runtime_reload_events") ||

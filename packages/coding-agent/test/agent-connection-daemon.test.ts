@@ -39,6 +39,7 @@ import type { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-clien
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../src/modes/rpc/jsonl.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 class FakeDaemonClient {
 	readonly requests: DaemonCommand[] = [];
@@ -4439,6 +4440,76 @@ describe("DaemonAgentConnection deferred session events", () => {
 			expect(delivered).toEqual([{ type: "session_event", event: { type: "session_info_changed", name: "2" } }]);
 		} finally {
 			await connection.dispose();
+		}
+	});
+
+	it.each([false, true])(
+		"uses the negotiated Questions tray without replaying closes (supported=%s)",
+		async (supported) => {
+			const client = new FakeDaemonClient();
+			if (supported) client.serverCapabilities.add("deferred_questionnaires");
+			const originalRequest = client.request.bind(client);
+			const inventory = { sessionId: "session-1", leafId: "leaf", forms: [] };
+			const requests = vi.spyOn(client, "request").mockImplementation(async (command, timeout, options) => {
+				if (command.type === "list_deferred_questionnaires") return success(command.id, command.type, inventory);
+				if (command.type === "resolve_deferred_questionnaire") return success(command.id, command.type);
+				return originalRequest(command, timeout, options);
+			});
+			const connection = new DaemonAgentConnection(asDaemonClient(client), "active-1", { directTransport: false });
+			try {
+				await connection.attach();
+				const attach = client.requests[0];
+				if (attach.type !== "attach") throw new Error("Expected attach");
+				expect(attach.capabilities?.includes("deferred_questionnaires")).toBe(supported);
+				const close = { sessionId: "session-1", leafId: "leaf", openedId: "open", resolution: "answered" } as const;
+				if (supported) {
+					expect(await connection.listDeferredQuestionnaires()).toEqual(inventory);
+					await connection.resolveDeferredQuestionnaire(close);
+					expect(requests).toHaveBeenCalledWith(
+						{ type: "resolve_deferred_questionnaire", activeSessionId: "active-1", request: close },
+						undefined,
+						{ recoverable: false },
+					);
+				} else {
+					expect(await connection.listDeferredQuestionnaires()).toBeUndefined();
+					await expect(connection.resolveDeferredQuestionnaire(close)).rejects.toThrow(/unavailable/i);
+					expect(requests.mock.calls.map(([command]) => command.type)).toEqual(["attach"]);
+				}
+			} finally {
+				await connection.dispose();
+			}
+		},
+	);
+
+	it("delivers the same-count branch change to another window and rejects its old read", async () => {
+		const clients = [new FakeDaemonClient(), new FakeDaemonClient()];
+		const windows = clients.map((client) => {
+			client.serverCapabilities.add("deferred_questionnaires");
+			return new DaemonAgentConnection(asDaemonClient(client), "active-1", { directTransport: false });
+		});
+		const reply = createDeferred<DaemonResponse>();
+		const other = clients[1];
+		const originalRequest = other.request.bind(other);
+		vi.spyOn(other, "request").mockImplementation((command, timeout, options) =>
+			command.type === "list_deferred_questionnaires" ? reply.promise : originalRequest(command, timeout, options),
+		);
+		try {
+			await Promise.all(windows.map((window) => window.attach()));
+			const updates: AgentConnectionEvent[] = [];
+			windows[1].subscribe((event) => {
+				updates.push(event);
+			});
+			const pending = windows[1].listDeferredQuestionnaires();
+			const changed = { type: "deferred_questionnaires_changed", count: 1, branchChanged: true } as const;
+			for (const client of clients)
+				client.emitMessage({ type: "session_event", activeSessionId: "active-1", event: changed });
+			reply.resolve(
+				success(undefined, "list_deferred_questionnaires", { sessionId: "session-1", leafId: "old", forms: [] }),
+			);
+			await expect(pending).rejects.toThrow(/changed/i);
+			expect(updates).toEqual([{ type: "session_event", event: changed }]);
+		} finally {
+			await Promise.all(windows.map((window) => window.dispose()));
 		}
 	});
 

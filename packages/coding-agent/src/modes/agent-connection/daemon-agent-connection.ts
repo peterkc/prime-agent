@@ -24,6 +24,10 @@ import type { RefinementResult } from "../../core/refinement/index.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { SessionAlreadyActiveError } from "../../core/session-lease.js";
 import type { SessionStats } from "../../core/session-stats.js";
+import type {
+	DeferredQuestionnaires,
+	ResolveDeferredQuestionnaire,
+} from "../../core/tools/questionnaire-open-state.js";
 import { AgentsViewRosterStore, STALE_ROSTER_DAEMON_MESSAGE } from "../agents-view/roster-store.js";
 import {
 	DaemonCapabilityUnavailableError,
@@ -319,6 +323,7 @@ export class DaemonAgentConnection implements AgentConnection {
 	private deferredSessionEventsOverflowed = false;
 	private deferredSessionEventFlush: Promise<void> | undefined;
 	private sessionRevision = 0;
+	private deferredQuestionnaireRevision = 0;
 	private attachedSessionId: string | undefined;
 	private attachedSessionFile: string | undefined;
 	private attachedCwd: string | undefined;
@@ -374,6 +379,7 @@ export class DaemonAgentConnection implements AgentConnection {
 	}
 
 	private handleTransportClose(error: Error): void {
+		this.deferredQuestionnaireRevision++;
 		const directSessionSurvives =
 			this.client instanceof DaemonRoutedClient &&
 			this.client.hasDirectTransport &&
@@ -515,6 +521,9 @@ export class DaemonAgentConnection implements AgentConnection {
 					"runtime_reload_events",
 					...(this.options.ownedSession ? (["client_owned_sessions"] as const) : []),
 					...(this.options.tracksHeartbeats ? (["heartbeat_catalog"] as const) : []),
+					...(this.client.supportsServerCapability("deferred_questionnaires")
+						? (["deferred_questionnaires"] as const)
+						: []),
 				],
 				env: this.options.sendClientEnv ? collectDaemonClientEnv() : undefined,
 				launchEnv: this.options.ownedSession ? collectDaemonLaunchEnv() : undefined,
@@ -931,6 +940,38 @@ export class DaemonAgentConnection implements AgentConnection {
 			activeSessionId: this.activeSessionId,
 		});
 		return data.context;
+	}
+
+	async listDeferredQuestionnaires(): Promise<DeferredQuestionnaires | undefined> {
+		if (!this.client.supportsServerCapability("deferred_questionnaires")) return undefined;
+		const sessionRevision = this.sessionRevision;
+		const revision = this.deferredQuestionnaireRevision;
+		const inventory = await this.requestData<DeferredQuestionnaires>(
+			{
+				type: "list_deferred_questionnaires",
+				activeSessionId: this.activeSessionId,
+			},
+			undefined,
+			{ recoverable: false },
+		);
+		if (
+			this.disposed ||
+			sessionRevision !== this.sessionRevision ||
+			revision !== this.deferredQuestionnaireRevision
+		) {
+			throw new Error("The session or open forms changed. Review the current forms again.");
+		}
+		return inventory;
+	}
+
+	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
+		if (!this.client.supportsServerCapability("deferred_questionnaires"))
+			throw new Error("The Questions tray is unavailable on this daemon.");
+		await this.requestData(
+			{ type: "resolve_deferred_questionnaire", activeSessionId: this.activeSessionId, request },
+			undefined,
+			{ recoverable: false },
+		);
 	}
 
 	async getSessionTree(): Promise<{ tree: AgentConnectionSessionTreeNode[]; leafId: string | null }> {
@@ -1722,6 +1763,9 @@ export class DaemonAgentConnection implements AgentConnection {
 					"runtime_reload_events",
 					...(this.options.ownedSession ? (["client_owned_sessions"] as const) : []),
 					...(this.options.tracksHeartbeats ? (["heartbeat_catalog"] as const) : []),
+					...(this.client.supportsServerCapability("deferred_questionnaires")
+						? (["deferred_questionnaires"] as const)
+						: []),
 				],
 				env: this.options.sendClientEnv ? collectDaemonClientEnv() : undefined,
 				launchEnv: this.options.ownedSession ? collectDaemonLaunchEnv() : undefined,
@@ -2182,6 +2226,10 @@ export class DaemonAgentConnection implements AgentConnection {
 		this.observeDaemonEventSequence(message);
 
 		if (message.type === "session_event") {
+			if (message.event.type === "deferred_questionnaires_changed") {
+				if (!this.client.supportsServerCapability("deferred_questionnaires")) return;
+				this.deferredQuestionnaireRevision++;
+			}
 			if (this.deferSessionEvents) {
 				if (this.deferredSessionEventsOverflowed) return;
 				if (this.deferredSessionEvents.length >= MAX_DEFERRED_SESSION_EVENTS) {
@@ -2854,6 +2902,7 @@ export class DaemonAgentConnection implements AgentConnection {
 	}
 
 	private applySessionSnapshot(snapshot: DaemonSessionSnapshot, replay?: DaemonReplayInfo): void {
+		this.deferredQuestionnaireRevision++;
 		this.dropDeferredSessionEventsThrough(snapshot.lastEventSequence, snapshot.lastEventCursor);
 		if (snapshot.lastEventCursor) {
 			this.observeEventCursor(snapshot.lastEventCursor);
@@ -3176,6 +3225,7 @@ function invalidatesCachedSnapshot(commandType: DaemonCommandBody["type"]): bool
 		case "heartbeats_list":
 		case "get_session_context":
 		case "get_session_tree":
+		case "list_deferred_questionnaires":
 		case "get_context_tree":
 		case "get_user_messages_for_forking":
 		case "get_last_assistant_text":

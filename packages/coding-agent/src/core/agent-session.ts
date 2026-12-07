@@ -387,6 +387,14 @@ import {
 	type UnavailablePythonSkills,
 } from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
+import {
+	type DeferredQuestionnaires,
+	parseCommittedQuestionnaire,
+	projectOpenQuestionnaires,
+	QUESTIONNAIRE_OPEN_STATE,
+	type ResolveDeferredQuestionnaire,
+	resolvedQuestionnaire,
+} from "./tools/questionnaire-open-state.js";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.js";
 import {
 	addAssistantUsage,
@@ -498,6 +506,7 @@ export type AgentSessionEvent =
 	| { type: "rlm_progress_note"; message: string; timestamp: number }
 	| { type: "recap_update"; recap: string | undefined }
 	| { type: "goal_update"; goal: GoalState }
+	| { type: "deferred_questionnaires_changed"; count: number; branchChanged?: true }
 	| {
 			type: "bash_start";
 			command: string;
@@ -2291,6 +2300,66 @@ export class AgentSession {
 		if (serialized === this._lastSessionActionSnapshot) return;
 		this._lastSessionActionSnapshot = serialized;
 		this._emit({ type: "session_action_update", actions });
+	}
+
+	getDeferredQuestionnaires(): DeferredQuestionnaires {
+		return {
+			sessionId: this.sessionId,
+			leafId: this.sessionManager.getLeafId(),
+			forms: projectOpenQuestionnaires(this.sessionManager.getBranch()),
+		};
+	}
+
+	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
+		const fence = await this._acquireSessionActionCommitFence();
+		try {
+			const { sessionId, leafId, forms } = this.getDeferredQuestionnaires();
+			const form = forms.find(({ openedId }) => openedId === request.openedId);
+			if (
+				this._disposed ||
+				this._disposing ||
+				request.sessionId !== sessionId ||
+				request.leafId !== leafId ||
+				!form
+			) {
+				throw new Error("The session branch or deferred form changed. Review the current forms again.");
+			}
+			this.sessionManager.appendCustomEntryWithRollback(
+				QUESTIONNAIRE_OPEN_STATE,
+				resolvedQuestionnaire(form, request.resolution),
+			);
+			this._publishDeferredQuestionnairesChanged();
+		} finally {
+			fence.release();
+		}
+	}
+
+	private _recordCommittedQuestionnaire(details: unknown): void {
+		const result = parseCommittedQuestionnaire(details);
+		if (!result) return;
+		const matching =
+			result.status === "submitted"
+				? this.getDeferredQuestionnaires().forms.find(({ formKey }) => formKey === result.formKey)
+				: undefined;
+		const entry = result.status === "opened" ? result : matching && resolvedQuestionnaire(matching, "answered");
+		if (!entry) return;
+		try {
+			this.sessionManager.appendCustomEntryWithRollback(QUESTIONNAIRE_OPEN_STATE, entry);
+		} catch {
+			this._extensionRunner
+				.createContext()
+				.ui.notify("Questionnaire finished, but its Questions tray change could not be saved.", "warning");
+			return;
+		}
+		this._publishDeferredQuestionnairesChanged();
+	}
+
+	private _publishDeferredQuestionnairesChanged(branchChanged?: true): void {
+		this._emit({
+			type: "deferred_questionnaires_changed",
+			count: this.getDeferredQuestionnaires().forms.length,
+			branchChanged,
+		});
 	}
 
 	private _restoreLateIpythonSentAgentMessages(): void {
@@ -4948,6 +5017,13 @@ export class AgentSession {
 			) {
 				const entryId = this.sessionManager.appendMessage(event.message);
 				if (event.message.role === "assistant") this._rlmAssistantEntryIds.set(event.message, entryId);
+				if (
+					event.message.role === "toolResult" &&
+					event.message.toolName === "questionnaire" &&
+					!event.message.isError
+				) {
+					this._recordCommittedQuestionnaire(event.message.details);
+				}
 			}
 
 			if (event.message.role === "assistant") {
@@ -15626,6 +15702,7 @@ export class AgentSession {
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
+			this._publishDeferredQuestionnairesChanged(true);
 
 			return { editorText, cancelled: false, summaryEntry };
 		} finally {

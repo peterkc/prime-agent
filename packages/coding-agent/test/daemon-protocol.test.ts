@@ -45,7 +45,7 @@ import { createRpcExtensionUiBridge } from "../src/modes/rpc/rpc-extension-ui-co
 import type { RpcExtensionUIRequest } from "../src/modes/rpc/rpc-types.js";
 
 describe("daemon protocol helpers", () => {
-	it("accepts schema-33/35 client list envelopes on the schema-39 supervisor", async () => {
+	it("accepts schema-33/35 client list envelopes on the current supervisor", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-legacy-wire-"));
 		vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR", join(root, "owners"));
 		const supervisor = new DaemonSupervisor(join(root, "daemon.sock"), {
@@ -313,9 +313,32 @@ describe("daemon protocol helpers", () => {
 		}
 	});
 
+	it("gates deferred questionnaires independently of live questionnaire dialogs", () => {
+		const change: DaemonOutbound = {
+			type: "session_event",
+			activeSessionId: "session",
+			event: { type: "deferred_questionnaires_changed", count: 2 },
+		};
+		const client = {
+			supportsExtensionUi: true,
+			capabilities: new Set(["extension_ui", "questionnaire_ui"]),
+		} as DaemonSocketClient;
+		expect(shouldSendDaemonOutboundToClient(client, change)).toBe(false);
+		client.capabilities.add("deferred_questionnaires");
+		expect(shouldSendDaemonOutboundToClient(client, change)).toBe(true);
+		for (const type of ["list_deferred_questionnaires", "resolve_deferred_questionnaire"] as const) {
+			expect(DAEMON_COMMAND_COMPATIBILITY[type]).toEqual({
+				minProtocol: 7,
+				minSchemaRevision: 40,
+				capability: "deferred_questionnaires",
+			});
+			expect(isSessionPlaneDaemonCommand(type)).toBe(true);
+		}
+	});
+
 	it("TM-18 declares runtime reload events without gating the existing reload command", () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(39);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-39-mesh-follow-up");
+		expect(DAEMON_SCHEMA_REVISION).toBe(40);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-40-deferred-questionnaires");
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.daemon_hello).toEqual({ minProtocol: 7 });
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.session_runtime_reloaded).toEqual({
 			minProtocol: 7,

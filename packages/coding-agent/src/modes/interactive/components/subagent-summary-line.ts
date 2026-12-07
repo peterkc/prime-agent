@@ -62,13 +62,58 @@ export function countRosterSubagentStatuses(
 	return counts;
 }
 
-/** One-line entry into the current session's scoped agents view. */
+interface ManageChip {
+	readonly full: string;
+	readonly compact: string;
+	readonly role?: "success" | "warning" | "dim";
+}
+
+export interface ManageGroup {
+	readonly id: string;
+	readonly label: string;
+	readonly chips: readonly ManageChip[];
+	readonly action: { kind: "ready" | "unavailable"; open: () => void } | { kind: "displayOnly" };
+}
+
+export function subagentsManageGroup(counts: SubagentSummaryCounts, open?: () => void): ManageGroup {
+	return {
+		id: "subagents",
+		label: "Subagents",
+		chips: [
+			{ full: `● ${counts.running} running`, compact: `● ${counts.running}`, role: "success" },
+			{ full: `◐ ${counts.idle} idle`, compact: `◐ ${counts.idle}`, role: "warning" },
+			{ full: `○ ${counts.inactive} inactive`, compact: `○ ${counts.inactive}`, role: "dim" },
+		],
+		action: open ? { kind: "ready", open } : { kind: "displayOnly" },
+	};
+}
+
+function actionable(group: ManageGroup): boolean {
+	return group.action.kind !== "displayOnly";
+}
+
+function chipText(chip: ManageChip, compact: boolean): string {
+	const text = compact ? chip.compact : chip.full;
+	return chip.role ? theme.fg(chip.role, text) : text;
+}
+
+function selected(text: string): string {
+	// Truncation may inject ANSI resets; keep the background past them.
+	return text
+		.split("\x1b[0m")
+		.map((segment) => theme.bg("selectedBg", segment))
+		.join("\x1b[0m");
+}
+
+/** The prompt's shared manage tray and information row. */
 export class SubagentSummaryLine implements Component, Focusable {
 	focused = false;
-	private counts: SubagentSummaryCounts = { total: 0, running: 0, idle: 0, inactive: 0 };
-	private openable = false;
+	private groups: readonly ManageGroup[] = [];
+	private selectedId: string | undefined;
+	private get legacy(): boolean {
+		return this.groups.length === 1 && this.groups[0]?.id === "subagents";
+	}
 
-	onOpen?: () => void;
 	onCancel?: () => void;
 	onChatAction?: (data: string) => void;
 
@@ -79,76 +124,142 @@ export class SubagentSummaryLine implements Component, Focusable {
 		private readonly getPickerOpen: () => boolean = () => false,
 	) {}
 
-	setSubagentCounts(counts: SubagentSummaryCounts): void {
-		this.counts = counts;
+	setGroups(groups: readonly ManageGroup[]): void {
+		const index = this.groups.findIndex((group) => group.id === this.selectedId);
+		this.groups = groups;
+		if (groups.some((group) => group.id === this.selectedId && actionable(group))) return;
+		const next = Math.max(0, index);
+		this.selectedId = (groups.slice(next).find(actionable) ?? groups.slice(0, next).reverse().find(actionable))?.id;
 	}
 
-	setOpenable(openable: boolean): void {
-		this.openable = openable;
+	selectFirst(): void {
+		this.selectedId = this.groups.find(actionable)?.id;
 	}
 
-	isSelectable(): boolean {
-		return !this.getPickerOpen() && this.counts.total > 0 && this.openable;
+	isSelectable(width = Infinity): boolean {
+		return (
+			!this.getPickerOpen() && !this.getOverrideLabel() && (this.legacy || width > 2) && this.groups.some(actionable)
+		);
 	}
 
 	handleInput(data: string): void {
-		const keybindings = getKeybindings();
-		if (keybindings.matches(data, "tui.select.confirm") || keybindings.matches(data, "app.agents.open")) {
-			if (this.isSelectable()) this.onOpen?.();
+		const keys = getKeybindings();
+		if (!this.isSelectable()) {
+			this.onCancel?.();
+			return;
+		}
+		if (keys.matches(data, "tui.select.confirm") || (this.legacy && keys.matches(data, "app.agents.open"))) {
+			const action = this.groups.find((group) => group.id === this.selectedId)?.action;
+			if (action?.kind !== "displayOnly") action?.open();
 			return;
 		}
 		if (
-			keybindings.matches(data, "tui.select.up") ||
-			keybindings.matches(data, "tui.select.cancel") ||
-			keybindings.matches(data, "app.agents.back")
+			keys.matches(data, "tui.select.up") ||
+			keys.matches(data, "tui.select.cancel") ||
+			(this.legacy && keys.matches(data, "app.agents.back"))
 		) {
 			this.onCancel?.();
 			return;
+		}
+		if (!this.legacy) {
+			const left = keys.matches(data, "tui.editor.cursorLeft");
+			const right = keys.matches(data, "tui.editor.cursorRight");
+			if (left || right) {
+				const groups = this.groups.filter(actionable);
+				const index = groups.findIndex((group) => group.id === this.selectedId);
+				this.selectedId = groups[index + (left ? -1 : 1)]?.id ?? this.selectedId;
+				return;
+			}
+			if (
+				keys.matches(data, "tui.editor.cursorDown") ||
+				keys.matches(data, "tui.select.down") ||
+				keys.matches(data, "app.subagents.focus")
+			)
+				return;
 		}
 		this.onChatAction?.(data);
 	}
 
 	render(width: number): string[] {
+		if (this.focused && !this.isSelectable(width)) this.onCancel?.();
 		if (this.getPickerOpen()) return [];
 		const lines = this.renderInfoLine(width);
-		if (this.counts.total === 0) return lines;
-		if (width < 2) return lines;
-		const safeWidth = width;
-		const inner = safeWidth - 2;
-		const label = theme.fg("accent", "subagents");
+		const group = this.groups[0];
+		if (!group || width < (this.legacy ? 2 : 3)) return lines;
+		const inner = width - 2;
+		const label = theme.fg("accent", this.groups.length === 1 ? group.label.toLowerCase() : "manage");
 		const top = truncateToWidth(
 			`${theme.fg("border", "╭─ ")}${label}${theme.fg("border", ` ${"─".repeat(Math.max(0, inner - 3 - visibleWidth(label)))}╮`)}`,
-			safeWidth,
+			width,
 			"…",
 		);
-		const counts =
-			theme.fg("success", `● ${this.counts.running} running`) +
-			"   " +
-			theme.fg("warning", `◐ ${this.counts.idle} idle`) +
-			"   " +
-			theme.fg("dim", `○ ${this.counts.inactive} inactive`);
-		const openHint = this.openable
-			? this.focused
-				? `${keyText("tui.select.confirm")}/${keyText("app.agents.open")} open`
-				: `${keyText("tui.editor.cursorDown", { primaryOnly: true })} select`
-			: "";
-		const gap = Math.max(1, inner - 2 - visibleWidth(counts) - visibleWidth(openHint));
-		const body = truncateToWidth(` ${counts}${" ".repeat(gap)}${theme.fg("dim", openHint)} `, inner, "…");
-		const pad = " ".repeat(Math.max(0, inner - visibleWidth(body)));
-		// Truncation may inject full ANSI resets; wrap each segment so the
-		// selection background survives past them (custom-editor precedent).
-		const content = this.focused
-			? `${body}${pad}`
-					.split("\x1b[0m")
-					.map((segment) => theme.bg("selectedBg", segment))
-					.join("\x1b[0m")
-			: `${body}${pad}`;
+		const confirm = keyText("tui.select.confirm");
+		const down = keyText("tui.editor.cursorDown", { primaryOnly: true });
+		const hint = !this.groups.some(actionable)
+			? ""
+			: this.focused
+				? this.legacy
+					? `${confirm}/${keyText("app.agents.open")} open`
+					: `${confirm} open`
+				: `${down} select`;
+		let content: string;
+		if (this.legacy) {
+			const counts = group.chips.map((chip) => chipText(chip, false)).join("   ");
+			const gap = Math.max(1, inner - 2 - visibleWidth(counts) - visibleWidth(hint));
+			const body = truncateToWidth(` ${counts}${" ".repeat(gap)}${theme.fg("dim", hint)} `, inner, "…");
+			content = body + " ".repeat(Math.max(0, inner - visibleWidth(body)));
+			if (this.focused) content = selected(content);
+		} else {
+			content = this.renderGroups(inner, hint, this.focused ? confirm : down);
+			content += " ".repeat(Math.max(0, inner - visibleWidth(content)));
+		}
 		lines.push(
 			top,
 			`${theme.fg("border", "│")}${content}${theme.fg("border", "│")}`,
 			theme.fg("border", `╰${"─".repeat(inner)}╯`),
 		);
 		return lines;
+	}
+
+	private renderGroups(width: number, hint: string, shortHint: string): string {
+		const groups = this.groups;
+		const multi = groups.length > 1;
+		const active =
+			(this.focused ? groups.find((group) => group.id === this.selectedId) : groups.find(actionable)) ?? groups[0];
+		const chips = (group: ManageGroup, compact: boolean) =>
+			group.action.kind === "unavailable"
+				? "unavailable"
+				: group.chips.map((chip) => chipText(chip, compact)).join(" ");
+		const mark = (group: ManageGroup, text: string) => (this.focused && group === active ? selected(text) : text);
+		const body = (compact: boolean, inactiveChips = true) =>
+			groups
+				.map((group) => {
+					const status = inactiveChips || group === active ? chips(group, compact) : "";
+					const title = multi || !status ? group.label : "";
+					return mark(group, [title, status].filter(Boolean).join(": "));
+				})
+				.join(theme.fg("border", " │ "));
+		const navigation =
+			multi && this.focused
+				? `${keyText("tui.editor.cursorLeft")}/${keyText("tui.editor.cursorRight")} group   `
+				: "";
+		const full = body(false);
+		for (const [row, help, padding] of [
+			[full, hint ? navigation + hint : "", " "],
+			[full, hint ? shortHint : "", ""],
+			[full, "", ""],
+			[body(true), "", ""],
+			[body(true, false), "", ""],
+		] as const) {
+			const line = `${padding}${row}${help ? `  ${theme.fg("dim", help)}` : ""}${padding}`;
+			if (visibleWidth(line) <= width) return line;
+		}
+		if (!multi) return mark(active, truncateToWidth(chips(active, true), width, "…"));
+		const position = ` ${groups.indexOf(active) + 1}/${groups.length}`;
+		const status = `: ${chips(active, true)}`;
+		const labelWidth = width - visibleWidth(status + position);
+		if (labelWidth > 0) return mark(active, truncateToWidth(active.label, labelWidth, "…") + status) + position;
+		return mark(active, truncateToWidth(`${active.label}${status}`, width, "…"));
 	}
 
 	private renderInfoLine(width: number): string[] {

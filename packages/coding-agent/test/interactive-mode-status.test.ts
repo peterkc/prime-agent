@@ -25,10 +25,13 @@ import type {
 	AgentConnectionSnapshot,
 	AgentConnectionState,
 } from "../src/modes/agent-connection/types.js";
+import { CustomEditor } from "../src/modes/interactive/components/custom-editor.js";
+import { DeferredQuestionsPanel } from "../src/modes/interactive/components/deferred-questions.js";
+import { SubagentSummaryLine } from "../src/modes/interactive/components/subagent-summary-line.js";
 import type { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { QueueSelection } from "../src/modes/interactive/queue-selection.js";
-import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { getEditorTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 function renderAll(container: Container, width = 120): string {
@@ -873,6 +876,7 @@ function createFakeConnectionSession(commandName: string): AgentSessionRuntime["
 		autoCompactionEnabled: true,
 		sessionActions: { queuedCount: 0, steering: [], followUps: [] },
 		getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+		getDeferredQuestionnaires: () => ({ forms: [] }),
 		goalState: emptyGoalState(),
 		scopedModels: [],
 		subscribe: () => () => {},
@@ -1625,6 +1629,95 @@ describe("InteractiveMode extension dialog ownership", () => {
 	beforeAll(() => initTheme("dark"));
 	afterEach(() => {
 		for (const context of contexts.splice(0)) context.ui.stop();
+	});
+
+	test("focuses the manage tray from a draft and restores the editor after a narrow resize", () => {
+		const context = createDialogContext();
+		const keys = new KeybindingsManager();
+		const editor = new CustomEditor(context.ui, getEditorTheme(), keys);
+		editor.setText("keep this draft");
+		context.editorContainer.clear();
+		context.editorContainer.addChild(editor);
+		context.ui.setFocus(editor);
+		const mode = Object.assign(context, {
+			editor,
+			defaultEditor: editor,
+			keybindings: keys,
+			options: { returnToAgentsView: true },
+			connectionState: createConnectionState({ deferredQuestionnaireCount: 1 }),
+			subagentSnapshots: new Map([
+				["child", { id: "child", label: "child", status: "running", sessionDir: "/tmp/child" }],
+			]),
+			getTrayOverrideLabel: () => undefined,
+			openDeferredQuestions: vi.fn(),
+			openScopedAgentsView: vi.fn(),
+		}) as unknown as {
+			setupKeyHandlers(): void;
+			updateSubagentSummaryLine(): void;
+			isInlinePickerOpen(): boolean;
+			focusEditor(): void;
+			openDeferredQuestions: () => void;
+			openScopedAgentsView: () => void;
+			subagentSummaryLine: SubagentSummaryLine;
+		};
+		const tray = new SubagentSummaryLine(undefined, undefined, undefined, () => mode.isInlinePickerOpen());
+		tray.onCancel = () => mode.focusEditor();
+		mode.subagentSummaryLine = tray;
+		mode.setupKeyHandlers();
+		mode.updateSubagentSummaryLine();
+		editor.handleInput("\x1b[B");
+		expect(tray.focused).toBe(true);
+		tray.handleInput("\r");
+		expect(mode.openScopedAgentsView).toHaveBeenCalledOnce();
+		mode.focusEditor();
+		editor.handleInput("\x1ba");
+		expect(tray.focused).toBe(true);
+		tray.handleInput("\x1b[C");
+		tray.handleInput("\r");
+		expect(mode.openDeferredQuestions).toHaveBeenCalledOnce();
+		tray.render(2);
+		expect(editor.focused).toBe(true);
+		expect(editor.getText()).toBe("keep this draft");
+	});
+
+	test("Questions review reads the form without sending anything until an explicit close action", async () => {
+		const committed = createDeferred<void>();
+		const choose = {
+			id: "scope",
+			label: "Scope",
+			prompt: "Choose scope",
+			options: [{ value: "small", label: "Small", recommended: true, description: "Quick" }],
+			allowOther: false,
+		};
+		const form = { openedId: "open", formKey: "form", completed: 0, questions: [choose] };
+		const listDeferredQuestionnaires = vi.fn(async () => ({ sessionId: "session", leafId: "latest", forms: [form] }));
+		const resolveDeferredQuestionnaire = vi.fn(() => committed.promise);
+		const close = vi.fn();
+		const panel = new DeferredQuestionsPanel(
+			{ listDeferredQuestionnaires, resolveDeferredQuestionnaire },
+			() => {},
+			() => 24,
+			close,
+		);
+		try {
+			await panel.refresh("open");
+			expect(panel.render(60).join("\n")).toContain("Small (recommended) — Quick");
+			panel.handleInput("\r");
+			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
+			expect(panel.render(60).join("\n")).toContain("0/1 completed");
+			await panel.refresh("open");
+			panel.handleInput("\x1b[B");
+			panel.handleInput("\r");
+			expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
+				sessionId: "session",
+				leafId: "latest",
+				openedId: "open",
+				resolution: "answered",
+			});
+		} finally {
+			panel.dispose();
+			committed.resolve();
+		}
 	});
 
 	test("pi 80d4d3c86 resets every extension overlay, including hidden ones, without closing internal overlays", async () => {

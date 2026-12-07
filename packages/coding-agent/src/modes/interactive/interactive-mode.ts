@@ -249,6 +249,7 @@ import { CountdownTimer } from "./components/countdown-timer.js";
 import { CustomEditor } from "./components/custom-editor.js";
 import { CustomMessageComponent } from "./components/custom-message.js";
 import { DaxnutsComponent } from "./components/daxnuts.js";
+import { DeferredQuestionsPanel } from "./components/deferred-questions.js";
 import { DynamicBorder } from "./components/dynamic-border.js";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.js";
 import { type FileChangeSummary, formatTotalChangeSummary, mergeTurnFileChanges } from "./components/edit-summary.js";
@@ -299,7 +300,9 @@ import { SlashCommandResultMessageComponent } from "./components/slash-command-r
 import {
 	countRosterSubagentStatuses,
 	countSubtreeSubagentStatuses,
+	type ManageGroup,
 	SubagentSummaryLine,
+	subagentsManageGroup,
 } from "./components/subagent-summary-line.js";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.js";
 import {
@@ -1380,6 +1383,8 @@ export class InteractiveMode {
 
 	// One summary line below the editor, backed by the existing child-status stream.
 	private subagentSummaryLine: SubagentSummaryLine;
+	private deferredQuestionsPanel?: DeferredQuestionsPanel;
+	private deferredQuestionsDisconnected = false;
 	private subagentSnapshots = new Map<string, AgentConnectionRlmChildAgentSnapshot>();
 	private rlmNodeId: string | undefined;
 	private rosterBar: { summaries(): SessionSummary[]; dispose(): Promise<void> } | undefined;
@@ -1609,8 +1614,6 @@ export class InteractiveMode {
 			() => this.getTrayOverrideLabel(),
 			() => this.isInlinePickerOpen(),
 		);
-		this.subagentSummaryLine.setOpenable(this.options.returnToAgentsView === true);
-		this.subagentSummaryLine.onOpen = () => void this.openScopedAgentsView();
 		this.subagentSummaryLine.onCancel = () => this.focusEditor();
 		this.subagentSummaryLine.onChatAction = (data) => this.handleSubagentSummaryChatAction(data);
 		this.footerDataProvider = new FooterDataProvider(this.uiServices.getInitialCwd());
@@ -1874,7 +1877,7 @@ export class InteractiveMode {
 						rawKeyHint("/effort", "to set thinking level"),
 						hint("app.model.select", "to select model"),
 						hint("app.tools.expand", "to cycle conversation detail"),
-						hint("app.subagents.focus", "to inspect subagents"),
+						hint("app.subagents.focus", "to focus the manage tray"),
 						hint("app.editor.external", "for external editor"),
 						hint("app.prompt.stash", "to stash prompt"),
 						rawKeyHint("/", "for commands"),
@@ -3252,7 +3255,9 @@ export class InteractiveMode {
 
 	private applyConnectionStateSnapshot(state: AgentConnectionState): void {
 		this.bindPromptStashSession(state.sessionId);
+		const previousCount = this.connectionState?.deferredQuestionnaireCount;
 		this.connectionState = state;
+		if (previousCount !== state.deferredQuestionnaireCount) this.updateSubagentSummaryLine();
 		this.scheduleHeartbeatManagerRefresh();
 		// Don't touch contextUsageTokenBaseline: a mid-stream snapshot reflects only completed
 		// turns (the in-flight message isn't persisted yet), so the in-flight delta must keep
@@ -3615,6 +3620,7 @@ export class InteractiveMode {
 	}
 
 	private async renderResyncedSession(snapshot: AgentConnectionSnapshot): Promise<void> {
+		this.deferredQuestionsPanel?.close();
 		const bashFinished = this.isBashRunning() && !snapshot.state.isBashRunning;
 		this.applyConnectionStateSnapshot(snapshot.state);
 		this.syncRunStatus(snapshot.state, this.getSessionContextFromConnectionSnapshot(snapshot).messages);
@@ -4163,6 +4169,7 @@ export class InteractiveMode {
 	}
 
 	private resetExtensionUI(): void {
+		this.deferredQuestionsPanel?.close();
 		// Close inline auth panels before the configuration menu so a restored
 		// menu is still torn down by the closeConfigurationMenu call below.
 		// Innermost panels close first, ending at the pre-login content.
@@ -4917,7 +4924,7 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.model.cycleForward", () => this.handleModelCycle("forward"));
 		this.defaultEditor.onAction("app.model.cycleBackward", () => this.handleModelCycle("backward"));
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
-		this.defaultEditor.onAction("app.subagents.focus", () => this.focusSubagentSummary());
+		this.defaultEditor.onAction("app.subagents.focus", () => this.focusManageTray());
 		this.defaultEditor.onAction("app.heartbeats.open", () => {
 			this.showHeartbeatManager();
 		});
@@ -4939,7 +4946,7 @@ export class InteractiveMode {
 			void this.requestAgentsView();
 		});
 		this.defaultEditor.onAgentsBack = () => this.handleAgentsBack();
-		this.defaultEditor.onMoveBelowPrompt = () => this.focusSubagentSummary();
+		this.defaultEditor.onMoveBelowPrompt = () => this.focusManageTray();
 
 		this.defaultEditor.onChange = (text: string) => {
 			if (text.length > 0 && !this.isApplyingQueueSelectionText) {
@@ -6063,6 +6070,8 @@ export class InteractiveMode {
 				} else if (event.type === "extension_ui_request") {
 					await this.handleConnectionExtensionUiRequest(event.request);
 				} else if (event.type === "connection_status") {
+					this.deferredQuestionsDisconnected = event.status === "reconnecting";
+					if (this.connectionState?.deferredQuestionnaireCount) this.updateSubagentSummaryLine();
 					if (event.status === "connected") {
 						const banner = formatDaemonReconnectBanner(event.daemonVersion, VERSION);
 						this.showStatus(banner.message, banner.tone);
@@ -6769,6 +6778,13 @@ export class InteractiveMode {
 				break;
 			}
 
+			case "deferred_questionnaires_changed":
+				this.patchConnectionState({ deferredQuestionnaireCount: event.count });
+				if (event.branchChanged) this.deferredQuestionsPanel?.close();
+				else void this.deferredQuestionsPanel?.refresh();
+				this.updateSubagentSummaryLine();
+				this.ui.requestRender();
+				break;
 			case "rlm_child_update":
 				this.updateSubagentSummary(event.child);
 				break;
@@ -6992,16 +7008,41 @@ export class InteractiveMode {
 		// snapshots carry the bar. A public parent with zero roster children shows zero.
 		const sessionOnRoster =
 			rosterSummaries?.some((row) => row.sessionId === this.connectionState?.sessionId) === true;
-		this.subagentSummaryLine.setSubagentCounts(
+		const counts =
 			rosterSummaries && sessionOnRoster
 				? countRosterSubagentStatuses(rosterSummaries, {
 						activeSessionId: this.connectionState?.activeSessionId,
 						sessionId: this.connectionState?.sessionId,
 						sessionFile: this.connectionState?.sessionFile,
 					})
-				: countSubtreeSubagentStatuses(this.subagentSnapshots.values(), this.rlmNodeId),
-		);
-		if (!this.subagentSummaryLine.isSelectable() && this.subagentSummaryLine.focused) this.focusEditor();
+				: countSubtreeSubagentStatuses(this.subagentSnapshots.values(), this.rlmNodeId);
+		const groups: ManageGroup[] = [];
+		if (counts.total)
+			groups.push(
+				subagentsManageGroup(
+					counts,
+					this.options.returnToAgentsView ? () => void this.openScopedAgentsView() : undefined,
+				),
+			);
+		const open = this.connectionState?.deferredQuestionnaireCount;
+		if (typeof open === "number" && Number.isSafeInteger(open) && open > 0)
+			groups.push({
+				id: "questions",
+				label: "Questions",
+				chips: [{ full: `${open} open`, compact: String(open) }],
+				action: this.deferredQuestionsDisconnected
+					? {
+							kind: "unavailable",
+							open: () => {
+								this.focusEditor();
+								this.showWarning("Questions are unavailable while the daemon reconnects.");
+							},
+						}
+					: { kind: "ready", open: () => void this.openDeferredQuestions() },
+			});
+		this.subagentSummaryLine.setGroups(groups);
+		if (this.subagentSummaryLine.focused && !this.subagentSummaryLine.isSelectable(this.ui.terminal.columns))
+			this.focusEditor();
 	}
 
 	private removeSubagentSnapshot(id: string): void {
@@ -7027,12 +7068,38 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private focusSubagentSummary(): boolean {
-		if (this.isInlinePickerOpen() || !this.subagentSummaryLine.isSelectable() || this.getTrayOverrideLabel())
-			return false;
+	private focusManageTray(): boolean {
+		if (!this.subagentSummaryLine.isSelectable(this.ui.terminal.columns)) return false;
+		this.subagentSummaryLine.selectFirst();
 		this.ui.setFocus(this.subagentSummaryLine);
 		this.ui.requestRender();
 		return true;
+	}
+
+	private async openDeferredQuestions(): Promise<void> {
+		this.focusEditor();
+		try {
+			await this.showExtensionCustom<void>(
+				(tui, _theme, _keys, done) => {
+					const close = () => {
+						this.deferredQuestionsPanel = undefined;
+						done();
+					};
+					const panel = new DeferredQuestionsPanel(
+						this.agentConnection,
+						() => tui.requestRender(),
+						() => tui.terminal.rows,
+						close,
+					);
+					this.deferredQuestionsPanel = panel;
+					return panel;
+				},
+				{ overlay: true, overlayOptions: { width: "85%" } },
+			);
+		} catch (error) {
+			this.deferredQuestionsPanel = undefined;
+			this.showError(`Could not open Questions: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	private async openScopedAgentsView(): Promise<void> {
@@ -12817,7 +12884,7 @@ ${shortcutsKey ? `\`${shortcutsKey}\` quick shortcuts · ` : ""}\`/hotkeys\` ful
 ${interrupt ? `| \`${interrupt}\` | Interrupt current operation |\n` : ""}${shortcutsKey ? `| \`${shortcutsKey}\` | Show quick shortcuts |\n` : ""}| \`${exit}\` | Exit (when editor is empty) |
 | \`${selectModel}\` | Open model selector |
 | \`${expandTools}\` | Cycle overview → thinking + diffs → all output |
-| \`${focusSubagents}\` | Focus the subagent summary / open the scoped agents view |
+| \`${focusSubagents}\` | Focus the manage tray |
 | \`${manageHeartbeats}\` | Manage heartbeats |
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${promptStash}\` | Stash or restore draft prompt |

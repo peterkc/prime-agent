@@ -92,7 +92,7 @@ export const KEYBINDINGS = {
 	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Cycle conversation detail", defaultKeyScope: "editor" },
 	"app.subagents.focus": {
 		defaultKeys: "alt+a",
-		description: "Open child agents",
+		description: "Focus manage tray",
 	},
 	"app.heartbeats.open": {
 		defaultKeys: "ctrl+r",
