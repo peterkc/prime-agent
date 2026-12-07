@@ -406,13 +406,16 @@ describe("supervisor process", () => {
 	});
 
 	describe("a second start with a live owner", () => {
+		let start: PromiseSettledResult<string>;
 		beforeEach(async () => {
-			await expect(f.cli("start")).rejects.toMatchObject({
-				code: 1,
-				stderr: "ELOCKED: Error: Supervisor already running\n",
-			});
+			// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
+			[start] = await Promise.allSettled([f.run("daemon", "start")]);
 		});
 		it("propagates a startup refusal from supervisor IPC to the CLI", async () => {
+			expect(start).toMatchObject({
+				status: "rejected",
+				reason: { code: 1, stderr: "ELOCKED: Error: Supervisor already running\n" },
+			});
 			expect(await request({ type: "list" })).toEqual({ pid: original.child.pid, sessions: [] });
 		});
 	});
@@ -481,13 +484,13 @@ describe("supervisor process", () => {
 
 describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) => {
 	let dir: string;
-	let pid: number;
+	let start: PromiseSettledResult<string>;
 	beforeEach(async () => {
 		dir = join(f.dir, "alternate");
 		const args =
 			order === "before" ? ["--agent-dir", dir, "daemon", "start"] : ["daemon", "start", "--agent-dir", dir];
-		// A CLI start includes a second cold process and waits for its ready message.
-		({ pid } = JSON.parse(await f.run(...args)));
+		// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
+		[start] = await Promise.allSettled([f.run(...args)]);
 	});
 	afterEach(async () => {
 		vi.stubEnv(ENV_AGENT_DIR, dir);
@@ -499,9 +502,11 @@ describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) 
 	});
 
 	it(`uses --agent-dir ${order} the daemon command`, async () => {
+		if (start.status === "rejected") throw start.reason;
+		const { pid } = JSON.parse(start.value);
 		expect(existsSync(f.path)).toBe(false);
+		expect(statSync(join(dir, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
 		vi.stubEnv(ENV_AGENT_DIR, dir);
-		expect(statSync(socketPath()).isSocket()).toBe(true);
 		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
 	});
 });
