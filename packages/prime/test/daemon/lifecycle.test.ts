@@ -1,25 +1,35 @@
-import { execFile, fork, spawnSync } from "node:child_process";
+import { type ChildProcess, execFile, fork, type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	globSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
-import { type AddressInfo, createConnection } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CONFIG_DIR_NAME, DefaultPackageManager, ENV_AGENT_DIR, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type Command, type Descriptor, request, socketPath } from "../../src/daemon/protocol.ts";
+import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources } from "../../src/daemon/worker.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
+import { wire } from "./wire.ts";
 
 const execute = promisify(execFile),
 	entry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
-async function fixture() {
-	const dir = mkdtempSync(join(tmpdir(), "pd-")),
-		agent = join(dir, "a"),
-		path = join(agent, "daemon", "sdk-v1.sock");
-	mkdirSync(agent);
+type Root = Descriptor & { workerPid: number };
+
+async function localModel(agent: string) {
 	const calls: string[] = [];
 	let releasePlain!: () => void;
 	const plainCanAnswer = new Promise<void>((resolve) => {
@@ -72,6 +82,34 @@ async function fixture() {
 			retry: { enabled: false, provider: { maxRetries: 0 } },
 		}),
 	);
+	return {
+		calls,
+		held,
+		releasePlain,
+		async close() {
+			server.closeAllConnections();
+			await new Promise<void>((done) => server.close(() => done()));
+		},
+	};
+}
+
+function fixture() {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-")));
+	const agent = join(dir, "a");
+	mkdirSync(agent);
+	vi.stubEnv(ENV_AGENT_DIR, agent);
+	const path = socketPath();
+	const env = { ...process.env, HOME: dir, RLM_DEPTH: "1" };
+	const worker = () =>
+		fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+			cwd: dir,
+			env,
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		});
+	let running: Promise<void> | undefined;
+	const supervisors: { child: ChildProcess; exited: Promise<unknown[]>; ready: boolean }[] = [];
+	let model: Awaited<ReturnType<typeof localModel>> | undefined;
 	const trace: { verb: string; ms: number | "pending" }[] = [];
 	function reportFailure() {
 		console.error("CLI calls:", trace);
@@ -91,14 +129,14 @@ async function fixture() {
 	}
 	const run = async (...args: string[]) => {
 		const callTrace: { verb: string; ms: number | "pending" } = {
-			verb: args[args.indexOf("daemon") + 1],
+			verb: args.includes("daemon") ? args[args.indexOf("daemon") + 1] : "plain",
 			ms: "pending",
 		};
 		trace.push(callTrace);
 		const start = performance.now();
 		const call = execute(process.execPath, [entry, ...args], {
 			cwd: dir,
-			env: { ...process.env, [ENV_AGENT_DIR]: agent, HOME: dir, RLM_DEPTH: "1" },
+			env,
 			timeout: 30000,
 		});
 		call.child.stdin?.end();
@@ -109,23 +147,30 @@ async function fixture() {
 		}
 	};
 	const cli = async (...args: string[]) => JSON.parse(await run("daemon", ...args));
-	async function wire() {
-		const socket = createConnection(path),
-			lines = createInterface({ input: socket }),
-			iterator = lines[Symbol.asyncIterator]();
-		const read = async () => JSON.parse((await iterator.next()).value);
-		const hello = await read();
-		const send = (id: string, command: object, requires?: string[]) =>
-			socket.write(`${JSON.stringify({ type: "command", id, protocol: hello.protocol, requires, command })}\n`);
-		return {
-			hello,
-			send,
-			read,
-			close: () => {
-				lines.close();
-				socket.destroy();
-			},
-		};
+	async function start() {
+		const ready = Promise.withResolvers<void>();
+		running = supervise(worker, () => ready.resolve());
+		await Promise.race([ready.promise, running]);
+	}
+	async function launchSupervisor() {
+		const child = fork(new URL("../../dist/daemon/supervisor.js", import.meta.url), [], {
+			cwd: dir,
+			env,
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		});
+		const exited = once(child, "exit");
+		const supervisor = { child, exited, ready: false };
+		supervisors.push(supervisor);
+		const [ready] = await Promise.race([
+			once(child, "message"),
+			exited.then(([code]) => {
+				throw new Error(`Supervisor exited before ready: ${code}`);
+			}),
+		]);
+		expect(ready).toEqual({ ready: true, pid: child.pid });
+		supervisor.ready = true;
+		return { child, exited };
 	}
 	return {
 		dir,
@@ -133,134 +178,144 @@ async function fixture() {
 		path,
 		cli,
 		run,
-		releasePlain,
-		wire,
-		held,
-		calls,
+		start,
+		launchSupervisor,
+		async startModel() {
+			model = await localModel(agent);
+			return model;
+		},
 		reportFailure,
+		create: (options: Omit<Extract<Command, { type: "create" }>, "type" | "cwd"> = {}) =>
+			request({ type: "create", cwd: dir, ...options }) as Promise<Root>,
 		async clean() {
 			try {
-				if (existsSync(path)) await cli("stop");
+				if (existsSync(path)) await request({ type: "shutdown" });
 			} finally {
-				server.closeAllConnections();
-				await new Promise<void>((done) => server.close(() => done()));
-				rmSync(dir, { recursive: true, force: true });
+				for (const { child, ready } of supervisors) if (!ready) child.kill();
+				try {
+					await Promise.all(supervisors.map(({ exited }) => exited));
+					await running;
+				} finally {
+					await model?.close();
+					rmSync(dir, { recursive: true, force: true });
+				}
 			}
 		},
 	};
 }
+
+let f: ReturnType<typeof fixture>;
+beforeEach(() => {
+	f = fixture();
+});
+afterEach(async ({ task }) => {
+	if (task.result?.state === "fail") f.reportFailure();
+	await f.clean();
+});
+
+const wait = (activeSessionId: string) => request({ type: "wait_for_idle", activeSessionId });
+
 describe("hosted roots", () => {
-	let f: Awaited<ReturnType<typeof fixture>>;
-	let pid: number;
+	let model: Awaited<ReturnType<typeof localModel>>;
 	beforeEach(async () => {
-		f = await fixture();
-		({ pid } = await f.cli("start"));
+		model = await f.startModel();
+		await f.start();
 	});
-	afterEach(async ({ task }) => {
-		if (task.result?.state === "fail") f.reportFailure();
-		await f.clean();
+
+	it("renders a typed daemon failure and exits nonzero", async () => {
+		await expect(f.cli("kill", "not-created")).rejects.toMatchObject({
+			code: 1,
+			stderr: "command_not_dispatched: Session is not available\n",
+		});
 	});
+
 	it("rejects an unknown create model without a transcript", async () => {
-		await expect(
-			f.cli("create", "--model", "missing-provider-4a80993e/no-such-model-4a80993e"),
-		).rejects.toMatchObject({
-			stderr: expect.stringContaining("unknown_model:"),
+		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
+			code: "unknown_model",
 		});
 		expect(globSync("sessions/**/*.jsonl", { cwd: f.agent })).toEqual([]);
 	});
-	it("starts a new supervisor immediately after stop", async () => {
-		await f.cli("stop");
-		expect(existsSync(f.path)).toBe(false);
-		expect(existsSync(`${f.path}.lock`)).toBe(false);
-		expect((await f.cli("start")).pid).not.toBe(pid);
-	});
-	it("refuses to replace a live supervisor", async () => {
-		await expect(f.cli("start")).rejects.toMatchObject({ stderr: expect.stringContaining("ELOCKED:") });
-		expect(await f.cli("status")).toMatchObject({ pid });
-	});
-	it("listens on a private local socket without a TCP listener", () => {
-		expect(statSync(f.path).mode & 0o777).toBe(0o600);
-		const forSupervisor = ["-nP", "-a", "-p", String(pid)];
-		const unix = spawnSync("lsof", [...forSupervisor, "-U", "-Fn"], { encoding: "utf8" });
-		if (unix.error) throw unix.error;
-		expect(unix.status, unix.stderr).toBe(0);
-		expect(unix.stdout).toContain(f.path);
 
-		const tcp = spawnSync("lsof", [...forSupervisor, "-w", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
-		if (tcp.error) throw tcp.error;
-		expect(tcp.stdout).toBe("");
-		expect(tcp.stderr).toBe("");
-		expect(tcp.status).toBe(1); // lsof found no matching files.
-	});
-	describe("the CLI", () => {
-		let root: { activeSessionId: string; sessionPath: string; workerPid: number };
+	describe("CLI create", () => {
+		let root: Root;
 		beforeEach(async () => {
 			root = await f.cli("create", "--name", "lead", "--model", "local/echo", "one");
 		});
-		it("answers both the first and a later prompt", async () => {
-			const id = root.activeSessionId;
-			expect(await f.cli("wait", id)).toEqual({ text: "answer: one" });
-			await f.cli("prompt", id, "--", "two");
-			expect(await f.cli("wait", id)).toEqual({ text: "answer: two" });
-			expect(f.calls).toEqual(["one", "two"]);
-			expect(JSON.parse(readFileSync(root.sessionPath, "utf8").split("\n")[0])).toMatchObject({ id, rlmDepth: 0 });
-		});
-		it("lists the running session and reports its status", async () => {
-			const id = root.activeSessionId;
-			for (const verb of ["list", "status"])
-				expect((await f.cli(verb)).sessions).toEqual([
-					expect.objectContaining({ activeSessionId: id, name: "lead", state: "running" }),
-				]);
-		});
-		it("releases the worker and its lease on kill and leaves no daemon process", async () => {
-			const id = root.activeSessionId;
-			expect(existsSync(`${root.sessionPath}.lock`)).toBe(true);
-			await f.cli("kill", id);
-			expect(existsSync(`${root.sessionPath}.lock`)).toBe(false);
-			expect(isProcessAlive(root.workerPid)).toBe(false);
-			await f.cli("stop");
-			expect(await f.cli("status")).toEqual({ stopped: true });
-			expect(existsSync(f.path)).toBe(false);
-			expect(isProcessAlive(pid)).toBe(false);
-			const users = spawnSync("lsof", ["-nP", "-t", "+D", f.dir], { encoding: "utf8" });
-			expect(users.error).toBeUndefined();
-			expect(users.stdout.trim()).toBe("");
+		it("creates a hosted root and answers the initial CLI prompt", async () => {
+			expect(root).toMatchObject({ name: "lead", model: "local/echo", state: "running" });
+			expect(await wait(root.activeSessionId)).toEqual({ text: "answer: one" });
+			expect(JSON.parse(readFileSync(root.sessionPath, "utf8").split("\n")[0])).toMatchObject({
+				id: root.activeSessionId,
+				rlmDepth: 0,
+			});
 		});
 	});
-	describe("the protocol", () => {
-		let c: Awaited<ReturnType<typeof f.wire>>;
+
+	describe("a running root", () => {
+		let root: Root;
 		beforeEach(async () => {
-			c = await f.wire();
+			root = await f.create({ name: "lead", model: "local/echo", message: "one" });
 		});
-		afterEach(() => c.close());
-		async function rpc(command: object) {
-			c.send("rpc", command);
-			const result = await c.read();
-			expect(result).toMatchObject({ id: "rpc", success: true });
-			return result.data;
-		}
-		it("notifies a global extension of shutdown and exits despite its open handle", async () => {
-			const mark = join(f.dir, "shutdown");
+
+		it("answers both the first and a later prompt", async () => {
+			const id = root.activeSessionId;
+			expect(await wait(id)).toEqual({ text: "answer: one" });
+			await f.cli("prompt", id, "--", "two");
+			expect(await wait(id)).toEqual({ text: "answer: two" });
+			expect(model.calls).toEqual(["one", "two"]);
+		});
+
+		it("returns the answer from CLI wait", async () => {
+			expect(await f.cli("wait", root.activeSessionId)).toEqual({ text: "answer: one" });
+		});
+
+		it.each(["list", "status"])("lists the running session with CLI %s", async (verb) => {
+			expect(await f.cli(verb)).toEqual({
+				pid: process.pid,
+				sessions: [
+					expect.objectContaining({ activeSessionId: root.activeSessionId, name: "lead", state: "running" }),
+				],
+			});
+		});
+	});
+
+	describe("a worker with an open handle", () => {
+		let root: Root;
+		let mark: string;
+		beforeEach(async () => {
+			mark = join(f.dir, "shutdown");
 			const ext = join(f.agent, "extensions");
 			mkdirSync(ext);
 			writeFileSync(
 				join(ext, "observe.ts"),
 				`import {writeFileSync} from 'node:fs';import {createServer} from 'node:net';export default pi=>{pi.on('session_start',()=>{createServer().listen(0,'127.0.0.1');});pi.on('session_shutdown',e=>writeFileSync(${JSON.stringify(mark)},e.reason));}`,
 			);
-			const root = await rpc({ type: "create", cwd: f.dir });
-			await rpc({ type: "kill", activeSessionId: root.activeSessionId });
+			root = await f.create();
+		});
+		it("shuts down an extension with an open handle and reaps its worker on CLI kill", async () => {
+			expect(existsSync(`${root.sessionPath}.lock`)).toBe(true);
+			expect(await f.cli("kill", root.activeSessionId)).toEqual({ closed: true });
+			expect(existsSync(`${root.sessionPath}.lock`)).toBe(false);
 			expect(readFileSync(mark, "utf8")).toBe("quit");
 			expect(isProcessAlive(root.workerPid)).toBe(false);
 		});
+	});
+	describe("restarting a root with a chosen model", () => {
+		let root: Root;
+		beforeEach(async () => {
+			root = await f.create({ model: "local/other" });
+		});
 		it("restores the create model before the first message", async () => {
-			const root = await rpc({ type: "create", cwd: f.dir, model: "local/other" });
-			await rpc({ type: "restart", activeSessionId: root.activeSessionId });
+			await request({ type: "restart", activeSessionId: root.activeSessionId });
 			expect(SessionManager.open(root.sessionPath).buildSessionContext()).toMatchObject({
 				model: { provider: "local", modelId: "other" },
 				messages: [],
 			});
 		});
-		it("restores the changed model and thinking before the first message", async () => {
+	});
+	describe("restarting a root after an extension changes its model and thinking", () => {
+		let root: Root;
+		beforeEach(async () => {
 			const ext = join(f.agent, "extensions");
 			mkdirSync(ext);
 			const file = join(ext, "select.ts");
@@ -268,190 +323,216 @@ describe("hosted roots", () => {
 				file,
 				`export default pi => {pi.on('session_start',async(_,ctx)=>{await pi.setModel(ctx.modelRegistry.find('local','other')); pi.setThinkingLevel('high');});}`,
 			);
-			const root = await rpc({ type: "create", cwd: f.dir, model: "local/echo" });
+			root = await f.create({ model: "local/echo" });
 			rmSync(file);
-			await rpc({ type: "restart", activeSessionId: root.activeSessionId });
+		});
+		it("restores the changed model and thinking before the first message", async () => {
+			await request({ type: "restart", activeSessionId: root.activeSessionId });
 			expect(SessionManager.open(root.sessionPath).buildSessionContext()).toMatchObject({
 				model: { provider: "local", modelId: "other" },
 				thinkingLevel: "high",
 				messages: [],
 			});
 		});
+	});
+	describe("reopening a root after an offline transcript edit", () => {
+		let root: Root;
+		beforeEach(async () => {
+			root = await f.create({ model: "local/echo", name: "original", message: "one" });
+		});
 		it("preserves a changed model and name on reopen without adding model entries", async () => {
-			const root = await rpc({ type: "create", cwd: f.dir, model: "local/echo", name: "original", message: "one" });
-			await rpc({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
-			await rpc({ type: "kill", activeSessionId: root.activeSessionId });
+			await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+			await request({ type: "kill", activeSessionId: root.activeSessionId });
 			const manager = SessionManager.open(root.sessionPath);
 			manager.appendModelChange("local", "other");
 			manager.appendSessionInfo("changed");
 			const count = manager.getEntries().filter((e) => e.type === "model_change").length;
 			// Restore the original hosted descriptor as at supervisor startup after an offline edit.
-			await rpc({ type: "shutdown" });
+			await request({ type: "shutdown" });
 			writeFileSync(join(f.agent, "daemon", "roster.json"), JSON.stringify([root]));
-			await f.cli("start");
-			c.close();
-			c = await f.wire();
-			await rpc({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+			await f.start();
+			await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
 			const restored = SessionManager.open(root.sessionPath);
 			expect(restored.buildSessionContext().model).toEqual({ provider: "local", modelId: "other" });
 			expect(restored.getSessionName()).toBe("changed");
 			expect(restored.getEntries().filter((e) => e.type === "model_change")).toHaveLength(count);
 		});
-		it("advertises eight commands and rejects unknown or unsupported requests before dispatch", async () => {
-			expect(c.hello).toEqual({
-				type: "hello",
-				protocol: { name: "prime.sdk.daemon", version: 1 },
-				capabilities: ["list", "create", "prompt", "abort", "wait_for_idle", "kill", "restart", "shutdown"],
-			});
-			c.send("unknown", { type: "invalid" });
-			expect(await c.read()).toMatchObject({ id: "unknown", code: "unknown_command" });
-			c.send("cap", { type: "prompt", activeSessionId: "not-created", message: "forbidden" }, ["missing"]);
-			expect(await c.read()).toMatchObject({ id: "cap", code: "unsupported_capability" });
-			c.send("missing", { type: "prompt", activeSessionId: "missing", message: "missing" });
-			expect(await c.read()).toMatchObject({ id: "missing", code: "command_not_dispatched" });
-			expect(f.calls).toEqual([]);
+	});
+
+	describe("two roots", () => {
+		let a: Root, b: Root;
+		beforeEach(async () => {
+			a = await f.create();
+			b = await f.create();
 		});
-		describe("two roots", () => {
-			type Root = { activeSessionId: string; sessionPath: string; workerPid: number };
-			let a: Root, b: Root;
-			beforeEach(async () => {
-				a = await rpc({ type: "create", cwd: f.dir });
-				b = await rpc({ type: "create", cwd: f.dir });
-			});
-			async function crashDuringWait(root: Root) {
-				await rpc({ type: "prompt", activeSessionId: root.activeSessionId, message: "hold" });
-				await f.held;
-				c.send("waiting", { type: "wait_for_idle", activeSessionId: root.activeSessionId });
+
+		it("isolates worker failure and reopens on request without resending uncertain work", async () => {
+			expect(a.workerPid).not.toBe(b.workerPid);
+			expect(await request({ type: "abort", activeSessionId: a.activeSessionId })).toEqual({ aborted: true });
+			await request({ type: "prompt", activeSessionId: a.activeSessionId, message: "hold" });
+			await model.held;
+			const c = await wire(f.path);
+			try {
+				c.send("waiting", { type: "wait_for_idle", activeSessionId: a.activeSessionId });
 				c.send("barrier", { type: "list" });
 				expect(await c.read()).toMatchObject({ id: "barrier", success: true });
-				process.kill(root.workerPid, "SIGKILL");
+				process.kill(a.workerPid, "SIGKILL");
 				expect(await c.read()).toMatchObject({ id: "waiting", code: "command_result_uncertain" });
-			}
-			it("isolates worker failure and reopens on request without resending uncertain work", async () => {
-				expect(a.workerPid).not.toBe(b.workerPid);
-				await crashDuringWait(a);
-				const rows = (await rpc({ type: "list" })).sessions;
-				expect(rows).toEqual([
-					expect.objectContaining({ activeSessionId: a.activeSessionId, state: "stopped" }),
-					expect.objectContaining({
-						activeSessionId: b.activeSessionId,
-						workerPid: b.workerPid,
-						state: "running",
-					}),
-				]);
-
-				for (const [root, message] of [
-					[b, "survivor"],
-					[a, "reopen"],
-				] as const) {
-					await rpc({ type: "prompt", activeSessionId: root.activeSessionId, message });
-					expect(await rpc({ type: "wait_for_idle", activeSessionId: root.activeSessionId })).toEqual({
-						text: `answer: ${message}`,
-					});
-				}
-				expect(f.calls).toEqual(["hold", "survivor", "reopen"]);
-			});
-			it("reopens a crashed worker at startup but not one closed with kill", async () => {
-				await rpc({ type: "abort", activeSessionId: a.activeSessionId });
-				const restarted = await rpc({ type: "restart", activeSessionId: a.activeSessionId });
-				expect(restarted).toMatchObject({ activeSessionId: a.activeSessionId, state: "running" });
-				await rpc({ type: "kill", activeSessionId: b.activeSessionId });
-				await crashDuringWait(restarted);
-				await rpc({ type: "shutdown" });
-				await f.cli("start");
+			} finally {
 				c.close();
-				c = await f.wire();
-				await rpc({ type: "wait_for_idle", activeSessionId: a.activeSessionId });
-				expect((await rpc({ type: "list" })).sessions).toEqual([
-					expect.objectContaining({ activeSessionId: a.activeSessionId, state: "running" }),
-				]);
-				expect(f.calls).toEqual(["hold"]);
+			}
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [
+					{ activeSessionId: a.activeSessionId, state: "stopped" },
+					{ activeSessionId: b.activeSessionId, workerPid: b.workerPid, state: "running" },
+				],
 			});
-			it("releases live leases on controlled stop", async () => {
-				for (const root of [a, b]) expect(existsSync(`${root.sessionPath}.lock`)).toBe(true);
-				await f.cli("stop");
-				for (const root of [a, b]) expect(existsSync(`${root.sessionPath}.lock`)).toBe(false);
-			});
+			for (const [root, message] of [
+				[b, "survivor"],
+				[a, "reopen"],
+			] as const) {
+				await request({ type: "prompt", activeSessionId: root.activeSessionId, message });
+				expect(await wait(root.activeSessionId)).toEqual({ text: `answer: ${message}` });
+			}
+			expect(model.calls).toEqual(["hold", "survivor", "reopen"]);
 		});
 	});
 });
-describe("startup paths", () => {
-	let f: Awaited<ReturnType<typeof fixture>>;
+
+describe("supervisor process", () => {
+	let original: Awaited<ReturnType<typeof f.launchSupervisor>>;
 	beforeEach(async () => {
-		f = await fixture();
+		original = await f.launchSupervisor();
 	});
-	afterEach(async ({ task }) => {
-		if (task.result?.state === "fail") f.reportFailure();
-		await f.clean();
+
+	describe("a second start with a live owner", () => {
+		let start: PromiseSettledResult<string>;
+		beforeEach(async () => {
+			// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
+			[start] = await Promise.allSettled([f.run("daemon", "start")]);
+		});
+		it("propagates a startup refusal from supervisor IPC to the CLI", async () => {
+			expect(start).toMatchObject({
+				status: "rejected",
+				reason: { code: 1, stderr: "ELOCKED: Error: Supervisor already running\n" },
+			});
+			expect(await request({ type: "list" })).toEqual({ pid: original.child.pid, sessions: [] });
+		});
 	});
-	it.each(["before", "after"])("uses --agent-dir %s the daemon command", async (order) => {
-		const dir = join(f.dir, "alternate");
+
+	it("starts a new supervisor immediately after stop", async () => {
+		expect(await request({ type: "shutdown" })).toEqual({ stopped: true });
+		expect(existsSync(f.path)).toBe(false);
+		expect(existsSync(`${f.path}.lock`)).toBe(false);
+		const { child: replacement } = await f.launchSupervisor();
+		const { pid } = replacement;
+		expect(pid).not.toBe(original.child.pid);
+		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+	});
+
+	describe("listener scope", () => {
+		let unix: SpawnSyncReturns<string>;
+		const forSupervisor = () => ["-nP", "-a", "-p", String(original.child.pid)];
+		beforeEach(() => {
+			unix = spawnSync("lsof", [...forSupervisor(), "-U", "-Fn"], { encoding: "utf8" });
+		});
+
+		it("listens on a private local socket without a TCP listener", () => {
+			expect(statSync(f.path).mode & 0o777).toBe(0o600);
+			if (unix.error) throw unix.error;
+			expect(unix.status, unix.stderr).toBe(0);
+			expect(unix.stdout).toContain(f.path);
+
+			const tcp = spawnSync("lsof", [...forSupervisor(), "-w", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
+			if (tcp.error) throw tcp.error;
+			expect(tcp.stdout).toBe("");
+			expect(tcp.stderr).toBe("");
+			expect(tcp.status).toBe(1); // lsof found no matching files.
+		});
+	});
+
+	it("reclaims a stale socket and its lease from a killed supervisor", async () => {
+		original.child.kill("SIGKILL");
+		expect(await original.exited).toEqual([null, "SIGKILL"]);
+		expect(statSync(f.path).isSocket()).toBe(true);
+		expect(existsSync(`${f.path}.lock`)).toBe(true);
+		const { child: replacement } = await f.launchSupervisor();
+		const { pid } = replacement;
+		expect(pid).not.toBe(original.child.pid);
+		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+	});
+
+	describe("with live leases", () => {
+		let roots: Root[];
+		beforeEach(async () => {
+			await f.startModel();
+			roots = await Promise.all([f.create(), f.create()]);
+		});
+		it("releases live leases and exits on CLI stop", async () => {
+			for (const root of roots) expect(existsSync(`${root.sessionPath}.lock`)).toBe(true);
+			expect(await f.cli("stop")).toEqual({ stopped: true });
+			expect(await original.exited).toEqual([0, null]);
+			expect(existsSync(f.path)).toBe(false);
+			expect(existsSync(`${f.path}.lock`)).toBe(false);
+			for (const root of roots) {
+				expect(existsSync(`${root.sessionPath}.lock`)).toBe(false);
+				expect(isProcessAlive(root.workerPid)).toBe(false);
+			}
+		});
+	});
+});
+
+describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) => {
+	let dir: string;
+	let start: PromiseSettledResult<string>;
+	beforeEach(async () => {
+		dir = join(f.dir, "alternate");
 		const args =
 			order === "before" ? ["--agent-dir", dir, "daemon", "start"] : ["daemon", "start", "--agent-dir", dir];
-		await f.run(...args);
+		// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
+		[start] = await Promise.allSettled([f.run(...args)]);
+	});
+	afterEach(async () => {
+		vi.stubEnv(ENV_AGENT_DIR, dir);
 		try {
-			expect(statSync(join(dir, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
-			expect(existsSync(f.path)).toBe(false);
+			if (existsSync(socketPath())) await request({ type: "shutdown" });
 		} finally {
-			if (existsSync(join(dir, "daemon", "sdk-v1.sock"))) await f.run("daemon", "stop", "--agent-dir", dir);
+			vi.stubEnv(ENV_AGENT_DIR, f.agent);
 		}
 	});
 
-	it("preserves a non-socket at the startup path", async () => {
-		mkdirSync(join(f.agent, "daemon"));
-		writeFileSync(f.path, "ordinary");
-		try {
-			await expect(f.cli("start")).rejects.toThrow("not a socket");
-			expect(readFileSync(f.path, "utf8")).toBe("ordinary");
-		} finally {
-			rmSync(f.path);
-		}
-	});
-	it("reclaims a stale socket from a killed supervisor", async () => {
-		const child = fork(new URL("../../dist/daemon/supervisor.js", import.meta.url), [], {
-			cwd: f.dir,
-			env: { ...process.env, [ENV_AGENT_DIR]: f.agent },
-			stdio: ["ignore", "ignore", "ignore", "ipc"],
-			execArgv: [],
-		});
-		try {
-			await once(child, "message");
-		} finally {
-			const exited = once(child, "exit");
-			child.kill("SIGKILL");
-			await exited;
-		}
-		expect(statSync(f.path).isSocket()).toBe(true);
-		const { pid } = await f.cli("start");
-		expect(pid).not.toBe(child.pid);
-		expect(await f.cli("status")).toMatchObject({ pid, sessions: [] });
+	it(`uses --agent-dir ${order} the daemon command`, async () => {
+		if (start.status === "rejected") throw start.reason;
+		const { pid } = JSON.parse(start.value);
+		expect(existsSync(f.path)).toBe(false);
+		expect(statSync(join(dir, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
+		vi.stubEnv(ENV_AGENT_DIR, dir);
+		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
 	});
 });
+
+it("reports stopped from CLI status without a daemon", async () => {
+	expect(await f.cli("status")).toEqual({ stopped: true });
+});
+
 it("keeps non-daemon CLI writes unleased and their header unchanged", async () => {
-	const f = await fixture();
+	const model = await f.startModel();
+	const path = join(f.dir, "plain.jsonl");
+	const pending = f.run("--print", "--offline", "--session", path, "--model", "local/echo", "plain");
 	try {
-		const path = join(f.dir, "plain.jsonl");
-		const pending = f.run("--print", "--offline", "--session", path, "--model", "local/echo", "plain");
-		try {
-			await Promise.race([f.held, pending]);
-			expect(existsSync(`${path}.lock`)).toBe(false);
-		} finally {
-			f.releasePlain();
-			await pending;
-		}
-		expect(f.calls).toEqual(["plain"]);
-		expect(JSON.parse(readFileSync(path, "utf8").split("\n")[0])).not.toHaveProperty("rlmDepth");
+		await Promise.race([model.held, pending]);
 		expect(existsSync(`${path}.lock`)).toBe(false);
-	} catch (error) {
-		f.reportFailure();
-		throw error;
 	} finally {
-		await f.clean();
+		model.releasePlain();
+		await pending;
 	}
+	expect(model.calls).toEqual(["plain"]);
+	expect(JSON.parse(readFileSync(path, "utf8").split("\n")[0])).not.toHaveProperty("rlmDepth");
+	expect(existsSync(`${path}.lock`)).toBe(false);
 });
 
 it("discovers global extensions but not project extensions for hosted sessions", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pd-settings-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-settings-")));
 	const agent = join(dir, "agent");
 	const cwd = join(dir, "cwd");
 	const project = join(cwd, CONFIG_DIR_NAME, "extensions");

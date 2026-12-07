@@ -1,0 +1,1 @@
+- Changed the daemon tests to check logic in process and keep real processes for cross-process contracts.
