@@ -15,6 +15,7 @@ import {
 	DEFAULT_MAX_OUTPUT_CHARS,
 	type ExecuteResult,
 	errorMessage,
+	type HostRequestHandlers,
 	isRecord,
 	type KernelAttachment,
 	raceStartupWithAbort,
@@ -41,6 +42,7 @@ class IpythonKernelProvisioner {
 	private readonly cwd: string;
 	private readonly agentDir: string;
 	private readonly sessionId: string;
+	private readonly hostHandlers: HostRequestHandlers | undefined;
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
 	private managerPromise?: Promise<ReplKernelManager>;
@@ -50,7 +52,8 @@ class IpythonKernelProvisioner {
 	private replacingKernel = false;
 	private stopping = false;
 
-	constructor(ctx: ExtensionContext) {
+	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
+		this.hostHandlers = hostHandlers;
 		this.cwd = ctx.cwd;
 		this.agentDir = getAgentDir();
 		this.sessionId = ctx.sessionManager.getSessionId();
@@ -157,6 +160,7 @@ class IpythonKernelProvisioner {
 				? { path: snapshotPathIn(this.snapshotDir), manifestPath: manifestPathIn(this.snapshotDir) }
 				: undefined,
 			bootstrapCode,
+			hostHandlers: this.hostHandlers,
 		});
 		try {
 			await withKernelBootPermit(() => manager.start({ signal }), signal);
@@ -265,6 +269,7 @@ function imageBlocksFromAttachments(attachments: readonly KernelAttachment[] | u
 
 function createIpythonToolDefinition(
 	getProvisioner: (ctx: ExtensionContext) => IpythonKernelProvisioner,
+	hostHandlers: HostRequestHandlers | undefined,
 ): ToolDefinition<typeof schema, IpythonDetails> {
 	return {
 		name: "ipython",
@@ -272,7 +277,10 @@ function createIpythonToolDefinition(
 		executionMode: "sequential",
 		parameters: schema,
 		description:
-			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Host services such as subagents, messaging, goals and MCP are unavailable. Project imports, tests and CLIs must use the project's own environment.",
+			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. " +
+			(hostHandlers
+				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root."
+				: "Host services such as subagents, messaging, goals and MCP are unavailable."),
 		execute: async (_id, params, signal, onUpdate, ctx) => {
 			const provisioner = getProvisioner(ctx);
 			const manager = await provisioner.ensure(signal);
@@ -339,16 +347,16 @@ function createIpythonToolDefinition(
 	};
 }
 
-export default function ipython(pi: ExtensionAPI): void {
+export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHandlers): void {
 	registerNetworkHooks(pi);
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let stopped = false;
 	function getProvisioner(ctx: ExtensionContext): IpythonKernelProvisioner {
 		if (stopped) throw new Error("Python kernel is shutting down");
-		provisioner ??= new IpythonKernelProvisioner(ctx);
+		provisioner ??= new IpythonKernelProvisioner(ctx, hostHandlers);
 		return provisioner;
 	}
-	pi.registerTool(createIpythonToolDefinition(getProvisioner));
+	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));
 	pi.on("session_shutdown", async (event, ctx) => {
 		stopped = true;
 		try {

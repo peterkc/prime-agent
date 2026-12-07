@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
+	existsSync,
 	fchmodSync,
 	fstatSync,
 	fsyncSync,
@@ -17,7 +18,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	CURRENT_SESSION_VERSION,
 	type FileEntry,
@@ -26,7 +27,10 @@ import {
 	type SessionRotationResult,
 	type SessionStorageBackend,
 } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
+import { Check } from "typebox/value";
 import { canonicalSessionPath, type SessionLease } from "./lease.ts";
+import { DaemonError } from "./protocol.ts";
 
 // Fork main's adjacent temporary file. A hard link publishes a complete new file without replacing a winner.
 function publish(path: string, data: string, mode: "create" | "replace"): void {
@@ -87,7 +91,7 @@ export class DaemonStorage implements SessionStorageBackend {
 		mkdirSync(path, { recursive: true, mode: 0o700 });
 	}
 
-	createHeader(cwd: string, sessionId: string, depth: number, maxDepth: number, parentSession?: string): void {
+	createHeader(cwd: string, sessionId: string, depth: number, maxDepth?: number, parentSession?: string): void {
 		const header = {
 			type: "session" as const,
 			version: CURRENT_SESSION_VERSION,
@@ -274,4 +278,84 @@ export class DaemonStorage implements SessionStorageBackend {
 	rotate(_path: string, _compactionId: string): SessionRotationResult {
 		return { status: "skipped", reason: "Daemon transcripts retain the complete session history" };
 	}
+}
+
+// As on main, the ledger, not a child-supplied header, owns the family edge.
+// Each parent's writer lease also owns its ledger. Readers see an atomic snapshot.
+const childSchema = Type.Object({
+	id: Type.String({ pattern: "^sub-[a-f0-9-]{36}$" }),
+	sessionId: Type.String({ pattern: "^[a-f0-9-]{36}$" }),
+	name: Type.String(),
+	deletedSessionName: Type.Optional(Type.String()),
+	cleanupPending: Type.Optional(Type.Literal(true)),
+	// Legacy records have no pending notice and must not replay one.
+	noticePending: Type.Optional(
+		Type.Object({
+			name: Type.String(),
+			status: Type.Union([Type.Literal("done"), Type.Literal("error"), Type.Literal("cancelled")]),
+			error: Type.Optional(Type.String()),
+		}),
+	),
+	label: Type.String(),
+	depth: Type.Integer({ minimum: 1 }),
+	maxDepth: Type.Integer({ minimum: 0 }),
+	startedAt: Type.Number(),
+	status: Type.Union([
+		Type.Literal("queued"),
+		Type.Literal("running"),
+		Type.Literal("done"),
+		Type.Literal("error"),
+		Type.Literal("cancelled"),
+	]),
+	answer_preview: Type.Optional(Type.String()),
+	error: Type.Optional(Type.String()),
+	duration_ms: Type.Optional(Type.Number()),
+	tool_use_count: Type.Optional(Type.Integer()),
+	progress_note: Type.Optional(Type.String()),
+});
+const childLedger = Type.Object({ version: Type.Literal(1), children: Type.Array(childSchema) });
+export type ChildRecord = Readonly<Static<typeof childSchema>>;
+
+export function childSessionPath(parent: string, id: string): string {
+	return join(`${parent}.rlm`, id, `${id}.jsonl`);
+}
+
+export function readChildLedger(parent: string): readonly ChildRecord[] {
+	const path = `${parent}.rlm-children.json`;
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (existsSync(`${path}.rejected`))
+			throw new DaemonError("rlm_ledger_rejected", `RLM child ledger quarantined: ${path}`);
+		return [];
+	}
+	function invalid() {
+		return new DaemonError("rlm_ledger_invalid", `Invalid RLM child ledger: ${path}`);
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		throw invalid();
+	}
+	if (!Check(childLedger, raw) || new Set(raw.children.map((record) => record.id)).size !== raw.children.length)
+		throw invalid();
+	return raw.children;
+}
+
+/** Only the parent lease holder may remove a bad roster from the live path. */
+export function quarantineChildLedger(lease: SessionLease): void {
+	lease.assertHeld();
+	const path = `${lease.sessionPath}.rlm-children.json`;
+	const rejected = `${path}.rejected`;
+	const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
+	renameSync(path, destination);
+	console.error(`Invalid RLM child ledger moved to ${destination}`);
+}
+
+export function writeChildLedger(lease: SessionLease, children: readonly ChildRecord[]): void {
+	lease.assertHeld();
+	writeAtomic(`${lease.sessionPath}.rlm-children.json`, JSON.stringify({ version: 1, children }));
 }

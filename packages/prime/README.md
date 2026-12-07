@@ -26,6 +26,10 @@ If a global extension tries to create, fork or switch sessions, the hosted root 
 
 A daemon worker holds the writer lease for its transcript. After a supervisor crash, a session whose old worker is still shutting down reports `session_already_active` until that worker exits, and the next request reopens it. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. Do not use `--session` or `-c` outside the daemon to write a hosted transcript. Interactive attach is planned for stage 2c.
 
+A daemon session can use `rlm.spawn`, `rlm.list_subagents`, `rlm.collect`, `rlm.delete_subagent`, `rlm.find_models` and `rlm.progress_note` from Python. A depth-0 daemon session can also use `rlm.create_session` to start an independent root. Retained children and their results reopen with their parent. Deleting a child removes it from the roster, but the parent can still collect its cancelled result by ID. Outside the daemon, these calls have no host handlers; the Python REPL and `bash()` still work. Unlike fork `main`, standalone Prime sessions on this branch do not host child agents.
+
+If a child ledger is quarantined, fix the `.rejected` file (or its suffixed copy) and rename it back to `<transcript>.rlm-children.json`. To start with an empty roster, write `{"version":1,"children":[]}` to that path instead. An empty roster leaves the old child directories on disk but removes their link to the parent.
+
 ## Python tool
 
 The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/installation/) to set up its Python runtime. Run:

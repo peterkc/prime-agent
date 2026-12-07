@@ -17,6 +17,10 @@ export const capabilities = [
 	"restart",
 	"shutdown",
 ] as const;
+const features = ["create_thinking", "list_children"] as const;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
 export const socketPath = () => join(getAgentDir(), "daemon", "sdk-v1.sock");
 const text = Type.String({ minLength: 1 });
 const commandSchema = Type.Union([
@@ -28,6 +32,7 @@ const commandSchema = Type.Union([
 		sessionPath: Type.Optional(text),
 		name: Type.Optional(text),
 		model: Type.Optional(text),
+		thinking: Type.Optional(thinking),
 		message: Type.Optional(text),
 	}),
 	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }),
@@ -51,7 +56,7 @@ const envelope = Type.Object({
 	requires: Type.Optional(Type.Array(text)),
 });
 const hello = Type.Object({ type: Type.Literal("hello"), protocol: protocolSchema, capabilities: Type.Array(text) });
-export const greeting = { type: "hello", protocol, capabilities };
+export const greeting = { type: "hello", protocol, capabilities: [...capabilities, ...features] };
 export class DaemonError extends Error {
 	readonly code: string;
 	constructor(code: string, message: string) {
@@ -63,7 +68,7 @@ export function decodeCommand(frame: unknown): { id: string; command: Command } 
 	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v1 command");
 	if (!capabilities.some((c) => c === frame.command.type))
 		throw new DaemonError("unknown_command", `Unknown command: ${frame.command.type}`);
-	if (frame.requires?.some((required) => !capabilities.some((c) => c === required)))
+	if (frame.requires?.some((required) => !greeting.capabilities.some((c) => c === required)))
 		throw new DaemonError("unsupported_capability", "Required capability not advertised");
 	if (!Check(commandSchema, frame.command)) throw new DaemonError("invalid_command", "Invalid command arguments");
 	return { id: frame.id, command: frame.command };
@@ -88,6 +93,7 @@ export interface Descriptor {
 	sessionPath: string;
 	name?: string;
 	model?: string;
+	thinking?: ThinkingLevel;
 }
 export type WorkerCommand =
 	| { type: "open"; descriptor: Descriptor; create: boolean }
@@ -97,6 +103,21 @@ export interface WorkerRequest {
 	id: string;
 	command: WorkerCommand;
 }
+export const rootCreated = Type.Object({
+	activeSessionId: text,
+	sessionPath: text,
+	name: Type.Optional(text),
+	promptError: Type.Optional(Type.Object({ code: text, message: text })),
+});
+export const topLevelRoster = Type.Object({
+	sessions: Type.Array(
+		Type.Object({
+			activeSessionId: Type.Optional(text),
+			name: Type.Optional(text),
+			runtimeKind: Type.Optional(Type.String()),
+		}),
+	),
+});
 const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(true), data: Type.Unknown() }),
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
@@ -115,8 +136,12 @@ export async function request(command: Command): Promise<unknown> {
 				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
 				if (!frame.capabilities.includes(command.type))
 					throw new DaemonError("unsupported_capability", `Not advertised: ${command.type}`);
+				const requires =
+					command.type === "create" && command.thinking !== undefined ? ["create_thinking"] : undefined;
+				if (requires?.some((capability) => !frame.capabilities.includes(capability)))
+					throw new DaemonError("unsupported_capability", "Not advertised: create_thinking");
 				sent = true;
-				socket.write(`${JSON.stringify({ type: "command", id, protocol, command })}\n`);
+				socket.write(`${JSON.stringify({ type: "command", id, protocol, command, requires })}\n`);
 			} else {
 				if (!Check(reply, frame) || frame.id !== id) break;
 				if (!frame.success) throw new DaemonError(frame.code, frame.error);

@@ -69,7 +69,7 @@ it("preserves a non-socket at the startup path", async () => {
 	}
 });
 
-it("advertises eight commands and rejects unknown or unsupported requests before dispatch", async () => {
+it("advertises commands and optional features and rejects unsupported requests before dispatch", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);
 	const c = await wire(socketPath());
@@ -77,7 +77,18 @@ it("advertises eight commands and rejects unknown or unsupported requests before
 		expect(c.hello).toEqual({
 			type: "hello",
 			protocol: { name: "prime.sdk.daemon", version: 1 },
-			capabilities: ["list", "create", "prompt", "abort", "wait_for_idle", "kill", "restart", "shutdown"],
+			capabilities: [
+				"list",
+				"create",
+				"prompt",
+				"abort",
+				"wait_for_idle",
+				"kill",
+				"restart",
+				"shutdown",
+				"create_thinking",
+				"list_children",
+			],
 		});
 		c.send("unknown", { type: "invalid" });
 		expect(await c.read()).toMatchObject({ id: "unknown", code: "unknown_command" });
@@ -163,6 +174,33 @@ it("keeps empty error fields valid on the wire", async () => {
 it("rejects an open whose worker never spawned", async () => {
 	await start(() => fork("not-started.cjs", [], { execPath: join(dir, "does-not-exist"), silent: true }));
 	await expect(create()).rejects.toMatchObject({ code: "command_not_dispatched" });
+});
+it.each([
+	{ variant: "case", requested: "Researcher", duplicate: "researcher", stored: "Researcher" },
+	{ variant: "whitespace", requested: " Research\r\nLead ", duplicate: "Research Lead", stored: "Research Lead" },
+])("refuses a $variant variant while a concurrent root create is opening", async ({ requested, duplicate, stored }) => {
+	const opening = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let firstOpen = true;
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type !== "open" || !firstOpen) return;
+			firstOpen = false;
+			opening.resolve();
+			void release.promise.then(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	const first = create(requested);
+	try {
+		await opening.promise;
+		await expect(create(duplicate)).rejects.toMatchObject({ code: "session_name_in_use" });
+	} finally {
+		release.resolve();
+		await first;
+	}
+	const { activeSessionId } = await first;
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, name: stored }] });
 });
 it("persists removal of a failed concurrent create before next start", async () => {
 	const rejected = Promise.withResolvers<() => void>();

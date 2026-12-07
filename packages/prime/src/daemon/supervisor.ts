@@ -18,7 +18,7 @@ import {
 	socketPath,
 	type WorkerCommand,
 } from "./protocol.ts";
-import { writeAtomic } from "./storage.ts";
+import { childSessionPath, readChildLedger, writeAtomic } from "./storage.ts";
 
 // Startup may initialize an SDK and global extensions before accepting commands.
 const OPEN_MS = 60_000;
@@ -120,6 +120,10 @@ class RootWorker {
 		}
 	}
 }
+// Match SessionManager.appendSessionInfo and getSessionName for names in the daemon roster.
+function normalizeStoredSessionName(name?: string): string | undefined {
+	return name?.replace(/[\r\n]+/g, " ").trim() || undefined;
+}
 interface Root {
 	descriptor: Descriptor;
 	worker?: RootWorker;
@@ -198,8 +202,56 @@ export async function supervise(
 		});
 		return root.closing;
 	}
+	function* childRows(
+		parent: string,
+		cwd: string,
+		workerPid: number | undefined,
+	): Generator<{
+		runtimeKind: "subagent";
+		rlmChildId: string;
+		sessionId: string;
+		sessionPath: string;
+		name: string;
+		cwd: string;
+		parentSessionPath: string;
+		rlmDepth: number;
+		workerPid: number | undefined;
+		state: "running" | "stopped";
+	}> {
+		let records: ReturnType<typeof readChildLedger>;
+		try {
+			records = readChildLedger(parent);
+		} catch (error) {
+			console.error(`Cannot list children of ${parent}: ${String(error)}`);
+			return;
+		}
+		for (const record of records) {
+			if (record.status === "cancelled") continue;
+			const sessionPath = childSessionPath(parent, record.id);
+			if (!existsSync(sessionPath)) continue;
+			yield {
+				runtimeKind: "subagent",
+				rlmChildId: record.id,
+				sessionId: record.sessionId,
+				sessionPath,
+				name: record.name,
+				cwd,
+				parentSessionPath: parent,
+				rlmDepth: record.depth,
+				workerPid,
+				state: workerPid ? "running" : "stopped",
+			};
+			yield* childRows(sessionPath, cwd, workerPid);
+		}
+	}
 	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
-		if (command.type === "list") return { pid: process.pid, sessions: Array.from(roots.values(), summary) };
+		if (command.type === "list") {
+			const roster = Array.from(roots.values(), summary);
+			return {
+				pid: process.pid,
+				sessions: [...roster, ...roster.flatMap((row) => [...childRows(row.sessionPath, row.cwd, row.workerPid)])],
+			};
+		}
 		if (command.type === "create") {
 			const id = randomUUID(),
 				cwd = resolve(command.cwd);
@@ -211,9 +263,28 @@ export async function supervise(
 						`--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
 						`${id}.jsonl`,
 					);
+			const name = normalizeStoredSessionName(command.name);
 			const root: Root = {
-				descriptor: { activeSessionId: id, cwd, sessionPath: path, name: command.name, model: command.model },
+				descriptor: {
+					activeSessionId: id,
+					cwd,
+					sessionPath: path,
+					name,
+					model: command.model,
+					thinking: command.thinking,
+				},
 			};
+			if (name) {
+				const key = name.toLowerCase();
+				// A starting root already owns its name. Check and insert before awaiting worker open.
+				for (const existing of roots.values()) {
+					if (normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
+						throw new DaemonError(
+							"session_name_in_use",
+							`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
+						);
+				}
+			}
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {
