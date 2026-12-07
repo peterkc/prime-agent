@@ -6312,11 +6312,7 @@ export class DaemonSupervisor {
 			await worker.recovery;
 		}
 		const client = this.requireAvailableWorkerClient(worker, command.type === "kill");
-		const forwarded = withoutCommandId(command);
-		const response =
-			command.type === "resolve_deferred_questionnaire"
-				? await client.request(forwarded, timeoutMs, { recoverable: false })
-				: await client.request(forwarded, timeoutMs);
+		const response = await client.request(withoutCommandId(command), timeoutMs);
 		if (command.type === "get_state" && response.success && isSessionSummary(response.data)) {
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}
