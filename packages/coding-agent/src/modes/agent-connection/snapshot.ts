@@ -43,6 +43,7 @@ export function createAgentConnectionState(
 		sessionName: session.sessionName,
 		sessionDir: sessionManager.getSessionDir(),
 		leafId: sessionManager.getLeafId(),
+		deferredQuestionnaireCount: session.getDeferredQuestionnaires().forms.length,
 		autoCompactionEnabled: session.autoCompactionEnabled,
 		messageCount: session.messages.length,
 		sessionActions: session.getSessionActionSnapshot(),

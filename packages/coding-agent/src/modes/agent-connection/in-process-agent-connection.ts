@@ -26,6 +26,7 @@ import {
 import { appendSessionInfoToExistingFile, SessionManager } from "../../core/session-manager.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import { type SideQuestionRun, startSideQuestion } from "../../core/side-question.js";
+import type { ResolveDeferredQuestionnaire } from "../../core/tools/questionnaire-open-state.js";
 import { waitForHeadlessCompletion } from "../headless-completion.js";
 import {
 	createAgentConnectionCommands,
@@ -195,6 +196,14 @@ export class InProcessAgentConnection implements AgentConnection {
 
 	async getSessionContext(): Promise<AgentConnectionSessionContext> {
 		return this.session.buildSessionContext();
+	}
+
+	async listDeferredQuestionnaires() {
+		return this.session.getDeferredQuestionnaires();
+	}
+
+	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
+		await this.session.resolveDeferredQuestionnaire(request);
 	}
 
 	async getSessionTree(): Promise<{ tree: AgentConnectionSessionTreeNode[]; leafId: string | null }> {

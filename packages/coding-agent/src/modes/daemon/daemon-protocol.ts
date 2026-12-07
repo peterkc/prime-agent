@@ -16,6 +16,7 @@ import type { QueuedMessageLane, QueuedMessageMutation } from "../../core/sessio
 import type { SessionCwdIssue } from "../../core/session-cwd.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import type { QuestionnaireForm, QuestionnaireOutcome } from "../../core/tools/questionnaire.js";
+import type { ResolveDeferredQuestionnaire } from "../../core/tools/questionnaire-open-state.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
 import type {
 	AgentConnectionAgentStatus,
@@ -78,8 +79,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // and command_not_dispatched failure info for mesh_notify refusals before dispatch.
 // Revision 38 adds optional repository-root metadata to daemon greetings.
 // Revision 39 adds optional, capability-gated mesh scheduling and transient held-follow-up state.
-export const DAEMON_SCHEMA_REVISION = 39;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-39-mesh-follow-up";
+// Revision 40 adds the optional deferred questionnaires tray.
+export const DAEMON_SCHEMA_REVISION = 40;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-40-deferred-questionnaires";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -101,7 +103,8 @@ export type DaemonClientCapability =
 	// Client declaration, not a command gate: attach with it opts into heartbeats_changed pushes.
 	| "heartbeat_catalog"
 	| "runtime_reload_events"
-	| "questionnaire_ui";
+	| "questionnaire_ui"
+	| "deferred_questionnaires";
 export type DaemonServerCapability =
 	| DaemonClientCapability
 	| "delete_rlm_subagent"
@@ -162,6 +165,7 @@ export const DAEMON_SUPPORTED_CLIENT_CAPABILITIES: readonly DaemonClientCapabili
 	"heartbeat_catalog",
 	"runtime_reload_events",
 	"questionnaire_ui",
+	"deferred_questionnaires",
 ];
 
 export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
@@ -720,6 +724,13 @@ export type DaemonCommand =
 	  }
 	| { id?: string; type: "get_session_context"; activeSessionId: string }
 	| { id?: string; type: "get_session_tree"; activeSessionId: string }
+	| { id?: string; type: "list_deferred_questionnaires"; activeSessionId: string }
+	| {
+			id?: string;
+			type: "resolve_deferred_questionnaire";
+			activeSessionId: string;
+			request: ResolveDeferredQuestionnaire;
+	  }
 	| { id?: string; type: "get_user_messages_for_forking"; activeSessionId: string }
 	| { id?: string; type: "get_last_assistant_text"; activeSessionId: string }
 	| { id?: string; type: "get_system_prompt"; activeSessionId: string }
@@ -799,6 +810,16 @@ const DIRECT_PEER_TRANSPORT_COMMAND = {
 	minProtocol: 7,
 	minSchemaRevision: 25,
 	capability: "direct_peer_transport",
+} as const;
+
+const DEFERRED_QUESTIONNAIRES_COMPATIBILITY = {
+	minProtocol: 7,
+	minSchemaRevision: 40,
+	capability: "deferred_questionnaires",
+} as const;
+
+export const DAEMON_SESSION_EVENT_COMPATIBILITY = {
+	deferred_questionnaires_changed: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 } as const;
 
 export const DAEMON_COMMAND_COMPATIBILITY = {
@@ -903,6 +924,8 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	delete_saved_session: LEGACY_DAEMON_COMMAND,
 	get_session_context: LEGACY_DAEMON_COMMAND,
 	get_session_tree: FLAT_SESSION_TREE_COMMAND,
+	list_deferred_questionnaires: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
+	resolve_deferred_questionnaire: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 	get_user_messages_for_forking: LEGACY_DAEMON_COMMAND,
 	get_last_assistant_text: LEGACY_DAEMON_COMMAND,
 	get_system_prompt: LEGACY_DAEMON_COMMAND,
@@ -1049,6 +1072,8 @@ export const DAEMON_COMMAND_PLANE = {
 	delete_saved_session: "control",
 	get_session_context: "session",
 	get_session_tree: "session",
+	list_deferred_questionnaires: "session",
+	resolve_deferred_questionnaire: "session",
 	get_user_messages_for_forking: "session",
 	get_last_assistant_text: "session",
 	get_system_prompt: "session",
@@ -1453,6 +1478,7 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"heartbeat_get",
 	"get_session_context",
 	"get_session_tree",
+	"list_deferred_questionnaires",
 	"get_user_messages_for_forking",
 	"get_last_assistant_text",
 	"get_system_prompt",

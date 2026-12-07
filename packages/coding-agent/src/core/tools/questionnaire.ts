@@ -187,7 +187,7 @@ function deferredQuestionText(questions: readonly Question[], savedAnswers: numb
 	return lines.join("\n");
 }
 
-function questionnaireFormKey(questions: readonly Question[]): string {
+export function questionnaireFormKey(questions: readonly Question[]): string {
 	const canonical = questions.map((question) => ({
 		id: question.id,
 		label: question.label,

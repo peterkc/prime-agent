@@ -185,6 +185,7 @@ import {
 	DAEMON_PROTOCOL_INFO,
 	DAEMON_SCHEMA_ID,
 	DAEMON_SCHEMA_REVISION,
+	DAEMON_SESSION_EVENT_COMPATIBILITY,
 	DAEMON_SUPPORTED_CLIENT_CAPABILITIES,
 	DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 	type DaemonAttachResult,
@@ -5549,6 +5550,26 @@ export class AgentDaemon {
 				});
 			}
 
+			case "list_deferred_questionnaires": {
+				const state = this.getSessionState(command.activeSessionId);
+				return success(command.id, command.type, state.runtime.session.getDeferredQuestionnaires());
+			}
+
+			case "resolve_deferred_questionnaire": {
+				const state = this.getSessionState(command.activeSessionId);
+				const request = command.request;
+				if (
+					typeof request?.sessionId !== "string" ||
+					(request.leafId !== null && typeof request.leafId !== "string") ||
+					typeof request.openedId !== "string" ||
+					(request.resolution !== "answered" && request.resolution !== "dismissed")
+				) {
+					throw new Error("Invalid deferred questionnaire resolution");
+				}
+				await state.runtime.session.resolveDeferredQuestionnaire(request);
+				return success(command.id, command.type);
+			}
+
 			case "get_session_tree": {
 				const state = this.getSessionState(command.activeSessionId);
 				return success(command.id, "get_session_tree", {
@@ -8893,6 +8914,11 @@ function isSequencedSessionOutbound(message: DaemonOutbound): message is Sequenc
 }
 
 export function shouldSendDaemonOutboundToClient(client: DaemonSocketClient, message: DaemonOutbound): boolean {
+	if (message.type === "session_event" && message.event.type === "deferred_questionnaires_changed") {
+		return daemonClientCapabilitiesForSession(client, message.activeSessionId).has(
+			DAEMON_SESSION_EVENT_COMPATIBILITY[message.event.type].capability,
+		);
+	}
 	if (message.type === "extension_ui_request" && message.method === "questionnaire") {
 		return (
 			daemonClientSupportsExtensionUi(client, message.activeSessionId) &&

@@ -4090,16 +4090,18 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(catchUpClient).not.toHaveBeenCalled();
 	});
 
-	it("subscribes to worker updates with chunked snapshots", async () => {
-		type SubscriptionWorker = {
-			client: { requestWorker: (command: unknown) => Promise<{ success: boolean }> };
-		};
+	it.each([false, true])("subscribes with chunked snapshots and Questions (supported=%s)", async (supported) => {
 		const requestWorker = vi.fn(async () => ({ success: true }));
-		const worker: SubscriptionWorker = { client: { requestWorker } };
+		const worker = {
+			client: {
+				requestWorker,
+				supportsServerCapability: (capability: string) => supported && capability === "deferred_questionnaires",
+			},
+		};
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			clients: new Set(),
 		}) as {
-			subscribeWorker(worker: SubscriptionWorker, activeSessionId: string): Promise<void>;
+			subscribeWorker(target: typeof worker, activeSessionId: string): Promise<void>;
 		};
 
 		await supervisor.subscribeWorker(worker, "active-1");
@@ -4113,9 +4115,33 @@ describe("daemon worker supervisor monitoring", () => {
 				"slim_attach",
 				"chunked_snapshot",
 				"runtime_reload_events",
+				...(supported ? ["deferred_questionnaires"] : []),
 			],
 			supportsExtensionUi: false,
 		});
+	});
+
+	it("fans out Questions changes to the capable client but not its schema-39 peer", () => {
+		const activeSessionId = "active-1";
+		const clients = [true, false].map((supported) => ({
+			socket: { destroyed: false, write: vi.fn(() => true) },
+			attachedActiveSessionIds: new Set([activeSessionId]),
+			capabilities: new Set(supported ? ["deferred_questionnaires"] : ["questionnaire_ui"]),
+		}));
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			clients: new Set(clients),
+		}) as { handleWorkerFrame(worker: object, frame: PrivateFrame<DaemonWorkerFrameHeader>): void };
+		const event = { type: "deferred_questionnaires_changed", count: 1 } as const;
+		const payload = Buffer.from(`${JSON.stringify({ type: "session_event", activeSessionId, event })}\n`);
+		supervisor.handleWorkerFrame(
+			{ snapshotCache: new Map(), snapshotLoads: new Map(), transcriptCaches: new Map() },
+			{
+				header: { kind: "outbound", outboundType: "session_event", activeSessionId, sessionEventType: event.type },
+				payload,
+			},
+		);
+		expect(clients[0].socket.write).toHaveBeenCalledExactlyOnceWith(payload);
+		expect(clients[1].socket.write).not.toHaveBeenCalled();
 	});
 
 	it("does not retain an attachment when snapshot loading fails", async () => {

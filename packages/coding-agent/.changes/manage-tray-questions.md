@@ -1,0 +1,1 @@
+- Added a Questions group to the manage tray so you can review and close deferred questionnaires without starting a turn.

@@ -57,6 +57,7 @@ import {
 	SessionManager,
 } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { parseCommittedQuestionnaire, QUESTIONNAIRE_OPEN_STATE } from "../src/core/tools/questionnaire-open-state.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { MeshEndpoints } from "../src/modes/daemon/cotal/mesh-endpoints.js";
@@ -3494,6 +3495,11 @@ function makeRuntimeSession(
 		scopedModels: [],
 		getActiveToolNames: vi.fn(() => []),
 		getContextUsage: vi.fn(() => undefined),
+		getDeferredQuestionnaires: () => ({
+			sessionId: sessionManager.getSessionId(),
+			leafId: sessionManager.getLeafId(),
+			forms: [],
+		}),
 		setSessionName: vi.fn((name: string) => sessionManager.appendSessionInfo(name)),
 		dispose: vi.fn(),
 		disposeAsync: vi.fn(async () => {}),
@@ -4526,6 +4532,53 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it("lists and resolves deferred forms through the worker, rejecting invalid closes without appending", async () => {
+		const { live, h } = await liveFixture();
+		try {
+			const { session, sessionManager: manager } = live;
+			const opened = parseCommittedQuestionnaire({
+				questions: [{ id: "scope", label: "Scope", prompt: "Choose scope", options: [], allowOther: true }],
+				answers: [],
+				cancelled: false,
+				deferred: true,
+			});
+			if (opened?.status !== "opened") throw new Error("Expected open form fixture");
+			const openedId = manager.appendCustomEntry(QUESTIONNAIRE_OPEN_STATE, opened);
+			const send = async (command: Record<string, unknown>) => {
+				h.written.length = 0;
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({ id: "questions", activeSessionId: "target", ...command }),
+				);
+				return h.frames().find((message) => message.type === "response");
+			};
+			const list = () => send({ type: "list_deferred_questionnaires" });
+			expect(await list()).toMatchObject({
+				success: true,
+				data: {
+					sessionId: session.sessionId,
+					leafId: openedId,
+					forms: [{ openedId, questions: opened.questions, completed: 0 }],
+				},
+			});
+			const resolve = (resolution: string) =>
+				send({
+					type: "resolve_deferred_questionnaire",
+					request: { sessionId: session.sessionId, leafId: openedId, openedId, resolution },
+				});
+			const entries = manager.getEntries();
+			expect(await resolve("cancelled")).toMatchObject({
+				success: false,
+				error: "Invalid deferred questionnaire resolution",
+			});
+			expect(manager.getEntries()).toEqual(entries);
+			expect(await resolve("dismissed")).toMatchObject({ success: true });
+			expect(await list()).toMatchObject({ success: true, data: { forms: [] } });
+		} finally {
+			live.cleanup();
+		}
+	});
 
 	it.each([
 		["marked", { canWait: true }, true],

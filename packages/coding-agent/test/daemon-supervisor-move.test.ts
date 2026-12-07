@@ -22,6 +22,7 @@ import { type MeshEndpointOptions, MeshEndpoints } from "../src/modes/daemon/cot
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import {
 	createDaemonCommandEnvelope,
+	DAEMON_SCHEMA_REVISION,
 	type DaemonCommand,
 	type DaemonResponse,
 } from "../src/modes/daemon/daemon-protocol.js";
@@ -846,7 +847,7 @@ describe("supervisor session move", () => {
 		clients.push(client);
 		await client.connect();
 		const hello = await client.waitForHello();
-		expect(hello.schemaRevision).toBe(39);
+		expect(hello.schemaRevision).toBe(DAEMON_SCHEMA_REVISION);
 		expect(hello.root).toBe(kind === "repository" ? root : undefined);
 		expect(hello.serverCapabilities).toContain("session_move");
 		const wire = createDaemonCommandEnvelope({ type: "list" }, "old-client", "old-client", 7);
