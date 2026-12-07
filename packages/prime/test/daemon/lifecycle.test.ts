@@ -108,10 +108,8 @@ function fixture() {
 			execArgv: [],
 		});
 	let running: Promise<void> | undefined;
-	let supervisor: ChildProcess | undefined;
-	let supervisorReady = false;
+	const supervisors: { child: ChildProcess; exited: Promise<unknown[]>; ready: boolean }[] = [];
 	let model: Awaited<ReturnType<typeof localModel>> | undefined;
-	let exited: Promise<unknown[]> | undefined;
 	const trace: { verb: string; ms: number | "pending" }[] = [];
 	function reportFailure() {
 		console.error("CLI calls:", trace);
@@ -161,8 +159,9 @@ function fixture() {
 			stdio: ["ignore", "ignore", "inherit", "ipc"],
 			execArgv: [],
 		});
-		supervisor = child;
-		exited = once(child, "exit");
+		const exited = once(child, "exit");
+		const supervisor = { child, exited, ready: false };
+		supervisors.push(supervisor);
 		const [ready] = await Promise.race([
 			once(child, "message"),
 			exited.then(([code]) => {
@@ -170,8 +169,8 @@ function fixture() {
 			}),
 		]);
 		expect(ready).toEqual({ ready: true, pid: child.pid });
-		supervisorReady = true;
-		return child;
+		supervisor.ready = true;
+		return { child, exited };
 	}
 	return {
 		dir,
@@ -185,7 +184,6 @@ function fixture() {
 			model = await localModel(agent);
 			return model;
 		},
-		joinSupervisor: () => exited,
 		reportFailure,
 		create: (options: Omit<Extract<Command, { type: "create" }>, "type" | "cwd"> = {}) =>
 			request({ type: "create", cwd: dir, ...options }) as Promise<Root>,
@@ -193,9 +191,9 @@ function fixture() {
 			try {
 				if (existsSync(path)) await request({ type: "shutdown" });
 			} finally {
-				if (!supervisorReady) supervisor?.kill();
+				for (const { child, ready } of supervisors) if (!ready) child.kill();
 				try {
-					await exited;
+					await Promise.all(supervisors.map(({ exited }) => exited));
 					await running;
 				} finally {
 					await model?.close();
@@ -376,23 +374,32 @@ describe("hosted roots", () => {
 });
 
 describe("supervisor process", () => {
-	let child: ChildProcess;
+	let original: Awaited<ReturnType<typeof f.launchSupervisor>>;
 	beforeEach(async () => {
-		child = await f.launchSupervisor();
+		original = await f.launchSupervisor();
+	});
+
+	it("propagates a startup refusal from supervisor IPC to the CLI", async () => {
+		await expect(f.cli("start")).rejects.toMatchObject({
+			code: 1,
+			stderr: "ELOCKED: Error: Supervisor already running\n",
+		});
+		expect(await request({ type: "list" })).toEqual({ pid: original.child.pid, sessions: [] });
 	});
 
 	it("starts a new supervisor immediately after stop", async () => {
 		expect(await request({ type: "shutdown" })).toEqual({ stopped: true });
 		expect(existsSync(f.path)).toBe(false);
 		expect(existsSync(`${f.path}.lock`)).toBe(false);
-		const { pid } = await f.cli("start");
-		expect(pid).not.toBe(child.pid);
+		const { child: replacement } = await f.launchSupervisor();
+		const { pid } = replacement;
+		expect(pid).not.toBe(original.child.pid);
 		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
 	});
 
 	it("listens on a private local socket without a TCP listener", () => {
 		expect(statSync(f.path).mode & 0o777).toBe(0o600);
-		const forSupervisor = ["-nP", "-a", "-p", String(child.pid)];
+		const forSupervisor = ["-nP", "-a", "-p", String(original.child.pid)];
 		const unix = spawnSync("lsof", [...forSupervisor, "-U", "-Fn"], { encoding: "utf8" });
 		if (unix.error) throw unix.error;
 		expect(unix.status, unix.stderr).toBe(0);
@@ -406,12 +413,13 @@ describe("supervisor process", () => {
 	});
 
 	it("reclaims a stale socket and its lease from a killed supervisor", async () => {
-		child.kill("SIGKILL");
-		expect(await f.joinSupervisor()).toEqual([null, "SIGKILL"]);
+		original.child.kill("SIGKILL");
+		expect(await original.exited).toEqual([null, "SIGKILL"]);
 		expect(statSync(f.path).isSocket()).toBe(true);
 		expect(existsSync(`${f.path}.lock`)).toBe(true);
-		const { pid } = await f.cli("start");
-		expect(pid).not.toBe(child.pid);
+		const { child: replacement } = await f.launchSupervisor();
+		const { pid } = replacement;
+		expect(pid).not.toBe(original.child.pid);
 		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
 	});
 
@@ -424,7 +432,7 @@ describe("supervisor process", () => {
 		it("releases live leases and exits on CLI stop", async () => {
 			for (const root of roots) expect(existsSync(`${root.sessionPath}.lock`)).toBe(true);
 			expect(await f.cli("stop")).toEqual({ stopped: true });
-			expect(await f.joinSupervisor()).toEqual([0, null]);
+			expect(await original.exited).toEqual([0, null]);
 			expect(existsSync(f.path)).toBe(false);
 			expect(existsSync(`${f.path}.lock`)).toBe(false);
 			for (const root of roots) {
