@@ -17,7 +17,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	CURRENT_SESSION_VERSION,
 	type FileEntry,
@@ -26,6 +26,8 @@ import {
 	type SessionRotationResult,
 	type SessionStorageBackend,
 } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
+import { Check } from "typebox/value";
 import { canonicalSessionPath, type SessionLease } from "./lease.ts";
 
 // Fork main's adjacent temporary file. A hard link publishes a complete new file without replacing a winner.
@@ -87,7 +89,7 @@ export class DaemonStorage implements SessionStorageBackend {
 		mkdirSync(path, { recursive: true, mode: 0o700 });
 	}
 
-	createHeader(cwd: string, sessionId: string, depth: number, maxDepth: number, parentSession?: string): void {
+	createHeader(cwd: string, sessionId: string, depth: number, maxDepth?: number, parentSession?: string): void {
 		const header = {
 			type: "session" as const,
 			version: CURRENT_SESSION_VERSION,
@@ -274,4 +276,53 @@ export class DaemonStorage implements SessionStorageBackend {
 	rotate(_path: string, _compactionId: string): SessionRotationResult {
 		return { status: "skipped", reason: "Daemon transcripts retain the complete session history" };
 	}
+}
+
+// As on main, the ledger, not a child-supplied header, owns the family edge.
+// Each parent's writer lease also owns its ledger. Readers see an atomic snapshot.
+const childSchema = Type.Object({
+	id: Type.String({ pattern: "^sub-[a-f0-9-]{36}$" }),
+	sessionId: Type.String({ pattern: "^[a-f0-9-]{36}$" }),
+	name: Type.String(),
+	deletedSessionName: Type.Optional(Type.String()),
+	label: Type.String(),
+	depth: Type.Integer({ minimum: 1 }),
+	maxDepth: Type.Integer({ minimum: 0 }),
+	startedAt: Type.Number(),
+	status: Type.Union([
+		Type.Literal("queued"),
+		Type.Literal("running"),
+		Type.Literal("done"),
+		Type.Literal("error"),
+		Type.Literal("cancelled"),
+	]),
+	answer_preview: Type.Optional(Type.String()),
+	error: Type.Optional(Type.String()),
+	duration_ms: Type.Optional(Type.Number()),
+	tool_use_count: Type.Optional(Type.Integer()),
+	progress_note: Type.Optional(Type.String()),
+});
+const childLedger = Type.Object({ version: Type.Literal(1), children: Type.Array(childSchema) });
+export type ChildRecord = Readonly<Static<typeof childSchema>>;
+
+export function childSessionPath(parent: string, id: string): string {
+	return join(`${parent}.rlm`, id, `${id}.jsonl`);
+}
+
+export function readChildLedger(parent: string): readonly ChildRecord[] {
+	const path = `${parent}.rlm-children.json`;
+	try {
+		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!Check(childLedger, raw) || new Set(raw.children.map((record) => record.id)).size !== raw.children.length)
+			throw new Error(`Invalid RLM child ledger: ${path}`);
+		return raw.children;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+}
+
+export function writeChildLedger(lease: SessionLease, children: readonly ChildRecord[]): void {
+	lease.assertHeld();
+	writeAtomic(`${lease.sessionPath}.rlm-children.json`, JSON.stringify({ version: 1, children }));
 }

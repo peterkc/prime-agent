@@ -1,0 +1,779 @@
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { existsSync, globSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	type AgentSession,
+	AgentSessionRuntime,
+	createAgentSession,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { decodeCommand, protocol, request } from "../../src/daemon/protocol.ts";
+import { supervise } from "../../src/daemon/supervisor.ts";
+import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
+
+const provider = "faux-rlm";
+const parentModel = `${provider}/parent`;
+const childModel = `${provider}/child`;
+const kernelVenv = `${ENV_PREFIX}_KERNEL_VENV`;
+let dir: string;
+let agent: string;
+let bodyStarted: number;
+let setupStarted: number;
+const cleanups: (() => void | Promise<void>)[] = [];
+beforeEach(() => {
+	setupStarted = performance.now();
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-rlm-")));
+	agent = join(dir, "a");
+	mkdirSync(agent);
+	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv(kernelVenv, process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
+	vi.stubEnv("RLM_MAX_DEPTH", undefined);
+	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+	bodyStarted = performance.now();
+});
+afterEach(async ({ task }) => {
+	const done = performance.now();
+	try {
+		while (cleanups.length) await cleanups.pop()!();
+	} finally {
+		console.info("rlm timing", task.name, {
+			body: Math.round(done - bodyStarted),
+			setup: Math.round(bodyStarted - setupStarted),
+			cleanup: Math.round(performance.now() - done),
+		});
+	}
+});
+
+const settings = { retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" } as const;
+function setSettings(overrides: Record<string, unknown> = {}) {
+	writeFileSync(join(agent, "settings.json"), JSON.stringify({ ...settings, ...overrides }));
+}
+
+async function supervisor(real = false) {
+	let running: Promise<void> | undefined;
+	let ready = false;
+	const stop = async () => {
+		const pending = running;
+		if (!pending) return;
+		try {
+			if (ready) await request({ type: "shutdown" });
+		} finally {
+			await pending;
+			running = undefined;
+			ready = false;
+		}
+	};
+	cleanups.push(stop);
+	async function start() {
+		const listening = Promise.withResolvers<void>();
+		running = supervise(
+			() => {
+				if (!real) throw new Error("Logic tests do not launch worker processes");
+				return fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+					stdio: ["ignore", "ignore", "inherit", "ipc"],
+					execArgv: [],
+				});
+			},
+			() => {
+				ready = true;
+				listening.resolve();
+			},
+		);
+		await Promise.race([listening.promise, running]);
+	}
+	await start();
+	return { start, stop };
+}
+
+async function modelFixture() {
+	const faux = fauxProvider({ provider, models: [{ id: "parent" }, { id: "child", reasoning: true }] });
+	const runtime = await ModelRuntime.create({
+		authPath: join(agent, "auth.json"),
+		modelsPath: join(agent, "models.json"),
+	});
+	runtime.registerNativeProvider(faux.provider);
+	return { faux, runtime };
+}
+
+function toolCell(code: string) {
+	return fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" });
+}
+function output(session: AgentSession) {
+	const last = session.messages.findLast((message) => message.role === "toolResult");
+	const text = last?.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
+	expect(last?.isError, text).toBe(false);
+	return text?.trim() ?? "";
+}
+function payload(text: string): unknown {
+	return JSON.parse(
+		text
+			.split("\n")
+			.findLast((line) => line.startsWith("RESULT="))
+			?.slice(7) ?? text,
+	);
+}
+const py = (code: string) =>
+	`import json\nfrom dataclasses import asdict\ndef pack(value):\n    return json.dumps(value, default=str)\n${code}`;
+
+async function host(options: { depth?: number; inherited?: number; settings?: Record<string, unknown> } = {}) {
+	setSettings(options.settings);
+	await supervisor();
+	const { faux, runtime } = await modelFixture();
+	const descriptor = { activeSessionId: randomUUID(), cwd: dir, sessionPath: join(dir, "lead.jsonl"), name: "lead" };
+	const open = async (create?: { depth: number; maxDepth?: number }) => {
+		const hosted = await openHostedSession({
+			descriptor,
+			agentDir: agent,
+			modelRuntime: runtime,
+			create,
+			selection: { model: faux.getModel() },
+		});
+		cleanups.push(() => hosted.close("restart"));
+		return hosted;
+	};
+	const hosted = await open({ depth: options.depth ?? 0, maxDepth: options.inherited });
+	async function cell(code: string, ...responses: Parameters<typeof faux.setResponses>[0]) {
+		faux.setResponses([
+			toolCell(py(code)),
+			...responses,
+			...Array.from({ length: 8 }, () => fauxAssistantMessage("ack")),
+		]);
+		await hosted.session.prompt("execute cell");
+		await hosted.inputController.waitForIdle();
+		return output(hosted.session);
+	}
+	bodyStarted = performance.now();
+	return { ...hosted, cell, open, descriptor, runtime, faux };
+}
+
+const startChild = "a = await rlm.spawn('do work', name='worker-a')";
+describe("worker host requests through Python", () => {
+	it("returns settled and targeted collect envelopes and sends terminal notices", async () => {
+		const f = await host();
+		const out = payload(
+			await f.cell(
+				`
+${startChild}
+b = await rlm.spawn('fail work', name='worker-b')
+all_results = await rlm.collect(timeout_ms=1500)
+selected = await rlm.collect(a)
+by_name = await rlm.collect(['worker-b', 'worker-b'])
+print('RESULT=' + pack([asdict(a), [asdict(r) for r in all_results], [asdict(r) for r in selected], [asdict(r) for r in by_name]]))`,
+				fauxAssistantMessage("child answer"),
+				fauxAssistantMessage([], { stopReason: "error", errorMessage: "child failed" }),
+			),
+		);
+		expect(out).toEqual([
+			expect.objectContaining({
+				rlm_child_id: expect.stringMatching(/^sub-/),
+				name: "worker-a",
+				model: parentModel,
+			}),
+			[
+				expect.objectContaining({
+					session_name: "worker-a",
+					status: "done",
+					settled: true,
+					answer_preview: "child answer",
+					error: null,
+				}),
+				expect.objectContaining({
+					session_name: "worker-b",
+					status: "error",
+					settled: true,
+					error: "child failed",
+				}),
+			],
+			[expect.objectContaining({ session_name: "worker-a", status: "done", settled: true })],
+			[expect.objectContaining({ session_name: "worker-b", status: "error", settled: true })],
+		]);
+		const notices = f.session.messages.filter((m) => m.role === "custom");
+		expect(notices).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					customType: "rlm_child_terminal_notice",
+					content: expect.stringContaining("[child-exited: no-reply child:worker-a]"),
+				}),
+				expect.objectContaining({
+					customType: "rlm_child_failure",
+					content: expect.stringContaining("[child-failed child:worker-b]"),
+				}),
+			]),
+		);
+	});
+
+	it("keeps a cancelled envelope by ID when a child name is reused", async () => {
+		const f = await host();
+		const out = payload(
+			await f.cell(
+				`
+${startChild}
+await rlm.collect(a, timeout_ms=1500)
+removed = await rlm.delete_subagent(a)
+by_name = (await rlm.collect('worker-a'))[0]
+b = await rlm.spawn('replacement', name='worker-a')
+by_old_id = (await rlm.collect(a))[0]
+live = await rlm.list_subagents()
+print('RESULT=' + pack([asdict(a), asdict(b), asdict(removed), asdict(by_name), asdict(by_old_id), [asdict(w) for w in live]]))`,
+				fauxAssistantMessage("child answer"),
+			),
+		);
+		expect(out).toEqual([
+			expect.objectContaining({ name: "worker-a" }),
+			expect.objectContaining({ name: "worker-a" }),
+			expect.objectContaining({ session_name: "worker-a" }),
+			expect.objectContaining({ status: "cancelled", settled: true, error: "Deleted by parent orchestrator" }),
+			expect.objectContaining({ status: "cancelled", settled: true, error: "Deleted by parent orchestrator" }),
+			[expect.objectContaining({ session_name: "worker-a" })],
+		]);
+		const [a, b, removed, first, old, live] = out as { rlm_child_id: string }[];
+		expect(a.rlm_child_id).not.toBe(b.rlm_child_id);
+		expect(removed.rlm_child_id).toBe(a.rlm_child_id);
+		expect(first).toEqual(old);
+		expect(live).toEqual([expect.objectContaining({ rlm_child_id: b.rlm_child_id })]);
+	});
+
+	it("collect returns a non-blocking snapshot and exposes a child's throttled progress", async () => {
+		const f = await host();
+		const released = Promise.withResolvers<void>();
+		const noted = Promise.withResolvers<void>();
+		const checked = f.cell(
+			`
+${startChild}
+initial = (await rlm.collect(a))[0]
+print('RESULT=' + pack(asdict(initial)))`,
+			toolCell(
+				`p = await rlm.progress_note('  inspecting  ')\nq = await rlm.progress_note('too soon')\nassert p.accepted and not q.accepted and q.retry_after_ms > 0`,
+			),
+			fauxAssistantMessage("parent ack"),
+			async () => {
+				noted.resolve();
+				await released.promise;
+				return fauxAssistantMessage("child answer");
+			},
+		);
+		try {
+			expect(payload(await checked)).toMatchObject({
+				status: expect.stringMatching(/queued|running/),
+				settled: false,
+			});
+			await noted.promise;
+			expect(
+				payload(await f.cell("print('RESULT=' + pack([asdict(r) for r in await rlm.list_subagents()]))")),
+			).toEqual([
+				expect.objectContaining({ session_name: "worker-a", status: "running", progress_note: "inspecting" }),
+			]);
+		} finally {
+			released.resolve();
+		}
+	});
+
+	it("rejects malformed inputs on the kernel wire and an unknown collect selector", async () => {
+		const f = await host();
+		const out = payload(
+			await f.cell(`
+checks = [
+    rlm.host_request('rlm.collect', {'targets':'worker'}),
+    rlm.host_request('rlm.collect', {'targets':[' ']}),
+    *[rlm.host_request('rlm.collect', {'timeout_ms': x}) for x in [-1, 'soon', 2147483648]],
+    rlm.collect('no-such-child'),
+    rlm.host_request('rlm.run', {'prompt': 2}),
+    rlm.host_request('rlm.run', {'prompt':'x', 'kwargs':{'other':True}}),
+    rlm.host_request('rlm.find_models', {'query':'x', 'limit':21}),
+    rlm.host_request('rlm.progress.note', {'message':'z' * 513}),
+    rlm.host_request('rlm.delete_subagent', {'target':' '}),
+]
+errors = []
+for check in checks:
+    try:
+        await check
+    except RuntimeError as e:
+        errors.append(str(e))
+print('RESULT=' + pack(errors))`),
+		);
+		expect(out).toEqual([
+			expect.stringContaining("targets must be an array"),
+			expect.stringContaining("targets must be non-empty strings"),
+			...Array.from({ length: 3 }, () =>
+				expect.stringContaining("timeout_ms must be a non-negative integer up to 2147483647"),
+			),
+			expect.stringContaining('No direct RLM child matches "no-such-child"'),
+			expect.stringContaining("rlm.spawn prompt must be a string"),
+			expect.stringContaining("Unsupported rlm.spawn kwargs: other"),
+			expect.stringContaining("rlm.find_models limit must be an integer from 1 to 20"),
+			expect.stringContaining("rlm.progress.note message must be at most 512 characters"),
+			expect.stringContaining("rlm.delete_subagent target must be a non-empty string"),
+		]);
+		expect(globSync("lead.jsonl.rlm/**/*.jsonl", { cwd: dir })).toEqual([]);
+	});
+
+	it("reserves a trimmed name and refuses same-name or reserved children before admission", async () => {
+		const f = await host();
+		const out = payload(
+			await f.cell(`
+import asyncio
+async def attempt(name):
+    try:
+        return (await rlm.spawn('do work', name=name)).name
+    except RuntimeError as e:
+        return str(e)
+a, b = await asyncio.gather(attempt(' api-reviewer '), attempt('api-reviewer'))
+print('RESULT=' + pack([a, b, await attempt('   '), await attempt('all')]))`),
+		);
+		expect(out).toEqual([
+			"api-reviewer",
+			expect.stringContaining('Agent name "api-reviewer" is unavailable'),
+			expect.stringContaining("rlm.spawn name must not be empty"),
+			expect.stringContaining("Broadcast agent messaging is not supported"),
+		]);
+	});
+
+	it.each([
+		{ label: "configured", setting: childModel, explicit: undefined, expected: childModel },
+		{ label: "explicit", setting: childModel, explicit: parentModel, expected: parentModel },
+		{ label: "unavailable", setting: `${provider}/missing`, explicit: undefined, expected: undefined },
+		{ label: "expired", setting: parentModel, explicit: undefined, expected: undefined },
+		{ label: "inherited", setting: undefined, explicit: undefined, expected: parentModel },
+		{ label: "malformed", setting: 42, explicit: undefined, expected: parentModel },
+	])("resolves the $label model before the child runs", async ({ label, setting, explicit, expected }) => {
+		const f = await host({ settings: { subagentDefaultModel: setting } });
+		if (label === "expired") {
+			const status = f.runtime.getProviderAuthStatus.bind(f.runtime);
+			vi.spyOn(f.runtime, "getProviderAuthStatus").mockImplementation((id) =>
+				id === provider ? { configured: false, label: "expired" } : status(id),
+			);
+		}
+		const out = payload(
+			await f.cell(
+				`
+models = await rlm.find_models('child', 1)
+try:
+    child = await rlm.spawn('work', name='worker', model=${explicit ? JSON.stringify(explicit) : "None"})
+    model = child.model
+    result = (await rlm.collect(child, timeout_ms=1500))[0].answer_preview
+except RuntimeError as e:
+    model = str(e)
+    result = None
+print('RESULT=' + pack([[asdict(m) for m in models], model, result]))`,
+				(_ctx, _options, _state, model) => fauxAssistantMessage(model.id),
+			),
+		);
+		expect(out).toEqual([
+			label === "expired" ? [] : [expect.objectContaining({ provider, id: "child", selector: childModel })],
+			expected ?? expect.stringContaining(`Requested subagent model "${setting}" is unavailable`),
+			expected ? expected.split("/")[1] : null,
+		]);
+		if (!expected) expect(globSync("lead.jsonl.rlm/**/*.jsonl", { cwd: dir })).toEqual([]);
+	});
+});
+
+it.each([
+	["child ID", "r.rlm_child_id"],
+	["transcript ID", "r.session_id"],
+	["active session ID", "r.active_session_id"],
+	["session name", "r.session_name"],
+])("collects and deletes a resident child by %s", async (_label, target) => {
+	const f = await host();
+	const result = payload(
+		await f.cell(
+			`
+${startChild}
+await rlm.collect(timeout_ms=1500)
+r = (await rlm.list_subagents())[0]
+selected = (await rlm.collect(${target}))[0]
+removed = await rlm.delete_subagent(${target})
+print('RESULT=' + pack([asdict(r), asdict(selected), asdict(removed)]))`,
+			fauxAssistantMessage("alias answer"),
+		),
+	);
+	const [roster, collected, removed] = result as {
+		rlm_child_id: string;
+		session_id: string;
+		active_session_id: string;
+	}[];
+	expect(roster).toMatchObject({
+		session_name: "worker-a",
+		status: "completed",
+		label: "do work",
+		last_activity_at: expect.any(Number),
+		duration_ms: expect.any(Number),
+		replied_since_task: false,
+		answer_preview: "alias answer",
+	});
+	expect(roster.rlm_child_id).not.toBe(roster.session_id);
+	expect(roster.active_session_id).toBe(roster.session_id);
+	expect(collected).toMatchObject({ rlm_child_id: roster.rlm_child_id, status: "done" });
+	expect(removed).toEqual(roster);
+});
+
+describe("recursion depth", () => {
+	it("writes nested spawn depth before the grandchild starts and refuses its next spawn", async () => {
+		const f = await host({ settings: { rlmMaxDepth: 2 } });
+		let firstHeader: unknown;
+		const result = payload(
+			await f.cell(
+				`
+${startChild}
+results = await rlm.collect(a, timeout_ms=1500)
+print('RESULT=' + pack([asdict(r) for r in results]))`,
+				toolCell(
+					`g = await rlm.spawn('grandchild', name='grandchild')\nprint((await rlm.collect(g, timeout_ms=1200))[0].answer_preview)`,
+				),
+				() => {
+					const path = globSync("lead.jsonl.rlm/*/*.jsonl.rlm/*/*.jsonl", { cwd: dir })[0];
+					firstHeader = SessionManager.open(join(dir, path)).getHeader();
+					return toolCell(depthProbe);
+				},
+				(ctx) => {
+					const last = ctx.messages.at(-1);
+					const text =
+						last?.role === "toolResult"
+							? last.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+							: "missing tool result";
+					return fauxAssistantMessage(text);
+				},
+				(ctx) => {
+					const last = ctx.messages.findLast((m) => m.role === "toolResult");
+					const text = last?.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+					return fauxAssistantMessage(text ?? "missing tool result");
+				},
+			),
+		);
+		expect(firstHeader).toMatchObject({
+			rlmDepth: 2,
+			rlmMaxDepth: 2,
+			parentSession: expect.stringContaining(".jsonl.rlm/"),
+		});
+		expect(result).toEqual([
+			expect.objectContaining({
+				status: "done",
+				answer_preview: expect.stringContaining("RLM_DEPTH=2, RLM_MAX_DEPTH=2"),
+			}),
+		]);
+		expect(globSync("lead.jsonl.rlm/*/*.jsonl.rlm/*/*.jsonl.rlm", { cwd: dir })).toEqual([]);
+	});
+	it.each([
+		{ source: "persisted", depth: 1, inherited: 4, configured: 3, env: "2", limit: 1 },
+		{ source: "inherited", depth: 1, inherited: 1, configured: 3, env: "2", limit: 1 },
+		{ source: "settings", depth: 0, inherited: undefined, configured: 0, env: "4", limit: 0 },
+		{ source: "environment", depth: 1, inherited: undefined, configured: undefined, env: "1", limit: 1 },
+		{ source: "default", depth: 2, inherited: undefined, configured: undefined, env: undefined, limit: 2 },
+	])(
+		"refuses at the $source maximum without creating a child",
+		async ({ source, depth, inherited, configured, env, limit }) => {
+			vi.stubEnv("RLM_MAX_DEPTH", env);
+			const f = await host({ depth, inherited, settings: { rlmMaxDepth: configured } });
+			if (source === "persisted") {
+				f.session.sessionManager.appendCustomEntry("rlm_max_depth_state", { maxDepth: limit });
+				await f.close("restart");
+				const reopened = await f.open();
+				f.faux.setResponses([toolCell(depthProbe), fauxAssistantMessage("ack")]);
+				await reopened.session.prompt("execute depth check");
+				expect(output(reopened.session)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+			} else {
+				expect(await f.cell(depthProbe)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+			}
+			expect(existsSync(`${f.descriptor.sessionPath}.rlm-children.json`)).toBe(false);
+			expect(existsSync(`${f.descriptor.sessionPath}.rlm`)).toBe(false);
+		},
+	);
+
+	it("writes depth and parent into the header before the first child turn and preserves them across reopen", async () => {
+		const f = await host({ settings: { rlmMaxDepth: 0 } });
+		f.session.sessionManager.appendCustomEntry("rlm_max_depth_state", { maxDepth: 2 });
+		let duringFirstTurn: unknown;
+		const out = payload(
+			await f.cell(
+				`
+${startChild}
+await rlm.collect(a, timeout_ms=1500)
+print('RESULT=' + pack(asdict(a)))`,
+				() => {
+					const files = globSync("lead.jsonl.rlm/**/*.jsonl", { cwd: dir });
+					duringFirstTurn = SessionManager.open(join(dir, files[0])).getHeader();
+					return fauxAssistantMessage("child answer");
+				},
+			),
+		);
+		const { session_dir, rlm_child_id } = out as { session_dir: string; rlm_child_id: string };
+		const path = join(session_dir, `${rlm_child_id}.jsonl`);
+		expect(f.session.sessionManager.getHeader()).toHaveProperty("rlmDepth", 0);
+		expect(duringFirstTurn).toMatchObject({ rlmDepth: 1, parentSession: f.descriptor.sessionPath, rlmMaxDepth: 2 });
+		await f.close("restart");
+		await f.open();
+		expect(SessionManager.open(path).getHeader()).toEqual(duringFirstTurn);
+		expect(existsSync(`${path}.lock`)).toBe(true);
+	});
+});
+
+const depthProbe = `
+try:
+    ${startChild}
+except RuntimeError as e:
+    print(e)`;
+
+it("keeps the non-daemon Python tool and no-depth header behavior", async () => {
+	const { faux, runtime } = await modelFixture();
+	const manager = SessionManager.create(dir, join(dir, "inline"));
+	setSettings();
+	const { resourceLoader, settingsManager } = await loadWorkerResources(dir, agent);
+	const options = { cwd: dir, agentDir: agent, modelRuntime: runtime, resourceLoader, settingsManager };
+	const { session } = await createAgentSession({ ...options, sessionManager: manager, model: faux.getModel() });
+	const inline = new AgentSessionRuntime(session, { ...options, diagnostics: [] }, async () => {
+		throw new Error("No replacement in fixture");
+	});
+	cleanups.push(() => inline.dispose());
+	await inline.session.bindExtensions({});
+	faux.setResponses([
+		toolCell(`
+print('ordinary Python', 6 * 7)
+${depthProbe}`),
+		fauxAssistantMessage("done"),
+	]);
+	await inline.session.prompt("run inline");
+	expect(output(inline.session)).toContain("ordinary Python 42");
+	expect(output(inline.session)).toContain("rlm.run");
+	expect(manager.getHeader()).not.toHaveProperty("rlmDepth");
+});
+
+const seed = py(`
+a = await rlm.spawn('ok child', name='delete-me')
+b = await rlm.spawn('failed child', name='retain-me')
+await rlm.collect(timeout_ms=1500)
+f = asdict((await rlm.collect(b))[0])
+await rlm.delete_subagent(a)
+d = asdict((await rlm.collect(a))[0])
+print('RESULT=' + pack([f, d]))`);
+const recover = py(`
+results = await rlm.collect([b, a])
+print('RESULT=' + pack([asdict(r) for r in results]))`);
+const createRoot = py(`
+try:
+    await rlm.spawn('not a second lead', name='LEAD')
+except RuntimeError as e:
+    refusal = str(e)
+r = await rlm.create_session('independent work', name='researcher', model='local/echo', thinking='high', cwd='other')
+print('RESULT=' + pack([refusal, asdict(r)]))`);
+
+async function localModel() {
+	const calls: string[] = [];
+	const held = Promise.withResolvers<void>();
+	const codeByPrompt = new Map([
+		[
+			"start overlap",
+			py(`a = await rlm.spawn('hold child', name='delete-running')\nprint('RESULT=' + pack(asdict(a)))`),
+		],
+		[
+			"delete overlap",
+			py(`await rlm.delete_subagent(a)\nprint('RESULT=' + pack(asdict((await rlm.collect(a))[0])))`),
+		],
+		["recover overlap", py(`print('RESULT=' + pack(asdict((await rlm.collect(a))[0])))`)],
+		["seed family", seed],
+		["recover family", recover],
+		["create separate root", createRoot],
+	]);
+	const server = createServer(async (req, res) => {
+		let raw = "";
+		for await (const part of req) raw += part;
+		const last = JSON.parse(raw).messages.at(-1);
+		const text = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
+		if (typeof text === "string") calls.push(text);
+		if (text === "hold child") {
+			held.resolve();
+			return;
+		}
+		if (text === "failed child") {
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "faux child failure" } }));
+			return;
+		}
+		const code = last.role === "user" ? codeByPrompt.get(text) : undefined;
+		const delta = code
+			? {
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_kernel",
+							type: "function",
+							function: { name: "ipython", arguments: JSON.stringify({ code }) },
+						},
+					],
+				}
+			: { content: "faux answer" };
+		res.setHeader("content-type", "text/event-stream");
+		res.end(
+			`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk", model: "echo", choices: [{ index: 0, delta, finish_reason: code ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+		);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	cleanups.push(async () => {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
+	const address = server.address() as AddressInfo;
+	writeFileSync(
+		join(agent, "models.json"),
+		JSON.stringify({
+			providers: {
+				local: {
+					baseUrl: `http://127.0.0.1:${address.port}/v1`,
+					api: "openai-completions",
+					apiKey: "faux-key",
+					models: [{ id: "echo", reasoning: true }],
+				},
+			},
+		}),
+	);
+	setSettings({ defaultProvider: "local", defaultModel: "echo" });
+	return { calls, held: held.promise };
+}
+
+function diskResult(path: string): unknown {
+	const last = SessionManager.open(path)
+		.buildSessionContext()
+		.messages.findLast((m) => m.role === "toolResult");
+	const text = last?.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
+	expect(last?.isError, text).toBe(false);
+	return payload(text ?? "");
+}
+
+describe("daemon socket and child reopen", () => {
+	let server: Awaited<ReturnType<typeof supervisor>>;
+	let model: Awaited<ReturnType<typeof localModel>>;
+	let root: { activeSessionId: string; sessionPath: string; workerPid: number };
+	beforeEach(async () => {
+		model = await localModel();
+		server = await supervisor(true);
+		root = (await request({ type: "create", cwd: dir, name: "lead" })) as typeof root;
+		bodyStarted = performance.now();
+	});
+	async function turn(message: string) {
+		await request({ type: "prompt", activeSessionId: root.activeSessionId, message });
+		await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+		return diskResult(root.sessionPath);
+	}
+
+	it("restores a retained failure and delete tombstone without replaying either child", async () => {
+		const before = await turn("seed family");
+		expect(before).toEqual([
+			expect.objectContaining({
+				session_name: "retain-me",
+				status: "error",
+				settled: true,
+				error: expect.stringContaining("faux child failure"),
+			}),
+			expect.objectContaining({
+				session_name: "delete-me",
+				status: "cancelled",
+				settled: true,
+				error: "Deleted by parent orchestrator",
+			}),
+		]);
+		await server.stop();
+		await server.start();
+		const after = await turn("recover family");
+		expect(after).toEqual(before);
+		expect(model.calls.filter((call) => call === "ok child" || call === "failed child").sort()).toEqual([
+			"failed child",
+			"ok child",
+		]);
+	});
+
+	function overlapNotices() {
+		return SessionManager.open(root.sessionPath)
+			.buildSessionContext()
+			.messages.filter(
+				(m) => m.role === "custom" && typeof m.content === "string" && m.content.includes("child:delete-running"),
+			);
+	}
+
+	it("keeps deletion when a running child settles during abort and does not replay it", async () => {
+		await turn("start overlap");
+		await model.held;
+		const cancelled = await turn("delete overlap");
+		expect(cancelled).toMatchObject({ status: "cancelled", settled: true, error: "Deleted by parent orchestrator" });
+		const notices = overlapNotices();
+		expect(notices.length).toBeLessThanOrEqual(1);
+		await server.stop();
+		await server.start();
+		expect(await turn("recover overlap")).toEqual(cancelled);
+		expect(overlapNotices()).toEqual(notices);
+		expect(model.calls.filter((call) => call === "hold child")).toEqual(["hold child"]);
+	});
+
+	it("lists only the retained child under the owning worker without attaching", async () => {
+		const results = (await turn("seed family")) as { rlm_child_id: string; session_dir: string }[];
+		const retained = results[0];
+		const childPath = join(retained.session_dir, `${retained.rlm_child_id}.jsonl`);
+		const childSession = SessionManager.open(childPath);
+		const roster = (await request({ type: "list" })) as { sessions: object[] };
+		expect(roster.sessions).toEqual([
+			expect.objectContaining({ name: "lead", activeSessionId: root.activeSessionId }),
+			expect.objectContaining({
+				name: "retain-me",
+				workerPid: root.workerPid,
+				runtimeKind: "subagent",
+				rlmChildId: retained.rlm_child_id,
+				sessionId: childSession.getSessionId(),
+				parentSessionPath: root.sessionPath,
+				sessionPath: childPath,
+				rlmDepth: 1,
+			}),
+		]);
+		expect(roster.sessions[1]).not.toHaveProperty("activeSessionId");
+		expect(existsSync(results[1].session_dir)).toBe(false);
+	});
+
+	it("creates an independent depth-0 root and passes through the existing thinking and cwd arguments", async () => {
+		const cwd = join(dir, "other");
+		mkdirSync(cwd);
+		const result = await turn("create separate root");
+		expect(result).toEqual([
+			expect.stringContaining(`already used by top-level session ${root.activeSessionId}`),
+			expect.objectContaining({
+				name: "researcher",
+				model: "local/echo",
+				active_session_id: expect.any(String),
+				session_id: expect.any(String),
+				session_file: expect.any(String),
+			}),
+		]);
+		const [, created] = result as [string, { session_file: string; active_session_id: string; session_id: string }];
+		await request({ type: "wait_for_idle", activeSessionId: created.active_session_id });
+		const manager = SessionManager.open(created.session_file);
+		expect(manager.getHeader()).toMatchObject({ id: created.session_id, cwd, rlmDepth: 0 });
+		expect(manager.getHeader()).not.toHaveProperty("parentSession");
+		expect(manager.buildSessionContext().thinkingLevel).toBe("high");
+		expect(model.calls).toContain("independent work");
+	});
+});
+
+it("rejects a bad thinking level before daemon create dispatch", () => {
+	expect(() =>
+		decodeCommand({
+			type: "command",
+			id: "bad",
+			protocol,
+			command: { type: "create", cwd: dir, thinking: "maybe" },
+			requires: ["create_thinking"],
+		}),
+	).toThrow(expect.objectContaining({ code: "invalid_command" }));
+});

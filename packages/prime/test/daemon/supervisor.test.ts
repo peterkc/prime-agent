@@ -69,7 +69,7 @@ it("preserves a non-socket at the startup path", async () => {
 	}
 });
 
-it("advertises eight commands and rejects unknown or unsupported requests before dispatch", async () => {
+it("advertises commands and optional features and rejects unsupported requests before dispatch", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);
 	const c = await wire(socketPath());
@@ -77,7 +77,18 @@ it("advertises eight commands and rejects unknown or unsupported requests before
 		expect(c.hello).toEqual({
 			type: "hello",
 			protocol: { name: "prime.sdk.daemon", version: 1 },
-			capabilities: ["list", "create", "prompt", "abort", "wait_for_idle", "kill", "restart", "shutdown"],
+			capabilities: [
+				"list",
+				"create",
+				"prompt",
+				"abort",
+				"wait_for_idle",
+				"kill",
+				"restart",
+				"shutdown",
+				"create_thinking",
+				"list_children",
+			],
 		});
 		c.send("unknown", { type: "invalid" });
 		expect(await c.read()).toMatchObject({ id: "unknown", code: "unknown_command" });

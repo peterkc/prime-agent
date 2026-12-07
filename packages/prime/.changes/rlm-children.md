@@ -1,0 +1,1 @@
+- Added daemon support for Python child-agent helpers, with persisted recursion depth, results and deletions.
