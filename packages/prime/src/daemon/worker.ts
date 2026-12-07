@@ -88,6 +88,7 @@ interface HostedSessionOptions {
 	readonly selection?: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel">;
 	readonly note?: (message: string) => void;
 	readonly inputController?: DaemonInput;
+	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
 
 export async function openHostedSession({
@@ -98,6 +99,7 @@ export async function openHostedSession({
 	selection,
 	note,
 	inputController = new DaemonInput(),
+	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
 	const lease = acquireSessionLease(descriptor.sessionPath);
 	const storage = new DaemonStorage(lease);
@@ -125,9 +127,9 @@ export async function openHostedSession({
 		if (active && runtime) {
 			const owner = runtime;
 			await step("Abort session", () => active.abort({ reason: "restart" }));
-			await step("Close retained children", async () => host?.close(reason));
 			await step("Drain session input", () => inputController.waitForIdle());
 			if (opened && reason === "restart") await step("Hold session input", () => inputController.hold(lease));
+			await step("Close retained children", async () => host?.close(reason));
 			await step("Dispose session", () => owner.dispose());
 		}
 		await step("Release session lease", () => lease.release());
@@ -200,18 +202,18 @@ export async function openHostedSession({
 						: undefined,
 					selection: childSelection,
 					note: (message) => rlm.updateProgress(record.id, message),
+					scheduleChildReopen,
 				}),
 			note ?? (() => {}),
+			scheduleChildReopen,
 		);
 		host = rlm;
 		Object.assign(handlers, rlm.handlers);
 		await session.bindExtensions({ mode: "rpc" });
-		if (!create) {
-			await rlm.recover();
-			inputController.recover(lease);
-		}
+		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
-		return { session, inputController, close };
+		if (!create) rlm.recover();
+		return { session, inputController, close, recovered };
 	} catch (error) {
 		try {
 			await close("restart");
@@ -220,6 +222,16 @@ export async function openHostedSession({
 		}
 		throw error;
 	}
+}
+
+// One queue per worker, shared by every descendant. Never await it from open.
+function sequentialChildReopen() {
+	let pending = Promise.resolve();
+	return (open: () => Promise<void>) => {
+		const next = pending.then(open);
+		pending = next.catch(() => {});
+		return next;
+	};
 }
 
 export async function serveWorker(channel: WorkerChannel) {

@@ -214,7 +214,14 @@ export async function supervise(
 		workerPid: number | undefined;
 		state: "running" | "stopped";
 	}> {
-		for (const record of readChildLedger(parent)) {
+		let records: ReturnType<typeof readChildLedger>;
+		try {
+			records = readChildLedger(parent);
+		} catch (error) {
+			console.error(`Cannot list children of ${parent}: ${String(error)}`);
+			return;
+		}
+		for (const record of records) {
 			if (record.status === "cancelled") continue;
 			const sessionPath = childSessionPath(parent, record.id);
 			if (!existsSync(sessionPath)) continue;

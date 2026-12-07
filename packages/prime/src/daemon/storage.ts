@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
+	existsSync,
 	fchmodSync,
 	fstatSync,
 	fsyncSync,
@@ -29,6 +30,7 @@ import {
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import { canonicalSessionPath, type SessionLease } from "./lease.ts";
+import { DaemonError } from "./protocol.ts";
 
 // Fork main's adjacent temporary file. A hard link publishes a complete new file without replacing a winner.
 function publish(path: string, data: string, mode: "create" | "replace"): void {
@@ -285,6 +287,7 @@ const childSchema = Type.Object({
 	sessionId: Type.String({ pattern: "^[a-f0-9-]{36}$" }),
 	name: Type.String(),
 	deletedSessionName: Type.Optional(Type.String()),
+	cleanupPending: Type.Optional(Type.Literal(true)),
 	label: Type.String(),
 	depth: Type.Integer({ minimum: 1 }),
 	maxDepth: Type.Integer({ minimum: 0 }),
@@ -311,15 +314,37 @@ export function childSessionPath(parent: string, id: string): string {
 
 export function readChildLedger(parent: string): readonly ChildRecord[] {
 	const path = `${parent}.rlm-children.json`;
+	let text: string;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!Check(childLedger, raw) || new Set(raw.children.map((record) => record.id)).size !== raw.children.length)
-			throw new Error(`Invalid RLM child ledger: ${path}`);
-		return raw.children;
+		text = readFileSync(path, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (existsSync(`${path}.rejected`))
+			throw new DaemonError("rlm_ledger_rejected", `RLM child ledger quarantined: ${path}`);
+		return [];
 	}
+	function invalid() {
+		return new DaemonError("rlm_ledger_invalid", `Invalid RLM child ledger: ${path}`);
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch {
+		throw invalid();
+	}
+	if (!Check(childLedger, raw) || new Set(raw.children.map((record) => record.id)).size !== raw.children.length)
+		throw invalid();
+	return raw.children;
+}
+
+/** Only the parent lease holder may remove a bad roster from the live path. */
+export function quarantineChildLedger(lease: SessionLease): void {
+	lease.assertHeld();
+	const path = `${lease.sessionPath}.rlm-children.json`;
+	const rejected = `${path}.rejected`;
+	const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
+	renameSync(path, destination);
+	console.error(`Invalid RLM child ledger moved to ${destination}`);
 }
 
 export function writeChildLedger(lease: SessionLease, children: readonly ChildRecord[]): void {

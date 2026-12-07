@@ -20,15 +20,7 @@ export const capabilities = [
 const features = ["create_thinking", "list_children"] as const;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
-const thinking = Type.Union([
-	Type.Literal("off"),
-	Type.Literal("minimal"),
-	Type.Literal("low"),
-	Type.Literal("medium"),
-	Type.Literal("high"),
-	Type.Literal("xhigh"),
-	Type.Literal("max"),
-]);
+const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
 export const socketPath = () => join(getAgentDir(), "daemon", "sdk-v1.sock");
 const text = Type.String({ minLength: 1 });
 const commandSchema = Type.Union([

@@ -184,13 +184,13 @@ export class DaemonInput implements SessionInputController {
 		writeAtomic(`${lease.sessionPath}.held-inputs.json`, JSON.stringify(pending));
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
-	recover(lease: SessionLease) {
+	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {
 		const path = `${lease.sessionPath}.held-inputs.json`;
 		let raw: string;
 		try {
 			raw = readFileSync(path, "utf8");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 			throw error;
 		}
 		let held: ReturnType<typeof decodeHeldInputs>;
@@ -202,8 +202,9 @@ export class DaemonInput implements SessionInputController {
 			const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
 			renameSync(path, destination);
 			console.error(`Held input file moved to ${destination}: ${String(error)}`);
-			return;
+			return [];
 		}
+		const recovered: { input: SessionInput; ticket: InputTicket }[] = [];
 		this.paused ||= held.some((item) => item.paused);
 		for (const [index, item] of held.entries()) {
 			if (this.suspended) throw new Error("Session input is suspended");
@@ -218,11 +219,13 @@ export class DaemonInput implements SessionInputController {
 				writeAtomic(path, JSON.stringify(held.slice(index)));
 				throw error;
 			}
+			recovered.push({ input: item.input as SessionInput, ticket });
 			// Preparation and run failures reject completed even if accepted already settled.
 			void ticket.completed.catch((error) => {
 				if (error !== sessionDisposed) console.error(`Recovered input ${item.id} failed: ${String(error)}`);
 			});
 		}
+		return recovered;
 	}
 	async waitForIdle() {
 		while (this.running) await this.running;
