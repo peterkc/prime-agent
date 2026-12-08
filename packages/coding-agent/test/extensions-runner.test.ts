@@ -688,11 +688,12 @@ describe("ExtensionRunner", () => {
 });
 
 describe("registered extension nested execution", () => {
-	it("uses native mediation and records masked attributed events outside model history", async () => {
+	it("pi-eomou: mediates nested calls, withholds updates with secrets, and audits masked results outside model history", async () => {
 		const secret = "test-secret-8427";
 		const result = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
 		const effects: string[] = [];
 		const providerContext = vi.fn();
+		const nestedUpdates = vi.fn();
 		const outcomes: ExecuteToolResult[] = [];
 		let escaped: ExtensionToolContext["executeTool"] | undefined;
 		let nextTurnAttempt: ExecuteToolResult | undefined;
@@ -702,6 +703,9 @@ describe("registered extension nested execution", () => {
 			extensionFactories: [
 				(pi) => {
 					pi.registerSecretValues([{ label: "fixture", value: secret }]);
+					pi.on("tool_execution_update", (event) => {
+						if (event.toolCallId === "outer/1") nestedUpdates(event);
+					});
 					pi.on("context", async (event) => {
 						providerContext(event.messages);
 						if (escaped) nextTurnAttempt = await escaped("target", { value: "during next turn" });
@@ -735,12 +739,7 @@ describe("registered extension nested execution", () => {
 							effects.push(input.value);
 							if (input.value === "effective:nested")
 								outcomes.push(await ctx.executeTool("target", { value: "recursive" }));
-							update?.(result(`progress ${secret}`));
-							if (input.value === "effective:nested") {
-								const partial = result("before mutation");
-								update?.(partial);
-								partial.content[0].text = secret;
-							}
+							update?.(result("progress"));
 							return { ...result(`final ${secret}`), terminate: true };
 						},
 					});
@@ -794,18 +793,12 @@ describe("registered extension nested execution", () => {
 			expect(effects).toEqual(["effective:direct", "effective:nested"]);
 			expect(harness.getPendingResponseCount()).toBe(0);
 			const events = harness.events.filter((event) => "toolCallId" in event && event.toolCallId === "outer/1");
-			expect(events.map((event) => event.type)).toEqual([
-				"tool_execution_start",
-				"tool_execution_update",
-				"tool_execution_update",
-				"tool_execution_end",
-			]);
+			expect(events.map((event) => event.type)).toEqual(["tool_execution_start", "tool_execution_end"]);
+			expect(nestedUpdates).not.toHaveBeenCalled();
 			expect(events).toMatchObject(
 				events.map(() => ({ parentToolCallId: "outer", extensionPath: expect.any(String) })),
 			);
-			expect(events[1]).toMatchObject({ partialResult: result("progress [fixture]") });
-			expect(events[2]).toMatchObject({ partialResult: result("before mutation") });
-			expect(events[3]).toMatchObject({ result: result("hook [fixture]") });
+			expect(events[1]).toMatchObject({ result: result("hook [fixture]") });
 			const file = harness.sessionManager.getSessionFile();
 			if (!file) throw new Error("Test session is not persistent");
 			const raw = fs.readFileSync(file, "utf8");
@@ -849,6 +842,60 @@ describe("registered extension nested execution", () => {
 			expect(outcomes.slice(7).map((outcome) => outcome.isError)).toEqual([true, true, true, true, true, true]);
 			expect(effects).toEqual(["effective:direct", "effective:nested", "effective:legacy"]);
 			expect(providerContext).toHaveBeenCalledTimes(3);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it.each([
+		{ registration: "no secrets", registerWhileQueued: false, expected: ["before mutation"] },
+		{ registration: "secret registered before delivery", registerWhileQueued: true, expected: [] },
+	])("pi-eomou: delivers nested progress based on $registration", async ({ registerWhileQueued, expected }) => {
+		const result = { content: [{ type: "text" as const, text: "done" }], details: {} };
+		const extensionUpdates: unknown[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("tool_execution_update", (event) => {
+						if (event.toolCallId === "outer/1") extensionUpdates.push(event.partialResult.content);
+					});
+					pi.registerTool({
+						name: "target",
+						label: "Target",
+						description: "Target",
+						parameters: Type.Object({}),
+						execute: async (_id, _args, _signal, update) => {
+							const partial = { ...result, content: [{ type: "text" as const, text: "before mutation" }] };
+							update?.(partial);
+							partial.content[0].text = "after mutation";
+							if (registerWhileQueued) pi.registerSecretValues([{ label: "fixture", value: "test-secret" }]);
+							return result;
+						},
+					});
+					pi.registerTool({
+						name: "outer",
+						label: "Outer",
+						description: "Outer",
+						parameters: Type.Object({}),
+						execute: async (_id, _args, _signal, _update, ctx) => (await ctx.executeTool("target", {})).result,
+					});
+				},
+			],
+		});
+		try {
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("outer", {}, { id: "outer" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("continued"),
+			]);
+			await harness.session.prompt("nest");
+			const clientUpdates = harness.events.flatMap((event) =>
+				event.type === "tool_execution_update" && event.toolCallId === "outer/1"
+					? [event.partialResult.content]
+					: [],
+			);
+			const expectedUpdates = expected.map((text) => [{ type: "text", text }]);
+			expect(clientUpdates).toEqual(expectedUpdates);
+			expect(extensionUpdates).toEqual(expectedUpdates);
 		} finally {
 			harness.cleanup();
 		}

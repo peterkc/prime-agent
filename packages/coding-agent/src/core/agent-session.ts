@@ -5711,6 +5711,8 @@ export class AgentSession {
 		};
 		const emit = (event: NestedToolEvent) =>
 			enqueue(() => {
+				// A secret can be registered after the update is queued.
+				if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 				this._emit(event);
 				return runner.emit(event);
 			});
@@ -5793,6 +5795,7 @@ export class AgentSession {
 							);
 						},
 						(partialResult) => {
+							if (this._secretValues.size > 0) return;
 							if (!controller.signal.aborted && outstanding.has(done))
 								emit({
 									...identity,
