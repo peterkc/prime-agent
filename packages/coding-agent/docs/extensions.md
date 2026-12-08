@@ -2008,6 +2008,8 @@ async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 
 ### Calling another tool from `execute`
 
+The guarded next-turn experiment is off by default and has no production consumer or user setting. It only runs in the isolated read-only fixture. A match selects one native tool call before the provider stream. It does not change the selected model, grant approvals, or restore a staged call after interruption. A miss leaves the ordinary provider path in place.
+
 A tool registered with `pi.registerTool()` can call `await ctx.executeTool(name, args)` while its own `execute` callback is running. The host applies native validation, permission hooks, argument edits, cancellation, and output masking. The returned `{ toolCall, result, isError }` contains a host-issued ID for an admitted call. A refused call has `isError: true` and runs no target code.
 
 Only active tools can be called. Codemode exclusions, recursive calls, a second nesting level, and calls that need an exclusive execution lane are refused. Calls made while the session publishes an agent event, such as from an event handler, are also refused, whether or not the handler awaits them. You cannot save the capability and use it after your outer call ends. A nested `terminate` flag is returned to your tool and does not stop the outer batch.

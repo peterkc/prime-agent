@@ -198,6 +198,7 @@ import {
 	validateGoalBudget,
 	validateGoalObjective,
 } from "./goals.js";
+import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ, guardedOrigins, isGuardedResponse } from "./guarded-turn.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
 import type {
 	HostRequestHandlers,
@@ -557,8 +558,22 @@ export class CompactionSkippedError extends Error {}
 /** Thrown when a session_before_refine extension skips the refinement round. */
 export class RefineSkippedError extends Error {}
 
+interface GuardedFixtureStage {
+	readonly signal: AbortSignal;
+	readonly origin: AssistantMessage;
+	readonly originEntryId: string;
+	readonly outerCallId: string;
+	readonly sessionId: string;
+	readonly runner: ExtensionRunner;
+	readonly successor: AgentTool;
+	readonly schema: string;
+	readonly goal: unknown;
+}
+
 export interface AgentSessionConfig {
 	agent: Agent;
+	/** Only the isolated read-only fixture enables this source. */
+	guardedTurnFixture?: { isApproved(): boolean };
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
 	serviceTierPreference?: ServiceTier;
@@ -1668,6 +1683,10 @@ export class AgentSession {
 	/** Serialized last-emitted queue snapshot, so a mutation pays one stringify, not two. */
 	private _lastSessionActionSnapshot = JSON.stringify({ queuedCount: 0, steering: [], followUps: [] });
 	private _agentEventQueue: Promise<void> = Promise.resolve();
+	private readonly _guardedFixture?: AgentSessionConfig["guardedTurnFixture"];
+	private _guardedStage?: GuardedFixtureStage;
+	private _guardedStagedRun?: AbortSignal;
+	private _guardedEmission?: { id: string; response: AssistantMessage };
 	private readonly _agentEventPublishContext = new AsyncLocalStorage<{ active: boolean }>();
 
 	/** Session-owned actions. Items are never fed into Agent.steer/followUp. */
@@ -1981,6 +2000,8 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this._guardedFixture = config.guardedTurnFixture;
+		if (this._guardedFixture) this.agent.localResponseSource = this._selectGuardedTurn;
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._serviceTierPreference = config.serviceTierPreference ?? config.agent.state.serviceTier;
@@ -2238,6 +2259,24 @@ export class AgentSession {
 	 */
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
+			if (toolCall.name === GUARDED_READ && toolCall.id.startsWith("guarded_")) {
+				const emission = this._guardedEmission;
+				if (emission?.id === toolCall.id) {
+					this._guardedEmission = undefined;
+					await this._agentEventQueue;
+					if (!this._guardedFixture?.isApproved()) return { block: true, reason: "Guarded approval expired" };
+					const entryId = this._rlmAssistantEntryIds.get(emission.response);
+					if (
+						!entryId ||
+						!this.sessionManager.isEntryPersisted(entryId) ||
+						!isGuardedResponse(emission.response, guardedOrigins(this.sessionManager.getBranch()))
+					) {
+						return { block: true, reason: "Guarded call could not be saved before execution" };
+					}
+				} else if (guardedOrigins(this.sessionManager.getEntries()).has(toolCall.id)) {
+					return { block: true, reason: "A guarded call cannot be replayed" };
+				}
+			}
 			const runner = this._extensionRunner;
 			if (!runner.hasHandlers("tool_call")) {
 				return undefined;
@@ -4777,6 +4816,11 @@ export class AgentSession {
 	}
 
 	private _handleAgentEvent = (event: AgentEvent): void => {
+		if (event.type === "agent_end" || event.type === "agent_start") {
+			this._guardedStage = undefined;
+			this._guardedStagedRun = undefined;
+			this._guardedEmission = undefined;
+		}
 		this._createRetryPromiseForAgentEnd(event);
 		if (event.type === "message_start" || event.type === "message_end") {
 			for (const action of this._actionStore.ownedActions()) {
@@ -5738,6 +5782,39 @@ export class AgentSession {
 				return false;
 			}
 		};
+		const stageGuardedTurn =
+			this._guardedFixture && registered.definition.name === GUARDED_PROBE
+				? async () => {
+						if (this._agentEventPublishContext.getStore()?.active) return false;
+						await this._agentEventQueue;
+						if (
+							!accepting ||
+							signal.aborted ||
+							this.agent.signal !== signal ||
+							this._extensionRunner !== runner ||
+							!this.agent.state.pendingToolCalls.has(parentToolCallId) ||
+							this._guardedStagedRun === signal
+						)
+							return false;
+						const originEntryId = this._rlmAssistantEntryIds.get(assistant);
+						const successor = this.agent.state.tools.find((tool) => tool.name === GUARDED_READ);
+						if (!originEntryId || !this.sessionManager.isEntryPersisted(originEntryId) || !successor)
+							return false;
+						this._guardedStagedRun = signal;
+						this._guardedStage = {
+							signal,
+							origin: assistant,
+							originEntryId,
+							outerCallId: parentToolCallId,
+							sessionId: this.sessionId,
+							runner,
+							successor,
+							schema: JSON.stringify(successor.parameters),
+							goal: this._goalState,
+						};
+						return true;
+					}
+				: undefined;
 		const executeTool: ExtensionToolContext["executeTool"] = async (name, args) => {
 			const toolCall: AgentToolCall = {
 				type: "toolCall",
@@ -5827,13 +5904,107 @@ export class AgentSession {
 		signal.addEventListener("abort", onAbort, { once: true });
 		const execution = (async () => {
 			try {
-				return await execute(executeTool);
+				return await execute(executeTool, stageGuardedTurn);
 			} finally {
 				await close();
 			}
 		})();
 		if (grace > 0) disarm = registerToolAbortExpiry(execution, expire);
 		return execution;
+	};
+
+	private _selectGuardedTurn: NonNullable<Agent["localResponseSource"]> = async (previous, model, signal) => {
+		const stage = this._guardedStage;
+		this._guardedStage = undefined;
+		if (!stage || previous?.message !== stage.origin || signal !== stage.signal || signal.aborted) return;
+		await this._agentEventQueue;
+		if (
+			signal.aborted ||
+			model.api !== "openai-completions" ||
+			this.agent.hasQueuedMessages() ||
+			this._shouldStopBeforeTurn() ||
+			this.sessionId !== stage.sessionId ||
+			this._extensionRunner !== stage.runner ||
+			this._goalState !== stage.goal ||
+			this._hasCancelledDispatchCapture() ||
+			!this._guardedFixture?.isApproved()
+		)
+			return;
+
+		const successor = this.agent.state.tools.find((tool) => tool.name === GUARDED_READ);
+		if (
+			successor !== stage.successor ||
+			JSON.stringify(successor.parameters) !== stage.schema ||
+			!previous.context.tools?.includes(successor)
+		)
+			return;
+		const [result] = previous.toolResults;
+		if (
+			previous.toolResults.length !== 1 ||
+			!result ||
+			result.toolCallId !== stage.outerCallId ||
+			result.toolName !== GUARDED_PROBE ||
+			result.isError ||
+			result.content.length !== 1 ||
+			result.content[0].type !== "text" ||
+			result.content[0].text !== "fixture ready"
+		)
+			return;
+		const details: unknown = result.details;
+		if (
+			typeof details !== "object" ||
+			details === null ||
+			!("kind" in details) ||
+			details.kind !== "guarded-fixture-ready" ||
+			!("version" in details) ||
+			details.version !== 1
+		)
+			return;
+
+		const branch = this.sessionManager.getBranch();
+		const leaf = branch.at(-1);
+		if (
+			leaf?.type !== "message" ||
+			leaf.message !== result ||
+			!this.sessionManager.isEntryPersisted(leaf.id) ||
+			branch.filter((entry) => entry.type === "message").at(-2)?.id !== stage.originEntryId
+		)
+			return;
+
+		const callId = `guarded_${randomUUID().replaceAll("-", "")}`;
+		const response: AssistantMessage = {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+			content: [{ type: "toolCall", id: callId, name: GUARDED_READ, arguments: { key: "fixture" } }],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		try {
+			const markerId = this.sessionManager.appendCustomEntryWithRollback(GUARDED_ORIGIN, {
+				version: 1,
+				callId,
+				responseTimestamp: response.timestamp,
+				originCallId: stage.outerCallId,
+				originResultEntryId: leaf.id,
+			});
+			if (!this.sessionManager.isEntryPersisted(markerId)) throw new Error("Guarded origin was not persisted");
+		} catch (error) {
+			if (this.sessionManager.rewritesOnNextPersist() || this.sessionManager.getLeafId() !== leaf.id) throw error;
+			this._extensionRunner.emitError({ extensionPath: "guarded-turn", event: "turn_start", error: String(error) });
+			return;
+		}
+		this._guardedEmission = { id: callId, response };
+		return response;
 	};
 
 	/** Run an active tool through the installed hooks without adding session messages or events. */
@@ -11013,7 +11184,7 @@ export class AgentSession {
 		compactionTimestamp: number | undefined,
 	): number | undefined {
 		const messages = this.agent.state.messages;
-		const estimate = estimateContextTokens(messages);
+		const estimate = estimateContextTokens(messages, guardedOrigins(this.sessionManager.getBranch()));
 		if (estimate.lastUsageIndex !== null) {
 			// Verify the usage source is post-compaction. Kept pre-compaction messages
 			// have stale usage reflecting the old (larger) context and would falsely
@@ -16029,6 +16200,7 @@ export class AgentSession {
 		// If no such assistant exists, context token count is unknown until the next LLM response.
 		const branchEntries = this.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const guarded = guardedOrigins(branchEntries);
 
 		if (latestCompaction) {
 			// Check if there's a valid assistant usage after the compaction boundary
@@ -16038,6 +16210,7 @@ export class AgentSession {
 				const entry = branchEntries[i];
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					const assistant = entry.message;
+					if (isGuardedResponse(assistant, guarded)) continue;
 					if (assistant.stopReason !== "aborted" && assistant.stopReason !== "error") {
 						const contextTokens = calculateContextTokens(assistant.usage);
 						if (contextTokens > 0) {
@@ -16053,7 +16226,7 @@ export class AgentSession {
 			}
 		}
 
-		const estimate = estimateContextTokens(this.messages);
+		const estimate = estimateContextTokens(this.messages, guarded);
 		const percent = (estimate.tokens / contextWindow) * 100;
 
 		return {

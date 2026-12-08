@@ -110,6 +110,85 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 }
 
 describe("agentLoop with AgentMessage", () => {
+	it.each(["match", "miss", "steer", "stop", "abort"] as const)(
+		"pi-se6nm.10 selects a local response only at an eligible %s boundary",
+		async (kind) => {
+			const tool = {
+				name: "read",
+				description: "Read",
+				label: "Read",
+				parameters: Type.Object({}),
+				execute: vi.fn(async () => ({ content: [{ type: "text" as const, text: "value" }], details: {} })),
+			};
+			const context: AgentContext = { messages: [], tools: [tool], systemPrompt: "" };
+			const origin = createAssistantMessage(
+				[{ type: "toolCall", name: "read", id: "origin", arguments: {} }],
+				"toolUse",
+			);
+			const local = createAssistantMessage(
+				[{ type: "toolCall", name: "read", id: "local", arguments: {} }],
+				"toolUse",
+			);
+			const final = createAssistantMessage([{ type: "text", text: "done" }]);
+			const controller = new AbortController();
+			const events: AgentEvent[] = [];
+			const requests: AssistantMessage[] = [];
+			const stream = () => {
+				const reply = requests.length === 0 ? origin : final;
+				requests.push(reply);
+				const out = new MockAssistantStream();
+				out.push({ type: "done", message: reply, reason: reply === origin ? "toolUse" : "stop" });
+				return out;
+			};
+			const config: AgentLoopConfig = {
+				model: createModel(),
+				convertToLlm: identityConverter,
+				shouldStopAfterTurn: () => kind === "stop",
+				getSteeringMessages: async () =>
+					kind === "steer" &&
+					events.some((event) => event.type === "turn_end" && event.message === origin) &&
+					!events.some(
+						(event) =>
+							event.type === "message_end" &&
+							event.message.role === "user" &&
+							event.message.content === "steered",
+					)
+						? [createUserMessage("steered")]
+						: [],
+			};
+			const run = runAgentLoop(
+				[createUserMessage("read")],
+				context,
+				config,
+				(event) => {
+					events.push(event);
+				},
+				controller.signal,
+				stream,
+				(previous) => {
+					if (previous?.message !== origin || kind === "miss") return;
+					if (kind === "abort") controller.abort();
+					return local;
+				},
+			);
+			if (kind === "abort") await expect(run).rejects.toThrow("Request was aborted");
+			else await run;
+			const localResults = events.filter(
+				(event) =>
+					event.type === "message_end" &&
+					event.message.role === "toolResult" &&
+					event.message.toolCallId === "local",
+			);
+			expect(localResults).toHaveLength(kind === "match" ? 1 : 0);
+			expect(events.filter((event) => event.type === "message_end" && event.message === local)).toHaveLength(
+				kind === "match" ? 1 : 0,
+			);
+			expect(tool.execute).toHaveBeenCalledTimes(kind === "match" ? 2 : 1);
+			expect(requests).toHaveLength(kind === "stop" || kind === "abort" ? 1 : 2);
+			expect(events.filter((event) => event.type === "message_update" && event.message === local)).toEqual([]);
+		},
+	);
+
 	it("should preserve a terminal response when abort fires after done", async () => {
 		const context: AgentContext = {
 			systemPrompt: "You are helpful.",

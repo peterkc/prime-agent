@@ -1,0 +1,1 @@
+- Added an opt-in, off-by-default guarded-turn fixture seam: a registered tool can stage one local assistant reply for its immediate continuation, which skips one provider call on a match and never replays a consumed call.

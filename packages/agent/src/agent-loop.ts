@@ -25,6 +25,13 @@ import type {
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
+/** Select a host response instead of streaming. A displaced or first turn has no previous turn. */
+export type LocalResponseSource = (
+	previous: Parameters<NonNullable<AgentLoopConfig["getContinuationMessages"]>>[0] | undefined,
+	model: AgentLoopConfig["model"],
+	signal: AbortSignal | undefined,
+) => AssistantMessage | undefined | Promise<AssistantMessage | undefined>;
+
 const toolAbortExpiry = new WeakMap<Promise<unknown>, () => void>();
 
 /** Notify the host if the native grace for this exact tool execution expires. */
@@ -289,6 +296,7 @@ export async function runAgentLoop(
 	emit: AgentEventSink,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
+	localResponseSource?: LocalResponseSource,
 ): Promise<AgentMessage[]> {
 	const newMessages: AgentMessage[] = [...prompts];
 	const currentContext: AgentContext = {
@@ -303,7 +311,7 @@ export async function runAgentLoop(
 		await emit({ type: "message_end", message: prompt });
 	}
 
-	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, localResponseSource);
 	return newMessages;
 }
 
@@ -313,6 +321,7 @@ export async function runAgentLoopContinue(
 	emit: AgentEventSink,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
+	localResponseSource?: LocalResponseSource,
 ): Promise<AgentMessage[]> {
 	if (context.messages.length === 0) {
 		throw new Error("Cannot continue: no messages in context");
@@ -328,7 +337,7 @@ export async function runAgentLoopContinue(
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
 
-	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, localResponseSource);
 	return newMessages;
 }
 
@@ -346,6 +355,7 @@ async function runLoop(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFn?: StreamFn,
+	localResponseSource?: LocalResponseSource,
 ): Promise<void> {
 	let firstTurn = true;
 	let lastTurn: Parameters<NonNullable<AgentLoopConfig["getContinuationMessages"]>>[0] | undefined;
@@ -366,6 +376,7 @@ async function runLoop(
 			}
 
 			if (pendingMessages.length > 0) {
+				lastTurn = undefined;
 				for (const message of pendingMessages) {
 					await emit({ type: "message_start", message });
 					await emit({ type: "message_end", message });
@@ -375,7 +386,19 @@ async function runLoop(
 				pendingMessages = [];
 			}
 
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFn);
+			const localResponse = localResponseSource
+				? await localResponseSource(lastTurn, config.model, signal)
+				: undefined;
+			let message: AssistantMessage;
+			if (localResponse) {
+				throwIfAborted(signal);
+				currentContext.messages.push(localResponse);
+				await emit({ type: "message_start", message: { ...localResponse } });
+				await emit({ type: "message_end", message: localResponse });
+				message = localResponse;
+			} else {
+				message = await streamAssistantResponse(currentContext, config, signal, emit, streamFn);
+			}
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {

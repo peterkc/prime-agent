@@ -11,13 +11,23 @@ import type { FauxModelDefinition, FauxProviderRegistration, FauxResponseStep, M
 import { getApiProvider, registerFauxProvider, unregisterApiProviders } from "@earendil-works/pi-ai";
 import type { AgentSessionMessageController } from "../../src/core/agent-messages.js";
 import type { AgentObserveController } from "../../src/core/agent-observe.js";
-import { AgentSession, type AgentSessionEvent, type AutoRefineReviewer } from "../../src/core/agent-session.js";
+import {
+	AgentSession,
+	type AgentSessionConfig,
+	type AgentSessionEvent,
+	type AutoRefineReviewer,
+} from "../../src/core/agent-session.js";
 import { AuthStorage } from "../../src/core/auth-storage.js";
 import type { AgentAutonomousConfig } from "../../src/core/autonomous.js";
 import type { ExtensionRunner } from "../../src/core/extensions/index.js";
 import { convertToLlm, HARNESS_DIGEST_CUSTOM_TYPE } from "../../src/core/messages.js";
 import { ModelRegistry } from "../../src/core/model-registry.js";
 import type { SubagentRuntimeHost } from "../../src/core/rlm-runtime.js";
+import {
+	acquireSessionLease,
+	bindSessionWriterLease,
+	SESSION_LEASES_ENABLED_ENV,
+} from "../../src/core/session-lease.js";
 import { SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
@@ -69,6 +79,7 @@ export function getAssistantTexts(harness: Harness): string[] {
 export interface HarnessOptions {
 	api?: string;
 	provider?: string;
+	guardedTurnFixture?: AgentSessionConfig["guardedTurnFixture"];
 	models?: FauxModelDefinition[];
 	settings?: Partial<Settings>;
 	systemPrompt?: string;
@@ -204,6 +215,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 
 	const session = new AgentSession({
 		agent,
+		guardedTurnFixture: options.guardedTurnFixture,
 		sessionManager,
 		settingsManager,
 		cwd: tempDir,
@@ -254,4 +266,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			}
 		},
 	};
+}
+
+/** Run native rotation on a persisted fixture with an isolated writer lease. */
+export function rotateFixture(h: Harness, firstKeptEntryId: string) {
+	const manager = h.sessionManager;
+	const sessionFile = manager.getSessionFile();
+	if (!sessionFile) throw new Error("Rotation fixture must persist to disk");
+	const lease = acquireSessionLease(sessionFile, h.tempDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+	try {
+		bindSessionWriterLease(manager, lease);
+		const compactionId = manager.appendCompaction("Fixture summary", firstKeptEntryId, 4096);
+		return manager.rotateAfterCompaction(compactionId, h.tempDir);
+	} finally {
+		bindSessionWriterLease(manager, undefined);
+		lease?.release();
+	}
 }

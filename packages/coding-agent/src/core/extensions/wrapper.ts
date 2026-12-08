@@ -14,7 +14,10 @@ export type RegisteredToolExecution = (
 	registered: RegisteredTool,
 	id: string,
 	signal: AbortSignal | undefined,
-	execute: (executeTool: ExtensionToolContext["executeTool"]) => Promise<AgentToolResult<unknown>>,
+	execute: (
+		executeTool: ExtensionToolContext["executeTool"],
+		stageGuardedTurn?: ExtensionToolContext["stageGuardedTurn"],
+	) => Promise<AgentToolResult<unknown>>,
 ) => Promise<AgentToolResult<unknown>>;
 
 export const noNestedToolExecution: ExtensionToolContext["executeTool"] = async (name) => ({
@@ -40,8 +43,11 @@ export function wrapRegisteredTool(
 		...wrapToolDefinition(definition),
 		execute: (id, args, signal, update) => {
 			const activeRunner = getRunner();
-			const execute: Parameters<RegisteredToolExecution>[3] = (executeTool) =>
-				definition.execute(id, args, signal, update, activeRunner.createToolContext(sourceInfo.path, executeTool));
+			const execute: Parameters<RegisteredToolExecution>[3] = (executeTool, stageGuardedTurn) => {
+				const ctx = activeRunner.createToolContext(sourceInfo.path, executeTool);
+				if (stageGuardedTurn) ctx.stageGuardedTurn = stageGuardedTurn;
+				return definition.execute(id, args, signal, update, ctx);
+			};
 			return host ? host(registered, id, signal, execute) : execute(noNestedToolExecution);
 		},
 	};
