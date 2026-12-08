@@ -10,6 +10,7 @@
 
 import type {
 	AgentMessage,
+	AgentToolCall,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -422,6 +423,17 @@ export interface ToolRenderContext<TState = any, TArgs = any> {
 	isError: boolean;
 }
 
+export interface ExecuteToolResult {
+	toolCall: AgentToolCall;
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+}
+
+/** Context available to the executing registered tool, not to event or command handlers. */
+export interface ExtensionToolContext extends ExtensionContext {
+	executeTool(name: string, args: unknown): Promise<ExecuteToolResult>;
+}
+
 export type ReplayBuiltInToolName = "bash" | "edit";
 
 /**
@@ -465,7 +477,7 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		params: Static<TParams>,
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
-		ctx: ExtensionContext,
+		ctx: ExtensionToolContext,
 	): Promise<AgentToolResult<TDetails>>;
 
 	/** Custom rendering for tool call display */
@@ -734,6 +746,8 @@ export interface MessageEndEvent {
 
 /** Fired when a tool starts executing */
 export interface ToolExecutionStartEvent {
+	parentToolCallId?: string;
+	extensionPath?: string;
 	type: "tool_execution_start";
 	toolCallId: string;
 	toolName: string;
@@ -742,6 +756,8 @@ export interface ToolExecutionStartEvent {
 
 /** Fired during tool execution with partial/streaming output */
 export interface ToolExecutionUpdateEvent {
+	parentToolCallId?: string;
+	extensionPath?: string;
 	type: "tool_execution_update";
 	toolCallId: string;
 	toolName: string;
@@ -751,6 +767,8 @@ export interface ToolExecutionUpdateEvent {
 
 /** Fired when a tool finishes executing */
 export interface ToolExecutionEndEvent {
+	parentToolCallId?: string;
+	extensionPath?: string;
 	type: "tool_execution_end";
 	toolCallId: string;
 	toolName: string;

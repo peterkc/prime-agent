@@ -5,10 +5,23 @@
  * Tool call and tool result interception is handled by AgentSession via agent-core hooks.
  */
 
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { wrapToolDefinition } from "../tools/tool-definition-wrapper.js";
 import type { ExtensionRunner } from "./runner.js";
-import type { RegisteredTool } from "./types.js";
+import type { ExtensionToolContext, RegisteredTool } from "./types.js";
+
+export type RegisteredToolExecution = (
+	registered: RegisteredTool,
+	id: string,
+	signal: AbortSignal | undefined,
+	execute: (executeTool: ExtensionToolContext["executeTool"]) => Promise<AgentToolResult<unknown>>,
+) => Promise<AgentToolResult<unknown>>;
+
+export const noNestedToolExecution: ExtensionToolContext["executeTool"] = async (name) => ({
+	toolCall: { type: "toolCall", id: "", name, arguments: {} },
+	result: { content: [{ type: "text", text: "No active outer extension tool execution" }], details: {} },
+	isError: true,
+});
 
 type RunnerSource = ExtensionRunner | (() => ExtensionRunner);
 
@@ -16,21 +29,28 @@ function toRunnerGetter(source: RunnerSource): () => ExtensionRunner {
 	return typeof source === "function" ? source : () => source;
 }
 
-/**
- * Wrap a RegisteredTool into an AgentTool.
- * Uses the runner's createContext() for consistent context across tools and event handlers.
- */
-export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: RunnerSource): AgentTool {
+export function wrapRegisteredTool(
+	registered: RegisteredTool,
+	runner: RunnerSource,
+	host?: RegisteredToolExecution,
+): AgentTool {
 	const getRunner = toRunnerGetter(runner);
-	return wrapToolDefinition(registeredTool.definition, () =>
-		getRunner().createContext(registeredTool.sourceInfo.path),
-	);
+	const { definition, sourceInfo } = registered;
+	return {
+		...wrapToolDefinition(definition),
+		execute: (id, args, signal, update) => {
+			const activeRunner = getRunner();
+			const execute: Parameters<RegisteredToolExecution>[3] = (executeTool) =>
+				definition.execute(id, args, signal, update, activeRunner.createToolContext(sourceInfo.path, executeTool));
+			return host ? host(registered, id, signal, execute) : execute(noNestedToolExecution);
+		},
+	};
 }
 
-/**
- * Wrap all registered tools into AgentTools.
- * Uses the runner's createContext() for consistent context across tools and event handlers.
- */
-export function wrapRegisteredTools(registeredTools: RegisteredTool[], runner: RunnerSource): AgentTool[] {
-	return registeredTools.map((registeredTool) => wrapRegisteredTool(registeredTool, runner));
+export function wrapRegisteredTools(
+	registeredTools: RegisteredTool[],
+	runner: RunnerSource,
+	host?: RegisteredToolExecution,
+): AgentTool[] {
+	return registeredTools.map((registeredTool) => wrapRegisteredTool(registeredTool, runner, host));
 }

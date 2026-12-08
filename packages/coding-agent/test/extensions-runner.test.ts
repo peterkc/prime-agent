@@ -5,14 +5,24 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createExtensionRuntime, discoverAndLoadExtensions } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
-import type { ExtensionActions, ExtensionContextActions, ProviderConfig } from "../src/core/extensions/types.js";
+import type {
+	ExecuteToolResult,
+	ExtensionActions,
+	ExtensionContextActions,
+	ExtensionToolContext,
+	ProviderConfig,
+} from "../src/core/extensions/types.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
 import { KeybindingsManager, type KeyId } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { createHarness } from "./suite/harness.js";
 
 describe("ExtensionRunner", () => {
 	let tempDir: string;
@@ -674,5 +684,300 @@ describe("ExtensionRunner", () => {
 
 		await commandContext.fork("entry-2", { position: "at" });
 		expect(fork).toHaveBeenLastCalledWith("entry-2", { position: "at" });
+	});
+});
+
+describe("registered extension nested execution", () => {
+	it("uses native mediation and records masked attributed events outside model history", async () => {
+		const secret = "test-secret-8427";
+		const result = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+		const effects: string[] = [];
+		const providerContext = vi.fn();
+		const outcomes: ExecuteToolResult[] = [];
+		let escaped: ExtensionToolContext["executeTool"] | undefined;
+		let nextTurnAttempt: ExecuteToolResult | undefined;
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { codemodeExcludeTools: ["excluded"] },
+			extensionFactories: [
+				(pi) => {
+					pi.registerSecretValues([{ label: "fixture", value: secret }]);
+					pi.on("context", async (event) => {
+						providerContext(event.messages);
+						if (escaped) nextTurnAttempt = await escaped("target", { value: "during next turn" });
+					});
+					pi.on("tool_call", (event) => {
+						if (event.toolName !== "target") return;
+						if (event.input.value === "deny") return { block: true, reason: "not approved" };
+						event.input.value = `effective:${event.input.value}`;
+					});
+					pi.on("tool_result", (event) => {
+						if (event.toolName === "target") return { content: result(`hook ${secret}`).content };
+					});
+					for (const name of ["excluded", "inactive", "exclusive"])
+						pi.registerTool({
+							name,
+							label: name,
+							description: name,
+							parameters: Type.Object({}),
+							executionMode: name === "exclusive" ? "sequential" : undefined,
+							execute: async () => {
+								effects.push(name);
+								return result(name);
+							},
+						});
+					pi.registerTool({
+						name: "target",
+						label: "Target",
+						description: "Target",
+						parameters: Type.Object({ value: Type.String() }),
+						execute: async (_id, input, _signal, update, ctx) => {
+							effects.push(input.value);
+							if (input.value === "effective:nested")
+								outcomes.push(await ctx.executeTool("target", { value: "recursive" }));
+							update?.(result(`progress ${secret}`));
+							if (input.value === "effective:nested") {
+								const partial = result("before mutation");
+								update?.(partial);
+								partial.content[0].text = secret;
+							}
+							return { ...result(`final ${secret}`), terminate: true };
+						},
+					});
+					pi.registerTool({
+						name: "outer",
+						label: "Outer",
+						description: "Outer",
+						parameters: Type.Object({}),
+						execute: async (_id, _input, _signal, _update, ctx) => {
+							escaped = ctx.executeTool;
+							for (const [name, args] of [
+								["target", { value: "nested" }],
+								["target", {}],
+								["target", { value: "deny" }],
+								["excluded", {}],
+								["inactive", {}],
+								["exclusive", {}],
+							] as const)
+								outcomes.push(await ctx.executeTool(name, args));
+							return result("outer only");
+						},
+					});
+				},
+			],
+		});
+		try {
+			harness.session.setActiveToolsByName(["outer", "target", "excluded", "exclusive"]);
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("target", { value: "direct" }, { id: "direct" })], {
+					stopReason: "toolUse",
+				}),
+			]);
+			await harness.session.prompt("direct");
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("outer", {}, { id: "outer" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("next turn"),
+			]);
+			await harness.session.prompt("nested");
+			expect(effects).toEqual(["effective:direct", "effective:nested"]);
+			expect(outcomes.map((outcome) => outcome.isError)).toEqual([true, false, true, true, true, true, true]);
+			expect(outcomes[1]).toMatchObject({
+				toolCall: { id: "outer/1" },
+				result: { ...result("hook [fixture]"), terminate: true },
+			});
+			expect(nextTurnAttempt).toMatchObject({
+				isError: true,
+				result: result("No active outer extension tool execution"),
+			});
+			if (!escaped) throw new Error("No tool scope captured");
+			expect(await escaped("target", { value: "late" })).toMatchObject({ isError: true });
+			expect(effects).toEqual(["effective:direct", "effective:nested"]);
+			expect(harness.getPendingResponseCount()).toBe(0);
+			const events = harness.events.filter((event) => "toolCallId" in event && event.toolCallId === "outer/1");
+			expect(events.map((event) => event.type)).toEqual([
+				"tool_execution_start",
+				"tool_execution_update",
+				"tool_execution_update",
+				"tool_execution_end",
+			]);
+			expect(events).toMatchObject(
+				events.map(() => ({ parentToolCallId: "outer", extensionPath: expect.any(String) })),
+			);
+			expect(events[1]).toMatchObject({ partialResult: result("progress [fixture]") });
+			expect(events[2]).toMatchObject({ partialResult: result("before mutation") });
+			expect(events[3]).toMatchObject({ result: result("hook [fixture]") });
+			const file = harness.sessionManager.getSessionFile();
+			if (!file) throw new Error("Test session is not persistent");
+			const raw = fs.readFileSync(file, "utf8");
+			expect(raw).not.toContain(secret);
+			const reopened = SessionManager.open(file);
+			const receipts = reopened
+				.getBranch()
+				.filter((entry) => entry.type === "custom" && entry.customType === "extension.nested-tool");
+			expect(receipts).toHaveLength(6);
+			expect(receipts.slice(0, 2)).toMatchObject([
+				{ data: { toolCallId: "outer/1", parentToolCallId: "outer", status: "started" } },
+				{
+					data: {
+						toolCallId: "outer/1",
+						parentToolCallId: "outer",
+						status: "settled",
+						result: result("hook [fixture]"),
+					},
+				},
+			]);
+			const messages = reopened.buildSessionContext().messages;
+			expect(
+				messages.filter((message) => message.role === "toolResult").map((message) => message.toolCallId),
+			).toEqual(["direct", "outer"]);
+			expect(JSON.stringify(messages)).not.toContain("outer/1");
+			expect(providerContext).toHaveBeenCalledTimes(3);
+			expect(JSON.stringify(providerContext.mock.calls)).not.toContain("outer/1");
+			const child = SessionManager.open(file);
+			child.branch(receipts[0].parentId!);
+			expect(
+				child.getBranch().some((entry) => entry.type === "custom" && entry.customType === "extension.nested-tool"),
+			).toBe(false);
+			const legacyEvents = harness.events.length;
+			const legacy = await harness.session.runNestedToolCall("legacy/1", "target", { value: "legacy" });
+			expect(legacy).toEqual({ result: { ...result("hook [fixture]"), terminate: true }, isError: false });
+			expect(harness.events).toHaveLength(legacyEvents);
+			expect(fs.readFileSync(file, "utf8")).toBe(raw);
+			const parentless = harness.session.agent.state.tools.find((tool) => tool.name === "outer");
+			if (!parentless) throw new Error("Parent fixture is not registered");
+			await parentless.execute("not-native", {});
+			expect(outcomes.slice(7).map((outcome) => outcome.isError)).toEqual([true, true, true, true, true, true]);
+			expect(effects).toEqual(["effective:direct", "effective:nested", "effective:legacy"]);
+			expect(providerContext).toHaveBeenCalledTimes(3);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it.each([
+		["return", undefined, false],
+		["throw", undefined, false],
+		["cancel", undefined, false],
+		["return", 100, false],
+		["throw", 100, false],
+		["cancel", 100, false],
+		["return", 100, true],
+		["throw", 100, true],
+		["cancel", 100, true],
+		["cancel then throw", 100, false],
+		["cancel then throw", 100, true],
+	] as const)("joins an unsettled actual execution on %s (grace=%s, settle=%s)", async (exit, grace, settle) => {
+		const result = { content: [{ type: "text" as const, text: "done" }], details: {} };
+		const targetStarted = createDeferred<void>();
+		const targetAborted = createDeferred<void>();
+		const release = createDeferred<typeof result>();
+		const leave = createDeferred<void>();
+		const outerLeaving = createDeferred<void>();
+		let nested: Promise<ExecuteToolResult> | undefined;
+		let effects = 0;
+		const harness = await createHarness({
+			persistSession: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "target",
+						label: "Target",
+						description: "Target",
+						parameters: Type.Object({}),
+						execute: async (_id, _args, signal) => {
+							effects++;
+							signal?.addEventListener("abort", () => targetAborted.resolve(), { once: true });
+							targetStarted.resolve();
+							return release.promise;
+						},
+					});
+					pi.registerTool({
+						name: "outer",
+						label: "Outer",
+						description: "Outer",
+						parameters: Type.Object({}),
+						abortResultGraceMs: grace,
+						execute: async (_id, _args, _signal, _update, ctx) => {
+							nested = ctx.executeTool("target", {});
+							await leave.promise;
+							outerLeaving.resolve();
+							if (exit === "throw" || exit === "cancel then throw") throw new Error("outer throws");
+							return result;
+						},
+					});
+				},
+			],
+		});
+		const call = fauxAssistantMessage([fauxToolCall("outer", {}, { id: "outer" })], { stopReason: "toolUse" });
+		const aborting = exit === "cancel" || exit === "cancel then throw";
+		harness.setResponses(aborting ? [call] : [call, fauxAssistantMessage("continued")]);
+		const cut = createDeferred<unknown[]>();
+		const receipts = () =>
+			harness.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom" && entry.customType === "extension.nested-tool" ? [entry.data] : [],
+				);
+		const unsubscribe = harness.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolCallId === "outer") cut.resolve(receipts());
+		});
+		vi.useFakeTimers();
+		try {
+			const run = harness.session.prompt("nest");
+			await targetStarted.promise;
+			if (aborting) harness.session.agent.abort();
+			else leave.resolve();
+			await targetAborted.promise;
+			if (grace) {
+				await vi.advanceTimersByTimeAsync(50);
+				expect(receipts()).toMatchObject([{ status: "started" }]);
+				if (exit === "cancel then throw" || (exit === "cancel" && settle)) {
+					leave.resolve();
+					await outerLeaving.promise;
+				}
+				if (settle) release.resolve(result);
+				else {
+					await vi.advanceTimersByTimeAsync(49);
+					expect(receipts()).toMatchObject([{ status: "started" }]);
+					await vi.advanceTimersByTimeAsync(1);
+				}
+			}
+			const atFinalization = await cut.promise;
+			expect(atFinalization).toMatchObject([
+				{ status: "started" },
+				settle ? { status: "settled" } : { status: "interrupted", outcome: "unknown" },
+			]);
+			await run;
+			if (!nested) throw new Error("No nested call recorded");
+			await nested;
+			const endCount = () =>
+				harness.events.filter((event) => event.type === "tool_execution_end" && event.toolCallId === "outer/1")
+					.length;
+			expect(endCount()).toBe(1);
+			release.resolve(result);
+			leave.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(endCount()).toBe(1);
+			expect(receipts()).toEqual(atFinalization);
+			const file = harness.sessionManager.getSessionFile();
+			if (!file) throw new Error("Test session is not persistent");
+			const reopened = SessionManager.open(file);
+			expect(
+				reopened
+					.getBranch()
+					.flatMap((entry) =>
+						entry.type === "custom" && entry.customType === "extension.nested-tool" ? [entry.data] : [],
+					),
+			).toEqual(atFinalization);
+			expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain("outer/1");
+			expect(effects).toBe(1);
+			expect(harness.getPendingResponseCount()).toBe(0);
+		} finally {
+			release.resolve(result);
+			leave.resolve();
+			unsubscribe();
+			vi.useRealTimers();
+			harness.cleanup();
+		}
 	});
 });

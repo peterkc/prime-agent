@@ -32,6 +32,7 @@ import type {
 	ExtensionFlag,
 	ExtensionRuntime,
 	ExtensionShortcut,
+	ExtensionToolContext,
 	ExtensionUIContext,
 	InputEvent,
 	InputEventResult,
@@ -723,6 +724,10 @@ export class ExtensionRunner {
 	 * Create an ExtensionContext for use in event handlers and tool execution.
 	 * Context values are resolved at call time, so changes via bindCore/bindUI are reflected.
 	 */
+	createToolContext(ownerPath: string, executeTool: ExtensionToolContext["executeTool"]): ExtensionToolContext {
+		return Object.assign(this.createContext(ownerPath), { executeTool });
+	}
+
 	createContext(ownerPath?: string): ExtensionContext {
 		const runner = this;
 		const getModel = this.getModel;

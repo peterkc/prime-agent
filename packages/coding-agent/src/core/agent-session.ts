@@ -12,8 +12,11 @@ import {
 	type AgentModelOverride,
 	type AgentState,
 	type AgentTool,
+	type AgentToolCall,
 	type AgentToolResult,
 	type GetContinuationMessagesContext,
+	type RunToolCallOptions,
+	registerToolAbortExpiry,
 	runToolCall,
 	type ShouldStopAfterTurnContext,
 	type ThinkingLevel,
@@ -147,9 +150,11 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.js";
 import {
 	type ContextUsage,
+	type ExecuteToolResult,
 	type ExtensionCommandContextActions,
 	type ExtensionErrorListener,
 	ExtensionRunner,
+	type ExtensionToolContext,
 	type ExtensionUIContext,
 	type InputSource,
 	type MessageEndEvent,
@@ -173,6 +178,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.js";
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
+import { noNestedToolExecution, type RegisteredToolExecution } from "./extensions/wrapper.js";
 import {
 	createGoalContextMessage,
 	emptyGoalState,
@@ -452,8 +458,16 @@ type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "ac
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
 
+type NestedToolEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent) & {
+	parentToolCallId: string;
+	extensionPath: string;
+};
+
+const NESTED_TOOL_AUDIT = "extension.nested-tool";
+
 export type AgentSessionEvent =
 	| AgentEvent
+	| NestedToolEvent
 	| {
 			type: "ipython_sent_agent_message";
 			toolCallId: string;
@@ -5627,6 +5641,189 @@ export class AgentSession {
 		return this.agent.state.tools.map((t) => t.name);
 	}
 
+	private _snapshotNestedToolOutput(output: AgentToolResult<unknown>): AgentToolResult<unknown> {
+		try {
+			return structuredClone(this._maskToolOutput(output));
+		} catch {
+			return {
+				content: [{ type: "text", text: "Nested tool output could not be safely copied" }],
+				details: undefined,
+				isError: true,
+			};
+		}
+	}
+
+	private _executeRegisteredTool: RegisteredToolExecution = (registered, parentToolCallId, signal, execute) => {
+		const assistant = this._findLastAssistantMessage();
+		if (
+			!signal ||
+			signal !== this.agent.signal ||
+			signal.aborted ||
+			!this.agent.state.pendingToolCalls.has(parentToolCallId) ||
+			!assistant?.content.some(
+				(part) =>
+					part.type === "toolCall" && part.id === parentToolCallId && part.name === registered.definition.name,
+			)
+		)
+			return execute(noNestedToolExecution);
+
+		const runner = this._extensionRunner;
+		const extensionPath = registered.sourceInfo.path;
+		const attribution = { parentToolCallId, extensionPath };
+		const grace = registered.definition.abortResultGraceMs ?? 0;
+		const controller = new AbortController();
+		const outstanding = new Map<Promise<ExecuteToolResult>, () => void>();
+		let accepting = true;
+		let nextId = 0;
+		let disarm: (() => void) | undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const abortNested = () => {
+			accepting = false;
+			controller.abort();
+		};
+		const expire = () => {
+			abortNested();
+			for (const interrupt of outstanding.values()) interrupt();
+		};
+		const onAbort = () => {
+			abortNested();
+			if (grace <= 0) expire();
+		};
+		const close = async () => {
+			const deadline = Date.now() + grace;
+			abortNested();
+			try {
+				if (outstanding.size === 0) return;
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) expire();
+				// If outer cancellation already started, only the native expiry can end the join.
+				else if (!signal.aborted) timer = setTimeout(expire, remaining);
+				await Promise.all(outstanding.keys());
+			} finally {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", onAbort);
+				disarm?.();
+			}
+		};
+		const enqueue = (publish: () => void | Promise<void>) => {
+			this._agentEventQueue = this._agentEventQueue.then(publish, publish);
+			this._agentEventQueue.catch(() => {});
+		};
+		const emit = (event: NestedToolEvent) =>
+			enqueue(() => {
+				this._emit(event);
+				return runner.emit(event);
+			});
+		const record = (data: object) => {
+			try {
+				this.sessionManager.appendCustomEntryWithRollback(NESTED_TOOL_AUDIT, data);
+				return true;
+			} catch {
+				enqueue(() =>
+					runner.emitError({
+						extensionPath,
+						event: "tool_execution_end",
+						error: "Could not write nested tool audit to the session",
+					}),
+				);
+				return false;
+			}
+		};
+		const executeTool: ExtensionToolContext["executeTool"] = async (name, args) => {
+			const toolCall: AgentToolCall = {
+				type: "toolCall",
+				id: `${parentToolCallId}/${++nextId}`,
+				name,
+				arguments: args as AgentToolCall["arguments"],
+			};
+			const fail = (text: string): ExecuteToolResult => ({
+				toolCall: { ...toolCall, arguments: {} },
+				result: { content: [{ type: "text", text }], details: {} },
+				isError: true,
+			});
+			const active = () => accepting && this.agent.signal === signal && this._extensionRunner === runner;
+			if (!active()) return fail("No active outer extension tool execution");
+			await this._agentEventQueue;
+			if (!active()) return fail("No active outer extension tool execution");
+			const tools = codemodeCallableTools(this.agent.state.tools, this.settingsManager.getCodemodeExcludeTools());
+			const target = tools.find((tool) => tool.name === name);
+			if (!target || name === registered.definition.name) return fail("Tool is inactive, excluded, or recursive");
+			if (target.executionMode === "sequential")
+				return fail("Tool requires an exclusive execution lane already occupied by its parent");
+
+			const identity = { ...attribution, toolCallId: toolCall.id, toolName: name };
+			const auditArgs = this._snapshotNestedToolOutput({ content: [], details: args }).details;
+			const safeCall = { ...toolCall, arguments: auditArgs as AgentToolCall["arguments"] };
+			if (!record({ ...identity, status: "started", args: auditArgs }))
+				return fail("Nested tool audit write failed before dispatch");
+			emit({ ...identity, type: "tool_execution_start", args: auditArgs });
+			let resolveResult!: (outcome: ExecuteToolResult) => void;
+			const done = new Promise<ExecuteToolResult>((resolve) => {
+				resolveResult = resolve;
+			});
+			let settlement: Promise<void> | undefined;
+			const finish = (outcome: ExecuteToolResult, interrupted: boolean) => {
+				if (!outstanding.delete(done)) return;
+				const saved = record(
+					interrupted
+						? { ...identity, status: "interrupted", outcome: "unknown" }
+						: { ...identity, status: "settled", result: outcome.result, isError: outcome.isError },
+				);
+				const final = saved ? outcome : fail("Nested tool audit write failed; outcome unknown");
+				emit({
+					...identity,
+					type: "tool_execution_end",
+					result: structuredClone(final.result),
+					isError: final.isError,
+				});
+				resolveResult(structuredClone(final));
+			};
+			outstanding.set(done, () => finish(fail("Nested tool interrupted; outcome unknown"), true));
+			void (async () => {
+				try {
+					const outcome = await this._runCheckedNestedToolCall(
+						toolCall,
+						[target],
+						assistant,
+						controller.signal,
+						(task) => {
+							settlement = task.then(
+								() => {},
+								() => {},
+							);
+						},
+						(partialResult) => {
+							if (!controller.signal.aborted && outstanding.has(done))
+								emit({
+									...identity,
+									type: "tool_execution_update",
+									args: auditArgs,
+									partialResult: this._snapshotNestedToolOutput(partialResult),
+								});
+						},
+						() => outstanding.has(done),
+					);
+					await settlement;
+					finish({ ...outcome, toolCall: safeCall }, false);
+				} catch {
+					finish(fail("Nested tool dispatch failed"), true);
+				}
+			})();
+			return done;
+		};
+
+		signal.addEventListener("abort", onAbort, { once: true });
+		const execution = (async () => {
+			try {
+				return await execute(executeTool);
+			} finally {
+				await close();
+			}
+		})();
+		if (grace > 0) disarm = registerToolAbortExpiry(execution, expire);
+		return execution;
+	};
+
 	/** Run an active tool through the installed hooks without adding session messages or events. */
 	async runNestedToolCall(
 		callId: string,
@@ -5647,31 +5844,52 @@ export class AgentSession {
 			[...this.agent.state.tools, ...additionalTools],
 			this.settingsManager.getCodemodeExcludeTools(),
 		).filter((tool) => tool.name !== "codemode");
-		const outcome = await runToolCall(
+		return this._runCheckedNestedToolCall(
 			{ type: "toolCall", id: callId, name, arguments: args },
-			{
-				tools: onExecution
-					? tools.map((tool) =>
-							tool.name !== name
-								? tool
-								: {
-										...tool,
-										execute: (...args: Parameters<AgentTool["execute"]>) => {
-											const task = Promise.resolve(tool.execute(...args));
-											onExecution(task);
-											return task;
-										},
-									},
-						)
-					: tools,
-				context: this.agent.state,
-				assistantMessage,
-				beforeToolCall: this.agent.beforeToolCall,
-				afterToolCall: this.agent.afterToolCall,
-				signal,
-			},
+			tools,
+			assistantMessage,
+			signal,
+			onExecution,
 		);
-		const result = this._maskToolOutput(outcome.result);
+	}
+
+	private async _runCheckedNestedToolCall(
+		toolCall: AgentToolCall,
+		tools: readonly AgentTool[],
+		assistantMessage: AssistantMessage,
+		signal?: AbortSignal,
+		onExecution?: (task: Promise<unknown>) => void,
+		onUpdate?: RunToolCallOptions["onUpdate"],
+		isPending?: () => boolean,
+	): Promise<{ result: AgentToolResult<unknown>; isError: boolean }> {
+		const outcome = await runToolCall(toolCall, {
+			tools: onExecution
+				? tools.map((tool) =>
+						tool.name !== toolCall.name
+							? tool
+							: {
+									...tool,
+									execute: (...args: Parameters<AgentTool["execute"]>) => {
+										const task = Promise.resolve(tool.execute(...args));
+										onExecution(task);
+										return task;
+									},
+								},
+					)
+				: tools,
+			context: this.agent.state,
+			assistantMessage,
+			beforeToolCall: this.agent.beforeToolCall,
+			afterToolCall: isPending
+				? (context, signal) =>
+						isPending()
+							? (this.agent.afterToolCall?.(context, signal) ?? Promise.resolve(undefined))
+							: Promise.resolve(undefined)
+				: this.agent.afterToolCall,
+			signal,
+			onUpdate,
+		});
+		const result = isPending ? this._snapshotNestedToolOutput(outcome.result) : this._maskToolOutput(outcome.result);
 		return { result, isError: outcome.isError || result.isError === true };
 	}
 
@@ -11449,7 +11667,7 @@ export class AgentSession {
 				.filter((entry): entry is readonly [string, string[]] => entry !== undefined),
 		);
 		const runner = this._extensionRunner;
-		const wrappedExtensionTools = wrapRegisteredTools(allowedCustomTools, runner);
+		const wrappedExtensionTools = wrapRegisteredTools(allowedCustomTools, runner, this._executeRegisteredTool);
 		// Resolve the runner at call time so a rebuild/reload rebinds built-in tools to the
 		// live runner instead of wedging them on the invalidated one's stale-ctx guard.
 		const wrappedBuiltInTools = wrapRegisteredTools(
