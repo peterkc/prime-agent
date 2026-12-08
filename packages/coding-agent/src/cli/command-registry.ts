@@ -172,7 +172,7 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
 			"--force  Skip readiness checks and confirmation for a restart",
 			"--check  Report readiness without restarting or opening any session",
 			"--horizon <minutes>  Include active jobs due within this many minutes (with --check; default 15)",
-			"--json  Print results as JSON (use --force if confirmation is required)",
+			"--json  Print results as JSON (use --force for non-interactive restarts or when confirmation is required)",
 		],
 		examples: ["restart default --force", "restart work personal", "restart --check --json"],
 	},

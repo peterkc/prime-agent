@@ -265,6 +265,7 @@ function printReadiness(name: string, report: RestartReadinessReport, print = co
 		} else if (
 			session.busyReasons.length === 0 &&
 			session.waitingOnUser.length === 0 &&
+			!session.children.some((child) => child.status === "queued" || child.status === "running") &&
 			session.dueJobs.length === 0
 		) {
 			reasons.unshift("ready");

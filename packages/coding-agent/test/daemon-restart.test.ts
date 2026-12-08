@@ -204,6 +204,35 @@ describe("daemon restart", () => {
 		},
 	);
 
+	it.each(["queued", "running"] as const)(
+		"pi-hpdal lists a session with only a %s child as not ready",
+		async (status) => {
+			readinessDaemon(
+				true,
+				[
+					{
+						sessionId: "parent",
+						busyReasons: [],
+						waitingOnUser: [],
+						children: [{ id: "child", status }],
+						dueJobs: [],
+					},
+				],
+				["a".repeat(64)],
+			);
+			let outputAtPrompt: string[] = [];
+			prompt.mockImplementation(async () => {
+				outputAtPrompt = vi.mocked(console.log).mock.calls.flat();
+				return false;
+			});
+			await runRestart(["default"]);
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(outputAtPrompt).toContain(`default: parent: children: child (${status})`);
+			expect(outputAtPrompt).toContainEqual(expect.stringContaining("0 ready, 1 not ready, 0 unknown"));
+			expect(launch).not.toHaveBeenCalled();
+		},
+	);
+
 	it("pi-hpdal refuses a ready non-interactive restart unless forced, and force skips the check", async () => {
 		Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
 		const wire = readinessDaemon(true, [], []);
@@ -251,12 +280,18 @@ describe("daemon restart", () => {
 		expect(readRestartLog().at(-1)).toMatchObject({ event: "run-end", outcome: "stopped" });
 	});
 
-	it("pi-hpdal reports an idle session as ready and writes no restart files", async () => {
+	it("pi-hpdal reports an idle session with a completed child as ready and writes no restart files", async () => {
 		readinessDaemon(true, [
-			{ sessionId: "idle-session", busyReasons: [], waitingOnUser: [], children: [], dueJobs: [] },
+			{
+				sessionId: "idle-session",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [{ id: "child", status: "done" }],
+				dueJobs: [],
+			},
 		]);
 		await runRestartReadiness(["--check", "--daemon-socket", defaultPath]);
-		expect(console.log).toHaveBeenNthCalledWith(1, "default: idle-session: ready");
+		expect(console.log).toHaveBeenNthCalledWith(1, "default: idle-session: ready; children: child (done)");
 		expect(console.log).toHaveBeenNthCalledWith(2, expect.stringContaining("1 ready, 0 not ready, 0 unknown"));
 		expect(process.exitCode).toBeUndefined();
 		expect(launch).not.toHaveBeenCalled();

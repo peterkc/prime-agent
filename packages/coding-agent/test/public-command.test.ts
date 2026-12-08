@@ -494,6 +494,7 @@ describe("public command routing", () => {
 		expect(mocks.restartCalls).toEqual([]);
 		const details = /socket path.*socket file name.*short name.*restart\.jsonl.*stops at the first daemon that fails/;
 		expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(details));
+		expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(/--json.*--force.*non-interactive restarts/));
 	});
 
 	it("uses force only when explicitly requested for full shutdown", async () => {
