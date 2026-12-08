@@ -2,17 +2,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ChildProcess, fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
 import {
 	type CustomMessageEntry,
 	createAgentSession,
+	DefaultResourceLoader,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
@@ -38,11 +39,11 @@ import {
 	request,
 	type WorkerInbound,
 } from "../../src/daemon/protocol.ts";
-import { childSessionPath } from "../../src/daemon/storage.ts";
+import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
-import type { HostRequestHandlers, KernelSentAgentMessage } from "../../src/kernel/shared.ts";
+import type { HostRequestHandlers, KernelSentAgentMessage, KernelSnapshotConfig } from "../../src/kernel/shared.ts";
 
 const venv = `${ENV_PREFIX}_KERNEL_VENV`;
 const settings = { retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" };
@@ -103,11 +104,12 @@ async function open(
 	cleanups.push(() => hosted.close("restart"));
 	return hosted;
 }
-async function kernel(handlers: HostRequestHandlers, family = true) {
+async function kernel(handlers: HostRequestHandlers, snapshot?: KernelSnapshotConfig) {
 	const manager = new ReplKernelManager({
 		cwd: dir,
 		python: join(process.env[venv]!, process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
-		env: { PRIME_AGENT_KERNEL_FAMILY: family ? "1" : "0" },
+		env: { PRIME_AGENT_KERNEL_FAMILY: "1" },
+		snapshot,
 		hostHandlers: handlers,
 		orphanJournalParent: dir,
 	});
@@ -603,6 +605,72 @@ for target in ('outside', 'remote'):
 			Array(2).fill(expect.stringContaining("Cross-worker observation is not supported")),
 		);
 	});
+});
+
+it("keeps both injected family helpers when a snapshot shadows their names", async () => {
+	const snapshot = { path: join(dir, "family-state.dill"), manifestPath: join(dir, "family-state.json") };
+	const manager = await kernel({}, snapshot);
+	const staged = await manager.execute(`import dill
+values = {"agent_message": "x", "agent_observe": "y", "control": 42}
+with open(${JSON.stringify(snapshot.path)}, "wb") as backup:
+    dill.dump({name: dill.dumps(value) for name, value in values.items()}, backup)`);
+	expect(staged.status, JSON.stringify(staged.error)).toBe("ok");
+	await expect(manager.restoreState()).resolves.toMatchObject({ restored: ["control"], failed: [] });
+	const result = await manager.execute("print(agent_message.__name__, agent_observe.__name__, control)");
+	expect(result.status, JSON.stringify(result.error)).toBe("ok");
+	expect(result.stdout.trim()).toBe("agent_message agent_observe 42");
+});
+
+it("gets a spawned child's snapshot while it is still opening", async () => {
+	const { faux, runtime } = await models();
+	const parent = await open("parent", runtime, faux.getModel());
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const reload = DefaultResourceLoader.prototype.reload;
+	const gate = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementation(async function (
+		this: DefaultResourceLoader,
+	) {
+		entered.resolve();
+		await release.promise;
+		return reload.call(this);
+	});
+	try {
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("ipython", { code: `await rlm.host_request("rlm.run", {"prompt": "child prompt"})` }),
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage("spawned"),
+			fauxAssistantMessage("child answer"),
+		]);
+		await parent.session.prompt("spawn one child");
+		const tool = parent.session.messages.findLast((message) => message.role === "toolResult");
+		expect(tool?.isError, JSON.stringify(tool?.content)).toBe(false);
+		const { sessionPath } = descriptor("parent");
+		const [child] = readChildLedger(sessionPath);
+		expect(child).toBeDefined();
+		await entered.promise;
+		expect(existsSync(childSessionPath(sessionPath, child!.id))).toBe(false);
+		const get = parent.familyHandlers["agent_observe.get"]!({ target: child!.sessionId });
+		const recent = parent.familyHandlers["agent_observe.recent"]!({ target: child!.sessionId });
+		release.resolve();
+		const replies = await Promise.all([get, recent]);
+		for (const reply of replies)
+			expect(reply).toMatchObject({
+				agent: {
+					sessionId: child!.sessionId,
+					relationship: "child",
+					status: expect.stringMatching(/^(idle|running)$/),
+				},
+			});
+		expect(replies[1]).toMatchObject({ messages: expect.any(Array), limit: 8, maxChars: 800 });
+		expect(gate).toHaveBeenCalledTimes(1);
+	} finally {
+		release.resolve();
+		gate.mockRestore();
+	}
 });
 
 it("keeps Python family helpers absent from the standalone tool namespace", async () => {

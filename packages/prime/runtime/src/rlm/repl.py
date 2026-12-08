@@ -74,7 +74,7 @@ _ALWAYS_SKIP = {
     "agent_observe",
 }
 # IPython-injected names that may appear in a snapshot payload; never restored.
-_RESTORE_SKIP = {"In", "Out", "get_ipython"}
+_RESTORE_SKIP = {"In", "Out", "get_ipython", "agent_message", "agent_observe"}
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()

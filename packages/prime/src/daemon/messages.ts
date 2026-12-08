@@ -258,8 +258,18 @@ export function familyMessageHostHandlers(
 			throw new Error(
 				"Cross-worker observation is not supported; use agent_observe.list_agents() for root siblings",
 			);
-		const messages = row.runtime?.session.messages ?? row.transcript?.() ?? [];
-		return { agent: summarize(row, row === self, messages), messages };
+		let runtime = row.runtime;
+		let messages: readonly AgentMessage[];
+		try {
+			messages = runtime?.session.messages ?? row.transcript?.() ?? [];
+		} catch (error) {
+			// A spawned child can appear in the ledger before its transcript exists.
+			if (runtime) throw error;
+			runtime = await row.awaitRuntime?.();
+			if (!runtime) throw error;
+			messages = runtime.session.messages;
+		}
+		return { agent: summarize({ ...row, runtime }, row === self, messages), messages };
 	}
 	return {
 		"agent_message.list_agents": async () => {
