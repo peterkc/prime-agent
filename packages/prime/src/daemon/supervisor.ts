@@ -7,16 +7,20 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
+import type { AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
 	type Command,
 	DaemonError,
 	type Descriptor,
 	decodeCommand,
+	type FamilyRequest,
 	failure,
 	greeting,
 	type Reply,
 	socketPath,
 	type WorkerCommand,
+	type WorkerOpened,
+	type WorkerOutbound,
 } from "./protocol.ts";
 import { childSessionPath, readChildLedger, writeAtomic } from "./storage.ts";
 
@@ -51,9 +55,24 @@ class RootWorker {
 	readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 	readonly exited: Promise<void>;
 	readonly child: ReturnType<typeof launchWorker>;
-	constructor(child: ReturnType<typeof launchWorker>, onExit: () => void) {
+	constructor(
+		child: ReturnType<typeof launchWorker>,
+		onExit: () => void,
+		onFamilyRequest: (request: FamilyRequest) => Promise<unknown>,
+	) {
 		this.child = child;
-		this.child.on("message", (reply: Reply) => {
+		this.child.on("message", async (reply: WorkerOutbound) => {
+			if (reply.type !== undefined) {
+				const { id } = reply;
+				let result: Reply;
+				try {
+					result = { id, success: true, data: await onFamilyRequest(reply) };
+				} catch (error) {
+					result = failure(id, error);
+				}
+				if (this.child.connected) this.child.send({ type: "family_result", reply: result }, () => {});
+				return;
+			}
 			const waiter = this.pending.get(reply.id);
 			if (!waiter) return;
 			this.pending.delete(reply.id);
@@ -83,15 +102,28 @@ class RootWorker {
 			});
 		});
 	}
-	send(command: WorkerCommand): Promise<unknown> {
+	async send(command: WorkerCommand): Promise<unknown> {
 		if (!this.child.connected) throw new DaemonError("command_not_dispatched", "Worker is disconnected");
-		return new Promise((resolve, reject) => {
-			const id = randomUUID();
-			this.pending.set(id, { resolve, reject });
+		const id = randomUUID();
+		const waiter = Promise.withResolvers<unknown>();
+		this.pending.set(id, waiter);
+		try {
 			this.child.send({ id, command }, (error) => {
-				if (error && this.pending.delete(id)) reject(new DaemonError("command_result_uncertain", error.message));
+				if (error) waiter.reject(new DaemonError("command_result_uncertain", error.message));
 			});
-		});
+			if (command.type !== "family_deliver") return await waiter.promise;
+			return await bounded(
+				waiter.promise,
+				OPEN_MS,
+				"Agent message delivery outcome is unknown; do not resend automatically",
+			);
+		} catch (error) {
+			if (error instanceof DaemonError && error.code === "worker_timeout")
+				throw new DaemonError("command_result_uncertain", error.message);
+			throw error;
+		} finally {
+			this.pending.delete(id);
+		}
 	}
 	async terminate() {
 		if (this.child.connected) this.child.disconnect();
@@ -126,6 +158,7 @@ function normalizeStoredSessionName(name?: string): string | undefined {
 }
 interface Root {
 	descriptor: Descriptor;
+	endpoint?: AgentSessionMessageEndpoint;
 	worker?: RootWorker;
 	opening?: Promise<RootWorker>;
 	closing?: Promise<void>;
@@ -165,17 +198,56 @@ export async function supervise(
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
-		const worker = new RootWorker(launch(), () => {
-			if (root.worker === worker) root.worker = undefined;
-		});
+		const worker = new RootWorker(
+			launch(),
+			() => {
+				if (root.worker === worker) root.worker = undefined;
+			},
+			async (request) => {
+				if (stopping || root.removing || root.closing || root.worker !== worker || !root.endpoint)
+					throw new DaemonError("command_not_dispatched", "Sending root is not available");
+				if (request.type === "family_roots") {
+					return [...roots.values()]
+						.filter((peer) => peer !== root && !peer.removing && !peer.closing)
+						.map(
+							(peer): PeerRoot => ({
+								activeSessionId: peer.descriptor.activeSessionId,
+								sessionId: peer.endpoint?.sessionId ?? peer.descriptor.activeSessionId,
+								sessionName: peer.endpoint?.sessionName ?? peer.descriptor.name,
+								cwd: peer.descriptor.cwd,
+								active: !!peer.worker && !peer.opening,
+							}),
+						);
+				}
+				const target = roots.get(request.target);
+				if (!target || target === root || target.removing || target.closing)
+					throw new DaemonError("command_not_dispatched", "Target root sibling is not available");
+				const recipient = await open(target, false);
+				if (
+					stopping ||
+					target.worker !== recipient ||
+					target.removing ||
+					target.closing ||
+					root.worker !== worker ||
+					root.closing ||
+					root.removing
+				)
+					throw new DaemonError("command_not_dispatched", "Root family changed before dispatch");
+				return recipient.send({
+					type: "family_deliver",
+					delivery: { ...request.delivery, from: root.endpoint, fromRelationship: "sibling" },
+				});
+			},
+		);
 		root.worker = worker;
 		root.opening = (async () => {
 			try {
-				await bounded(
+				const result = (await bounded(
 					worker.send({ type: "open", descriptor: root.descriptor, create }),
 					OPEN_MS,
 					"Worker did not open",
-				);
+				)) as WorkerOpened;
+				root.endpoint = result?.endpoint;
 				root.lastError = undefined;
 				return worker;
 			} catch (error) {

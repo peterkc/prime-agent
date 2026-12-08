@@ -518,6 +518,31 @@ export class RlmHost {
 		}
 	}
 
+	/** Every retained direct child, including one whose existing reopen is still pending. */
+	familyChildren() {
+		return [...this.records.values()].flatMap((record) => {
+			if (record.status === "cancelled" || this.deleting.has(record.id)) return [];
+			const live = this.live.get(record.id);
+			const path = childSessionPath(this.lease.sessionPath, record.id);
+			if (!live && !existsSync(path)) return [];
+			return [
+				{
+					record,
+					path,
+					name: this.childName(record),
+					runtime: live?.runtime,
+					awaitRuntime: async () => {
+						await live?.opening;
+						const current = this.records.get(record.id);
+						return current && current.status !== "cancelled" && !this.deleting.has(record.id) && !this.closing
+							? live?.runtime
+							: undefined;
+					},
+				},
+			];
+		});
+	}
+
 	private rosterEntry(record: ChildRecord) {
 		const runtime = this.live.get(record.id)?.runtime;
 		return {

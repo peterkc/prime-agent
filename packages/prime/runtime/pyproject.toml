@@ -23,7 +23,7 @@ requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rlm"]
+packages = ["src/rlm", "src/agent_message", "src/agent_observe"]
 
 [tool.ruff]
 extend-exclude = ["*.md"]

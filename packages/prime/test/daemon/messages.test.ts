@@ -1,0 +1,777 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import * as compat from "@earendil-works/pi-ai/compat";
+import {
+	type CustomMessageEntry,
+	createAgentSession,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acquireSessionLease } from "../../src/daemon/lease.ts";
+import {
+	AGENT_MESSAGE_CUSTOM_TYPE,
+	familyMessageHostHandlers,
+	type LocalFamilyRow,
+	type Member,
+} from "../../src/daemon/messages.ts";
+import { type Descriptor, request } from "../../src/daemon/protocol.ts";
+import { childSessionPath } from "../../src/daemon/storage.ts";
+import { supervise } from "../../src/daemon/supervisor.ts";
+import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
+import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+import type { HostRequestHandlers, KernelSentAgentMessage } from "../../src/kernel/shared.ts";
+
+const venv = `${ENV_PREFIX}_KERNEL_VENV`;
+const settings = { retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" };
+let dir: string;
+let agent: string;
+let setupAt: number;
+let bodyAt: number;
+const cleanups: (() => void | Promise<void>)[] = [];
+beforeEach(() => {
+	setupAt = performance.now();
+	dir = realpathSync(mkdtempSync(join(tmpdir(), "fm-")));
+	agent = join(dir, "a");
+	mkdirSync(agent);
+	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv(venv, process.env[venv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
+	writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
+	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+	bodyAt = performance.now();
+});
+afterEach(async ({ task }) => {
+	const done = performance.now();
+	try {
+		while (cleanups.length) await cleanups.pop()!();
+	} finally {
+		vi.restoreAllMocks();
+		console.info("family timing", task.name, {
+			body: Math.round(done - bodyAt),
+			setup: Math.round(bodyAt - setupAt),
+			cleanup: Math.round(performance.now() - done),
+		});
+	}
+});
+
+function descriptor(name: string): Descriptor {
+	return { activeSessionId: name, cwd: dir, sessionPath: join(dir, `${name}.jsonl`), name };
+}
+async function models() {
+	const faux = fauxProvider({ provider: "faux-family", models: [{ id: "primary" }, { id: "other" }] });
+	const runtime = await ModelRuntime.create({
+		authPath: join(agent, "auth.json"),
+		modelsPath: join(agent, "models.json"),
+	});
+	runtime.registerNativeProvider(faux.provider);
+	return { faux, runtime };
+}
+async function open(
+	name: string,
+	modelRuntime: ModelRuntime,
+	model: NonNullable<Parameters<typeof openHostedSession>[0]["selection"]>["model"],
+) {
+	const hosted = await openHostedSession({
+		descriptor: descriptor(name),
+		agentDir: agent,
+		modelRuntime,
+		create: { depth: 0 },
+		selection: { model },
+	});
+	cleanups.push(() => hosted.close("restart"));
+	return hosted;
+}
+async function kernel(handlers: HostRequestHandlers, family = true) {
+	const manager = new ReplKernelManager({
+		cwd: dir,
+		python: join(process.env[venv]!, process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
+		env: { PRIME_AGENT_KERNEL_FAMILY: family ? "1" : "0" },
+		hostHandlers: handlers,
+		orphanJournalParent: dir,
+	});
+	cleanups.push(async () => {
+		await manager.shutdown();
+	});
+	await manager.start();
+	return manager;
+}
+function received(session: Awaited<ReturnType<typeof open>>["session"]) {
+	return session.sessionManager
+		.getEntries()
+		.filter(
+			(entry): entry is CustomMessageEntry =>
+				entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE,
+		);
+}
+const send = (handlers: HostRequestHandlers, payload: Record<string, unknown>) =>
+	handlers["agent_message.send"]!({ message: "hello", ...payload });
+function saved(name: string, sessionId = name): LocalFamilyRow {
+	return { kind: "local", cwd: dir, endpoint: { sessionName: name, sessionId, runtimeKind: "subagent" } };
+}
+const wrap = (row: LocalFamilyRow, relationship: Member["relationship"]): Member => ({ ...row, relationship });
+
+// Trap dispatch at the two SDK stream entry points and the lower pi-ai Models entry points.
+// A different model, provider, or direct pi-ai call is not filtered out. An already-running
+// recipient's async context belongs to its prompt, not the sender. No clock or process-global flag.
+const sendOrigin = new AsyncLocalStorage<Record<string, unknown>>();
+function trapRequests() {
+	const requests: { send: Record<string, unknown>; model: string; sessionId: string | undefined }[] = [];
+	for (const owner of [
+		ModelRuntime.prototype,
+		Object.getPrototypeOf(createModels()) as Pick<ModelRuntime, "stream" | "streamSimple">,
+	]) {
+		const stream = owner.stream;
+		const streamSimple = owner.streamSimple;
+		vi.spyOn(owner, "stream").mockImplementation(function (this: ModelRuntime, model, context, options) {
+			const origin = sendOrigin.getStore();
+			if (origin) requests.push({ send: origin, model: model.id, sessionId: options?.sessionId });
+			return stream.call(this, model, context, options);
+		});
+		vi.spyOn(owner, "streamSimple").mockImplementation(function (this: ModelRuntime, model, context, options) {
+			const origin = sendOrigin.getStore();
+			if (origin) requests.push({ send: origin, model: model.id, sessionId: options?.sessionId });
+			return streamSimple.call(this, model, context, options);
+		});
+	}
+	const stream = compat.stream;
+	const streamSimple = compat.streamSimple;
+	vi.spyOn(compat, "stream").mockImplementation((model, context, options) => {
+		const origin = sendOrigin.getStore();
+		if (origin) requests.push({ send: origin, model: model.id, sessionId: options?.sessionId });
+		return stream(model, context, options);
+	});
+	vi.spyOn(compat, "streamSimple").mockImplementation((model, context, options) => {
+		const origin = sendOrigin.getStore();
+		if (origin) requests.push({ send: origin, model: model.id, sessionId: options?.sessionId });
+		return streamSimple(model, context, options);
+	});
+	return requests;
+}
+
+describe("live Python family helpers", () => {
+	let session: Awaited<ReturnType<typeof open>>;
+	let manager: ReplKernelManager;
+	let family: Member[];
+	let handlers: HostRequestHandlers;
+	let requests: ReturnType<typeof trapRequests>;
+	beforeEach(async () => {
+		const { faux, runtime } = await models();
+		faux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("ack")));
+		session = await open("recipient", runtime, faux.getModel());
+		family = [];
+		handlers = familyMessageHostHandlers(
+			() => saved("me"),
+			async () => family,
+		);
+		requests = trapRequests();
+		const sendHandler = handlers["agent_message.send"]!;
+		handlers["agent_message.send"] = (payload) => sendOrigin.run(payload, () => sendHandler(payload));
+		manager = await kernel(handlers);
+		bodyAt = performance.now();
+	});
+	afterEach(async () => {
+		if (!session || !requests) return;
+		await session.inputController.waitForIdle();
+		expect(requests.filter((request) => request.sessionId !== session.session.sessionId)).toEqual([]);
+	});
+
+	it.each([
+		["parent", 'receiver_role="parent"'],
+		["sibling", 'receiver_role="sibling", receiver_name="recipient"'],
+		["child", 'receiver_role="child", receiver_name="recipient"'],
+	] as const)("delivers to the selected %s through Python", async (role, args) => {
+		family.push(wrap(session.current(), role));
+		const result = await manager.execute(`await agent_message.send("hello", ${args})`);
+		expect(result.status, JSON.stringify(result)).toBe("ok");
+		expect(result.sentAgentMessages).toEqual([
+			{
+				id: expect.stringMatching(/^agentmsg_/),
+				message: "hello",
+				deliveryStatus: "delivered",
+				receiverRole: role,
+				target: { activeSessionId: "recipient", sessionId: "recipient", sessionName: "recipient" },
+			},
+		]);
+		expect(received(session.session)).toEqual([
+			expect.objectContaining({
+				details: expect.objectContaining({ message: "hello", from: expect.objectContaining({ sessionId: "me" }) }),
+			}),
+		]);
+	});
+
+	it("returns the successful receipt and per-target failure from a family broadcast", async () => {
+		family.push(wrap(session.current(), "parent"), wrap(saved("unavailable"), "sibling"));
+		const result = await manager.execute('import json\nprint(json.dumps(await agent_message.send("all", "hello")))');
+		expect(result.status, JSON.stringify(result)).toBe("ok");
+		expect(JSON.parse(result.stdout)).toEqual({
+			receipts: [
+				expect.objectContaining({
+					deliveryStatus: "delivered",
+					deliveryMode: "steer",
+					deliveredAt: expect.any(String),
+					target: expect.objectContaining({ sessionId: "recipient" }),
+				}),
+				{ target: "unavailable", error: "Target family session is not available" },
+			],
+		});
+		expect(result.sentAgentMessages).toEqual([
+			expect.objectContaining({ deliveryStatus: "delivered", message: "hello" }),
+		]);
+	});
+
+	it.each([
+		["missing", [], "No child matches"],
+		["ambiguous", ["one", "two"], "child selector"],
+	] as const)("refuses a %s family target", async (_, ids, error) => {
+		family.push(
+			wrap(session.current(), "sibling"),
+			...ids.map((id, index) => wrap(index ? saved("recipient", id) : session.current(), "child")),
+		);
+		const result = await manager.execute(
+			'await agent_message.send("hidden", receiver_role="child", receiver_name="recipient")',
+		);
+		expect(result.status).toBe("error");
+		expect(result.error?.evalue).toContain(error);
+		expect(received(session.session)).toEqual([]);
+	});
+
+	it("rejects name-only sends on native transport", async () => {
+		family.push(wrap(session.current(), "sibling"));
+		const result = await manager.execute('await agent_message.send("hidden", receiver_name="recipient")');
+		expect(result.error?.evalue).toContain('Name-only agent messages require agentMessageTransport "cotal"');
+		expect(received(session.session)).toEqual([]);
+	});
+
+	it("refuses the removed roster request with a pointer to observation", async () => {
+		const result = await manager.execute(
+			"from rlm import host_request\nprint(hasattr(agent_message, 'list_agents'))\nawait host_request('agent_message.list_agents')",
+		);
+		expect(result.stdout.trim()).toBe("False");
+		expect(result.error?.evalue).toContain("agent_observe.list_agents()");
+	});
+
+	it("accepts sender identity from the host, not from a raw payload", async () => {
+		family.push(wrap(session.current(), "child"));
+		const result = await manager.execute(`from rlm import host_request
+import json
+print(json.dumps(await host_request('agent_message.send', {'message':'hello', 'receiver_role':'child', 'receiver_name':'recipient', 'from': {'sessionId':'spoof'}})))`);
+		expect(result.status, JSON.stringify(result)).toBe("ok");
+		expect(JSON.parse(result.stdout).from.sessionId).toBe("me");
+		expect(received(session.session)).toEqual([
+			expect.objectContaining({
+				details: expect.objectContaining({ from: expect.objectContaining({ sessionId: "me" }) }),
+			}),
+		]);
+	});
+
+	it.each([
+		['"all", "x", receiver_role="child", receiver_name="recipient"', "broadcast cannot be combined"],
+		['"recipient", "x"', "positional agent_message.send targets"],
+		['"x", receiver_role="child", receiver_name="recipient", mode="follow_up"', "unexpected keyword argument 'mode'"],
+		['"x", receiver_role="child", receiver_name="recipient", can_wait=1', "can_wait must be bool or None"],
+	] as const)("rejects Python argument form %s before the host", async (args, error) => {
+		const bridge = vi.spyOn(handlers, "agent_message.send");
+		const result = await manager.execute(`await agent_message.send(${args})`);
+		expect(result.error?.ename).toBe("TypeError");
+		expect(result.error?.evalue).toContain(error);
+		expect(bridge).not.toHaveBeenCalled();
+	});
+
+	it("carries can_wait false and reply_to through Python and the real parser", async () => {
+		family.push(wrap(session.current(), "sibling"));
+		const result = await manager.execute(
+			'await agent_message.send("hello", receiver_role="sibling", receiver_name="recipient", can_wait=False, reply_to="agentmsg_A-1")',
+		);
+		expect(result.status, JSON.stringify(result)).toBe("ok");
+		expect(received(session.session)).toEqual([
+			expect.objectContaining({ details: expect.objectContaining({ canWait: false, replyTo: "agentmsg_A-1" }) }),
+		]);
+	});
+
+	it("captures the sent event from a detached task after its cell returns", async () => {
+		family.push(wrap(session.current(), "sibling"));
+		let late: KernelSentAgentMessage | undefined;
+		const before = await manager.execute(
+			`import asyncio
+release = asyncio.Event()
+async def send_later():
+    await release.wait()
+    await agent_message.send("hello later", receiver_role="sibling", receiver_name="recipient")
+worker = asyncio.create_task(send_later())`,
+			{
+				onLateSentAgentMessage: (message) => {
+					late = message;
+				},
+			},
+		);
+		expect(before.status, JSON.stringify(before)).toBe("ok");
+		expect(before.sentAgentMessages).toBeUndefined();
+		const after = await manager.execute("release.set()\nawait worker");
+		expect(after.status, JSON.stringify(after)).toBe("ok");
+		expect(late).toMatchObject({
+			message: "hello later",
+			deliveryStatus: "delivered",
+			receiverRole: "sibling",
+		});
+	});
+});
+
+describe("native admission and scheduling", () => {
+	let session: Awaited<ReturnType<typeof open>>;
+	let fixture: Awaited<ReturnType<typeof models>>;
+	let handlers: HostRequestHandlers;
+	beforeEach(async () => {
+		fixture = await models();
+		fixture.faux.setResponses([fauxAssistantMessage("ack")]);
+		session = await open("receiver", fixture.runtime, fixture.faux.getModel());
+		handlers = familyMessageHostHandlers(
+			() => saved("sender"),
+			async () => [wrap(session.current(), "sibling")],
+		);
+		bodyAt = performance.now();
+	});
+	const target = { receiver_role: "sibling", receiver_name: "receiver" };
+
+	it.each([
+		["omitted", {}, {}],
+		["boolean false", { can_wait: false }, { canWait: false }],
+		["boolean true", { can_wait: true }, { canWait: true }],
+		["valid reply ID", { reply_to: "agentmsg_a-Z_87" }, { replyTo: "agentmsg_a-Z_87" }],
+	] as const)("host keeps %s scheduling fields", async (_, options, expected) => {
+		const receipt = await send(handlers, { ...target, ...options });
+		expect(receipt).toMatchObject({
+			deliveryStatus: "delivered",
+			deliveredAt: expect.any(String),
+			deliveryMode: "steer",
+		});
+		const [entry] = received(session.session);
+		expect(entry?.details).toMatchObject(expected);
+		for (const field of ["canWait", "replyTo"]) {
+			if (!Object.hasOwn(expected, field)) expect(entry?.details).not.toHaveProperty(field);
+		}
+	});
+
+	it.each([
+		["non-boolean can_wait", { can_wait: "yes" }, "can_wait must be a boolean"],
+		["non-string reply_to", { reply_to: false }, "reply_to must be a nonempty message ID"],
+		["empty reply_to", { reply_to: "" }, "reply_to must be a nonempty message ID"],
+		["bad character in reply_to", { reply_to: "agentmsg_a.b" }, "reply_to must be a nonempty message ID"],
+		["bare agentmsg_ prefix", { reply_to: "agentmsg_" }, "reply_to must be a nonempty message ID"],
+	] as const)("host refuses %s with no delivery", async (_, options, error) => {
+		await expect(send(handlers, { ...target, ...options })).rejects.toThrow(error);
+		expect(received(session.session)).toEqual([]);
+		expect(session.inputController.queuedCount).toBe(0);
+	});
+
+	it("steers a can_wait send to a busy sibling without a send-origin model request", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		fixture.faux.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("continued");
+			},
+			fauxAssistantMessage("saw steer"),
+		]);
+		const requests = trapRequests();
+		const events: string[] = [];
+		const unsubscribe = session.session.subscribe(({ type }) => events.push(type));
+		cleanups.push(unsubscribe);
+		const prompt = session.session.prompt("keep running");
+		const input = { ...target, can_wait: true };
+		try {
+			await started.promise;
+			const receipt = await sendOrigin.run(input, () => send(handlers, input));
+			expect(receipt).toMatchObject({
+				deliveryStatus: "queued",
+				queuedAt: expect.any(String),
+				schedulingFallback: "steer",
+				deliveryMode: "steer",
+			});
+			expect(received(session.session)).toEqual([]);
+			expect(requests).toEqual([]);
+		} finally {
+			release.resolve();
+			await prompt;
+			await session.inputController.waitForIdle();
+		}
+		expect(events.filter((type) => type === "agent_start")).toHaveLength(1);
+		expect(received(session.session)).toEqual([
+			expect.objectContaining({ details: expect.objectContaining({ canWait: true, deliveryMode: "steer" }) }),
+		]);
+	});
+
+	it("normalizes the accepted body and rejects a body over the size cap", async () => {
+		await expect(send(handlers, { ...target, message: "x".repeat(16_385) })).rejects.toThrow("too long");
+		await expect(send(handlers, { ...target, message: "  hello  " })).resolves.toMatchObject({ message: "hello" });
+		expect(received(session.session)).toHaveLength(1);
+	});
+
+	it("bounds pending inputs before admitting another message", async () => {
+		session.inputController.suspend("user-stop");
+		for (let i = 0; i < 20; i++)
+			session.inputController.admit({ type: "user", text: `held ${i}`, behavior: "steer" });
+		await expect(send(handlers, target)).rejects.toThrow("too many pending messages");
+		expect(session.inputController.queuedCount).toBe(20);
+		expect(received(session.session)).toEqual([]);
+	});
+
+	it("limits a sender-target pair to three admissions per refill interval", async () => {
+		const time = vi.spyOn(Date, "now").mockReturnValue(1000);
+		try {
+			// The rate bucket captures Date.now when the handlers are created.
+			handlers = familyMessageHostHandlers(
+				() => saved("sender"),
+				async () => [wrap(session.current(), "sibling")],
+			);
+			session.inputController.suspend("user-stop");
+			for (let i = 0; i < 3; i++)
+				await expect(send(handlers, target)).resolves.toMatchObject({ deliveryStatus: "queued" });
+			await expect(send(handlers, target)).rejects.toThrow("rate limit exceeded");
+			expect(session.inputController.queuedCount).toBe(3);
+			time.mockReturnValue(2000);
+			await expect(send(handlers, target)).resolves.toMatchObject({ deliveryStatus: "queued" });
+		} finally {
+			time.mockRestore();
+		}
+	});
+});
+
+describe("family observation", () => {
+	let recent: NonNullable<HostRequestHandlers[string]>;
+	let handlers: HostRequestHandlers;
+	let child: LocalFamilyRow;
+	beforeEach(() => {
+		child = {
+			...saved("child", "child-989"),
+			transcript: () =>
+				Array.from({ length: 51 }, (_, i) => ({ role: "user", timestamp: i, content: `${i}:${"x".repeat(2010)}` })),
+		};
+		handlers = familyMessageHostHandlers(
+			() => saved("self"),
+			async () => [
+				wrap(child, "child"),
+				{
+					kind: "remote",
+					relationship: "sibling",
+					endpoint: { sessionId: "remote", activeSessionId: "remote", runtimeKind: "top-level" },
+					cwd: dir,
+					active: true,
+					send: async () => {
+						throw new Error("unexpected send");
+					},
+				},
+			],
+		);
+		recent = handlers["agent_observe.recent"]!;
+	});
+
+	it("clips recent counts and characters at the upper bounds", async () => {
+		const snap = await recent({ target: "989", limit: 50, max_chars: 2000 });
+		expect(snap).toMatchObject({ limit: 50, maxChars: 2000, truncated: true });
+		const previews = snap.messages as { index: number; text: string; truncated: boolean }[];
+		expect(previews.map(({ index }) => index)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+		expect(previews.map(({ text }) => text.length)).toEqual(Array(50).fill(2000));
+		expect(previews.every(({ truncated }) => truncated)).toBe(true);
+	});
+
+	it.each([
+		["count below minimum", { limit: 0 }, "1 and 50"],
+		["count above maximum", { limit: 51 }, "1 and 50"],
+		["characters below minimum", { max_chars: 79 }, "80 and 2000"],
+		["characters above maximum", { max_chars: 2001 }, "80 and 2000"],
+	] as const)("refuses observation with %s", async (_, args, bound) => {
+		const read = vi.spyOn(child, "transcript");
+		await expect(recent({ target: "child", ...args })).rejects.toThrow(bound);
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it("lists family only and refuses observing an unrelated target or a cross-worker root", async () => {
+		const manager = await kernel(handlers);
+		const result = await manager.execute(`import json
+print(json.dumps(await agent_observe.list_agents()))
+for target in ('outside', 'remote'):
+    for call in (agent_observe.get_agent, agent_observe.recent_messages):
+        try:
+            await call(target)
+        except RuntimeError as error:
+            print(str(error))`);
+		expect(result.status, JSON.stringify(result)).toBe("ok");
+		const [intro, ...errors] = result.stdout.trim().split("\n");
+		expect(JSON.parse(intro!)).toEqual({
+			current: expect.objectContaining({ sessionId: "self", isCurrent: true }),
+			agents: [
+				expect.objectContaining({ sessionId: "child-989", relationship: "child", status: "inactive" }),
+				expect.objectContaining({ sessionId: "remote", relationship: "sibling", status: "running" }),
+			],
+		});
+		expect(errors).toHaveLength(4);
+		expect(errors.slice(0, 2)).toEqual(Array(2).fill(expect.stringContaining("No family agent matches")));
+		expect(errors.slice(2)).toEqual(
+			Array(2).fill(expect.stringContaining("Cross-worker observation is not supported")),
+		);
+	});
+});
+
+it("keeps Python family helpers absent from the standalone tool namespace", async () => {
+	const { runtime, faux } = await models();
+	const { resourceLoader, settingsManager } = await loadWorkerResources(dir, agent);
+	const { session } = await createAgentSession({
+		cwd: dir,
+		agentDir: agent,
+		modelRuntime: runtime,
+		model: faux.getModel(),
+		resourceLoader,
+		settingsManager,
+		sessionManager: SessionManager.inMemory(),
+	});
+	cleanups.push(() => session.dispose());
+	await session.bindExtensions({ mode: "rpc" });
+	faux.setResponses([
+		{
+			...fauxAssistantMessage(""),
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "toolCall",
+					id: "plain-cell",
+					name: "ipython",
+					arguments: { code: 'print("agent_message" in globals(), "agent_observe" in globals())' },
+				},
+			],
+		},
+		fauxAssistantMessage("plain done"),
+	]);
+	await session.prompt("run the cell");
+	const cell = session.messages.findLast((message) => message.role === "toolResult");
+	expect(cell).toMatchObject({
+		isError: false,
+		content: [expect.objectContaining({ text: expect.stringContaining("False False") })],
+	});
+});
+
+describe("retained direct children", () => {
+	let parent: Awaited<ReturnType<typeof openHostedSession>>;
+	let childId: string;
+	let childPath: string;
+	let openChild: () => Promise<void>;
+	let scheduleCount: number;
+	beforeEach(async () => {
+		const { faux, runtime } = await models();
+		faux.setResponses([fauxAssistantMessage("read the message")]);
+		const root = await open("parent", runtime, faux.getModel());
+		await root.close("restart");
+		const { sessionPath } = descriptor("parent");
+		const id = `sub-${randomUUID()}`;
+		childId = randomUUID();
+		childPath = childSessionPath(sessionPath, id);
+		mkdirSync(dirname(childPath), { recursive: true });
+		const header = {
+			type: "session",
+			version: 3,
+			id: childId,
+			cwd: dir,
+			parentSession: sessionPath,
+			rlmDepth: 1,
+			timestamp: new Date().toISOString(),
+		};
+		const entry = {
+			type: "message",
+			id: "33333333",
+			parentId: null,
+			timestamp: header.timestamp,
+			message: { role: "user", content: "saved family transcript", timestamp: 1 },
+		};
+		writeFileSync(childPath, `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
+		writeFileSync(
+			`${sessionPath}.rlm-children.json`,
+			JSON.stringify({
+				version: 1,
+				children: [
+					{
+						id,
+						sessionId: childId,
+						name: "retained",
+						status: "done",
+						label: "family child",
+						depth: 1,
+						maxDepth: 2,
+						startedAt: 1,
+					},
+				],
+			}),
+		);
+		const admitted = Promise.withResolvers<void>();
+		cleanups.push(() => admitted.resolve());
+		scheduleCount = 0;
+		parent = await openHostedSession({
+			descriptor: descriptor("parent"),
+			agentDir: agent,
+			modelRuntime: runtime,
+			scheduleChildReopen: (callback) => {
+				scheduleCount++;
+				const opening = admitted.promise.then(callback);
+				openChild = () => {
+					admitted.resolve();
+					return opening;
+				};
+				return opening;
+			},
+		});
+		cleanups.push(async () => {
+			admitted.resolve();
+			await parent.close("restart");
+		});
+		bodyAt = performance.now();
+	});
+
+	it("reads a passive family transcript and sends through its already-scheduled reopen", async () => {
+		const handlers = parent.familyHandlers;
+		const roster = await handlers["agent_observe.list"]!({});
+		expect(roster.agents).toEqual([
+			expect.objectContaining({ sessionId: childId, relationship: "child", status: "inactive" }),
+		]);
+		const recent = await handlers["agent_observe.recent"]!({ target: "retained", limit: 1, max_chars: 80 });
+		expect(recent.messages).toEqual([expect.objectContaining({ role: "user", text: "saved family transcript" })]);
+		const sendResult = send(handlers, { receiver_role: "child", receiver_name: "retained" });
+		await openChild();
+		await expect(sendResult).resolves.toMatchObject({ deliveryStatus: "delivered", target: { sessionId: childId } });
+		expect(scheduleCount).toBe(1);
+		const child = SessionManager.open(childPath);
+		expect(child.getEntries().filter((entry) => entry.type === "custom_message")).toEqual([
+			expect.objectContaining({
+				customType: AGENT_MESSAGE_CUSTOM_TYPE,
+				details: expect.objectContaining({ fromRelationship: "parent", message: "hello" }),
+			}),
+		]);
+	});
+
+	it("refuses a retained target after its reopen failed without opening it again", async () => {
+		const lease = acquireSessionLease(childPath);
+		try {
+			await openChild();
+		} finally {
+			lease.release();
+		}
+		await expect(send(parent.familyHandlers, { receiver_role: "child", receiver_name: "retained" })).rejects.toThrow(
+			"Target family session is not available",
+		);
+		expect(scheduleCount).toBe(1);
+		expect(
+			SessionManager.open(childPath)
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message"),
+		).toEqual([]);
+	});
+});
+
+describe("private root worker relay", () => {
+	let sender: Descriptor;
+	let recipient: Descriptor;
+	beforeEach(async () => {
+		const server = createServer(async (incoming, response) => {
+			let body = "";
+			for await (const part of incoming) body += part;
+			const last = JSON.parse(body).messages.at(-1).content;
+			const delta =
+				last === "send now" || last?.[0]?.text === "send now"
+					? {
+							tool_calls: [
+								{
+									index: 0,
+									id: "relay-cell",
+									type: "function",
+									function: {
+										name: "ipython",
+										arguments: JSON.stringify({
+											code: 'import json\nprint(json.dumps(await agent_message.send("hello remote", receiver_role="sibling", receiver_name="target")))',
+										}),
+									},
+								},
+							],
+						}
+					: { content: "ack" };
+			response.setHeader("content-type", "text/event-stream");
+			response.end(
+				`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk", model: "echo", choices: [{ index: 0, delta, finish_reason: "tool_calls" in delta ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+			);
+		});
+		server.listen(0, "127.0.0.1");
+		cleanups.push(async () => {
+			server.closeAllConnections();
+			await new Promise<void>((done) => server.close(() => done()));
+		});
+		await once(server, "listening");
+		writeFileSync(
+			join(agent, "models.json"),
+			JSON.stringify({
+				providers: {
+					local: {
+						baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+						api: "openai-completions",
+						apiKey: "fixture",
+						models: [{ id: "echo" }],
+					},
+				},
+			}),
+		);
+		const ready = Promise.withResolvers<void>();
+		const running = supervise(
+			() =>
+				fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+					stdio: ["ignore", "ignore", "inherit", "ipc"],
+					execArgv: [],
+				}),
+			() => ready.resolve(),
+		);
+		await Promise.race([running, ready.promise]);
+		cleanups.push(async () => {
+			try {
+				await request({ type: "shutdown" });
+			} finally {
+				await running;
+			}
+		});
+		[sender, recipient] = (await Promise.all(
+			["origin", "target"].map(
+				async (name) => (await request({ type: "create", cwd: dir, name, model: "local/echo" })) as Descriptor,
+			),
+		)) as [Descriptor, Descriptor];
+		bodyAt = performance.now();
+	});
+
+	it("relays a root sibling message to another process without a public send command", async () => {
+		await request({ type: "prompt", activeSessionId: sender.activeSessionId, message: "send now" });
+		await request({ type: "wait_for_idle", activeSessionId: sender.activeSessionId });
+		await request({ type: "wait_for_idle", activeSessionId: recipient.activeSessionId });
+		const entries = SessionManager.open(recipient.sessionPath).getEntries();
+		const agentMessages = entries.filter(
+			(entry) => entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE,
+		);
+		expect(agentMessages).toEqual([
+			expect.objectContaining({
+				details: expect.objectContaining({
+					message: "hello remote",
+					fromRelationship: "sibling",
+					from: expect.objectContaining({
+						activeSessionId: sender.activeSessionId,
+						sessionId: sender.activeSessionId,
+					}),
+					target: expect.objectContaining({ activeSessionId: recipient.activeSessionId }),
+				}),
+			}),
+		]);
+	});
+});

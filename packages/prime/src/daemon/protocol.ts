@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
+import type { AgentMessageDelivery, AgentSessionMessageEndpoint } from "./messages.ts";
 
 export const protocol = { name: "prime.sdk.daemon", version: 1 } as const;
 export const capabilities = [
@@ -98,10 +99,22 @@ export interface Descriptor {
 export type WorkerCommand =
 	| { type: "open"; descriptor: Descriptor; create: boolean }
 	| Extract<Command, { type: "prompt" }>
+	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| { type: "abort" | "wait_for_idle" | "close" };
 export interface WorkerRequest {
+	type?: undefined;
 	id: string;
 	command: WorkerCommand;
+}
+// Internal messages travel only on the supervisor's fork IPC channel, never the public socket.
+export type FamilyRequest =
+	| { type: "family_roots"; id: string }
+	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery };
+export type WorkerInbound = WorkerRequest | { type: "family_result"; reply: Reply };
+export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest;
+export interface WorkerOpened {
+	opened: true;
+	endpoint: AgentSessionMessageEndpoint;
 }
 export const rootCreated = Type.Object({
 	activeSessionId: text,
