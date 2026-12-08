@@ -548,9 +548,11 @@ export class RlmSpawnLedger {
 	 * dropped and logged, never fails the whole family. With metadataArtifact,
 	 * rows without that artifact retain topology but omit transcript display fields.
 	 */
-	family(metadataArtifact?: string): Promise<SessionInfo[]> {
+	family(metadataArtifact?: string, strict = false): Promise<SessionInfo[]> {
 		// Capture ordered topology first; transcript metadata must not block worker roster reads or appends.
-		return this.enqueue(() => this.liveEdgesUnlocked()).then((alive) => this.familyUnlocked(alive, metadataArtifact));
+		return this.enqueue(() => this.liveEdgesUnlocked(undefined, strict)).then((alive) =>
+			this.familyUnlocked(alive, metadataArtifact, strict),
+		);
 	}
 
 	/** Same-parent rows for a child session path, including the child itself. */
@@ -667,6 +669,7 @@ export class RlmSpawnLedger {
 
 	private async liveEdgesUnlocked(
 		edges = [...this.replaySyncCached().values()].filter((edge) => !edge.deleted),
+		strict = false,
 	): Promise<RlmLedgerEdge[]> {
 		const statCache = new Map<string, boolean>();
 		const exists = async (path: string): Promise<boolean> => {
@@ -675,7 +678,8 @@ export class RlmSpawnLedger {
 			let ok = false;
 			try {
 				ok = (await stat(path)).isFile();
-			} catch {
+			} catch (error) {
+				if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				ok = false;
 			}
 			statCache.set(path, ok);
@@ -693,7 +697,11 @@ export class RlmSpawnLedger {
 		return alive;
 	}
 
-	private async familyUnlocked(alive: RlmLedgerEdge[], metadataArtifact?: string): Promise<SessionInfo[]> {
+	private async familyUnlocked(
+		alive: RlmLedgerEdge[],
+		metadataArtifact?: string,
+		strict = false,
+	): Promise<SessionInfo[]> {
 		// One replay, one stat snapshot: byChild comes from the same alive set that emits child rows,
 		// so a child whose dead edge was reconciled away degrades to a root row instead of vanishing.
 		const byChild = new Map<string, RlmLedgerEdge>();
@@ -704,7 +712,8 @@ export class RlmSpawnLedger {
 		let rootEntries: string[] = [];
 		try {
 			rootEntries = await readdir(this.canonicalSessionsDir);
-		} catch {
+		} catch (error) {
+			if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			rootEntries = [];
 		}
 		for (const entry of rootEntries.filter((name) => name.endsWith(".jsonl")).sort()) {

@@ -720,6 +720,20 @@ If preparation or manifest validation fails, prepared workers are released and a
 
 ## prime-agent restart
 
+Run `prime-agent restart --check` to see what a restart might interrupt without
+restarting a daemon or opening a session. Use the same daemon names or
+`--daemon-socket <path>` as for `restart`; no selector checks all reachable daemons.
+Add `--json` for one report per daemon. Each report shows the sample time,
+work in progress, child status, and pending dialog methods without dialog text.
+It also shows overdue jobs and active cron jobs or heartbeats due within 15
+minutes. Change that window with `--horizon <minutes>`. Paused jobs do not count.
+Unavailable worker or schedule data is unknown, not idle. Client-owned sessions
+are not inspected. A check can become stale as soon as work changes.
+
+The check exits 0 when it runs, even if it reports reasons to wait or unknown
+coverage. It exits nonzero if a selected daemon cannot run the check, including
+older daemons that do not support it. It does not write a restart log or status file.
+
 `prime-agent restart` restarts the selected daemons one at a time.
 Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.
 With `--json`, these lines go to stderr, and stdout lists only the daemons the run attempted.

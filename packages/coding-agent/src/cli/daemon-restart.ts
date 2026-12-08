@@ -2,8 +2,14 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import { ENV_SESSION_DIR, getAgentDir, VERSION } from "../config.js";
+import { DaemonCapabilityUnavailableError, DaemonClient } from "../modes/daemon/daemon-client.js";
 import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js";
 import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../modes/daemon/daemon-worker-protocol.js";
+import {
+	parseRestartReadinessReport,
+	type RestartReadinessReport,
+	restartReadinessDeadline,
+} from "../modes/daemon/restart-readiness.js";
 import { normalizeSocketPath } from "../utils/daemon-socket-path.js";
 import { type DaemonInfo, discoverDaemons, planShutdownConfirmation } from "./daemon-ps.js";
 import { createRestartLog, type RestartOutcome, type RestartResultCode } from "./daemon-restart-log.js";
@@ -19,6 +25,7 @@ interface RestartOptions {
 	readonly socketPath?: string;
 	readonly force: boolean;
 	readonly json: boolean;
+	readonly horizonMinutes: number;
 }
 
 interface RestartTarget {
@@ -36,12 +43,30 @@ function parseRestartOptions(args: readonly string[]): RestartOptions | { readon
 	let socketPath: string | undefined;
 	let force = false;
 	let json = false;
+	let check = false;
+	let horizonMinutes: number | undefined;
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index]!;
 		switch (arg) {
 			case "--force":
 				force = true;
 				break;
+			case "--check":
+				check = true;
+				break;
+			case "--horizon": {
+				const value = args[++index];
+				if (
+					horizonMinutes !== undefined ||
+					!value ||
+					!/^\d+$/.test(value) ||
+					restartReadinessDeadline(Date.now(), Number(value)) === undefined
+				) {
+					return { error: "--horizon requires one nonnegative whole number of minutes." };
+				}
+				horizonMinutes = Number(value);
+				break;
+			}
 			case "--json":
 				json = true;
 				break;
@@ -61,7 +86,9 @@ function parseRestartOptions(args: readonly string[]): RestartOptions | { readon
 	if (names.length > 0 && socketPath !== undefined) {
 		return { error: "Daemon names cannot be combined with --daemon-socket." };
 	}
-	return { names, socketPath, force, json };
+	if (horizonMinutes !== undefined && !check) return { error: "--horizon requires --check." };
+	if (force && check) return { error: "--check cannot be combined with --force." };
+	return { names, socketPath, force, json, horizonMinutes: horizonMinutes ?? 15 };
 }
 
 function restartTarget(daemon: DaemonInfo): RestartTarget {
@@ -208,6 +235,78 @@ function printRestartResult(result: RestartResult): void {
 				? "not running"
 				: "restarted";
 	console.log(`${result.name}: ${outcome} (restored ${restored}, resumed ${resumed}, failed ${failed})`);
+}
+
+function printReadiness(name: string, report: RestartReadinessReport): void {
+	let ready = 0;
+	let unknown = 0;
+	for (const session of report.sessions) {
+		const reasons = [...session.busyReasons];
+		if (session.waitingOnUser.length > 0) reasons.push(`waiting on user (${session.waitingOnUser.join(", ")})`);
+		if (session.children.length > 0) {
+			reasons.push(
+				`children: ${session.children.map((child) => `${child.sessionName ?? child.id} (${child.status})`).join(", ")}`,
+			);
+		}
+		for (const job of session.dueJobs) reasons.push(`${job.kind} ${job.id} due ${job.nextRunAt}`);
+		if (session.unknown) {
+			reasons.push(`unknown: ${session.unknown}`);
+			unknown++;
+		} else if (
+			session.busyReasons.length === 0 &&
+			session.waitingOnUser.length === 0 &&
+			session.dueJobs.length === 0
+		) {
+			reasons.unshift("ready");
+			ready++;
+		}
+		const identity = session.sessionName ?? session.activeSessionId ?? session.sessionId;
+		console.log(`${name}: ${identity}: ${reasons.join("; ").replace(/[\r\n]+/g, " ")}`);
+	}
+	const notReady = report.sessions.length - ready - unknown;
+	const coverage = report.unknown.length > 0 ? `; unknown: ${report.unknown.join("; ")}` : "";
+	console.log(
+		`${name}: ${ready} ready, ${notReady} not ready, ${unknown} unknown${coverage} (sampled ${report.sampledAt}; horizon ${report.horizonMinutes} min)`,
+	);
+}
+
+export async function runRestartReadiness(args: readonly string[]): Promise<void> {
+	try {
+		const options = parseRestartOptions(args);
+		if ("error" in options) return failRestart(options.error);
+		const selection = resolveTargets(await discoverDaemons(), options);
+		if ("error" in selection) return failRestart(selection.error);
+		if (selection.targets.length === 0) return failRestart("No reachable daemon to check.");
+		const reports = [];
+		for (const { name, socketPath } of selection.targets) {
+			const client = new DaemonClient(socketPath);
+			try {
+				await client.connect(1000);
+				const response = await client.request({
+					type: "restart_readiness",
+					horizonMinutes: options.horizonMinutes,
+				});
+				if (!response.success) throw new Error(response.error);
+				const report = parseRestartReadinessReport(response.data);
+				if (!report) throw new Error("Invalid restart readiness report");
+				reports.push({ name, socketPath, ...report });
+				if (!options.json) printReadiness(name, report);
+			} catch (error) {
+				const detail =
+					error instanceof DaemonCapabilityUnavailableError
+						? ""
+						: `: ${error instanceof Error ? error.message : String(error)}`;
+				const message = `Restart readiness is unavailable on ${name} (${socketPath})${detail}.`;
+				reports.push({ name, socketPath, error: message });
+				failRestart(message);
+			} finally {
+				client.close();
+			}
+		}
+		if (options.json) console.log(JSON.stringify(reports, null, 2));
+	} catch (error) {
+		failRestart(error instanceof Error ? error.message : String(error));
+	}
 }
 
 export async function runRestart(args: readonly string[]): Promise<void> {

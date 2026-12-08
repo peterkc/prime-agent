@@ -185,6 +185,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
 	DAEMON_WORKER_ROSTER_CAPABILITY,
 	DAEMON_WORKER_STARTUP_GATE_COMMIT,
@@ -203,6 +204,14 @@ import {
 	SESSION_LEASES_ENABLED_ENV,
 } from "./daemon-worker-protocol.js";
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
+import {
+	addDueRestartJob,
+	emptyRestartReadinessSession,
+	parseRestartReadinessSessions,
+	type RestartReadinessReport,
+	type RestartReadinessSession,
+	restartReadinessDeadline,
+} from "./restart-readiness.js";
 import {
 	createRlmLedgerRegistrySeedSource,
 	type RlmLedgerEdge,
@@ -242,6 +251,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"mesh_notify",
 	"mesh_replacement",
 	"session_move",
+	"restart_readiness",
 ];
 const PEER_TRANSPORT_GRANT_TTL_MS = 10_000;
 const WORKER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -355,6 +365,7 @@ interface ResidentWorker {
 	meshDeliveryCapable?: boolean;
 	meshFollowUpCapable?: boolean;
 	meshReplacementCapable?: boolean;
+	restartReadinessCapable?: boolean;
 	/** In-flight replacement connection during authentication; an allowed frame source alongside client. */
 	pendingClient?: DaemonWorkerClient;
 	/** Consecutive defer->probe rounds against a live-but-silent worker; bounded by MAX_DEFERRED_RECOVERY_ROUNDS. */
@@ -1354,11 +1365,15 @@ export class DaemonSupervisor {
 	}
 
 	/** The uncached disk scan; all statuses load so one row set serves every caller's filter. */
-	private async scanPassiveScheduledJobs(): Promise<PassiveScheduledJob[]> {
+	private async scanPassiveScheduledJobs(readOnly = false): Promise<PassiveScheduledJob[]> {
 		const pendingCancelRoots = new Set<string>();
 		for (const intent of this.collectEphemeralCancelIntents()) {
 			const context = this.workerSessionArtifactContext(intent);
 			if (!context || !intent.descriptor.rootSessionId) continue;
+			if (readOnly) {
+				pendingCancelRoots.add(canonicalSessionPath(context.sessionFile));
+				continue;
+			}
 			try {
 				await this.cancelScheduledJobsForSessionTree(intent.descriptor.rootSessionId, context.sessionFile);
 				this.deleteWorkerDescriptor(intent);
@@ -1367,15 +1382,18 @@ export class DaemonSupervisor {
 				pendingCancelRoots.add(canonicalSessionPath(context.sessionFile));
 			}
 		}
-		this.ephemeralCancelIntentsPending = pendingCancelRoots.size > 0;
-		const infos = await this.rlmSpawnLedger().family(SESSION_SCHEDULED_JOBS_FILENAME);
+		if (!readOnly) this.ephemeralCancelIntentsPending = pendingCancelRoots.size > 0;
+		const infos = await this.rlmSpawnLedger().family(SESSION_SCHEDULED_JOBS_FILENAME, readOnly);
 		const infoByPath = new Map(infos.map((info) => [canonicalSessionPath(info.path), info] as const));
 		const storeBySessionId = new Map<string, AgentCronJobStore>();
 		const infoBySessionId = new Map<string, SessionInfo>();
 		for (const info of infos) {
 			if (info.state !== undefined && info.state.status !== "active") continue;
 			const artifactDir = getSessionArtifactPathForFile(resolve(info.path), info.id);
-			if (!existsSync(join(artifactDir, SESSION_SCHEDULED_JOBS_FILENAME))) continue;
+			if (readOnly) {
+				const root = this.uncoveredRootForInfo(info, infoByPath);
+				if (root === undefined || pendingCancelRoots.has(canonicalSessionPath(root))) continue;
+			} else if (!existsSync(join(artifactDir, SESSION_SCHEDULED_JOBS_FILENAME))) continue;
 			const store = AgentCronJobStore.forSessionArtifacts();
 			store.registerSessionArtifact(info.id, artifactDir);
 			storeBySessionId.set(info.id, store);
@@ -1386,8 +1404,9 @@ export class DaemonSupervisor {
 		for (const [artifactSessionId, store] of storeBySessionId) {
 			let jobs: AgentCronJob[];
 			try {
-				jobs = store.list();
+				jobs = readOnly ? store.listForRestartReadiness() : store.list();
 			} catch (error) {
+				if (readOnly) throw error;
 				this.log(`Skipping unreadable scheduled jobs for session ${artifactSessionId}: ${String(error)}`);
 				continue;
 			}
@@ -2785,6 +2804,8 @@ export class DaemonSupervisor {
 				setImmediate(() => void this.shutdown(0, true, false, command.force === true, closingReason));
 				return success(command.id, "shutdown");
 			}
+			case "restart_readiness":
+				return success(command.id, command.type, await this.sampleRestartReadiness(command.horizonMinutes));
 			case "prepare_update_restart": {
 				const manifest = await this.prepareUpdateRestart();
 				return success(command.id, "prepare_update_restart", manifest);
@@ -3638,6 +3659,72 @@ export class DaemonSupervisor {
 		return reports;
 	}
 
+	private async sampleRestartReadiness(horizonMinutes: number): Promise<RestartReadinessReport> {
+		const now = Date.now();
+		const dueBefore = restartReadinessDeadline(now, horizonMinutes);
+		if (dueBefore === undefined) throw new Error("Invalid restart readiness horizon");
+		const unknown: string[] = [];
+		const workers = [...this.workers.values()];
+		if (workers.some((worker) => !this.isVisibleWorker(worker))) unknown.push("client-owned sessions not inspected");
+		if (this.catalogOpeningWorkers.size > 0) unknown.push("session launch in progress");
+		const [workerSessions, passive] = await Promise.all([
+			Promise.all(
+				workers
+					.filter((worker) => this.isVisibleWorker(worker))
+					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore)),
+			),
+			this.scanPassiveScheduledJobs(true).catch(() => undefined),
+		]);
+		const sessions = new Map(workerSessions.flat().map((row) => [row.sessionId, row]));
+		if (passive) {
+			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
+		} else {
+			unknown.push("passive schedules unavailable");
+		}
+		return { sampledAt: new Date(now).toISOString(), horizonMinutes, sessions: [...sessions.values()], unknown };
+	}
+
+	private async readWorkerRestartReadiness(
+		worker: ResidentWorker,
+		dueBefore: number,
+	): Promise<RestartReadinessSession[]> {
+		const { client, descriptor } = worker;
+		let reason = "worker unavailable";
+		if (client && this.effectiveWorkerState(worker) === "ready") {
+			reason = "worker does not support readiness";
+			if (worker.restartReadinessCapable) {
+				reason = "worker did not return readiness data";
+				try {
+					const response = await client.requestWorker({ type: "worker_restart_readiness", dueBefore }, 5000);
+					const sessions = response.success ? parseRestartReadinessSessions(response.data) : undefined;
+					if (
+						sessions?.length &&
+						worker.client === client &&
+						this.isVisibleWorker(worker) &&
+						this.workers.get(descriptor.workerId) === worker &&
+						this.effectiveWorkerState(worker) === "ready"
+					)
+						return sessions;
+				} catch {
+					// Timeout or disconnect: only cached identities can be reported.
+				}
+			}
+		}
+		return [...new Set([descriptor.rootActiveSessionId, ...worker.summaries.keys()])].map((activeSessionId) => {
+			const summary = worker.summaries.get(activeSessionId);
+			return {
+				...emptyRestartReadinessSession(
+					summary?.sessionId ??
+						(activeSessionId === descriptor.rootActiveSessionId ? descriptor.rootSessionId : undefined) ??
+						activeSessionId,
+				),
+				activeSessionId,
+				sessionName: summary?.sessionName,
+				unknown: reason,
+			};
+		});
+	}
+
 	private async handleList(
 		client: DaemonSocketClient,
 		command: Extract<DaemonCommand, { type: "list" }>,
@@ -4398,6 +4485,10 @@ export class DaemonSupervisor {
 							DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 						);
 					worker.meshReplacementCapable = workerAuthAdvertisesMeshReplacement(authResponse.data);
+					const authData = authResponse.data as { capabilities?: unknown } | undefined;
+					worker.restartReadinessCapable =
+						Array.isArray(authData?.capabilities) &&
+						authData.capabilities.includes(DAEMON_WORKER_RESTART_READINESS_CAPABILITY);
 					worker.lastFrameAt = Date.now();
 					const previous = worker.client;
 					worker.client = client;

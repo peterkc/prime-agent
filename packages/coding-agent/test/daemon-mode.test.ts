@@ -3507,6 +3507,128 @@ function makeRuntimeSession(
 	} as unknown as Awaited<ReturnType<CreateAgentSessionRuntimeFactory>>["session"];
 }
 
+describe("pi-hpdal worker restart readiness", () => {
+	function fixture() {
+		const root = mkdtempSync(join(tmpdir(), "prime-worker-readiness-"));
+		const daemon = new AgentDaemon(join(root, "worker.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		});
+		const worker = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			sampleRestartReadiness(dueBefore: number): unknown;
+		};
+		const state = makeState("active-1");
+		const manager = SessionManager.inMemory(root);
+		const session = Object.assign(makeRuntimeSession(manager), {
+			isStreaming: false,
+			isCompacting: false,
+			isBashRunning: false,
+			isSessionActive: false,
+			unfinishedActionCount: 0,
+			state: { pendingToolCalls: new Set<string>() },
+			hasRunningRlmChildren: () => false,
+			getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+		});
+		Object.assign(state.runtime, { session, diagnostics: [] });
+		worker.sessions.set(state.activeSessionId, state);
+		return { root, state, session, sample: () => worker.sampleRestartReadiness(Date.now()) };
+	}
+
+	it.each([
+		["idle", {}, []],
+		[
+			"streaming/tools/bash/unfinished actions",
+			{
+				isStreaming: true,
+				isBashRunning: true,
+				unfinishedActionCount: 2,
+				state: { pendingToolCalls: new Set(["a-tool"]) },
+			},
+			["streaming", "running tools", "bash", "unfinished actions (2)"],
+		],
+		["compaction", { isCompacting: true }, ["compaction"]],
+		["other active work", { isSessionActive: true }, ["other active work"]],
+	] as const)("pi-hpdal reports %s from the worker, not the published roster", (_case, activity, reasons) => {
+		const { root, session, sample } = fixture();
+		try {
+			Object.assign(session, activity);
+			expect(sample()).toEqual([
+				{
+					sessionId: session.sessionId,
+					activeSessionId: "active-1",
+					busyReasons: reasons,
+					waitingOnUser: [],
+					children: [],
+					dueJobs: [],
+				},
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal reports only pending dialog methods alongside busy work", () => {
+		const { root, state, session, sample } = fixture();
+		try {
+			Object.assign(session, { isStreaming: true });
+			for (const method of ["questionnaire", "select", "confirm", "notify"]) {
+				const request = {
+					method,
+					resolve: vi.fn(),
+					title: "private title",
+					body: "private body",
+					answers: "private answer",
+				};
+				state.extensionUiRequests.set(method, request);
+			}
+			const report = sample();
+			expect(report).toMatchObject([
+				{ busyReasons: ["streaming"], waitingOnUser: ["questionnaire", "select", "confirm"] },
+			]);
+			expect(JSON.stringify(report)).not.toMatch(/private (title|body|answer)/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal drops a settled dialog on the next check", () => {
+		const { root, state, sample } = fixture();
+		try {
+			state.extensionUiRequests.set("open", { method: "questionnaire", resolve: vi.fn() });
+			expect(sample()).toMatchObject([{ waitingOnUser: ["questionnaire"] }]);
+			state.extensionUiRequests.delete("open");
+			expect(sample()).toMatchObject([{ waitingOnUser: [] }]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal lists running and queued children under their idle parent", () => {
+		const { root, session, sample } = fixture();
+		try {
+			Object.assign(session, { hasRunningRlmChildren: () => true });
+			vi.mocked(session.getRlmChildSnapshots).mockReturnValue([
+				{ id: "in-progress", status: "running", label: "private", sessionDir: root },
+				{ id: "waiting", status: "queued", label: "private", sessionDir: root },
+			]);
+			expect(sample()).toMatchObject([
+				{
+					busyReasons: ["child work"],
+					children: [
+						{ id: "in-progress", status: "running" },
+						{ id: "waiting", status: "queued" },
+					],
+				},
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
 function makeAgentFamilyState(
 	activeSessionId: string,
 	sessionName: string,

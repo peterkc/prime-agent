@@ -82,8 +82,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 40 adds the optional deferred questionnaires tray.
 // Revision 41 adds optional age and bounded Markdown context to the deferred questionnaire list response.
 // Revision 42 keeps the ask time but removes optional message content from the deferred questionnaire list.
-export const DAEMON_SCHEMA_REVISION = 42;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-42-deferred-questionnaire-age";
+// Revision 43 adds the capability-gated, read-only restart readiness check.
+export const DAEMON_SCHEMA_REVISION = 43;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-43-restart-readiness";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -138,7 +139,8 @@ export type DaemonServerCapability =
 	| "mesh_replacement"
 	| "session_move"
 	| "abort_and_send_queued"
-	| "render_mode";
+	| "render_mode"
+	| "restart_readiness";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -747,6 +749,7 @@ export type DaemonCommand =
 	  }
 	| { id?: string; type: "report_render_mode"; activeSessionId: string; mode: "native" | "ansi" }
 	| { id?: string; type: "ack_result"; commandId: string }
+	| { id?: string; type: "restart_readiness"; horizonMinutes: number }
 	| { id?: string; type: "prepare_update_restart" }
 	| { id?: string; type: "retry_worker"; activeSessionId: string }
 	| { id?: string; type: "restart" }
@@ -936,6 +939,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	set_session_entry_label: LEGACY_DAEMON_COMMAND,
 	extension_ui_response: LEGACY_DAEMON_COMMAND,
 	report_render_mode: { minProtocol: 7, minSchemaRevision: 31, capability: "render_mode" },
+	restart_readiness: { minProtocol: 7, minSchemaRevision: 43, capability: "restart_readiness" },
 	prepare_update_restart: LEGACY_DAEMON_COMMAND,
 	retry_worker: LEGACY_DAEMON_COMMAND,
 	restart: LEGACY_DAEMON_COMMAND,
@@ -955,6 +959,7 @@ const SUPERVISOR_ONLY_DAEMON_COMMANDS: ReadonlySet<string> = new Set([
 	"reattach",
 	"roster_subscribe",
 	"roster_unsubscribe",
+	"restart_readiness",
 ] satisfies DaemonCommandName[]);
 
 /** Commands the supervisor admits: every command in the compatibility table. */
@@ -1084,6 +1089,7 @@ export const DAEMON_COMMAND_PLANE = {
 	set_session_entry_label: "session",
 	extension_ui_response: "session",
 	report_render_mode: "session",
+	restart_readiness: "control",
 	prepare_update_restart: "control",
 	retry_worker: "control",
 	restart: "control",
@@ -1185,7 +1191,9 @@ export type DaemonExtensionUIResponse =
 	| { cancelled: true }
 	| DaemonQuestionnaireUIResponse;
 
-export function isDaemonDialogExtensionUiRequest(method: string): boolean {
+export function isDaemonDialogExtensionUiRequest(
+	method: string,
+): method is "select" | "confirm" | "input" | "editor" | "questionnaire" {
 	return (
 		method === "select" ||
 		method === "confirm" ||
@@ -1482,6 +1490,7 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"get_session_context",
 	"get_session_tree",
 	"list_deferred_questionnaires",
+	"restart_readiness",
 	"get_user_messages_for_forking",
 	"get_last_assistant_text",
 	"get_system_prompt",
