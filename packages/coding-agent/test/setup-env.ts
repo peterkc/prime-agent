@@ -25,4 +25,6 @@ if (uvBin) pathDirs.unshift(uvBin);
 process.env.PATH = pathDirs.join(delimiter);
 const agentDir = mkdtempSync(join(tmpdir(), "prime-agent-test-home-"));
 process.env.PRIME_AGENT_CODING_AGENT_DIR = agentDir;
+// Supervisors otherwise use the live registry under ~/.prime, even with a separate agent folder.
+process.env.PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR = join(agentDir, "supervisor-owners");
 afterAll(() => vi.dynamicImportSettled().then(() => rmSync(agentDir, { recursive: true, force: true })));

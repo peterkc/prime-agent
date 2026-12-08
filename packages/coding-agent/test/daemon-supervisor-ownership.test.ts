@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getAgentDir } from "../src/config.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import {
@@ -82,6 +83,25 @@ function readJson(path: string): OwnerRecord {
 }
 
 describe("daemon supervisor ownership registry", () => {
+	it("pi-i7a10 keeps default supervisor ownership in the per-file agent directory", async () => {
+		const registryDir = join(getAgentDir(), "supervisor-owners");
+		// Fail before acquiring ownership if setup would let this test touch the live registry.
+		expect(process.env[registryDirEnv]).toBe(registryDir);
+		const paths = createPaths();
+		const ownership = await acquireDaemonSupervisorOwnership({
+			agentDir: paths.agentDir,
+			appVersion: "test",
+			descriptorDir: paths.descriptorDir,
+			generation: "default-registry-owner",
+			socketPath: paths.socketPath,
+		});
+		try {
+			expect(existsSync(join(registryDir, "default-registry-owner.owner", "owner.json"))).toBe(true);
+		} finally {
+			await ownership.release();
+		}
+	});
+
 	it("finds a live pre-move owner through the legacy registry when persisting a fence", async () => {
 		const paths = createPaths();
 		const legacyDir = join(paths.root, "legacy-registry");
