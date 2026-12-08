@@ -104,6 +104,9 @@ jobs:
               'packages/coding-agent/src/modes/session-worker/' \
               'packages/coding-agent/src/modes/agent-connection/' \
               ':(glob)packages/coding-agent/src/cli/*daemon*.ts' \
+              'packages/coding-agent/src/cli/subprocess-launch.ts' \
+              'packages/coding-agent/src/main.ts' \
+              'packages/coding-agent/src/core/session-lease.ts' \
               'packages/coding-agent/src/package-manager-cli.ts' \
               'packages/coding-agent/package.json' \
               'packages/coding-agent/test/daemon-supervisor-process.test.ts' \
