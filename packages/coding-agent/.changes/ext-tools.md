@@ -1,0 +1,1 @@
+- Added scoped `ctx.executeTool()` for registered extension tools, with masked nested results and audit records outside model history.

@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
-import { agentLoop, agentLoopContinue, runAgentLoop, runToolCall } from "../src/agent-loop.js";
+import { agentLoop, agentLoopContinue, registerToolAbortExpiry, runAgentLoop, runToolCall } from "../src/agent-loop.js";
 import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "../src/types.js";
 
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -1853,10 +1853,12 @@ describe("agentLoop with AgentMessage", () => {
 
 function deferred<T>() {
 	let resolve!: (value: T | PromiseLike<T>) => void;
-	const promise = new Promise<T>((resolvePromise) => {
+	let reject!: (error: Error) => void;
+	const promise = new Promise<T>((resolvePromise, rejectPromise) => {
 		resolve = resolvePromise;
+		reject = rejectPromise;
 	});
-	return { promise, resolve };
+	return { promise, resolve, reject };
 }
 
 describe("runToolCall", () => {
@@ -2040,6 +2042,84 @@ describe("runToolCall", () => {
 });
 
 describe("agent-loop abort result grace", () => {
+	it.each(["expiry", "early rejection", "early result", "no grace", "disarmed"] as const)(
+		"notifies the registered execution only when native grace expires: %s",
+		async (scenario) => {
+			vi.useFakeTimers();
+			const controller = new AbortController();
+			const result = { content: [{ type: "text" as const, text: "settled" }], details: {}, terminate: true };
+			const execution = deferred<typeof result>();
+			const started = deferred<void>();
+			const trace: string[] = [];
+			const otherScope = registerToolAbortExpiry(Promise.resolve(result), () => trace.push("wrong scope"));
+			const disarm = registerToolAbortExpiry(execution.promise, () => trace.push("expiry"));
+			try {
+				if (scenario === "disarmed") disarm();
+				const tool: AgentTool = {
+					name: "work",
+					label: "Work",
+					description: "Work",
+					parameters: Type.Object({}),
+					abortResultGraceMs: scenario === "no grace" ? undefined : 100,
+					execute: () => {
+						started.resolve();
+						return execution.promise;
+					},
+				};
+				const provider = vi.fn(() => {
+					const stream = new MockAssistantStream();
+					stream.push({
+						type: "done",
+						reason: "toolUse",
+						message: createAssistantMessage(
+							[{ type: "toolCall", id: "outer", name: "work", arguments: {} }],
+							"toolUse",
+						),
+					});
+					return stream;
+				});
+				const pending = runAgentLoop(
+					[createUserMessage("start")],
+					{ systemPrompt: "", messages: [], tools: [tool] },
+					{ model: createModel(), convertToLlm: identityConverter },
+					(event) => {
+						if (event.type === "tool_execution_end") trace.push("outer end");
+					},
+					controller.signal,
+					provider,
+				);
+				await started.promise;
+				const abortAt = Date.now();
+				controller.abort();
+				if (scenario !== "no grace") {
+					await vi.advanceTimersByTimeAsync(99);
+					expect(trace).toEqual([]);
+					if (scenario === "early rejection") execution.reject(new Error("tool rejected"));
+					else if (scenario === "early result") execution.resolve(result);
+					else await vi.advanceTimersByTimeAsync(1);
+				}
+				const messages = await pending;
+				expect(trace).toEqual(scenario === "expiry" ? ["expiry", "outer end"] : ["outer end"]);
+				expect(Date.now() - abortAt).toBe(
+					scenario === "no grace" ? 0 : scenario === "expiry" || scenario === "disarmed" ? 100 : 99,
+				);
+				expect(messages.find((message) => message.role === "toolResult")).toMatchObject({
+					toolCallId: "outer",
+					isError: scenario !== "early result",
+					content:
+						scenario === "early result" ? result.content : [{ type: "text", text: "Tool execution aborted" }],
+				});
+				expect(provider).toHaveBeenCalledTimes(1);
+			} finally {
+				controller.abort();
+				execution.resolve(result);
+				disarm();
+				otherScope();
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it.each(["returned result", "never returns", "stuck after-hook"])(
 		"bounds %s on one abort deadline",
 		async (scenario) => {

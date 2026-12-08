@@ -7,7 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../src/config.js";
 import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
-import type { ExtensionContext, ToolDefinition } from "../../src/core/extensions/types.js";
+import type { ExtensionToolContext, ToolDefinition } from "../../src/core/extensions/types.js";
 import type { ExecuteResult } from "../../src/core/kernel/index.js";
 import { McpManager } from "../../src/core/mcp/mcp-manager.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "../../src/core/tools/acp-mcp.js";
@@ -884,7 +884,7 @@ describe("ACP mode regressions", () => {
 		const [listTool] = createAcpMcpToolDefinitions([acpMcpHttpServer("task")], provisioner());
 
 		await expect(
-			requireAcpMcpTool(listTool).execute("call-1", {}, undefined, undefined, {} as ExtensionContext),
+			requireAcpMcpTool(listTool).execute("call-1", {}, undefined, undefined, {} as ExtensionToolContext),
 		).rejects.toThrow(expected);
 	});
 

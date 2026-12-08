@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionContext } from "../src/core/extensions/types.js";
+import type { ExtensionToolContext } from "../src/core/extensions/types.js";
 import type { KernelBootstrapProgressHandler } from "../src/core/kernel/bootstrap.js";
 import {
 	type ExecuteResult,
@@ -47,7 +47,7 @@ function createBusyKernelContext(
 	select: (title: string, options: string[]) => Promise<string | undefined>,
 	options: { throwWorkingMessage?: boolean } = {},
 ): {
-	ctx: ExtensionContext;
+	ctx: ExtensionToolContext;
 	setWorkingMessage: ReturnType<typeof vi.fn>;
 } {
 	const setWorkingMessage = vi.fn(() => {
@@ -61,7 +61,7 @@ function createBusyKernelContext(
 			select,
 			setWorkingMessage,
 		},
-	} as unknown as ExtensionContext;
+	} as unknown as ExtensionToolContext;
 	return { ctx, setWorkingMessage };
 }
 
@@ -385,7 +385,13 @@ describe("IpythonKernelProvisioner", () => {
 		const provisioner = { ensure, kill } as unknown as IpythonKernelProvisioner;
 		const tool = createIpythonToolDefinition(tempDir, { provisioner });
 
-		const result = await tool.execute("tool-call", { code: "x = 1" }, undefined, undefined, {} as ExtensionContext);
+		const result = await tool.execute(
+			"tool-call",
+			{ code: "x = 1" },
+			undefined,
+			undefined,
+			{} as ExtensionToolContext,
+		);
 
 		expect(result.details.backgroundOutput).toBe("bg-line");
 		expect(result.content).toEqual([{ type: "text", text: "ok\n[background output (unattributed)]\nbg-line" }]);

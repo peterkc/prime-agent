@@ -25,6 +25,16 @@ import type {
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
+const toolAbortExpiry = new WeakMap<Promise<unknown>, () => void>();
+
+/** Notify the host if the native grace for this exact tool execution expires. */
+export function registerToolAbortExpiry(execution: Promise<unknown>, notify: () => void): () => void {
+	toolAbortExpiry.set(execution, notify);
+	return () => {
+		toolAbortExpiry.delete(execution);
+	};
+}
+
 const ABORT_ERROR_MESSAGE = "Request was aborted";
 const EMPTY_USAGE: AssistantMessage["usage"] = {
 	input: 0,
@@ -898,34 +908,31 @@ async function executePreparedToolCall(
 ): Promise<ExecutedToolCallOutcome> {
 	const updateEvents: Promise<void>[] = [];
 	let acceptingUpdates = true;
+	let execution: Promise<AgentToolResult<unknown>> | undefined;
 	const abortResult =
 		prepared.tool.abortResultGraceMs === undefined
 			? undefined
-			: { graceMs: prepared.tool.abortResultGraceMs, deadline: undefined as number | undefined };
+			: { graceMs: prepared.tool.abortResultGraceMs, deadline: undefined as number | undefined, expired: false };
 
 	try {
 		throwIfAborted(signal);
-		const result = await raceWithAbort(
-			prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, (partialResult) => {
-				if (!acceptingUpdates || signal?.aborted) {
-					return;
-				}
-				updateEvents.push(
-					Promise.resolve(
-						emit({
-							type: "tool_execution_update",
-							toolCallId: prepared.toolCall.id,
-							toolName: prepared.toolCall.name,
-							args: prepared.toolCall.arguments,
-							partialResult,
-						}),
-					),
-				);
-			}),
-			signal,
-			undefined,
-			abortResult,
-		);
+		execution = prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, (partialResult) => {
+			if (!acceptingUpdates || signal?.aborted) {
+				return;
+			}
+			updateEvents.push(
+				Promise.resolve(
+					emit({
+						type: "tool_execution_update",
+						toolCallId: prepared.toolCall.id,
+						toolName: prepared.toolCall.name,
+						args: prepared.toolCall.arguments,
+						partialResult,
+					}),
+				),
+			);
+		});
+		const result = await raceWithAbort(execution, signal, undefined, abortResult);
 		acceptingUpdates = false;
 		try {
 			await raceWithAbort(
@@ -940,6 +947,15 @@ async function executePreparedToolCall(
 		return { result, isError: result.isError === true, abortDeadline: abortResult?.deadline };
 	} catch (error) {
 		acceptingUpdates = false;
+		if (execution && abortResult?.expired) {
+			const notify = toolAbortExpiry.get(execution);
+			toolAbortExpiry.delete(execution);
+			try {
+				notify?.();
+			} catch {
+				// The host notification cannot change the native abort result.
+			}
+		}
 		await raceWithAbort(
 			Promise.all(updateEvents).then(() => undefined),
 			signal,
