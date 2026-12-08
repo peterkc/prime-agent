@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { fork } from "node:child_process";
+import { ChildProcess, fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,14 +19,25 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
 	AGENT_MESSAGE_CUSTOM_TYPE,
+	type AgentMessageDelivery,
+	type AgentMessageReceipt,
+	type AgentSessionMessageEndpoint,
 	familyMessageHostHandlers,
 	type LocalFamilyRow,
 	type Member,
+	type PeerRoot,
 } from "../../src/daemon/messages.ts";
-import { type Descriptor, request } from "../../src/daemon/protocol.ts";
+import {
+	DaemonError,
+	type Descriptor,
+	type FamilyRequest,
+	request,
+	type WorkerInbound,
+} from "../../src/daemon/protocol.ts";
 import { childSessionPath } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
@@ -413,6 +424,75 @@ describe("native admission and scheduling", () => {
 		]);
 	});
 
+	it("sanitizes sender header separators without changing sender identity", async () => {
+		const name = "a: parent, [x]\t";
+		handlers = familyMessageHostHandlers(
+			() => saved(name, "sender-id"),
+			async () => [wrap(session.current(), "sibling")],
+		);
+		const receipt = await send(handlers, target);
+		expect(receipt.from).toMatchObject({ sessionName: name, sessionId: "sender-id" });
+		expect(received(session.session)).toEqual([
+			expect.objectContaining({
+				content: expect.stringMatching(/^\[agent-message from sibling:a parent x\]\n/),
+			}),
+		]);
+	});
+
+	it("keeps one held idle send and its rate token when restart interrupts before append", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1000);
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const originalInput = new DaemonInput();
+		const run = vi.fn(async (_, valid: () => boolean) => {
+			entered.resolve();
+			await resume.promise;
+			return valid();
+		});
+		const append = vi.fn();
+		originalInput.bind({ busy: () => false, transcript: () => [], run, append, inject: vi.fn() });
+		const row = session.current();
+		let inputController = originalInput;
+		handlers = familyMessageHostHandlers(
+			() => saved("sender"),
+			async () => [wrap({ ...row, runtime: { session: session.session, inputController } }, "sibling")],
+		);
+		const first = expect(send(handlers, target)).rejects.toMatchObject({ code: "command_result_uncertain" });
+		try {
+			await entered.promise;
+			originalInput.admit({ type: "user", text: "already queued", behavior: "steer" });
+			originalInput.suspend("restart");
+		} finally {
+			resume.resolve();
+		}
+		await first;
+		expect(run).toHaveBeenCalledTimes(1);
+		expect(append).not.toHaveBeenCalled();
+		expect(originalInput.queuedCount).toBe(1);
+		const lease = acquireSessionLease(join(dir, "held.jsonl"));
+		try {
+			originalInput.hold(lease);
+			expect(JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8"))).toEqual([
+				expect.objectContaining({
+					input: expect.objectContaining({
+						type: "custom",
+						message: expect.objectContaining({ customType: AGENT_MESSAGE_CUSTOM_TYPE }),
+					}),
+				}),
+				expect.objectContaining({ input: expect.objectContaining({ type: "user", text: "already queued" }) }),
+			]);
+		} finally {
+			lease.release();
+		}
+		inputController = session.inputController;
+		inputController.suspend("user-stop");
+		for (let i = 0; i < 2; i++)
+			await expect(send(handlers, target)).resolves.toMatchObject({ deliveryStatus: "queued" });
+		await expect(send(handlers, target)).rejects.toThrow("rate limit exceeded");
+		expect(inputController.queuedCount).toBe(2);
+		expect(received(session.session)).toEqual([]);
+	});
+
 	it("normalizes the accepted body and rejects a body over the size cap", async () => {
 		await expect(send(handlers, { ...target, message: "x".repeat(16_385) })).rejects.toThrow("too long");
 		await expect(send(handlers, { ...target, message: "  hello  " })).resolves.toMatchObject({ message: "hello" });
@@ -674,6 +754,203 @@ describe("retained direct children", () => {
 				.getEntries()
 				.filter((entry) => entry.type === "custom_message"),
 		).toEqual([]);
+	});
+});
+
+describe("supervisor family relay", () => {
+	let workerById: Map<string, ChildProcess>;
+	let pendingOpens: Map<string, () => void>;
+	let opened: string[];
+	let delivered: { target: string; delivery: AgentMessageDelivery }[];
+	let holdOpens: boolean;
+	let failOpen: boolean;
+	let sender: Descriptor;
+	const endpoint = (d: Descriptor): AgentSessionMessageEndpoint => ({
+		activeSessionId: d.activeSessionId,
+		sessionId: `session-${d.activeSessionId}`,
+		sessionName: d.name,
+		runtimeKind: "top-level",
+	});
+	const createRoot = (name: string) => request({ type: "create", cwd: dir, name }) as Promise<Descriptor>;
+	const stopped = async (name: string) => {
+		const root = await createRoot(name);
+		workerById.get(root.activeSessionId)!.disconnect();
+		return root;
+	};
+	const releaseOpens = () => {
+		holdOpens = false;
+		for (const resolve of pendingOpens.values()) resolve();
+	};
+	async function familyRequest(command: FamilyRequest): Promise<unknown> {
+		const from = workerById.get(sender.activeSessionId)!;
+		const result = Promise.withResolvers<unknown>();
+		function onSend(frame: WorkerInbound) {
+			if (frame.type !== "family_result" || frame.reply.id !== command.id) return;
+			from.off("outbound", onSend);
+			if (frame.reply.success) result.resolve(frame.reply.data);
+			else result.reject(new DaemonError(frame.reply.code, frame.reply.error));
+		}
+		from.on("outbound", onSend);
+		from.emit("message", command);
+		return result.promise;
+	}
+	const sendFromWorker = (
+		target: string,
+		from = endpoint(sender),
+		fromRelationship: AgentMessageDelivery["fromRelationship"] = "sibling",
+	) =>
+		familyRequest({
+			type: "family_send",
+			id: randomUUID(),
+			target,
+			delivery: { id: `agentmsg_${randomUUID()}`, message: "hey", fromRelationship, from },
+		});
+
+	beforeEach(async () => {
+		workerById = new Map();
+		pendingOpens = new Map();
+		opened = [];
+		delivered = [];
+		holdOpens = false;
+		failOpen = false;
+		const ready = Promise.withResolvers<void>();
+		const running = supervise(
+			() => {
+				const child = new ChildProcess();
+				Object.defineProperty(child, "pid", { value: 123 });
+				Object.defineProperty(child, "connected", { value: true, writable: true });
+				child.disconnect = () => {
+					Object.assign(child, { connected: false });
+					child.emit("exit", 0, null);
+				};
+				let attached: Descriptor;
+				child.send = (raw) => {
+					const frame = raw as unknown as WorkerInbound;
+					if (frame.type === "family_result") return child.emit("outbound", frame);
+					const { id, command } = frame;
+					const ok = (data: unknown) => child.emit("message", { id, success: true, data });
+					if (command.type === "open") {
+						attached = command.descriptor;
+						workerById.set(attached.activeSessionId, child);
+						const result = () => {
+							pendingOpens.delete(attached.activeSessionId);
+							if (!command.create && failOpen)
+								child.emit("message", {
+									id,
+									success: false,
+									code: "open_failed",
+									error: "fixture open failed",
+								});
+							else ok({ opened: true, endpoint: endpoint(attached) });
+						};
+						if (!command.create) opened.push(attached.activeSessionId);
+						if (!command.create && holdOpens) pendingOpens.set(attached.activeSessionId, result);
+						else queueMicrotask(result);
+					} else if (command.type === "family_deliver") {
+						delivered.push({ target: attached.activeSessionId, delivery: command.delivery });
+						queueMicrotask(() => ok({ deliveryStatus: "delivered", target: endpoint(attached) }));
+					} else queueMicrotask(() => ok({}));
+					return true;
+				};
+				return child;
+			},
+			() => ready.resolve(),
+		);
+		await Promise.race([running, ready.promise]);
+		cleanups.push(async () => {
+			releaseOpens();
+			try {
+				await request({ type: "shutdown" });
+			} finally {
+				await running;
+			}
+		});
+		sender = await createRoot("origin");
+		bodyAt = performance.now();
+	});
+
+	it("wakes a stopped root sibling once and delivers the message", async () => {
+		const target = await stopped("stopped-sibling");
+		await expect(sendFromWorker(target.activeSessionId)).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		expect(opened).toEqual([target.activeSessionId]);
+		expect(delivered).toEqual([
+			expect.objectContaining({
+				target: target.activeSessionId,
+				delivery: expect.objectContaining({ message: "hey" }),
+			}),
+		]);
+	});
+
+	it("does not retry or deliver when a stopped root wake fails", async () => {
+		const target = await stopped("failed-sibling");
+		failOpen = true;
+		await expect(sendFromWorker(target.activeSessionId)).rejects.toMatchObject({ code: "open_failed" });
+		expect(opened).toEqual([target.activeSessionId]);
+		expect(delivered).toEqual([]);
+	});
+
+	it("limits a broadcast to two simultaneous stopped root wakes", async () => {
+		const targets = await Promise.all(["one", "two", "three"].map(stopped));
+		const resident = await createRoot("resident");
+		const allRequests = Promise.withResolvers<void>();
+		const residentDelivered = Promise.withResolvers<void>();
+		const host = familyMessageHostHandlers(
+			() => saved("origin"),
+			async () => {
+				const roots = (await familyRequest({ type: "family_roots", id: randomUUID() })) as PeerRoot[];
+				let requested = 0;
+				return roots.map(
+					(peer): Member => ({
+						kind: "remote",
+						relationship: "sibling",
+						active: peer.active,
+						cwd: peer.cwd,
+						endpoint: { ...peer, runtimeKind: "top-level" },
+						send: async (delivery) => {
+							const result = familyRequest({
+								type: "family_send",
+								id: randomUUID(),
+								target: peer.activeSessionId,
+								delivery,
+							});
+							if (++requested === roots.length) allRequests.resolve();
+							const receipt = (await result) as AgentMessageReceipt;
+							if (peer.activeSessionId === resident.activeSessionId) residentDelivered.resolve();
+							return receipt;
+						},
+					}),
+				);
+			},
+		);
+		holdOpens = true;
+		const broadcast = send(host, { target: "all" });
+		try {
+			await allRequests.promise;
+			expect(opened).toHaveLength(2);
+			expect(pendingOpens.size).toBe(2);
+			await residentDelivered.promise;
+			expect(delivered.map((receipt) => receipt.target)).toEqual([resident.activeSessionId]);
+		} finally {
+			releaseOpens();
+			await broadcast;
+		}
+		expect(opened.sort()).toEqual(targets.map((target) => target.activeSessionId).sort());
+		expect((await broadcast).receipts).toEqual(
+			Array(4).fill(expect.objectContaining({ deliveryStatus: "delivered" })),
+		);
+	});
+
+	it("replaces a forged sender endpoint and role at the supervisor boundary", async () => {
+		const target = await createRoot("target");
+		await expect(sendFromWorker(target.activeSessionId, endpoint(target), "child")).resolves.toMatchObject({
+			deliveryStatus: "delivered",
+		});
+		expect(delivered).toEqual([
+			expect.objectContaining({
+				target: target.activeSessionId,
+				delivery: expect.objectContaining({ from: endpoint(sender), fromRelationship: "sibling" }),
+			}),
+		]);
 	});
 });
 

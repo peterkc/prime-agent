@@ -184,6 +184,7 @@ export async function supervise(
 		throw error;
 	}
 	const roots = new Map<string, Root>();
+	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
 	let stopping = false;
 	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
@@ -193,6 +194,25 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
+	async function openFamilyTarget(target: Root, assertAvailable: () => void): Promise<RootWorker> {
+		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
+		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
+			await Promise.race(familyWakes);
+		assertAvailable();
+		if (target.worker || target.opening) return open(target, false);
+		const opening = open(target, false);
+		// The initiating send gets the open error; later sends only wait for the free slot.
+		const done = opening
+			.then(
+				() => {},
+				() => {},
+			)
+			.finally(() => {
+				familyWakes.delete(done);
+			});
+		familyWakes.add(done);
+		return opening;
+	}
 	async function open(root: Root, create: boolean): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
@@ -222,7 +242,17 @@ export async function supervise(
 				const target = roots.get(request.target);
 				if (!target || target === root || target.removing || target.closing)
 					throw new DaemonError("command_not_dispatched", "Target root sibling is not available");
-				const recipient = await open(target, false);
+				const recipient = await openFamilyTarget(target, () => {
+					if (
+						stopping ||
+						root.worker !== worker ||
+						root.closing ||
+						root.removing ||
+						target.closing ||
+						target.removing
+					)
+						throw new DaemonError("command_not_dispatched", "Root family changed before dispatch");
+				});
 				if (
 					stopping ||
 					target.worker !== recipient ||

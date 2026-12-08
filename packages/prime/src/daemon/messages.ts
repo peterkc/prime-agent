@@ -121,7 +121,8 @@ export async function deliverAgentMessage(
 	target: AgentSessionMessageEndpoint,
 	delivery: AgentMessageDelivery,
 ): Promise<AgentMessageReceipt> {
-	const sender = (delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\r\n[\]]+/g, " ").trim();
+	const sender =
+		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
 	const content = `[agent-message from ${delivery.fromRelationship}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`;
 	const deliveryMode = "steer";
 	const deliveryStatus = await runtime.inputController.admitAgentMessage({
