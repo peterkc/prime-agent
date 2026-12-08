@@ -101,13 +101,20 @@ jobs:
             # Compare GitHub's PR merge commit with its base parent, not moving main.
             changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
               'packages/coding-agent/src/modes/daemon/' \
-              ':(glob)packages/coding-agent/src/cli/daemon-*.ts' \
+              'packages/coding-agent/src/modes/session-worker/' \
+              'packages/coding-agent/src/modes/agent-connection/' \
+              ':(glob)packages/coding-agent/src/cli/*daemon*.ts' \
               'packages/coding-agent/src/package-manager-cli.ts' \
+              'packages/coding-agent/package.json' \
               'packages/coding-agent/test/daemon-supervisor-process.test.ts' \
               '.github/workflows/fork-ci.yml')
             if [[ -z "$changed" ]]; then
               echo "skip=true" >> "$GITHUB_OUTPUT"
             fi
+          fi
+          if grep -q '^skip=true$' "$GITHUB_OUTPUT"; then
+            echo "::notice::Process smoke skipped: no daemon paths changed."
+            echo "Process smoke skipped: no daemon paths changed." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Setup Node.js
