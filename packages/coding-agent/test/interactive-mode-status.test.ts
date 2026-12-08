@@ -1,23 +1,9 @@
-import {
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	statSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import { type Component, Container, type OverlayHandle, Text, TUI } from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.js";
-import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../src/config.js";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { ExtensionUIDialogOptions } from "../src/core/extensions/index.js";
@@ -25,17 +11,12 @@ import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provide
 import { emptyGoalState } from "../src/core/goals.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type { ModelRegistry } from "../src/core/model-registry.js";
-import { SessionManager } from "../src/core/session-manager.js";
 import {
 	createQuestionnaireToolDefinition,
 	type QuestionnaireForm,
 	type QuestionnaireOutcome,
 } from "../src/core/tools/questionnaire.js";
-import {
-	type OpenQuestionnaire,
-	parseCommittedQuestionnaire,
-	QUESTIONNAIRE_OPEN_STATE,
-} from "../src/core/tools/questionnaire-open-state.js";
+import type { OpenQuestionnaire } from "../src/core/tools/questionnaire-open-state.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type {
 	AgentConnectionExtensionUiRequest,
@@ -54,9 +35,7 @@ import type { ToolExecutionComponent } from "../src/modes/interactive/components
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { QueueSelection } from "../src/modes/interactive/queue-selection.js";
 import { getEditorTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
-import * as childProcess from "../src/utils/child-process.js";
 import { createDeferred } from "./suite/scheduling.js";
-import { assistantMsg } from "./utilities.js";
 
 function renderAll(container: Container, width = 120): string {
 	return container.children.flatMap((child) => child.render(width)).join("\n");
@@ -1773,7 +1752,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 			showError: vi.fn(),
 		}) as unknown as DialogHarness & {
 			openDeferredQuestions(): void;
-			openDeferredQuestionnaireMarkdown(form: OpenQuestionnaire, sessionId: string): Promise<void>;
 			chatContainer: Container;
 			getPromptDockComponents(): Component[];
 			deferredQuestionsPanel: DeferredQuestionsPanel;
@@ -1810,7 +1788,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(mode.ui.hasOverlay()).toBe(false);
 	});
 
-	test("PR #155 Questions shows age and scrolls through the agent message before the form", async () => {
+	test("PR #155 Questions shows age, questions and ordered actions without agent context", async () => {
 		const panel = new DeferredQuestionsPanel(
 			{
 				listDeferredQuestionnaires: async () => ({
@@ -1819,22 +1797,11 @@ describe("InteractiveMode extension dialog ownership", () => {
 					forms: [
 						{
 							...questionFixture,
+							completed: 1,
 							context: {
 								askedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
-								message: [
-									"## Compare options",
-									"",
-									"| Plan | Effort |",
-									"| --- | --- |",
-									"| Small | One day |",
-									"",
-									"```text",
-									"draft",
-									"  |",
-									"  v",
-									"review",
-									"```",
-								].join("\n"),
+								message: "## Compare options",
+								messageShortened: true,
 							},
 						},
 					],
@@ -1845,44 +1812,19 @@ describe("InteractiveMode extension dialog ownership", () => {
 			() => 32,
 			vi.fn(),
 			vi.fn(),
-			vi.fn(),
 		);
 		try {
 			await panel.refresh();
 			const list = panel.render(80).map(stripAnsi).join("\n");
 			expect(list).toMatch(/Scope.*asked 12 min ago/);
 			await panel.refresh("open");
-			const render = () => panel.render(80).map(stripAnsi);
-			const firstPage = render();
-			expect(firstPage.some((line) => line.trim() === "Compare options")).toBe(true);
-			expect(firstPage.some((line) => /│ Small +│ One day +│/.test(line))).toBe(true);
-			expect(firstPage.join("\n")).not.toContain("Choose scope");
-			panel.handleInput("\x1b[6~");
-			const detail = render();
-			const diagram = detail.findIndex((line) => line.trimEnd().endsWith("draft"));
-			const indent = detail[diagram]?.indexOf("draft");
-			expect(diagram).toBeGreaterThanOrEqual(0);
-			expect(detail.slice(diagram, diagram + 4).map((line) => line.slice(indent).trimEnd())).toEqual([
-				"draft",
-				"  |",
-				"  v",
-				"review",
-			]);
-			const ordered = [
-				"review",
-				"Choose scope",
-				"Small",
-				"Reply",
-				"Discuss in chat",
-				"Open as Markdown",
-				"Mark answered",
-				"Dismiss",
-			].map((text) => detail.findIndex((line) => line.includes(text)));
+			const detail = panel.render(80).map(stripAnsi);
+			expect(detail.join("\n")).not.toMatch(/Compare options|Message shortened|Open as Markdown|answers? saved/);
+			const ordered = ["Choose scope", "Small", "Reply", "Discuss in chat", "Mark answered", "Dismiss"].map((text) =>
+				detail.findIndex((line) => line.includes(text)),
+			);
 			expect(ordered[0]).toBeGreaterThanOrEqual(0);
 			for (let i = 1; i < ordered.length; i++) expect(ordered[i]).toBeGreaterThan(ordered[i - 1]);
-			expect(detail.join("\n")).not.toMatch(/0\/1 completed|answers? saved/i);
-			panel.handleInput("\x1b[5~");
-			expect(render()).toEqual(firstPage);
 		} finally {
 			panel.dispose();
 		}
@@ -1924,209 +1866,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 			resolution: "answered",
 		});
 	});
-
-	test.each([
-		["darwin", "open", false],
-		["linux", "xdg-open", true],
-		["win32", undefined, false],
-	] as const)(
-		"PR #155 Questions exports the full Markdown and handles the %s opener",
-		async (platform, command, fails) => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "prime-questions-export-")));
-			vi.stubEnv(ENV_AGENT_DIR, dir);
-			vi.stubEnv(ENV_SESSION_DIR, undefined);
-			vi.stubEnv(ENV_LEGACY_SESSION_DIR, undefined);
-			const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue(platform);
-			const opener = vi
-				.spyOn(childProcess, "execFileHidden")
-				.mockImplementation((_command, _args, _opts, callback) => {
-					callback(fails ? new Error("No default app") : null, "", "");
-					return {} as ReturnType<typeof childProcess.execFileHidden>;
-				});
-			try {
-				const askedAt = "2020-01-01T00:00:00.000Z";
-				const message = "## Trade-offs\n\n| Plan | Days |\n| --- | --- |\n| Small | 1 |";
-				const manager = SessionManager.inMemory(dir);
-				manager.appendMessage({
-					...assistantMsg(message),
-					content: [
-						{ type: "text", text: message },
-						{ type: "toolCall", id: "form", name: "questionnaire", arguments: {} },
-					],
-				});
-				manager.appendMessage({
-					role: "toolResult",
-					toolCallId: "form",
-					toolName: "questionnaire",
-					content: [],
-					isError: false,
-					timestamp: 1,
-				});
-				const opened = parseCommittedQuestionnaire({
-					questions: questionFixture.questions,
-					answers: [],
-					cancelled: false,
-					deferred: true,
-				});
-				if (opened?.status !== "opened") throw new Error("Expected a deferred form fixture");
-				const openedId = manager.appendCustomEntry(QUESTIONNAIRE_OPEN_STATE, opened);
-				const { mode, resolveDeferredQuestionnaire, agentConnection } = openQuestions([
-					{
-						...questionFixture,
-						openedId,
-						formKey: opened.formKey,
-						context:
-							platform === "win32"
-								? { askedAt, messageOmitted: true }
-								: { askedAt, message: "a prefix only", messageShortened: true },
-					},
-				]);
-				const warn = vi.fn();
-				Object.assign(mode, { showWarning: warn });
-				Object.assign(agentConnection, {
-					getSessionTree: async () => ({ tree: manager.getTree(), leafId: openedId }),
-				});
-				const exportForm = vi.spyOn(mode, "openDeferredQuestionnaireMarkdown");
-				const panel = mode.deferredQuestionsPanel;
-				await panel.refresh(openedId);
-				panel.handleInput("\x1b[B");
-				panel.handleInput("\x1b[B");
-				panel.handleInput("\r");
-				await exportForm.mock.results[0].value;
-				const file = join(dir, "session-artifacts", "session", "questions", `${openedId}.md`);
-				expect(statSync(file).mode & 0o777).toBe(0o600);
-				expect(statSync(dirname(file)).mode & 0o777).toBe(0o700);
-				expect(readFileSync(file, "utf8")).toMatch(/^# Scope\n\nasked \d+ days ago\n\n## Trade-offs/m);
-				expect(readFileSync(file, "utf8")).toContain(
-					`${message}\n\n## Questions\n\n### Scope\n\nChoose scope\n\n- Small\n`,
-				);
-				if (command)
-					expect(opener).toHaveBeenCalledExactlyOnceWith(
-						command,
-						[file],
-						expect.any(Object),
-						expect.any(Function),
-					);
-				else expect(opener).not.toHaveBeenCalled();
-				if (fails || !command) expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(file));
-				else {
-					expect(warn).not.toHaveBeenCalled();
-					expect(stripAnsi(renderAll(mode.chatContainer, 300))).toContain(`Questions exported to: ${file}`);
-				}
-				writeFileSync(file, "stale export");
-				panel.handleInput("\r");
-				await exportForm.mock.results[1].value;
-				expect(readFileSync(file, "utf8")).toContain(message);
-				expect(mode.deferredQuestionsPanel).toBe(panel);
-				expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
-			} finally {
-				opener.mockRestore();
-				platformSpy.mockRestore();
-				vi.unstubAllEnvs();
-				rmSync(dir, { recursive: true, force: true });
-			}
-		},
-	);
-
-	async function withMarkdownExport(run: (dir: string) => Promise<void>): Promise<void> {
-		const dir = realpathSync(mkdtempSync(join(tmpdir(), "prime-questions-export-")));
-		vi.stubEnv(ENV_AGENT_DIR, dir);
-		vi.stubEnv(ENV_SESSION_DIR, undefined);
-		vi.stubEnv(ENV_LEGACY_SESSION_DIR, undefined);
-		const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
-		try {
-			await run(dir);
-		} finally {
-			platform.mockRestore();
-			vi.unstubAllEnvs();
-			rmSync(dir, { recursive: true, force: true });
-		}
-	}
-
-	test("PR #155 Questions Markdown strips terminal controls but keeps Markdown tabs", () =>
-		withMarkdownExport(async (dir) => {
-			const clipboard = "\x1b]52;c;c2FtcGxl\x07";
-			const link = (text: string) => `\x1b]8;;https://example.invalid\x1b\\${text}\x1b]8;;\x1b\\`;
-			const question = questionFixture.questions[0];
-			const form = {
-				...questionFixture,
-				context: {
-					askedAt: "2020-01-01T00:00:00.000Z",
-					message: `**Trade-offs**${clipboard}\n\t${link("Sample")}`,
-				},
-				questions: [
-					{
-						...question,
-						label: link("Scope"),
-						prompt: `Choose${clipboard} scope`,
-						options: [{ value: "small", label: link("Small"), description: `One${clipboard} day` }],
-					},
-				],
-			};
-			const { mode } = openQuestions([form]);
-			await mode.openDeferredQuestionnaireMarkdown(form, "session");
-			const markdown = readFileSync(join(dir, "session-artifacts", "session", "questions", "open.md"), "utf8");
-			expect(markdown).not.toContain("\x1b");
-			expect(markdown).toContain(
-				"**Trade-offs**\n\tSample\n\n## Questions\n\n### Scope\n\nChoose scope\n\n- Small — One day\n",
-			);
-		}));
-
-	test.each([
-		["in-process custom session", "custom", { localSessionHost: {} }],
-		["daemon child session", "session-artifacts/parent", { options: { daemonSocketPath: "daemon.sock" } }],
-		["client sessions override without a local transcript", "override", {}],
-	] as const)("PR #155 Questions Markdown uses the artifact folder for %s", (_name, storage, modeOptions) =>
-		withMarkdownExport(async (dir) => {
-			const { mode } = openQuestions();
-			const storageRoot = join(dir, storage);
-			const sessionFile = join(dir, storage === "override" ? "remote" : storage, "sessions", "session.jsonl");
-			vi.stubEnv(ENV_LEGACY_SESSION_DIR, join(dir, "override", "sessions"));
-			Object.assign(mode, modeOptions, {
-				connectionState: createConnectionState({ sessionId: "session", sessionFile }),
-			});
-			await mode.openDeferredQuestionnaireMarkdown(questionFixture, "session");
-			const file = join(storageRoot, "session-artifacts", "session", "questions", "open.md");
-			expect(readFileSync(file, "utf8")).toContain("### Scope\n");
-		}),
-	);
-
-	test.each([
-		["an invalid openedId", /Invalid session or form ID/],
-		["a symlinked session folder", /export directory is a symlink/],
-		["a symlinked questions folder", /export directory is a symlink/],
-		["a tree without the form", /The full agent message is unavailable/],
-	] as const)("PR #155 Questions Markdown writes no file for %s", (name, error) =>
-		withMarkdownExport(async (dir) => {
-			const { mode, agentConnection } = openQuestions();
-			let form: OpenQuestionnaire = questionFixture;
-			const artifacts = join(dir, "session-artifacts", "session");
-			if (name === "an invalid openedId") form = { ...questionFixture, openedId: "../outside" };
-			else if (name === "a tree without the form") {
-				const manager = SessionManager.inMemory(dir);
-				const openedId = manager.appendCustomEntry("unrelated", {});
-				form = {
-					...questionFixture,
-					openedId,
-					context: { askedAt: "2020-01-01T00:00:00.000Z", messageOmitted: true },
-				};
-				Object.assign(agentConnection, {
-					getSessionTree: async () => ({ tree: manager.getTree(), leafId: openedId }),
-				});
-			} else {
-				const link = name === "a symlinked session folder" ? artifacts : join(artifacts, "questions");
-				const target = join(dir, "target");
-				mkdirSync(target);
-				mkdirSync(dirname(link), { recursive: true });
-				symlinkSync(target, link, "junction");
-			}
-			await mode.openDeferredQuestionnaireMarkdown(form, "session");
-			expect(readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".md"))).toEqual(
-				[],
-			);
-			expect(mode.showError).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(error));
-		}),
-	);
 
 	test("PR #155 Questions Reply waits for side bash without discarding the draft", async () => {
 		const { mode, sent, prompt } = openQuestions();
@@ -2280,11 +2019,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 			formKey: "form",
 			completed: 0,
 			questions: [choose],
-			context: {
-				askedAt: new Date(0).toISOString(),
-				message: "```text\nA visible prefix",
-				messageShortened: true as const,
-			},
 		};
 		const listDeferredQuestionnaires = vi.fn(async () => ({ sessionId: "session", leafId: "latest", forms: [form] }));
 		const resolveDeferredQuestionnaire = vi.fn(() => committed.promise);
@@ -2295,18 +2029,16 @@ describe("InteractiveMode extension dialog ownership", () => {
 			() => 24,
 			close,
 			vi.fn(),
-			vi.fn(),
 		);
 		try {
 			await panel.refresh("open");
 			const review = panel.render(60).map(stripAnsi).join("\n");
-			expect(review).toContain("Message shortened");
-			expect(review).toContain("A visible prefix");
+			expect(review).toContain("Small (recommended) — Quick");
 			panel.handleInput("\x1b");
 			expect(resolveDeferredQuestionnaire).not.toHaveBeenCalled();
 			expect(panel.render(60).join("\n")).not.toContain("Choose scope");
 			await panel.refresh("open");
-			for (let i = 0; i < 3; i++) panel.handleInput("\x1b[B");
+			for (let i = 0; i < 2; i++) panel.handleInput("\x1b[B");
 			panel.handleInput("\r");
 			expect(resolveDeferredQuestionnaire).toHaveBeenCalledExactlyOnceWith({
 				sessionId: "session",
@@ -2344,7 +2076,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 			() => 24,
 			vi.fn(),
 			vi.fn(),
-			vi.fn(),
 		);
 		try {
 			for (const { openedId } of forms) {
@@ -2352,7 +2083,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 				const detail = panel.render(60).map(stripAnsi);
 				const detailLines = detail.filter((line) => line.includes(": Choose "));
 				expect(detail.join("\n")).toContain("Quick (recommended) — One day");
-				expect(detail.join("\n")).not.toContain("Message shortened");
 				expect(detailLines).toHaveLength(1);
 				expect(detailLines[0]).toContain(`${openedId}: Choose ${openedId}`);
 			}

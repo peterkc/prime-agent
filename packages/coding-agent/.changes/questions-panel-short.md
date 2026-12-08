@@ -1,0 +1,2 @@
+- Changed the Questions panel to show titles, ages, questions, and options while keeping the agent’s explanation in chat.
+- Removed Open as Markdown and kept Discuss in chat as a standard action.

@@ -81,8 +81,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 39 adds optional, capability-gated mesh scheduling and transient held-follow-up state.
 // Revision 40 adds the optional deferred questionnaires tray.
 // Revision 41 adds optional age and bounded Markdown context to the deferred questionnaire list response.
-export const DAEMON_SCHEMA_REVISION = 41;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-41-deferred-questionnaire-context";
+// Revision 42 keeps the ask time but removes optional message content from the deferred questionnaire list.
+export const DAEMON_SCHEMA_REVISION = 42;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-42-deferred-questionnaire-age";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -925,6 +926,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	delete_saved_session: LEGACY_DAEMON_COMMAND,
 	get_session_context: LEGACY_DAEMON_COMMAND,
 	get_session_tree: FLAT_SESSION_TREE_COMMAND,
+	// Revision 42 removes optional response fields. The original command and capability still apply.
 	list_deferred_questionnaires: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 	resolve_deferred_questionnaire: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 	get_user_messages_for_forking: LEGACY_DAEMON_COMMAND,

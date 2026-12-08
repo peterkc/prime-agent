@@ -269,72 +269,15 @@ const scopeAnswer = { id: "scope", value: "small", label: "Small", wasCustom: fa
 const priorityAnswer = { id: "priority", value: "private answer", label: "private answer", wasCustom: true };
 
 describe("committed deferred questionnaire inventory", () => {
-	it.each(["next user turn", "second questionnaire"] as const)(
-		"PR #155 does not reuse the previous agent message for a %s",
-		async (scenario) => {
-			const { session } = await sessionFor();
-			const manager = session.sessionManager;
-			const call = (id: string) => ({ type: "toolCall" as const, id, name: "questionnaire", arguments: {} });
-			const explained = assistantMsg("Reason for the earlier work.");
-			manager.appendMessage({
-				...explained,
-				content: scenario === "second questionnaire" ? [...explained.content, call("earlier")] : explained.content,
-			});
-			if (scenario === "next user turn") manager.appendMessage(userMsg("Ask me something else"));
-			const ask = manager.appendMessage({ ...assistantMsg(""), content: [call("form")] });
-			await commitForm(session, deferredDetails);
-			expect(session.getDeferredQuestionnaires().forms.map(({ context }) => context)).toEqual([
-				{ askedAt: manager.getEntry(ask)?.timestamp },
-			]);
-		},
-	);
-
-	it("PR #155 caps questionnaire context across blocks without splitting an emoji", async () => {
+	it("PR #155 keeps all open forms in newest-first order", async () => {
 		const { session } = await sessionFor();
-		const prefix = "A".repeat(16_381);
-		session.sessionManager.appendMessage({
-			...assistantMsg(""),
-			content: [
-				{ type: "text", text: prefix },
-				{ type: "text", text: "🙂not sent" },
-				{ type: "toolCall", id: "form", name: "questionnaire", arguments: {} },
-			],
-		});
-		await commitForm(session, deferredDetails);
-		const [form] = session.getDeferredQuestionnaires().forms;
-		expect(form.context?.message?.length).toBe(16_381);
-		expect(form.context?.message === prefix).toBe(true);
-		expect(form.context?.messageShortened).toBe(true);
-	});
-
-	it("PR #155 keeps every open form but bounds total listed Markdown to 32 recent messages", async () => {
-		const { session } = await sessionFor();
-		const manager = session.sessionManager;
-		const longMessage = `A${"\u0001".repeat(16_383)}`;
-		for (let i = 0; i < 35; i++) {
-			manager.appendMessage({
-				...assistantMsg(""),
-				content: [
-					{ type: "text", text: longMessage },
-					{ type: "toolCall", id: "form", name: "questionnaire", arguments: {} },
-				],
-			});
-			await commitForm(session, { ...deferredDetails, questions: [{ ...questions[0], prompt: `Choice ${i}` }] });
+		const prompts = Array.from({ length: 35 }, (_, i) => `Choice ${i}`);
+		for (const prompt of prompts) {
+			await commitForm(session, { ...deferredDetails, questions: [{ ...questions[0], prompt }] });
 		}
-		const result = session.getDeferredQuestionnaires();
-		expect(result.omittedMessageCount).toBe(3);
-		expect(result.forms).toHaveLength(35);
-		expect(result.forms.filter(({ context }) => context?.message !== undefined)).toHaveLength(32);
-		expect(
-			result.forms.slice(32).map(({ questions, context }) => [questions[0].prompt, context?.messageOmitted]),
-		).toEqual([
-			["Choice 2", true],
-			["Choice 1", true],
-			["Choice 0", true],
-		]);
-		const payloadBytes = Buffer.byteLength(JSON.stringify(result));
-		expect(payloadBytes).toBeGreaterThan(3_140_000);
-		expect(payloadBytes).toBeLessThan(3_170_000);
+		expect(session.getDeferredQuestionnaires().forms.map((form) => form.questions[0].prompt)).toEqual(
+			prompts.reverse(),
+		);
 	});
 
 	it("records only committed valid results, coalesces identical forms and closes on exact submission", async () => {
@@ -345,6 +288,7 @@ describe("committed deferred questionnaire inventory", () => {
 		await commitForm(session, result.details);
 		const [zero] = session.getDeferredQuestionnaires().forms;
 		expect(zero.completed).toBe(0);
+		expect(zero.context?.askedAt).toBe(session.sessionManager.getEntry(zero.openedId)?.timestamp);
 		const other = [{ ...questions[0], prompt: "Different scope" }];
 		await commitForm(session, { ...deferredDetails, questions: other });
 		await commitForm(session, { ...deferredDetails, answers: [priorityAnswer] });
