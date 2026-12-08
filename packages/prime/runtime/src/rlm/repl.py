@@ -59,9 +59,22 @@ _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} char
 _PAYLOAD_CAP = 16 * 1024 * 1024
 
 # Names the session bootstrap re-creates on every start; never snapshotted.
-_ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
+_ALWAYS_SKIP = {
+    "rlm",
+    "mcp",
+    "bash",
+    "asyncio",
+    "In",
+    "Out",
+    "get_ipython",
+    "exit",
+    "quit",
+    "open",
+    "agent_message",
+    "agent_observe",
+}
 # IPython-injected names that may appear in a snapshot payload; never restored.
-_RESTORE_SKIP = {"In", "Out", "get_ipython"}
+_RESTORE_SKIP = {"In", "Out", "get_ipython", "agent_message", "agent_observe"}
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
@@ -1483,6 +1496,12 @@ def main() -> None:
     sys.path.append(os.getcwd())
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
+
+    if os.environ.get("PRIME_AGENT_KERNEL_FAMILY") == "1":
+        import agent_message
+        import agent_observe
+
+        user_module.__dict__.update(agent_message=agent_message, agent_observe=agent_observe)
 
     _serve_task = _loop.create_task(_serve(queue, user_module.__dict__))
     # _sigint_handler has no task to target before serving starts, so installing

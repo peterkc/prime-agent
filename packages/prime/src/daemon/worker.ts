@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import {
 	AgentSessionRuntime,
+	buildSessionContext,
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
@@ -14,12 +16,24 @@ import type { HostRequestHandlers } from "../kernel/shared.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease } from "./lease.ts";
 import {
+	type AgentMessageReceipt,
+	deliverAgentMessage,
+	type FamilyPeers,
+	familyMessageHostHandlers,
+	type LocalFamilyRow,
+	type Member,
+	type PeerRoot,
+} from "./messages.ts";
+import {
 	DaemonError,
 	type Descriptor,
+	type FamilyRequest,
 	failure,
 	type Reply,
 	type WorkerCommand,
-	type WorkerRequest,
+	type WorkerInbound,
+	type WorkerOpened,
+	type WorkerOutbound,
 } from "./protocol.ts";
 import { RlmHost } from "./rlm-host.ts";
 import { DaemonStorage } from "./storage.ts";
@@ -38,14 +52,15 @@ export async function loadWorkerResources(cwd: string, agentDir: string, hostHan
 
 interface WorkerChannel {
 	connected: boolean;
-	on(event: "message", handler: (r: WorkerRequest) => void): unknown;
+	on(event: "message", handler: (r: WorkerInbound) => void): unknown;
 	once(event: "disconnect", handler: () => void): unknown;
-	send?(reply: Reply, flushed: () => void): boolean;
+	send?(reply: WorkerOutbound, flushed: (error?: Error | null) => void): boolean;
 }
 export async function serveWorkerIpc(
 	channel: WorkerChannel,
 	handle: (command: WorkerCommand) => Promise<unknown>,
 	dispose: () => Promise<void>,
+	onFamilyResult?: (reply: Reply) => void,
 ) {
 	let closing: Promise<void> | undefined;
 	const close = () => {
@@ -53,7 +68,12 @@ export async function serveWorkerIpc(
 		return closing;
 	};
 	const writes = new Set<Promise<void>>();
-	channel.on("message", async ({ id, command }) => {
+	channel.on("message", async (incoming) => {
+		if (incoming.type === "family_result") {
+			onFamilyResult?.(incoming.reply);
+			return;
+		}
+		const { id, command } = incoming;
 		let reply: Reply;
 		try {
 			let data: unknown;
@@ -70,7 +90,7 @@ export async function serveWorkerIpc(
 		const flushed = Promise.withResolvers<void>();
 		writes.add(flushed.promise);
 		try {
-			channel.send(reply, flushed.resolve);
+			channel.send(reply, () => flushed.resolve());
 			await flushed.promise;
 		} finally {
 			writes.delete(flushed.promise);
@@ -80,6 +100,10 @@ export async function serveWorkerIpc(
 	await close();
 	await Promise.all(writes);
 }
+interface FamilyParent {
+	current(): LocalFamilyRow;
+	children(): LocalFamilyRow[];
+}
 interface HostedSessionOptions {
 	readonly descriptor: Descriptor;
 	readonly modelRuntime: ModelRuntime;
@@ -87,6 +111,9 @@ interface HostedSessionOptions {
 	readonly create?: { depth: number; maxDepth?: number; parentSession?: string };
 	readonly selection?: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel">;
 	readonly note?: (message: string) => void;
+	readonly parent?: FamilyParent;
+	readonly childId?: string;
+	readonly peers?: FamilyPeers;
 	readonly inputController?: DaemonInput;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
@@ -98,6 +125,9 @@ export async function openHostedSession({
 	create,
 	selection,
 	note,
+	parent,
+	childId,
+	peers,
 	inputController = new DaemonInput(),
 	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
@@ -203,18 +233,95 @@ export async function openHostedSession({
 						: undefined,
 					selection: childSelection,
 					note: (message) => rlm.updateProgress(record.id, message),
+					parent: { current, children },
+					childId: record.id,
 					scheduleChildReopen,
 				}),
 			note ?? (() => {}),
 			scheduleChildReopen,
 		);
 		host = rlm;
-		Object.assign(handlers, rlm.handlers);
+		function current(): LocalFamilyRow {
+			return {
+				kind: "local",
+				endpoint: {
+					activeSessionId: descriptor.activeSessionId,
+					sessionId: session.sessionId,
+					sessionName: session.sessionName,
+					runtimeKind: parent ? "subagent" : "top-level",
+				},
+				cwd,
+				parentSessionId: parent?.current().endpoint.sessionId,
+				childId,
+				runtime: { session, inputController },
+			};
+		}
+		function children(): LocalFamilyRow[] {
+			return rlm.familyChildren().map(({ record, path, name, runtime, awaitRuntime }) => ({
+				kind: "local",
+				endpoint: {
+					activeSessionId: runtime?.session.sessionId,
+					sessionId: record.sessionId,
+					sessionName: name,
+					runtimeKind: "subagent",
+				},
+				cwd,
+				parentSessionId: session.sessionId,
+				childId: record.id,
+				runtime,
+				awaitRuntime,
+				transcript: () => {
+					const [header, ...entries] = storage.read(path) ?? [];
+					if (
+						header?.type !== "session" ||
+						header.id !== record.sessionId ||
+						header.parentSession !== lease.sessionPath
+					)
+						throw new Error("Target family transcript is not available");
+					return buildSessionContext(entries.filter((entry) => entry.type !== "session")).messages;
+				},
+			}));
+		}
+		async function family(): Promise<Member[]> {
+			if (closing) throw new Error("Current session is closing");
+			const byName = (left: Member, right: Member) =>
+				(left.endpoint.sessionName ?? left.endpoint.sessionId).localeCompare(
+					right.endpoint.sessionName ?? right.endpoint.sessionId,
+				);
+			const siblings: Member[] = parent
+				? parent
+						.children()
+						.filter((row) => row.childId !== childId)
+						.map((row) => ({ ...row, relationship: "sibling" }))
+				: peers
+					? (await peers.roots()).map((peer) => ({
+							kind: "remote",
+							relationship: "sibling",
+							endpoint: {
+								activeSessionId: peer.activeSessionId,
+								sessionId: peer.sessionId,
+								sessionName: peer.sessionName,
+								runtimeKind: "top-level",
+							},
+							cwd: peer.cwd,
+							active: peer.active,
+							send: (delivery) => peers.send(peer.activeSessionId, delivery),
+						}))
+					: [];
+			const localChildren = children().map((row): Member => ({ ...row, relationship: "child" }));
+			return [
+				...(parent ? [{ ...parent.current(), relationship: "parent" as const }] : []),
+				...siblings.sort(byName),
+				...localChildren.sort(byName),
+			];
+		}
+		const familyHandlers = familyMessageHostHandlers(current, family);
+		Object.assign(handlers, rlm.handlers, familyHandlers);
 		await session.bindExtensions({ mode: "rpc" });
 		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
 		if (!create) rlm.recover(recovered);
-		return { session, inputController, close, recovered };
+		return { session, inputController, close, recovered, current, familyHandlers };
 	} catch (error) {
 		try {
 			await close("restart");
@@ -235,7 +342,35 @@ function sequentialChildReopen() {
 	};
 }
 
+type OutboundFamilyRequest =
+	| Omit<Extract<FamilyRequest, { type: "family_roots" }>, "id">
+	| Omit<Extract<FamilyRequest, { type: "family_send" }>, "id">;
+
 export async function serveWorker(channel: WorkerChannel) {
+	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
+	async function requestFamily(command: OutboundFamilyRequest): Promise<unknown> {
+		if (!channel.connected || !channel.send)
+			throw new DaemonError("command_not_dispatched", "Supervisor is disconnected");
+		const id = randomUUID();
+		const waiter = Promise.withResolvers<unknown>();
+		pending.set(id, waiter);
+		try {
+			channel.send({ ...command, id }, (error) => {
+				if (error) waiter.reject(new DaemonError("command_result_uncertain", error.message));
+			});
+			return await waiter.promise;
+		} finally {
+			pending.delete(id);
+		}
+	}
+	const peers: FamilyPeers = {
+		async roots() {
+			return (await requestFamily({ type: "family_roots" })) as PeerRoot[];
+		},
+		async send(target, delivery) {
+			return (await requestFamily({ type: "family_send", target, delivery })) as AgentMessageReceipt;
+		},
+	};
 	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
@@ -249,12 +384,13 @@ export async function serveWorker(channel: WorkerChannel) {
 						modelRuntime,
 						agentDir: getAgentDir(),
 						inputController,
+						peers,
 						create: command.create ? { depth: 0 } : undefined,
 					}),
 				);
 				try {
 					hosted = await opening;
-					return { opened: true };
+					return { opened: true, endpoint: hosted.current().endpoint } satisfies WorkerOpened;
 				} finally {
 					opening = undefined;
 				}
@@ -272,6 +408,8 @@ export async function serveWorker(channel: WorkerChannel) {
 							})
 							.catch(reject);
 					});
+				case "family_deliver":
+					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
 				case "abort":
 					await session.abort({ reason: "user-stop" });
 					return { aborted: true };
@@ -281,10 +419,17 @@ export async function serveWorker(channel: WorkerChannel) {
 			}
 		},
 		async () => {
+			for (const waiter of pending.values())
+				waiter.reject(new DaemonError("command_result_uncertain", "Supervisor closed during family request"));
 			// Refuse recovery before waiting for a disconnected open to release its lease.
 			inputController.suspend("restart");
 			await opening?.catch(() => {});
 			await hosted?.close("restart");
+		},
+		(reply) => {
+			const waiter = pending.get(reply.id);
+			if (reply.success) waiter?.resolve(reply.data);
+			else waiter?.reject(new DaemonError(reply.code, reply.error));
 		},
 	);
 }

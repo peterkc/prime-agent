@@ -98,6 +98,28 @@ export class DaemonInput implements SessionInputController {
 		if (!this.suspended && input.behavior === "prompt") this.paused = false;
 		return this.admitLocal(input, randomUUID());
 	}
+	get queuedCount(): number {
+		return this.queue.length;
+	}
+	async admitAgentMessage(
+		message: Extract<SessionInput, { type: "custom" }>["message"],
+	): Promise<"queued" | "delivered"> {
+		if (this.actions.size >= 20)
+			throw new Error(`Target session has too many pending messages: ${this.actions.size} unfinished, limit is 20`);
+		const queued = this.running !== undefined || this.paused || this.port.busy();
+		const ticket = this.admit({ type: "custom", message, triggerTurn: true, behavior: "steer" });
+		if (queued) return "queued";
+		// Steering admission alone is not proof that the idle recipient received it.
+		return Promise.race([
+			ticket.delivered.then(() => "delivered" as const),
+			this.waitForIdle().then(() => {
+				throw new DaemonError(
+					"command_result_uncertain",
+					"Session stopped before agent message delivery was confirmed",
+				);
+			}),
+		]);
+	}
 	private admitLocal(input: SessionInput, id: string): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
 		const a = action(input, id);
