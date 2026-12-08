@@ -91,7 +91,9 @@ forms on the current branch. Press Down at the end of the draft or Alt+A to
 focus the manage tray. When both groups are visible, use Left and Right to move
 between them. Press Enter on Questions to open a list below the tray. Each row
 shows the form title and when it was asked. Select a form to see its questions,
-options, and actions. The agent’s explanation stays in chat.
+options, and actions. The agent’s explanation stays in chat. While the
+Questions panel has focus, Page Up and Page Down scroll a long form; otherwise
+they scroll the chat.
 
 Choose **Reply** to put a `Re: <form title> [<form ID>] — ` reference before any
 existing draft. The ID distinguishes forms with the same title. Nothing is sent
