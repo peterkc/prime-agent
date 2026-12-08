@@ -4538,7 +4538,7 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
-	it("lists deferred form context and publishes counts on open and dismiss over one worker attachment", async () => {
+	it("lists deferred forms and ages for a legacy tray subscriber and publishes open and dismiss counts", async () => {
 		const { live, h, state } = await liveFixture();
 		Object.assign(state.runtime, { diagnostics: [] });
 		const { session, sessionManager: manager } = live;
@@ -4606,26 +4606,20 @@ describe("mesh worker persistence", () => {
 			expect(counts()).toEqual([1]);
 			const openedId = manager.getLeafId();
 			const listed = await list();
-			// A schema-40 client can read the original fields without any new negotiation.
-			expect(listed).toMatchObject({
-				success: true,
-				data: {
-					sessionId: session.sessionId,
-					leafId: openedId,
-					forms: [{ openedId, questions: opened.questions, completed: 0 }],
-				},
-			});
-			expect(listed).toMatchObject({
-				data: {
-					forms: [
-						{
-							context: {
-								askedAt: manager.getEntry(askId)?.timestamp,
-								message: "Earlier assistant text.\n\nWe need the scope to estimate the work.",
-							},
-						},
-					],
-				},
+			// Revisions 40 and 41 opt in with this same capability. Their original fields still work.
+			expect(listed?.success).toBe(true);
+			expect(listed?.data).toEqual({
+				sessionId: session.sessionId,
+				leafId: openedId,
+				forms: [
+					{
+						openedId,
+						formKey: opened.formKey,
+						questions: opened.questions,
+						completed: 0,
+						context: { askedAt: manager.getEntry(askId)?.timestamp },
+					},
+				],
 			});
 			const resolve = (resolution: string) =>
 				send({

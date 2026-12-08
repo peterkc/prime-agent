@@ -389,7 +389,6 @@ import {
 import { MontyRuntime } from "./tools/monty.js";
 import {
 	type DeferredQuestionnaires,
-	listOpenQuestionnaires,
 	parseCommittedQuestionnaire,
 	projectOpenQuestionnaires,
 	QUESTIONNAIRE_OPEN_STATE,
@@ -2307,7 +2306,7 @@ export class AgentSession {
 		return {
 			sessionId: this.sessionId,
 			leafId: this.sessionManager.getLeafId(),
-			...listOpenQuestionnaires(this.sessionManager.getBranch()),
+			forms: projectOpenQuestionnaires(this.sessionManager.getBranch()),
 		};
 	}
 

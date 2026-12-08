@@ -34,6 +34,7 @@ import {
 	type Component,
 	Container,
 	isFocusable,
+	isKeyRelease,
 	Loader,
 	type LoaderIndicatorOptions,
 	Markdown,
@@ -337,7 +338,6 @@ import {
 	withOpenDialog,
 } from "./program-status.js";
 import type { ClientPromptStashStore, PromptStash, PromptStashState } from "./prompt-stash-state.js";
-import { openQuestionnaireMarkdown } from "./questionnaire-markdown.js";
 import { QueueSelection, type QueueSelectionItem } from "./queue-selection.js";
 import { formatResumeHint } from "./resume-hint.js";
 import {
@@ -7116,6 +7116,7 @@ export class InteractiveMode {
 			() => this.ui.requestRender(),
 			() => this.ui.terminal.rows,
 			() => {
+				unsubscribePaging();
 				this.deferredQuestionsPanel = undefined;
 				this.deferredQuestionsContainer.removeChild(panel);
 				panel.dispose();
@@ -7123,26 +7124,22 @@ export class InteractiveMode {
 				else this.ui.requestRender();
 			},
 			(form, request, prefill) => this.prefillDeferredQuestionnaireReply(form, request, prefill),
-			(form, sessionId) => void this.openDeferredQuestionnaireMarkdown(form, sessionId),
 		);
+		const unsubscribePaging = this.ui.addInputListener((key) => {
+			if (!panel.focused || !this.ui.isFullscreen()) return;
+			if (
+				!this.keybindings.matches(key, "tui.select.pageUp") &&
+				!this.keybindings.matches(key, "tui.select.pageDown")
+			) {
+				return;
+			}
+			if (!isKeyRelease(key)) panel.handleInput(key);
+			return { consume: true };
+		});
 		this.deferredQuestionsPanel = panel;
 		this.deferredQuestionsContainer.addChild(panel);
 		this.ui.setFocus(panel);
 		this.ui.requestRender();
-	}
-
-	private async openDeferredQuestionnaireMarkdown(form: OpenQuestionnaire, sessionId: string): Promise<void> {
-		try {
-			// The in-process host and the daemon's local socket share this client's filesystem.
-			const localSession = this.localSessionHost || this.options.daemonSocketPath;
-			const state = this.connectionState;
-			const sessionFile = localSession && state?.sessionId === sessionId ? state.sessionFile : undefined;
-			const { file, opened } = await openQuestionnaireMarkdown(form, sessionId, this.agentConnection, sessionFile);
-			if (opened) this.showStatus(`Questions exported to: ${file}`);
-			else this.showWarning(`Could not open Markdown automatically. Open this file: ${file}`);
-		} catch (error) {
-			this.showError(`Could not export Questions: ${error instanceof Error ? error.message : String(error)}`);
-		}
 	}
 
 	private prefillDeferredQuestionnaireReply(

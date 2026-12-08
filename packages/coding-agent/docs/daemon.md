@@ -654,7 +654,9 @@ open forms on the current branch and `resolve_deferred_questionnaire` to mark a
 form answered or dismissed. The daemon sends `deferred_questionnaires_changed`
 only to clients that opt in. Older clients keep their existing dialogs and do
 not receive the event. A new TUI connected to an older daemon hides the Questions
-tray group and does not send the new commands.
+tray group and does not send the new commands. Revision 42 removes optional
+message text and truncation metadata from the list response. It keeps
+`context.askedAt` for the form age, so older tray clients still work.
 
 See [Questionnaire](questionnaire.md) for tool parameters, controls, saved
 progress, and extension cutover.

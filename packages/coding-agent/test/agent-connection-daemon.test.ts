@@ -4443,7 +4443,7 @@ describe("DaemonAgentConnection deferred session events", () => {
 		}
 	});
 
-	it.each([39, 40, 41])(
+	it.each([39, 40, 41, 42])(
 		"uses the negotiated Questions tray without replaying deferred questionnaire closes (schema=%s)",
 		async (schema) => {
 			const client = new FakeDaemonClient();
@@ -4460,8 +4460,13 @@ describe("DaemonAgentConnection deferred session events", () => {
 						formKey: "form",
 						completed: 0,
 						questions: [{ id: "scope", label: "Scope", prompt: "Choose scope", options: [], allowOther: true }],
-						...(schema === 41
-							? { context: { askedAt: "2026-01-01T00:00:00.000Z", message: "## Scope\n\nTrade-offs" } }
+						...(schema >= 41
+							? {
+									context: {
+										askedAt: "2026-01-01T00:00:00.000Z",
+										...(schema === 41 ? { message: "## Scope\n\nTrade-offs" } : {}),
+									},
+								}
 							: {}),
 					},
 				],
