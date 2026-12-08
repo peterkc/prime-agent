@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
@@ -167,6 +167,29 @@ describe("AgentCronJobStore", () => {
 	afterEach(() => {
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["claimed", "invalid time"] as const)("pi-hpdal checks a %s once-job schedule", async (condition) => {
+		const path = makeStorePath(tempDirs);
+		const store = new AgentCronJobStore(path);
+		const job = await store.create({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/session.jsonl",
+			cwd: "/tmp/project",
+			scheduleText: "in 1m",
+			prompt: "run once",
+			now: start,
+		});
+		if (condition === "claimed") {
+			expect(await store.claimDue(new Date("2026-01-01T12:35:00.000Z"))).toHaveLength(1);
+			const entries = store.listForRestartReadiness();
+			expect(entries).toMatchObject([{ id: job.id, status: "active" }]);
+			expect(entries[0]).not.toHaveProperty("nextRunAt");
+		} else {
+			writeFileSync(path, JSON.stringify({ jobs: [{ ...job, nextRunAt: "not a date" }] }));
+			expect(() => store.listForRestartReadiness()).toThrow("Invalid scheduled jobs");
 		}
 	});
 

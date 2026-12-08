@@ -24,7 +24,7 @@ import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model 
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses.js";
-import { ENV_AGENT_DIR } from "../src/config.js";
+import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -3506,6 +3506,190 @@ function makeRuntimeSession(
 		abort: vi.fn(async () => {}),
 	} as unknown as Awaited<ReturnType<CreateAgentSessionRuntimeFactory>>["session"];
 }
+
+describe("pi-hpdal worker restart readiness", () => {
+	function fixture() {
+		const root = mkdtempSync(join(tmpdir(), "prime-worker-readiness-"));
+		const daemon = new AgentDaemon(join(root, "worker.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		});
+		const worker = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			promptAdmissions: Map<
+				string,
+				{ activeSessionId: string; admissionId: string; status: "waiting" | "owned" | "cancelled" }
+			>;
+			bindingSessions: Set<string>;
+			closingSessions: Map<string, unknown>;
+			openingSessions: Map<string, Promise<ActiveSessionState>>;
+			reservingSessionOpens: Map<string, Promise<void>>;
+			sampleRestartReadiness(dueBefore: number): unknown;
+		};
+		const state = makeState("active-1");
+		const manager = SessionManager.inMemory(root);
+		const session = Object.assign(makeRuntimeSession(manager), {
+			isStreaming: false,
+			isCompacting: false,
+			isBashRunning: false,
+			isSessionActive: false,
+			unfinishedActionCount: 0,
+			state: { pendingToolCalls: new Set<string>() },
+			hasRunningRlmChildren: () => false,
+			getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+		});
+		Object.assign(state.runtime, { session, diagnostics: [] });
+		worker.sessions.set(state.activeSessionId, state);
+		return { root, state, session, worker, sample: () => worker.sampleRestartReadiness(Date.now()) };
+	}
+
+	it.each([
+		["idle", {}, []],
+		[
+			"streaming/tools/bash/unfinished actions",
+			{
+				isStreaming: true,
+				isBashRunning: true,
+				unfinishedActionCount: 2,
+				state: { pendingToolCalls: new Set(["a-tool"]) },
+			},
+			["streaming", "running tools", "bash", "unfinished actions (2)"],
+		],
+		["compaction", { isCompacting: true }, ["compaction"]],
+		["other active work", { isSessionActive: true }, ["other active work"]],
+		["pending admission waiters", { hasPendingAdmissionWaiters: true }, ["pending input admission"]],
+	] as const)("pi-hpdal reports %s from the worker, not the published roster", (_case, activity, reasons) => {
+		const { root, session, sample } = fixture();
+		try {
+			Object.assign(session, activity);
+			expect(sample()).toEqual([
+				{
+					sessionId: session.sessionId,
+					activeSessionId: "active-1",
+					busyReasons: reasons,
+					waitingOnUser: [],
+					children: [],
+					dueJobs: [],
+				},
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["waiting", ["pending input admission"]],
+		["owned", ["pending input admission"]],
+		["cancelled", []],
+	] as const)("pi-hpdal checks a %s prompt admission before it reaches the action store", (status, busyReasons) => {
+		const { root, state, worker, sample } = fixture();
+		try {
+			worker.promptAdmissions.set("admission-1", {
+				activeSessionId: state.activeSessionId,
+				admissionId: "admission-1",
+				status,
+			});
+			expect(sample()).toMatchObject([{ busyReasons }]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["binding", "binding session"],
+		["closing", "closing session"],
+		["opening", "session open in progress"],
+		["reserving", "session open in progress"],
+	] as const)("pi-hpdal reports %s a session as busy", (phase, reason) => {
+		const { root, state, worker, sample } = fixture();
+		try {
+			if (phase === "binding") worker.bindingSessions.add(state.activeSessionId);
+			if (phase === "closing") worker.closingSessions.set(state.activeSessionId, {});
+			if (phase === "opening") worker.openingSessions.set("pending", Promise.resolve(state));
+			if (phase === "reserving") worker.reservingSessionOpens.set("pending", Promise.resolve());
+			expect(sample()).toMatchObject([{ busyReasons: [reason] }]);
+			if (phase === "opening" || phase === "reserving") {
+				worker.sessions.clear();
+				expect(sample).toThrow("Session open in progress");
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal preserves busy facts but reports failure to read worker schedules", () => {
+		const { root, worker, session, sample } = fixture();
+		try {
+			Object.assign(session, { isStreaming: true });
+			writeFileSync(getCronJobsPath(root), "{invalid JSON");
+			expect(sample()).toMatchObject([{ busyReasons: ["streaming"], unknown: "worker schedules unavailable" }]);
+			worker.sessions.clear();
+			expect(sample).toThrow("Worker schedules unavailable");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal reports only pending dialog methods alongside busy work", () => {
+		const { root, state, session, sample } = fixture();
+		try {
+			Object.assign(session, { isStreaming: true });
+			for (const method of ["questionnaire", "select", "confirm", "notify"]) {
+				const request = {
+					method,
+					resolve: vi.fn(),
+					title: "private title",
+					body: "private body",
+					answers: "private answer",
+				};
+				state.extensionUiRequests.set(method, request);
+			}
+			const report = sample();
+			expect(report).toMatchObject([
+				{ busyReasons: ["streaming"], waitingOnUser: ["questionnaire", "select", "confirm"] },
+			]);
+			expect(JSON.stringify(report)).not.toMatch(/private (title|body|answer)/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal drops a settled dialog on the next check", () => {
+		const { root, state, sample } = fixture();
+		try {
+			state.extensionUiRequests.set("open", { method: "questionnaire", resolve: vi.fn() });
+			expect(sample()).toMatchObject([{ waitingOnUser: ["questionnaire"] }]);
+			state.extensionUiRequests.delete("open");
+			expect(sample()).toMatchObject([{ waitingOnUser: [] }]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal lists running and queued children under their idle parent", () => {
+		const { root, session, sample } = fixture();
+		try {
+			Object.assign(session, { hasRunningRlmChildren: () => true });
+			vi.mocked(session.getRlmChildSnapshots).mockReturnValue([
+				{ id: "in-progress", status: "running", label: "private", sessionDir: root },
+				{ id: "waiting", status: "queued", label: "private", sessionDir: root },
+			]);
+			expect(sample()).toMatchObject([
+				{
+					busyReasons: ["child work"],
+					children: [
+						{ id: "in-progress", status: "running" },
+						{ id: "waiting", status: "queued" },
+					],
+				},
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
 
 function makeAgentFamilyState(
 	activeSessionId: string,

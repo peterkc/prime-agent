@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
 	reapCalls: [] as Array<[boolean, boolean]>,
 	shutdownCalls: [] as Array<[boolean, boolean]>,
 	restartCalls: [] as string[][],
+	readinessCalls: [] as string[][],
 	moveCalls: [] as string[][],
 	mcpCommands: [] as string[][],
 	incidentCalls: [] as Array<Record<string, string | undefined>>,
@@ -64,6 +65,7 @@ vi.mock("../src/cli/daemon-ps.js", () => ({
 
 vi.mock("../src/cli/daemon-restart.js", () => ({
 	runRestart: async (args: string[]) => void mocks.restartCalls.push(args),
+	runRestartReadiness: async (args: string[]) => void mocks.readinessCalls.push(args),
 }));
 
 vi.mock("../src/cli/session-move-command.js", () => ({
@@ -83,6 +85,7 @@ describe("public command routing", () => {
 		mocks.reapCalls.length = 0;
 		mocks.shutdownCalls.length = 0;
 		mocks.restartCalls.length = 0;
+		mocks.readinessCalls.length = 0;
 		mocks.moveCalls.length = 0;
 		mocks.mcpCommands.length = 0;
 		mocks.incidentCalls.length = 0;
@@ -471,6 +474,13 @@ describe("public command routing", () => {
 		expect(mocks.restartCalls).toEqual([["--daemon-socket", "/tmp/a.sock", "--force", "--json"]]);
 		await handlePublicCommand(["--daemon-socket", "/tmp/a.sock", "restart"]);
 		expect(mocks.restartCalls[1]).toEqual(["--daemon-socket", "/tmp/a.sock"]);
+		expect(mocks.readinessCalls).toEqual([]);
+	});
+
+	it("pi-hpdal routes restart --check to the read-only handler", async () => {
+		await handlePublicCommand(["--daemon-socket", "/tmp/a.sock", "restart", "--check", "--json"]);
+		expect(mocks.readinessCalls).toEqual([["--check", "--json", "--daemon-socket", "/tmp/a.sock"]]);
+		expect(mocks.restartCalls).toEqual([]);
 	});
 	it.each([
 		["help", "restart"],
@@ -478,7 +488,9 @@ describe("public command routing", () => {
 	])("prints restart help %j", async (...argv) => {
 		await handlePublicCommand(argv);
 		expect(formatTopLevelHelp()).toContain("restart");
-		expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining("restart [<daemon>...] [--force] [--json]"));
+		expect(console.log).toHaveBeenLastCalledWith(
+			expect.stringContaining("restart [<daemon>...] [--force | --check [--horizon <minutes>]] [--json]"),
+		);
 		expect(mocks.restartCalls).toEqual([]);
 		const details = /socket path.*socket file name.*short name.*restart\.jsonl.*stops at the first daemon that fails/;
 		expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(details));

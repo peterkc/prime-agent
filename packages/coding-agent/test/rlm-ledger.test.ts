@@ -223,6 +223,35 @@ describe("rlm spawn ledger", () => {
 		},
 	);
 
+	it.each(["stat", "readdir"] as const)(
+		"pi-hpdal strict schedule family scan propagates %s errors",
+		async (operation) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-rlm-ledger-"));
+			try {
+				const blocked = join(root, "not-a-directory");
+				writeFileSync(blocked, "file");
+				const { sessionsDir, parentFile } = makeRoots(root);
+				const ledger = new RlmSpawnLedger(root, operation === "readdir" ? blocked : sessionsDir);
+				if (operation === "stat") {
+					await ledger.appendSpawn({
+						childId: "sub-unreadable",
+						parent: parentFile,
+						child: join(blocked, "child.jsonl"),
+						depth: 1,
+						name: "worker",
+					});
+				}
+				await expect(ledger.family(undefined, true)).rejects.toMatchObject({
+					code: "ENOTDIR",
+					syscall: operation === "readdir" ? "scandir" : "stat",
+				});
+				await expect(ledger.family()).resolves.toHaveLength(operation === "readdir" ? 0 : 1);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("replays spawn, rename, and delete records last-writer-wins", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-rlm-ledger-"));
 		try {

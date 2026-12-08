@@ -45,7 +45,7 @@ import { createRpcExtensionUiBridge } from "../src/modes/rpc/rpc-extension-ui-co
 import type { RpcExtensionUIRequest } from "../src/modes/rpc/rpc-types.js";
 
 describe("daemon protocol helpers", () => {
-	it("accepts schema-33/35 client list envelopes on the current supervisor", async () => {
+	it("pi-hpdal accepts schema-42 client list envelopes unchanged on schema 43", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-legacy-wire-"));
 		vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR", join(root, "owners"));
 		const supervisor = new DaemonSupervisor(join(root, "daemon.sock"), {
@@ -64,7 +64,7 @@ describe("daemon protocol helpers", () => {
 		} as DaemonSocketClient;
 		try {
 			await supervisor.start();
-			// Schema 33 and 35 clients use protocol 7. The command carries no client schema revision.
+			// Schema 42 clients use protocol 7. The command carries no client schema revision.
 			const envelope = {
 				type: "command",
 				id: "old-list",
@@ -73,10 +73,13 @@ describe("daemon protocol helpers", () => {
 				command: { type: "list" },
 			};
 			await internals.handleLine(client, JSON.stringify(envelope));
-			expect(write).toHaveBeenCalledWith(
-				client,
-				expect.objectContaining({ id: "old-list", command: "list", success: true }),
-			);
+			expect(write).toHaveBeenCalledWith(client, {
+				id: "old-list",
+				type: "response",
+				command: "list",
+				success: true,
+				data: { sessions: [] },
+			});
 			expect(JSON.stringify(write.mock.calls)).not.toContain("mesh_send");
 			expect(JSON.stringify(write.mock.calls)).not.toContain("mesh_replace");
 		} finally {
@@ -85,6 +88,37 @@ describe("daemon protocol helpers", () => {
 			vi.unstubAllEnvs();
 		}
 	});
+
+	it.each([
+		[42, "restart_readiness"],
+		[43, undefined],
+	] as const)(
+		"pi-hpdal rejects readiness on schema %s without its full capability contract",
+		async (schemaRevision, capability) => {
+			expect(DAEMON_SCHEMA_REVISION).toBe(43);
+			expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-43-restart-readiness");
+			expect(DAEMON_PROTOCOL_INFO.version).toBe(7);
+			expect(DAEMON_COMMAND_PLANE.restart_readiness).toBe("control");
+			expect(WORKER_DAEMON_COMMAND_TYPES.has("restart_readiness")).toBe(false);
+			expect(isDaemonMutatingCommand({ type: "restart_readiness" })).toBe(false);
+			const client = new DaemonClient("unused");
+			const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
+			Object.assign(client, {
+				socket: { destroyed: false },
+				requestWire: wire,
+				helloMessage: {
+					protocol: DAEMON_PROTOCOL_INFO,
+					schemaRevision,
+					serverCapabilities: capability ? [capability] : [],
+				},
+			});
+			await expect(client.request({ type: "restart_readiness", horizonMinutes: 15 })).rejects.toBeInstanceOf(
+				DaemonCapabilityUnavailableError,
+			);
+			expect(wire).not.toHaveBeenCalled();
+			await expect(client.request({ type: "list" })).resolves.toMatchObject({ command: "list", success: true });
+		},
+	);
 
 	it("gates new mesh metadata while keeping old unmarked sends compatible", async () => {
 		const command: DaemonCommand = {
@@ -337,8 +371,6 @@ describe("daemon protocol helpers", () => {
 	});
 
 	it("TM-18 declares runtime reload events without gating the existing reload command", () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(42);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-42-deferred-questionnaire-age");
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.daemon_hello).toEqual({ minProtocol: 7 });
 		expect(DAEMON_OUTBOUND_COMPATIBILITY.session_runtime_reloaded).toEqual({
 			minProtocol: 7,
@@ -589,6 +621,7 @@ describe("daemon protocol helpers", () => {
 			"reattach",
 			"roster_subscribe",
 			"roster_unsubscribe",
+			"restart_readiness",
 		];
 		const commands = Object.keys(DAEMON_COMMAND_COMPATIBILITY);
 		expect([...DAEMON_COMMAND_TYPES]).toEqual(commands);

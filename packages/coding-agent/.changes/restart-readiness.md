@@ -1,0 +1,1 @@
+- Added a read-only `prime-agent restart --check` command to show work a daemon restart could interrupt.

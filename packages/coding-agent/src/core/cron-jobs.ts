@@ -251,6 +251,33 @@ export class AgentCronJobStore {
 		return this.readJobs().sort((a, b) => compareOptionalIso(a.nextRunAt, b.nextRunAt));
 	}
 
+	/** A read-only probe must distinguish an absent artifact from a failed read. */
+	listForRestartReadiness(): AgentCronJob[] {
+		const paths = this.sessionArtifactMode ? [...this.sessionArtifactFiles.values()] : [this.requireFilePath()];
+		return paths.flatMap((path) => {
+			let content: string;
+			try {
+				content = readFileSync(path, "utf8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+				throw error;
+			}
+			const jobs: unknown = (JSON.parse(content) as CronJobsFile | null)?.jobs;
+			if (
+				!Array.isArray(jobs) ||
+				!jobs.every(isAgentCronJob) ||
+				jobs.some(
+					(job) =>
+						job.nextRunAt !== undefined &&
+						(typeof job.nextRunAt !== "string" || !Number.isFinite(Date.parse(job.nextRunAt))),
+				)
+			) {
+				throw new Error(`Invalid scheduled jobs: ${path}`);
+			}
+			return jobs;
+		});
+	}
+
 	async create(input: CreateAgentCronJobInput): Promise<AgentCronJob> {
 		const now = input.now ?? new Date();
 		const prompt = input.prompt.trim();

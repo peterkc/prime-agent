@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
@@ -608,6 +608,207 @@ describe("daemon supervisor passive scheduled-jobs snapshot", () => {
 			expect.objectContaining({ type: "heartbeat_manage", jobId: job.id }),
 		);
 		expect(store.list().map((candidate) => candidate.status)).toEqual(["active"]);
+	});
+});
+
+describe("pi-hpdal supervisor restart readiness", () => {
+	const report = (supervisor: SupervisorHarness) =>
+		supervisor.handleCommand({} as DaemonSocketClient, {
+			type: "restart_readiness",
+			horizonMinutes: 15,
+		});
+
+	it.each(["disconnected", "timed out", "legacy"] as const)(
+		"pi-hpdal reports a %s worker as unknown",
+		async (condition) => {
+			const supervisor = createSupervisorHarness();
+			const requestWorker = vi.fn().mockRejectedValue(new Error("worker timed out"));
+			const descriptor = {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootActiveSessionId: "active-1",
+				rootSessionId: "stored-1",
+			};
+			supervisor.workers.set(descriptor.workerId, {
+				descriptor,
+				summaries: new Map(),
+				client: condition === "disconnected" ? undefined : { requestWorker },
+				restartReadinessCapable: condition !== "legacy",
+			});
+			await expect(report(supervisor)).resolves.toMatchObject({
+				success: true,
+				data: {
+					sessions: [
+						{
+							sessionId: "stored-1",
+							activeSessionId: "active-1",
+							busyReasons: [],
+							unknown: (
+								{
+									disconnected: "worker unavailable",
+									"timed out": "worker did not return readiness data",
+									legacy: "worker does not support readiness",
+								} as const
+							)[condition],
+						},
+					],
+				},
+			});
+			if (condition === "timed out") {
+				expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
+					{ type: "worker_restart_readiness", dueBefore: expect.any(Number) },
+					5000,
+				);
+			} else {
+				expect(requestWorker).not.toHaveBeenCalled();
+			}
+		},
+	);
+
+	it.each(["empty", "invalid", "superseded"] as const)(
+		"pi-hpdal reports %s worker readiness replies as unknown",
+		async (reply) => {
+			const supervisor = createSupervisorHarness();
+			const requestWorker = vi.fn<() => Promise<DaemonResponse>>();
+			const descriptor = {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootActiveSessionId: "active-1",
+				rootSessionId: "stored-1",
+			};
+			const target = { descriptor, summaries: new Map(), client: { requestWorker }, restartReadinessCapable: true };
+			supervisor.workers.set(descriptor.workerId, target);
+			const row = {
+				sessionId: "stored-1",
+				activeSessionId: "active-1",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [],
+				dueJobs: [],
+			};
+			requestWorker.mockImplementation(async () => {
+				if (reply === "superseded") target.client = { requestWorker: vi.fn() };
+				return {
+					type: "response",
+					command: "worker_restart_readiness",
+					success: true,
+					data:
+						reply === "empty" ? [] : reply === "invalid" ? [{ ...row, waitingOnUser: ["private text"] }] : [row],
+				};
+			});
+			await expect(report(supervisor)).resolves.toMatchObject({
+				success: true,
+				data: {
+					sessions: [{ sessionId: "stored-1", unknown: "worker did not return readiness data" }],
+				},
+			});
+			expect(requestWorker).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("pi-hpdal reads a fresh worker sample without forwarding, attaching, or inspecting private sessions", async () => {
+		const supervisor = createSupervisorHarness();
+		const row = {
+			sessionId: "stored-1",
+			activeSessionId: "active-1",
+			busyReasons: [],
+			waitingOnUser: ["select"],
+			children: [],
+			dueJobs: [],
+		};
+		const requestWorker = vi.fn(async () => ({
+			type: "response",
+			command: "worker_restart_readiness",
+			success: true,
+			data: [row],
+		}));
+		const target = {
+			descriptor: { lifecycle: "ready", workerId: "worker-1" },
+			client: { requestWorker },
+			restartReadinessCapable: true,
+		};
+		const privateRequest = vi.fn();
+		const hidden = {
+			descriptor: { lifecycle: "ready", workerId: "hidden-2", ownerClientId: "private" },
+			client: { requestWorker: privateRequest },
+		};
+		supervisor.workers.set("worker-1", target);
+		supervisor.workers.set("hidden-2", hidden);
+		supervisor.forwardToWorker = vi.fn();
+		supervisor.attachClient = vi.fn();
+		await expect(report(supervisor)).resolves.toMatchObject({
+			success: true,
+			data: {
+				sessions: [row],
+				unknown: ["client-owned sessions not inspected"],
+			},
+		});
+		expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
+			{ type: "worker_restart_readiness", dueBefore: expect.any(Number) },
+			5000,
+		);
+		expect(privateRequest).not.toHaveBeenCalled();
+		expect(supervisor.forwardToWorker).not.toHaveBeenCalled();
+		expect(supervisor.attachClient).not.toHaveBeenCalled();
+		expect([...supervisor.workers]).toEqual([
+			["worker-1", target],
+			["hidden-2", hidden],
+		]);
+		expect(supervisor.openingWorkers.size).toBe(0);
+	});
+
+	it("pi-hpdal reports near and overdue durable jobs with actual due times, never far or paused jobs", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+		tempDirs.push(directory);
+		const supervisor = createSupervisorHarness(directory);
+		const manager = SessionManager.create(directory, join(directory, "sessions"));
+		manager.newSession();
+		manager.flushNow();
+		const sessionId = manager.getSessionId();
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(sessionId, manager.getSessionArtifactDir()!);
+		const input = {
+			sessionId,
+			activeSessionId: "old-active-1",
+			sessionFile: manager.getSessionFile()!,
+			cwd: directory,
+			prompt: "private prompt",
+		};
+		const near = await store.createHeartbeat({ ...input, scheduleText: "every 5m" });
+		const far = await store.create({ ...input, scheduleText: "in 60m" });
+		const overdue = await store.create({ ...input, scheduleText: "in 5m", now: new Date(Date.now() - 600_000) });
+		const paused = await store.createHeartbeat({
+			...input,
+			activeSessionId: "paused-target",
+			scheduleText: "every 5m",
+		});
+		await store.pauseHeartbeat("paused-target");
+		const path = join(manager.getSessionArtifactDir()!, SESSION_SCHEDULED_JOBS_FILENAME);
+		const before = readFileSync(path, "utf8");
+		const response = await report(supervisor);
+		expect(response).toMatchObject({
+			success: true,
+			data: {
+				unknown: [],
+				sessions: [
+					{
+						sessionId,
+						dueJobs: expect.arrayContaining([
+							{ id: near.id, kind: "heartbeat", nextRunAt: near.nextRunAt },
+							{ id: overdue.id, kind: "cron", nextRunAt: overdue.nextRunAt },
+						]),
+					},
+				],
+			},
+		});
+		expect(JSON.stringify(response)).not.toMatch(new RegExp(`${far.id}|${paused.id}|private prompt|old-active-1`));
+		expect(readFileSync(path, "utf8")).toBe(before);
+		expect(supervisor.workers.size).toBe(0);
+		writeFileSync(path, "damaged scheduled jobs file");
+		await expect(report(supervisor)).resolves.toMatchObject({
+			success: true,
+			data: { unknown: ["passive schedules unavailable"] },
+		});
 	});
 });
 

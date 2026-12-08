@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type DaemonInfo, discoverDaemons } from "../src/cli/daemon-ps.js";
-import { runRestart } from "../src/cli/daemon-restart.js";
+import { runRestart, runRestartReadiness } from "../src/cli/daemon-restart.js";
 import type * as StopConfirm from "../src/cli/daemon-stop-confirm.js";
 import { promptYesNo } from "../src/cli/daemon-stop-confirm.js";
 import type * as Coordinator from "../src/cli/daemon-update-restart.js";
@@ -13,6 +13,8 @@ import {
 	launchDaemonUpdateRestartCoordinator,
 } from "../src/cli/daemon-update-restart.js";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR, getSessionDirEnvOverride, VERSION } from "../src/config.js";
+import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
+import { DAEMON_PROTOCOL_INFO, type DaemonCommand, success } from "../src/modes/daemon/daemon-protocol.js";
 import type * as Supervisor from "../src/modes/daemon/daemon-supervisor.js";
 import { readPersistedDaemonFolders } from "../src/modes/daemon/daemon-supervisor.js";
 import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../src/modes/daemon/daemon-worker-protocol.js";
@@ -111,6 +113,147 @@ describe("daemon restart", () => {
 		if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdin, "isTTY");
 	});
+	function readinessDaemon(capable: boolean, sessions: unknown[] = []) {
+		const request = vi.fn(async (input: DaemonCommand) =>
+			success(input.id, input.type, {
+				sampledAt: "2026-01-01T00:00:00.000Z",
+				horizonMinutes: input.type === "restart_readiness" ? input.horizonMinutes : 15,
+				sessions,
+				unknown: [],
+			}),
+		);
+		vi.spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+			Object.assign(this, {
+				socket: { destroyed: false, destroy: vi.fn(), end: vi.fn() },
+				requestWire: request,
+				helloMessage: {
+					protocol: DAEMON_PROTOCOL_INFO,
+					schemaRevision: capable ? 43 : 42,
+					serverCapabilities: capable ? ["restart_readiness"] : [],
+				},
+			});
+		});
+		return request;
+	}
+
+	it("pi-hpdal reports an idle session as ready and writes no restart files", async () => {
+		readinessDaemon(true, [
+			{ sessionId: "idle-session", busyReasons: [], waitingOnUser: [], children: [], dueJobs: [] },
+		]);
+		await runRestartReadiness(["--check", "--daemon-socket", defaultPath]);
+		expect(console.log).toHaveBeenNthCalledWith(1, "default: idle-session: ready");
+		expect(console.log).toHaveBeenNthCalledWith(2, expect.stringContaining("1 ready, 0 not ready, 0 unknown"));
+		expect(process.exitCode).toBeUndefined();
+		expect(launch).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(existsSync(logPath)).toBe(false);
+		expect(existsSync(join(agentDir, "update-restarts"))).toBe(false);
+	});
+
+	it("pi-hpdal keeps readiness output on one line per session despite terminal controls", async () => {
+		readinessDaemon(true, [
+			{
+				sessionId: "active-session",
+				sessionName: "review\n\u001B[2Jsession",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [],
+				dueJobs: [],
+			},
+		]);
+		discover.mockResolvedValue([daemon("/tmp/work\n\u001B[2Jdaemon.sock")]);
+		await runRestartReadiness(["--check"]);
+		expect(vi.mocked(console.log).mock.calls).toEqual([
+			["work daemon: review session: ready"],
+			["work daemon: 1 ready, 0 not ready, 0 unknown (sampled 2026-01-01T00:00:00.000Z; horizon 15 min)"],
+		]);
+	});
+
+	it("pi-hpdal returns one JSON report per selected daemon without requiring force", async () => {
+		const wire = readinessDaemon(true);
+		await runRestartReadiness(["--check", "work", "default", "--horizon", "30", "--json"]);
+		expect(wire.mock.calls.map(([input]) => input)).toEqual(
+			Array(2).fill({ type: "restart_readiness", horizonMinutes: 30 }),
+		);
+		const output = vi.mocked(console.log).mock.calls;
+		expect(output).toHaveLength(1);
+		expect(JSON.parse(output[0]![0])).toEqual([
+			{
+				name: "work",
+				socketPath: workPath,
+				sampledAt: "2026-01-01T00:00:00.000Z",
+				horizonMinutes: 30,
+				sessions: [],
+				unknown: [],
+			},
+			{
+				name: "default",
+				socketPath: defaultPath,
+				sampledAt: "2026-01-01T00:00:00.000Z",
+				horizonMinutes: 30,
+				sessions: [],
+				unknown: [],
+			},
+		]);
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	it.each(["text", "json"] as const)("pi-hpdal shows unprobed daemons as unknown in %s output", async (format) => {
+		const wire = readinessDaemon(true);
+		discover.mockResolvedValue([
+			daemon(defaultPath),
+			daemon(workPath, "unreachable"),
+			daemon("/tmp/orphan.sock", "orphan-file"),
+		]);
+		await runRestartReadiness(format === "json" ? ["--check", "--json"] : ["--check"]);
+		expect(wire).toHaveBeenCalledOnce();
+		expect(process.exitCode).toBeUndefined();
+		if (format === "json") {
+			const output = vi.mocked(console.log).mock.calls;
+			expect(output).toHaveLength(1);
+			expect(JSON.parse(output[0]![0])).toMatchObject([
+				{ name: "default", sessions: [] },
+				{ name: "work", socketPath: workPath, status: "unknown", reason: "unreachable" },
+				{ name: "orphan", socketPath: "/tmp/orphan.sock", status: "unknown", reason: "orphan-file" },
+			]);
+		} else {
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("work: unknown (unreachable"));
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("orphan: unknown (orphan-file"));
+		}
+	});
+
+	it("pi-hpdal prints unknown entries and fails if no discovered daemon can be checked", async () => {
+		const wire = readinessDaemon(true);
+		discover.mockResolvedValue([daemon(workPath, "unreachable")]);
+		await runRestartReadiness(["--check", "--json"]);
+		expect(wire).not.toHaveBeenCalled();
+		const output = vi.mocked(console.log).mock.calls;
+		expect(output).toHaveLength(1);
+		expect(JSON.parse(output[0]![0])).toMatchObject([{ name: "work", status: "unknown" }]);
+		expect(process.exitCode).toBe(1);
+	});
+
+	it("pi-hpdal tells the operator when an old daemon lacks readiness", async () => {
+		const wire = readinessDaemon(false);
+		await runRestartReadiness(["--check", "default"]);
+		expect(wire).not.toHaveBeenCalled();
+		expect(console.error).toHaveBeenCalledWith(
+			expect.stringContaining("Restart readiness is unavailable on default"),
+		);
+		expect(console.log).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+	});
+
+	it.each(
+		[["--horizon"], ["--horizon", "-1"], ["--horizon", "2e3"], ["--horizon", "4", "--horizon", "5"], ["--force"]].map(
+			(args) => [args],
+		),
+	)("pi-hpdal refuses invalid check options %j without discovery", async (args) => {
+		await runRestartReadiness(["--check", ...args]);
+		expect(discover).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+	});
+
 	it.each([
 		["valid", true, "/saved/sessions"],
 		["no-session-dir", true, ""],

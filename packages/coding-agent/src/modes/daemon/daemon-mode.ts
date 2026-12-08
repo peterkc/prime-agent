@@ -238,6 +238,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
 	DAEMON_WORKER_ROSTER_CAPABILITY,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
@@ -252,6 +253,7 @@ import {
 	SESSION_LEASES_ENABLED_ENV,
 } from "./daemon-worker-protocol.js";
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
+import { addDueRestartJob, emptyRestartReadinessSession, type RestartReadinessSession } from "./restart-readiness.js";
 import {
 	createRlmLedgerRegistrySeedSource,
 	type LegacyRlmSubagentRegistryEntry,
@@ -3094,6 +3096,14 @@ export class AgentDaemon {
 		return runtime;
 	}
 
+	private hasPendingSessionAdmission(state: ActiveSessionState): boolean {
+		if (state.runtime.session.hasPendingAdmissionWaiters) return true;
+		for (const admission of this.promptAdmissions.values()) {
+			if (admission.activeSessionId === state.activeSessionId && admission.status !== "cancelled") return true;
+		}
+		return false;
+	}
+
 	private async sessionPassivationSnapshot(
 		state: ActiveSessionState,
 		passiveRlmSubagents?: readonly PassiveRlmSubagent[],
@@ -3109,12 +3119,9 @@ export class AgentDaemon {
 					job.status !== "cancelled" &&
 					job.status !== "completed",
 			);
-		const hasPendingAdmission =
-			[...this.promptAdmissions.values()].some(
-				(admission) => admission.activeSessionId === state.activeSessionId && admission.status !== "cancelled",
-			) || state.runtime.session.hasPendingAdmissionWaiters;
 		return {
-			isSessionActive: summary.isSessionActive || summary.hasRunningRlmChildren === true || hasPendingAdmission,
+			isSessionActive:
+				summary.isSessionActive || summary.hasRunningRlmChildren === true || this.hasPendingSessionAdmission(state),
 			attachedClients: state.clients.size + state.pendingAttaches,
 			hasRegisteredCronJob: jobs.some((job) => !isHeartbeatCronJob(job)),
 			lastActivityAt: Date.parse(summary.lastActivityAt ?? ""),
@@ -3955,6 +3962,7 @@ export class AgentDaemon {
 							DAEMON_WORKER_MESH_DELIVERY_CAPABILITY,
 							DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 							DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
+							DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 							...(this.options.worker.workerInstanceId !== undefined
 								? [DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY]
 								: []),
@@ -4046,7 +4054,8 @@ export class AgentDaemon {
 					workerCommand.type === "worker_prepare_update" ||
 					workerCommand.type === "worker_commit_update" ||
 					workerCommand.type === "worker_cancel_update";
-				if (this.updateRestart && !updateLifecycle) {
+				const mutation = !updateLifecycle && workerCommand.type !== "worker_restart_readiness";
+				if (this.updateRestart && mutation) {
 					this.write(
 						client,
 						failure(
@@ -4058,11 +4067,11 @@ export class AgentDaemon {
 					);
 					return;
 				}
-				if (!updateLifecycle) this.mutationDrain.begin();
+				if (mutation) this.mutationDrain.begin();
 				try {
 					await this.handleWorkerCommand(client, workerCommand);
 				} finally {
-					if (!updateLifecycle) this.mutationDrain.end();
+					if (mutation) this.mutationDrain.end();
 				}
 				return;
 			}
@@ -4126,6 +4135,50 @@ export class AgentDaemon {
 			success: true,
 			...(data !== undefined ? { data } : {}),
 		});
+	}
+
+	private sampleRestartReadiness(dueBefore: number): RestartReadinessSession[] {
+		const opening = this.openingSessions.size > 0 || this.reservingSessionOpens.size > 0;
+		if (opening && this.sessions.size === 0) throw new Error("Session open in progress");
+		const sessions = new Map<string, RestartReadinessSession>();
+		for (const state of this.sessions.values()) {
+			const summary = summaryForActiveSession(state);
+			const session = emptyRestartReadinessSession(summary.sessionId);
+			session.activeSessionId = state.activeSessionId;
+			session.sessionName = summary.sessionName;
+			if (summary.isStreaming) session.busyReasons.push("streaming");
+			if (summary.isRunningTools) session.busyReasons.push("running tools");
+			if (summary.isBashRunning) session.busyReasons.push("bash");
+			if (summary.isCompacting) session.busyReasons.push("compaction");
+			if ((summary.unfinishedActionCount ?? 0) > 0) {
+				session.busyReasons.push(`unfinished actions (${summary.unfinishedActionCount})`);
+			}
+			if (summary.isSessionActive && session.busyReasons.length === 0) session.busyReasons.push("other active work");
+			if (summary.hasRunningRlmChildren) session.busyReasons.push("child work");
+			if (this.hasPendingSessionAdmission(state)) session.busyReasons.push("pending input admission");
+			if (this.bindingSessions.has(state.activeSessionId)) session.busyReasons.push("binding session");
+			if (this.closingSessions.has(state.activeSessionId)) session.busyReasons.push("closing session");
+			if (opening) session.busyReasons.push("session open in progress");
+			for (const { method } of state.extensionUiRequests.values()) {
+				if (method && isDaemonDialogExtensionUiRequest(method)) session.waitingOnUser.push(method);
+			}
+			session.children = state.runtime.session
+				.getRlmChildSnapshots()
+				.map(({ id, parentId, sessionName, status }) => ({
+					id,
+					parentId,
+					sessionName,
+					status,
+				}));
+			sessions.set(summary.sessionId, session);
+		}
+		try {
+			for (const job of this.cronStore.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+		} catch {
+			if (sessions.size === 0) throw new Error("Worker schedules unavailable");
+			for (const session of sessions.values()) session.unknown = "worker schedules unavailable";
+		}
+		return [...sessions.values()];
 	}
 
 	private async handleWorkerCommand(client: DaemonSocketClient, command: DaemonWorkerCommand): Promise<void> {
@@ -4231,6 +4284,10 @@ export class AgentDaemon {
 					this.writeWorkerSuccess(client, command, receipt);
 					return;
 				}
+				case "worker_restart_readiness":
+					if (!Number.isSafeInteger(command.dueBefore)) throw new Error("Invalid readiness deadline");
+					this.writeWorkerSuccess(client, command, this.sampleRestartReadiness(command.dueBefore));
+					return;
 				case "worker_prepare_update": {
 					this.fencePeerTransports("update");
 					const transaction = this.beginUpdateRestartTransaction(
