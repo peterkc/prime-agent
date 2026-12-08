@@ -247,6 +247,7 @@ describe("agent session bus", () => {
 					{
 						id: "gpt-6.2-sol",
 						name: "Judge",
+						compat: { sendSessionAffinityHeaders: true },
 						reasoning: true,
 						input: ["text"],
 						contextWindow: 4096,
@@ -297,6 +298,20 @@ describe("agent session bus", () => {
 			expect(body).toMatchObject({ model: "gpt-6.2-sol", reasoning_effort: "low" });
 			expect(body.messages[1]?.content).toBe(`<message>\n${message}\n</message>`);
 			expectLog(reason);
+		});
+		it("pi-5232c sends distinct non-empty session IDs for concurrent classifier calls", async () => {
+			const requests: { sessionId: string | string[] | undefined; res: ServerResponse }[] = [];
+			server.removeAllListeners("request");
+			server.on("request", (req, res) => {
+				requests.push({ sessionId: req.headers.session_id, res });
+				if (requests.length === 2) {
+					for (const { res } of requests) answer(res, "NO");
+				}
+			});
+			await Promise.all([checkAgentMessageCanWait(registry, message), checkAgentMessageCanWait(registry, message)]);
+			const ids = requests.map(({ sessionId }) => sessionId);
+			expect(ids).toEqual([expect.stringMatching(/\S/), expect.stringMatching(/\S/)]);
+			expect(ids[0]).not.toBe(ids[1]);
 		});
 		it("does not pass message, prompt or reply text to its logger", async () => {
 			const sending = send(marked);

@@ -641,7 +641,7 @@ export async function checkAgentMessageCanWait(
 				systemPrompt: CAN_WAIT_SYSTEM_PROMPT,
 				messages: [{ role: "user", content: `<message>\n${message}\n</message>`, timestamp: 0 }],
 			},
-			{ apiKey: auth.apiKey, headers: auth.headers, reasoning: "low", signal },
+			{ apiKey: auth.apiKey, headers: auth.headers, reasoning: "low", signal, sessionId: randomUUID() },
 		);
 		if (response.stopReason === "aborted") return "aborted";
 		if (response.stopReason === "error") return "error";
