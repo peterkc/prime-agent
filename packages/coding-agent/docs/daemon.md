@@ -27,11 +27,11 @@ With no repository daemon listening, `list` and `sessions` report no active agen
 
 If a client starts a daemon on a custom socket, the daemon exits after 30 quiet minutes.
 A connected client, a worker, running work, or an active scheduled job resets or prevents the countdown. A paused job does not block it.
-The daemon stays up if it cannot verify schedule coverage, has opened a session outside its default session directory, or uses Cotal mesh messaging.
+The daemon stays up if it cannot verify schedule coverage, has opened a session outside its default session family, or uses Cotal mesh messaging.
 
-To keep a custom daemon running, leave a client connected or start the daemon explicitly with `prime-agent --mode daemon --daemon-socket <path>`.
+To keep a custom daemon running, leave a client connected or start the daemon explicitly with `prime-agent --mode daemon --daemon-socket <path>`. If a client replaces a stale-version daemon on a custom socket, the replacement exits when idle.
 The shared default daemon and repository daemons do not exit when idle.
-A daemon's own in-process restart preserves the policy. A restart driven by the CLI or package update coordinator does not.
+An in-process restart, including `prime-agent daemon restart`, keeps the policy; the package update coordinator's restart does not.
 
 ## Daemon environment
 

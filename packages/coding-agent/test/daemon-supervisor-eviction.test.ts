@@ -1,8 +1,9 @@
 import { ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { Socket } from "node:net";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { lock } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
@@ -56,6 +57,8 @@ interface SupervisorInternals {
 	idleEvictionFence?: Promise<void>;
 	shuttingDown: boolean;
 	startupComplete: boolean;
+	server?: Server;
+	consumeWorkerRosterDelta(worker: WorkerFixture, payload: Buffer): void;
 	refreshIdleExit(): Promise<void> | undefined;
 	cancelIdleExit(): void;
 	handleConnection(socket: Socket): void;
@@ -284,6 +287,73 @@ describe("daemon supervisor custom-socket idle exit", () => {
 		} finally {
 			finishWork?.();
 			await work;
+		}
+	});
+
+	it.each(["in-tree", "off-root", "dot-dot escape", "symlink escape"] as const)(
+		"pi-5bkna: checks subagent roster paths before arming idle exit (%s)",
+		async (kind) => {
+			const supervisor = makeReady();
+			const agentDir = join(supervisor.descriptorDir, "..");
+			const childDir = join(agentDir, "session-artifacts", "root", "sub-x");
+			const outside = join(agentDir, "outside");
+			mkdirSync(childDir, { recursive: true });
+			mkdirSync(outside);
+			writeFileSync(join(outside, "child.jsonl"), "");
+			const link = join(childDir, "link");
+			if (kind === "symlink escape") symlinkSync(outside, link, "junction");
+			const childPaths = {
+				"in-tree": join(childDir, "child.jsonl"),
+				"off-root": join(outside, "child.jsonl"),
+				"dot-dot escape": [childDir, "..", "..", "..", "outside", "child.jsonl"].join(sep),
+				"symlink escape": join(link, "child.jsonl"),
+			};
+			const worker = makeWorker("worker", []);
+			supervisor.workers.set("worker", worker);
+			const child = makeSummary("child", Date.now(), { runtimeKind: "subagent", sessionFile: childPaths[kind] });
+			supervisor.consumeWorkerRosterDelta(
+				worker,
+				Buffer.from(JSON.stringify({ type: "roster_delta", entries: [workerRosterEntryFromSummary(child)] })),
+			);
+			supervisor.workers.delete("worker");
+			vi.useFakeTimers();
+			await supervisor.refreshIdleExit();
+			expect(vi.getTimerCount()).toBe(kind === "in-tree" ? 1 : 0);
+		},
+	);
+
+	it("pi-5bkna: stops accepting connections before waiting for idle shutdown cleanup", async () => {
+		vi.useFakeTimers();
+		const supervisor = makeReady();
+		const server = createServer();
+		supervisor.server = server;
+		let finishCatalogStop!: () => void;
+		const cleanup = new Promise<void>((resolve) => {
+			finishCatalogStop = resolve;
+		});
+		let notifyCatalogStop!: () => void;
+		const stopping = new Promise<void>((resolve) => {
+			notifyCatalogStop = resolve;
+		});
+		vi.spyOn(supervisor.catalog, "stop").mockImplementation(() => {
+			notifyCatalogStop();
+			return cleanup;
+		});
+		const shutdown = vi.spyOn(supervisor, "shutdown");
+		vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new Error("test exit");
+		});
+		try {
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			await supervisor.refreshIdleExit();
+			await vi.advanceTimersByTimeAsync(period);
+			await stopping;
+			expect(server.listening).toBe(false);
+		} finally {
+			finishCatalogStop();
+			await shutdown.mock.results[0]?.value.catch(() => undefined);
+			await new Promise<void>((resolve) => server.close(() => resolve()));
 		}
 	});
 

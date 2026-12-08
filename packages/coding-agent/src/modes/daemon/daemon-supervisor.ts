@@ -1,6 +1,16 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+} from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Writable } from "node:stream";
@@ -65,7 +75,12 @@ import {
 	getProcessStartId,
 	SessionAlreadyActiveError,
 } from "../../core/session-lease.js";
-import { getSessionArtifactPathForFile, readSessionInfo, type SessionInfo } from "../../core/session-manager.js";
+import {
+	getSessionArtifactPathForFile,
+	getSessionArtifactsRoot,
+	readSessionInfo,
+	type SessionInfo,
+} from "../../core/session-manager.js";
 import {
 	acquireSessionMoveLeases,
 	preflightSessionMove,
@@ -1642,6 +1657,7 @@ export class DaemonSupervisor {
 				}
 				if (expire) {
 					this.log("Custom-socket daemon is idle; shutting down");
+					this.fenceSupervisorSocket();
 					void this.shutdown(0, true).catch((error) => this.reportCleanupFailure("idle shutdown", error));
 				} else {
 					attempt.timer = setTimeout(() => void check(true), idleExitMs);
@@ -1668,15 +1684,33 @@ export class DaemonSupervisor {
 	}
 
 	// The default ledger does not enumerate arbitrary session directories after workers leave.
-	private noteIdleExitSessionPath(path: string | undefined, directory = false): void {
+	private noteIdleExitSessionPath(path: string | undefined, kind: "file" | "directory" | "subagent" = "file"): void {
 		const agentDir = this.defaultSessionConfig.agentDir;
 		if (this.idleExitMs === undefined || this.offRootSessionAdmitted || path === undefined || !agentDir) return;
-		const root = canonicalSessionPath(this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir));
-		const canonical = canonicalSessionPath(path);
-		if ((directory ? canonical : dirname(canonical)) !== root) {
-			this.offRootSessionAdmitted = true;
-			this.cancelIdleExit();
+		const sessionDir = this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir);
+		const root = canonicalSessionPath(sessionDir);
+		if (kind === "subagent") {
+			try {
+				// The file may not be written yet. Resolve its existing parent in that case, but not for a dangling link.
+				const parent = lstatSync(path, { throwIfNoEntry: false })
+					? dirname(realpathSync.native(path))
+					: realpathSync.native(dirname(path));
+				// The default family's spawn ledger covers subagents under its artifacts tree.
+				if (
+					parent === root ||
+					parent.startsWith(`${realpathSync.native(getSessionArtifactsRoot(sessionDir))}${sep}`)
+				) {
+					return;
+				}
+			} catch {
+				// The roster path could not be resolved; keep the daemon running.
+			}
+		} else {
+			const canonical = canonicalSessionPath(path);
+			if ((kind === "directory" ? canonical : dirname(canonical)) === root) return;
 		}
+		this.offRootSessionAdmitted = true;
+		this.cancelIdleExit();
 	}
 
 	private scheduleIdleEvictionSweep(): void {
@@ -2049,7 +2083,7 @@ export class DaemonSupervisor {
 		const { createCommand, sessionDir, sessionFile } = worker.descriptor;
 		this.noteIdleExitSessionPath(sessionFile ?? createCommand.sessionPath);
 		if (sessionDir !== undefined) {
-			this.noteIdleExitSessionPath(resolve(process.cwd(), sessionDir), true);
+			this.noteIdleExitSessionPath(resolve(process.cwd(), sessionDir), "directory");
 		}
 		worker.descriptor.updatedAt = new Date().toISOString();
 		const persisted = durableDaemonWorkerDescriptor(worker.descriptor);
@@ -5749,7 +5783,12 @@ export class DaemonSupervisor {
 		statusLabel?: AgentRosterEntry["statusLabel"],
 		queueMeshEnrollment = true,
 	): AgentRosterEntry {
-		if (worker && entry.summary.activeSessionId) this.noteIdleExitSessionPath(entry.summary.sessionFile);
+		if (worker && entry.summary.activeSessionId) {
+			this.noteIdleExitSessionPath(
+				entry.summary.sessionFile,
+				entry.summary.runtimeKind === "subagent" ? "subagent" : "file",
+			);
+		}
 		const previous = this.roster().get(entry.agentId);
 		const previousDirect = previous?.summary.directAttachedClients ?? 0;
 		const stored = this.roster().write(entry, worker?.descriptor.workerId, statusLabel);
