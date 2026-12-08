@@ -3096,6 +3096,14 @@ export class AgentDaemon {
 		return runtime;
 	}
 
+	private hasPendingSessionAdmission(state: ActiveSessionState): boolean {
+		if (state.runtime.session.hasPendingAdmissionWaiters) return true;
+		for (const admission of this.promptAdmissions.values()) {
+			if (admission.activeSessionId === state.activeSessionId && admission.status !== "cancelled") return true;
+		}
+		return false;
+	}
+
 	private async sessionPassivationSnapshot(
 		state: ActiveSessionState,
 		passiveRlmSubagents?: readonly PassiveRlmSubagent[],
@@ -3111,12 +3119,9 @@ export class AgentDaemon {
 					job.status !== "cancelled" &&
 					job.status !== "completed",
 			);
-		const hasPendingAdmission =
-			[...this.promptAdmissions.values()].some(
-				(admission) => admission.activeSessionId === state.activeSessionId && admission.status !== "cancelled",
-			) || state.runtime.session.hasPendingAdmissionWaiters;
 		return {
-			isSessionActive: summary.isSessionActive || summary.hasRunningRlmChildren === true || hasPendingAdmission,
+			isSessionActive:
+				summary.isSessionActive || summary.hasRunningRlmChildren === true || this.hasPendingSessionAdmission(state),
 			attachedClients: state.clients.size + state.pendingAttaches,
 			hasRegisteredCronJob: jobs.some((job) => !isHeartbeatCronJob(job)),
 			lastActivityAt: Date.parse(summary.lastActivityAt ?? ""),
@@ -4133,6 +4138,8 @@ export class AgentDaemon {
 	}
 
 	private sampleRestartReadiness(dueBefore: number): RestartReadinessSession[] {
+		const opening = this.openingSessions.size > 0 || this.reservingSessionOpens.size > 0;
+		if (opening && this.sessions.size === 0) throw new Error("Session open in progress");
 		const sessions = new Map<string, RestartReadinessSession>();
 		for (const state of this.sessions.values()) {
 			const summary = summaryForActiveSession(state);
@@ -4148,6 +4155,9 @@ export class AgentDaemon {
 			}
 			if (summary.isSessionActive && session.busyReasons.length === 0) session.busyReasons.push("other active work");
 			if (summary.hasRunningRlmChildren) session.busyReasons.push("child work");
+			if (this.hasPendingSessionAdmission(state)) session.busyReasons.push("pending input admission");
+			if (this.bindingSessions.has(state.activeSessionId)) session.busyReasons.push("binding session");
+			if (opening) session.busyReasons.push("session open in progress");
 			for (const { method } of state.extensionUiRequests.values()) {
 				if (method && isDaemonDialogExtensionUiRequest(method)) session.waitingOnUser.push(method);
 			}

@@ -179,6 +179,41 @@ describe("daemon restart", () => {
 		expect(process.exitCode).toBeUndefined();
 	});
 
+	it.each(["text", "json"] as const)("pi-hpdal shows unprobed daemons as unknown in %s output", async (format) => {
+		const wire = readinessDaemon(true);
+		discover.mockResolvedValue([
+			daemon(defaultPath),
+			daemon(workPath, "unreachable"),
+			daemon("/tmp/orphan.sock", "orphan-file"),
+		]);
+		await runRestartReadiness(format === "json" ? ["--check", "--json"] : ["--check"]);
+		expect(wire).toHaveBeenCalledOnce();
+		expect(process.exitCode).toBeUndefined();
+		if (format === "json") {
+			const output = vi.mocked(console.log).mock.calls;
+			expect(output).toHaveLength(1);
+			expect(JSON.parse(output[0]![0])).toMatchObject([
+				{ name: "default", sessions: [] },
+				{ name: "work", socketPath: workPath, status: "unknown", reason: "unreachable" },
+				{ name: "orphan", socketPath: "/tmp/orphan.sock", status: "unknown", reason: "orphan-file" },
+			]);
+		} else {
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("work: unknown (unreachable"));
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("orphan: unknown (orphan-file"));
+		}
+	});
+
+	it("pi-hpdal prints unknown entries and fails if no discovered daemon can be checked", async () => {
+		const wire = readinessDaemon(true);
+		discover.mockResolvedValue([daemon(workPath, "unreachable")]);
+		await runRestartReadiness(["--check", "--json"]);
+		expect(wire).not.toHaveBeenCalled();
+		const output = vi.mocked(console.log).mock.calls;
+		expect(output).toHaveLength(1);
+		expect(JSON.parse(output[0]![0])).toMatchObject([{ name: "work", status: "unknown" }]);
+		expect(process.exitCode).toBe(1);
+	});
+
 	it("pi-hpdal tells the operator when an old daemon lacks readiness", async () => {
 		const wire = readinessDaemon(false);
 		await runRestartReadiness(["--check", "default"]);

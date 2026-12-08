@@ -24,7 +24,7 @@ import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model 
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses.js";
-import { ENV_AGENT_DIR } from "../src/config.js";
+import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -3518,6 +3518,13 @@ describe("pi-hpdal worker restart readiness", () => {
 		});
 		const worker = daemon as unknown as {
 			sessions: Map<string, ActiveSessionState>;
+			promptAdmissions: Map<
+				string,
+				{ activeSessionId: string; admissionId: string; status: "waiting" | "owned" | "cancelled" }
+			>;
+			bindingSessions: Set<string>;
+			openingSessions: Map<string, Promise<ActiveSessionState>>;
+			reservingSessionOpens: Map<string, Promise<void>>;
 			sampleRestartReadiness(dueBefore: number): unknown;
 		};
 		const state = makeState("active-1");
@@ -3534,7 +3541,7 @@ describe("pi-hpdal worker restart readiness", () => {
 		});
 		Object.assign(state.runtime, { session, diagnostics: [] });
 		worker.sessions.set(state.activeSessionId, state);
-		return { root, state, session, sample: () => worker.sampleRestartReadiness(Date.now()) };
+		return { root, state, session, worker, sample: () => worker.sampleRestartReadiness(Date.now()) };
 	}
 
 	it.each([
@@ -3551,6 +3558,7 @@ describe("pi-hpdal worker restart readiness", () => {
 		],
 		["compaction", { isCompacting: true }, ["compaction"]],
 		["other active work", { isSessionActive: true }, ["other active work"]],
+		["pending admission waiters", { hasPendingAdmissionWaiters: true }, ["pending input admission"]],
 	] as const)("pi-hpdal reports %s from the worker, not the published roster", (_case, activity, reasons) => {
 		const { root, session, sample } = fixture();
 		try {
@@ -3565,6 +3573,55 @@ describe("pi-hpdal worker restart readiness", () => {
 					dueJobs: [],
 				},
 			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["waiting", ["pending input admission"]],
+		["owned", ["pending input admission"]],
+		["cancelled", []],
+	] as const)("pi-hpdal checks a %s prompt admission before it reaches the action store", (status, busyReasons) => {
+		const { root, state, worker, sample } = fixture();
+		try {
+			worker.promptAdmissions.set("admission-1", {
+				activeSessionId: state.activeSessionId,
+				admissionId: "admission-1",
+				status,
+			});
+			expect(sample()).toMatchObject([{ busyReasons }]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["binding", "opening", "reserving"] as const)("pi-hpdal reports %s a session as busy", (phase) => {
+		const { root, state, worker, sample } = fixture();
+		try {
+			if (phase === "binding") worker.bindingSessions.add(state.activeSessionId);
+			if (phase === "opening") worker.openingSessions.set("pending", Promise.resolve(state));
+			if (phase === "reserving") worker.reservingSessionOpens.set("pending", Promise.resolve());
+			expect(sample()).toMatchObject([
+				{ busyReasons: [phase === "binding" ? "binding session" : "session open in progress"] },
+			]);
+			if (phase !== "binding") {
+				worker.sessions.clear();
+				expect(sample).toThrow("Session open in progress");
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-hpdal preserves busy facts but reports failure to read worker schedules", () => {
+		const { root, worker, session, sample } = fixture();
+		try {
+			Object.assign(session, { isStreaming: true });
+			writeFileSync(getCronJobsPath(root), "{invalid JSON");
+			expect(sample()).toMatchObject([{ busyReasons: ["streaming"], unknown: "worker schedules unavailable" }]);
+			worker.sessions.clear();
+			expect(sample).toThrow("Worker schedules unavailable");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

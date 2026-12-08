@@ -651,6 +651,47 @@ describe("pi-hpdal supervisor restart readiness", () => {
 		}
 	});
 
+	it.each(["empty", "invalid", "superseded"] as const)(
+		"pi-hpdal reports %s worker readiness replies as unknown",
+		async (reply) => {
+			const supervisor = createSupervisorHarness();
+			const requestWorker = vi.fn<() => Promise<DaemonResponse>>();
+			const descriptor = {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootActiveSessionId: "active-1",
+				rootSessionId: "stored-1",
+			};
+			const target = { descriptor, summaries: new Map(), client: { requestWorker }, restartReadinessCapable: true };
+			supervisor.workers.set(descriptor.workerId, target);
+			const row = {
+				sessionId: "stored-1",
+				activeSessionId: "active-1",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [],
+				dueJobs: [],
+			};
+			requestWorker.mockImplementation(async () => {
+				if (reply === "superseded") target.client = { requestWorker: vi.fn() };
+				return {
+					type: "response",
+					command: "worker_restart_readiness",
+					success: true,
+					data:
+						reply === "empty" ? [] : reply === "invalid" ? [{ ...row, waitingOnUser: ["private text"] }] : [row],
+				};
+			});
+			await expect(report(supervisor)).resolves.toMatchObject({
+				success: true,
+				data: {
+					sessions: [{ sessionId: "stored-1", unknown: "worker did not return readiness data" }],
+				},
+			});
+			expect(requestWorker).toHaveBeenCalledOnce();
+		},
+	);
+
 	it("pi-hpdal reads a fresh worker sample without forwarding, attaching, or inspecting private sessions", async () => {
 		const supervisor = createSupervisorHarness();
 		const row = {

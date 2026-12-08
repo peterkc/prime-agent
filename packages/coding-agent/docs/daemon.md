@@ -722,7 +722,8 @@ If preparation or manifest validation fails, prepared workers are released and a
 
 Run `prime-agent restart --check` to see what a restart might interrupt without
 restarting a daemon or opening a session. Use the same daemon names or
-`--daemon-socket <path>` as for `restart`; no selector checks all reachable daemons.
+`--daemon-socket <path>` as for `restart`. With no selector, the check probes all
+reachable daemons and lists other discovered daemons as unknown.
 Add `--json` for one report per daemon. Each report shows the sample time,
 work in progress, child status, and pending dialog methods without dialog text.
 It also shows overdue jobs and active cron jobs or heartbeats due within 15

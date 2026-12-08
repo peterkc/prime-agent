@@ -274,9 +274,9 @@ export async function runRestartReadiness(args: readonly string[]): Promise<void
 	try {
 		const options = parseRestartOptions(args);
 		if ("error" in options) return failRestart(options.error);
-		const selection = resolveTargets(await discoverDaemons(), options);
+		const daemons = await discoverDaemons();
+		const selection = resolveTargets(daemons, options);
 		if ("error" in selection) return failRestart(selection.error);
-		if (selection.targets.length === 0) return failRestart("No reachable daemon to check.");
 		const reports = [];
 		for (const { name, socketPath } of selection.targets) {
 			const client = new DaemonClient(socketPath);
@@ -303,7 +303,16 @@ export async function runRestartReadiness(args: readonly string[]): Promise<void
 				client.close();
 			}
 		}
+		if (options.names.length === 0 && options.socketPath === undefined) {
+			for (const daemon of daemons) {
+				if (daemon.status === "current" || daemon.status === "stale") continue;
+				const { name, socketPath } = restartTarget(daemon);
+				reports.push({ name, socketPath, status: "unknown", reason: daemon.status });
+				if (!options.json) console.log(`${name}: unknown (${daemon.status}; ${socketPath})`);
+			}
+		}
 		if (options.json) console.log(JSON.stringify(reports, null, 2));
+		if (selection.targets.length === 0) failRestart("No reachable daemon to check.");
 	} catch (error) {
 		failRestart(error instanceof Error ? error.message : String(error));
 	}

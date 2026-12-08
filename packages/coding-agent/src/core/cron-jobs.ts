@@ -266,7 +266,11 @@ export class AgentCronJobStore {
 			if (
 				!Array.isArray(jobs) ||
 				!jobs.every(isAgentCronJob) ||
-				jobs.some((job) => job.status === "active" && !Number.isFinite(Date.parse(job.nextRunAt ?? "")))
+				jobs.some(
+					(job) =>
+						job.nextRunAt !== undefined &&
+						(typeof job.nextRunAt !== "string" || !Number.isFinite(Date.parse(job.nextRunAt))),
+				)
 			) {
 				throw new Error(`Invalid scheduled jobs: ${path}`);
 			}
