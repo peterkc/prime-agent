@@ -746,7 +746,17 @@ coverage. It exits nonzero if a selected daemon cannot run the check, including
 older daemons that do not support it. It also exits nonzero when no daemon is
 reachable. It does not write a restart log or status file.
 
-`prime-agent restart` restarts the selected daemons one at a time.
+`prime-agent restart` checks readiness before it restarts the selected daemons
+one at a time. In a terminal, it asks you to confirm if it finds work in progress,
+a job due soon, or unknown coverage. It also asks if the daemon does not support
+the check or cannot recheck during preparation. Without a terminal, or to skip
+readiness checks and confirmation, use `--force`.
+
+On supported daemons, restart stops before closing sessions if preparation finds
+a blocker you did not confirm. The check does not catch blockers that appear after
+a worker's last check during preparation and before its sessions close. A cancelled
+attempt can disconnect direct peers; they reconnect. These checks do not change
+`prime-agent update`.
 Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.
 With `--json`, these lines go to stderr, and stdout lists only the daemons the run attempted.
 

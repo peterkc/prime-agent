@@ -121,9 +121,12 @@ interface MockDaemonRequest {
 	snapshot?: unknown;
 	sessionPath?: string;
 	runtimeMetadata?: AgentSessionRuntimeMetadata;
+	restartPolicy?: { horizonMinutes: number; confirmed: string[] };
 }
 
-type MockDaemonResponse = { success: true; data?: unknown } | { success: false; error: string };
+type MockDaemonResponse =
+	| { success: true; data?: unknown }
+	| { success: false; error: string; errorInfo?: { code: "restart_policy_refused" } };
 
 const mockState = vi.hoisted(() => ({
 	calls: [] as string[],
@@ -359,6 +362,10 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 					return { success: false, error: mockState.prepareError };
 				}
 				const response = mockState.prepareResponse ?? { success: true, data: mockState.prepareManifest };
+				if (!response.success && response.errorInfo?.code === "restart_policy_refused") {
+					if (request.restartPolicy) mockState.calls.push("guarded-prepare");
+					writeFileSync(mockState.preparedManifestPath, JSON.stringify(mockState.prepareManifest));
+				}
 				if (response.success) {
 					writeFileSync(mockState.preparedManifestPath, `${JSON.stringify(response.data)}\n`);
 					if (mockState.disconnectAfterPersistRequestTypes.includes(request.type)) {
@@ -789,6 +796,27 @@ describe("self-update daemon restart", () => {
 		} finally {
 			killSpy.mockRestore();
 		}
+	});
+
+	it("pi-hpdal does not use a fresh manifest fallback on a structured restart refusal", async () => {
+		useFixedOwnerHello();
+		mockState.prepareManifest = createAcceptedRecoveryManifest();
+		mockState.prepareResponse = {
+			success: false,
+			error: "unconfirmed new dialog",
+			errorInfo: { code: "restart_policy_refused" },
+		};
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "status.json"),
+			socketPath: mockState.socketPath,
+			restartPolicy: { horizonMinutes: 15, confirmed: [] },
+		});
+		expect(status).toMatchObject({ phase: "failed", message: expect.stringContaining("unconfirmed new dialog") });
+		expect(mockState.calls).toContain("guarded-prepare");
+		expect(mockState.calls).not.toContain("persist-daemon-startup-fence");
+		expect(mockState.calls).not.toContain("daemon-request:shutdown");
+		expect(mockState.calls).not.toContain("shutdown-daemon");
 	});
 
 	it("publishes the queued total before restoring without a reachable predecessor (pi-g958s.6)", async () => {

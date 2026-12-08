@@ -14,11 +14,13 @@ import {
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 	DAEMON_WORKER_TOKEN_ENV,
 } from "../modes/daemon/daemon-worker-protocol.js";
+import type { RestartPolicy } from "../modes/daemon/restart-readiness.js";
 import { isProcessAlive, spawnHidden } from "../utils/child-process.js";
 import { createUpdatedCliSubprocessLaunchSpec } from "./subprocess-launch.js";
 
 export const DAEMON_UPDATE_RESTART_COORDINATOR_FLAG = "--internal-update-restart-coordinator";
 export const DAEMON_UPDATE_RESTART_STATUS_FLAG = "--internal-update-restart-status";
+export const DAEMON_UPDATE_RESTART_POLICY_FLAG = "--internal-update-restart-policy";
 export const DAEMON_UPDATE_RESTART_ORIGIN_FLAG = "--internal-update-restart-origin";
 
 export type DaemonUpdateRestartPhase =
@@ -87,6 +89,7 @@ export interface LaunchDaemonUpdateRestartCoordinatorOptions {
 	originActiveSessionId?: string;
 	timeoutMs?: number;
 	statusPath?: string;
+	restartPolicy?: RestartPolicy;
 }
 
 export interface AcquireDaemonUpdateRestartCoordinatorOptions {
@@ -592,6 +595,7 @@ export async function launchDaemonUpdateRestartCoordinator(
 		DAEMON_UPDATE_RESTART_STATUS_FLAG,
 		statusPath,
 		...(originActiveSessionId ? [DAEMON_UPDATE_RESTART_ORIGIN_FLAG, originActiveSessionId] : []),
+		...(options.restartPolicy ? [DAEMON_UPDATE_RESTART_POLICY_FLAG, JSON.stringify(options.restartPolicy)] : []),
 	]);
 	const child = spawnHidden(launch.command, launch.args, {
 		cwd: options.cwd ?? process.cwd(),

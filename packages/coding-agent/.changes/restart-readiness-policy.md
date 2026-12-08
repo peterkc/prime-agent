@@ -1,0 +1,1 @@
+- Added readiness checks to manual daemon restart, with confirmation before interrupting work and a second check during preparation.

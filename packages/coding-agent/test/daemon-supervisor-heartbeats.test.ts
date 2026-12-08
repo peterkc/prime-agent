@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getDaemonUpdateRestartManifestPath } from "../src/config.js";
 import { AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
 import { type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
@@ -23,6 +24,7 @@ interface PassiveScheduledJobRow {
 
 interface SupervisorHarness {
 	workers: Map<string, unknown>;
+	updateRestartPhase?: string;
 	clients: Set<{ socket: { destroyed: boolean; write: ReturnType<typeof vi.fn> }; tracksHeartbeats?: boolean }>;
 	openingWorkers: Map<string, Promise<unknown>>;
 	catalogOpeningWorkers: Map<string, Promise<unknown>>;
@@ -617,6 +619,74 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			type: "restart_readiness",
 			horizonMinutes: 15,
 		});
+
+	it.each(["worker refused", "coverage changed"] as const)(
+		"pi-hpdal rejects prepare before manifest publication when %s",
+		async (condition) => {
+			const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+			tempDirs.push(directory);
+			const supervisor = createSupervisorHarness(directory);
+			supervisor.scheduleScheduledSessionWakeRecompute = vi.fn();
+			function addWorker(id: string, refused: boolean) {
+				const row = {
+					sessionId: id,
+					activeSessionId: id,
+					busyReasons: [],
+					waitingOnUser: [],
+					children: [],
+					dueJobs: [],
+				};
+				const requestWorker = vi.fn(async (command: { type: string }): Promise<DaemonResponse> => {
+					if (command.type === "worker_restart_readiness")
+						return { type: "response", success: true, command: command.type, data: [row] };
+					if (command.type === "worker_prepare_update" && refused)
+						return failure(undefined, command.type, "new confirm dialog", { code: "restart_policy_refused" });
+					if (command.type === "worker_prepare_update")
+						return {
+							type: "response",
+							success: true,
+							command: command.type,
+							data: { formatVersion: 1, sessions: [], discardedActiveSessionIds: [id] },
+						};
+					return { type: "response", success: true, command: command.type };
+				});
+				supervisor.workers.set(id, {
+					descriptor: { workerId: id, rootActiveSessionId: id, lifecycle: "ready" },
+					client: { requestWorker },
+					summaries: new Map(),
+					restartPolicyCapable: true,
+				});
+				return requestWorker;
+			}
+			const okay = addWorker("ok", false);
+			const refusing = addWorker("refusing", true);
+			if (condition === "coverage changed")
+				vi.spyOn(supervisor.rlmSpawnLedger(), "family").mockRejectedValue(new Error("schedule read failed"));
+			await expect(
+				supervisor.handleCommand({} as DaemonSocketClient, {
+					type: "prepare_update_restart",
+					restartPolicy: { horizonMinutes: 15, confirmed: [] },
+				}),
+			).rejects.toMatchObject({
+				message: expect.stringContaining(
+					condition === "worker refused" ? "new confirm dialog" : "passive schedules unavailable",
+				),
+			});
+			expect(okay.mock.calls.map(([command]) => command.type)).toEqual(
+				condition === "worker refused"
+					? ["worker_restart_readiness", "worker_prepare_update", "worker_cancel_update"]
+					: ["worker_restart_readiness"],
+			);
+			expect(refusing.mock.calls.map(([command]) => command.type)).toEqual(
+				condition === "worker refused"
+					? ["worker_restart_readiness", "worker_prepare_update"]
+					: ["worker_restart_readiness"],
+			);
+			expect(supervisor.updateRestartPhase).toBeUndefined();
+			expect(supervisor.scheduleScheduledSessionWakeRecompute).toHaveBeenCalledOnce();
+			expect(existsSync(getDaemonUpdateRestartManifestPath(join(directory, "daemon.sock"), directory))).toBe(false);
+		},
+	);
 
 	it.each(["disconnected", "timed out", "legacy"] as const)(
 		"pi-hpdal reports a %s worker as unknown",

@@ -34,6 +34,7 @@ import type {
 } from "../agent-connection/types.js";
 import type { AgentRosterEntry } from "./agent-roster.js";
 import type { SessionSummary } from "./daemon-session-list.js";
+import type { RestartPolicy } from "./restart-readiness.js";
 
 /**
  * Local daemon JSONL protocol.
@@ -83,8 +84,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 41 adds optional age and bounded Markdown context to the deferred questionnaire list response.
 // Revision 42 keeps the ask time but removes optional message content from the deferred questionnaire list.
 // Revision 43 adds the capability-gated, read-only restart readiness check.
-export const DAEMON_SCHEMA_REVISION = 43;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-43-restart-readiness";
+// Revision 44 adds optional blocker identities and an interruption policy for manual restart.
+export const DAEMON_SCHEMA_REVISION = 44;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-44-restart-policy";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -140,7 +142,8 @@ export type DaemonServerCapability =
 	| "session_move"
 	| "abort_and_send_queued"
 	| "render_mode"
-	| "restart_readiness";
+	| "restart_readiness"
+	| "restart_policy";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -749,8 +752,8 @@ export type DaemonCommand =
 	  }
 	| { id?: string; type: "report_render_mode"; activeSessionId: string; mode: "native" | "ansi" }
 	| { id?: string; type: "ack_result"; commandId: string }
-	| { id?: string; type: "restart_readiness"; horizonMinutes: number }
-	| { id?: string; type: "prepare_update_restart" }
+	| { id?: string; type: "restart_readiness"; horizonMinutes: number; includeBlockers?: true }
+	| { id?: string; type: "prepare_update_restart"; restartPolicy?: RestartPolicy }
 	| { id?: string; type: "retry_worker"; activeSessionId: string }
 	| { id?: string; type: "restart" }
 	| { id?: string; type: "shutdown"; force?: boolean };
@@ -1102,6 +1105,12 @@ export function isSessionPlaneDaemonCommand(type: string): boolean {
 
 export function getDaemonCommandCompatibilities(command: DaemonCommand): readonly DaemonCommandCompatibility[] {
 	const requirements: DaemonCommandCompatibility[] = [];
+	if (
+		(command.type === "restart_readiness" && command.includeBlockers !== undefined) ||
+		(command.type === "prepare_update_restart" && command.restartPolicy !== undefined)
+	) {
+		requirements.push({ minProtocol: 7, minSchemaRevision: 44, capability: "restart_policy" });
+	}
 	if (command.type === "mesh_send" && (command.canWait === true || command.replyTo !== undefined))
 		requirements.push({ minProtocol: 7, minSchemaRevision: 39, capability: "mesh_follow_up" });
 	if (command.type === "extension_ui_response" && "status" in command.response) {
@@ -1165,6 +1174,7 @@ export type DaemonErrorInfo =
 	| { code: "session_already_active"; sessionPath: string; activeSessionId?: string }
 	| { code: "session_recovering"; activeSessionId: string }
 	| { code: "update_restarting" }
+	| { code: "restart_policy_refused" }
 	| { code: "command_not_dispatched" }
 	| { code: "command_result_uncertain"; clientId: DaemonClientId; commandId: DaemonCommandId };
 

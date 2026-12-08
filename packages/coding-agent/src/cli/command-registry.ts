@@ -166,13 +166,13 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
 		usage: "restart [<daemon>...] [--force | --check [--horizon <minutes>]] [--json]",
 		summary: "Restart one, several or all reachable daemons",
 		description:
-			"Without names, restart all reachable daemons. Names accept a socket path, socket file name, or short name such as prime or default. Confirm once before restarting each daemon in order. Restarted daemons start from the caller's environment. A repository daemon then loads its root's allowed .envrc with direnv. After a successful load with no pending approvals, it checks every 15 seconds for changes and applies them only to new workers. Values a window sends still win. Restart to load direnv after fixing a start load that fell back or left pending approvals, or to resume checks after a failed export or one that left pending approvals. Each run is logged to <agentDir>/logs/restart.jsonl. The run stops at the first daemon that fails or cannot restore a session, prints its status file and failed session files, and exits 1. Reopen failed session files with prime-agent --resume.",
+			"Without names, restart all reachable daemons. Names accept a socket path, socket file name, or short name such as prime or default. Check readiness first. If work or unknown coverage is reported, confirm once before restarting in order. Restarted daemons start from the caller's environment. A repository daemon then loads its root's allowed .envrc with direnv. After a successful load with no pending approvals, it checks every 15 seconds for changes and applies them only to new workers. Values a window sends still win. Restart to load direnv after fixing a start load that fell back or left pending approvals, or to resume checks after a failed export or one that left pending approvals. Each run is logged to <agentDir>/logs/restart.jsonl. The run stops at the first daemon that fails or cannot restore a session, prints its status file and failed session files, and exits 1. Reopen failed session files with prime-agent --resume.",
 		options: [
 			"--daemon-socket <path>  Select only this daemon (cannot be combined with names)",
-			"--force  Skip confirmation for a restart",
+			"--force  Skip readiness checks and confirmation for a restart",
 			"--check  Report readiness without restarting or opening any session",
 			"--horizon <minutes>  Include active jobs due within this many minutes (with --check; default 15)",
-			"--json  Print results as JSON (requires --force unless checking)",
+			"--json  Print results as JSON (use --force if confirmation is required)",
 		],
 		examples: ["restart default --force", "restart work personal", "restart --check --json"],
 	},

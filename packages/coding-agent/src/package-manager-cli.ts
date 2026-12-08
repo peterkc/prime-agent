@@ -23,6 +23,7 @@ import {
 	buildDaemonUpdateRestartReport,
 	DAEMON_UPDATE_RESTART_COORDINATOR_FLAG,
 	DAEMON_UPDATE_RESTART_ORIGIN_FLAG,
+	DAEMON_UPDATE_RESTART_POLICY_FLAG,
 	DAEMON_UPDATE_RESTART_STATUS_FLAG,
 	DaemonUpdateRestartCoordinatorAlreadyRunningError,
 	type DaemonUpdateRestartCounts,
@@ -56,6 +57,7 @@ import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
 import { SettingsManager } from "./core/settings-manager.js";
 import { DaemonClient, type DaemonHello } from "./modes/daemon/daemon-client.js";
+import { DaemonRestartPolicyRefusedError, deserializeDaemonError } from "./modes/daemon/daemon-errors.js";
 import {
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_SCHEMA_ID,
@@ -75,6 +77,7 @@ import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 } from "./modes/daemon/daemon-worker-protocol.js";
+import { parseRestartPolicy, type RestartPolicy } from "./modes/daemon/restart-readiness.js";
 import { shouldUseWindowsShell } from "./utils/child-process.js";
 import {
 	getLatestPiRelease,
@@ -107,6 +110,7 @@ interface PackageCommandOptions {
 	daemonSocketPath?: string;
 	restartCoordinator: boolean;
 	restartStatusPath?: string;
+	restartPolicyJson?: string;
 	restartOriginActiveSessionId?: string;
 	invalidOption?: string;
 	invalidArgument?: string;
@@ -233,6 +237,7 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let daemonSocketPath: string | undefined;
 	let restartCoordinator = false;
 	let restartStatusPath: string | undefined;
+	let restartPolicyJson: string | undefined;
 	let restartOriginActiveSessionId: string | undefined;
 
 	for (let index = 0; index < rest.length; index++) {
@@ -325,7 +330,11 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			continue;
 		}
 
-		if (arg === DAEMON_UPDATE_RESTART_STATUS_FLAG || arg === DAEMON_UPDATE_RESTART_ORIGIN_FLAG) {
+		if (
+			arg === DAEMON_UPDATE_RESTART_STATUS_FLAG ||
+			arg === DAEMON_UPDATE_RESTART_ORIGIN_FLAG ||
+			arg === DAEMON_UPDATE_RESTART_POLICY_FLAG
+		) {
 			if (command !== "update") {
 				invalidOption = invalidOption ?? arg;
 				continue;
@@ -337,6 +346,8 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			}
 			if (arg === DAEMON_UPDATE_RESTART_STATUS_FLAG) {
 				restartStatusPath = value;
+			} else if (arg === DAEMON_UPDATE_RESTART_POLICY_FLAG) {
+				restartPolicyJson = value;
 			} else {
 				restartOriginActiveSessionId = value;
 			}
@@ -423,6 +434,7 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		daemonSocketPath,
 		restartCoordinator,
 		restartStatusPath,
+		restartPolicyJson,
 		restartOriginActiveSessionId,
 		invalidOption,
 		invalidArgument,
@@ -961,6 +973,7 @@ async function prepareConnectedDaemonUpdateRestart(
 	socketPath: string,
 	agentDir: string,
 	hello: DaemonHello | undefined,
+	restartPolicy?: RestartPolicy,
 ): Promise<DaemonUpdateRestartManifest> {
 	const pendingManifest = tryReadPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
 	let startedAt: number | undefined;
@@ -984,21 +997,26 @@ async function prepareConnectedDaemonUpdateRestart(
 		if (pendingManifest && pendingManifest.sessions.length > 0) {
 			const listResponse = await client.request({ type: "list" }, 30000);
 			if (listResponse.success && !responseHasActiveDaemonSessions(listResponse.data)) {
+				if (restartPolicy)
+					throw new DaemonRestartPolicyRefusedError("A previous restart is pending; use --force to resume it");
 				await persistPreparedRestartFence();
 				return pendingManifest;
 			}
 		}
 		clearPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
 		startedAt = Date.now();
-		const response = await client.request({ type: "prepare_update_restart" }, 120000);
+		const response = await client.request(
+			{ type: "prepare_update_restart", ...(restartPolicy ? { restartPolicy } : {}) },
+			120000,
+		);
 		if (!response.success) {
-			throw new Error(response.error);
+			throw restartPolicy ? deserializeDaemonError(response) : new Error(response.error);
 		}
 		const manifest = parseDaemonUpdateRestartManifest(response.data);
 		await persistPreparedRestartFence();
 		return manifest;
 	} catch (error) {
-		if (fencePersistenceStarted) {
+		if (fencePersistenceStarted || error instanceof DaemonRestartPolicyRefusedError) {
 			throw error;
 		}
 		if (startedAt !== undefined) {
@@ -1335,6 +1353,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 	agentDir: string;
 	statusPath: string;
 	originActiveSessionId?: string;
+	restartPolicy?: RestartPolicy;
 }): Promise<DaemonUpdateRestartStatus> {
 	const statusWriter = new DaemonUpdateRestartStatusWriter(
 		options.statusPath,
@@ -1357,6 +1376,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			if (!(error instanceof DaemonUpdateRestartCoordinatorAlreadyRunningError)) {
 				throw error;
 			}
+			if (options.restartPolicy) throw error;
 			const activeStatus = await waitForActiveDaemonUpdateRestartCoordinator(error.record);
 			statusWriter.update({
 				phase: activeStatus.phase,
@@ -1389,10 +1409,11 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 					options.socketPath,
 					options.agentDir,
 					hello,
+					options.restartPolicy,
 				);
 			} catch (error: unknown) {
 				const daemonLacksPrepareCommand = isUnknownDaemonCommandError(error, "prepare_update_restart");
-				if (daemonProbeMayHaveBusySessions(daemonProbe) || !daemonLacksPrepareCommand) {
+				if (options.restartPolicy || daemonProbeMayHaveBusySessions(daemonProbe) || !daemonLacksPrepareCommand) {
 					throw new Error(
 						`Could not prepare daemon sessions for automatic resume; the previous daemon is still running (${formatUnknownError(error)})`,
 					);
@@ -1435,6 +1456,8 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				}
 			}
 		} else {
+			if (options.restartPolicy)
+				throw new DaemonRestartPolicyRefusedError("Daemon became unreachable before prepare");
 			manifest = tryReadPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
 			if (!hasRestorableDaemonUpdateRestart(manifest)) {
 				statusWriter.update({ phase: "skipped", message: "No running daemon needed to be restarted" });
@@ -1593,11 +1616,22 @@ export async function handlePackageCommand(args: string[]): Promise<boolean> {
 			process.exitCode = 1;
 			return true;
 		}
+		let restartPolicy: RestartPolicy | undefined;
+		if (options.restartPolicyJson !== undefined) {
+			try {
+				restartPolicy = parseRestartPolicy(JSON.parse(options.restartPolicyJson));
+			} catch {
+				console.error("Invalid daemon restart policy.");
+				process.exitCode = 1;
+				return true;
+			}
+		}
 		const status = await runDaemonUpdateRestartCoordinator({
 			socketPath: daemonSocketPath,
 			agentDir,
 			statusPath,
 			originActiveSessionId: options.restartOriginActiveSessionId,
+			restartPolicy,
 		});
 		if (status.phase === "failed") {
 			process.exitCode = 1;
@@ -1605,7 +1639,7 @@ export async function handlePackageCommand(args: string[]): Promise<boolean> {
 		return true;
 	}
 
-	if (options.restartStatusPath || options.restartOriginActiveSessionId) {
+	if (options.restartStatusPath || options.restartOriginActiveSessionId || options.restartPolicyJson !== undefined) {
 		console.error(chalk.red("Invalid daemon update restart coordinator invocation."));
 		process.exitCode = 1;
 		return true;
