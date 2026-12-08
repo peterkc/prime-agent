@@ -34,6 +34,7 @@ import {
 	type Component,
 	Container,
 	isFocusable,
+	isKeyRelease,
 	Loader,
 	type LoaderIndicatorOptions,
 	Markdown,
@@ -7115,6 +7116,7 @@ export class InteractiveMode {
 			() => this.ui.requestRender(),
 			() => this.ui.terminal.rows,
 			() => {
+				unsubscribePaging();
 				this.deferredQuestionsPanel = undefined;
 				this.deferredQuestionsContainer.removeChild(panel);
 				panel.dispose();
@@ -7123,6 +7125,17 @@ export class InteractiveMode {
 			},
 			(form, request, prefill) => this.prefillDeferredQuestionnaireReply(form, request, prefill),
 		);
+		const unsubscribePaging = this.ui.addInputListener((key) => {
+			if (!panel.focused || !this.ui.isFullscreen()) return;
+			if (
+				!this.keybindings.matches(key, "tui.select.pageUp") &&
+				!this.keybindings.matches(key, "tui.select.pageDown")
+			) {
+				return;
+			}
+			if (!isKeyRelease(key)) panel.handleInput(key);
+			return { consume: true };
+		});
 		this.deferredQuestionsPanel = panel;
 		this.deferredQuestionsContainer.addChild(panel);
 		this.ui.setFocus(panel);

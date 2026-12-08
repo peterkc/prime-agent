@@ -1,2 +1,2 @@
-- Moved deferred questions below the manage tray, added the agent’s Markdown message and the form’s age, and added a Reply action that keeps the current draft.
+- Moved deferred questions below the manage tray, showed the form’s age, and added a Reply action that keeps the current draft.
 - Fixed missing live Questions updates when attaching to an active agent.

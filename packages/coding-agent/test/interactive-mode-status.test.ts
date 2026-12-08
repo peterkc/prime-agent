@@ -1704,6 +1704,11 @@ describe("InteractiveMode extension dialog ownership", () => {
 		],
 	};
 
+	const longQuestion = {
+		...questionFixture.questions[0]!,
+		options: ["Small", "Medium", "Large", "Huge"].map((label) => ({ value: label, label })),
+	};
+
 	function openQuestions(forms: OpenQuestionnaire[] = [questionFixture]) {
 		const context = createDialogContext();
 		const sent = createDeferred<void>();
@@ -1788,6 +1793,42 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(mode.ui.hasOverlay()).toBe(false);
 	});
 
+	test("PR #155 Questions pages instead of scrolling the fullscreen chat while focused", async () => {
+		const { mode } = openQuestions([{ ...questionFixture, questions: [longQuestion] }]);
+		const { ui, terminal, chatContainer, deferredQuestionsPanel: panel } = mode;
+		await panel.refresh("open");
+		chatContainer.addChild(new Text("Chat history\n".repeat(60), 0, 0));
+		const dock = new Container();
+		for (const component of mode.getPromptDockComponents()) dock.addChild(component);
+		ui.enterFullscreen({ scroll: [chatContainer], dock });
+		vi.mocked(ui.requestRender).mockRestore();
+		ui.requestRender(true);
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		ui.scrollBy(-10);
+		const chatBefore = ui.getScrollInfo();
+		const detail = () => panel.render(80).map(stripAnsi).join("\n");
+		const firstPage = detail();
+		expect(firstPage).not.toContain("Huge");
+
+		terminal.sendInput("\x1b[6~");
+		expect.soft(detail()).toContain("Huge");
+		expect.soft(ui.getScrollInfo()).toEqual(chatBefore);
+		terminal.sendInput("\x1b[5~");
+		expect(detail()).toBe(firstPage);
+		expect.soft(ui.getScrollInfo()).toEqual(chatBefore);
+
+		ui.setFocus(mode.editor);
+		terminal.sendInput("\x1b[5~");
+		expect(ui.getScrollInfo()!.linesBelow).toBeGreaterThan(chatBefore!.linesBelow);
+		mode.openDeferredQuestions();
+		terminal.sendInput("\x1b");
+		terminal.sendInput("\x1b");
+		expect(mode.deferredQuestionsPanel).toBeUndefined();
+		const afterClose = ui.getScrollInfo();
+		terminal.sendInput("\x1b[5~");
+		expect(ui.getScrollInfo()!.linesBelow).toBeGreaterThan(afterClose!.linesBelow);
+	});
+
 	test("PR #155 Questions shows age, questions and ordered actions without agent context", async () => {
 		const panel = new DeferredQuestionsPanel(
 			{
@@ -1797,6 +1838,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 					forms: [
 						{
 							...questionFixture,
+							questions: [longQuestion],
 							completed: 1,
 							context: {
 								askedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
@@ -1809,7 +1851,7 @@ describe("InteractiveMode extension dialog ownership", () => {
 				resolveDeferredQuestionnaire: vi.fn(),
 			},
 			() => {},
-			() => 32,
+			() => 24,
 			vi.fn(),
 			vi.fn(),
 		);
@@ -1825,6 +1867,11 @@ describe("InteractiveMode extension dialog ownership", () => {
 			);
 			expect(ordered[0]).toBeGreaterThanOrEqual(0);
 			for (let i = 1; i < ordered.length; i++) expect(ordered[i]).toBeGreaterThan(ordered[i - 1]);
+			expect(detail.join("\n")).not.toContain("Huge");
+			panel.handleInput("\x1b[6~");
+			expect(panel.render(80).map(stripAnsi).join("\n")).toContain("Huge");
+			panel.handleInput("\x1b[5~");
+			expect(panel.render(80).map(stripAnsi)).toEqual(detail);
 		} finally {
 			panel.dispose();
 		}
