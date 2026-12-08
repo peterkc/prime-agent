@@ -733,7 +733,8 @@ are not inspected. A check can become stale as soon as work changes.
 
 The check exits 0 when it runs, even if it reports reasons to wait or unknown
 coverage. It exits nonzero if a selected daemon cannot run the check, including
-older daemons that do not support it. It does not write a restart log or status file.
+older daemons that do not support it. It also exits nonzero when no daemon is
+reachable. It does not write a restart log or status file.
 
 `prime-agent restart` restarts the selected daemons one at a time.
 Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.

@@ -547,6 +547,8 @@ export class RlmSpawnLedger {
 	 * verified parent+1 between ledger-known depths; a contradictory edge is
 	 * dropped and logged, never fails the whole family. With metadataArtifact,
 	 * rows without that artifact retain topology but omit transcript display fields.
+	 * With strict, a non-ENOENT stat or readdir failure on topology rejects instead
+	 * of dropping the row; metadata reads stay best-effort.
 	 */
 	family(metadataArtifact?: string, strict = false): Promise<SessionInfo[]> {
 		// Capture ordered topology first; transcript metadata must not block worker roster reads or appends.

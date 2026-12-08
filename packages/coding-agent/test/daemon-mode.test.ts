@@ -3523,6 +3523,7 @@ describe("pi-hpdal worker restart readiness", () => {
 				{ activeSessionId: string; admissionId: string; status: "waiting" | "owned" | "cancelled" }
 			>;
 			bindingSessions: Set<string>;
+			closingSessions: Map<string, unknown>;
 			openingSessions: Map<string, Promise<ActiveSessionState>>;
 			reservingSessionOpens: Map<string, Promise<void>>;
 			sampleRestartReadiness(dueBefore: number): unknown;
@@ -3596,16 +3597,20 @@ describe("pi-hpdal worker restart readiness", () => {
 		}
 	});
 
-	it.each(["binding", "opening", "reserving"] as const)("pi-hpdal reports %s a session as busy", (phase) => {
+	it.each([
+		["binding", "binding session"],
+		["closing", "closing session"],
+		["opening", "session open in progress"],
+		["reserving", "session open in progress"],
+	] as const)("pi-hpdal reports %s a session as busy", (phase, reason) => {
 		const { root, state, worker, sample } = fixture();
 		try {
 			if (phase === "binding") worker.bindingSessions.add(state.activeSessionId);
+			if (phase === "closing") worker.closingSessions.set(state.activeSessionId, {});
 			if (phase === "opening") worker.openingSessions.set("pending", Promise.resolve(state));
 			if (phase === "reserving") worker.reservingSessionOpens.set("pending", Promise.resolve());
-			expect(sample()).toMatchObject([
-				{ busyReasons: [phase === "binding" ? "binding session" : "session open in progress"] },
-			]);
-			if (phase !== "binding") {
+			expect(sample()).toMatchObject([{ busyReasons: [reason] }]);
+			if (phase === "opening" || phase === "reserving") {
 				worker.sessions.clear();
 				expect(sample).toThrow("Session open in progress");
 			}

@@ -150,6 +150,25 @@ describe("daemon restart", () => {
 		expect(existsSync(join(agentDir, "update-restarts"))).toBe(false);
 	});
 
+	it("pi-hpdal keeps readiness output on one line per session despite terminal controls", async () => {
+		readinessDaemon(true, [
+			{
+				sessionId: "active-session",
+				sessionName: "review\n\u001B[2Jsession",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [],
+				dueJobs: [],
+			},
+		]);
+		discover.mockResolvedValue([daemon("/tmp/work\n\u001B[2Jdaemon.sock")]);
+		await runRestartReadiness(["--check"]);
+		expect(vi.mocked(console.log).mock.calls).toEqual([
+			["work daemon: review session: ready"],
+			["work daemon: 1 ready, 0 not ready, 0 unknown (sampled 2026-01-01T00:00:00.000Z; horizon 15 min)"],
+		]);
+	});
+
 	it("pi-hpdal returns one JSON report per selected daemon without requiring force", async () => {
 		const wire = readinessDaemon(true);
 		await runRestartReadiness(["--check", "work", "default", "--horizon", "30", "--json"]);

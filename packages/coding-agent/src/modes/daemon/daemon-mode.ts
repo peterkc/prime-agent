@@ -4157,6 +4157,7 @@ export class AgentDaemon {
 			if (summary.hasRunningRlmChildren) session.busyReasons.push("child work");
 			if (this.hasPendingSessionAdmission(state)) session.busyReasons.push("pending input admission");
 			if (this.bindingSessions.has(state.activeSessionId)) session.busyReasons.push("binding session");
+			if (this.closingSessions.has(state.activeSessionId)) session.busyReasons.push("closing session");
 			if (opening) session.busyReasons.push("session open in progress");
 			for (const { method } of state.extensionUiRequests.values()) {
 				if (method && isDaemonDialogExtensionUiRequest(method)) session.waitingOnUser.push(method);

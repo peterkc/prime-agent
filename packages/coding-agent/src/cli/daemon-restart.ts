@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename } from "node:path";
+import stripAnsi from "strip-ansi";
 import { ENV_SESSION_DIR, getAgentDir, VERSION } from "../config.js";
 import { DaemonCapabilityUnavailableError, DaemonClient } from "../modes/daemon/daemon-client.js";
 import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js";
@@ -237,6 +238,10 @@ function printRestartResult(result: RestartResult): void {
 	console.log(`${result.name}: ${outcome} (restored ${restored}, resumed ${resumed}, failed ${failed})`);
 }
 
+function printReadinessLine(line: string): void {
+	console.log(stripAnsi(line).replace(/[\u0000-\u001F\u007F-\u009F]+/g, " "));
+}
+
 function printReadiness(name: string, report: RestartReadinessReport): void {
 	let ready = 0;
 	let unknown = 0;
@@ -261,11 +266,11 @@ function printReadiness(name: string, report: RestartReadinessReport): void {
 			ready++;
 		}
 		const identity = session.sessionName ?? session.activeSessionId ?? session.sessionId;
-		console.log(`${name}: ${identity}: ${reasons.join("; ").replace(/[\r\n]+/g, " ")}`);
+		printReadinessLine(`${name}: ${identity}: ${reasons.join("; ")}`);
 	}
 	const notReady = report.sessions.length - ready - unknown;
 	const coverage = report.unknown.length > 0 ? `; unknown: ${report.unknown.join("; ")}` : "";
-	console.log(
+	printReadinessLine(
 		`${name}: ${ready} ready, ${notReady} not ready, ${unknown} unknown${coverage} (sampled ${report.sampledAt}; horizon ${report.horizonMinutes} min)`,
 	);
 }
@@ -308,7 +313,7 @@ export async function runRestartReadiness(args: readonly string[]): Promise<void
 				if (daemon.status === "current" || daemon.status === "stale") continue;
 				const { name, socketPath } = restartTarget(daemon);
 				reports.push({ name, socketPath, status: "unknown", reason: daemon.status });
-				if (!options.json) console.log(`${name}: unknown (${daemon.status}; ${socketPath})`);
+				if (!options.json) printReadinessLine(`${name}: unknown (${daemon.status}; ${socketPath})`);
 			}
 		}
 		if (options.json) console.log(JSON.stringify(reports, null, 2));

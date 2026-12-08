@@ -618,38 +618,52 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			horizonMinutes: 15,
 		});
 
-	it.each(["disconnected", "timed out", "legacy"])("pi-hpdal reports a %s worker as unknown", async (condition) => {
-		const supervisor = createSupervisorHarness();
-		const requestWorker = vi.fn().mockRejectedValue(new Error("worker timed out"));
-		const descriptor = {
-			lifecycle: "ready",
-			workerId: "worker-1",
-			rootActiveSessionId: "active-1",
-			rootSessionId: "stored-1",
-		};
-		supervisor.workers.set(descriptor.workerId, {
-			descriptor,
-			summaries: new Map(),
-			client: condition === "disconnected" ? undefined : { requestWorker },
-			restartReadinessCapable: condition !== "legacy",
-		});
-		await expect(report(supervisor)).resolves.toMatchObject({
-			success: true,
-			data: {
-				sessions: [
-					{ sessionId: "stored-1", activeSessionId: "active-1", busyReasons: [], unknown: expect.any(String) },
-				],
-			},
-		});
-		if (condition === "timed out") {
-			expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
-				{ type: "worker_restart_readiness", dueBefore: expect.any(Number) },
-				5000,
-			);
-		} else {
-			expect(requestWorker).not.toHaveBeenCalled();
-		}
-	});
+	it.each(["disconnected", "timed out", "legacy"] as const)(
+		"pi-hpdal reports a %s worker as unknown",
+		async (condition) => {
+			const supervisor = createSupervisorHarness();
+			const requestWorker = vi.fn().mockRejectedValue(new Error("worker timed out"));
+			const descriptor = {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootActiveSessionId: "active-1",
+				rootSessionId: "stored-1",
+			};
+			supervisor.workers.set(descriptor.workerId, {
+				descriptor,
+				summaries: new Map(),
+				client: condition === "disconnected" ? undefined : { requestWorker },
+				restartReadinessCapable: condition !== "legacy",
+			});
+			await expect(report(supervisor)).resolves.toMatchObject({
+				success: true,
+				data: {
+					sessions: [
+						{
+							sessionId: "stored-1",
+							activeSessionId: "active-1",
+							busyReasons: [],
+							unknown: (
+								{
+									disconnected: "worker unavailable",
+									"timed out": "worker did not return readiness data",
+									legacy: "worker does not support readiness",
+								} as const
+							)[condition],
+						},
+					],
+				},
+			});
+			if (condition === "timed out") {
+				expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
+					{ type: "worker_restart_readiness", dueBefore: expect.any(Number) },
+					5000,
+				);
+			} else {
+				expect(requestWorker).not.toHaveBeenCalled();
+			}
+		},
+	);
 
 	it.each(["empty", "invalid", "superseded"] as const)(
 		"pi-hpdal reports %s worker readiness replies as unknown",
