@@ -23,6 +23,16 @@ It warns and continues if a folder cannot be ignored. Ignore rules do not affect
 With no repository daemon listening, `list` and `sessions` report no active agents without starting a daemon.
 `list --all` still requires a running daemon.
 
+## Custom socket lifetime
+
+If a client starts a daemon on a custom socket, the daemon exits after 30 quiet minutes.
+A connected client, a worker, running work, or an active scheduled job resets or prevents the countdown. A paused job does not block it.
+The daemon stays up if it cannot verify schedule coverage, has opened a session outside its default session directory, or uses Cotal mesh messaging.
+
+To keep a custom daemon running, leave a client connected or start the daemon explicitly with `prime-agent --mode daemon --daemon-socket <path>`.
+The shared default daemon and repository daemons do not exit when idle.
+A daemon's own in-process restart preserves the policy. A restart driven by the CLI or package update coordinator does not.
+
 ## Daemon environment
 
 A repository daemon loads its root's direnv settings when it starts.

@@ -1,8 +1,11 @@
+import { ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { getSessionsDir } from "../src/config.js";
 import { type AgentCronJob, AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
 import { getSessionArtifactPathForFile, type SessionInfo } from "../src/core/session-manager.js";
@@ -10,6 +13,7 @@ import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.j
 import { success } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor, idleEvictionSweepIntervalMs } from "../src/modes/daemon/daemon-supervisor.js";
+import * as childProcess from "../src/utils/child-process.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
 
 interface WorkerFixture {
@@ -51,6 +55,11 @@ interface SupervisorInternals {
 	clients: Set<{ id: string; attachedActiveSessionIds: Set<string> }>;
 	idleEvictionFence?: Promise<void>;
 	shuttingDown: boolean;
+	startupComplete: boolean;
+	refreshIdleExit(): Promise<void> | undefined;
+	cancelIdleExit(): void;
+	handleConnection(socket: Socket): void;
+	trackIdleExitWork<T>(work: () => Promise<T>): Promise<T>;
 	clearScheduledWakeTimer(): void;
 	clearIdleEvictionTimer(): void;
 	clearHeartbeatsChangedBroadcast(): void;
@@ -70,7 +79,7 @@ interface SupervisorInternals {
 	runIdleEvictionSweep(now?: number): Promise<void>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
-	shutdown(exitCode: number, stopWorkers: boolean): Promise<never>;
+	shutdown(exitCode: number, stopWorkers: boolean, relaunch?: boolean): Promise<never>;
 	handleCommand(client: object, command: object): Promise<unknown>;
 	writeRosterEntry(entry: object, worker?: object): unknown;
 	cancelEphemeralWorkerScheduledJobs(worker: WorkerFixture): Promise<boolean>;
@@ -92,6 +101,7 @@ const supervisors: SupervisorInternals[] = [];
 afterEach(async () => {
 	for (const supervisor of supervisors.splice(0)) {
 		supervisor.shuttingDown = true;
+		supervisor.cancelIdleExit();
 		supervisor.clearScheduledWakeTimer();
 		supervisor.clearIdleEvictionTimer();
 		supervisor.clearHeartbeatsChangedBroadcast();
@@ -145,7 +155,7 @@ function makeWorker(id: string, summaries: SessionSummary[]): WorkerFixture {
 	};
 }
 
-function makeSupervisor(idleEvictionMinutes: number | "off" = 90): SupervisorInternals {
+function makeSupervisor(idleEvictionMinutes: number | "off" = 90, exitWhenIdle?: boolean): SupervisorInternals {
 	const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-eviction-"));
 	tempDirs.push(directory);
 	mkdirSync(directory, { recursive: true });
@@ -153,6 +163,7 @@ function makeSupervisor(idleEvictionMinutes: number | "off" = 90): SupervisorInt
 	const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
 		defaultSessionConfig: { agentDir: directory, cwd: directory },
 		descriptorDir: join(directory, "workers"),
+		exitWhenIdle,
 	}) as unknown as SupervisorInternals;
 	supervisors.push(supervisor);
 	supervisor.stopWorker = vi.fn(async (worker: WorkerFixture) => {
@@ -161,6 +172,133 @@ function makeSupervisor(idleEvictionMinutes: number | "off" = 90): SupervisorInt
 	supervisor.log = vi.fn();
 	return supervisor;
 }
+
+describe("daemon supervisor custom-socket idle exit", () => {
+	const period = 100;
+	const makeReady = (marked = true) => {
+		vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_IDLE_EXIT_MS", String(period));
+		const supervisor = makeSupervisor(90, marked ? true : undefined);
+		mkdirSync(supervisor.descriptorDir);
+		supervisor.startupComplete = true;
+		return supervisor;
+	};
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		vi.useRealTimers();
+	});
+
+	it("pi-5bkna: starts a full quiet period after the last client disconnects", async () => {
+		vi.useFakeTimers();
+		const supervisor = makeReady();
+		// Keep actual scheduling/cleanup logic; prevent the unit test process from exiting.
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new Error("test exit");
+		});
+		supervisor.rlmSpawnLedgerInstance = { family: vi.fn(async () => []), liveEdges: vi.fn() };
+		const socket = new Socket();
+		try {
+			await supervisor.refreshIdleExit();
+			await vi.advanceTimersByTimeAsync(period - 1);
+			supervisor.handleConnection(socket);
+			await vi.advanceTimersByTimeAsync(period * 2);
+			expect(exit).not.toHaveBeenCalled();
+			socket.emit("close");
+			await vi.advanceTimersByTimeAsync(period - 1);
+			expect(exit).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(exit).toHaveBeenCalledWith(0);
+		} finally {
+			socket.destroy();
+		}
+	});
+
+	it.each([
+		"worker",
+		"running work",
+		"active job",
+		"paused job",
+		"off-root session",
+		"unreadable scan",
+		"unmarked supervisor",
+	] as const)("pi-5bkna: applies idle exit blockers (%s)", async (kind) => {
+		const supervisor = makeReady(kind !== "unmarked supervisor");
+		const sessionId = "saved";
+		const sessionDir = join(supervisor.descriptorDir, kind === "off-root session" ? "outside" : "..", "sessions");
+		const sessionFile = join(sessionDir, `${sessionId}.jsonl`);
+		if (kind === "active job" || kind === "paused job") {
+			mkdirSync(sessionDir, { recursive: true });
+			writeFileSync(sessionFile, "");
+			const store = AgentCronJobStore.forSessionArtifacts();
+			store.registerSessionArtifact(sessionId, getSessionArtifactPathForFile(sessionFile, sessionId));
+			await store.createHeartbeat({
+				activeSessionId: "saved-active",
+				sessionId,
+				sessionFile,
+				cwd: sessionDir,
+				scheduleText: "every 5m",
+				prompt: "tick",
+			});
+			if (kind === "paused job") await store.pauseHeartbeat("saved-active");
+		} else if (kind === "unreadable scan") {
+			writeFileSync(join(supervisor.descriptorDir, "..", "sessions"), "not a directory");
+		}
+		const worker = makeWorker("worker", []);
+		if (kind === "worker") supervisor.workers.set("worker", worker);
+		if (kind === "off-root session") {
+			// Persisting admission records its actual path before the descriptor can disappear.
+			worker.descriptor.sessionFile = sessionFile;
+			worker.descriptorPath = join(supervisor.descriptorDir, "worker.json");
+			supervisor.persistWorker(worker);
+			rmSync(worker.descriptorPath);
+		}
+		vi.useFakeTimers();
+		let resolveExit!: (code: number | string | null | undefined) => void;
+		const exited = new Promise<number | string | null | undefined>((resolve) => {
+			resolveExit = resolve;
+		});
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			resolveExit(code);
+			throw new Error("test exit");
+		});
+		let finishWork!: () => void;
+		const work =
+			kind === "running work"
+				? supervisor.trackIdleExitWork(
+						() =>
+							new Promise<void>((resolve) => {
+								finishWork = resolve;
+							}),
+					)
+				: undefined;
+		try {
+			await supervisor.refreshIdleExit();
+			expect(vi.getTimerCount()).toBe(kind === "paused job" ? 1 : 0);
+			await vi.advanceTimersByTimeAsync(period * 2);
+			if (kind === "unreadable scan") {
+				expect(supervisor.log).toHaveBeenCalledWith(expect.stringContaining("Could not verify daemon inactivity"));
+			}
+			if (kind === "paused job") await expect(exited).resolves.toBe(0);
+			else expect(exit).not.toHaveBeenCalled();
+		} finally {
+			finishWork?.();
+			await work;
+		}
+	});
+
+	it.each([true, false])("pi-5bkna: self-restart preserves the marker state (%s)", async (marked) => {
+		const supervisor = makeReady(marked);
+		const replacement = new ChildProcess();
+		vi.spyOn(replacement, "unref").mockImplementation(() => undefined);
+		const spawn = vi.spyOn(childProcess, "spawnHidden").mockReturnValue(replacement);
+		vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new Error("test exit");
+		});
+		await expect(supervisor.shutdown(0, false, true)).rejects.toThrow("test exit");
+		expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe(marked ? "1" : undefined);
+	});
+});
 
 describe("daemon supervisor whole-tree eviction", () => {
 	it("derives a bounded sweep interval from the live threshold", () => {

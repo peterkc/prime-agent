@@ -13,9 +13,11 @@ import {
 	shutdownDaemonAndWait,
 } from "../src/cli/daemon-launch.js";
 import * as repository from "../src/cli/repository-daemon.js";
+import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getDaemonLogPath, VERSION } from "../src/config.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
+import { defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import * as childProcess from "../src/utils/child-process.js";
 
 interface FakeDaemonOptions {
@@ -308,6 +310,53 @@ describe("ensureInteractiveDaemonRunning", () => {
 		await Promise.all(cleanups.splice(0).map((fn) => fn()));
 	});
 
+	it.each([
+		["client auto-start", true],
+		["shared default", false],
+		["repository", false],
+		["external restart successor", false],
+	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", async (kind, marksIdle) => {
+		const directory = mkdtempSync(join(tmpdir(), "pa-launch-idle-"));
+		try {
+			vi.stubEnv(DAEMON_EXIT_WHEN_IDLE_ENV, "1");
+			vi.spyOn(DaemonClient.prototype, "connect").mockRejectedValue(new Error("no listener"));
+			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+				throw new Error("captured spawn");
+			});
+			const socket =
+				kind === "shared default"
+					? defaultDaemonSocketPath()
+					: kind === "repository"
+						? repository.repositorySocketPath(directory)
+						: join(directory, "custom.sock");
+			await expect(
+				ensureInteractiveDaemonRunning(socket, {
+					spawnCwd: directory,
+					exitWhenIdle: kind !== "external restart successor",
+				}),
+			).rejects.toThrow("captured spawn");
+			expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe(marksIdle ? "1" : undefined);
+		} finally {
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("pi-5bkna: marks a custom socket on stale-client replacement", async () => {
+		const daemon = await startFakeDaemon({ appVersion: VERSION, schemaId: "stale-schema" });
+		cleanups.push(daemon.close);
+		const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+			throw new Error("captured replacement");
+		});
+		try {
+			await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow("captured replacement");
+			expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe("1");
+		} finally {
+			spawn.mockRestore();
+		}
+	});
+
 	it("rejects a busy pre-session-action daemon before attach", async () => {
 		const commands: string[] = [];
 		const daemon = await startFakeDaemon({
@@ -453,7 +502,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 		const startedAt = Date.now();
 
 		try {
-			await expect(ensureInteractiveDaemonRunning(socketPath, dir)).rejects.toThrow(
+			await expect(ensureInteractiveDaemonRunning(socketPath, { spawnCwd: dir })).rejects.toThrow(
 				/Prime Agent daemon exited during startup \(code 23\)\.[\s\S]*fatal startup failure/,
 			);
 			expect(Date.now() - startedAt).toBeLessThan(10_000);
@@ -476,7 +525,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 		process.argv[1] = entrypoint;
 
 		try {
-			await expect(ensureInteractiveDaemonRunning(socketPath, dir)).rejects.toThrow(
+			await expect(ensureInteractiveDaemonRunning(socketPath, { spawnCwd: dir })).rejects.toThrow(
 				/exited during startup \(code 7\)\. The daemon wrote nothing to its log/,
 			);
 		} finally {
@@ -494,9 +543,9 @@ describe("ensureInteractiveDaemonRunning", () => {
 		process.env[ENV_AGENT_DIR] = join(dir, "agent");
 
 		try {
-			await expect(ensureInteractiveDaemonRunning(socketPath, join(dir, "missing-cwd"))).rejects.toThrow(
-				/Failed to spawn Prime Agent daemon: .*ENOENT/,
-			);
+			await expect(
+				ensureInteractiveDaemonRunning(socketPath, { spawnCwd: join(dir, "missing-cwd") }),
+			).rejects.toThrow(/Failed to spawn Prime Agent daemon: .*ENOENT/);
 		} finally {
 			if (originalAgentDir === undefined) delete process.env[ENV_AGENT_DIR];
 			else process.env[ENV_AGENT_DIR] = originalAgentDir;
@@ -527,7 +576,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 		});
 
 		try {
-			const ensurePromise = ensureInteractiveDaemonRunning(socketPath, dir);
+			const ensurePromise = ensureInteractiveDaemonRunning(socketPath, { spawnCwd: dir });
 			// Let the child exit first, then bring up the winning daemon inside
 			// the exit grace window.
 			await new Promise((resolve) => setTimeout(resolve, 300));
@@ -556,7 +605,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 		process.argv[1] = entrypoint;
 
 		try {
-			await expect(ensureInteractiveDaemonRunning(socketPath, dir)).rejects.toThrow(
+			await expect(ensureInteractiveDaemonRunning(socketPath, { spawnCwd: dir })).rejects.toThrow(
 				/exited during startup \(code 7\)\. The daemon wrote nothing to its log/,
 			);
 		} finally {

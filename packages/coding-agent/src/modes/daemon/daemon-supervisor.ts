@@ -7,7 +7,11 @@ import { Writable } from "node:stream";
 import type { CotalMessage } from "@cotal-ai/core";
 import { getLogger } from "@earendil-works/pi-ai";
 import { repositoryRootForSocket } from "../../cli/repository-daemon.js";
-import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
+import {
+	createCliSubprocessEnv,
+	createCliSubprocessLaunchSpec,
+	DAEMON_EXIT_WHEN_IDLE_ENV,
+} from "../../cli/subprocess-launch.js";
 import {
 	appendRotatingLog,
 	getCronJobsPath,
@@ -307,6 +311,8 @@ const SHUTDOWN_CLIENT_END_GRACE_MS = 2_000;
 // Windows identity lookups launch PowerShell, so recheck less often there.
 const LIVENESS_IDENTITY_RECHECK_MS = process.platform === "win32" ? 3_000 : 500;
 const OWNED_WORKER_DISCONNECT_GRACE_MS = 30_000;
+const DAEMON_IDLE_EXIT_MS = 30 * 60_000;
+const DAEMON_IDLE_EXIT_MS_ENV = "PRIME_AGENT_INTERNAL_DAEMON_IDLE_EXIT_MS";
 const IDLE_EVICTION_MAX_SWEEP_INTERVAL_MS = 5 * 60_000;
 const IDLE_EVICTION_MIN_SWEEP_INTERVAL_MS = 60_000;
 const IDLE_EVICTION_DRAIN_TIMEOUT_MS = 5_000;
@@ -400,6 +406,7 @@ interface DaemonSupervisorOptions {
 	descriptorDir?: string;
 	/** Internal source-test seam for credential-expiry checks; production defaults to one hour. */
 	meshCredentialLifetimeSeconds?: number;
+	exitWhenIdle?: boolean;
 }
 
 interface PersistedSupervisorConfig {
@@ -827,6 +834,10 @@ export class DaemonSupervisor {
 	private rosterPushScheduled = false;
 	private rosterWatchdogTimer?: ReturnType<typeof setInterval>;
 	private rlmSpawnLedgerInstance?: RlmSpawnLedger;
+	private readonly idleExitMs?: number;
+	private offRootSessionAdmitted = false;
+	private idleExitWork = 0;
+	private idleExitAttempt?: { timer?: ReturnType<typeof setTimeout> };
 	private idleEvictionTimer?: ReturnType<typeof setTimeout>;
 	private idleEvictionSweep?: Promise<void>;
 	private idleEvictionFence?: Promise<void>;
@@ -877,6 +888,13 @@ export class DaemonSupervisor {
 		this.agentMessageTransport = this.settingsManager.getAgentMessageTransport();
 		this.agentMessageCanWait = this.settingsManager.getAgentMessageCanWait();
 		this.meshCredentialLifetimeSeconds = options.meshCredentialLifetimeSeconds;
+		if (options.exitWhenIdle) {
+			const override = Number(process.env[DAEMON_IDLE_EXIT_MS_ENV]);
+			this.idleExitMs =
+				Number.isInteger(override) && override > 0 && override < DAEMON_IDLE_EXIT_MS
+					? override
+					: DAEMON_IDLE_EXIT_MS;
+		}
 	}
 
 	async start(): Promise<void> {
@@ -1009,6 +1027,7 @@ export class DaemonSupervisor {
 			await this.ownership.updatePhase("owner");
 			this.assertSocketLeaseHeld();
 			this.startupComplete = true;
+			this.refreshIdleExit();
 			this.log(`Prime Agent daemon supervisor ${this.generation} listening on ${this.socketPath}`);
 			this.markReady();
 			const root = this.repositoryRoot;
@@ -1175,6 +1194,8 @@ export class DaemonSupervisor {
 				if (this.scheduledWakeRecomputeQueued) {
 					this.scheduledWakeRecomputeQueued = false;
 					this.scheduleScheduledSessionWakeRecompute();
+				} else {
+					this.refreshIdleExit();
 				}
 			});
 	}
@@ -1540,7 +1561,7 @@ export class DaemonSupervisor {
 		const delay = Math.min(Math.max(0, Math.min(...wakeTimes) - now), SCHEDULED_WAKE_MAX_TIMEOUT_MS);
 		this.scheduledWakeTimer = setTimeout(() => {
 			this.scheduledWakeTimer = undefined;
-			void this.wakeDueScheduledSessions().catch((error) =>
+			void this.trackIdleExitWork(() => this.wakeDueScheduledSessions()).catch((error) =>
 				this.log(`Scheduled-session wake failed: ${String(error)}`),
 			);
 		}, delay);
@@ -1577,6 +1598,87 @@ export class DaemonSupervisor {
 		}
 	}
 
+	private idleExitCandidate(): boolean {
+		return (
+			this.startupComplete &&
+			!this.shuttingDown &&
+			!this.offRootSessionAdmitted &&
+			this.updateRestartPhase === undefined &&
+			this.clients.size === 0 &&
+			this.workers.size === 0 &&
+			this.openingWorkers.size === 0 &&
+			this.idleExitWork === 0 &&
+			this.mesh === undefined
+		);
+	}
+
+	private cancelIdleExit(): void {
+		clearTimeout(this.idleExitAttempt?.timer);
+		this.idleExitAttempt = undefined;
+	}
+
+	private refreshIdleExit(): Promise<void> | undefined {
+		if (this.idleExitMs === undefined) return;
+		if (!this.idleExitCandidate()) {
+			this.cancelIdleExit();
+			return;
+		}
+		if (this.idleExitAttempt) return;
+		const attempt: NonNullable<DaemonSupervisor["idleExitAttempt"]> = {};
+		this.idleExitAttempt = attempt;
+		const idleExitMs = this.idleExitMs;
+		const check = async (expire: boolean) => {
+			try {
+				// The wake timer cannot prove the absence of jobs, and its cache can be stale.
+				const jobs = await this.scanPassiveScheduledJobs(true);
+				if (this.idleExitAttempt !== attempt) return;
+				if (
+					!this.idleExitCandidate() ||
+					this.hasPersistedWorkerDescriptors() ||
+					jobs.some(({ job }) => job.status === "active")
+				) {
+					this.cancelIdleExit();
+					return;
+				}
+				if (expire) {
+					this.log("Custom-socket daemon is idle; shutting down");
+					void this.shutdown(0, true).catch((error) => this.reportCleanupFailure("idle shutdown", error));
+				} else {
+					attempt.timer = setTimeout(() => void check(true), idleExitMs);
+					attempt.timer.unref();
+				}
+			} catch (error) {
+				if (this.idleExitAttempt === attempt) this.cancelIdleExit();
+				this.log(`Could not verify daemon inactivity: ${String(error)}`);
+			}
+		};
+		return check(false);
+	}
+
+	private async trackIdleExitWork<T>(work: () => Promise<T>): Promise<T> {
+		if (this.idleExitMs === undefined) return work();
+		this.idleExitWork++;
+		this.cancelIdleExit();
+		try {
+			return await work();
+		} finally {
+			this.idleExitWork--;
+			this.refreshIdleExit();
+		}
+	}
+
+	// The default ledger does not enumerate arbitrary session directories after workers leave.
+	private noteIdleExitSessionPath(path: string | undefined, directory = false): void {
+		const agentDir = this.defaultSessionConfig.agentDir;
+		if (this.idleExitMs === undefined || this.offRootSessionAdmitted || path === undefined || !agentDir) return;
+		const root = canonicalSessionPath(this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir));
+		const canonical = canonicalSessionPath(path);
+		if ((directory ? canonical : dirname(canonical)) !== root) {
+			this.offRootSessionAdmitted = true;
+			this.cancelIdleExit();
+		}
+	}
+
 	private scheduleIdleEvictionSweep(): void {
 		if (this.shuttingDown || this.idleEvictionTimer || this.idleEvictionSweep) return;
 		const delayMs = idleEvictionSweepIntervalMs(this.settingsManager.getIdleEvictionMinutes());
@@ -1587,6 +1689,7 @@ export class DaemonSupervisor {
 				.finally(() => {
 					if (this.idleEvictionSweep === sweep) this.idleEvictionSweep = undefined;
 					this.scheduleIdleEvictionSweep();
+					this.refreshIdleExit();
 				});
 			this.idleEvictionSweep = sweep;
 		}, delayMs);
@@ -1943,6 +2046,11 @@ export class DaemonSupervisor {
 	}
 
 	private persistWorker(worker: ResidentWorker): void {
+		const { createCommand, sessionDir, sessionFile } = worker.descriptor;
+		this.noteIdleExitSessionPath(sessionFile ?? createCommand.sessionPath);
+		if (sessionDir !== undefined) {
+			this.noteIdleExitSessionPath(resolve(process.cwd(), sessionDir), true);
+		}
 		worker.descriptor.updatedAt = new Date().toISOString();
 		const persisted = durableDaemonWorkerDescriptor(worker.descriptor);
 		writeFileAtomicSync(worker.descriptorPath, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
@@ -1977,6 +2085,7 @@ export class DaemonSupervisor {
 		this.sessionInputPauseEpochs.set(client, 0);
 		this.detachingInputPauseSessions.set(client, new Set());
 		this.clients.add(client);
+		this.cancelIdleExit();
 		void this.ready.then(
 			() => {
 				if (!client.socket.destroyed && this.clients.has(client)) {
@@ -2002,7 +2111,9 @@ export class DaemonSupervisor {
 			() => client.socket.destroy(),
 		);
 
-		client.detachInput = attachJsonlLineReader(socket, (line) => void this.handleLine(client, line));
+		client.detachInput = attachJsonlLineReader(socket, (line) => {
+			void this.trackIdleExitWork(() => this.handleLine(client, line));
+		});
 		let cleaned = false;
 		const cleanup = () => {
 			if (cleaned) {
@@ -2025,6 +2136,7 @@ export class DaemonSupervisor {
 				void this.evictEmptySessionOnLastDetach(activeSessionId);
 			}
 			this.scheduleOwnedWorkerCleanupForClient(this.protocolClientId(client));
+			this.refreshIdleExit();
 		};
 		socket.on("close", cleanup);
 		socket.on("error", cleanup);
@@ -5637,6 +5749,7 @@ export class DaemonSupervisor {
 		statusLabel?: AgentRosterEntry["statusLabel"],
 		queueMeshEnrollment = true,
 	): AgentRosterEntry {
+		if (worker && entry.summary.activeSessionId) this.noteIdleExitSessionPath(entry.summary.sessionFile);
 		const previous = this.roster().get(entry.agentId);
 		const previousDirect = previous?.summary.directAttachedClients ?? 0;
 		const stored = this.roster().write(entry, worker?.descriptor.workerId, statusLabel);
@@ -7456,6 +7569,7 @@ export class DaemonSupervisor {
 				this.workers.delete(worker.descriptor.workerId);
 				this.flipWorkerRosterEntriesInactive(worker);
 				this.deleteWorkerDescriptor(worker);
+				this.broadcastHeartbeatsChanged();
 			}
 		}
 	}
@@ -8480,6 +8594,7 @@ export class DaemonSupervisor {
 
 	private async cleanupSupervisorResourcesOnce(): Promise<void> {
 		this.shuttingDown = true;
+		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
@@ -8585,6 +8700,7 @@ export class DaemonSupervisor {
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
@@ -8658,6 +8774,7 @@ export class DaemonSupervisor {
 			delete environment[ORPHAN_PROCESS_JOURNAL_ENV];
 			delete environment[SESSION_LEASES_ENABLED_ENV];
 			delete environment[SESSION_LEASE_OWNER_ID_ENV];
+			if (this.idleExitMs !== undefined) environment[DAEMON_EXIT_WHEN_IDLE_ENV] = "1";
 			const replacement = spawnHidden(launch.command, launch.args, {
 				cwd: this.defaultSessionConfig.cwd ?? process.cwd(),
 				detached: true,

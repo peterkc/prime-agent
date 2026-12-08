@@ -1447,7 +1447,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 		await shutdownAdmission.assertOrRenew();
 		await shutdownAdmission.release();
 		shutdownAdmission = undefined;
-		await ensureInteractiveDaemonRunning(options.socketPath, savedCwd);
+		await ensureInteractiveDaemonRunning(options.socketPath, { spawnCwd: savedCwd, exitWhenIdle: false });
 		const successorClient = new DaemonClient(options.socketPath);
 		let successor: DaemonUpdateRestartProcessIdentity;
 		try {

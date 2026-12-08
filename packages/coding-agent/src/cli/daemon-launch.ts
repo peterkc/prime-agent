@@ -29,8 +29,8 @@ import {
 	isCommandPositional,
 	PROMPT_RUN_FLAGS,
 } from "./global-flags.js";
-import { repositoryDaemon, repositoryDaemonRoot } from "./repository-daemon.js";
-import { createCliSubprocessEnv, formatCurrentCliCommand } from "./subprocess-launch.js";
+import { repositoryDaemon, repositoryDaemonRoot, repositoryRootForSocket } from "./repository-daemon.js";
+import { createCliSubprocessEnv, DAEMON_EXIT_WHEN_IDLE_ENV, formatCurrentCliCommand } from "./subprocess-launch.js";
 
 export const DAEMON_STARTUP_TIMEOUT_MS = 30_000;
 const DAEMON_STARTUP_LOG_TAIL_BYTES = 4 * 1024;
@@ -352,7 +352,12 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	return (await shutdownConnectedDaemonAndWait(client, socketPath, 5000, hello)) ? "stopped" : "busy";
 }
 
-async function ensureDaemonRunning(socketPath: string, spawnCwd?: string): Promise<void> {
+interface DaemonLaunchOptions {
+	readonly spawnCwd?: string;
+	readonly exitWhenIdle?: boolean;
+}
+
+async function ensureDaemonRunning(socketPath: string, options: DaemonLaunchOptions): Promise<void> {
 	const probeStartedAt = Date.now();
 	let probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "unresponsive") {
@@ -399,12 +404,21 @@ Then retry the original command.`,
 	delete env[SESSION_LEASES_ENABLED_ENV];
 	delete env[SESSION_LEASE_OWNER_ID_ENV];
 
+	const cwd = repositoryDaemonRoot(socketPath) ?? options.spawnCwd ?? process.cwd();
+	if (
+		options.exitWhenIdle !== false &&
+		normalizeSocketPath(socketPath) !== normalizeSocketPath(defaultDaemonSocketPath()) &&
+		repositoryRootForSocket(cwd, socketPath) === undefined
+	) {
+		env[DAEMON_EXIT_WHEN_IDLE_ENV] = "1";
+	}
+
 	const logOffset = currentDaemonLogSize(socketPath);
 	const child = spawnHidden(
 		process.execPath,
 		[...process.execArgv, entrypoint, "--mode", "daemon", "--daemon-socket", socketPath],
 		{
-			cwd: repositoryDaemonRoot(socketPath) ?? spawnCwd ?? process.cwd(),
+			cwd,
 			detached: true,
 			env,
 			// A pipe would tie the daemon's stderr to this short-lived CLI
@@ -495,10 +509,10 @@ const ensurePromises = new Map<string, Promise<void>>();
  * main.ts share one probe/spawn; failed attempts are forgotten so a later call
  * retries (and surfaces the real error at its await site).
  */
-export function ensureInteractiveDaemonRunning(socketPath: string, spawnCwd?: string): Promise<void> {
+export function ensureInteractiveDaemonRunning(socketPath: string, options: DaemonLaunchOptions = {}): Promise<void> {
 	let promise = ensurePromises.get(socketPath);
 	if (!promise) {
-		promise = ensureDaemonRunning(socketPath, spawnCwd);
+		promise = ensureDaemonRunning(socketPath, options);
 		ensurePromises.set(socketPath, promise);
 		const clear = () => {
 			if (ensurePromises.get(socketPath) === promise) {
