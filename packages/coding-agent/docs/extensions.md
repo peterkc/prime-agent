@@ -2010,7 +2010,7 @@ async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 
 A tool registered with `pi.registerTool()` can call `await ctx.executeTool(name, args)` while its own `execute` callback is running. The host applies native validation, permission hooks, argument edits, cancellation, and output masking. The returned `{ toolCall, result, isError }` contains a host-issued ID for an admitted call. A refused call has `isError: true` and runs no target code.
 
-Only active tools can be called. Codemode exclusions, recursive calls, a second nesting level, and calls that need an exclusive execution lane are refused. You cannot save the capability and use it after your outer call ends. A nested `terminate` flag is returned to your tool and does not stop the outer batch.
+Only active tools can be called. Codemode exclusions, recursive calls, a second nesting level, and calls that need an exclusive execution lane are refused. Calls made while the session publishes an agent event, such as from an event handler, are also refused, whether or not the handler awaits them. You cannot save the capability and use it after your outer call ends. A nested `terminate` flag is returned to your tool and does not stop the outer batch.
 
 The session emits attributed tool execution events and keeps audit records of nested calls and results without adding them to model history. Persisted sessions also write those records to the session file. Unsettled work is aborted when the outer tool returns, throws, or is cancelled. If it does not settle by the applicable native grace deadline, or no grace is configured, the audit records an interrupted call with outcome unknown. An interruption does not undo effects, and the host does not replay it.
 
