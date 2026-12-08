@@ -269,7 +269,10 @@ export function familyMessageHostHandlers(
 			if (!runtime) throw error;
 			messages = runtime.session.messages;
 		}
-		return { agent: summarize({ ...row, runtime }, row === self, messages), messages };
+		const endpoint = runtime
+			? { ...row.endpoint, activeSessionId: row.endpoint.activeSessionId ?? runtime.session.sessionId }
+			: row.endpoint;
+		return { agent: summarize({ ...row, endpoint, runtime }, row === self, messages), messages };
 	}
 	return {
 		"agent_message.list_agents": async () => {

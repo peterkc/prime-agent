@@ -660,6 +660,7 @@ it("gets a spawned child's snapshot while it is still opening", async () => {
 		for (const reply of replies)
 			expect(reply).toMatchObject({
 				agent: {
+					activeSessionId: child!.sessionId,
 					sessionId: child!.sessionId,
 					relationship: "child",
 					status: expect.stringMatching(/^(idle|running)$/),
