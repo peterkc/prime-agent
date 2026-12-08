@@ -1,10 +1,9 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ExtensionToolContext, ToolDefinition } from "../extensions/types.js";
 
-/** Wrap a ToolDefinition into an AgentTool for the core runtime. */
+/** Wrap a ToolDefinition for execution without an extension context. */
 export function wrapToolDefinition<TDetails = unknown>(
 	definition: ToolDefinition<any, TDetails>,
-	ctxFactory?: () => ExtensionToolContext,
 ): AgentTool<any, TDetails> {
 	return {
 		name: definition.name,
@@ -15,7 +14,7 @@ export function wrapToolDefinition<TDetails = unknown>(
 		executionMode: definition.executionMode,
 		abortResultGraceMs: definition.abortResultGraceMs,
 		execute: (toolCallId, params, signal, onUpdate) =>
-			definition.execute(toolCallId, params, signal, onUpdate, ctxFactory?.() as ExtensionToolContext),
+			definition.execute(toolCallId, params, signal, onUpdate, undefined as unknown as ExtensionToolContext),
 	};
 }
 

@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createExtensionRuntime, discoverAndLoadExtensions } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
@@ -688,7 +688,7 @@ describe("ExtensionRunner", () => {
 });
 
 describe("registered extension nested execution", () => {
-	it("pi-eomou: mediates nested calls, withholds updates with secrets, and audits masked results outside model history", async () => {
+	it("pi-eomou: mediates nested calls, refuses recursion, and audits masked results outside model history", async () => {
 		const secret = "test-secret-8427";
 		const result = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
 		const effects: string[] = [];
@@ -747,8 +747,12 @@ describe("registered extension nested execution", () => {
 						name: "outer",
 						label: "Outer",
 						description: "Outer",
-						parameters: Type.Object({}),
-						execute: async (_id, _input, _signal, _update, ctx) => {
+						parameters: Type.Object({ recursive: Type.Optional(Type.Boolean()) }),
+						execute: async (_id, input, _signal, _update, ctx) => {
+							if (input.recursive) {
+								effects.push("outer recursive");
+								return result("outer recursive");
+							}
 							escaped = ctx.executeTool;
 							for (const [name, args] of [
 								["target", { value: "nested" }],
@@ -757,6 +761,7 @@ describe("registered extension nested execution", () => {
 								["excluded", {}],
 								["inactive", {}],
 								["exclusive", {}],
+								["outer", { recursive: true }],
 							] as const)
 								outcomes.push(await ctx.executeTool(name, args));
 							return result("outer only");
@@ -779,7 +784,7 @@ describe("registered extension nested execution", () => {
 			]);
 			await harness.session.prompt("nested");
 			expect(effects).toEqual(["effective:direct", "effective:nested"]);
-			expect(outcomes.map((outcome) => outcome.isError)).toEqual([true, false, true, true, true, true, true]);
+			expect(outcomes.map((outcome) => outcome.isError)).toEqual([true, false, true, true, true, true, true, true]);
 			expect(outcomes[1]).toMatchObject({
 				toolCall: { id: "outer/1" },
 				result: { ...result("hook [fixture]"), terminate: true },
@@ -839,13 +844,82 @@ describe("registered extension nested execution", () => {
 			const parentless = harness.session.agent.state.tools.find((tool) => tool.name === "outer");
 			if (!parentless) throw new Error("Parent fixture is not registered");
 			await parentless.execute("not-native", {});
-			expect(outcomes.slice(7).map((outcome) => outcome.isError)).toEqual([true, true, true, true, true, true]);
+			expect(outcomes.slice(8).map((outcome) => outcome.isError)).toEqual([
+				true,
+				true,
+				true,
+				true,
+				true,
+				true,
+				true,
+			]);
 			expect(effects).toEqual(["effective:direct", "effective:nested", "effective:legacy"]);
 			expect(providerContext).toHaveBeenCalledTimes(3);
 		} finally {
 			harness.cleanup();
 		}
 	});
+
+	it.each(["native update", "nested start"] as const)(
+		"pi-eomou: refuses reentrant execution during %s",
+		async (eventKind) => {
+			const result = { content: [{ type: "text" as const, text: "done" }], details: {} };
+			const attempted = createDeferred<ExecuteToolResult>();
+			const effects: string[] = [];
+			let escaped: ExtensionToolContext["executeTool"] | undefined;
+			async function attemptReentry() {
+				if (!escaped) throw new Error("No tool scope captured");
+				attempted.resolve(await escaped("target", { source: "handler" }));
+			}
+			const harness = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						pi.on("tool_execution_update", (event) => {
+							if (eventKind === "native update" && event.toolCallId === "outer") return attemptReentry();
+						});
+						pi.on("tool_execution_start", (event) => {
+							if (eventKind === "nested start" && event.toolCallId === "outer/1") return attemptReentry();
+						});
+						pi.registerTool({
+							name: "target",
+							label: "Target",
+							description: "Target",
+							parameters: Type.Object({ source: Type.String() }),
+							execute: async (_id, input) => {
+								effects.push(input.source);
+								return result;
+							},
+						});
+						pi.registerTool({
+							name: "outer",
+							label: "Outer",
+							description: "Outer",
+							parameters: Type.Object({}),
+							execute: async (_id, _args, _signal, update, ctx) => {
+								escaped = ctx.executeTool;
+								update?.(result);
+								const normal = await ctx.executeTool("target", { source: "outer" });
+								await attempted.promise;
+								return normal.result;
+							},
+						});
+					},
+				],
+			});
+			onTestFinished(harness.cleanup);
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("outer", {}, { id: "outer" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("continued"),
+			]);
+			await harness.session.prompt("nest");
+			expect(await attempted.promise).toMatchObject({
+				isError: true,
+				result: { content: [{ type: "text", text: expect.stringMatching(/publishing an agent event/) }] },
+			});
+			expect(effects).toEqual(["outer"]);
+			expect(harness.getPendingResponseCount()).toBe(0);
+		},
+	);
 
 	it.each([
 		{ registration: "no secrets", registerWhileQueued: false, expected: ["before mutation"] },

@@ -1668,6 +1668,7 @@ export class AgentSession {
 	/** Serialized last-emitted queue snapshot, so a mutation pays one stringify, not two. */
 	private _lastSessionActionSnapshot = JSON.stringify({ queuedCount: 0, steering: [], followUps: [] });
 	private _agentEventQueue: Promise<void> = Promise.resolve();
+	private readonly _agentEventPublishContext = new AsyncLocalStorage<{ active: boolean }>();
 
 	/** Session-owned actions. Items are never fed into Agent.steer/followUp. */
 	private readonly _actionStore = new ActionStore<QueuedSessionAction>();
@@ -2423,8 +2424,7 @@ export class AgentSession {
 			this.sessionManager.appendCustomEntry(IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_ENTRY, { toolCallId, message });
 			this._emit({ type: "ipython_sent_agent_message", toolCallId, message });
 		};
-		this._agentEventQueue = this._agentEventQueue.then(record, record);
-		this._agentEventQueue.catch(() => {});
+		this._enqueueAgentEvent(record);
 	}
 
 	private _emitGoalUpdate(): void {
@@ -4836,12 +4836,23 @@ export class AgentSession {
 		}
 		// Agent-core stores event.message itself, so this also protects synchronous state snapshots.
 		this._maskAgentEventOutput(event);
-		this._agentEventQueue = this._agentEventQueue.then(
-			() => this._processAgentEvent(event),
-			() => this._processAgentEvent(event),
-		);
-		this._agentEventQueue.catch(() => {});
+		this._enqueueAgentEvent(() => this._processAgentEvent(event));
 	};
+
+	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
+		const run = () => {
+			const state = { active: true };
+			return this._agentEventPublishContext.run(state, async () => {
+				try {
+					await publish();
+				} finally {
+					state.active = false;
+				}
+			});
+		};
+		this._agentEventQueue = this._agentEventQueue.then(run, run);
+		this._agentEventQueue.catch(() => {});
+	}
 
 	private async _notifyAfterAgentIdle(): Promise<void> {
 		await this.agent.waitForIdle();
@@ -5705,12 +5716,8 @@ export class AgentSession {
 				disarm?.();
 			}
 		};
-		const enqueue = (publish: () => void | Promise<void>) => {
-			this._agentEventQueue = this._agentEventQueue.then(publish, publish);
-			this._agentEventQueue.catch(() => {});
-		};
 		const emit = (event: NestedToolEvent) =>
-			enqueue(() => {
+			this._enqueueAgentEvent(() => {
 				// A secret can be registered after the update is queued.
 				if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 				this._emit(event);
@@ -5721,7 +5728,7 @@ export class AgentSession {
 				this.sessionManager.appendCustomEntryWithRollback(NESTED_TOOL_AUDIT, data);
 				return true;
 			} catch {
-				enqueue(() =>
+				this._enqueueAgentEvent(() =>
 					runner.emitError({
 						extensionPath,
 						event: "tool_execution_end",
@@ -5745,6 +5752,8 @@ export class AgentSession {
 			});
 			const active = () => accepting && this.agent.signal === signal && this._extensionRunner === runner;
 			if (!active()) return fail("No active outer extension tool execution");
+			if (this._agentEventPublishContext.getStore()?.active)
+				return fail("Cannot execute a nested tool while publishing an agent event");
 			await this._agentEventQueue;
 			if (!active()) return fail("No active outer extension tool execution");
 			const tools = codemodeCallableTools(this.agent.state.tools, this.settingsManager.getCodemodeExcludeTools());
@@ -13825,8 +13834,7 @@ export class AgentSession {
 					};
 					// A message_end extension may still be holding the parent assistant before its append.
 					// The parent drain owns this retry; child settlement never waits for that queue.
-					this._agentEventQueue = this._agentEventQueue.then(flushAfterParentDrain, flushAfterParentDrain);
-					this._agentEventQueue.catch(() => {});
+					this._enqueueAgentEvent(flushAfterParentDrain);
 				}
 				return;
 			}
