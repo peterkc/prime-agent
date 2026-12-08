@@ -19,7 +19,12 @@ import { ENV_AGENT_DIR } from "../../src/config.js";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import { AgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { collectEntriesForBranchSummary } from "../../src/core/compaction/branch-summarization.js";
-import { estimateContextTokens, getLastAssistantUsage } from "../../src/core/compaction/compaction.js";
+import {
+	estimateContextTokens,
+	getLastAssistantUsage,
+	prepareCompaction,
+} from "../../src/core/compaction/compaction.js";
+import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
 import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
@@ -199,11 +204,15 @@ describe("AgentSession compaction", () => {
 		}
 	});
 
-	it("pi-se6nm.10 keeps the real context anchor after a persisted local pair", async () => {
+	it("pi-se6nm.10 keeps post-compaction context usage anchored to the real response before a local pair", async () => {
 		const h = await createHarness({ persistSession: true });
 		harnesses.push(h);
-		const real = createAssistant(h, { totalTokens: 4096 });
-		h.sessionManager.appendMessage(real);
+		const model = h.getModel();
+		h.sessionManager.appendModelChange(model.provider, model.id);
+		h.sessionManager.appendMessage(createAssistant(h, { totalTokens: 8192 }));
+		const kept = h.sessionManager.appendMessage(userMsg("Kept prompt"));
+		h.sessionManager.appendCompaction("Earlier history", kept, 8192);
+		h.sessionManager.appendMessage(createAssistant(h, { totalTokens: 4096 }));
 		const call = fauxToolCall(GUARDED_READ, { key: "fixture" }, { id: "guarded_compaction" });
 		const local = { ...createAssistant(h, { totalTokens: 0 }), stopReason: "toolUse" as const, content: [call] };
 		h.sessionManager.appendCustomEntryWithRollback(GUARDED_ORIGIN, {
@@ -222,9 +231,18 @@ describe("AgentSession compaction", () => {
 		});
 		const restored = await createHarness({ existingSessionFile: h.session.sessionFile! });
 		harnesses.push(restored);
-		const usage = restored.session.getContextUsage();
-		expect(usage).toBeDefined();
-		expect(usage!.tokens).toBeGreaterThan(4096);
+		const tokens = restored.session.getContextUsage()?.tokens;
+		expect(tokens).not.toBeNull();
+		expect(tokens).toBeGreaterThan(4096);
+		expect(tokens).toBeLessThan(8192);
+		const fromDisk = loadContextTreeChildFromDisk(h.sessionManager.getSessionDir(), () => model.contextWindow);
+		expect(fromDisk?.contextUsage?.tokens).toBe(tokens);
+		const preparation = prepareCompaction(restored.sessionManager.getBranch(), {
+			enabled: true,
+			reserveTokens: 512,
+			keepRecentTokens: 1,
+		});
+		expect(preparation?.tokensBefore).toBe(tokens);
 	});
 
 	it.each([false, true])(

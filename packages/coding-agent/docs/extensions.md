@@ -2008,13 +2008,17 @@ async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 
 ### Calling another tool from `execute`
 
-The guarded next-turn experiment is off by default and has no production consumer or user setting. It only runs in the isolated read-only fixture. A match selects one native tool call before the provider stream. It does not change the selected model, grant approvals, or restore a staged call after interruption. A miss leaves the ordinary provider path in place.
-
 A tool registered with `pi.registerTool()` can call `await ctx.executeTool(name, args)` while its own `execute` callback is running. The host applies native validation, permission hooks, argument edits, cancellation, and output masking. The returned `{ toolCall, result, isError }` contains a host-issued ID for an admitted call. A refused call has `isError: true` and runs no target code.
 
 Only active tools can be called. Codemode exclusions, recursive calls, a second nesting level, and calls that need an exclusive execution lane are refused. Calls made while the session publishes an agent event, such as from an event handler, are also refused, whether or not the handler awaits them. You cannot save the capability and use it after your outer call ends. A nested `terminate` flag is returned to your tool and does not stop the outer batch.
 
 The session emits attributed tool execution events and keeps audit records of nested calls and results without adding them to model history. Persisted sessions also write those records to the session file. Unsettled work is aborted when the outer tool returns, throws, or is cancelled. If it does not settle by the applicable native grace deadline, or no grace is configured, the audit records an interrupted call with outcome unknown. An interruption does not undo effects, and the host does not replay it.
+
+### Guarded turn fixture
+
+`ctx.stageGuardedTurn` is `undefined` in ordinary sessions. Only the designated tool in a session built with the internal read-only fixture receives it. A match selects one native tool call before streaming. It does not grant approval or replay a staged call.
+
+A miss uses the ordinary provider path. If the origin marker write fails and rollback cannot repair the session file, the run ends with an error instead of calling the provider.
 
 ### Tool Definition
 
