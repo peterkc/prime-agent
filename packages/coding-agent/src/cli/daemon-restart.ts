@@ -336,10 +336,11 @@ async function probeRestartPolicy(
 	const client = new DaemonClient(target.socketPath);
 	const print = options.json ? console.error : console.log;
 	const emptyPolicy = { horizonMinutes: options.horizonMinutes, confirmed: [] };
+	let guarded: boolean | undefined;
 	try {
 		await client.connect(1000);
 		const hello = await client.waitForHello();
-		const guarded = (hello.schemaRevision ?? 0) >= 44 && client.supportsServerCapability("restart_policy");
+		guarded = (hello.schemaRevision ?? 0) >= 44 && client.supportsServerCapability("restart_policy");
 		if (!client.supportsServerCapability("restart_readiness")) {
 			printReadinessLine(`${target.name}: restart readiness is unavailable on this daemon.`, print);
 			return { needsConfirmation: true };
@@ -362,7 +363,7 @@ async function probeRestartPolicy(
 		return { needsConfirmation: confirmed.length > 0, policy: { ...emptyPolicy, confirmed } };
 	} catch {
 		printReadinessLine(`${target.name}: restart readiness is unknown (could not read the daemon).`, print);
-		return { needsConfirmation: true, policy: emptyPolicy };
+		return { needsConfirmation: true, policy: guarded === false ? undefined : emptyPolicy };
 	} finally {
 		client.close();
 	}

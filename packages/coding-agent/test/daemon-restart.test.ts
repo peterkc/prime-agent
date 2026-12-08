@@ -142,6 +142,22 @@ describe("daemon restart", () => {
 		return request;
 	}
 
+	it.each(["legacy", "guarded", "unknown"] as const)(
+		"pi-hpdal handles a failed readiness probe from a %s daemon",
+		async (kind) => {
+			const wire = readinessDaemon(true, [], kind === "legacy" ? undefined : []);
+			if (kind === "unknown") vi.mocked(DaemonClient.prototype.connect).mockRejectedValueOnce(new Error("no hello"));
+			else wire.mockRejectedValueOnce(new Error("readiness failed"));
+			await runRestart(["default"]);
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("restart readiness is unknown"));
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(launch).toHaveBeenCalledOnce();
+			const options = launch.mock.calls[0]?.[0];
+			if (kind === "legacy") expect(options).not.toHaveProperty("restartPolicy");
+			else expect(options?.restartPolicy).toEqual({ horizonMinutes: 15, confirmed: [] });
+		},
+	);
+
 	it("pi-hpdal restarts a ready daemon without prompting", async () => {
 		const wire = readinessDaemon(true, [], []);
 		await runRestart(["default"]);

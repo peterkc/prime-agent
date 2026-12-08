@@ -140,9 +140,10 @@ export function sessionRestartBlockers(session: RestartReadinessSession): Restar
 		" ",
 	);
 	const identity = [session.sessionId, session.activeSessionId ?? ""];
-	const blockers = session.busyReasons.map((reason) =>
-		restartBlocker(`${label}: ${reason}`, "busy", ...identity, reason),
-	);
+	const blockers = [];
+	if (session.busyReasons.length > 0) {
+		blockers.push(restartBlocker(`${label}: ${session.busyReasons.join("; ")}`, "busy", ...identity));
+	}
 	for (const [i, method] of session.waitingOnUser.entries()) {
 		const id = session.dialogBlockerIds?.[i];
 		if (!id) throw new DaemonRestartPolicyRefusedError(`${label}: dialog identity unavailable`);
