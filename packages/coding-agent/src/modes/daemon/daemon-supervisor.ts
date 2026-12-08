@@ -1685,8 +1685,9 @@ export class DaemonSupervisor {
 
 	// The default ledger does not enumerate arbitrary session directories after workers leave.
 	private noteIdleExitSessionPath(path: string | undefined, kind: "file" | "directory" | "subagent" = "file"): void {
+		if (this.idleExitMs === undefined || this.offRootSessionAdmitted || path === undefined) return;
 		const agentDir = this.defaultSessionConfig.agentDir;
-		if (this.idleExitMs === undefined || this.offRootSessionAdmitted || path === undefined || !agentDir) return;
+		if (!agentDir) return;
 		const sessionDir = this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir);
 		const root = canonicalSessionPath(sessionDir);
 		if (kind === "subagent") {
