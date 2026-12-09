@@ -27,6 +27,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionHeartbeats, scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
 import { DaemonInput, type HeartbeatActivity } from "../../src/daemon/input.ts";
+import * as storage from "../../src/daemon/storage.ts";
 import { openHostedSession } from "../../src/daemon/worker.ts";
 
 const start = Date.parse("2026-01-01T12:34:00Z");
@@ -232,12 +233,18 @@ it("submits one heartbeat_prompt for a scheduled time, including duplicate ticks
 	try {
 		id = await createJob(host);
 		host.faux.setResponses([fauxAssistantMessage("heartbeat handled")]);
+		const writes = vi.spyOn(storage, "writeAtomic");
 		now = start + 10_000;
-		await vi.advanceTimersByTimeAsync(10_000);
+		await Promise.all([host.heartbeats.runDue(), host.heartbeats.runDue(), vi.advanceTimersByTimeAsync(10_000)]);
 		await host.inputController.waitForIdle();
 		expect(prompts(host.path)).toHaveLength(1);
-		await Promise.all([host.heartbeats.runDue(), host.heartbeats.runDue()]);
-		await host.inputController.waitForIdle();
+		const claimedTimes = writes.mock.calls
+			.filter(([path]) => path === scheduledJobsPath(host.path))
+			.flatMap(([, json]) => {
+				const state = JSON.parse(json) as { dispatches: { scheduledFor: string }[] };
+				return state.dispatches.map((dispatch) => dispatch.scheduledFor);
+			});
+		expect(claimedTimes).toEqual(["2026-01-01T12:34:10.000Z"]);
 	} finally {
 		vi.useRealTimers();
 	}
