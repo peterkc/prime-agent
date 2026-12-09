@@ -41,6 +41,7 @@ export type {
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
 	BuildSystemPromptOptions,
+	ChildStatus,
 	CompactOptions,
 	ContextEvent,
 	ContextEventResult,

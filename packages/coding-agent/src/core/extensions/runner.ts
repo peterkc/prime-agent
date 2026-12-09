@@ -277,6 +277,7 @@ export class ExtensionRunner {
 	private abortFn: () => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
+	private getChildStatusFn: ExtensionContext["getChildStatus"] = () => [];
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
 	private secretValueSink?: (entries: readonly SecretValue[]) => void;
@@ -353,6 +354,7 @@ export class ExtensionRunner {
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
+		this.getChildStatusFn = contextActions.getChildStatus ?? (() => []);
 		this.compactFn = contextActions.compact;
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 
@@ -780,6 +782,10 @@ export class ExtensionRunner {
 			getContextUsage: () => {
 				runner.assertActive();
 				return runner.getContextUsageFn();
+			},
+			getChildStatus: () => {
+				runner.assertActive();
+				return runner.getChildStatusFn();
 			},
 			compact: (options) => {
 				runner.assertActive();

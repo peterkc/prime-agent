@@ -178,6 +178,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.js";
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
+import type { ChildStatus } from "./extensions/types.js";
 import { noNestedToolExecution, type RegisteredToolExecution } from "./extensions/wrapper.js";
 import {
 	createGoalContextMessage,
@@ -1134,6 +1135,12 @@ type AutonomousRuntimeSnapshot = Pick<
 
 interface RlmChildRun {
 	id: string;
+	// Only live spawns carry a session binding; delete tombstones do not.
+	ownerSessionId?: string;
+	ownerActiveSessionId?: string;
+	childSessionId?: string;
+	parentTaskAccepted?: boolean;
+	spawnReported?: boolean;
 	prompt: string;
 	/** rlmChildLabel(prompt), computed once: the prompt never changes. */
 	label: string;
@@ -1918,6 +1925,7 @@ export class AgentSession {
 	private _rlmParentAgent?: string;
 	private _repliedToParentSinceTask: boolean | undefined;
 	private _parentReplyCount = 0;
+	private _rlmSpawnRun?: RlmChildRun;
 	private _subagentRuntimeHost?: SubagentRuntimeHost;
 	// Shared by children charged to the same assistant; excludes usage not yet attributed on disk.
 	private _rlmDurableParentUsage = new WeakMap<AssistantMessage, Usage>();
@@ -7642,6 +7650,25 @@ export class AgentSession {
 				? "tail"
 				: "priority";
 		this._actionStore.enqueue(action, placement);
+		const spawn = this._rlmSpawnRun;
+		if (
+			spawn &&
+			spawn.childSessionId === this.sessionId &&
+			!spawn.parentTaskAccepted &&
+			!options.restore &&
+			action.payload.kind === "turn"
+		) {
+			const message = primaryDeliveryRecord(action).message;
+			if (
+				isAgentSessionMessage(message) &&
+				action.agentMessageId === message.details.id &&
+				message.details.id !== `spawn:${spawn.id}` &&
+				message.details.fromRelationship === "parent" &&
+				message.details.from?.sessionId === spawn.ownerSessionId
+			) {
+				spawn.parentTaskAccepted = true;
+			}
+		}
 		let disposition: "starts_when_admitted" | "queued" = "queued";
 		if (canStartImmediately && this._actionStore.selectFirst() === action) disposition = "starts_when_admitted";
 		const controller = this._actionStore.ticketFor(action);
@@ -11767,6 +11794,7 @@ export class AgentSession {
 					this._extensionShutdownHandler?.();
 				},
 				getContextUsage: () => this.getContextUsage(),
+				getChildStatus: () => this._getChildStatus(),
 				compact: (options) => {
 					void (async () => {
 						try {
@@ -12256,14 +12284,40 @@ export class AgentSession {
 					},
 					awaitPendingChildPublication: (selector) => this._awaitPendingRlmChildPublication(selector),
 					sendAgentMessage: async (input) => {
-						const receipt = (await this.handleAgentMessageHostRequest("agent_message.send", {
+						const binding = this._rlmSpawnRun;
+						const spawn =
+							binding?.childSessionId === this.sessionId && !binding.parentTaskAccepted ? binding : undefined;
+						if (
+							spawn?.spawnReported === false &&
+							input.receiverRole !== "sibling" &&
+							input.receiverRole !== "child"
+						) {
+							spawn.spawnReported = undefined;
+						}
+						const receipt = await this.handleAgentMessageHostRequest("agent_message.send", {
 							target: input.target,
 							message: input.message,
 							receiverRole: input.receiverRole,
 							targetKind: input.targetKind,
 							...(input.canWait !== undefined ? { canWait: input.canWait } : {}),
 							...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
-						})) as AgentSessionMessageReceipt;
+						});
+						if (
+							spawn &&
+							spawn.childSessionId === this.sessionId &&
+							!spawn.parentTaskAccepted &&
+							spawn.ownerActiveSessionId !== undefined
+						) {
+							const exactOwner =
+								receipt.target.activeSessionId === spawn.ownerActiveSessionId &&
+								receipt.target.sessionId === spawn.ownerSessionId;
+							if (
+								exactOwner &&
+								(receipt.deliveryStatus === "delivered" || receipt.deliveryStatus === "queued")
+							) {
+								spawn.spawnReported = true;
+							}
+						}
 						if (this._rlmDepth > 0) {
 							let addressedParent = input.receiverRole === "parent";
 							if (input.receiverRole === undefined && messageController.family) {
@@ -12714,6 +12768,49 @@ export class AgentSession {
 		this._lastRlmProgressNoteAt = now;
 		this._emit({ type: "rlm_progress_note", message, timestamp: now });
 		return { accepted: true, retry_after_ms: undefined };
+	}
+
+	private _getChildStatus(): ChildStatus[] {
+		const result: ChildStatus[] = [];
+		const append = (childId: string, run: RlmChildRun | undefined, child: AgentSession | undefined) => {
+			if (
+				!run ||
+				run.ownerSessionId !== this.sessionId ||
+				child?._rlmSpawnRun !== run ||
+				run.childSessionId !== child.sessionId ||
+				this._deletingRlmChildren.has(childId) ||
+				run.status === "cancelled" ||
+				run.detachedDeletion ||
+				this._deletedRlmChildIds.has(childId) ||
+				this._rlmChildCleanupFailures.has(childId)
+			)
+				return;
+			let status: ChildStatus["status"] = "unknown";
+			if (child.isStreaming || run.status === "running") status = "running";
+			else if (!run.parentTaskAccepted && run.status === "done")
+				status = child.isSessionActive && !child._disposing && !child._disposed ? "running" : "settled";
+			else if (!run.parentTaskAccepted && run.status === "error") status = "error";
+			else if (!child.isSessionActive && !child._disposing && !child._disposed && run.status !== "queued")
+				status = "idle";
+			result.push({
+				childId,
+				runId: run.id,
+				status,
+				reported:
+					run.parentTaskAccepted || run.ownerActiveSessionId === undefined
+						? "unknown"
+						: (run.spawnReported ?? "unknown"),
+				...(run.lastActivityAt === undefined ? {} : { lastActivityAt: run.lastActivityAt }),
+			});
+		};
+		for (const run of this._activeRlmChildRuns.values()) {
+			append(run.id, run, run.session ?? this._rlmChildSessions.get(run.id)?.session);
+		}
+		for (const [childId, { session, run }] of this._rlmChildSessions) {
+			if (!this._activeRlmChildRuns.has(childId) && session._rlmSessionDir)
+				append(childId, run, run?.session ?? session);
+		}
+		return result;
 	}
 
 	async listRlmSubagents(): Promise<RlmListSubagentsResult> {
@@ -14063,6 +14160,9 @@ export class AgentSession {
 		const startedMonotonicAt = performance.now();
 		const run: RlmChildRun = {
 			id: childNodeId,
+			ownerSessionId: this.sessionId,
+			parentTaskAccepted: false,
+			spawnReported: false,
 			prompt,
 			label: rlmChildLabel(prompt),
 			sessionName,
@@ -14107,6 +14207,8 @@ export class AgentSession {
 			childSession = child;
 			if (this._activeRlmChildRuns.get(run.id) !== run) return;
 			run.session = child;
+			run.childSessionId = child.sessionId;
+			child._rlmSpawnRun = run;
 			run.abort = () => void child.abort();
 			run.publication.resolve();
 			// Cancellation may have been admitted while runtime construction was
@@ -14279,6 +14381,7 @@ export class AgentSession {
 				});
 				run.unsubscribe = unsubscribeChildEvents;
 				const content = `[task from parent]\n\n${prompt}`;
+				run.ownerActiveSessionId = await this._currentActiveSessionId();
 				const spawnMessage: AgentSessionMessage = {
 					role: "custom",
 					customType: AGENT_MESSAGE_CUSTOM_TYPE,
@@ -14290,7 +14393,7 @@ export class AgentSession {
 						from: {
 							sessionId: this.sessionId,
 							sessionName: this.sessionName,
-							activeSessionId: await this._currentActiveSessionId(),
+							activeSessionId: run.ownerActiveSessionId,
 						},
 						fromRelationship: "parent",
 					},

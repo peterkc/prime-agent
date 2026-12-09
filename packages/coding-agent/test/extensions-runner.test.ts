@@ -5,9 +5,18 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+	AGENT_MESSAGE_SOURCE,
+	type AgentSessionMessageDeliveryStatus,
+	type AgentSessionMessageEndpoint,
+	type AgentSessionMessageListResult,
+	createAgentSessionMessage,
+	createAgentSessionMessageReceipt,
+} from "../src/core/agent-messages.js";
+import type { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createExtensionRuntime, discoverAndLoadExtensions } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
@@ -18,11 +27,13 @@ import type {
 	ExtensionToolContext,
 	ProviderConfig,
 } from "../src/core/extensions/types.js";
-import { createDeferred } from "../src/core/kernel/shared.js";
+import { createDeferred, type HostRequestHandlers } from "../src/core/kernel/shared.js";
 import { KeybindingsManager, type KeyId } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import type { ChildStatus } from "../src/index.js";
 import { createHarness } from "./suite/harness.js";
+import { createTestResourceLoader } from "./utilities.js";
 
 describe("ExtensionRunner", () => {
 	let tempDir: string;
@@ -1101,4 +1112,574 @@ describe("registered extension nested execution", () => {
 			harness.cleanup();
 		}
 	});
+});
+
+describe("direct child status", () => {
+	async function owner(
+		createChild?: (sessionDir: string) => AgentSession,
+		deleteChild: (id: string, child: AgentSession) => Promise<void> = async () => {},
+		ownerKnown = true,
+		beforeOwnerLookup?: () => Promise<void>,
+	) {
+		const roster: AgentSessionMessageListResult["agents"] = [];
+		let read: () => readonly ChildStatus[] = () => {
+			throw new Error("extension was not bound");
+		};
+		const harness: Awaited<ReturnType<typeof createHarness>> = await createHarness({
+			persistSession: true,
+			rlmMaxDepth: 3,
+			agentMessageController: {
+				listAgents: async () => {
+					await beforeOwnerLookup?.();
+					return {
+						current: ownerKnown
+							? { sessionId: harness.session.sessionId, activeSessionId: "owner-active" }
+							: undefined,
+						agents: roster,
+					};
+				},
+				sendAgentMessage: async () => {
+					throw new Error("unexpected owner send");
+				},
+			},
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_start", (_event, ctx) => {
+						read = ctx.getChildStatus;
+					});
+				},
+			],
+			...(createChild
+				? {
+						subagentRuntimeHost: {
+							createRlmSubagentRuntime: async (options) => {
+								const child = createChild(options.sessionDir);
+								(child as unknown as { _rlmSessionDir: string })._rlmSessionDir = options.sessionDir;
+								return { session: child };
+							},
+							deleteRlmSubagentRuntime: deleteChild,
+						},
+					}
+				: {}),
+		});
+		onTestFinished(() => harness.cleanup());
+		await harness.session.bindExtensions({});
+		return {
+			...harness,
+			read: () => read(),
+			roster,
+			endpoint: { sessionId: harness.session.sessionId, activeSessionId: "owner-active" },
+		};
+	}
+
+	function childEvent(
+		session: AgentSession,
+		predicate: (event: Parameters<Parameters<AgentSession["subscribe"]>[0]>[0]) => boolean,
+	) {
+		return new Promise<void>((resolve) => {
+			const unsubscribe = session.subscribe((event) => {
+				if (!predicate(event)) return;
+				unsubscribe();
+				resolve();
+			});
+			onTestFinished(unsubscribe);
+		});
+	}
+
+	function parentTask(parent: AgentSessionMessageEndpoint, child: AgentSession, id = "agent-message:next") {
+		return createAgentSessionMessage({
+			id,
+			source: AGENT_MESSAGE_SOURCE,
+			message: "next task",
+			from: parent,
+			fromRelationship: "parent",
+			target: { sessionId: child.sessionId, activeSessionId: "child-active" },
+		});
+	}
+
+	it("pi-se6nm.12: reads an empty roster without starting work or writing the session", async () => {
+		const parent = await owner();
+		const prior = parent.sessionManager.getEntries();
+		expect(parent.read()).toEqual([]);
+		expect(parent.sessionManager.getEntries()).toEqual(prior);
+		expect(parent.eventsOfType("agent_start")).toEqual([]);
+	});
+
+	it("pi-se6nm.12: excludes grandchildren, siblings and recovered rows with duplicate metadata", async () => {
+		const parent = await owner();
+		parent.setResponses([fauxAssistantMessage("direct"), fauxAssistantMessage("grandchild")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("direct");
+		await parent.session.waitForRlmQuiescence();
+		const direct = parent.session.getRlmChildSession(childId);
+		if (!direct) throw new Error("missing bound direct runtime");
+		const { rlm_child_id: grandchildId } = await direct.runRlmChild("nested");
+		await parent.session.waitForRlmQuiescence();
+		const file = direct.sessionFile;
+		if (!file) throw new Error("missing direct child transcript");
+		const restored = await createHarness({ existingSessionFile: file });
+		onTestFinished(() => restored.cleanup());
+		(restored.session as unknown as { _rlmSessionDir: string })._rlmSessionDir = path.dirname(file);
+		expect(parent.session.registerRlmChildSession("unbound", restored.session)).toBe(true);
+		for (const [id, ownerId] of [
+			[childId, "foreign"],
+			[grandchildId, "child-active"],
+			["sibling", "foreign"],
+			["daemon-only", parent.endpoint.activeSessionId],
+		]) {
+			parent.roster.push({
+				runtimeKind: "subagent",
+				parentActiveSessionId: ownerId,
+				rlmChildId: id,
+				activeSessionId: `a-${id}`,
+				sessionId: `other-${id}`,
+				cwd: parent.tempDir,
+				sessionDir: parent.tempDir,
+				isStreaming: false,
+				unfinishedActionCount: 0,
+			});
+		}
+		expect((await parent.session.listRlmSubagents()).subagents.map((row) => row.rlm_child_id)).toEqual([
+			childId,
+			"unbound",
+			"daemon-only",
+		]);
+		expect(parent.read()).toEqual([expect.objectContaining({ childId, runId: childId, status: "settled" })]);
+	});
+
+	it.each(["delete", "cleanup failure", "cancel", "error"] as const)(
+		"pi-se6nm.12: shows errors and hides cancelled and deleted rows (%s)",
+		async (scenario) => {
+			const child = await createHarness({ rlmDepth: 1, withConfiguredAuth: scenario !== "error" });
+			onTestFinished(() => child.cleanup());
+			const cleanup = createDeferred<void>();
+			const deleting = createDeferred<void>();
+			const parent = await owner(
+				() => child.session,
+				async () => {
+					deleting.resolve();
+					await cleanup.promise;
+					if (scenario === "cleanup failure") throw new Error("cleanup failed");
+				},
+			);
+			const stream = createAssistantMessageEventStream();
+			const assistant = fauxAssistantMessage("end");
+			if (scenario === "cancel") child.session.agent.streamFn = () => stream;
+			else child.setResponses([assistant]);
+			try {
+				const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+				if (scenario === "cancel") {
+					expect(parent.session.cancelRlmChildRun(childId)).toBe(true);
+					expect(parent.read()).toEqual([]);
+					return;
+				}
+				if (scenario === "error") cleanup.resolve();
+				await parent.session.waitForRlmQuiescence();
+				if (scenario === "error") {
+					expect(parent.read()).toEqual([expect.objectContaining({ childId, status: "error" })]);
+					return;
+				}
+				const deletion = parent.session.deleteRlmSubagent(childId);
+				const outcome =
+					scenario === "cleanup failure"
+						? expect(deletion).rejects.toThrow("cleanup failed")
+						: expect(deletion).resolves.toBeDefined();
+				await deleting.promise;
+				expect(parent.read()).toEqual([]);
+				cleanup.resolve();
+				await outcome;
+				expect(parent.read()).toEqual([]);
+			} finally {
+				cleanup.resolve();
+				stream.end(assistant);
+				await parent.session.waitForRlmQuiescence();
+			}
+		},
+	);
+
+	it("pi-se6nm.12: preserves the accepted cutoff across compaction in the same child", async () => {
+		const child = await createHarness({
+			rlmDepth: 1,
+			persistSession: true,
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", (event) => ({
+						compaction: {
+							summary: "fixture summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+			],
+		});
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		child.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+		const next = parentTask(parent.endpoint, child.session);
+		await child.session.acceptAgentMessagePrompt(next.content, {
+			customMessage: next,
+			queueIfBusy: true,
+			streamingBehavior: "steer",
+		});
+		await child.session.waitForSessionInputIdle();
+		await child.session.compact();
+		expect(child.sessionManager.getEntries()).toContainEqual(
+			expect.objectContaining({ type: "compaction", summary: "fixture summary" }),
+		);
+		expect(parent.read()).toEqual([expect.objectContaining({ childId, runId: childId, reported: "unknown" })]);
+	});
+
+	it("pi-se6nm.12: reads real deltas in the open spawn and follow-up streams", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		const opened = [createDeferred<void>(), createDeferred<void>()];
+		const streams = [createAssistantMessageEventStream(), createAssistantMessageEventStream()];
+		const assistant = {
+			...fauxAssistantMessage("updated"),
+			model: child.getModel().id,
+			provider: child.getModel().provider,
+			api: child.getModel().api,
+		};
+		let index = 0;
+		child.session.agent.streamFn = () => {
+			const stream = streams[index]!;
+			stream.push({ type: "start", partial: { ...assistant, content: [] } });
+			opened[index++]!.resolve();
+			return stream;
+		};
+		const date = vi.spyOn(Date, "now");
+		const end = (i: number) => {
+			streams[i]!.push({ type: "done", reason: "stop", message: assistant });
+			streams[i]!.end(assistant);
+		};
+		try {
+			const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+			for (const i of [0, 1]) {
+				const start = childEvent(
+					child.session,
+					(e) => e.type === "message_start" && e.message.role === "assistant",
+				);
+				date.mockReturnValue(100 + i * 100);
+				const next = parentTask(parent.endpoint, child.session);
+				if (i === 1)
+					await child.session.acceptAgentMessagePrompt(next.content, {
+						customMessage: next,
+						queueIfBusy: true,
+						streamingBehavior: "steer",
+					});
+				await opened[i]!.promise;
+				await start;
+				const reported = i === 0 ? false : "unknown";
+				expect(parent.read()).toEqual([
+					{ childId, runId: childId, status: "running", reported, lastActivityAt: 100 + i * 100 },
+				]);
+				const delta = childEvent(
+					child.session,
+					(e) => e.type === "message_update" && e.assistantMessageEvent.type === "text_delta",
+				);
+				date.mockReturnValue(101 + i * 100);
+				streams[i]!.push({ type: "text_delta", partial: assistant, contentIndex: 0, delta: "updated" });
+				await delta;
+				date.mockReturnValue(102 + i * 100);
+				expect(parent.read()).toEqual([
+					{ childId, runId: childId, status: "running", reported, lastActivityAt: 101 + i * 100 },
+				]);
+				end(i);
+				await child.session.waitForSessionInputIdle();
+				await parent.session.waitForRlmQuiescence();
+				expect(parent.read()).toEqual([
+					expect.objectContaining({ runId: childId, status: i === 0 ? "settled" : "idle", reported }),
+				]);
+			}
+		} finally {
+			for (const stream of streams) stream.end(assistant);
+			date.mockRestore();
+		}
+	});
+
+	it("pi-se6nm.12: reports a native running spawn before its first stream", async () => {
+		const lookupStarted = createDeferred<void>();
+		const allowLookup = createDeferred<void>();
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		let runtimeCreated = false;
+		const parent = await owner(
+			() => {
+				runtimeCreated = true;
+				return child.session;
+			},
+			undefined,
+			true,
+			async () => {
+				if (!runtimeCreated) return; // The name check uses the roster before the child is created.
+				lookupStarted.resolve();
+				await allowLookup.promise;
+			},
+		);
+		child.setResponses([fauxAssistantMessage("child done")]);
+		try {
+			const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+			await lookupStarted.promise;
+			expect(parent.session.getRlmChildSession(childId)?.isStreaming).toBe(false);
+			expect(parent.read()).toEqual([expect.objectContaining({ childId, status: "running" })]);
+		} finally {
+			allowLookup.resolve();
+			await parent.session.waitForRlmQuiescence();
+		}
+	});
+
+	it("pi-se6nm.12: reports a finished spawn as running during non-streaming work", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		child.setResponses([fauxAssistantMessage("child done")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+		const settled = [expect.objectContaining({ childId, status: "settled" })];
+		expect(parent.read()).toEqual(settled);
+
+		const finish = createDeferred<{ exitCode: number }>();
+		const bash = child.session.executeBash("true", undefined, {
+			operations: { exec: () => finish.promise },
+			transient: true,
+		});
+		try {
+			expect(child.session.isStreaming).toBe(false);
+			expect(parent.read()).toEqual([expect.objectContaining({ childId, status: "running" })]);
+		} finally {
+			finish.resolve({ exitCode: 0 });
+			await bash;
+		}
+		expect(parent.read()).toEqual(settled);
+	});
+
+	it("pi-se6nm.12: reports a finished spawn as settled during and after child disposal", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		child.setResponses([fauxAssistantMessage("child done")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+
+		const settled = [expect.objectContaining({ childId, status: "settled" })];
+		const dispose = child.session.dispose.bind(child.session);
+		let whileDisposing: readonly ChildStatus[] | undefined;
+		vi.spyOn(child.session, "dispose").mockImplementationOnce(() => {
+			whileDisposing = parent.read();
+			dispose();
+		});
+		await child.session.disposeAsync();
+		expect(whileDisposing).toEqual(settled);
+		expect(parent.read()).toEqual(settled);
+	});
+
+	it("pi-se6nm.12: restoring an owner action does not end the reporting window", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		const source = await createHarness();
+		onTestFinished(() => source.cleanup());
+		child.setResponses([fauxAssistantMessage("child done")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+		const message = parentTask(parent.endpoint, child.session);
+		await source.session.queueAgentMessagePrompt(message.content, "followUp", message);
+		const snapshot = source.session.getSessionActionRecoverySnapshot();
+		expect(parent.read()).toEqual([expect.objectContaining({ childId, reported: false })]);
+		await expect(child.session.restoreSessionActions(snapshot)).resolves.toBe(1);
+		expect(child.session.hasQueuedAgentMessage(message.details.id)).toBe(true);
+		expect(parent.read()).toEqual([expect.objectContaining({ childId, reported: false })]);
+	});
+
+	it.each([
+		["delivered", true],
+		["queued", true],
+		["unknown-owner", "unknown"],
+		["later-task", "unknown"],
+		["self-started", true],
+		["self-started-wrong-owner", "unknown"],
+		["self-started-stored", "unknown"],
+		["wrong-owner-session-id", "unknown"],
+		["throws", "unknown"],
+		["name-targeted-stored", "unknown"],
+		["sibling", false],
+		["child", false],
+	] as const)(
+		"pi-se6nm.12: credits reports from any child turn with a receipt from the exact owner (%s)",
+		async (scenario, reported) => {
+			const toolEntered = createDeferred<void>();
+			const allowSend = createDeferred<void>();
+			const sending = createDeferred<void>();
+			const release = createDeferred<void>();
+			let sentCount = 0;
+			let target: AgentSessionMessageEndpoint;
+			const otherRole = scenario === "sibling" || scenario === "child" ? scenario : undefined;
+			const otherEndpoint = { activeSessionId: "other-active", sessionId: "other-session" };
+			const child = await createHarness({
+				rlmDepth: 1,
+				tools: [
+					{
+						name: "report",
+						label: "Report",
+						description: "Sends one report",
+						parameters: Type.Object({}),
+						execute: async () => {
+							const bridge = child.session as unknown as { _createKernelHostHandlers(): HostRequestHandlers };
+							const send = bridge._createKernelHostHandlers()["agent_message.send"]!;
+							toolEntered.resolve();
+							if (scenario === "later-task") await allowSend.promise;
+							const payload =
+								scenario === "name-targeted-stored"
+									? { receiver_name: target.sessionId, message: "reported" }
+									: otherRole
+										? {
+												receiver_role: otherRole,
+												receiver_name: otherEndpoint.sessionId,
+												message: "reported",
+											}
+										: { receiver_role: "parent", message: "reported" };
+							if (scenario === "throws") await expect(send(payload)).rejects.toThrow("reply path timed out");
+							else await send(payload);
+							return { content: [], details: {}, terminate: true };
+						},
+					},
+				],
+				resourceLoader: createTestResourceLoader({
+					skills: [
+						{
+							name: "agent-message",
+							description: "Fixture",
+							filePath: "fixture/SKILL.md",
+							baseDir: "fixture",
+							kind: "markdown",
+							sourceInfo: { path: "fixture/SKILL.md", source: "local", scope: "project", origin: "top-level" },
+							disableModelInvocation: false,
+						},
+					],
+				}),
+				agentMessageController: {
+					listAgents: () => ({ agents: [] }),
+					family: () =>
+						otherRole
+							? [
+									{
+										relationship: otherRole,
+										entry: {
+											id: otherEndpoint.sessionId,
+											depth: otherRole === "child" ? 2 : 1,
+											status: "idle",
+										},
+									},
+								]
+							: [{ relationship: "parent", entry: { id: target.sessionId, depth: 0, status: "idle" } }],
+					sendAgentMessage: async ({ message, target: recipient }) => {
+						sentCount++;
+						sending.resolve();
+						await release.promise;
+						if (scenario === "throws") throw new Error("reply path timed out");
+						const status: AgentSessionMessageDeliveryStatus =
+							scenario === "self-started-stored" || scenario === "name-targeted-stored"
+								? "stored"
+								: scenario === "queued"
+									? "queued"
+									: "delivered";
+						return createAgentSessionMessageReceipt(
+							{
+								id: "outgoing",
+								source: AGENT_MESSAGE_SOURCE,
+								message,
+								target:
+									scenario === "self-started-wrong-owner"
+										? { ...target, activeSessionId: "wrong-active" }
+										: scenario === "wrong-owner-session-id"
+											? { ...target, sessionId: "wrong-session" }
+											: recipient === otherEndpoint.sessionId
+												? otherEndpoint
+												: target,
+							},
+							status,
+						);
+					},
+				},
+			});
+			onTestFinished(() => child.cleanup());
+			const parent = await owner(() => child.session, undefined, scenario !== "unknown-owner");
+			target = parent.endpoint;
+			const reply = fauxAssistantMessage([fauxToolCall("report", {})], { stopReason: "toolUse" });
+			child.session.setActiveToolsByName(["report"]);
+			const selfStarted = scenario.startsWith("self-started");
+			const noReport = fauxAssistantMessage("no report yet");
+			child.setResponses(selfStarted ? [noReport, reply] : scenario === "later-task" ? [reply, reply] : [reply]);
+			let localTurn: Promise<void> | undefined;
+			try {
+				const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+				if (selfStarted) {
+					await parent.session.waitForRlmQuiescence();
+					localTurn = child.session.prompt("local turn", { source: "extension" });
+					await Promise.race([sending.promise, localTurn]);
+				} else await toolEntered.promise;
+				if (scenario === "later-task") {
+					const next = parentTask(target, child.session);
+					await expect(
+						child.session.acceptAgentMessagePrompt(next.content, {
+							customMessage: next,
+							admissionCommitted: () => {
+								throw new Error("rejected before enqueue");
+							},
+							queueIfBusy: true,
+							streamingBehavior: "steer",
+						}),
+					).rejects.toThrow("rejected before enqueue");
+					expect(parent.read()).toEqual([expect.objectContaining({ reported: false })]);
+					const other = parentTask(
+						{ sessionId: "different-owner", activeSessionId: "different-active" },
+						child.session,
+						"other-input",
+					);
+					const preflight = vi.fn();
+					const queueOptions = {
+						queueIfBusy: true,
+						streamingBehavior: "followUp" as const,
+						followUpQueueKey: "equivalent",
+					};
+					await child.session.acceptAgentMessagePrompt(other.content, { ...queueOptions, customMessage: other });
+					await child.session.acceptAgentMessagePrompt(next.content, {
+						...queueOptions,
+						customMessage: next,
+						preflightResult: preflight,
+					});
+					expect(preflight).toHaveBeenCalledWith(false, false);
+					expect(parent.read()).toEqual([expect.objectContaining({ reported: false })]);
+					child.session.clearQueuedAgentMessages();
+					allowSend.resolve();
+					await sending.promise;
+					await child.session.acceptAgentMessagePrompt(next.content, {
+						customMessage: next,
+						queueIfBusy: true,
+						streamingBehavior: "steer",
+					});
+					expect(child.session.hasQueuedAgentMessage(next.details.id)).toBe(true);
+				}
+				await sending.promise;
+				expect(sentCount).toBe(1);
+				expect(parent.read()).toEqual([
+					expect.objectContaining({ runId: childId, reported: otherRole ? false : "unknown" }),
+				]);
+				release.resolve();
+				await parent.session.waitForRlmQuiescence();
+				await child.session.waitForSessionInputIdle();
+				expect(sentCount).toBe(scenario === "later-task" ? 2 : 1);
+				expect(parent.read()).toEqual([expect.objectContaining({ childId, runId: childId, reported })]);
+			} finally {
+				allowSend.resolve();
+				release.resolve();
+				await localTurn;
+			}
+		},
+	);
 });

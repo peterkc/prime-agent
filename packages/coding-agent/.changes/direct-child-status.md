@@ -1,0 +1,1 @@
+- Added `ctx.getChildStatus()` so extensions can read status and activity for the current session’s direct children.
