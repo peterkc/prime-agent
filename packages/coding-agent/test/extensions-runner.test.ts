@@ -1462,6 +1462,8 @@ describe("direct child status", () => {
 		["wrong-owner-session-id", "unknown"],
 		["throws", "unknown"],
 		["name-targeted-stored", "unknown"],
+		["sibling", false],
+		["child", false],
 	] as const)(
 		"pi-se6nm.12: credits reports from any child turn with a receipt from the exact owner (%s)",
 		async (scenario, reported) => {
@@ -1471,6 +1473,8 @@ describe("direct child status", () => {
 			const release = createDeferred<void>();
 			let sentCount = 0;
 			let target: AgentSessionMessageEndpoint;
+			const otherRole = scenario === "sibling" || scenario === "child" ? scenario : undefined;
+			const otherEndpoint = { activeSessionId: "other-active", sessionId: "other-session" };
 			const child = await createHarness({
 				rlmDepth: 1,
 				tools: [
@@ -1487,7 +1491,13 @@ describe("direct child status", () => {
 							const payload =
 								scenario === "name-targeted-stored"
 									? { receiver_name: target.sessionId, message: "reported" }
-									: { receiver_role: "parent", message: "reported" };
+									: otherRole
+										? {
+												receiver_role: otherRole,
+												receiver_name: otherEndpoint.sessionId,
+												message: "reported",
+											}
+										: { receiver_role: "parent", message: "reported" };
 							if (scenario === "throws") await expect(send(payload)).rejects.toThrow("reply path timed out");
 							else await send(payload);
 							return { content: [], details: {}, terminate: true };
@@ -1509,8 +1519,20 @@ describe("direct child status", () => {
 				}),
 				agentMessageController: {
 					listAgents: () => ({ agents: [] }),
-					family: () => [{ relationship: "parent", entry: { id: target.sessionId, depth: 0, status: "idle" } }],
-					sendAgentMessage: async ({ message }) => {
+					family: () =>
+						otherRole
+							? [
+									{
+										relationship: otherRole,
+										entry: {
+											id: otherEndpoint.sessionId,
+											depth: otherRole === "child" ? 2 : 1,
+											status: "idle",
+										},
+									},
+								]
+							: [{ relationship: "parent", entry: { id: target.sessionId, depth: 0, status: "idle" } }],
+					sendAgentMessage: async ({ message, target: recipient }) => {
 						sentCount++;
 						sending.resolve();
 						await release.promise;
@@ -1531,7 +1553,9 @@ describe("direct child status", () => {
 										? { ...target, activeSessionId: "wrong-active" }
 										: scenario === "wrong-owner-session-id"
 											? { ...target, sessionId: "wrong-session" }
-											: target,
+											: recipient === otherEndpoint.sessionId
+												? otherEndpoint
+												: target,
 							},
 							status,
 						);
@@ -1598,7 +1622,9 @@ describe("direct child status", () => {
 				}
 				await sending.promise;
 				expect(sentCount).toBe(1);
-				expect(parent.read()).toEqual([expect.objectContaining({ runId: childId, reported: "unknown" })]);
+				expect(parent.read()).toEqual([
+					expect.objectContaining({ runId: childId, reported: otherRole ? false : "unknown" }),
+				]);
 				release.resolve();
 				await parent.session.waitForRlmQuiescence();
 				await child.session.waitForSessionInputIdle();
