@@ -1181,7 +1181,7 @@ if (usage && usage.tokens > 100_000) {
 Returns a read-only snapshot of the current session’s direct children with known original spawns. It is available in extension handlers and registered tools, including in print and RPC modes. It does not start work, control children or emit events.
 
 - `childId` identifies the child. `runId` identifies its original spawn, so it equals `childId` and does not change on follow-up tasks.
-- `status` is `running`, `idle`, `error`, `settled` or `unknown`. A settled spawn does not establish that a later task is idle or complete.
+- `status` is `running`, `idle`, `error`, `settled` or `unknown`. `idle` means the child session has no active turn or queued work; its original spawn may still be waiting on its own children.
 - `reported` is `true` when a native receipt proves that the owning parent received the message or queued it in its session. A child can report from any of its turns before it accepts another task from that parent. Broker storage alone does not count. `false` means there is evidence that no such report occurred. The report is `unknown` if the evidence is missing or after the child accepts a later task from the parent.
 - `lastActivityAt`, when present, is the Unix time in milliseconds of the child’s last tracked activity, including stream updates on later tasks.
 

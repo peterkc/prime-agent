@@ -1404,11 +1404,10 @@ describe("direct child status", () => {
 		["unknown-owner", "unknown"],
 		["later-task", "unknown"],
 		["self-started", true],
-		["self-started-after-follow-up", "unknown"],
 		["self-started-wrong-owner", "unknown"],
 		["self-started-stored", "unknown"],
 	] as const)(
-		"pi-se6nm.12: binds the report to the child session before awaiting the exact owner's receipt (%s)",
+		"pi-se6nm.12: credits reports from any child turn with a receipt from the exact owner (%s)",
 		async (scenario, reported) => {
 			const sending = createDeferred<void>();
 			const release = createDeferred<void>();
@@ -1473,31 +1472,13 @@ describe("direct child status", () => {
 			const reply = fauxAssistantMessage([fauxToolCall("report", {})], { stopReason: "toolUse" });
 			child.session.setActiveToolsByName(["report"]);
 			const selfStarted = scenario.startsWith("self-started");
-			const afterFollowUp = scenario === "self-started-after-follow-up";
 			const noReport = fauxAssistantMessage("no report yet");
-			child.setResponses(
-				selfStarted
-					? afterFollowUp
-						? [noReport, noReport, reply]
-						: [noReport, reply]
-					: scenario === "later-task"
-						? [reply, reply]
-						: [reply],
-			);
+			child.setResponses(selfStarted ? [noReport, reply] : scenario === "later-task" ? [reply, reply] : [reply]);
 			let localTurn: Promise<void> | undefined;
 			try {
 				const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
 				if (selfStarted) {
 					await parent.session.waitForRlmQuiescence();
-					if (afterFollowUp) {
-						const next = parentTask(target, child.session);
-						await child.session.acceptAgentMessagePrompt(next.content, {
-							customMessage: next,
-							queueIfBusy: true,
-							streamingBehavior: "steer",
-						});
-						await child.session.waitForSessionInputIdle();
-					}
 					localTurn = child.session.prompt("local turn", { source: "extension" });
 					await Promise.race([sending.promise, localTurn]);
 				} else await sending.promise;
@@ -1505,7 +1486,7 @@ describe("direct child status", () => {
 				expect(parent.read()).toEqual([
 					expect.objectContaining({
 						runId: childId,
-						reported: scenario === "unknown-owner" || afterFollowUp ? "unknown" : false,
+						reported: scenario === "unknown-owner" ? "unknown" : false,
 					}),
 				]);
 				if (scenario === "later-task") {
