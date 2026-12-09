@@ -999,7 +999,10 @@ describe("self-update daemon restart", () => {
 			expect(releaseAdmissionIndex).toBeGreaterThan(startupFenceIndex);
 			expect(ensureIndex).toBeGreaterThan(releaseAdmissionIndex);
 			expect(ensureIndex).toBeGreaterThan(shutdownIndex);
-			expect(ensureInteractiveDaemonRunning).toHaveBeenLastCalledWith(mockState.socketPath, tempDir);
+			expect(ensureInteractiveDaemonRunning).toHaveBeenLastCalledWith(mockState.socketPath, {
+				spawnCwd: tempDir,
+				exitWhenIdle: false,
+			});
 			expect(process.env.PRIME_AGENT_SESSION_DIR).toBe(sessionDir);
 			expect(statSync(join(agentDir, "update-restarts", "test-status.json")).mode & 0o777).toBe(0o600);
 		} finally {

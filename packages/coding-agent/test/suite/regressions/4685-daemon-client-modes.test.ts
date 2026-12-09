@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -278,6 +278,51 @@ describe("ENG-4685 daemon-backed client modes", () => {
 		}
 		expect(existsSync(socketPath)).toBe(true);
 	}, 90_000);
+
+	it("pi-5bkna: removes an auto-started custom RPC socket after it becomes idle", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-idle-"));
+		tempRoots.add(root);
+		const agentDir = join(root, "agent");
+		const socketPath = join(root, "daemon.sock");
+		daemonSockets.add(socketPath);
+		const result = await runCli(
+			[
+				"--mode",
+				"rpc",
+				"--offline",
+				"--daemon-socket",
+				socketPath,
+				"--model",
+				"faux/faux",
+				"--extension",
+				fauxExtensionPath,
+				"--no-tools",
+				"--no-skills",
+			],
+			{
+				agentDir,
+				stdin: '{"id":"state","type":"get_state"}\n',
+				environment: { PRIME_AGENT_INTERNAL_DAEMON_IDLE_EXIT_MS: "1000" },
+			},
+		);
+		expect(result).toMatchObject({ code: 0, signal: null });
+		expect(result.stdout).toContain('"command":"get_state","success":true');
+		const signal = AbortSignal.timeout(8_000);
+		let resolveSocketGone!: () => void;
+		const socketGone = new Promise<void>((resolve) => {
+			resolveSocketGone = resolve;
+		});
+		signal.addEventListener("abort", resolveSocketGone, { once: true });
+		const watcher = watch(root, { signal }, () => {
+			if (!existsSync(socketPath)) resolveSocketGone();
+		});
+		try {
+			if (existsSync(socketPath)) await socketGone;
+			expect(existsSync(socketPath)).toBe(false);
+		} finally {
+			watcher.close();
+		}
+	});
 
 	it("keeps the rollback frontend fully off the daemon path", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-agent-4685-rollback-"));

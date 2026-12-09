@@ -34,6 +34,7 @@ import {
 	SessionSelectorError,
 	SessionSelectorNotFoundError,
 } from "./cli/session-resolver.js";
+import { DAEMON_EXIT_WHEN_IDLE_ENV } from "./cli/subprocess-launch.js";
 import { APP_NAME, expandTildePath, getAgentDir, getSessionDirEnvOverride, VERSION } from "./config.js";
 import {
 	type AgentExecutionMode,
@@ -1391,9 +1392,12 @@ export async function main(args: string[], options?: MainOptions) {
 				},
 			});
 		} else {
+			const exitWhenIdle = process.env[DAEMON_EXIT_WHEN_IDLE_ENV] === "1";
+			delete process.env[DAEMON_EXIT_WHEN_IDLE_ENV];
 			await runDaemonSupervisorMode({
 				socketPath: parsed.daemonSocket,
 				defaultSessionConfig: daemonDefaultSessionConfig,
+				exitWhenIdle,
 			});
 		}
 		return;

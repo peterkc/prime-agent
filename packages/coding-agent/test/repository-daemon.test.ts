@@ -106,7 +106,9 @@ it.each([
 				const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
 					throw new Error("captured spawn");
 				});
-				await expect(ensureInteractiveDaemonRunning(route!.socketPath, folder)).rejects.toThrow("captured spawn");
+				await expect(ensureInteractiveDaemonRunning(route!.socketPath, { spawnCwd: folder })).rejects.toThrow(
+					"captured spawn",
+				);
 				expect(spawn.mock.calls[0]?.[2]?.cwd).toBe(root);
 			}
 		}

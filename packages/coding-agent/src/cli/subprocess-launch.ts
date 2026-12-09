@@ -3,6 +3,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isBunBinary } from "../config.js";
 import { getNativeInstallation } from "../utils/native-installation.js";
 
+export const DAEMON_EXIT_WHEN_IDLE_ENV = "PRIME_AGENT_INTERNAL_DAEMON_EXIT_WHEN_IDLE";
+
 export interface CliSubprocessLaunchSpec {
 	command: string;
 	args: string[];
@@ -19,6 +21,7 @@ export function createCliSubprocessEnv(
 	execArgs: readonly string[] = process.execArgv,
 ): NodeJS.ProcessEnv {
 	const environment = { ...source };
+	delete environment[DAEMON_EXIT_WHEN_IDLE_ENV];
 	if (environment.TSX_TSCONFIG_PATH !== undefined || !entrypoint || !execArgs.some((arg) => arg.includes("tsx"))) {
 		return environment;
 	}

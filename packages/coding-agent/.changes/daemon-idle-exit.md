@@ -1,0 +1,1 @@
+- Fixed client-started daemons on custom sockets staying alive indefinitely after all activity stops.
