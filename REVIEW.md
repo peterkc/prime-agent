@@ -18,7 +18,9 @@ observable effect, and a focused fix. Name any files you skipped and why.
   only if it prevents the change from meeting a requirement or passing a
   required check.
 
-Use Claude's **Important** for material blocking defects, not optional advice.
+Claude Code Review markers: mark every Blocking finding **Important**, mark
+Advisory findings **Nit** at most, and mark Pre-existing findings
+**Pre-existing**. State the impact level in the finding text.
 
 ## What to flag
 
@@ -30,9 +32,10 @@ Use Claude's **Important** for material blocking defects, not optional advice.
   of the base's Testing Policy, including a test that depends on live providers
   or passes only after a retry. Check the changed tests, not just the CI result.
 - On `main`, daemon wire changes that break the compatibility rules in the
-  development guidance. On `next`, use the changed package's rules at the base.
+  development guidance.
 - Missing or incorrect `.changes` fragments when the base's changelog rules
-  require them. Flag direct edits to released changelogs outside release work.
+  require them. Flag any direct edit to `packages/*/CHANGELOG.md` outside
+  release work.
 - Missing or failing check evidence for the reviewed head. Use the base's
   `npm run check`, test-policy checker, fork PR checker, and Fork CI as applicable.
   The check command can write files. Do not run it in a shared checkout.
@@ -52,7 +55,6 @@ Use Claude's **Important** for material blocking defects, not optional advice.
 
 - [Development guidance](AGENTS.md): read Commands, Testing Policy, changelog
   rules, and the sections for the code you are reviewing at the PR base.
-- [Contributing](CONTRIBUTING.md): contribution and validation guidance.
 - [Package scripts](package.json), [test-policy checker](scripts/check-test-policy.mjs),
   [fork PR checker](scripts/fork-pr-check.mjs), and [Fork CI](.github/workflows/fork-ci.yml).
   Read the base's workflow. Do not infer fork checks from upstream workflow files.
