@@ -25,6 +25,30 @@ describe("SettingsManager", () => {
 	const readSettings = (path: string): Record<string, unknown> =>
 		JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
 
+	describe("pi-6b7ht: HTTP idle timeout settings", () => {
+		it("defaults to five minutes", () => {
+			expect(SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toBe(300_000);
+		});
+
+		it.each([
+			[1234, 1234],
+			[0, 0],
+			["  DISABLED  ", 0],
+			["200.9", 200],
+		])("reads and normalizes the project override %j", (setting, expected) => {
+			writeSettings(globalPath, { httpIdleTimeoutMs: 60_000 });
+			writeSettings(projectPath, { httpIdleTimeoutMs: setting });
+			expect(SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toBe(expected);
+		});
+
+		it.each([-1, "", "Infinity", "bogus", false, null, []])("rejects invalid global value %j", (setting) => {
+			writeSettings(globalPath, { httpIdleTimeoutMs: setting });
+			expect(() => SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toThrow(
+				"Invalid httpIdleTimeoutMs setting",
+			);
+		});
+	});
+
 	it.each(["false", "true", 1])("session-model save-model policy accepts only boolean true: %s", (value) => {
 		writeSettings(globalPath, { saveModelChangesAsDefault: value });
 		expect(SettingsManager.create(projectDir, agentDir).getSaveModelChangesAsDefault()).toBe(false);

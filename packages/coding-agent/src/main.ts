@@ -1133,6 +1133,7 @@ async function findAttachedDaemonSessionSummary(
 
 export interface MainOptions {
 	extensionFactories?: ExtensionFactory[];
+	configureHttpDispatcher?: (timeoutMs: number) => void;
 }
 
 export async function main(args: string[], options?: MainOptions) {
@@ -1359,6 +1360,7 @@ export async function main(args: string[], options?: MainOptions) {
 		sessionManager.getCwd() === cwd
 			? startupSettingsManager
 			: SettingsManager.create(sessionManager.getCwd(), agentDir);
+	options?.configureHttpDispatcher?.(telemetrySettingsManager.getHttpIdleTimeoutMs());
 	const telemetryDisabled = isTelemetryEnabled(telemetrySettingsManager) ? undefined : true;
 	const defaultSessionConfig = runtimeConfigFromArgs(
 		parsed,

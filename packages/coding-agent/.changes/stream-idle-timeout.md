@@ -1,0 +1,1 @@
+- Fixed stalled HTTP model streams hanging indefinitely. Header and body idle waits default to five minutes and can be changed with `httpIdleTimeoutMs`.
