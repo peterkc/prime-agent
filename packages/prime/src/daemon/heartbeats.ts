@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SessionInput } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
-import { type DaemonInput, HEARTBEAT_PROMPT_CUSTOM_TYPE } from "./input.ts";
+import { type DaemonInput, HEARTBEAT_PROMPT_CUSTOM_TYPE, type HeartbeatActivity } from "./input.ts";
 import type { SessionLease } from "./lease.ts";
 import { writeAtomic } from "./storage.ts";
 
@@ -77,11 +77,20 @@ class Store {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { jobs: [], dispatches: [] };
 			throw error;
 		}
-		const state: unknown = JSON.parse(raw);
-		if (!Check(stateSchema, state) || state.jobs.some((job) => job.sessionId !== this.owner.sessionId)) {
-			throw new Error("Invalid scheduled-jobs.json for this session");
+		try {
+			const state: unknown = JSON.parse(raw);
+			if (!Check(stateSchema, state) || state.jobs.some((job) => job.sessionId !== this.owner.sessionId)) {
+				throw new Error("Invalid scheduled-jobs.json for this session");
+			}
+			return state;
+		} catch (error) {
+			this.lease.assertHeld();
+			const rejected = `${this.path}.rejected`;
+			const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
+			renameSync(this.path, destination);
+			console.error(`Scheduled jobs file moved to ${destination}: ${String(error)}`);
+			return { jobs: [], dispatches: [] };
 		}
-		return state;
 	}
 
 	write(state: State) {
@@ -189,15 +198,23 @@ export class SessionHeartbeats {
 	readonly handlers: HostRequestHandlers;
 	private readonly store: Store;
 	private readonly input: DaemonInput;
+	private readonly activity: HeartbeatActivity;
 	private readonly now: () => number;
 	private timer?: ReturnType<typeof setTimeout>;
 	private lane = Promise.resolve();
 	private readonly unrecorded = new Map<Dispatch, Parameters<Store["record"]>[1]>();
 	private stopped = true;
 
-	constructor(lease: SessionLease, owner: Owner, input: DaemonInput, now = () => Date.now()) {
+	constructor(
+		lease: SessionLease,
+		owner: Owner,
+		input: DaemonInput,
+		activity: HeartbeatActivity,
+		now = () => Date.now(),
+	) {
 		this.store = new Store(lease, owner);
 		this.input = input;
+		this.activity = activity;
 		this.now = now;
 		this.handlers = {
 			"rlm_heartbeat.list": async (payload) => ({
@@ -322,10 +339,14 @@ export class SessionHeartbeats {
 	private async dispatch(dispatch: Dispatch) {
 		let result: Parameters<Store["record"]>[1];
 		try {
-			const submitted = await this.input.admitHeartbeat(`heartbeat:${dispatch.jobId}`, () => {
-				const job = this.stopped ? undefined : this.store.claimedJob(dispatch);
-				return job ? heartbeatInput(job) : undefined;
-			});
+			const submitted = await this.input.admitHeartbeat(
+				`heartbeat:${dispatch.jobId}`,
+				() => {
+					const job = this.stopped ? undefined : this.store.claimedJob(dispatch);
+					return job ? heartbeatInput(job) : undefined;
+				},
+				this.activity,
+			);
 			result = submitted ? { kind: "ran" } : { kind: "skipped" };
 		} catch (error) {
 			result = { kind: "ran", error: error instanceof Error ? error.message : String(error) };

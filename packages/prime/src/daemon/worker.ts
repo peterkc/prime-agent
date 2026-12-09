@@ -328,6 +328,7 @@ export async function openHostedSession({
 				runtimeKind: parent ? "subagent" : "top-level",
 			},
 			inputController,
+			session,
 		);
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);

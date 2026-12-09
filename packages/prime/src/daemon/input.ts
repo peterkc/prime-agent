@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync } from "node:fs";
 import type {
+	AgentSession,
 	InputTicket,
 	SessionInput,
 	SessionInputController,
@@ -14,6 +15,10 @@ import { DaemonError } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
 export const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
+export type HeartbeatActivity = Pick<
+	AgentSession,
+	"isCompacting" | "isRetrying" | "isBashRunning" | "hasPendingBashMessages" | "pendingMessageCount" | "isStreaming"
+>;
 
 const sessionDisposed = new Error("Session disposed");
 
@@ -76,6 +81,7 @@ function action(input: SessionInput, id: string) {
 		held: { kind: "local" as const, id, input },
 		input,
 		written: false,
+		started: false,
 		accepted: deferred<Disposition>(),
 		delivered: deferred<void>(),
 		completed: deferred<void>(),
@@ -126,18 +132,36 @@ export class DaemonInput implements SessionInputController {
 	async admitHeartbeat(
 		key: `heartbeat:${string}`,
 		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
+		activity: HeartbeatActivity,
 	): Promise<boolean> {
 		if (this.suspended) return false;
-		for (const a of this.actions.values()) if (a.held.id === key && !a.written) return false;
+		let pendingTurn = false;
+		for (const a of this.actions.values()) {
+			if (a.held.id === key && !a.written) return false;
+			// A held nextTurn note needs a trigger; it does not block one.
+			if (a.held.id !== key && !a.started && !a.written && a.input.behavior !== "nextTurn") pendingTurn = true;
+		}
 		const input = prepare();
 		if (!input) return false;
+		const busyBesidesStreaming =
+			activity.isCompacting ||
+			activity.isRetrying ||
+			activity.isBashRunning ||
+			activity.hasPendingBashMessages ||
+			activity.pendingMessageCount > 0 ||
+			(!activity.isStreaming && (this.port.busy() || this.running !== undefined));
+		if (busyBesidesStreaming || pendingTurn || (activity.isStreaming && input.behavior === "followUp")) return false;
 		await this.admitLocal(input, key).accepted;
 		return true;
 	}
 	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
 	retractHeartbeats(key?: `heartbeat:${string}`) {
 		for (const a of this.actions.values()) {
-			if (a.written || (key !== undefined && this.injected.includes(a)) || !a.held.id.startsWith("heartbeat:"))
+			if (
+				a.written ||
+				(key !== undefined && (a.started || this.injected.includes(a))) ||
+				!a.held.id.startsWith("heartbeat:")
+			)
 				continue;
 			if (key === undefined || a.held.id === key)
 				this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
@@ -163,7 +187,12 @@ export class DaemonInput implements SessionInputController {
 		return { accepted: a.accepted.promise, delivered: a.delivered.promise, completed: a.completed.promise };
 	}
 	started(inputs: readonly SessionInput[]) {
-		for (const input of inputs) this.actions.get(input)?.accepted.resolve("started");
+		for (const input of inputs) {
+			const a = this.actions.get(input);
+			if (!a) continue;
+			a.started = true;
+			a.accepted.resolve("started");
+		}
 	}
 	delivered(input: SessionInput) {
 		const a = this.actions.get(input);

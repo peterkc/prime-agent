@@ -2,6 +2,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { once } from "node:events";
 import {
 	closeSync,
+	globSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -15,10 +16,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { ENV_AGENT_DIR, ENV_PREFIX, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
+	type SessionInput,
+	type SessionInputPort,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionHeartbeats, scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
-import { DaemonInput } from "../../src/daemon/input.ts";
+import { DaemonInput, type HeartbeatActivity } from "../../src/daemon/input.ts";
 import { openHostedSession } from "../../src/daemon/worker.ts";
 
 const start = Date.parse("2026-01-01T12:34:00Z");
@@ -59,7 +67,36 @@ afterEach(async ({ task }) => {
 	}
 });
 
-async function open(name = "root", create = true) {
+const idleActivity: HeartbeatActivity = {
+	isCompacting: false,
+	isRetrying: false,
+	isBashRunning: false,
+	hasPendingBashMessages: false,
+	pendingMessageCount: 0,
+	isStreaming: false,
+};
+
+class InputProbe extends DaemonInput {
+	preflightBusy = false;
+	beforeRun?: (inputs: readonly SessionInput[]) => Promise<void>;
+	onStarted?: (inputs: readonly SessionInput[]) => void;
+	override bind(port: SessionInputPort) {
+		super.bind({
+			...port,
+			busy: () => this.preflightBusy || port.busy(),
+			run: async (inputs, valid) => {
+				await this.beforeRun?.(inputs);
+				return port.run(inputs, valid);
+			},
+		});
+	}
+	override started(inputs: readonly SessionInput[]) {
+		super.started(inputs);
+		this.onStarted?.(inputs);
+	}
+}
+
+async function open(name = "root", create = true, inputController?: DaemonInput) {
 	const path = join(dir, `${name}.jsonl`);
 	const faux = fauxProvider({ provider: "faux-heartbeat", models: [{ id: "echo" }] });
 	const modelRuntime = await ModelRuntime.create({
@@ -73,6 +110,7 @@ async function open(name = "root", create = true) {
 		modelRuntime,
 		create: create ? { depth: 0 } : undefined,
 		selection: { model: faux.getModel() },
+		inputController,
 	});
 	cleanup.push(() => host.close("restart"));
 	return {
@@ -92,6 +130,23 @@ function prompts(path: string) {
 function disk(path: string) {
 	return JSON.parse(readFileSync(scheduledJobsPath(path), "utf8"));
 }
+function userEntries(path: string) {
+	return SessionManager.open(path)
+		.buildSessionContext()
+		.messages.filter((message) => message.role === "user")
+		.map((message) =>
+			typeof message.content === "string"
+				? message.content
+				: message.content.map((block) => (block.type === "text" ? block.text : "")).join(""),
+		);
+}
+
+async function resume(host: Fixture) {
+	host.faux.setResponses([fauxAssistantMessage("held input ran"), fauxAssistantMessage("resume ran")]);
+	await host.session.prompt("resume");
+	await host.inputController.waitForIdle();
+}
+
 async function createJob(host: Fixture, delivery_mode: "steer" | "follow_up" = "steer") {
 	const reply = await host.request("create", { instruction: "check progress", interval: "10s", delivery_mode });
 	return (reply.heartbeat as { id: string }).id;
@@ -205,11 +260,13 @@ describe("retraction", () => {
 			await host.heartbeats.runDue();
 			host.inputController.admit({ type: "user", text: "ordinary input", behavior: "followUp" });
 			expect(host.inputController.queuedCount).toBe(2);
+			let recipient = host;
 			if (change === "close") {
 				await host.close("restart");
 				expect(JSON.parse(readFileSync(`${host.path}.held-inputs.json`, "utf8"))).toMatchObject([
 					{ input: { text: "ordinary input" } },
 				]);
+				recipient = await open("root", false);
 			} else if (change === "delete") {
 				await host.request("delete", { id });
 			} else {
@@ -218,15 +275,159 @@ describe("retraction", () => {
 					change === "pause" ? { id, status: "pause" } : { id, instruction: "stale prompt replaced" },
 				);
 			}
-			if (change !== "close") {
-				expect(host.inputController.queuedCount).toBe(1);
-				host.faux.setResponses([fauxAssistantMessage("ordinary input ran"), fauxAssistantMessage("resume ran")]);
-				await host.session.prompt("resume");
-				await host.inputController.waitForIdle();
-			}
+			expect(recipient.inputController.queuedCount).toBe(1);
+			await resume(recipient);
+			expect(userEntries(host.path)).toEqual(["ordinary input", "resume"]);
 			expect(prompts(host.path)).toEqual([]);
 		},
 	);
+});
+
+it.each([
+	{ name: "truncated JSON", content: "{", existing: false },
+	{ name: "schema-invalid JSON", content: '{"jobs": {}}', existing: true },
+])("reopens and preserves a rejected store with $name", async ({ content, existing }) => {
+	const first = await open();
+	await createJob(first);
+	const path = scheduledJobsPath(first.path);
+	await first.close("restart");
+	const rejected = `${path}.rejected`;
+	if (existing) writeFileSync(rejected, "earlier reject", { mode: 0o600 });
+	writeFileSync(path, content);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const reopened = open("root", false);
+	await expect(reopened).resolves.toMatchObject({ path: first.path });
+	const host = await reopened;
+	expect(await host.request("list")).toEqual({ heartbeats: [] });
+	const rejectedPaths = globSync(`${rejected}*`).sort();
+	expect(rejectedPaths.map((file) => readFileSync(file, "utf8"))).toEqual(
+		existing ? ["earlier reject", content] : [content],
+	);
+	expect(log).toHaveBeenCalledWith(expect.stringContaining(`Scheduled jobs file moved to ${rejectedPaths.at(-1)}:`));
+});
+
+describe("busy deferral", () => {
+	it.each([
+		["compacting", { isCompacting: true }],
+		["retrying", { isRetrying: true }],
+		["bash running", { isBashRunning: true }],
+		["bash output pending", { hasPendingBashMessages: true }],
+		["pi input pending", { pendingMessageCount: 1 }],
+		["port preflight", {}],
+		["host input pending", {}],
+		["follow-up during streaming", { isStreaming: true }],
+	] as const)("skips a heartbeat while %s", async (reason, activity) => {
+		const input = new InputProbe();
+		const host = await open("root", true, input);
+		const id = await createJob(host, reason === "follow-up during streaming" ? "follow_up" : "steer");
+		input.suspend("user-stop");
+		const restore = Object.entries(activity).map(([key, value]) =>
+			vi.spyOn(host.session, key as keyof HeartbeatActivity, "get").mockReturnValue(value),
+		);
+		cleanup.push(() => {
+			for (const spy of restore) spy.mockRestore();
+		});
+		input.preflightBusy = reason === "port preflight";
+		if (reason === "host input pending") input.admit({ type: "user", text: "pending", behavior: "followUp" });
+		now = start + 10_000;
+		await host.heartbeats.runDue();
+		expect(input.queuedCount).toBe(reason === "host input pending" ? 1 : 0);
+		expect(disk(host.path)).toMatchObject({
+			dispatches: [],
+			jobs: [{ id, runCount: 0, lastSkippedAt: "2026-01-01T12:34:10.000Z", nextRunAt: "2026-01-01T12:34:20.000Z" }],
+		});
+	});
+});
+
+it("does not queue a second due heartbeat while its first prompt is held", async () => {
+	const host = await open();
+	const id = await createJob(host);
+	host.inputController.suspend("user-stop");
+	now = start + 10_000;
+	await host.heartbeats.runDue();
+	expect(host.inputController.queuedCount).toBe(1);
+	now = start + 20_000;
+	await host.heartbeats.runDue();
+	expect(host.inputController.queuedCount).toBe(1);
+	expect(disk(host.path)).toMatchObject({
+		dispatches: [],
+		jobs: [{ id, runCount: 1, lastSkippedAt: "2026-01-01T12:34:20.000Z" }],
+	});
+	await resume(host);
+	expect(prompts(host.path)).toMatchObject([{ details: { jobId: id } }]);
+});
+
+it("advances a later tick without dispatching when the store still holds an earlier claim", async () => {
+	const host = await open();
+	const id = await createJob(host);
+	const state = disk(host.path);
+	const dispatches = [
+		{
+			id: "earlier-claim",
+			jobId: id,
+			claimedAt: "2026-01-01T12:34:10.000Z",
+			scheduledFor: "2026-01-01T12:34:10.000Z",
+		},
+	];
+	state.jobs[0].nextRunAt = "2026-01-01T12:34:20.000Z";
+	writeFileSync(scheduledJobsPath(host.path), JSON.stringify({ ...state, dispatches }));
+	host.inputController.suspend("user-stop");
+	now = start + 20_000;
+	await host.heartbeats.runDue();
+	expect(host.inputController.queuedCount).toBe(0);
+	expect(disk(host.path)).toMatchObject({
+		dispatches,
+		jobs: [{ id, runCount: 0, lastSkippedAt: "2026-01-01T12:34:20.000Z", nextRunAt: "2026-01-01T12:34:30.000Z" }],
+	});
+});
+
+it("retracts a selected heartbeat before validity without losing its next-turn note", async () => {
+	const input = new InputProbe();
+	const host = await open("root", true, input);
+	const id = await createJob(host);
+	const note: SessionInput = {
+		type: "custom",
+		message: { customType: "test_note", content: "note stays", display: true },
+		behavior: "nextTurn",
+	};
+	const ticket = input.admit(note);
+	input.beforeRun = async (inputs) => {
+		input.beforeRun = undefined;
+		expect(inputs).toHaveLength(2);
+		expect(inputs[1]).toBe(note);
+		await host.request("update", { id, status: "pause" });
+	};
+	host.faux.setResponses([fauxAssistantMessage("user response")]);
+	now = start + 10_000;
+	await host.heartbeats.runDue();
+	await input.waitForIdle();
+	expect(prompts(host.path)).toEqual([]);
+	expect(input.queuedCount).toBe(1);
+	await host.session.prompt("user trigger");
+	await ticket.delivered;
+	const transcript = SessionManager.open(host.path).buildSessionContext().messages;
+	expect(transcript.filter((message) => message.role !== "system").slice(0, 2)).toMatchObject([
+		{ role: "user", content: [{ type: "text", text: "user trigger" }] },
+		{ role: "custom", customType: "test_note", content: "note stays" },
+	]);
+});
+
+it("does not retract a heartbeat pi already started before the append", async () => {
+	const input = new InputProbe();
+	const host = await open("root", true, input);
+	const id = await createJob(host);
+	let changed: ReturnType<Fixture["request"]> | undefined;
+	input.onStarted = () => {
+		changed = host.request("delete", { id });
+	};
+	const rejected = vi.spyOn(input, "notDelivered");
+	host.faux.setResponses([fauxAssistantMessage("heartbeat ran")]);
+	now = start + 10_000;
+	await host.heartbeats.runDue();
+	await input.waitForIdle();
+	expect(await changed).toMatchObject({ heartbeat: { id, status: "cancelled" } });
+	expect(rejected).not.toHaveBeenCalled();
+	expect(prompts(host.path)).toMatchObject([{ details: { jobId: id } }]);
 });
 
 describe("independent sessions", () => {
@@ -248,18 +449,19 @@ describe("independent sessions", () => {
 			paths.push(lease.sessionPath);
 			const input = new DaemonInput();
 			input.bind({
-				busy: () => true,
+				busy: () => false,
 				run: async () => false,
 				inject: async () => {},
 				append: () => {},
 				transcript: () => [],
 			});
 			const admit = input.admitHeartbeat.bind(input);
-			vi.spyOn(input, "admitHeartbeat").mockImplementation(async (key, prepare) => {
+			vi.spyOn(input, "admitHeartbeat").mockImplementation(async (key, prepare, activity) => {
 				entered.add(i);
 				if (i === 0) await release.promise;
-				return admit(key, prepare);
+				return admit(key, prepare, activity);
 			});
+			input.suspend("user-stop");
 			let clock = start;
 			clocks.push(() => {
 				clock += 10_000;
@@ -268,6 +470,7 @@ describe("independent sessions", () => {
 				lease,
 				{ activeSessionId: sessionId, sessionId, cwd: dir, runtimeKind: "top-level" },
 				input,
+				idleActivity,
 				() => clock,
 			);
 			scheduler.start();
