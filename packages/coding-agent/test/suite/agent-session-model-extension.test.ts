@@ -1,17 +1,29 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getApiProvider, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { streamOpenAICompletions } from "../../../ai/src/providers/openai-completions.js";
 import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
+import { estimateTokens } from "../../src/core/compaction/compaction.js";
 import type { AgentCronJob } from "../../src/core/cron-jobs.js";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/types.js";
+import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ } from "../../src/core/guarded-turn.js";
+import { convertToLlm } from "../../src/core/messages.js";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.js";
-import { SessionManager } from "../../src/core/session-manager.js";
+import { deriveSemanticEdges, readSemanticEdgeLedger } from "../../src/core/semantic-edges.js";
+import { SESSION_ROTATION_THRESHOLD_BYTES, SessionManager } from "../../src/core/session-manager.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
-import { conversationMessages, createHarness, getAssistantTexts, getMessageText, type Harness } from "./harness.js";
+import {
+	conversationMessages,
+	createHarness,
+	getAssistantTexts,
+	getMessageText,
+	type Harness,
+	rotateFixture,
+} from "./harness.js";
 
 const MODELS = [
 	{ id: "faux-1", name: "One", reasoning: true },
@@ -152,6 +164,657 @@ describe("AgentSession model and extension characterization", () => {
 		expect(request).toBeDefined();
 		return { ends, messages, saved, request };
 	}
+	it("pi-se6nm.10 registered faux stream emits a native pair but still makes a provider request", async () => {
+		let pi!: ExtensionAPI;
+		const h = await secretHarness((api) => {
+			pi = api;
+		});
+		const model = h.getModel();
+		const faux = getApiProvider(h.faux.api)!.streamSimple;
+		let physicalRequests = 0;
+		pi.registerProvider(model.provider, {
+			api: model.api,
+			streamSimple: (...args) => {
+				physicalRequests++;
+				return faux(...args);
+			},
+		});
+		const call = fauxToolCall("echo", { required: "ok" }, { id: "call_fixture_echo" });
+		h.setResponses([fauxAssistantMessage(call, { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+		await h.session.prompt("Read the fixture value.");
+		const history = conversationMessages(h.session);
+		expect(history.map((message) => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+		expect(history.slice(1, 3)).toMatchObject([
+			{ role: "assistant", content: [call] },
+			{
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "echo",
+				content: [{ type: "text", text: secret }],
+				isError: false,
+			},
+		]);
+		expect(h.eventsOfType("message_update").flatMap((e) => e.assistantMessageEvent.type)).toContain("toolcall_end");
+		expect(physicalRequests).toBe(2);
+	});
+
+	async function guardedHarness(
+		options: {
+			off?: boolean;
+			isApproved?: () => boolean;
+			evidence?: "malformed" | "missing" | "partial" | "failed";
+			api?: string;
+			readMode?: "denied" | "failed";
+			existingSessionFile?: string;
+			afterStage?: (h: Harness) => void;
+			compactAfterRead?: boolean;
+		} = {},
+	) {
+		const effects: string[] = [];
+		const stageResults: boolean[] = [];
+		const eventCanStage: boolean[] = [];
+		let expiredStage: (() => Promise<boolean>) | undefined;
+		const h = await createHarness({
+			api: options.api ?? "openai-completions",
+			provider: "guarded-fixture-provider",
+			existingSessionFile: options.existingSessionFile,
+			persistSession: true,
+			tools: [],
+			settings: {
+				compaction: options.compactAfterRead ? { enabled: true, keepRecentTokens: 1 } : { enabled: false },
+				retry: { enabled: false },
+			},
+			guardedTurnFixture: options.off ? undefined : { isApproved: options.isApproved ?? (() => true) },
+			extensionFactories: [
+				(pi) => {
+					pi.on("tool_call", (event, ctx) => {
+						if (event.toolName === GUARDED_PROBE) eventCanStage.push("stageGuardedTurn" in ctx);
+						if (options.readMode === "denied" && event.toolName === GUARDED_READ)
+							return { block: true, reason: "read denied" };
+					});
+					pi.registerTool({
+						name: GUARDED_PROBE,
+						label: "Probe",
+						description: "Read fixture readiness",
+						parameters: Type.Object({}),
+						execute: async (_id, _args, _signal, _update, ctx) => {
+							expiredStage = ctx.stageGuardedTurn;
+							const stage = ctx.stageGuardedTurn;
+							if (stage) {
+								const staged = await Promise.all([stage(), stage()]);
+								stageResults.push(...staged);
+								if (staged.some(Boolean)) options.afterStage?.(h);
+							}
+							if (options.evidence === "failed") throw new Error("probe failed");
+							return {
+								content: [{ type: "text", text: options.evidence === "partial" ? "fixture" : "fixture ready" }],
+								details:
+									options.evidence === "missing"
+										? undefined
+										: { kind: "guarded-fixture-ready", version: options.evidence === "malformed" ? 2 : 1 },
+							};
+						},
+					});
+					pi.registerTool({
+						name: GUARDED_READ,
+						label: "Read",
+						description: "Read the fixture value",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id, args) => {
+							effects.push(args.key);
+							if (options.readMode === "failed") throw new Error("uncertain read");
+							return {
+								content: [{ type: "text", text: `value for ${args.key}` }],
+								details: {},
+								terminate: options.compactAfterRead,
+							};
+						},
+					});
+				},
+			],
+		});
+		harnesses.push(h);
+		return { h, effects, stageResults, eventCanStage, expired: () => expiredStage?.() };
+	}
+
+	const guardedProbe = () => fauxAssistantMessage(fauxToolCall(GUARDED_PROBE, {}), { stopReason: "toolUse" });
+	function savedEntries(h: Harness): Array<Record<string, unknown>> {
+		return readFileSync(h.session.sessionFile!, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+	}
+
+	it("pi-se6nm.10 matches once through native dispatch and spends one fewer provider call", async () => {
+		const normal = await guardedHarness({ off: true });
+		const observed = vi.fn(() => fauxAssistantMessage("done"));
+		normal.h.setResponses([
+			guardedProbe(),
+			() => fauxAssistantMessage(fauxToolCall(GUARDED_READ, { key: "fixture" }), { stopReason: "toolUse" }),
+			observed,
+		]);
+		await normal.h.session.prompt("Read the fixture.");
+		expect(observed).toHaveBeenCalledOnce();
+		expect(normal.stageResults).toEqual([]);
+		expect(normal.h.faux.state.callCount).toBe(3);
+		const baseline = conversationMessages(normal.h.session);
+		normal.h.cleanup();
+
+		const { h, effects, stageResults, eventCanStage, expired } = await guardedHarness();
+		const seenAtStart: string[] = [];
+		h.session.subscribe((event) => {
+			if (event.type !== "message_start" || event.message.role !== "assistant") return;
+			const call = event.message.content.find((part) => part.type === "toolCall" && part.name === GUARDED_READ);
+			if (call)
+				seenAtStart.push(
+					...savedEntries(h)
+						.filter((entry) => entry.customType === GUARDED_ORIGIN)
+						.map((entry) => JSON.stringify(entry.data)),
+				);
+		});
+		const finalRequest = vi.fn(() => fauxAssistantMessage("done"));
+		h.setResponses([guardedProbe(), finalRequest]);
+		await h.session.prompt("Read the fixture.");
+		const history = conversationMessages(h.session);
+		expect(history.map((message) => message.role)).toEqual(baseline.map((message) => message.role));
+		expect(history.map(getMessageText)).toEqual(baseline.map(getMessageText));
+		expect(stageResults).toEqual([true, false]);
+		expect(eventCanStage).toEqual([false]);
+		expect(await expired()).toBe(false);
+		expect(effects).toEqual(normal.effects);
+		expect(effects).toEqual(["fixture"]);
+		expect(finalRequest).toHaveBeenCalledOnce();
+		expect(h.faux.state.callCount).toBe(2);
+		const [call] = (history[3] as Extract<(typeof history)[number], { role: "assistant" }>).content;
+		expect(call).toMatchObject({ type: "toolCall", name: GUARDED_READ, arguments: { key: "fixture" } });
+		if (call?.type !== "toolCall") throw new Error("Missing native fixture call");
+		expect(seenAtStart.map((data) => JSON.parse(data))).toEqual([
+			expect.objectContaining({ version: 1, callId: call.id }),
+		]);
+		expect(history[3]).toMatchObject({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } });
+		expect(history[4]).toMatchObject({ toolCallId: call.id, isError: false });
+		const ledger = readSemanticEdgeLedger(join(h.sessionManager.getSessionArtifactDir()!, "semantic-edges.jsonl"));
+		const requests = ledger.filter((event) => event.type === "request_started");
+		expect(requests).toHaveLength(2);
+		expect(new Set(requests.map((event) => event.request_id)).size).toBe(2);
+		expect(requests.map((event) => event.session_id)).toEqual([h.session.sessionId, h.session.sessionId]);
+		expect(deriveSemanticEdges([ledger]).edges).toEqual([
+			{ type: "continuation", source_request_id: requests[0].request_id, target_request_id: requests[1].request_id },
+		]);
+		const nativeModel: Model<"openai-completions"> = { ...h.getModel(), api: "openai-completions" };
+		const payloads: unknown[] = [];
+		for (const count of [3, 5]) {
+			const messages = convertToLlm(history.slice(0, count));
+			const response = await streamOpenAICompletions(
+				nativeModel,
+				{ messages },
+				{
+					apiKey: "offline-fixture",
+					onPayload: (payload) => {
+						payloads.push(payload);
+						throw new Error("stop before transport");
+					},
+				},
+			).result();
+			expect(response.errorMessage).toContain("stop before transport");
+		}
+		const [prefix, full] = payloads as [{ messages: unknown[] }, { messages: unknown[] }];
+		expect(full.messages).toEqual([
+			...prefix.messages,
+			{
+				role: "assistant",
+				content: null,
+				tool_calls: [
+					{ id: call.id, type: "function", function: { name: GUARDED_READ, arguments: '{"key":"fixture"}' } },
+				],
+			},
+			{ role: "tool", tool_call_id: call.id, content: "value for fixture" },
+		]);
+		expect(JSON.stringify(full)).not.toContain(GUARDED_ORIGIN);
+		expect(
+			h
+				.eventsOfType("message_update")
+				.filter(
+					(e) =>
+						e.message.role === "assistant" &&
+						e.message.content.some((p) => p.type === "toolCall" && p.id === call.id),
+				),
+		).toEqual([]);
+	});
+
+	it("pi-se6nm.10 compacts a guarded turn with its real usage anchor and local content", async () => {
+		const { h, effects } = await guardedHarness({ compactAfterRead: true });
+		expect(h.settingsManager.getCompactionEnabled()).toBe(true);
+		h.setResponses([guardedProbe()]);
+		await h.session.prompt("Read the fixture before compacting.");
+		expect(effects).toEqual(["fixture"]);
+		expect(h.faux.state.callCount).toBe(1);
+		const history = conversationMessages(h.session);
+		const [, real, probeResult, local, readResult] = history;
+		expect(history.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"toolResult",
+		]);
+		if (real?.role !== "assistant" || local?.role !== "assistant") throw new Error("Missing assistant pair");
+		expect(real.usage.totalTokens).toBeGreaterThan(0);
+		expect(local.usage.totalTokens).toBe(0);
+		const marker = savedEntries(h).find((entry) => entry.customType === GUARDED_ORIGIN);
+		expect(marker?.data).toMatchObject({ responseTimestamp: local.timestamp });
+		const localTokens = estimateTokens(local) + estimateTokens(readResult);
+		expect(localTokens).toBeGreaterThan(0);
+		const expected = real.usage.totalTokens + estimateTokens(probeResult) + localTokens;
+
+		h.setResponses([
+			fauxAssistantMessage("Guarded fixture summary"),
+			fauxAssistantMessage("Guarded fixture turn summary"),
+		]);
+		const result = await h.session.compact();
+		expect(result.tokensBefore).toBe(expected);
+		expect(savedEntries(h).filter((entry) => entry.type === "compaction")).toEqual([
+			expect.objectContaining({
+				summary: expect.stringContaining("Guarded fixture summary"),
+				tokensBefore: expected,
+			}),
+		]);
+	});
+
+	it.each([
+		["malformed typed result", { evidence: "malformed" }],
+		["missing typed result", { evidence: "missing" }],
+		["partial typed result", { evidence: "partial" }],
+		["failed typed result", { evidence: "failed" }],
+	] as const)("pi-se6nm.10 discards the slot on %s and preserves ordinary dispatch", async (_name, options) => {
+		const { h, effects, stageResults } = await guardedHarness(options);
+		h.setResponses([guardedProbe(), guardedProbe(), fauxAssistantMessage("ordinary")]);
+		await h.session.prompt("Read the fixture.");
+		expect(getAssistantTexts(h).at(-1)).toBe("ordinary");
+		expect(stageResults).toEqual([true, false, false, false]);
+		expect(effects).toEqual([]);
+		expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toEqual([]);
+	});
+
+	function omitAssistantWrite(h: Harness, toolName: string) {
+		const persist = h.sessionManager._persist.bind(h.sessionManager);
+		let omitted = 0;
+		const write = vi.spyOn(h.sessionManager, "_persist").mockImplementation((entry) => {
+			if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				entry.message.content.some((part) => part.type === "toolCall" && part.name === toolName)
+			) {
+				omitted++;
+				return;
+			}
+			persist(entry);
+		});
+		return { omitted: () => omitted, restore: () => write.mockRestore() };
+	}
+
+	it.each(["approval expires", "assistant write omitted"] as const)(
+		"pi-se6nm.10 blocks the guarded read after emission when %s",
+		async (failure) => {
+			let approved = true;
+			const { h, effects } = await guardedHarness({ isApproved: () => approved });
+			const omitted = failure === "assistant write omitted" ? omitAssistantWrite(h, GUARDED_READ) : undefined;
+			const unsubscribe = h.session.subscribe((event) => {
+				if (
+					failure === "approval expires" &&
+					event.type === "message_start" &&
+					event.message.role === "assistant" &&
+					event.message.content.some((part) => part.type === "toolCall" && part.name === GUARDED_READ)
+				)
+					approved = false;
+			});
+			try {
+				h.setResponses([guardedProbe(), fauxAssistantMessage("done")]);
+				await h.session.prompt("Read the fixture.");
+				const results = h
+					.eventsOfType("message_end")
+					.flatMap((event) =>
+						event.message.role === "toolResult" && event.message.toolName === GUARDED_READ ? [event.message] : [],
+					);
+				expect(results.map((result) => result.isError)).toEqual([true]);
+				expect(effects).toEqual([]);
+				expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toHaveLength(1);
+				expect(omitted ? omitted.omitted() : approved).toBe(failure === "assistant write omitted" ? 1 : false);
+			} finally {
+				unsubscribe();
+				omitted?.restore();
+			}
+		},
+	);
+
+	it.each([
+		"queued input",
+		"late stop",
+		"session changed",
+		"runner changed",
+		"goal changed",
+		"cancelled capture",
+		"approval revoked",
+		"unsupported API",
+		"origin write omitted",
+	] as const)("pi-se6nm.10 falls back without a guarded read on %s", async (miss) => {
+		let approved = true;
+		const { h, effects, stageResults } = await guardedHarness({
+			api: miss === "unsupported API" ? "fixture-unsupported" : undefined,
+			isApproved: () => approved,
+		});
+		const omitted = miss === "origin write omitted" ? omitAssistantWrite(h, GUARDED_PROBE) : undefined;
+		const session = h.session;
+		const internals = session as unknown as {
+			_agentEventQueue: Promise<void>;
+			_extensionRunner: object;
+			_goalState: object;
+			_shouldStopBeforeTurn(): boolean;
+			_hasCancelledDispatchCapture(): boolean;
+		};
+		const agent = session.agent;
+		const select = agent.localResponseSource!;
+		agent.localResponseSource = async (...args) => {
+			if (!args[0]) return select(...args);
+			// Inject just the late eligibility change, after native stop/steer handling.
+			await internals._agentEventQueue;
+			const runner = internals._extensionRunner;
+			const goal = internals._goalState;
+			const stop =
+				miss === "late stop" ? vi.spyOn(internals, "_shouldStopBeforeTurn").mockReturnValueOnce(true) : undefined;
+			const cancelled =
+				miss === "cancelled capture"
+					? vi.spyOn(internals, "_hasCancelledDispatchCapture").mockReturnValueOnce(true)
+					: undefined;
+			const id =
+				miss === "session changed"
+					? vi.spyOn(session, "sessionId", "get").mockReturnValueOnce("displaced-session")
+					: undefined;
+			if (miss === "queued input") agent.followUp({ role: "user", content: "New input", timestamp: Date.now() });
+			if (miss === "runner changed") internals._extensionRunner = Object.create(runner);
+			if (miss === "goal changed") internals._goalState = { ...goal };
+			if (miss === "approval revoked") approved = false;
+			try {
+				return await select(...args);
+			} finally {
+				stop?.mockRestore();
+				cancelled?.mockRestore();
+				id?.mockRestore();
+				if (miss === "queued input") agent.clearFollowUpQueue();
+				internals._extensionRunner = runner;
+				internals._goalState = goal;
+				approved = true;
+			}
+		};
+		try {
+			h.setResponses([guardedProbe(), fauxAssistantMessage("ordinary fallback")]);
+			await session.prompt("Read the fixture.");
+			expect(stageResults).toEqual([miss !== "origin write omitted", false]);
+			expect(omitted?.omitted() ?? 0).toBe(miss === "origin write omitted" ? 1 : 0);
+			expect(h.faux.state.callCount).toBe(2);
+			expect(getAssistantTexts(h).at(-1)).toBe("ordinary fallback");
+			expect(effects).toEqual([]);
+			expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toEqual([]);
+		} finally {
+			omitted?.restore();
+		}
+	});
+
+	it.each(["tool", "schema", "branch", "steer", "sibling"] as const)(
+		"pi-se6nm.10 has no guarded effect after %s displacement or on a later eligible continuation",
+		async (displace) => {
+			let restoreTool = () => {};
+			const { h, effects, stageResults } = await guardedHarness({
+				afterStage: (h) => {
+					if (displace === "tool") {
+						h.session.setActiveToolsByName([GUARDED_PROBE]);
+						restoreTool = () => h.session.setActiveToolsByName([GUARDED_PROBE, GUARDED_READ]);
+					} else if (displace === "schema") {
+						const tool = h.session.agent.state.tools.find((tool) => tool.name === GUARDED_READ)!;
+						const schema = tool.parameters;
+						tool.parameters = Type.Object({ key: Type.String(), newRequired: Type.String() });
+						restoreTool = () => {
+							tool.parameters = schema;
+						};
+					} else if (displace === "branch") {
+						const leaf = h.sessionManager.getLeafEntry()!;
+						h.sessionManager.branchWithSummary(leaf.parentId, "Alternate branch");
+					} else if (displace === "steer") {
+						h.session.agent.steer({ role: "user", content: "Do not use the old stage", timestamp: Date.now() });
+					}
+				},
+			});
+			const first =
+				displace === "sibling"
+					? fauxAssistantMessage([fauxToolCall(GUARDED_PROBE, {}), fauxToolCall(GUARDED_PROBE, {})], {
+							stopReason: "toolUse",
+						})
+					: guardedProbe();
+			h.setResponses([
+				first,
+				() => {
+					restoreTool();
+					return guardedProbe();
+				},
+				fauxAssistantMessage("ordinary"),
+			]);
+			await h.session.prompt("Read the fixture.");
+			expect(h.faux.state.callCount).toBe(3);
+			expect(getAssistantTexts(h).at(-1)).toBe("ordinary");
+			expect(stageResults).toEqual([true, ...Array(displace === "sibling" ? 5 : 3).fill(false)]);
+			expect(effects).toEqual([]);
+			expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toEqual([]);
+		},
+	);
+
+	it("pi-se6nm.10 never emits before the marker write succeeds and uses native repair on failure", async () => {
+		const { h, effects } = await guardedHarness();
+		const persist = h.sessionManager._persist.bind(h.sessionManager);
+		let injected = 0;
+		const failure = vi.spyOn(h.sessionManager, "_persist").mockImplementation((entry) => {
+			if (entry.type === "custom" && entry.customType === GUARDED_ORIGIN) {
+				injected++;
+				appendFileSync(h.session.sessionFile!, '{"type":"custom","torn');
+				throw new Error("fixture marker write failed");
+			}
+			persist(entry);
+		});
+		try {
+			h.setResponses([guardedProbe(), fauxAssistantMessage("ordinary after repair")]);
+			await h.session.prompt("Read the fixture.");
+			expect(injected).toBe(1);
+			expect(effects).toEqual([]);
+			expect(conversationMessages(h.session).map((message) => message.role)).toEqual([
+				"user",
+				"assistant",
+				"toolResult",
+				"assistant",
+			]);
+			expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toEqual([]);
+			expect(getAssistantTexts(h).at(-1)).toBe("ordinary after repair");
+		} finally {
+			failure.mockRestore();
+		}
+	});
+
+	it("pi-se6nm.10 stops when native repair cannot establish safe history", async () => {
+		const { h, effects } = await guardedHarness();
+		const persist = h.sessionManager._persist.bind(h.sessionManager);
+		const flush = h.sessionManager.flushNow.bind(h.sessionManager);
+		let torn = false;
+		const failure = vi.spyOn(h.sessionManager, "_persist").mockImplementation((entry) => {
+			if (entry.type === "custom" && entry.customType === GUARDED_ORIGIN) {
+				torn = true;
+				appendFileSync(h.session.sessionFile!, '{"type":"custom","torn');
+				throw new Error("fixture marker write failed");
+			}
+			persist(entry);
+		});
+		const repair = vi.spyOn(h.sessionManager, "flushNow").mockImplementation(() => {
+			if (torn) throw new Error("fixture repair failed");
+			flush();
+		});
+		try {
+			h.setResponses([guardedProbe(), fauxAssistantMessage("unsafe fallback")]);
+			await h.session.prompt("Read the fixture.");
+			expect(torn).toBe(true);
+			expect(effects).toEqual([]);
+			expect(h.faux.state.callCount).toBe(1);
+			expect(conversationMessages(h.session).at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: "fixture marker write failed",
+			});
+		} finally {
+			failure.mockRestore();
+			repair.mockRestore();
+		}
+	});
+
+	it.each([undefined, "denied", "failed"] as const)(
+		"pi-se6nm.10 cannot replay a consumed call even when a provider repeats its ID (mode=%s)",
+		async (readMode) => {
+			const { h, effects } = await guardedHarness({ readMode });
+			h.setResponses([
+				guardedProbe(),
+				(context) => {
+					const call = context.messages
+						.flatMap((message) => (message.role === "assistant" ? message.content : []))
+						.find((part) => part.type === "toolCall" && part.name === GUARDED_READ);
+					if (!call || call.type !== "toolCall") throw new Error("Expected an emitted guarded call");
+					return fauxAssistantMessage(call, { stopReason: "toolUse" });
+				},
+				fauxAssistantMessage("done"),
+			]);
+			await h.session.prompt("Read the fixture.");
+			expect(effects).toEqual(readMode === "denied" ? [] : ["fixture"]);
+			const results = h.session.messages.flatMap((m) =>
+				m.role === "toolResult" && m.toolName === GUARDED_READ ? [m] : [],
+			);
+			expect(results.map((m) => m.isError)).toEqual([readMode !== undefined, true]);
+			expect(results[0].toolCallId).toBe(results[1].toolCallId);
+			expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toHaveLength(1);
+		},
+	);
+
+	it.each([false, true])(
+		"pi-se6nm.10 ignores a marker-only restart and recovers a missing native result (pair=%s)",
+		async (withCall) => {
+			const { h } = await guardedHarness({ off: true });
+			h.setResponses([guardedProbe(), fauxAssistantMessage("before restart")]);
+			await h.session.prompt("Read the fixture.");
+			const call = fauxToolCall(GUARDED_READ, { key: "fixture" }, { id: "guarded_recovery" });
+			const response = {
+				...fauxAssistantMessage(call, { stopReason: "toolUse" }),
+				...{ api: h.getModel().api, provider: h.getModel().provider, model: h.getModel().id },
+			};
+			h.sessionManager.appendCustomEntryWithRollback(GUARDED_ORIGIN, {
+				version: 1,
+				callId: call.id,
+				responseTimestamp: response.timestamp,
+			});
+			if (withCall) h.sessionManager.appendMessage(response);
+			const recovered = await createHarness({ existingSessionFile: h.session.sessionFile!, tools: [] });
+			harnesses.push(recovered);
+			const observed = vi.fn((_context: { messages: unknown[] }) =>
+				fauxAssistantMessage("resumed with ordinary provider"),
+			);
+			recovered.setResponses([observed]);
+			await recovered.session.prompt("Resume.");
+			expect(observed).toHaveBeenCalledOnce();
+			expect(recovered.eventsOfType("tool_execution_start")).toEqual([]);
+			expect(savedEntries(recovered).filter((e) => e.customType === GUARDED_ORIGIN)).toHaveLength(1);
+			if (withCall) {
+				const [context] = observed.mock.calls[0];
+				const request = { ...recovered.getModel(), api: "openai-completions" as const };
+				const payloads: unknown[] = [];
+				await streamOpenAICompletions(
+					request,
+					{ messages: context.messages as ReturnType<typeof convertToLlm> },
+					{
+						apiKey: "offline-fixture",
+						onPayload: (payload) => {
+							payloads.push(payload);
+							throw new Error("stop before transport");
+						},
+					},
+				).result();
+				expect(payloads).toEqual([
+					expect.objectContaining({
+						messages: expect.arrayContaining([
+							expect.objectContaining({ role: "tool", content: "No result provided" }),
+						]),
+					}),
+				]);
+			} else {
+				expect(JSON.stringify(observed.mock.calls[0])).not.toContain(call.id);
+			}
+		},
+	);
+
+	it.each(["unchanged", "rotated", "rewound", "branch-summary", "fork-at-marker", "fork-before-marker"] as const)(
+		"pi-se6nm.10 a %s call ID remains reserved only where its marker survives",
+		async (mode) => {
+			const { h, effects } = await guardedHarness();
+			if (mode === "rotated") {
+				h.sessionManager.appendMessage({
+					role: "user",
+					content: "x".repeat(SESSION_ROTATION_THRESHOLD_BYTES),
+					timestamp: Date.now(),
+				});
+			}
+			h.setResponses([guardedProbe(), fauxAssistantMessage("read done")]);
+			await h.session.prompt("Read the fixture.");
+			expect(effects).toEqual(["fixture"]);
+			const manager = h.sessionManager;
+			const marker = manager
+				.getEntries()
+				.find((entry) => entry.type === "custom" && entry.customType === GUARDED_ORIGIN);
+			const call = h.session.messages
+				.flatMap((m) => (m.role === "assistant" ? m.content : []))
+				.find((part) => part.type === "toolCall" && part.name === GUARDED_READ);
+			if (!marker || !call || call.type !== "toolCall")
+				throw new Error("Expected the committed guarded call and marker");
+			if (mode === "rotated") {
+				const kept = manager.appendMessage({ role: "user", content: "Kept user", timestamp: Date.now() });
+				expect(rotateFixture(h, kept)).toMatchObject({ status: "rotated" });
+			} else if (mode === "branch-summary") {
+				manager.branchWithSummary(marker.id, "Prior branch summary");
+			} else if (mode === "fork-at-marker" || mode === "fork-before-marker") {
+				manager.createBranchedSession(mode === "fork-at-marker" ? marker.id : marker.parentId!);
+			}
+			const resumed = await guardedHarness({ off: true, existingSessionFile: manager.getSessionFile()! });
+			if (mode === "rewound") await resumed.h.session.navigateTree(marker.id);
+			const path = resumed.h.sessionManager.getBranch();
+			expect(path.some((entry) => entry.id === marker.id)).toBe(mode !== "fork-before-marker");
+			expect(
+				path.some(
+					(entry) =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						entry.message.content.some((part) => part.type === "toolCall" && part.id === call.id),
+				),
+			).toBe(mode === "unchanged");
+			expect(resumed.h.eventsOfType("tool_execution_start")).toEqual([]);
+			const ordinary = fauxToolCall(GUARDED_READ, { key: "ordinary" });
+			resumed.h.setResponses([
+				fauxAssistantMessage(call, { stopReason: "toolUse" }),
+				fauxAssistantMessage(ordinary, { stopReason: "toolUse" }),
+				fauxAssistantMessage("resumed"),
+			]);
+			await resumed.h.session.prompt("Resume normally.");
+			const results = resumed.h
+				.eventsOfType("message_end")
+				.flatMap((event) => (event.message.role === "toolResult" ? [event.message] : []));
+			expect(results.map((result) => [result.toolCallId, result.isError])).toEqual([
+				[call.id, mode !== "fork-before-marker"],
+				[ordinary.id, false],
+			]);
+			expect(resumed.effects).toEqual(mode === "fork-before-marker" ? ["fixture", "ordinary"] : ["ordinary"]);
+			expect(getAssistantTexts(resumed.h).at(-1)).toBe("resumed");
+		},
+	);
+
 	it("TM-20 shares the union across sessions, rebuilds and reload, rejects atomically and releases sinks", async () => {
 		let pi!: ExtensionAPI;
 		const retired = "retired-fake-1234",

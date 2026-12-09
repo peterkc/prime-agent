@@ -2014,6 +2014,12 @@ Only active tools can be called. Codemode exclusions, recursive calls, a second 
 
 The session emits attributed tool execution events and keeps audit records of nested calls and results without adding them to model history. Persisted sessions also write those records to the session file. Unsettled work is aborted when the outer tool returns, throws, or is cancelled. If it does not settle by the applicable native grace deadline, or no grace is configured, the audit records an interrupted call with outcome unknown. An interruption does not undo effects, and the host does not replay it.
 
+### Guarded turn fixture
+
+The fixture is off by default. `ctx.stageGuardedTurn` is `undefined` in ordinary sessions. Only the designated tool in a session built with the internal read-only fixture receives it. A match selects one native tool call before streaming. It does not grant approval or replay a staged call.
+
+A miss uses the ordinary provider path. If the origin marker write fails and rollback cannot repair the session file, the run ends with an error instead of calling the provider.
+
 ### Tool Definition
 
 ```typescript

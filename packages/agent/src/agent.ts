@@ -10,7 +10,7 @@ import {
 	type ThinkingBudgets,
 	type Transport,
 } from "@earendil-works/pi-ai";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.js";
+import { type LocalResponseSource, runAgentLoop, runAgentLoopContinue } from "./agent-loop.js";
 import type {
 	AfterToolCallContext,
 	AfterToolCallResult,
@@ -205,6 +205,7 @@ export class Agent {
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	public streamFn: StreamFn;
+	public localResponseSource?: LocalResponseSource;
 	public getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
 	public onPayload?: SimpleStreamOptions["onPayload"];
 	public onResponse?: SimpleStreamOptions["onResponse"];
@@ -453,6 +454,7 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFn,
+				this.localResponseSource,
 			);
 		});
 	}
@@ -465,6 +467,7 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFn,
+				this.localResponseSource,
 			);
 		});
 	}

@@ -1,0 +1,1 @@
+- Added the public, opt-in `Agent.localResponseSource` API and `LocalResponseSource` type, currently used only by the coding-agent guarded-turn fixture.

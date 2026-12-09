@@ -4,6 +4,7 @@ import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import type { RlmChildAgentStatus } from "./agent-session.js";
 import { calculateContextTokens, estimateContextTokens } from "./compaction/index.js";
 import type { ContextUsage } from "./extensions/index.js";
+import { guardedOrigins, isGuardedResponse } from "./guarded-turn.js";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -122,6 +123,7 @@ function computeContextUsageFromEntries(
 		return undefined;
 	}
 
+	const guarded = guardedOrigins(branch);
 	let latestCompactionIndex = -1;
 	for (let i = branch.length - 1; i >= 0; i--) {
 		if (branch[i].type === "compaction") {
@@ -138,6 +140,7 @@ function computeContextUsageFromEntries(
 				continue;
 			}
 			const assistant = entry.message;
+			if (isGuardedResponse(assistant, guarded)) continue;
 			if (assistant.stopReason === "aborted" || assistant.stopReason === "error") {
 				continue;
 			}
@@ -151,7 +154,7 @@ function computeContextUsageFromEntries(
 		}
 	}
 
-	const estimate = estimateContextTokens(buildSessionContext(allEntries).messages);
+	const estimate = estimateContextTokens(buildSessionContext(allEntries).messages, guarded);
 	if (estimate.tokens <= 0) {
 		return undefined;
 	}

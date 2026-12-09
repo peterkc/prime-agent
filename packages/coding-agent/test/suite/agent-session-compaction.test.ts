@@ -19,7 +19,14 @@ import { ENV_AGENT_DIR } from "../../src/config.js";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import { AgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { collectEntriesForBranchSummary } from "../../src/core/compaction/branch-summarization.js";
+import {
+	estimateContextTokens,
+	getLastAssistantUsage,
+	prepareCompaction,
+} from "../../src/core/compaction/compaction.js";
+import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
+import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
 import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { convertToLlm } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
@@ -28,7 +35,7 @@ import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } f
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
 import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { assistantMsg, userMsg } from "../utilities.js";
-import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.js";
+import { createHarness, getMessageText, type Harness, type HarnessOptions, rotateFixture } from "./harness.js";
 import { createDeferred } from "./scheduling.js";
 
 type SessionCompactionInternals = {
@@ -196,6 +203,91 @@ describe("AgentSession compaction", () => {
 			if (dir) rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("pi-se6nm.10 keeps post-compaction context usage anchored to the real response before a local pair", async () => {
+		const h = await createHarness({ persistSession: true, settings: { compaction: { enabled: true } } });
+		harnesses.push(h);
+		const model = h.getModel();
+		h.sessionManager.appendModelChange(model.provider, model.id);
+		h.sessionManager.appendMessage(createAssistant(h, { totalTokens: 8192 }));
+		const kept = h.sessionManager.appendMessage(userMsg("Kept prompt"));
+		h.sessionManager.appendCompaction("Earlier history", kept, 8192);
+		h.sessionManager.appendMessage(createAssistant(h, { totalTokens: 4096 }));
+		const call = fauxToolCall(GUARDED_READ, { key: "fixture" }, { id: "guarded_compaction" });
+		const local = { ...createAssistant(h, { totalTokens: 0 }), stopReason: "toolUse" as const, content: [call] };
+		h.sessionManager.appendCustomEntryWithRollback(GUARDED_ORIGIN, {
+			version: 1,
+			callId: call.id,
+			responseTimestamp: local.timestamp,
+		});
+		h.sessionManager.appendMessage(local);
+		h.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: "long trailing content ".repeat(40) }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const restored = await createHarness({
+			existingSessionFile: h.session.sessionFile!,
+			settings: { compaction: { enabled: true } },
+		});
+		harnesses.push(restored);
+		const tokens = restored.session.getContextUsage()?.tokens;
+		expect(tokens).not.toBeNull();
+		expect(tokens).toBeGreaterThan(4096);
+		expect(tokens).toBeLessThan(8192);
+		const fromDisk = loadContextTreeChildFromDisk(h.sessionManager.getSessionDir(), () => model.contextWindow);
+		expect(fromDisk?.contextUsage?.tokens).toBe(tokens);
+		const preparation = prepareCompaction(restored.sessionManager.getBranch(), {
+			enabled: true,
+			reserveTokens: 512,
+			keepRecentTokens: 1,
+		});
+		expect(preparation?.tokensBefore).toBe(tokens);
+	});
+
+	it.each([false, true])(
+		"pi-se6nm.10 ignores a matching local response across a rotation checkpoint (rotated=%s)",
+		async (rotated) => {
+			const h = await createHarness({ persistSession: true });
+			harnesses.push(h);
+			const manager = h.sessionManager;
+			if (rotated) manager.appendMessage(userMsg("x".repeat(SESSION_ROTATION_THRESHOLD_BYTES)));
+			const real = createAssistant(h, { totalTokens: 4096 });
+			manager.appendMessage(real);
+			const call = fauxToolCall(GUARDED_READ, { key: "fixture" }, { id: "guarded_checkpoint" });
+			const local = { ...createAssistant(h, { totalTokens: 0 }), stopReason: "toolUse" as const, content: [call] };
+			const markerId = manager.appendCustomEntryWithRollback(GUARDED_ORIGIN, {
+				version: 1,
+				callId: call.id,
+				responseTimestamp: local.timestamp,
+			});
+			const kept = manager.appendMessage(local);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: "retained content" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			if (rotated) {
+				expect(rotateFixture(h, kept)).toMatchObject({ status: "rotated" });
+				const parent = manager.getEntry(manager.getEntry(kept)!.parentId!);
+				expect(parent).toMatchObject({ type: "model_change", parentId: markerId });
+			}
+			const branch = manager.getBranch();
+			expect(getLastAssistantUsage(branch)?.totalTokens).toBe(rotated ? undefined : 4096);
+			const estimate = estimateContextTokens(manager.buildSessionContext().messages, guardedOrigins(branch));
+			expect(estimate.usageTokens).toBe(rotated ? 0 : 4096);
+			expect(estimate.trailingTokens).toBeGreaterThan(0);
+			const replayed = { ...local, timestamp: local.timestamp + 1, usage: createUsage(8192) };
+			manager.appendMessage(replayed);
+			expect(getLastAssistantUsage(manager.getBranch())?.totalTokens).toBe(8192);
+		},
+	);
 
 	it.each([true, false])("#60 holds pending child usage through the parent drain (persist=%s)", async (persist) => {
 		const parent = await createHarness({ persistSession: true }),

@@ -8,6 +8,7 @@
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai";
+import { guardedOrigins, isGuardedResponse } from "../guarded-turn.js";
 import {
 	convertToLlm,
 	createBranchSummaryMessage,
@@ -142,7 +143,8 @@ export function calculateContextTokens(usage: Usage): number {
  * Get usage from an assistant message if available.
  * Skips aborted and error messages as they don't have valid usage data.
  */
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
+function getAssistantUsage(msg: AgentMessage, guarded?: ReadonlyMap<string, number>): Usage | undefined {
+	if (guarded && isGuardedResponse(msg, guarded)) return undefined;
 	if (msg.role === "assistant" && "usage" in msg) {
 		const assistantMsg = msg as AssistantMessage;
 		if (assistantMsg.stopReason !== "aborted" && assistantMsg.stopReason !== "error" && assistantMsg.usage) {
@@ -156,10 +158,11 @@ function getAssistantUsage(msg: AgentMessage): Usage | undefined {
  * Find the last non-aborted assistant message usage from session entries.
  */
 export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefined {
+	const guarded = guardedOrigins(entries);
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.type === "message") {
-			const usage = getAssistantUsage(entry.message);
+			const usage = getAssistantUsage(entry.message, guarded);
 			if (usage) return usage;
 		}
 	}
@@ -173,9 +176,12 @@ export interface ContextUsageEstimate {
 	lastUsageIndex: number | null;
 }
 
-function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; index: number } | undefined {
+function getLastAssistantUsageInfo(
+	messages: AgentMessage[],
+	guarded?: ReadonlyMap<string, number>,
+): { usage: Usage; index: number } | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const usage = getAssistantUsage(messages[i]);
+		const usage = getAssistantUsage(messages[i], guarded);
 		if (usage) return { usage, index: i };
 	}
 	return undefined;
@@ -185,8 +191,11 @@ function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; in
  * Estimate context tokens from messages, using the last assistant usage when available.
  * If there are messages after the last usage, estimate their tokens with estimateTokens.
  */
-export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
-	const usageInfo = getLastAssistantUsageInfo(messages);
+export function estimateContextTokens(
+	messages: AgentMessage[],
+	guarded?: ReadonlyMap<string, number>,
+): ContextUsageEstimate {
+	const usageInfo = getLastAssistantUsageInfo(messages, guarded);
 
 	if (!usageInfo) {
 		let estimated = 0;
@@ -634,7 +643,10 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = pathEntries.length;
 
-	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
+	const tokensBefore = estimateContextTokens(
+		buildSessionContext(pathEntries).messages,
+		guardedOrigins(pathEntries),
+	).tokens;
 
 	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
 	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
