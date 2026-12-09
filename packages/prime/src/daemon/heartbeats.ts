@@ -315,9 +315,10 @@ export class SessionHeartbeats {
 			this.store.record(dispatch, result, now);
 			this.unrecorded.delete(dispatch);
 		}
+		const defer = this.input.heartbeatDeferral(this.activity);
 		const claimed = this.store.claimDue(now);
 		const run = this.lane.then(async () => {
-			for (const dispatch of claimed) await this.dispatch(dispatch);
+			for (const dispatch of claimed) await this.dispatch(dispatch, defer);
 		});
 		// A failed result write must not block future claims or the rest of the lane.
 		this.lane = run.catch((error: unknown) => console.error(`Heartbeat dispatch failed: ${String(error)}`));
@@ -338,17 +339,16 @@ export class SessionHeartbeats {
 		return { heartbeat: hostResponse(job) };
 	}
 
-	private async dispatch(dispatch: Dispatch) {
+	private async dispatch(dispatch: Dispatch, defer: ReturnType<DaemonInput["heartbeatDeferral"]>) {
 		let result: Parameters<Store["record"]>[1];
 		try {
-			const submitted = await this.input.admitHeartbeat(
-				`heartbeat:${dispatch.jobId}`,
-				() => {
-					const job = this.stopped ? undefined : this.store.claimedJob(dispatch);
-					return job ? heartbeatInput(job) : undefined;
-				},
-				this.activity,
-			);
+			const key = `heartbeat:${dispatch.jobId}` as const;
+			const submitted = await this.input.admitHeartbeat(key, () => {
+				const job = this.stopped ? undefined : this.store.claimedJob(dispatch);
+				if (!job) return;
+				const input = heartbeatInput(job);
+				return defer(key, input.behavior) ? undefined : input;
+			});
 			result = submitted ? { kind: "ran" } : { kind: "skipped" };
 		} catch (error) {
 			result = { kind: "ran", error: error instanceof Error ? error.message : String(error) };
@@ -502,7 +502,8 @@ function nextCronRunAfter(expression: string, after: Date): Date {
 
 	const deadline = candidate.getTime() + 366 * 24 * 60 * ONE_MINUTE_MS;
 	while (candidate.getTime() <= deadline) {
-		if (matchesCronFields(candidate, fields)) {
+		// Local setters can move back into the first copy of a repeated DST hour.
+		if (candidate.getTime() > after.getTime() && matchesCronFields(candidate, fields)) {
 			return candidate;
 		}
 		candidate.setMinutes(candidate.getMinutes() + 1);
@@ -514,7 +515,7 @@ function parseCronExpression(expression: string): CronFields {
 	const parts = expression.trim().split(/\s+/);
 	if (parts.length !== 5) {
 		throw new Error(
-			"Unsupported cron schedule. Use 'in 10m', 'at <ISO date>', @hourly, or five fields: minute hour day month weekday",
+			"Unsupported heartbeat schedule. Use 'every 5m' or '5m', @hourly, @daily, @weekly, @monthly, or five cron fields: minute hour day month weekday",
 		);
 	}
 	return {

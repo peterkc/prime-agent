@@ -15,6 +15,13 @@ StatusUpdate = Literal["pause", "resume"]
 DeliveryMode = Literal["steer", "follow_up"]
 
 
+def _optional_str(name: str, value: object) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    kind = type(value).__name__
+    raise TypeError(f"{name} must be str or None, got {kind}")
+
+
 def _normalize_delivery_mode(delivery_mode: DeliveryMode | None) -> str | None:
     if delivery_mode is None:
         return None
@@ -43,23 +50,19 @@ async def create(
 ) -> dict[str, Any]:
     """Create an internal recurring heartbeat for the current agent session.
 
-    delivery_mode controls how the scheduled prompt is delivered when the
-    session is busy: "steer" (default) interrupts the current turn, "follow_up"
-    waits for it to finish.
+    "steer" (default) can interrupt a streaming turn. "follow_up" skips a
+    run that comes due during streaming. Both modes skip a run when the
+    session is otherwise busy.
     """
     if not isinstance(instruction, str):
         kind = type(instruction).__name__
         raise TypeError(f"instruction must be str, got {kind}")
     payload: dict[str, Any] = {"instruction": instruction}
+    interval = _optional_str("interval", interval)
     if interval is not None:
-        if not isinstance(interval, str):
-            kind = type(interval).__name__
-            raise TypeError(f"interval must be str or None, got {kind}")
         payload["interval"] = interval
+    label = _optional_str("label", label)
     if label is not None:
-        if not isinstance(label, str):
-            kind = type(label).__name__
-            raise TypeError(f"label must be str or None, got {kind}")
         payload["label"] = label
     normalized_delivery_mode = _normalize_delivery_mode(delivery_mode)
     if normalized_delivery_mode is not None:
@@ -79,20 +82,14 @@ async def update(
     if not isinstance(id, str):
         raise TypeError(f"id must be str, got {type(id).__name__}")
     payload: dict[str, Any] = {"id": id}
+    instruction = _optional_str("instruction", instruction)
     if instruction is not None:
-        if not isinstance(instruction, str):
-            kind = type(instruction).__name__
-            raise TypeError(f"instruction must be str or None, got {kind}")
         payload["instruction"] = instruction
+    interval = _optional_str("interval", interval)
     if interval is not None:
-        if not isinstance(interval, str):
-            kind = type(interval).__name__
-            raise TypeError(f"interval must be str or None, got {kind}")
         payload["interval"] = interval
+    label = _optional_str("label", label)
     if label is not None:
-        if not isinstance(label, str):
-            kind = type(label).__name__
-            raise TypeError(f"label must be str or None, got {kind}")
         payload["label"] = label
     if status is not None:
         if status not in {"pause", "resume"}:

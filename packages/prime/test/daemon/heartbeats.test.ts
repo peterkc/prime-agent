@@ -256,6 +256,52 @@ it("submits one heartbeat_prompt for a scheduled time, including duplicate ticks
 	});
 });
 
+it.each(["steer", "follow_up"] as const)("runs both co-due %s jobs on each tick", async (mode) => {
+	const input = new InputProbe();
+	const host = await open("root", true, input);
+	const ids = [await createJob(host, mode), await createJob(host, mode)];
+	const expected = ids.map((jobId) => ({ details: { jobId } }));
+	for (const tick of [1, 2, 3]) {
+		host.faux.setResponses([fauxAssistantMessage("first check"), fauxAssistantMessage("second check")]);
+		now = start + tick * 10_000;
+		const release = Promise.withResolvers<void>();
+		input.beforeRun = () => release.promise;
+		try {
+			await host.heartbeats.runDue();
+		} finally {
+			input.beforeRun = undefined;
+			release.resolve();
+		}
+		await input.waitForIdle();
+		expect(prompts(host.path).slice((tick - 1) * 2)).toMatchObject(expected);
+		expect(disk(host.path).jobs).toMatchObject(ids.map((id) => ({ id, runCount: tick })));
+	}
+});
+
+it("advances cron strictly past the repeated DST hour without an immediate refire", async () => {
+	const host = await open();
+	const originalTz = process.env.TZ;
+	process.env.TZ = "America/Los_Angeles";
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		host.inputController.suspend("user-stop");
+		now = Date.parse("2026-11-01T08:58:00Z");
+		await expect(host.request("create", { instruction: "check", interval: "* * * * *" })).resolves.toMatchObject({
+			heartbeat: { next_run_at: "2026-11-01T08:59:00.000Z" },
+		});
+		now = Date.parse("2026-11-01T09:05:00Z");
+		await host.heartbeats.runDue();
+		expect(disk(host.path).jobs).toMatchObject([{ nextRunAt: "2026-11-01T10:00:00.000Z", runCount: 1 }]);
+		const writes = vi.spyOn(storage, "writeAtomic");
+		await vi.advanceTimersByTimeAsync(1);
+		expect(writes).not.toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+		if (originalTz === undefined) delete process.env.TZ;
+		else process.env.TZ = originalTz;
+	}
+});
+
 describe("retraction", () => {
 	it.each(["pause", "edit", "delete", "close"] as const)(
 		"retracts a queued prompt on %s without dropping ordinary input",
@@ -463,10 +509,10 @@ describe("independent sessions", () => {
 				transcript: () => [],
 			});
 			const admit = input.admitHeartbeat.bind(input);
-			vi.spyOn(input, "admitHeartbeat").mockImplementation(async (key, prepare, activity) => {
+			vi.spyOn(input, "admitHeartbeat").mockImplementation(async (key, prepare) => {
 				entered.add(i);
 				if (i === 0) await release.promise;
-				return admit(key, prepare, activity);
+				return admit(key, prepare);
 			});
 			input.suspend("user-stop");
 			let clock = start;

@@ -127,29 +127,32 @@ export class DaemonInput implements SessionInputController {
 			}),
 		]);
 	}
-	/** Check a durable claim in the same synchronous step that submits its prompt. */
-	async admitHeartbeat(
-		key: `heartbeat:${string}`,
-		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
-		activity: HeartbeatActivity,
-	): Promise<boolean> {
-		if (this.suspended) return false;
-		let pendingTurn = false;
-		for (const a of this.actions.values()) {
-			if (a.held.id === key && !a.written) return false;
-			// A held nextTurn note needs a trigger; it does not block one.
-			if (a.held.id !== key && !a.started && !a.written && a.input.behavior !== "nextTurn") pendingTurn = true;
-		}
-		const input = prepare();
-		if (!input) return false;
+	/** Capture outside activity before claiming a tick, so its own prompts cannot defer siblings. */
+	heartbeatDeferral(activity: HeartbeatActivity) {
+		const streaming = activity.isStreaming;
 		const busyBesidesStreaming =
 			activity.isCompacting ||
 			activity.isRetrying ||
 			activity.isBashRunning ||
 			activity.hasPendingBashMessages ||
 			activity.pendingMessageCount > 0 ||
-			(!activity.isStreaming && (this.port.busy() || this.running !== undefined));
-		if (busyBesidesStreaming || pendingTurn || (activity.isStreaming && input.behavior === "followUp")) return false;
+			(!streaming && (this.port.busy() || this.running !== undefined));
+		const pending = [...this.actions.values()]
+			// A held nextTurn note needs a trigger; it does not block one.
+			.filter((a) => !a.started && !a.written && a.input.behavior !== "nextTurn")
+			.map((a) => a.held.id);
+		return (key: string, behavior: Extract<SessionInput, { type: "custom" }>["behavior"]) =>
+			busyBesidesStreaming || pending.some((id) => id !== key) || (streaming && behavior === "followUp");
+	}
+	/** Check a durable claim in the same synchronous step that submits its prompt. */
+	async admitHeartbeat(
+		key: `heartbeat:${string}`,
+		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
+	): Promise<boolean> {
+		if (this.suspended) return false;
+		for (const a of this.actions.values()) if (a.held.id === key && !a.written) return false;
+		const input = prepare();
+		if (!input) return false;
 		await this.admitLocal(input, key).accepted;
 		return true;
 	}
