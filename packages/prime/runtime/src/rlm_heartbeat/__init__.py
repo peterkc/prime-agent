@@ -50,9 +50,9 @@ async def create(
 ) -> dict[str, Any]:
     """Create an internal recurring heartbeat for the current agent session.
 
-    "steer" (default) can interrupt a streaming turn. "follow_up" skips a
-    run that comes due during streaming. Both modes skip a run when the
-    session is otherwise busy.
+    delivery_mode "steer" (default) can interrupt a streaming turn.
+    "follow_up" skips a run that comes due during streaming. Both modes
+    skip a run when the session is otherwise busy.
     """
     if not isinstance(instruction, str):
         kind = type(instruction).__name__

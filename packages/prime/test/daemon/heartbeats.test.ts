@@ -256,10 +256,14 @@ it("submits one heartbeat_prompt for a scheduled time, including duplicate ticks
 	});
 });
 
-it.each(["steer", "follow_up"] as const)("runs both co-due %s jobs on each tick", async (mode) => {
+it.each([
+	["steer", "steer", "steer"],
+	["follow_up", "follow_up", "follow_up"],
+	["mixed-mode", "steer", "follow_up"],
+] as const)("runs both co-due %s jobs on each tick", async (_label, first, second) => {
 	const input = new InputProbe();
 	const host = await open("root", true, input);
-	const ids = [await createJob(host, mode), await createJob(host, mode)];
+	const ids = [await createJob(host, first), await createJob(host, second)];
 	const expected = ids.map((jobId) => ({ details: { jobId } }));
 	for (const tick of [1, 2, 3]) {
 		host.faux.setResponses([fauxAssistantMessage("first check"), fauxAssistantMessage("second check")]);
@@ -276,6 +280,40 @@ it.each(["steer", "follow_up"] as const)("runs both co-due %s jobs on each tick"
 		expect(prompts(host.path).slice((tick - 1) * 2)).toMatchObject(expected);
 		expect(disk(host.path).jobs).toMatchObject(ids.map((id) => ({ id, runCount: tick })));
 	}
+});
+
+it("admits both co-due steer jobs during an outside turn", async () => {
+	const host = await open();
+	const ids = [await createJob(host), await createJob(host)];
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	host.faux.setResponses([
+		async () => {
+			entered.resolve();
+			await release.promise;
+			return fauxAssistantMessage("outside turn finished");
+		},
+		fauxAssistantMessage("first steer handled"),
+		fauxAssistantMessage("second steer handled"),
+	]);
+	const prompt = host.session.prompt("outside turn");
+	try {
+		await Promise.race([
+			entered.promise,
+			prompt.then(() => {
+				throw new Error("Outside turn ended before the tick");
+			}),
+		]);
+		expect(host.session.isStreaming).toBe(true);
+		now = start + 10_000;
+		await host.heartbeats.runDue();
+		expect(host.inputController.queuedCount).toBe(2);
+	} finally {
+		release.resolve();
+		await prompt;
+		await host.inputController.waitForIdle();
+	}
+	expect(prompts(host.path)).toMatchObject(ids.map((jobId) => ({ details: { jobId } })));
 });
 
 it("advances cron strictly past the repeated DST hour without an immediate refire", async () => {
