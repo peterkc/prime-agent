@@ -1433,6 +1433,31 @@ describe("direct child status", () => {
 		}
 	});
 
+	it("pi-se6nm.12: reports a finished spawn as running during non-streaming work", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		child.setResponses([fauxAssistantMessage("child done")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+		const settled = [expect.objectContaining({ childId, status: "settled" })];
+		expect(parent.read()).toEqual(settled);
+
+		const finish = createDeferred<{ exitCode: number }>();
+		const bash = child.session.executeBash("true", undefined, {
+			operations: { exec: () => finish.promise },
+			transient: true,
+		});
+		try {
+			expect(child.session.isStreaming).toBe(false);
+			expect(parent.read()).toEqual([expect.objectContaining({ childId, status: "running" })]);
+		} finally {
+			finish.resolve({ exitCode: 0 });
+			await bash;
+		}
+		expect(parent.read()).toEqual(settled);
+	});
+
 	it("pi-se6nm.12: restoring an owner action does not end the reporting window", async () => {
 		const child = await createHarness({ rlmDepth: 1 });
 		onTestFinished(() => child.cleanup());
