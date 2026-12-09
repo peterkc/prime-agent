@@ -1,0 +1,1 @@
+- Added `rlm_heartbeat` for recurring checks in daemon sessions.

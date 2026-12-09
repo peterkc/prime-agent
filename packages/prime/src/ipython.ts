@@ -155,6 +155,7 @@ class IpythonKernelProvisioner {
 			sessionId: this.sessionId,
 			env: {
 				NO_COLOR: "1",
+				PRIME_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
 				PRIME_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
 				...(shellPath ? { PRIME_AGENT_BASH_SHELL: shellPath } : {}),
 			},
@@ -281,7 +282,7 @@ function createIpythonToolDefinition(
 		description:
 			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers
-				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send."
+				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send. Use await rlm_heartbeat.list() and rlm_heartbeat.create(instruction, interval=...) to manage recurring checks."
 				: "Daemon host services such as subagents are unavailable."),
 		execute: async (_id, params, signal, onUpdate, ctx) => {
 			const provisioner = getProvisioner(ctx);

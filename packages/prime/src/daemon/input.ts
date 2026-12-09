@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync } from "node:fs";
 import type {
+	AgentSession,
 	InputTicket,
 	SessionInput,
 	SessionInputController,
@@ -12,6 +13,11 @@ import { Check } from "typebox/value";
 import type { SessionLease } from "./lease.ts";
 import { DaemonError } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
+
+export type HeartbeatActivity = Pick<
+	AgentSession,
+	"isCompacting" | "isRetrying" | "isBashRunning" | "hasPendingBashMessages" | "pendingMessageCount" | "isStreaming"
+>;
 
 const sessionDisposed = new Error("Session disposed");
 
@@ -74,6 +80,7 @@ function action(input: SessionInput, id: string) {
 		held: { kind: "local" as const, id, input },
 		input,
 		written: false,
+		started: false,
 		accepted: deferred<Disposition>(),
 		delivered: deferred<void>(),
 		completed: deferred<void>(),
@@ -120,6 +127,48 @@ export class DaemonInput implements SessionInputController {
 			}),
 		]);
 	}
+	/** Capture outside activity before claiming a tick, so its own prompts cannot defer siblings. */
+	heartbeatDeferral(activity: HeartbeatActivity) {
+		const streaming = activity.isStreaming;
+		const busyBesidesStreaming =
+			activity.isCompacting ||
+			activity.isRetrying ||
+			activity.isBashRunning ||
+			activity.hasPendingBashMessages ||
+			activity.pendingMessageCount > 0 ||
+			(!streaming && (this.port.busy() || this.running !== undefined));
+		const pending = [...this.actions.values()]
+			// A held nextTurn note needs a trigger; it does not block one.
+			.filter((a) => !a.started && !a.written && a.input.behavior !== "nextTurn")
+			.map((a) => a.held.id);
+		return (key: string, behavior: Extract<SessionInput, { type: "custom" }>["behavior"]) =>
+			busyBesidesStreaming || pending.some((id) => id !== key) || (streaming && behavior === "followUp");
+	}
+	/** Check a durable claim in the same synchronous step that submits its prompt. */
+	async admitHeartbeat(
+		key: `heartbeat:${string}`,
+		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
+	): Promise<boolean> {
+		if (this.suspended) return false;
+		for (const a of this.actions.values()) if (a.held.id === key && !a.written) return false;
+		const input = prepare();
+		if (!input) return false;
+		await this.admitLocal(input, key).accepted;
+		return true;
+	}
+	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
+	retractHeartbeats(key?: `heartbeat:${string}`) {
+		for (const a of this.actions.values()) {
+			if (
+				a.written ||
+				(key !== undefined && (a.started || this.injected.includes(a))) ||
+				!a.held.id.startsWith("heartbeat:")
+			)
+				continue;
+			if (key === undefined || a.held.id === key)
+				this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
+		}
+	}
 	private admitLocal(input: SessionInput, id: string): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
 		const a = action(input, id);
@@ -140,7 +189,12 @@ export class DaemonInput implements SessionInputController {
 		return { accepted: a.accepted.promise, delivered: a.delivered.promise, completed: a.completed.promise };
 	}
 	started(inputs: readonly SessionInput[]) {
-		for (const input of inputs) this.actions.get(input)?.accepted.resolve("started");
+		for (const input of inputs) {
+			const a = this.actions.get(input);
+			if (!a) continue;
+			a.started = true;
+			a.accepted.resolve("started");
+		}
 	}
 	delivered(input: SessionInput) {
 		const a = this.actions.get(input);
@@ -278,7 +332,9 @@ export class DaemonInput implements SessionInputController {
 			try {
 				const committed = await this.port.run(
 					batch.map((a) => a.input),
-					() => epoch === this.epoch,
+					() =>
+						epoch === this.epoch &&
+						batch.every((a) => !a.held.id.startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
 				if (!committed) {
 					if (this.suspended === "restart") return;

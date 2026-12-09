@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
+import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease } from "./lease.ts";
 import {
@@ -135,6 +136,7 @@ export async function openHostedSession({
 	const storage = new DaemonStorage(lease);
 	let runtime: AgentSessionRuntime | undefined;
 	let host: RlmHost | undefined;
+	let heartbeats: SessionHeartbeats | undefined;
 	let opened = false;
 	let closing: Promise<void> | undefined;
 	function close(reason: "restart" | "delete") {
@@ -153,6 +155,7 @@ export async function openHostedSession({
 				errors.push(message);
 			}
 		}
+		await step("Stop heartbeats", async () => heartbeats?.stop());
 		const active = runtime?.session;
 		if (active && runtime) {
 			const owner = runtime;
@@ -316,12 +319,25 @@ export async function openHostedSession({
 			];
 		}
 		const familyHandlers = familyMessageHostHandlers(current, family);
-		Object.assign(handlers, rlm.handlers, familyHandlers);
+		const scheduled = new SessionHeartbeats(
+			lease,
+			{
+				activeSessionId: descriptor.activeSessionId,
+				sessionId: session.sessionId,
+				cwd,
+				runtimeKind: parent ? "subagent" : "top-level",
+			},
+			inputController,
+			session,
+		);
+		heartbeats = scheduled;
+		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
 		await session.bindExtensions({ mode: "rpc" });
+		scheduled.start();
 		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
 		if (!create) rlm.recover(recovered);
-		return { session, inputController, close, recovered, current, familyHandlers };
+		return { session, inputController, close, recovered, current, familyHandlers, heartbeats: scheduled };
 	} catch (error) {
 		try {
 			await close("restart");
