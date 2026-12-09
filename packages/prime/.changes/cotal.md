@@ -1,0 +1,2 @@
+- Added Cotal as the default daemon agent message transport when a local mesh is configured.
+- Fixed daemon mesh name conflicts across roots and children without preventing children of different parents from sharing a name.

@@ -72,9 +72,11 @@ function parsesJson(line: string): boolean {
 
 export class DaemonStorage implements SessionStorageBackend {
 	private readonly lease: SessionLease;
+	private readonly writeName?: (name: string, write: () => void) => void;
 
-	constructor(lease: SessionLease) {
+	constructor(lease: SessionLease, writeName?: (name: string, write: () => void) => void) {
 		this.lease = lease;
+		this.writeName = writeName;
 	}
 
 	private writablePath(path: string): string {
@@ -177,6 +179,12 @@ export class DaemonStorage implements SessionStorageBackend {
 	}
 
 	append(path: string, entry: SessionEntry): void {
+		if (entry.type === "session_info" && entry.name && this.writeName) {
+			this.writeName(entry.name, () => this.appendEntry(path, entry));
+		} else this.appendEntry(path, entry);
+	}
+
+	private appendEntry(path: string, entry: SessionEntry): void {
 		const active = this.writablePath(path);
 		const fd = openSync(active, constants.O_RDWR | constants.O_APPEND);
 		try {

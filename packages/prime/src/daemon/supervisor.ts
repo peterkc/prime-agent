@@ -6,6 +6,7 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
@@ -162,12 +163,13 @@ interface Root {
 	worker?: RootWorker;
 	opening?: Promise<RootWorker>;
 	closing?: Promise<void>;
+	meshClosing?: Promise<void>;
 	removing?: boolean;
 	lastError?: string;
 }
 export async function supervise(
 	launch = launchWorker,
-	ready: (pid: number) => void = (pid: number) => process.send?.({ ready: true, pid }),
+	ready: (pid: number, notice?: string) => void = (pid, notice) => process.send?.({ ready: true, pid, notice }),
 ) {
 	const path = socketPath(),
 		dir = dirname(path),
@@ -183,6 +185,8 @@ export async function supervise(
 		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
 		throw error;
 	}
+	const transport = selectMessageTransport(getAgentDir());
+	const mesh = transport.kind === "cotal" ? new CotalMesh(transport, path) : undefined;
 	const roots = new Map<string, Root>();
 	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
@@ -218,12 +222,46 @@ export async function supervise(
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
+		if (root.meshClosing) {
+			await root.meshClosing;
+			return open(root, create);
+		}
 		const worker = new RootWorker(
 			launch(),
 			() => {
 				if (root.worker === worker) root.worker = undefined;
+				if (mesh) {
+					const closing = mesh.close(worker).finally(() => {
+						if (root.meshClosing === closing) root.meshClosing = undefined;
+					});
+					root.meshClosing = closing;
+					void closing.catch((error: unknown) => {
+						root.lastError = String(error);
+					});
+				}
 			},
 			async (request) => {
+				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
+				if (request.type === "mesh_close") return mesh?.remove(request.sessionId, worker);
+				if (request.type === "mesh_delete") return mesh?.delete(request.sessionId, request.path);
+				if (request.type === "mesh_register") {
+					const id = request.session.endpoint.sessionId;
+					return mesh?.register(request.session, worker, async (delivery, cotalId, mode) => {
+						if (stopping || root.removing || root.closing || root.worker !== worker)
+							throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
+						const result = await worker.send({ type: "mesh_deliver", sessionId: id, delivery, cotalId, mode });
+						if (!result || typeof result !== "object" || !("persisted" in result) || result.persisted !== true)
+							throw new Error("Worker did not confirm mesh persistence");
+					});
+				}
+				if (request.type === "mesh_send") {
+					if (!mesh || stopping || root.removing || root.closing)
+						throw new DaemonError(
+							"mesh_not_stored",
+							`Message was not stored: ${transport.kind === "refused" ? transport.reason : "mesh is unavailable"}`,
+						);
+					return mesh.send(request.sessionId, worker, request.target, request.message, request.scheduling);
+				}
 				if (stopping || root.removing || root.closing || root.worker !== worker || !root.endpoint)
 					throw new DaemonError("command_not_dispatched", "Sending root is not available");
 				if (request.type === "family_roots") {
@@ -239,6 +277,7 @@ export async function supervise(
 							}),
 						);
 				}
+				if (transport.kind !== "native") throw new Error("Native delivery is disabled");
 				const target = roots.get(request.target);
 				if (!target || target === root || target.removing || target.closing)
 					throw new DaemonError("command_not_dispatched", "Target root sibling is not available");
@@ -273,7 +312,14 @@ export async function supervise(
 		root.opening = (async () => {
 			try {
 				const result = (await bounded(
-					worker.send({ type: "open", descriptor: root.descriptor, create }),
+					worker.send({
+						type: "open",
+						descriptor: root.descriptor,
+						create,
+						...(transport.kind !== "native"
+							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
+							: {}),
+					}),
 					OPEN_MS,
 					"Worker did not open",
 				)) as WorkerOpened;
@@ -299,6 +345,7 @@ export async function supervise(
 					})
 				: root.worker;
 			if (w) await w.close();
+			await root.meshClosing;
 		})().finally(() => {
 			root.closing = undefined;
 		});
@@ -351,6 +398,14 @@ export async function supervise(
 			const roster = Array.from(roots.values(), summary);
 			return {
 				pid: process.pid,
+				...(command.status
+					? transport.kind === "native"
+						? { agentMessageTransport: "native", ...(transport.notice ? { notice: transport.notice } : {}) }
+						: {
+								agentMessageTransport: "cotal",
+								meshError: transport.kind === "refused" ? transport.reason : mesh?.reason,
+							}
+					: {}),
 				sessions: [...roster, ...roster.flatMap((row) => [...childRows(row.sessionPath, row.cwd, row.workerPid)])],
 			};
 		}
@@ -483,7 +538,7 @@ export async function supervise(
 		server.listen(path);
 		await once(server, "listening");
 		chmodSync(path, 0o600);
-		ready(process.pid);
+		ready(process.pid, transport.kind === "native" ? transport.notice : undefined);
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
 			for (const root of pending) {
@@ -499,6 +554,7 @@ export async function supervise(
 		stopping = true;
 		process.off("SIGTERM", stop);
 		const results = await Promise.allSettled(Array.from(roots.values(), close));
+		if (mesh) results.push(...(await Promise.allSettled([mesh.close()])));
 		// Closing the listener unlinks its Unix socket without closing the shutdown connection.
 		if (server.listening) server.close();
 		for (const socket of clients) if (socket !== shutdown?.socket) socket.destroy();

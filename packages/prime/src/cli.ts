@@ -27,12 +27,17 @@ async function daemon(args: string[]): Promise<unknown> {
 			return await new Promise((resolve, reject) => {
 				child.once("error", reject);
 				child.once("exit", (code) => reject(new Error(`Supervisor exited before ready: ${code}`)));
-				child.once("message", (message: { ready?: boolean; pid?: number; error?: string; code?: string }) =>
-					message.ready
-						? resolve({ pid: message.pid })
-						: reject(
-								new DaemonError(message.code ?? "daemon_error", message.error ?? "Supervisor startup failed"),
-							),
+				child.once(
+					"message",
+					(message: { ready?: boolean; pid?: number; error?: string; code?: string; notice?: string }) =>
+						message.ready
+							? resolve({ pid: message.pid, ...(message.notice ? { notice: message.notice } : {}) })
+							: reject(
+									new DaemonError(
+										message.code ?? "daemon_error",
+										message.error ?? "Supervisor startup failed",
+									),
+								),
 				);
 			});
 		} finally {
@@ -60,7 +65,7 @@ async function daemon(args: string[]): Promise<unknown> {
 	if (verb === "stop") return request({ type: "shutdown" });
 	if (verb === "status" || verb === "list") {
 		try {
-			return await request({ type: "list" });
+			return await request({ type: "list", ...(verb === "status" ? { status: true } : {}) });
 		} catch (error) {
 			if (
 				verb === "status" &&

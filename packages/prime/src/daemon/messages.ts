@@ -62,7 +62,7 @@ export interface PeerRoot {
 export interface AgentMessageDelivery extends AgentMessageSchedulingOptions {
 	id: string;
 	from: AgentSessionMessageEndpoint;
-	fromRelationship: AgentFamilyRelationship;
+	fromRelationship?: AgentFamilyRelationship;
 	message: string;
 }
 
@@ -73,6 +73,8 @@ export interface AgentMessageReceipt {
 	target: AgentSessionMessageEndpoint;
 	message: string;
 	deliveryStatus: AgentSessionMessageDeliveryStatus;
+	cotalId?: string;
+	sequence?: number;
 	deliveredAt?: string;
 	queuedAt?: string;
 	deliveryMode: "steer" | "follow_up";
@@ -123,7 +125,7 @@ export async function deliverAgentMessage(
 ): Promise<AgentMessageReceipt> {
 	const sender =
 		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
-	const content = `[agent-message from ${delivery.fromRelationship}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`;
+	const content = `[agent-message from ${delivery.fromRelationship ?? "mesh"}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`;
 	const deliveryMode = "steer";
 	const deliveryStatus = await runtime.inputController.admitAgentMessage({
 		customType: AGENT_MESSAGE_CUSTOM_TYPE,
@@ -143,6 +145,40 @@ export async function deliverAgentMessage(
 		deliveryMode,
 		...(delivery.canWait === true ? { schedulingFallback: "steer" } : {}),
 	};
+}
+
+export async function deliverCotalMessage(
+	runtime: FamilyRuntime,
+	target: AgentSessionMessageEndpoint,
+	delivery: AgentMessageDelivery,
+	cotalId: string,
+	mode: "steer" | "follow_up",
+): Promise<void> {
+	if (
+		runtime.session.sessionManager
+			.getEntries()
+			.some(
+				(entry) =>
+					entry.type === "custom_message" &&
+					entry.customType === AGENT_MESSAGE_CUSTOM_TYPE &&
+					entry.details !== null &&
+					typeof entry.details === "object" &&
+					"cotalId" in entry.details &&
+					entry.details.cotalId === cotalId,
+			)
+	)
+		return;
+	const sender =
+		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
+	await runtime.inputController.admitCotal(
+		{
+			customType: AGENT_MESSAGE_CUSTOM_TYPE,
+			content: `[agent-message from ${delivery.fromRelationship ?? "mesh"}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`,
+			display: true,
+			details: { ...delivery, target, cotalId, deliveryMode: mode },
+		},
+		mode === "follow_up" ? "followUp" : "steer",
+	);
 }
 
 export function normalizeAgentSessionMessage(message: string, maxChars = DEFAULT_AGENT_MESSAGE_MAX_CHARS): string {
@@ -211,20 +247,30 @@ export class AgentSessionMessageRateLimiter {
 export function familyMessageHostHandlers(
 	current: () => LocalFamilyRow,
 	family: () => Promise<readonly Member[]>,
+	meshSend?: (
+		target: string,
+		message: string,
+		scheduling: AgentMessageSchedulingOptions,
+	) => Promise<AgentMessageReceipt>,
 ): HostRequestHandlers {
 	const limiter = new AgentSessionMessageRateLimiter();
-	async function send(member: Member, message: string, scheduling: AgentMessageSchedulingOptions) {
-		const key = member.endpoint.sessionId;
+	async function send(target: Member | string, message: string, scheduling: AgentMessageSchedulingOptions) {
+		const key = typeof target === "string" ? target.toLowerCase() : target.endpoint.sessionId;
 		const rate = limiter.tryConsume(key);
 		if (!rate.ok) throw new Error(`Agent messaging rate limit exceeded; retry after ${rate.retryAfterMs}ms`);
-		const delivery: AgentMessageDelivery = {
-			id: `${AGENT_MESSAGE_ID_PREFIX}${randomUUID()}`,
-			from: current().endpoint,
-			fromRelationship: invertRelationship(member.relationship),
-			message,
-			...scheduling,
-		};
 		try {
+			if (meshSend)
+				return await meshSend(typeof target === "string" ? target : target.endpoint.sessionId, message, scheduling);
+			if (typeof target === "string")
+				throw new Error('Name-only agent messages require agentMessageTransport "cotal"');
+			const member = target;
+			const delivery: AgentMessageDelivery = {
+				id: `${AGENT_MESSAGE_ID_PREFIX}${randomUUID()}`,
+				from: current().endpoint,
+				fromRelationship: invertRelationship(member.relationship),
+				message,
+				...scheduling,
+			};
 			if (member.kind === "remote") return await member.send(delivery);
 			const runtime = member.awaitRuntime ? await member.awaitRuntime() : member.runtime;
 			if (!runtime) throw new Error("Target family session is not available");
@@ -304,7 +350,8 @@ export function familyMessageHostHandlers(
 			if (role == null) {
 				if (typeof name !== "string" || !name.trim())
 					throw new Error("agent_message.send receiver_name is required when receiver_role is omitted");
-				throw new Error('Name-only agent messages require agentMessageTransport "cotal"');
+				if (!meshSend) throw new Error('Name-only agent messages require agentMessageTransport "cotal"');
+				return { ...(await send(name.trim(), message, scheduling)) };
 			}
 			if (role !== "parent" && role !== "sibling" && role !== "child")
 				throw new Error('agent_message.send receiver_role must be "parent", "sibling", or "child"');
@@ -352,7 +399,10 @@ export function familyMessageHostHandlers(
 }
 
 function matchesTarget({ endpoint, childId }: FamilyRow, selector: string): boolean {
-	return [endpoint.activeSessionId, endpoint.sessionId, endpoint.sessionName, childId].includes(selector);
+	return (
+		[endpoint.activeSessionId, endpoint.sessionId, childId].includes(selector) ||
+		endpoint.sessionName?.toLowerCase() === selector.toLowerCase()
+	);
 }
 
 function summarize(row: LocalFamilyRow | Member, isCurrent: boolean, messages?: readonly AgentMessage[]) {

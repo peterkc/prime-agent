@@ -5,7 +5,8 @@ import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
-import type { AgentMessageDelivery, AgentSessionMessageEndpoint } from "./messages.ts";
+import type { MeshSession } from "./cotal.ts";
+import type { AgentMessageDelivery, AgentMessageSchedulingOptions, AgentSessionMessageEndpoint } from "./messages.ts";
 
 export const protocol = { name: "prime.sdk.daemon", version: 1 } as const;
 export const capabilities = [
@@ -25,7 +26,7 @@ const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING
 export const socketPath = () => join(getAgentDir(), "daemon", "sdk-v1.sock");
 const text = Type.String({ minLength: 1 });
 const commandSchema = Type.Union([
-	Type.Object({ type: Type.Literal("list") }),
+	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
 	Type.Object({ type: Type.Literal("shutdown") }),
 	Type.Object({
 		type: Type.Literal("create"),
@@ -97,9 +98,16 @@ export interface Descriptor {
 	thinking?: ThinkingLevel;
 }
 export type WorkerCommand =
-	| { type: "open"; descriptor: Descriptor; create: boolean }
+	| { type: "open"; descriptor: Descriptor; create: boolean; mesh?: { root?: string } }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
+	| {
+			type: "mesh_deliver";
+			sessionId: string;
+			delivery: AgentMessageDelivery;
+			cotalId: string;
+			mode: "steer" | "follow_up";
+	  }
 	| { type: "abort" | "wait_for_idle" | "close" };
 export interface WorkerRequest {
 	type?: undefined;
@@ -109,7 +117,18 @@ export interface WorkerRequest {
 // Internal messages travel only on the supervisor's fork IPC channel, never the public socket.
 export type FamilyRequest =
 	| { type: "family_roots"; id: string }
-	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery };
+	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery }
+	| { type: "mesh_register"; id: string; session: MeshSession }
+	| { type: "mesh_close"; id: string; sessionId: string }
+	| { type: "mesh_delete"; id: string; sessionId: string; path: string }
+	| {
+			type: "mesh_send";
+			id: string;
+			sessionId: string;
+			target: string;
+			message: string;
+			scheduling: AgentMessageSchedulingOptions;
+	  };
 export type WorkerInbound = WorkerRequest | { type: "family_result"; reply: Reply };
 export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest;
 export interface WorkerOpened {

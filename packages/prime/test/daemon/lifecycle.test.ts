@@ -168,7 +168,11 @@ function fixture() {
 				throw new Error(`Supervisor exited before ready: ${code}`);
 			}),
 		]);
-		expect(ready).toEqual({ ready: true, pid: child.pid });
+		expect(ready).toEqual({
+			ready: true,
+			pid: child.pid,
+			notice: expect.stringContaining("using native agent messages until restart"),
+		});
 		supervisor.ready = true;
 		return { child, exited };
 	}
@@ -272,6 +276,7 @@ describe("hosted roots", () => {
 		it.each(["list", "status"])("lists the running session with CLI %s", async (verb) => {
 			expect(await f.cli(verb)).toEqual({
 				pid: process.pid,
+				...(verb === "status" ? { agentMessageTransport: "native" } : {}),
 				sessions: [
 					expect.objectContaining({ activeSessionId: root.activeSessionId, name: "lead", state: "running" }),
 				],

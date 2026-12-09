@@ -54,6 +54,16 @@ For stdio, use absolute paths for `command` and `cwd` if they depend on the sess
 
 ## Python kernel limits
 
+### Agent message transport
+
+The daemon defaults to Cotal. Install `cotal` on `PATH` and configure an existing local mesh under `mesh/` in the agent folder. Set `"agentMessageTransport": "native"` in the agent folder's `settings.json` to use same-daemon family delivery without opening a broker connection. Native mode refuses name-only and cross-daemon sends.
+
+The supervisor decides once at startup. If the Cotal CLI or mesh configuration is missing, `daemon start` and `daemon status` report why native mode is active until restart. If the mesh is configured but refuses the connection, `daemon status` reports the error and sends fail without trying native delivery. A `stored` receipt means the broker stored the message, not that the recipient read it. Do not automatically resend if storage is uncertain.
+
+The no-off-machine guarantee holds only when the local broker is standalone, which is how `cotal up` starts it. A clustered broker can announce peers that the client may dial on reconnect.
+
+The daemon downloads nothing. `prime-agent mesh install` is planned for a later stage.
+
 Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.
 
 **External SIGINT without a daemon:** Sending `SIGINT` to a standalone Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush.
