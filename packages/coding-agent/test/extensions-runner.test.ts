@@ -1458,6 +1458,26 @@ describe("direct child status", () => {
 		expect(parent.read()).toEqual(settled);
 	});
 
+	it("pi-se6nm.12: reports a finished spawn as settled during and after child disposal", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		onTestFinished(() => child.cleanup());
+		const parent = await owner(() => child.session);
+		child.setResponses([fauxAssistantMessage("child done")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("start");
+		await parent.session.waitForRlmQuiescence();
+
+		const settled = [expect.objectContaining({ childId, status: "settled" })];
+		const dispose = child.session.dispose.bind(child.session);
+		let whileDisposing: readonly ChildStatus[] | undefined;
+		vi.spyOn(child.session, "dispose").mockImplementationOnce(() => {
+			whileDisposing = parent.read();
+			dispose();
+		});
+		await child.session.disposeAsync();
+		expect(whileDisposing).toEqual(settled);
+		expect(parent.read()).toEqual(settled);
+	});
+
 	it("pi-se6nm.12: restoring an owner action does not end the reporting window", async () => {
 		const child = await createHarness({ rlmDepth: 1 });
 		onTestFinished(() => child.cleanup());

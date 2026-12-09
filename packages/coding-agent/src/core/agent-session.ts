@@ -12787,8 +12787,8 @@ export class AgentSession {
 				return;
 			let status: ChildStatus["status"] = "unknown";
 			if (child.isStreaming || run.status === "running") status = "running";
-			else if (!run.parentTaskAccepted && run.status === "done" && !child._disposing && !child._disposed)
-				status = child.isSessionActive ? "running" : "settled";
+			else if (!run.parentTaskAccepted && run.status === "done")
+				status = child.isSessionActive && !child._disposing && !child._disposed ? "running" : "settled";
 			else if (!run.parentTaskAccepted && run.status === "error") status = "error";
 			else if (!child.isSessionActive && !child._disposing && !child._disposed && run.status !== "queued")
 				status = "idle";
