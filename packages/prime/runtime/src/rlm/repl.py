@@ -72,9 +72,17 @@ _ALWAYS_SKIP = {
     "open",
     "agent_message",
     "agent_observe",
+    "rlm_heartbeat",
 }
 # IPython-injected names that may appear in a snapshot payload; never restored.
-_RESTORE_SKIP = {"In", "Out", "get_ipython", "agent_message", "agent_observe"}
+_RESTORE_SKIP = {
+    "In",
+    "Out",
+    "get_ipython",
+    "agent_message",
+    "agent_observe",
+    "rlm_heartbeat",
+}
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
@@ -1502,6 +1510,11 @@ def main() -> None:
         import agent_observe
 
         user_module.__dict__.update(agent_message=agent_message, agent_observe=agent_observe)
+
+    if os.environ.get("PRIME_AGENT_KERNEL_HEARTBEATS") == "1":
+        import rlm_heartbeat
+
+        user_module.__dict__["rlm_heartbeat"] = rlm_heartbeat
 
     _serve_task = _loop.create_task(_serve(queue, user_module.__dict__))
     # _sigint_handler has no task to target before serving starts, so installing

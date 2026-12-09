@@ -13,6 +13,8 @@ import type { SessionLease } from "./lease.ts";
 import { DaemonError } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
+export const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
+
 const sessionDisposed = new Error("Session disposed");
 
 type Disposition = Awaited<InputTicket["accepted"]>;
@@ -119,6 +121,27 @@ export class DaemonInput implements SessionInputController {
 				);
 			}),
 		]);
+	}
+	/** Check a durable claim in the same synchronous step that submits its prompt. */
+	async admitHeartbeat(
+		key: `heartbeat:${string}`,
+		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
+	): Promise<boolean> {
+		if (this.suspended) return false;
+		for (const a of this.actions.values()) if (a.held.id === key && !a.written) return false;
+		const input = prepare();
+		if (!input) return false;
+		await this.admitLocal(input, key).accepted;
+		return true;
+	}
+	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
+	retractHeartbeats(key?: `heartbeat:${string}`) {
+		for (const a of this.actions.values()) {
+			if (a.written || (key !== undefined && this.injected.includes(a)) || !a.held.id.startsWith("heartbeat:"))
+				continue;
+			if (key === undefined || a.held.id === key)
+				this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
+		}
 	}
 	private admitLocal(input: SessionInput, id: string): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
@@ -278,7 +301,9 @@ export class DaemonInput implements SessionInputController {
 			try {
 				const committed = await this.port.run(
 					batch.map((a) => a.input),
-					() => epoch === this.epoch,
+					() =>
+						epoch === this.epoch &&
+						batch.every((a) => !a.held.id.startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
 				if (!committed) {
 					if (this.suspended === "restart") return;
