@@ -110,7 +110,7 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 }
 
 describe("agentLoop with AgentMessage", () => {
-	it.each(["match", "miss", "steer", "stop", "abort", "hang"] as const)(
+	it.each(["match", "miss", "steer", "stop", "abort", "pre-emit abort", "hang"] as const)(
 		"pi-se6nm.10 selects a local response only at an eligible %s boundary",
 		async (kind) => {
 			const tool = {
@@ -172,10 +172,23 @@ describe("agentLoop with AgentMessage", () => {
 						return new Promise<never>(() => {});
 					}
 					if (kind === "abort") controller.abort();
+					// Let the selection race settle first, then abort before the loop emits.
+					if (kind === "pre-emit abort") queueMicrotask(() => queueMicrotask(() => controller.abort()));
 					return local;
 				},
 			);
-			if (kind === "abort" || kind === "hang") await expect(run).rejects.toThrow("Request was aborted");
+			const aborted = kind === "abort" || kind === "pre-emit abort" || kind === "hang";
+			if (kind === "hang") {
+				let checkpoint: ReturnType<typeof setImmediate> | undefined;
+				const mustNotReach = new Promise<never>((_, reject) => {
+					checkpoint = setImmediate(() => reject(new Error("Source still pending at the next event-loop turn")));
+				});
+				try {
+					await expect(Promise.race([run, mustNotReach])).rejects.toThrow("Request was aborted");
+				} finally {
+					if (checkpoint) clearImmediate(checkpoint);
+				}
+			} else if (aborted) await expect(run).rejects.toThrow("Request was aborted");
 			else await run;
 			const localResults = events.filter(
 				(event) =>
@@ -188,7 +201,7 @@ describe("agentLoop with AgentMessage", () => {
 				kind === "match" ? 1 : 0,
 			);
 			expect(tool.execute).toHaveBeenCalledTimes(kind === "match" ? 2 : 1);
-			expect(requests).toEqual(kind === "stop" || kind === "abort" || kind === "hang" ? [origin] : [origin, final]);
+			expect(requests).toEqual(kind === "stop" || aborted ? [origin] : [origin, final]);
 			expect(events.filter((event) => event.type === "message_update" && event.message === local)).toEqual([]);
 		},
 	);

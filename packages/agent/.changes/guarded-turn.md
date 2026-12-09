@@ -1,0 +1,1 @@
+- Added an internal, test-only local response seam for the guarded-turn fixture. Ordinary sessions keep the provider response path.

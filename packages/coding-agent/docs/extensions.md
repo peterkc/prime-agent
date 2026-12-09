@@ -2016,7 +2016,7 @@ The session emits attributed tool execution events and keeps audit records of ne
 
 ### Guarded turn fixture
 
-`ctx.stageGuardedTurn` is `undefined` in ordinary sessions. Only the designated tool in a session built with the internal read-only fixture receives it. A match selects one native tool call before streaming. It does not grant approval or replay a staged call.
+The fixture is off by default. `ctx.stageGuardedTurn` is `undefined` in ordinary sessions. Only the designated tool in a session built with the internal read-only fixture receives it. A match selects one native tool call before streaming. It does not grant approval or replay a staged call.
 
 A miss uses the ordinary provider path. If the origin marker write fails and rollback cannot repair the session file, the run ends with an error instead of calling the provider.
 

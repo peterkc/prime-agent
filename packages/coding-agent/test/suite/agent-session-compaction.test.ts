@@ -205,7 +205,7 @@ describe("AgentSession compaction", () => {
 	});
 
 	it("pi-se6nm.10 keeps post-compaction context usage anchored to the real response before a local pair", async () => {
-		const h = await createHarness({ persistSession: true });
+		const h = await createHarness({ persistSession: true, settings: { compaction: { enabled: true } } });
 		harnesses.push(h);
 		const model = h.getModel();
 		h.sessionManager.appendModelChange(model.provider, model.id);
@@ -229,7 +229,10 @@ describe("AgentSession compaction", () => {
 			isError: false,
 			timestamp: Date.now(),
 		});
-		const restored = await createHarness({ existingSessionFile: h.session.sessionFile! });
+		const restored = await createHarness({
+			existingSessionFile: h.session.sessionFile!,
+			settings: { compaction: { enabled: true } },
+		});
 		harnesses.push(restored);
 		const tokens = restored.session.getContextUsage()?.tokens;
 		expect(tokens).not.toBeNull();
