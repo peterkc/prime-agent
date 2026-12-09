@@ -12283,30 +12283,10 @@ export class AgentSession {
 						return messageController.family();
 					},
 					awaitPendingChildPublication: (selector) => this._awaitPendingRlmChildPublication(selector),
-					observeSend: (cell) => {
-						const spawn = this._rlmSpawnRun;
-						if (
-							!spawn ||
-							spawn.childSessionId !== this.sessionId ||
-							spawn.parentTaskAccepted ||
-							spawn.ownerActiveSessionId === undefined
-						)
-							return;
-						const spawnOrigin = this._isSpawnSendOrigin(spawn, cell);
-						return (receipt) => {
-							if (
-								spawn.childSessionId === this.sessionId &&
-								!spawn.parentTaskAccepted &&
-								receipt.target.activeSessionId === spawn.ownerActiveSessionId &&
-								receipt.target.sessionId === spawn.ownerSessionId &&
-								receipt.deliveryStatus === "delivered"
-							) {
-								if (spawnOrigin) spawn.spawnReported = true;
-								else if (spawn.spawnReported === false) spawn.spawnReported = undefined;
-							}
-						};
-					},
 					sendAgentMessage: async (input) => {
+						const binding = this._rlmSpawnRun;
+						const spawn =
+							binding?.childSessionId === this.sessionId && !binding.parentTaskAccepted ? binding : undefined;
 						const receipt = await this.handleAgentMessageHostRequest("agent_message.send", {
 							target: input.target,
 							message: input.message,
@@ -12315,6 +12295,24 @@ export class AgentSession {
 							...(input.canWait !== undefined ? { canWait: input.canWait } : {}),
 							...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
 						});
+						if (
+							spawn &&
+							spawn.childSessionId === this.sessionId &&
+							!spawn.parentTaskAccepted &&
+							spawn.ownerActiveSessionId !== undefined
+						) {
+							const exactOwner =
+								receipt.target.activeSessionId === spawn.ownerActiveSessionId &&
+								receipt.target.sessionId === spawn.ownerSessionId;
+							if (
+								exactOwner &&
+								(receipt.deliveryStatus === "delivered" || receipt.deliveryStatus === "queued")
+							) {
+								spawn.spawnReported = true;
+							} else if ((exactOwner || input.receiverRole === "parent") && spawn.spawnReported === false) {
+								spawn.spawnReported = undefined;
+							}
+						}
 						if (this._rlmDepth > 0) {
 							let addressedParent = input.receiverRole === "parent";
 							if (input.receiverRole === undefined && messageController.family) {
@@ -12767,44 +12765,44 @@ export class AgentSession {
 		return { accepted: true, retry_after_ms: undefined };
 	}
 
-	private _isSpawnSendOrigin(spawn: RlmChildRun, cell: PythonToolCallContext | undefined): boolean {
-		// A detached cell or a batched turn cannot identify the spawn as the send's origin.
-		if (!cell || cell.signal.aborted || !this.agent.state.pendingToolCalls.has(cell.toolCallId)) return false;
-		const [active, ...others] = this._actionStore.activeActions();
-		if (others.length || active?.lifecycle.state !== "running" || active.payload.kind !== "turn") return false;
-		const message = primaryDeliveryRecord(active).message;
-		return isAgentSessionMessage(message) && message.details.id === `spawn:${spawn.id}`;
-	}
-
 	private _getChildStatus(): ChildStatus[] {
 		const result: ChildStatus[] = [];
-		for (const { rlm_child_id: childId, last_activity_at: lastActivityAt } of this._buildRlmSubagentList()
-			.subagents) {
-			const retained = this._rlmChildSessions.get(childId);
-			const run = this._activeRlmChildRuns.get(childId) ?? retained?.run;
-			const child = run?.session ?? retained?.session;
+		const append = (childId: string, run: RlmChildRun | undefined, child: AgentSession | undefined) => {
 			if (
 				!run ||
 				run.ownerSessionId !== this.sessionId ||
 				child?._rlmSpawnRun !== run ||
 				run.childSessionId !== child.sessionId ||
+				this._deletingRlmChildren.has(childId) ||
 				run.status === "cancelled" ||
 				run.detachedDeletion ||
 				this._deletedRlmChildIds.has(childId) ||
 				this._rlmChildCleanupFailures.has(childId)
 			)
-				continue;
+				return;
 			let status: ChildStatus["status"] = "unknown";
 			if (child.isStreaming) status = "running";
 			else if (!run.parentTaskAccepted && run.status === "done") status = "settled";
 			else if (!run.parentTaskAccepted && run.status === "error") status = "error";
+			else if (!child.isSessionActive && !child._disposing && !child._disposed && run.status !== "queued")
+				status = "idle";
 			result.push({
 				childId,
 				runId: run.id,
 				status,
-				reported: run.parentTaskAccepted ? "unknown" : (run.spawnReported ?? "unknown"),
-				...(lastActivityAt === undefined ? {} : { lastActivityAt }),
+				reported:
+					run.parentTaskAccepted || run.ownerActiveSessionId === undefined
+						? "unknown"
+						: (run.spawnReported ?? "unknown"),
+				...(run.lastActivityAt === undefined ? {} : { lastActivityAt: run.lastActivityAt }),
 			});
+		};
+		for (const run of this._activeRlmChildRuns.values()) {
+			append(run.id, run, run.session ?? this._rlmChildSessions.get(run.id)?.session);
+		}
+		for (const [childId, { session, run }] of this._rlmChildSessions) {
+			if (!this._activeRlmChildRuns.has(childId) && session._rlmSessionDir)
+				append(childId, run, run?.session ?? session);
 		}
 		return result;
 	}
