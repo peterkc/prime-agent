@@ -12287,6 +12287,13 @@ export class AgentSession {
 						const binding = this._rlmSpawnRun;
 						const spawn =
 							binding?.childSessionId === this.sessionId && !binding.parentTaskAccepted ? binding : undefined;
+						if (
+							spawn?.spawnReported === false &&
+							input.receiverRole !== "sibling" &&
+							input.receiverRole !== "child"
+						) {
+							spawn.spawnReported = undefined;
+						}
 						const receipt = await this.handleAgentMessageHostRequest("agent_message.send", {
 							target: input.target,
 							message: input.message,
@@ -12309,8 +12316,6 @@ export class AgentSession {
 								(receipt.deliveryStatus === "delivered" || receipt.deliveryStatus === "queued")
 							) {
 								spawn.spawnReported = true;
-							} else if ((exactOwner || input.receiverRole === "parent") && spawn.spawnReported === false) {
-								spawn.spawnReported = undefined;
 							}
 						}
 						if (this._rlmDepth > 0) {
@@ -12781,7 +12786,7 @@ export class AgentSession {
 			)
 				return;
 			let status: ChildStatus["status"] = "unknown";
-			if (child.isStreaming) status = "running";
+			if (child.isStreaming || run.status === "running") status = "running";
 			else if (!run.parentTaskAccepted && run.status === "done") status = "settled";
 			else if (!run.parentTaskAccepted && run.status === "error") status = "error";
 			else if (!child.isSessionActive && !child._disposing && !child._disposed && run.status !== "queued")
