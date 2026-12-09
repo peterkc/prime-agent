@@ -47,6 +47,7 @@ interface MeshConfiguration {
 export interface MeshSession {
 	readonly endpoint: AgentSessionMessageEndpoint;
 	readonly path: string;
+	readonly creating?: boolean;
 }
 
 interface HostedName {
@@ -68,6 +69,7 @@ interface DirectoryEntry {
 	readonly name: string;
 	readonly principal: string;
 	readonly homeSocket: string;
+	readonly idOnly?: boolean;
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -218,7 +220,15 @@ function directoryEntries(root: string): DirectoryEntry[] {
 					typeof value.homeSocket !== "string"
 				)
 					return [];
-				return [{ sessionId: id, name: value.name, principal: value.principal, homeSocket: value.homeSocket }];
+				return [
+					{
+						sessionId: id,
+						name: value.name,
+						principal: value.principal,
+						homeSocket: value.homeSocket,
+						idOnly: value.idOnly === true,
+					},
+				];
 			} catch (error) {
 				console.error(meshError(error));
 				return [];
@@ -235,6 +245,7 @@ function sessionInfo(file: string, sessionId: string): HostedName & { name?: str
 	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
 	let name: string | undefined;
 	for (const [index, line] of lines.slice(1).entries()) {
+		if (!/"type"\s*:\s*"session_info"/.test(line)) continue;
 		try {
 			const entry = object(JSON.parse(line));
 			if (entry?.type === "session_info" && typeof entry.name === "string") name = entry.name.trim() || undefined;
@@ -251,7 +262,7 @@ export function withMeshName<T>(root: string, claimant: HostedName, name: string
 	const lock = acquireSessionLease(join(root, "names"));
 	try {
 		for (const entry of directoryEntries(root)) {
-			if (entry.sessionId === claimant.sessionId) continue;
+			if (entry.sessionId === claimant.sessionId || entry.idOnly) continue;
 			let holder: HostedName & { name?: string };
 			try {
 				const record = readEnrollment(root, entry.sessionId);
@@ -268,15 +279,19 @@ export function withMeshName<T>(root: string, claimant: HostedName, name: string
 					`Session name ${JSON.stringify(name)} is already used by ${holder.sessionId}`,
 				);
 		}
-		return write();
+		const result = write();
+		const ownPath = directoryPath(root, claimant.sessionId);
+		const existing = json(ownPath);
+		if (existing?.idOnly === true) writeAtomic(ownPath, JSON.stringify({ ...existing, name, idOnly: false }));
+		return result;
 	} finally {
 		lock.release();
 	}
 }
 
-function endpointName(row: DirectoryEntry, root: string): string {
+function endpointName(row: DirectoryEntry, root: string): string | undefined {
 	const record = readEnrollment(root, row.sessionId);
-	if (!record || !existsSync(record.sessionFile)) return row.name;
+	if (row.idOnly || !record || !existsSync(record.sessionFile)) return undefined;
 	return sessionInfo(record.sessionFile, row.sessionId).name ?? row.sessionId;
 }
 
@@ -410,19 +425,30 @@ export class CotalMesh {
 			});
 			await endpoint.start();
 			row.abort.signal.throwIfAborted();
-			const current = sessionInfo(file, id);
 			mkSecretDir(join(meshRoot, "directory"));
-			withMeshName(meshRoot, current, current.name ?? id, () =>
-				writeAtomic(
-					directoryPath(meshRoot, id),
-					JSON.stringify({
-						sessionId: id,
-						name: current.name ?? id,
-						principal: endpoint.card.id,
-						homeSocket: this.socket,
-					}),
-				),
-			);
+			await waitForNameLease(meshRoot, row.abort.signal, () => {
+				const current = sessionInfo(file, id);
+				const name = current.name ?? id;
+				const publish = (idOnly: boolean) =>
+					writeAtomic(
+						directoryPath(meshRoot, id),
+						JSON.stringify({
+							sessionId: id,
+							name,
+							principal: endpoint.card.id,
+							homeSocket: this.socket,
+							idOnly,
+						}),
+					);
+				try {
+					withMeshName(meshRoot, current, name, () => publish(false));
+				} catch (error) {
+					if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
+						throw error;
+					console.warn(`Mesh session ${id} is reachable only by ID: ${meshError(error)}`);
+					publish(true);
+				}
+			});
 			row.connected = true;
 			row.failure = undefined;
 		} catch (error) {
@@ -517,7 +543,7 @@ export class CotalMesh {
 				const exact = rows.find((entry) => entry.sessionId === selector);
 				return exact
 					? [exact]
-					: rows.filter((entry) => endpointName(entry, meshRoot).toLowerCase() === selector.toLowerCase());
+					: rows.filter((entry) => endpointName(entry, meshRoot)?.toLowerCase() === selector.toLowerCase());
 			};
 			let matches = find(target);
 			const separator = target.indexOf("/");
@@ -592,16 +618,15 @@ export class CotalMesh {
 		const renew = redelivery && setInterval(() => redelivery.working(), Math.max(1, redelivery.ackWaitMs / 2));
 		let cancel: (() => void) | undefined;
 		try {
-			if (!/^[A-Za-z0-9-]+$/.test(id) || !message.parts.every((part) => part.kind === "text"))
-				throw new Error("Unsupported mesh payload");
-			const marked =
-				message.parts.length > 1 && message.parts[0]?.kind === "text" && message.parts[0].text === CAN_WAIT;
-			const text = normalizeAgentSessionMessage(
-				message.parts
-					.slice(marked ? 1 : 0)
-					.map((part) => (part.kind === "text" ? part.text : ""))
-					.join("\n"),
-			);
+			let payload: ReturnType<typeof parseDelivery>;
+			try {
+				payload = parseDelivery(message);
+			} catch (error) {
+				console.warn(`Rejected mesh delivery: ${meshError(error)}`);
+				delivery.ack();
+				return;
+			}
+			const { text, scheduling } = payload;
 			const destination = row.session.endpoint;
 			const { meshRoot } = this.chosen;
 			const sender = directoryEntries(meshRoot).find((entry) => entry.principal === message.from.id);
@@ -621,7 +646,6 @@ export class CotalMesh {
 						: sourceInfo
 							? "sibling"
 							: undefined;
-			const scheduling = parseAgentMessageScheduling({ canWait: marked, replyTo: message.replyTo });
 			const from: AgentSessionMessageEndpoint = {
 				sessionId: sender?.sessionId ?? message.from.id,
 				sessionName: sourceInfo?.name ?? message.from.name,
@@ -689,4 +713,37 @@ async function untilConnected(row: Resident, endpoint: CotalEndpoint, deadline: 
 		endpoint.off("transport", changed);
 		row.abort.signal.removeEventListener("abort", closed);
 	}
+}
+
+/** Use main's bounded, yielding directory lock wait for the shared name check. */
+async function waitForNameLease(root: string, signal: AbortSignal, action: () => void) {
+	const names = canonicalSessionPath(join(root, "names"));
+	for (let attempt = 0; ; attempt++) {
+		signal.throwIfAborted();
+		try {
+			action();
+			return;
+		} catch (error) {
+			if (!(error instanceof SessionAlreadyActiveError) || error.sessionPath !== names || attempt === 99)
+				throw error;
+			await new Promise<void>((done) => setTimeout(done, 10));
+		}
+	}
+}
+
+/** Permanent format errors are not recoverable by broker redelivery. */
+function parseDelivery(message: unknown) {
+	const envelope = object(message);
+	if (typeof envelope?.id !== "string" || !/^[A-Za-z0-9-]+$/.test(envelope.id))
+		throw new Error("Invalid mesh message ID");
+	if (!Array.isArray(envelope.parts)) throw new Error("Missing mesh text parts");
+	const parts = envelope.parts.map((part: unknown) => {
+		const item = object(part);
+		if (item?.kind !== "text" || typeof item.text !== "string") throw new Error("Unsupported mesh message part");
+		return item.text;
+	});
+	const marked = parts.length > 1 && parts[0] === CAN_WAIT;
+	const text = normalizeAgentSessionMessage(parts.slice(marked ? 1 : 0).join("\n"));
+	const scheduling = parseAgentMessageScheduling({ canWait: marked, replyTo: envelope.replyTo });
+	return { text, scheduling };
 }

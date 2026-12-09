@@ -35,7 +35,8 @@ import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } fro
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { deliverCotalMessage, familyMessageHostHandlers } from "../../src/daemon/messages.ts";
-import { request } from "../../src/daemon/protocol.ts";
+import { request, type WorkerInbound } from "../../src/daemon/protocol.ts";
+import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
@@ -262,6 +263,7 @@ describe("authenticated standalone broker", () => {
 		const durable = Promise.withResolvers<void>();
 		const acked = Promise.withResolvers<void>();
 		const duplicateAck = vi.fn();
+		let confirmed = false;
 		const on = CotalEndpoint.prototype.on;
 		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
 			if (name !== "message") return on.call(this, name, listener);
@@ -271,6 +273,7 @@ describe("authenticated standalone broker", () => {
 					{
 						...delivery,
 						ack() {
+							confirmed = true;
 							delivery.ack();
 							acked.resolve();
 						},
@@ -299,7 +302,8 @@ describe("authenticated standalone broker", () => {
 		expect(receipt).toMatchObject({ from: { sessionId: "a" }, target: { sessionId: "b" }, deliveryStatus: "stored" });
 		try {
 			expect(await delivered.promise).toBe("hello");
-			expect(await Promise.race([acked.promise.then(() => true), Promise.resolve(false)])).toBe(false);
+			await new Promise<void>((done) => setImmediate(done));
+			expect(confirmed).toBe(false);
 		} finally {
 			durable.resolve();
 		}
@@ -643,6 +647,127 @@ describe("authenticated standalone broker", () => {
 		}
 	});
 
+	it("waits for a concurrent name claim during enrollment", async () => {
+		const mesh = createMesh("names-contention");
+		const owner = {};
+		const deliver = Promise.withResolvers<void>();
+		await mesh.register(session("receiver"), owner, async () => deliver.resolve());
+		const blocked = Promise.withResolvers<void>();
+		const schedule = globalThis.setTimeout;
+		const lock = acquireSessionLease(join(meshRoot, "names"));
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((run, ms, ...args) => {
+			if (ms === 10) blocked.resolve();
+			return schedule(run, ms, ...args);
+		});
+		const registered = mesh.register(session("sender"), owner, receiveNothing);
+		try {
+			expect(await Promise.race([registered.then(() => "registered"), blocked.promise.then(() => "blocked")])).toBe(
+				"blocked",
+			);
+		} finally {
+			lock.release();
+			timer.mockRestore();
+			await registered;
+		}
+		await expect(mesh.send("sender", owner, "receiver", "message", {})).resolves.toMatchObject({
+			deliveryStatus: "stored",
+		});
+		await deliver.promise;
+	});
+
+	it.each([
+		["non-text part", { parts: [{ kind: "image" }] }],
+		["empty text", { parts: [{ kind: "text", text: " " }] }],
+		["overlong text", { parts: [{ kind: "text", text: "x".repeat(16_385) }] }],
+		["bad reply", { replyTo: "!!" }],
+		["bad ID", { id: "!!" }],
+	])("records and acknowledges a permanent rejection: %s", async (_, patch) => {
+		const mesh = createMesh("reject-invalid");
+		const owner = {};
+		const on = CotalEndpoint.prototype.on;
+		const events: string[] = [];
+		const marked = Promise.withResolvers<void>();
+		vi.spyOn(console, "warn").mockImplementation((line) => {
+			if (String(line).startsWith("Rejected mesh delivery:")) events.push("record");
+		});
+		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
+			if (name !== "message") return on.call(this, name, listener);
+			return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
+				listener(
+					{ ...msg, ...patch },
+					{
+						...delivery,
+						ack() {
+							events.push("ack");
+							delivery.ack();
+						},
+					},
+					meta,
+				);
+				// The validator and immediate permanent disposition are synchronous at this seam.
+				marked.resolve();
+			});
+		});
+		const handoff = vi.fn(receiveNothing);
+		await mesh.register(session("source"), owner, receiveNothing);
+		await mesh.register(session("receiver"), owner, handoff);
+		await mesh.send("source", owner, "receiver", "invalid after ingress", {});
+		await marked.promise;
+		expect(events).toEqual(["record", "ack"]);
+		expect(handoff).not.toHaveBeenCalled();
+	});
+
+	it("skips a deleted root's stale name and parses only header and name entries", async () => {
+		const mesh = createMesh("stale-names");
+		const owner = {};
+		const old = session("old", "shared");
+		await mesh.register(old, owner, receiveNothing);
+		await mesh.remove("old", owner);
+		rmSync(old.path);
+		const fresh = session("fresh", "shared");
+		const longMessage = JSON.stringify({ type: "message", message: "a".repeat(40_000) });
+		writeFileSync(fresh.path, `${longMessage}\n`, { flag: "a" });
+		const parse = JSON.parse;
+		const parsedMessage = vi.fn();
+		vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+			if (text === longMessage) parsedMessage();
+			return parse(text, reviver);
+		});
+		await mesh.register(session("sender"), owner, receiveNothing);
+		const received = Promise.withResolvers<void>();
+		await mesh.register(fresh, owner, async () => received.resolve());
+		await expect(mesh.send("sender", owner, "shared", "message", {})).resolves.toMatchObject({
+			target: { sessionId: "fresh" },
+		});
+		await received.promise;
+		expect(parsedMessage).not.toHaveBeenCalled();
+	});
+
+	it("enrolls a pre-existing conflicting session by ID without admitting the conflicting name", async () => {
+		const mesh = createMesh("legacy-names");
+		const owner = {};
+		const legacy = session("legacy", "Shared", join(root, "parent.jsonl"));
+		const routed: string[] = [];
+		const received = Promise.withResolvers<void>();
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		await mesh.register(session("holder", "shared"), owner, async () => {
+			routed.push("holder");
+			received.resolve();
+		});
+		await mesh.register(legacy, owner, async () => {
+			routed.push("legacy");
+		});
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("only by ID"));
+		await expect(mesh.send("legacy", owner, "shared", "by name", {})).resolves.toMatchObject({
+			target: { sessionId: "holder" },
+		});
+		await received.promise;
+		await expect(mesh.send("holder", owner, "legacy", "by ID", {})).resolves.toMatchObject({
+			target: { sessionId: "legacy" },
+		});
+		expect(routed[0]).toBe("holder");
+	});
+
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
 		configure(await createSpaceAuth("prime"), server);
 		const mesh = createMesh("bad-auth");
@@ -787,7 +912,7 @@ it("refuses a broker persistence confirmation if controlled stop interrupts it",
 	expect(JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
 });
 
-async function configureLocalModel(hold?: string) {
+async function configureLocalModel(hold?: string, cell?: string) {
 	const held = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const server = createModelServer(async (req, res) => {
@@ -805,7 +930,26 @@ async function configureLocalModel(hold?: string) {
 				id: "local",
 				object: "chat.completion.chunk",
 				model: "echo",
-				choices: [{ index: 0, delta: { content: "ack" }, finish_reason: "stop" }],
+				choices: [
+					{
+						index: 0,
+						...(cell && prompt === "send while refused"
+							? {
+									delta: {
+										tool_calls: [
+											{
+												index: 0,
+												id: "call_send",
+												type: "function",
+												function: { name: "ipython", arguments: JSON.stringify({ code: cell }) },
+											},
+										],
+									},
+									finish_reason: "tool_calls",
+								}
+							: { delta: { content: "ack" }, finish_reason: "stop" }),
+					},
+				],
 			};
 			res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
 		}
@@ -895,14 +1039,23 @@ function entriesFor(path: string, cotalId: string | undefined): string[] {
 		});
 }
 
-async function startSupervisorFixture() {
+async function startSupervisorFixture(inspectReply?: (frame: WorkerInbound) => void) {
 	const ready = Promise.withResolvers<void>();
 	const running = supervise(
-		() =>
-			fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+		() => {
+			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
 				stdio: ["ignore", "ignore", "inherit", "ipc"],
 				execArgv: [],
-			}),
+			});
+			if (inspectReply) {
+				const send = child.send.bind(child);
+				child.send = ((frame: WorkerInbound, done: (error: Error | null) => void) => {
+					inspectReply(frame);
+					return send(frame, done);
+				}) as ChildProcess["send"];
+			}
+			return child;
+		},
 		() => ready.resolve(),
 	);
 	let active = true;
@@ -927,3 +1080,117 @@ async function brokerInbox(server: string, auth: SpaceAuth, identity: string, li
 		await nc.close();
 	}
 }
+
+describe("refused mesh in a real worker", () => {
+	let refusalCodes: string[];
+	let parent: { activeSessionId: string; sessionPath: string };
+	beforeEach(async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		vi.stubEnv(
+			`${ENV_PREFIX}_KERNEL_VENV`,
+			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+		);
+		configure(await createSpaceAuth("prime"), `nats://127.0.0.1:${await reserveLoopback()}`);
+		writeFileSync(join(meshRoot, "signer.json"), "{}", { mode: 0o600 });
+		await configureLocalModel(
+			undefined,
+			`await rlm.spawn("child work", name="target")
+await agent_message.send("must not arrive", receiver_role="child", receiver_name="target")`,
+		);
+		refusalCodes = [];
+		await startSupervisorFixture((frame) => {
+			if (frame.type === "family_result" && !frame.reply.success) refusalCodes.push(frame.reply.code);
+		});
+		parent = (await request({ type: "create", cwd: root, name: "parent" })) as typeof parent;
+		bodyAt = performance.now();
+	});
+	it("does not fall back to native delivery for a local child", async () => {
+		await request({ type: "prompt", activeSessionId: parent.activeSessionId, message: "send while refused" });
+		await request({ type: "wait_for_idle", activeSessionId: parent.activeSessionId });
+		const records = readChildLedger(parent.sessionPath);
+		expect(records).toHaveLength(1);
+		expect(refusalCodes).toEqual(["mesh_not_stored"]);
+		expect(readFileSync(parent.sessionPath, "utf8")).toContain("Message was not stored");
+		expect(readFileSync(childSessionPath(parent.sessionPath, records[0]!.id), "utf8")).not.toContain(
+			'"customType":"agent_message"',
+		);
+	});
+});
+
+it("preserves exact-case native selection of siblings", async () => {
+	const me = { kind: "local" as const, cwd: root, endpoint: session("source").endpoint };
+	const lower = vi.fn();
+	const upper = vi.fn();
+	const handlers = familyMessageHostHandlers(
+		() => me,
+		async () => [
+			{
+				kind: "remote",
+				relationship: "sibling",
+				active: true,
+				cwd: root,
+				endpoint: session("lower", "worker").endpoint,
+				send: lower,
+			},
+			{
+				kind: "remote",
+				relationship: "sibling",
+				active: true,
+				cwd: root,
+				endpoint: session("upper", "Worker").endpoint,
+				send: upper,
+			},
+		],
+	);
+	await handlers["agent_message.send"]!({ message: "only lower", receiver_role: "sibling", receiver_name: "worker" });
+	expect(lower).toHaveBeenCalledOnce();
+	expect(upper).not.toHaveBeenCalled();
+});
+
+it("waits for a local child to finish opening before sending through Cotal", async () => {
+	const parent = { kind: "local" as const, cwd: root, endpoint: session("parent").endpoint };
+	const childPath = join(root, "child.jsonl");
+	const faux = fauxProvider({ provider: "faux-cotal-opening", models: [{ id: "echo" }] });
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"),
+		modelsPath: join(root, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const runtime = await openHostedSession({
+		descriptor: { activeSessionId: "child", cwd: root, sessionPath: childPath, name: "child" },
+		modelRuntime,
+		agentDir: root,
+		create: { depth: 1 },
+		selection: { model: faux.getModel() },
+	});
+	cleanups.push(() => runtime.close("restart"));
+	const opening = Promise.withResolvers<typeof runtime>();
+	const waiting = Promise.withResolvers<void>();
+	const send = vi.fn();
+	const handlers = familyMessageHostHandlers(
+		() => parent,
+		async () => [
+			{
+				kind: "local",
+				relationship: "child",
+				cwd: root,
+				endpoint: runtime.current().endpoint,
+				awaitRuntime: async () => {
+					waiting.resolve();
+					return opening.promise;
+				},
+			},
+		],
+		send,
+	);
+	const sending = handlers["agent_message.send"]!({ message: "wait", receiver_role: "child", receiver_name: "child" });
+	try {
+		expect(await Promise.race([waiting.promise.then(() => "waiting"), sending.then(() => "sent")])).toBe("waiting");
+		expect(send).not.toHaveBeenCalled();
+	} finally {
+		opening.resolve(runtime);
+		await sending;
+	}
+	expect(send).toHaveBeenCalledExactlyOnceWith("child", "wait", {});
+});

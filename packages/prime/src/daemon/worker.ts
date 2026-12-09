@@ -376,7 +376,10 @@ export async function openHostedSession({
 		await session.bindExtensions({ mode: "rpc" });
 		if (mesh) {
 			meshSessionId = session.sessionId;
-			await mesh.register({ endpoint: current().endpoint, path: lease.sessionPath }, current);
+			await mesh.register(
+				{ endpoint: current().endpoint, path: lease.sessionPath, creating: create !== undefined },
+				current,
+			);
 		}
 		scheduled.start();
 		const recovered = create ? [] : inputController.recover(lease);

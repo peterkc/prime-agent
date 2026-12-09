@@ -259,8 +259,19 @@ export function familyMessageHostHandlers(
 		const rate = limiter.tryConsume(key);
 		if (!rate.ok) throw new Error(`Agent messaging rate limit exceeded; retry after ${rate.retryAfterMs}ms`);
 		try {
-			if (meshSend)
+			if (meshSend) {
+				if (
+					typeof target !== "string" &&
+					target.kind === "local" &&
+					target.awaitRuntime &&
+					!(await target.awaitRuntime())
+				)
+					throw new DaemonError(
+						"mesh_not_stored",
+						"Message was not stored: target family session is not available",
+					);
 				return await meshSend(typeof target === "string" ? target : target.endpoint.sessionId, message, scheduling);
+			}
 			if (typeof target === "string")
 				throw new Error('Name-only agent messages require agentMessageTransport "cotal"');
 			const member = target;
@@ -399,10 +410,7 @@ export function familyMessageHostHandlers(
 }
 
 function matchesTarget({ endpoint, childId }: FamilyRow, selector: string): boolean {
-	return (
-		[endpoint.activeSessionId, endpoint.sessionId, childId].includes(selector) ||
-		endpoint.sessionName?.toLowerCase() === selector.toLowerCase()
-	);
+	return [endpoint.activeSessionId, endpoint.sessionId, endpoint.sessionName, childId].includes(selector);
 }
 
 function summarize(row: LocalFamilyRow | Member, isCurrent: boolean, messages?: readonly AgentMessage[]) {
