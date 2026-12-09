@@ -387,7 +387,7 @@ async function runLoop(
 			}
 
 			const localResponse = localResponseSource
-				? await localResponseSource(lastTurn, config.model, signal)
+				? await maybePromiseWithAbort(localResponseSource(lastTurn, config.model, signal), signal)
 				: undefined;
 			let message: AssistantMessage;
 			if (localResponse) {

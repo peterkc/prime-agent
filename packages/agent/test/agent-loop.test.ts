@@ -110,7 +110,7 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 }
 
 describe("agentLoop with AgentMessage", () => {
-	it.each(["match", "miss", "steer", "stop", "abort"] as const)(
+	it.each(["match", "miss", "steer", "stop", "abort", "hang"] as const)(
 		"pi-se6nm.10 selects a local response only at an eligible %s boundary",
 		async (kind) => {
 			const tool = {
@@ -167,11 +167,15 @@ describe("agentLoop with AgentMessage", () => {
 				stream,
 				(previous) => {
 					if (previous?.message !== origin || kind === "miss") return;
+					if (kind === "hang") {
+						queueMicrotask(() => controller.abort());
+						return new Promise<never>(() => {});
+					}
 					if (kind === "abort") controller.abort();
 					return local;
 				},
 			);
-			if (kind === "abort") await expect(run).rejects.toThrow("Request was aborted");
+			if (kind === "abort" || kind === "hang") await expect(run).rejects.toThrow("Request was aborted");
 			else await run;
 			const localResults = events.filter(
 				(event) =>
@@ -184,7 +188,7 @@ describe("agentLoop with AgentMessage", () => {
 				kind === "match" ? 1 : 0,
 			);
 			expect(tool.execute).toHaveBeenCalledTimes(kind === "match" ? 2 : 1);
-			expect(requests).toHaveLength(kind === "stop" || kind === "abort" ? 1 : 2);
+			expect(requests).toEqual(kind === "stop" || kind === "abort" || kind === "hang" ? [origin] : [origin, final]);
 			expect(events.filter((event) => event.type === "message_update" && event.message === local)).toEqual([]);
 		},
 	);

@@ -431,7 +431,7 @@ export interface ExecuteToolResult {
 
 /** Context available to the executing registered tool, not to event or command handlers. */
 export interface ExtensionToolContext extends ExtensionContext {
-	/** Internal opt-in read-only fixture. Unavailable to ordinary sessions. */
+	/** Internal opt-in fixture: stages one local reply for the immediate continuation. Unavailable to ordinary sessions. */
 	stageGuardedTurn?: () => Promise<boolean>;
 	executeTool(name: string, args: unknown): Promise<ExecuteToolResult>;
 }
