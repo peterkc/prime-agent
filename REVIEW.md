@@ -36,9 +36,10 @@ Advisory findings **Nit** at most, and mark Pre-existing findings
 - Missing or incorrect `.changes` fragments when the base's changelog rules
   require them. Flag any direct edit to `packages/*/CHANGELOG.md` outside
   release work.
-- Missing or failing check evidence for the reviewed head. Use the base's
-  `npm run check`, test-policy checker, fork PR checker, and Fork CI as applicable.
-  The check command can write files. Do not run it in a shared checkout.
+- A failing Fork CI run on the reviewed head. The base's `npm run check`,
+  test-policy checker and fork PR checker run locally; a hosted reviewer does
+  not flag the absence of their output. The check command can write files. Do
+  not run it in a shared checkout.
 
 ## What to skip
 
