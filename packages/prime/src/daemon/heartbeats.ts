@@ -5,9 +5,11 @@ import type { SessionInput } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
-import { type DaemonInput, HEARTBEAT_PROMPT_CUSTOM_TYPE, type HeartbeatActivity } from "./input.ts";
+import type { DaemonInput, HeartbeatActivity } from "./input.ts";
 import type { SessionLease } from "./lease.ts";
 import { writeAtomic } from "./storage.ts";
+
+const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
 
 const DELIVERY_MODE = Type.Union([Type.Literal("steer"), Type.Literal("follow_up")]);
 const scheduleSchema = Type.Union([

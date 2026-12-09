@@ -14,7 +14,6 @@ import type { SessionLease } from "./lease.ts";
 import { DaemonError } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
-export const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
 export type HeartbeatActivity = Pick<
 	AgentSession,
 	"isCompacting" | "isRetrying" | "isBashRunning" | "hasPendingBashMessages" | "pendingMessageCount" | "isStreaming"
