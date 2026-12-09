@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAICompletions } from "../../../ai/src/providers/openai-completions.js";
 import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
+import { estimateTokens } from "../../src/core/compaction/compaction.js";
 import type { AgentCronJob } from "../../src/core/cron-jobs.js";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/types.js";
 import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ } from "../../src/core/guarded-turn.js";
@@ -206,6 +207,7 @@ describe("AgentSession model and extension characterization", () => {
 			readMode?: "denied" | "failed";
 			existingSessionFile?: string;
 			afterStage?: (h: Harness) => void;
+			compactAfterRead?: boolean;
 		} = {},
 	) {
 		const effects: string[] = [];
@@ -218,7 +220,10 @@ describe("AgentSession model and extension characterization", () => {
 			existingSessionFile: options.existingSessionFile,
 			persistSession: true,
 			tools: [],
-			settings: { compaction: { enabled: false }, retry: { enabled: false } },
+			settings: {
+				compaction: options.compactAfterRead ? { enabled: true, keepRecentTokens: 1 } : { enabled: false },
+				retry: { enabled: false },
+			},
 			guardedTurnFixture: options.off ? undefined : { isApproved: options.isApproved ?? (() => true) },
 			extensionFactories: [
 				(pi) => {
@@ -258,7 +263,11 @@ describe("AgentSession model and extension characterization", () => {
 						execute: async (_id, args) => {
 							effects.push(args.key);
 							if (options.readMode === "failed") throw new Error("uncertain read");
-							return { content: [{ type: "text", text: `value for ${args.key}` }], details: {} };
+							return {
+								content: [{ type: "text", text: `value for ${args.key}` }],
+								details: {},
+								terminate: options.compactAfterRead,
+							};
 						},
 					});
 				},
@@ -371,6 +380,45 @@ describe("AgentSession model and extension characterization", () => {
 						e.message.content.some((p) => p.type === "toolCall" && p.id === call.id),
 				),
 		).toEqual([]);
+	});
+
+	it("pi-se6nm.10 compacts a guarded turn with its real usage anchor and local content", async () => {
+		const { h, effects } = await guardedHarness({ compactAfterRead: true });
+		expect(h.settingsManager.getCompactionEnabled()).toBe(true);
+		h.setResponses([guardedProbe()]);
+		await h.session.prompt("Read the fixture before compacting.");
+		expect(effects).toEqual(["fixture"]);
+		expect(h.faux.state.callCount).toBe(1);
+		const history = conversationMessages(h.session);
+		const [, real, probeResult, local, readResult] = history;
+		expect(history.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"toolResult",
+		]);
+		if (real?.role !== "assistant" || local?.role !== "assistant") throw new Error("Missing assistant pair");
+		expect(real.usage.totalTokens).toBeGreaterThan(0);
+		expect(local.usage.totalTokens).toBe(0);
+		const marker = savedEntries(h).find((entry) => entry.customType === GUARDED_ORIGIN);
+		expect(marker?.data).toMatchObject({ responseTimestamp: local.timestamp });
+		const localTokens = estimateTokens(local) + estimateTokens(readResult);
+		expect(localTokens).toBeGreaterThan(0);
+		const expected = real.usage.totalTokens + estimateTokens(probeResult) + localTokens;
+
+		h.setResponses([
+			fauxAssistantMessage("Guarded fixture summary"),
+			fauxAssistantMessage("Guarded fixture turn summary"),
+		]);
+		const result = await h.session.compact();
+		expect(result.tokensBefore).toBe(expected);
+		expect(savedEntries(h).filter((entry) => entry.type === "compaction")).toEqual([
+			expect.objectContaining({
+				summary: expect.stringContaining("Guarded fixture summary"),
+				tokensBefore: expected,
+			}),
+		]);
 	});
 
 	it.each([

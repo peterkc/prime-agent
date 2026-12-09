@@ -1,1 +1,1 @@
-- Added an internal, test-only local response seam for the guarded-turn fixture. Ordinary sessions keep the provider response path.
+- Added the public, opt-in `Agent.localResponseSource` API and `LocalResponseSource` type, currently used only by the coding-agent guarded-turn fixture.
