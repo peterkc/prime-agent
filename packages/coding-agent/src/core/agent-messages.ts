@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { aborted } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { completeSimple } from "@earendil-works/pi-ai";
-import type { HostRequestHandler } from "./kernel/index.js";
+import type { HostRequestHandler, PythonToolCallContext } from "./kernel/index.js";
 import { KERNEL_CELL_ENDED } from "./kernel/shared.js";
 import type { CustomMessage } from "./messages.js";
 import {
@@ -677,6 +677,7 @@ export async function checkAgentMessageCanWait(
 export function createAgentMessageHostHandlers(
 	controller: Pick<AgentSessionMessageController, "sendAgentMessage" | "awaitPendingChildPublication"> & {
 		family(): Promise<AgentFamilyMember[]>;
+		observeSend?(cell?: PythonToolCallContext): ((receipt: AgentSessionMessageReceipt) => void) | undefined;
 		/** Without a check, applicable marks are dropped. */
 		checkCanWait?(message: string, signal?: AbortSignal): Promise<boolean>;
 	},
@@ -689,6 +690,16 @@ export function createAgentMessageHostHandlers(
 			);
 		},
 		"agent_message.send": async (payload, cell) => {
+			const send = (input: AgentSessionMessageSendInput) => {
+				const observeReceipt = controller.observeSend?.(cell);
+				const receipt = controller.sendAgentMessage(input);
+				return observeReceipt
+					? receipt.then((result) => {
+							observeReceipt(result);
+							return result;
+						})
+					: receipt;
+			};
 			if (typeof payload.message !== "string") {
 				throw new Error("agent_message.send message must be a string");
 			}
@@ -718,7 +729,7 @@ export function createAgentMessageHostHandlers(
 				);
 				const results = await Promise.allSettled(
 					family.map((member) =>
-						controller.sendAgentMessage({
+						send({
 							target: member.entry.id,
 							message,
 							...checked,
@@ -741,7 +752,7 @@ export function createAgentMessageHostHandlers(
 				}
 				// Name-only targets are checked even if they later resolve to a parent or child.
 				// The transport resolves these names and checks capacity after the model check.
-				return (await controller.sendAgentMessage({
+				return (await send({
 					target: payload.receiver_name.trim(),
 					message,
 					...(await checkedScheduling(agentMessageCanWait(scheduling))),
@@ -782,7 +793,7 @@ export function createAgentMessageHostHandlers(
 				target = matches[0]!.entry.id;
 			}
 			const receiverRole = payload.receiver_role as AgentFamilyRelationship;
-			return (await controller.sendAgentMessage({
+			return (await send({
 				target,
 				message,
 				...(await checkedScheduling(agentMessageCanWait(scheduling, receiverRole))),

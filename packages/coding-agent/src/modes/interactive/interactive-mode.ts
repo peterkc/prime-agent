@@ -3831,6 +3831,7 @@ export class InteractiveMode {
 				this.shutdownRequested = true;
 			},
 			getContextUsage: () => this.getConnectionContextUsage(),
+			getChildStatus: () => extensionRunner.createContext(ownerPath).getChildStatus(),
 			compact: (options) => {
 				void (async () => {
 					try {

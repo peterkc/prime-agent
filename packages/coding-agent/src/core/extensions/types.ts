@@ -284,6 +284,15 @@ export interface CompactOptions {
 	onError?: (error: Error) => void;
 }
 
+/** Read-only snapshot of a direct child with a known original spawn. */
+export interface ChildStatus {
+	readonly childId: string;
+	readonly runId: string;
+	readonly status: "running" | "idle" | "error" | "settled" | "unknown";
+	readonly reported: boolean | "unknown";
+	readonly lastActivityAt?: number;
+}
+
 /**
  * Context passed to extension event handlers.
  */
@@ -312,6 +321,8 @@ export interface ExtensionContext {
 	shutdown(): void;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	/** Read direct-child status for the current session without starting work. */
+	getChildStatus(): readonly ChildStatus[];
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
@@ -1477,6 +1488,7 @@ export interface ExtensionContextActions {
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
+	getChildStatus?: ExtensionContext["getChildStatus"];
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
 }
