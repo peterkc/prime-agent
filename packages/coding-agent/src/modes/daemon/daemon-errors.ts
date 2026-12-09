@@ -46,7 +46,10 @@ export function isDaemonUpdateRestartingError(error: unknown): boolean {
 	);
 }
 
+export class DaemonRestartPolicyRefusedError extends Error {}
+
 export function serializeDaemonError(error: unknown): DaemonErrorInfo | undefined {
+	if (error instanceof DaemonRestartPolicyRefusedError) return { code: "restart_policy_refused" };
 	if (error instanceof MissingSessionCwdError) {
 		return { code: "missing_session_cwd", issue: error.issue };
 	}
@@ -85,6 +88,7 @@ export function deserializeDaemonCreateError(response: Extract<DaemonResponse, {
 
 export function deserializeDaemonError(response: Extract<DaemonResponse, { success: false }>): Error {
 	const { errorInfo } = response;
+	if (errorInfo?.code === "restart_policy_refused") return new DaemonRestartPolicyRefusedError(response.error);
 	if (errorInfo?.code === "missing_session_cwd") {
 		return new MissingSessionCwdError(errorInfo.issue);
 	}

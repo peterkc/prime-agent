@@ -128,6 +128,7 @@ import {
 import { DAEMON_CATALOG_ROLE_ENV, DaemonCatalogClient } from "./daemon-catalog-process.js";
 import { loadDaemonEnvironment } from "./daemon-environment.js";
 import {
+	DaemonRestartPolicyRefusedError,
 	DaemonSessionRecoveringError,
 	deserializeDaemonError,
 	serializeDaemonError,
@@ -204,6 +205,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
 	DAEMON_WORKER_ROSTER_CAPABILITY,
@@ -225,11 +227,16 @@ import {
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
 import {
 	addDueRestartJob,
+	assertRestartPolicy,
 	emptyRestartReadinessSession,
+	parseRestartPolicy,
 	parseRestartReadinessSessions,
+	type RestartPolicy,
 	type RestartReadinessReport,
 	type RestartReadinessSession,
+	restartBlocker,
 	restartReadinessDeadline,
+	sessionRestartBlockers,
 } from "./restart-readiness.js";
 import {
 	createRlmLedgerRegistrySeedSource,
@@ -271,6 +278,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"mesh_replacement",
 	"session_move",
 	"restart_readiness",
+	"restart_policy",
 ];
 const PEER_TRANSPORT_GRANT_TTL_MS = 10_000;
 const WORKER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -387,6 +395,7 @@ interface ResidentWorker {
 	meshFollowUpCapable?: boolean;
 	meshReplacementCapable?: boolean;
 	restartReadinessCapable?: boolean;
+	restartPolicyCapable?: boolean;
 	/** In-flight replacement connection during authentication; an allowed frame source alongside client. */
 	pendingClient?: DaemonWorkerClient;
 	/** Consecutive defer->probe rounds against a live-but-silent worker; bounded by MAX_DEFERRED_RECOVERY_ROUNDS. */
@@ -2952,9 +2961,14 @@ export class DaemonSupervisor {
 				return success(command.id, "shutdown");
 			}
 			case "restart_readiness":
-				return success(command.id, command.type, await this.sampleRestartReadiness(command.horizonMinutes));
+				return success(
+					command.id,
+					command.type,
+					await this.sampleRestartReadiness(command.horizonMinutes, command.includeBlockers === true),
+				);
 			case "prepare_update_restart": {
-				const manifest = await this.prepareUpdateRestart();
+				const policy = command.restartPolicy === undefined ? undefined : parseRestartPolicy(command.restartPolicy);
+				const manifest = await this.prepareUpdateRestart(policy);
 				return success(command.id, "prepare_update_restart", manifest);
 			}
 			case "agent_messages_status": {
@@ -3806,7 +3820,11 @@ export class DaemonSupervisor {
 		return reports;
 	}
 
-	private async sampleRestartReadiness(horizonMinutes: number): Promise<RestartReadinessReport> {
+	private async sampleRestartReadiness(
+		horizonMinutes: number,
+		includeBlockers = false,
+		policy?: RestartPolicy,
+	): Promise<RestartReadinessReport> {
 		const now = Date.now();
 		const dueBefore = restartReadinessDeadline(now, horizonMinutes);
 		if (dueBefore === undefined) throw new Error("Invalid restart readiness horizon");
@@ -3818,7 +3836,7 @@ export class DaemonSupervisor {
 			Promise.all(
 				workers
 					.filter((worker) => this.isVisibleWorker(worker))
-					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore)),
+					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore, includeBlockers)),
 			),
 			this.scanPassiveScheduledJobs(true).catch(() => undefined),
 		]);
@@ -3828,24 +3846,54 @@ export class DaemonSupervisor {
 		} else {
 			unknown.push("passive schedules unavailable");
 		}
-		return { sampledAt: new Date(now).toISOString(), horizonMinutes, sessions: [...sessions.values()], unknown };
+		const report = {
+			sampledAt: new Date(now).toISOString(),
+			horizonMinutes,
+			sessions: [...sessions.values()],
+			unknown,
+		};
+		if (!includeBlockers) return report;
+		const blockers = report.sessions.flatMap(sessionRestartBlockers);
+		for (const reason of unknown) {
+			if (reason === "client-owned sessions not inspected") {
+				for (const worker of workers.filter((worker) => !this.isVisibleWorker(worker))) {
+					blockers.push(restartBlocker(reason, "private-worker", worker.descriptor.workerId));
+				}
+			} else blockers.push(restartBlocker(reason, "supervisor", reason));
+		}
+		if (policy) assertRestartPolicy(policy, blockers);
+		return {
+			...report,
+			blockerIds: blockers.map(({ id }) => id),
+			sessions: report.sessions.map(({ dialogBlockerIds: _, ...row }) => row),
+		};
 	}
 
 	private async readWorkerRestartReadiness(
 		worker: ResidentWorker,
 		dueBefore: number,
+		includeBlockers: boolean,
 	): Promise<RestartReadinessSession[]> {
 		const { client, descriptor } = worker;
 		let reason = "worker unavailable";
 		if (client && this.effectiveWorkerState(worker) === "ready") {
 			reason = "worker does not support readiness";
-			if (worker.restartReadinessCapable) {
+			if (includeBlockers ? worker.restartPolicyCapable : worker.restartReadinessCapable) {
 				reason = "worker did not return readiness data";
 				try {
-					const response = await client.requestWorker({ type: "worker_restart_readiness", dueBefore }, 5000);
+					const response = await client.requestWorker(
+						{
+							type: "worker_restart_readiness",
+							dueBefore,
+							...(includeBlockers ? { includeBlockers: true } : {}),
+						},
+						5000,
+					);
 					const sessions = response.success ? parseRestartReadinessSessions(response.data) : undefined;
 					if (
 						sessions?.length &&
+						(!includeBlockers ||
+							sessions.every((row) => row.waitingOnUser.length === (row.dialogBlockerIds?.length ?? 0))) &&
 						worker.client === client &&
 						this.isVisibleWorker(worker) &&
 						this.workers.get(descriptor.workerId) === worker &&
@@ -4636,6 +4684,9 @@ export class DaemonSupervisor {
 					worker.restartReadinessCapable =
 						Array.isArray(authData?.capabilities) &&
 						authData.capabilities.includes(DAEMON_WORKER_RESTART_READINESS_CAPABILITY);
+					worker.restartPolicyCapable =
+						Array.isArray(authData?.capabilities) &&
+						authData.capabilities.includes(DAEMON_WORKER_RESTART_POLICY_CAPABILITY);
 					worker.lastFrameAt = Date.now();
 					const previous = worker.client;
 					worker.client = client;
@@ -7866,7 +7917,7 @@ export class DaemonSupervisor {
 		if (retryError) throw retryError;
 	}
 
-	private async prepareUpdateRestart(): Promise<DaemonUpdateRestartManifest> {
+	private async prepareUpdateRestart(policy?: RestartPolicy): Promise<DaemonUpdateRestartManifest> {
 		if (this.updateRestartPhase !== undefined) throw new Error("Daemon is already preparing an update restart");
 		this.updateRestartPhase = "draining";
 		try {
@@ -7875,7 +7926,7 @@ export class DaemonSupervisor {
 			await this.mutationDrain.waitForDrain(1, abort, "Timed out draining daemon mutations for update restart");
 			this.updateRestartPhase = "fencing";
 			await this.mutationDrain.waitForDrain(1, abort, "Timed out draining daemon mutations for update restart");
-			const manifest = await this.prepareUpdateRestartFenced(deadline);
+			const manifest = await this.prepareUpdateRestartFenced(deadline, policy);
 			this.updateRestartPhase = "prepared";
 			return manifest;
 		} catch (error) {
@@ -7885,16 +7936,27 @@ export class DaemonSupervisor {
 		}
 	}
 
-	private async prepareUpdateRestartFenced(deadline: number): Promise<DaemonUpdateRestartManifest> {
+	private async prepareUpdateRestartFenced(
+		deadline: number,
+		policy?: RestartPolicy,
+	): Promise<DaemonUpdateRestartManifest> {
+		if (policy) await this.sampleRestartReadiness(policy.horizonMinutes, true, policy);
 		const residents = [...this.workers.values()];
 		const unavailable = residents.find(
 			(worker) =>
 				this.isWorkerStopping(worker) || worker.descriptor.lifecycle !== "ready" || worker.client === undefined,
 		);
 		if (unavailable) {
+			if (policy)
+				throw new DaemonRestartPolicyRefusedError("Restart refused: a worker is unavailable during prepare");
 			const session = unavailable.descriptor.sessionFile ?? unavailable.descriptor.rootActiveSessionId;
 			throw new Error(
 				`Cannot prepare update restart while resident worker ${unavailable.descriptor.workerId} is ${this.effectiveWorkerState(unavailable)}${unavailable.client ? "" : " and disconnected"} (session ${session})`,
+			);
+		}
+		if (policy && residents.some((worker) => !worker.restartPolicyCapable)) {
+			throw new DaemonRestartPolicyRefusedError(
+				"Restart refused: a worker does not support the prepare-time readiness check; use --force to skip it",
 			);
 		}
 		const workers = residents as Array<ResidentWorker & { client: DaemonWorkerClient }>;
@@ -7907,10 +7969,21 @@ export class DaemonSupervisor {
 					Math.min(UPDATE_RESTART_WORKER_REQUEST_TIMEOUT_MS, deadline - Date.now()),
 				);
 				const response = await client.requestWorker(
-					{ type: "worker_prepare_update", checkpointTimeoutMs: workerCheckpointBudgetMs(requestTimeoutMs) },
+					{
+						type: "worker_prepare_update",
+						checkpointTimeoutMs: workerCheckpointBudgetMs(requestTimeoutMs),
+						...(policy ? { restartPolicy: policy } : {}),
+					},
 					requestTimeoutMs,
 				);
-				if (!response.success) throw new Error(response.error);
+				if (!response.success) {
+					if (policy && response.errorInfo?.code === "restart_policy_refused") {
+						throw new DaemonRestartPolicyRefusedError(
+							this.isVisibleWorker(worker) ? response.error : "Client-owned session has unconfirmed blockers",
+						);
+					}
+					throw new Error(response.error);
+				}
 				worker.updateRestartPrepareClient = client;
 				acknowledged.push(worker);
 				if (!response.data || typeof response.data !== "object") {
@@ -7960,6 +8033,13 @@ export class DaemonSupervisor {
 		);
 		if (failures.length > 0) {
 			await cancelAcknowledged();
+			if (
+				preparationResults.some(
+					(result) => result.status === "rejected" && result.reason instanceof DaemonRestartPolicyRefusedError,
+				)
+			) {
+				throw new DaemonRestartPolicyRefusedError(failures.join("; "));
+			}
 			throw new Error(failures.join("; "));
 		}
 		const prepared = preparationResults.flatMap((result) =>

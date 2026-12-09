@@ -746,7 +746,18 @@ coverage. It exits nonzero if a selected daemon cannot run the check, including
 older daemons that do not support it. It also exits nonzero when no daemon is
 reachable. It does not write a restart log or status file.
 
-`prime-agent restart` restarts the selected daemons one at a time.
+`prime-agent restart` checks readiness before it restarts the selected daemons
+one at a time. In a terminal, it asks you to confirm if it finds work in progress,
+a job due soon, or unknown coverage. It also asks if the daemon does not support
+the check or cannot recheck during preparation. Without a terminal, use `--force`,
+even when every daemon is ready. With `--json`, use `--force` if confirmation is
+required. `--force` skips readiness checks and confirmation.
+
+On supported daemons, restart stops before closing sessions if preparation finds
+a blocker you did not confirm. The check does not catch blockers that appear after
+a worker's last check during preparation and before its sessions close. A cancelled
+attempt can disconnect direct peers; they reconnect. These checks do not change
+`prime-agent update`.
 Before each daemon, it prints the run ID, the daemon name, its socket, its root (or `(none)`) and the planned status file under `<agentDir>/update-restarts/`.
 With `--json`, these lines go to stderr, and stdout lists only the daemons the run attempted.
 
@@ -772,7 +783,7 @@ The `outcome` of a `run-end` is one of:
 
 - `complete`: the run reached its end with no failed restart or restore. Daemons that were not running count as skipped.
 - `stopped`: a daemon failed, and the run stopped.
-- `refused`: an option, a name or a selection was not valid, or the run could not confirm (`--json` without `--force`, or no terminal when a prompt is needed).
+- `refused`: an option, a name or a selection was not valid, or `--force` was omitted for a restart without a terminal or a JSON restart that required confirmation.
 - `declined`: the user answered no.
 - `empty`: no daemon was selected.
 - `error`: the prompt or another step failed.

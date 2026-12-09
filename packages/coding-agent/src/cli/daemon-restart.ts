@@ -8,6 +8,7 @@ import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js
 import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../modes/daemon/daemon-worker-protocol.js";
 import {
 	parseRestartReadinessReport,
+	type RestartPolicy,
 	type RestartReadinessReport,
 	restartReadinessDeadline,
 } from "../modes/daemon/restart-readiness.js";
@@ -145,6 +146,7 @@ function failRestart(message: string): void {
 async function confirmRestart(
 	targets: readonly RestartTarget[],
 	options: RestartOptions,
+	needsConfirmation: boolean,
 ): Promise<"confirmed" | "declined" | "refused"> {
 	const printTarget = options.json ? console.error : console.log;
 	for (const target of targets) {
@@ -152,6 +154,7 @@ async function confirmRestart(
 			`${target.name}: ${target.socketPath} (${target.sessionCount ?? "unknown"} ${pluralizeSessions(target.sessionCount ?? 0).noun})`,
 		);
 	}
+	if (process.stdin.isTTY && !needsConfirmation) return "confirmed";
 	switch (planShutdownConfirmation(targets.length, options.json, options.force, process.stdin.isTTY)) {
 		case "none":
 			return "confirmed";
@@ -181,6 +184,7 @@ async function restartDaemon(
 	target: RestartTarget,
 	agentDir: string,
 	statusPath: string,
+	restartPolicy?: RestartPolicy,
 ): Promise<{ readonly result: RestartResult; readonly code: RestartResultCode }> {
 	const folders = readPersistedDaemonFolders(agentDir, target.socketPath);
 	const cwd = folders?.cwd ?? existingFolder(target.root) ?? process.cwd();
@@ -196,6 +200,7 @@ async function restartDaemon(
 			agentDir,
 			cwd,
 			statusPath,
+			...(restartPolicy ? { restartPolicy } : {}),
 		});
 		const code =
 			phase === "failed"
@@ -238,11 +243,11 @@ function printRestartResult(result: RestartResult): void {
 	console.log(`${result.name}: ${outcome} (restored ${restored}, resumed ${resumed}, failed ${failed})`);
 }
 
-function printReadinessLine(line: string): void {
-	console.log(stripAnsi(line).replace(/[\u0000-\u001F\u007F-\u009F]+/g, " "));
+function printReadinessLine(line: string, print = console.log): void {
+	print(stripAnsi(line).replace(/[\u0000-\u001F\u007F-\u009F]+/g, " "));
 }
 
-function printReadiness(name: string, report: RestartReadinessReport): void {
+function printReadiness(name: string, report: RestartReadinessReport, print = console.log): void {
 	let ready = 0;
 	let unknown = 0;
 	for (const session of report.sessions) {
@@ -260,18 +265,20 @@ function printReadiness(name: string, report: RestartReadinessReport): void {
 		} else if (
 			session.busyReasons.length === 0 &&
 			session.waitingOnUser.length === 0 &&
+			!session.children.some((child) => child.status === "queued" || child.status === "running") &&
 			session.dueJobs.length === 0
 		) {
 			reasons.unshift("ready");
 			ready++;
 		}
 		const identity = session.sessionName ?? session.activeSessionId ?? session.sessionId;
-		printReadinessLine(`${name}: ${identity}: ${reasons.join("; ")}`);
+		printReadinessLine(`${name}: ${identity}: ${reasons.join("; ")}`, print);
 	}
 	const notReady = report.sessions.length - ready - unknown;
 	const coverage = report.unknown.length > 0 ? `; unknown: ${report.unknown.join("; ")}` : "";
 	printReadinessLine(
 		`${name}: ${ready} ready, ${notReady} not ready, ${unknown} unknown${coverage} (sampled ${report.sampledAt}; horizon ${report.horizonMinutes} min)`,
+		print,
 	);
 }
 
@@ -323,6 +330,46 @@ export async function runRestartReadiness(args: readonly string[]): Promise<void
 	}
 }
 
+async function probeRestartPolicy(
+	target: RestartTarget,
+	options: RestartOptions,
+): Promise<{ needsConfirmation: boolean; policy?: RestartPolicy }> {
+	const client = new DaemonClient(target.socketPath);
+	const print = options.json ? console.error : console.log;
+	const emptyPolicy = { horizonMinutes: options.horizonMinutes, confirmed: [] };
+	let guarded: boolean | undefined;
+	try {
+		await client.connect(1000);
+		const hello = await client.waitForHello();
+		guarded = (hello.schemaRevision ?? 0) >= 44 && client.supportsServerCapability("restart_policy");
+		if (!client.supportsServerCapability("restart_readiness")) {
+			printReadinessLine(`${target.name}: restart readiness is unavailable on this daemon.`, print);
+			return { needsConfirmation: true };
+		}
+		const response = await client.request({
+			type: "restart_readiness",
+			horizonMinutes: options.horizonMinutes,
+			...(guarded ? { includeBlockers: true } : {}),
+		});
+		const report = response.success ? parseRestartReadinessReport(response.data) : undefined;
+		if (!report || (guarded && report.blockerIds === undefined))
+			throw new Error("Daemon did not return readiness data");
+		if (!guarded) {
+			printReadinessLine(`${target.name}: prepare-time readiness check is unavailable on this daemon.`, print);
+			printReadiness(target.name, report, print);
+			return { needsConfirmation: true };
+		}
+		const confirmed = report.blockerIds ?? [];
+		if (confirmed.length > 0) printReadiness(target.name, report, print);
+		return { needsConfirmation: confirmed.length > 0, policy: { ...emptyPolicy, confirmed } };
+	} catch {
+		printReadinessLine(`${target.name}: restart readiness is unknown (could not read the daemon).`, print);
+		return { needsConfirmation: true, policy: guarded === false ? undefined : emptyPolicy };
+	} finally {
+		client.close();
+	}
+}
+
 export async function runRestart(args: readonly string[]): Promise<void> {
 	const run = randomUUID();
 	const log = createRestartLog(run);
@@ -341,7 +388,16 @@ export async function runRestart(args: readonly string[]): Promise<void> {
 			return failRestart(selection.error);
 		}
 		const { targets } = selection;
-		const confirmation = await confirmRestart(targets, options);
+		const policies = new Map<string, RestartPolicy>();
+		let needsConfirmation = false;
+		if (!options.force) {
+			for (const target of targets) {
+				const probe = await probeRestartPolicy(target, options);
+				needsConfirmation ||= probe.needsConfirmation;
+				if (probe.policy) policies.set(target.socketPath, probe.policy);
+			}
+		}
+		const confirmation = await confirmRestart(targets, options, needsConfirmation);
 		if (confirmation !== "confirmed") {
 			outcome = confirmation;
 			return;
@@ -362,7 +418,7 @@ export async function runRestart(args: readonly string[]): Promise<void> {
 				`Restart ${run}: ${target.name}; socket ${target.socketPath}; root ${root ?? "(none)"}; status ${statusPath}`,
 			);
 			log({ event: "target-start", daemon: target.name, socket: target.socketPath, root, statusFile: statusPath });
-			const { result, code } = await restartDaemon(target, agentDir, statusPath);
+			const { result, code } = await restartDaemon(target, agentDir, statusPath, policies.get(target.socketPath));
 			results.push(result);
 			const { total, restored, resumed, failed } = result.counts;
 			log({

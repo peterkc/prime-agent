@@ -10,6 +10,7 @@ export { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../../co
 
 import type { WorkerRosterEntry } from "./agent-roster.js";
 import type { DaemonClientCapability, DaemonCommand, DaemonOutbound } from "./daemon-protocol.js";
+import type { RestartPolicy } from "./restart-readiness.js";
 
 export const DAEMON_WORKER_ROLE_ENV = "PRIME_AGENT_INTERNAL_DAEMON_WORKER";
 export const DAEMON_WORKER_TOKEN_ENV = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_TOKEN";
@@ -45,6 +46,7 @@ export const DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY = "mesh_replacement";
 export const DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY = "mesh_follow_up";
 
 export const DAEMON_WORKER_RESTART_READINESS_CAPABILITY = "restart_readiness";
+export const DAEMON_WORKER_RESTART_POLICY_CAPABILITY = "restart_policy";
 
 export type DaemonWorkerPersistenceOutbound =
 	| { type: "agent_message_persisted"; cotalId: string; attemptToken: string }
@@ -167,8 +169,8 @@ export type DaemonWorkerCommand =
 			pending: boolean;
 			revision: number;
 	  }
-	| { id?: string; type: "worker_restart_readiness"; dueBefore: number }
-	| { id?: string; type: "worker_prepare_update"; checkpointTimeoutMs?: number }
+	| { id?: string; type: "worker_restart_readiness"; dueBefore: number; includeBlockers?: true }
+	| { id?: string; type: "worker_prepare_update"; checkpointTimeoutMs?: number; restartPolicy?: RestartPolicy }
 	| { id?: string; type: "worker_commit_update" }
 	| { id?: string; type: "worker_cancel_update" };
 

@@ -170,6 +170,7 @@ import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
 import {
+	DaemonRestartPolicyRefusedError,
 	deserializeDaemonError,
 	serializeDaemonError,
 	UPDATE_RESTART_PREPARING_ERROR_INFO,
@@ -238,6 +239,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
 	DAEMON_WORKER_ROSTER_CAPABILITY,
@@ -253,7 +255,17 @@ import {
 	SESSION_LEASES_ENABLED_ENV,
 } from "./daemon-worker-protocol.js";
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
-import { addDueRestartJob, emptyRestartReadinessSession, type RestartReadinessSession } from "./restart-readiness.js";
+import {
+	addDueRestartJob,
+	assertRestartPolicy,
+	emptyRestartReadinessSession,
+	parseRestartPolicy,
+	type RestartPolicy,
+	type RestartReadinessSession,
+	restartBlocker,
+	restartReadinessDeadline,
+	sessionRestartBlockers,
+} from "./restart-readiness.js";
 import {
 	createRlmLedgerRegistrySeedSource,
 	type LegacyRlmSubagentRegistryEntry,
@@ -3963,6 +3975,7 @@ export class AgentDaemon {
 							DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 							DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 							DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
+							DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 							...(this.options.worker.workerInstanceId !== undefined
 								? [DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY]
 								: []),
@@ -4137,7 +4150,7 @@ export class AgentDaemon {
 		});
 	}
 
-	private sampleRestartReadiness(dueBefore: number): RestartReadinessSession[] {
+	private sampleRestartReadiness(dueBefore: number, includeBlockers = false): RestartReadinessSession[] {
 		const opening = this.openingSessions.size > 0 || this.reservingSessionOpens.size > 0;
 		if (opening && this.sessions.size === 0) throw new Error("Session open in progress");
 		const sessions = new Map<string, RestartReadinessSession>();
@@ -4159,8 +4172,11 @@ export class AgentDaemon {
 			if (this.bindingSessions.has(state.activeSessionId)) session.busyReasons.push("binding session");
 			if (this.closingSessions.has(state.activeSessionId)) session.busyReasons.push("closing session");
 			if (opening) session.busyReasons.push("session open in progress");
-			for (const { method } of state.extensionUiRequests.values()) {
-				if (method && isDaemonDialogExtensionUiRequest(method)) session.waitingOnUser.push(method);
+			if (includeBlockers) session.dialogBlockerIds = [];
+			for (const [requestId, { method }] of state.extensionUiRequests) {
+				if (!method || !isDaemonDialogExtensionUiRequest(method)) continue;
+				session.waitingOnUser.push(method);
+				session.dialogBlockerIds?.push(restartBlocker(method, "dialog", state.activeSessionId, requestId).id);
 			}
 			session.children = state.runtime.session
 				.getRlmChildSnapshots()
@@ -4286,15 +4302,21 @@ export class AgentDaemon {
 				}
 				case "worker_restart_readiness":
 					if (!Number.isSafeInteger(command.dueBefore)) throw new Error("Invalid readiness deadline");
-					this.writeWorkerSuccess(client, command, this.sampleRestartReadiness(command.dueBefore));
+					this.writeWorkerSuccess(
+						client,
+						command,
+						this.sampleRestartReadiness(command.dueBefore, command.includeBlockers === true),
+					);
 					return;
 				case "worker_prepare_update": {
+					const policy =
+						command.restartPolicy === undefined ? undefined : parseRestartPolicy(command.restartPolicy);
 					this.fencePeerTransports("update");
 					const transaction = this.beginUpdateRestartTransaction(
 						client,
 						positiveTimeoutMs(command.checkpointTimeoutMs),
 					);
-					const manifest = await this.runUpdateRestartPreparation(transaction);
+					const manifest = await this.runUpdateRestartPreparation(transaction, policy);
 					this.writeWorkerSuccess(client, command, manifest);
 					return;
 				}
@@ -5691,6 +5713,8 @@ export class AgentDaemon {
 			}
 
 			case "prepare_update_restart":
+				if (command.restartPolicy !== undefined)
+					throw new DaemonRestartPolicyRefusedError("Restart policy requires the supervisor");
 				this.log(
 					`prepare_update_restart command received over socket; ${this.sessions.size} active session(s) will be closed`,
 				);
@@ -7389,6 +7413,7 @@ export class AgentDaemon {
 
 	private async runUpdateRestartPreparation(
 		transaction: NonNullable<AgentDaemon["updateRestart"]>,
+		policy?: RestartPolicy,
 	): Promise<DaemonUpdateRestartManifest> {
 		try {
 			// The supervisor's checkpoint budget leaves time to report the reload blocker before its RPC expires.
@@ -7410,7 +7435,7 @@ export class AgentDaemon {
 			transaction.phase = "fencing";
 			await this.mutationDrain.waitForDrain(0, transaction.abort.signal, "Update restart preparation cancelled");
 			this.assertUpdateRestartNotCancelled(transaction);
-			const manifest = await this.prepareUpdateRestartCheckpoint(transaction);
+			const manifest = await this.prepareUpdateRestartCheckpoint(transaction, policy);
 			this.assertUpdateRestartNotCancelled(transaction);
 			transaction.manifest = manifest;
 			transaction.phase = "prepared";
@@ -7423,6 +7448,7 @@ export class AgentDaemon {
 
 	private async prepareUpdateRestartCheckpoint(
 		transaction: NonNullable<AgentDaemon["updateRestart"]>,
+		policy?: RestartPolicy,
 	): Promise<DaemonUpdateRestartManifest> {
 		const signal = transaction.abort.signal;
 		try {
@@ -7436,6 +7462,17 @@ export class AgentDaemon {
 			const snapshottedIds = new Set(states.map((state) => state.activeSessionId));
 			const addedSession = [...this.sessions.keys()].find((activeSessionId) => !snapshottedIds.has(activeSessionId));
 			if (addedSession) throw new Error(`Session ${addedSession} became resident during update preparation`);
+			if (policy) {
+				const dueBefore = restartReadinessDeadline(Date.now(), policy.horizonMinutes);
+				if (dueBefore === undefined) throw new DaemonRestartPolicyRefusedError("Invalid restart horizon");
+				let sessions: RestartReadinessSession[];
+				try {
+					sessions = this.sampleRestartReadiness(dueBefore, true);
+				} catch {
+					throw new DaemonRestartPolicyRefusedError("Worker readiness unavailable during prepare");
+				}
+				assertRestartPolicy(policy, sessions.flatMap(sessionRestartBlockers));
+			}
 
 			const restartSessions = states
 				.filter((state) => this.sessions.get(state.activeSessionId) === state)

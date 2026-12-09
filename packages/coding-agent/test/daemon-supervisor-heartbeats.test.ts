@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getDaemonUpdateRestartManifestPath } from "../src/config.js";
 import { AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
 import { type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
@@ -23,6 +24,8 @@ interface PassiveScheduledJobRow {
 
 interface SupervisorHarness {
 	workers: Map<string, unknown>;
+	stopWorker(worker: unknown, archive: boolean): Promise<void>;
+	updateRestartPhase?: string;
 	clients: Set<{ socket: { destroyed: boolean; write: ReturnType<typeof vi.fn> }; tracksHeartbeats?: boolean }>;
 	openingWorkers: Map<string, Promise<unknown>>;
 	catalogOpeningWorkers: Map<string, Promise<unknown>>;
@@ -617,6 +620,153 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			type: "restart_readiness",
 			horizonMinutes: 15,
 		});
+
+	it.each(["same busy session", "new busy session"] as const)(
+		"pi-hpdal rechecks %s after confirming work",
+		async (condition) => {
+			const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+			tempDirs.push(directory);
+			const supervisor = createSupervisorHarness(directory);
+			vi.spyOn(supervisor, "stopWorker").mockResolvedValue(undefined);
+			const busy = {
+				sessionId: "confirmed",
+				activeSessionId: "confirmed",
+				busyReasons: ["streaming", "unfinished actions (3)"],
+				waitingOnUser: [],
+				children: [],
+				dueJobs: [],
+			};
+			const rows = [busy];
+			const requestWorker = vi.fn(
+				async ({ type }: { type: string }): Promise<DaemonResponse> => ({
+					type: "response",
+					command: type,
+					success: true,
+					data:
+						type === "worker_restart_readiness"
+							? rows
+							: { formatVersion: 1, sessions: [], discardedActiveSessionIds: ["confirmed"] },
+				}),
+			);
+			supervisor.workers.set("worker", {
+				descriptor: { workerId: "worker", rootActiveSessionId: "confirmed", lifecycle: "ready" },
+				client: { requestWorker },
+				restartPolicyCapable: true,
+			});
+			const client = {} as DaemonSocketClient;
+			const snapshot = await supervisor.handleCommand(client, {
+				type: "restart_readiness",
+				horizonMinutes: 15,
+				includeBlockers: true,
+			});
+			const confirmed = (snapshot?.data as { blockerIds: string[] }).blockerIds;
+			busy.busyReasons = ["streaming", "running tools", "unfinished actions (2)"];
+			if (condition === "new busy session") rows.push({ ...busy, sessionId: "new", activeSessionId: "new" });
+			const attempt = supervisor.handleCommand(client, {
+				type: "prepare_update_restart",
+				restartPolicy: { horizonMinutes: 15, confirmed },
+			});
+			if (condition === "same busy session") {
+				await expect(attempt).resolves.toMatchObject({ success: true });
+				expect(requestWorker.mock.calls.map(([command]) => command.type)).toContain("worker_commit_update");
+			} else {
+				await expect(attempt).rejects.toThrow(/unconfirmed blockers: new:/);
+				expect(requestWorker.mock.calls.map(([command]) => command.type)).not.toContain("worker_prepare_update");
+			}
+		},
+	);
+
+	it.each(["worker refused", "coverage changed", "legacy worker", "private worker refused"] as const)(
+		"pi-hpdal rejects prepare before manifest publication when %s",
+		async (condition) => {
+			const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+			tempDirs.push(directory);
+			const supervisor = createSupervisorHarness(directory);
+			supervisor.scheduleScheduledSessionWakeRecompute = vi.fn();
+			function addWorker(id: string, refused: boolean, legacy = false, ownerClientId?: string) {
+				const row = {
+					sessionId: id,
+					activeSessionId: id,
+					busyReasons: [],
+					waitingOnUser: [],
+					children: [],
+					dueJobs: [],
+				};
+				const requestWorker = vi.fn(async (command: { type: string }): Promise<DaemonResponse> => {
+					if (command.type === "worker_restart_readiness")
+						return { type: "response", success: true, command: command.type, data: [row] };
+					if (command.type === "worker_prepare_update" && refused)
+						return failure(undefined, command.type, "private fixture name: new confirm dialog", {
+							code: "restart_policy_refused",
+						});
+					if (command.type === "worker_prepare_update")
+						return {
+							type: "response",
+							success: true,
+							command: command.type,
+							data: { formatVersion: 1, sessions: [], discardedActiveSessionIds: [id] },
+						};
+					return { type: "response", success: true, command: command.type };
+				});
+				supervisor.workers.set(id, {
+					descriptor: { workerId: id, rootActiveSessionId: id, lifecycle: "ready", ownerClientId },
+					client: { requestWorker },
+					summaries: new Map(),
+					restartPolicyCapable: !legacy,
+				});
+				return requestWorker;
+			}
+			const okay = addWorker("ok", false);
+			const isPrivate = condition === "private worker refused";
+			const refusing = addWorker(
+				"refusing",
+				true,
+				condition === "legacy worker",
+				isPrivate ? "private-client" : undefined,
+			);
+			const client = {} as DaemonSocketClient;
+			const snapshot = await supervisor.handleCommand(client, {
+				type: "restart_readiness",
+				horizonMinutes: 15,
+				includeBlockers: true,
+			});
+			const confirmed = (snapshot?.data as { blockerIds: string[] }).blockerIds;
+			okay.mockClear();
+			refusing.mockClear();
+			if (condition === "coverage changed")
+				vi.spyOn(supervisor.rlmSpawnLedger(), "family").mockRejectedValue(new Error("schedule read failed"));
+			const attempt = supervisor.handleCommand(client, {
+				type: "prepare_update_restart",
+				restartPolicy: { horizonMinutes: 15, confirmed },
+			});
+			await expect(attempt).rejects.toThrow(
+				{
+					"worker refused": "new confirm dialog",
+					"coverage changed": "passive schedules unavailable",
+					"legacy worker": "does not support the prepare-time readiness check",
+					"private worker refused": "Client-owned session has unconfirmed blockers",
+				}[condition],
+			);
+			if (isPrivate) await expect(attempt).rejects.not.toThrow("private fixture name");
+			const prepared = isPrivate || condition === "worker refused";
+			expect(okay.mock.calls.map(([command]) => command.type)).toEqual(
+				prepared
+					? ["worker_restart_readiness", "worker_prepare_update", "worker_cancel_update"]
+					: ["worker_restart_readiness"],
+			);
+			expect(refusing.mock.calls.map(([command]) => command.type)).toEqual(
+				{
+					"worker refused": ["worker_restart_readiness", "worker_prepare_update"],
+					"coverage changed": ["worker_restart_readiness"],
+					"legacy worker": [],
+					"private worker refused": ["worker_prepare_update"],
+				}[condition],
+			);
+			expect(supervisor.updateRestartPhase).toBeUndefined();
+			expect(supervisor.scheduleScheduledSessionWakeRecompute).toHaveBeenCalledOnce();
+			expect(existsSync(getDaemonUpdateRestartManifestPath(join(directory, "daemon.sock"), directory))).toBe(false);
+		},
+	);
 
 	it.each(["disconnected", "timed out", "legacy"] as const)(
 		"pi-hpdal reports a %s worker as unknown",

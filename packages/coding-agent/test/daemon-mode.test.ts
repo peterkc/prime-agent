@@ -43,7 +43,7 @@ import {
 } from "../src/core/agent-session-runtime.js";
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
-import { type AgentCronJob, AgentCronJobStore } from "../src/core/cron-jobs.js";
+import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
 import { GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
 import { convertToLlm } from "../src/core/messages.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
@@ -3526,7 +3526,12 @@ describe("pi-hpdal worker restart readiness", () => {
 			closingSessions: Map<string, unknown>;
 			openingSessions: Map<string, Promise<ActiveSessionState>>;
 			reservingSessionOpens: Map<string, Promise<void>>;
-			sampleRestartReadiness(dueBefore: number): unknown;
+			sampleRestartReadiness(dueBefore: number, includeBlockers?: boolean): unknown;
+			handleWorkerCommand(client: DaemonSocketClient, command: DaemonWorkerCommand): Promise<void>;
+			write(client: DaemonSocketClient, outbound: DaemonOutbound): void;
+			cronScheduler: AgentCronScheduler;
+			autoReloadScheduler: { start(): void; stop(): Promise<void> };
+			updateRestart?: unknown;
 		};
 		const state = makeState("active-1");
 		const manager = SessionManager.inMemory(root);
@@ -3631,6 +3636,65 @@ describe("pi-hpdal worker restart readiness", () => {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each(["unchanged", "different dialog", "new during checkpoint", "force"] as const)(
+		"pi-hpdal checks %s dialog at the worker prepare checkpoint",
+		async (condition) => {
+			const { root, state, session, worker } = fixture();
+			const write = vi.spyOn(worker, "write").mockImplementation(() => {});
+			const resume = vi.fn();
+			const restartScheduler = vi.spyOn(worker.cronScheduler, "start").mockImplementation(() => {});
+			vi.spyOn(worker.autoReloadScheduler, "start").mockImplementation(() => {});
+			const client = makeClient("supervisor", state.activeSessionId);
+			const request = { method: "questionnaire", resolve: vi.fn() };
+			try {
+				if (condition !== "new during checkpoint") state.extensionUiRequests.set("confirmed-dialog", request);
+				const rows = worker.sampleRestartReadiness(Date.now(), true) as [{ dialogBlockerIds: string[] }];
+				const confirmed = rows[0].dialogBlockerIds;
+				if (condition === "different dialog") {
+					state.extensionUiRequests.delete("confirmed-dialog");
+					state.extensionUiRequests.set("new-dialog", request);
+				}
+				Object.assign(session, {
+					acquireQueuedWorkPause: () => ({ release: resume }),
+					waitForSessionInputCheckpoint: async () => {
+						if (condition === "new during checkpoint") state.extensionUiRequests.set("new-dialog", request);
+					},
+					getSessionActionRecoverySnapshot: () => ({ actions: [] }),
+					getPendingNextTurnMessageSnapshots: () => [],
+				});
+				await worker.handleWorkerCommand(client, {
+					type: "worker_prepare_update",
+					...(condition === "force" ? {} : { restartPolicy: { horizonMinutes: 15, confirmed } }),
+				});
+				const refused = condition === "different dialog" || condition === "new during checkpoint";
+				expect(write).toHaveBeenLastCalledWith(
+					client,
+					expect.objectContaining(
+						refused
+							? {
+									success: false,
+									errorInfo: { code: "restart_policy_refused" },
+									error: expect.stringContaining("waiting on user (questionnaire)"),
+								}
+							: {
+									success: true,
+									data: expect.objectContaining({ discardedActiveSessionIds: [state.activeSessionId] }),
+								},
+					),
+				);
+				expect(worker.sessions.get(state.activeSessionId)).toBe(state);
+				if (refused) {
+					expect(worker.updateRestart).toBeUndefined();
+					expect(resume).toHaveBeenCalledOnce();
+					expect(restartScheduler).toHaveBeenCalledOnce();
+				}
+			} finally {
+				if (worker.updateRestart) await worker.handleWorkerCommand(client, { type: "worker_cancel_update" });
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("pi-hpdal reports only pending dialog methods alongside busy work", () => {
 		const { root, state, session, sample } = fixture();

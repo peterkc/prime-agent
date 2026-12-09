@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -121,9 +121,12 @@ interface MockDaemonRequest {
 	snapshot?: unknown;
 	sessionPath?: string;
 	runtimeMetadata?: AgentSessionRuntimeMetadata;
+	restartPolicy?: { horizonMinutes: number; confirmed: string[] };
 }
 
-type MockDaemonResponse = { success: true; data?: unknown } | { success: false; error: string };
+type MockDaemonResponse =
+	| { success: true; data?: unknown }
+	| { success: false; error: string; errorInfo?: { code: "restart_policy_refused" } };
 
 const mockState = vi.hoisted(() => ({
 	calls: [] as string[],
@@ -359,6 +362,10 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 					return { success: false, error: mockState.prepareError };
 				}
 				const response = mockState.prepareResponse ?? { success: true, data: mockState.prepareManifest };
+				if (!response.success && response.errorInfo?.code === "restart_policy_refused") {
+					if (request.restartPolicy) mockState.calls.push("guarded-prepare");
+					writeFileSync(mockState.preparedManifestPath, JSON.stringify(mockState.prepareManifest));
+				}
 				if (response.success) {
 					writeFileSync(mockState.preparedManifestPath, `${JSON.stringify(response.data)}\n`);
 					if (mockState.disconnectAfterPersistRequestTypes.includes(request.type)) {
@@ -763,6 +770,29 @@ describe("self-update daemon restart", () => {
 		}
 	});
 
+	it("pi-hpdal a guarded restart does not join the active coordinator", async () => {
+		const statusPath = join(agentDir, "active-guard-status.json");
+		const writer = new DaemonUpdateRestartStatusWriter(statusPath, "active-guard", mockState.socketPath);
+		writer.update({ phase: "complete", message: "completed without this policy" });
+		const activeLease = await acquireDaemonUpdateRestartCoordinator({
+			requestId: "active-guard",
+			socketPath: mockState.socketPath,
+			statusPath,
+		});
+		try {
+			const result = await runDaemonUpdateRestartCoordinator({
+				socketPath: mockState.socketPath,
+				agentDir,
+				statusPath: join(agentDir, "guarded-status.json"),
+				restartPolicy: { horizonMinutes: 15, confirmed: [] },
+			});
+			expect(result).toMatchObject({ phase: "failed", message: expect.stringContaining("already running") });
+			expect(mockState.calls).not.toContain("probe-daemon");
+		} finally {
+			await activeLease.release();
+		}
+	});
+
 	it("returns a terminal status written immediately before coordinator exit", async () => {
 		const statusPath = join(agentDir, "exit-race-status.json");
 		const statusWriter = new DaemonUpdateRestartStatusWriter(statusPath, "exit-race", mockState.socketPath);
@@ -789,6 +819,54 @@ describe("self-update daemon restart", () => {
 		} finally {
 			killSpy.mockRestore();
 		}
+	});
+
+	it.each(["reachable", "unreachable"] as const)(
+		"pi-hpdal does not restore a pending manifest under a policy when the daemon is %s",
+		async (condition) => {
+			useFixedOwnerHello();
+			if (condition === "unreachable") mockState.daemonProbe = { reachable: false };
+			else mockState.listResponse = { success: true, data: { sessions: [] } };
+			const checkpoint = JSON.stringify(createAcceptedRecoveryManifest());
+			writeFileSync(mockState.preparedManifestPath, checkpoint);
+			const result = await runDaemonUpdateRestartCoordinator({
+				socketPath: mockState.socketPath,
+				agentDir,
+				statusPath: join(agentDir, "guarded-status.json"),
+				restartPolicy: { horizonMinutes: 15, confirmed: [] },
+			});
+			expect(result).toMatchObject({
+				phase: "failed",
+				message: expect.stringContaining(
+					condition === "unreachable" ? "became unreachable" : "previous restart is pending",
+				),
+			});
+			expect(mockState.calls).not.toContain("daemon-request:prepare_update_restart");
+			expect(mockState.calls).not.toContain("daemon-request:create");
+			expect(mockState.calls).not.toContain("persist-daemon-startup-fence");
+			expect(readFileSync(mockState.preparedManifestPath, "utf8")).toBe(checkpoint);
+		},
+	);
+
+	it("pi-hpdal does not use a fresh manifest fallback on a structured restart refusal", async () => {
+		useFixedOwnerHello();
+		mockState.prepareManifest = createAcceptedRecoveryManifest();
+		mockState.prepareResponse = {
+			success: false,
+			error: "unconfirmed new dialog",
+			errorInfo: { code: "restart_policy_refused" },
+		};
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "status.json"),
+			socketPath: mockState.socketPath,
+			restartPolicy: { horizonMinutes: 15, confirmed: [] },
+		});
+		expect(status).toMatchObject({ phase: "failed", message: expect.stringContaining("unconfirmed new dialog") });
+		expect(mockState.calls).toContain("guarded-prepare");
+		expect(mockState.calls).not.toContain("persist-daemon-startup-fence");
+		expect(mockState.calls).not.toContain("daemon-request:shutdown");
+		expect(mockState.calls).not.toContain("shutdown-daemon");
 	});
 
 	it("publishes the queued total before restoring without a reachable predecessor (pi-g958s.6)", async () => {

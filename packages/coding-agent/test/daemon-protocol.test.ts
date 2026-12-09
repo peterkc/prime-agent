@@ -45,7 +45,7 @@ import { createRpcExtensionUiBridge } from "../src/modes/rpc/rpc-extension-ui-co
 import type { RpcExtensionUIRequest } from "../src/modes/rpc/rpc-types.js";
 
 describe("daemon protocol helpers", () => {
-	it("pi-hpdal accepts schema-42 client list envelopes unchanged on schema 43", async () => {
+	it("pi-hpdal schema 44 preserves legacy list and readiness replies", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-legacy-wire-"));
 		vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR", join(root, "owners"));
 		const supervisor = new DaemonSupervisor(join(root, "daemon.sock"), {
@@ -80,6 +80,21 @@ describe("daemon protocol helpers", () => {
 				success: true,
 				data: { sessions: [] },
 			});
+			await internals.handleLine(
+				client,
+				JSON.stringify({
+					...envelope,
+					id: "old-check",
+					command: { type: "restart_readiness", horizonMinutes: 15 },
+				}),
+			);
+			expect(write).toHaveBeenLastCalledWith(client, {
+				id: "old-check",
+				type: "response",
+				command: "restart_readiness",
+				success: true,
+				data: { sampledAt: expect.any(String), horizonMinutes: 15, sessions: [], unknown: [] },
+			});
 			expect(JSON.stringify(write.mock.calls)).not.toContain("mesh_send");
 			expect(JSON.stringify(write.mock.calls)).not.toContain("mesh_replace");
 		} finally {
@@ -95,8 +110,8 @@ describe("daemon protocol helpers", () => {
 	] as const)(
 		"pi-hpdal rejects readiness on schema %s without its full capability contract",
 		async (schemaRevision, capability) => {
-			expect(DAEMON_SCHEMA_REVISION).toBe(43);
-			expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-43-restart-readiness");
+			expect(DAEMON_SCHEMA_REVISION).toBe(44);
+			expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-44-restart-policy");
 			expect(DAEMON_PROTOCOL_INFO.version).toBe(7);
 			expect(DAEMON_COMMAND_PLANE.restart_readiness).toBe("control");
 			expect(WORKER_DAEMON_COMMAND_TYPES.has("restart_readiness")).toBe(false);
@@ -119,6 +134,32 @@ describe("daemon protocol helpers", () => {
 			await expect(client.request({ type: "list" })).resolves.toMatchObject({ command: "list", success: true });
 		},
 	);
+
+	it("pi-hpdal schema 44 gates restart policy without changing schema 43 commands", async () => {
+		const client = new DaemonClient("unused");
+		const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+		Object.assign(client, {
+			socket: { destroyed: false },
+			requestWire: wire,
+			helloMessage: {
+				protocol: DAEMON_PROTOCOL_INFO,
+				schemaRevision: 43,
+				serverCapabilities: ["restart_readiness"],
+			},
+		});
+		const probe = { type: "restart_readiness", horizonMinutes: 15 } as const;
+		const prepare = { type: "prepare_update_restart" } as const;
+		await expect(client.request({ ...probe, includeBlockers: true })).rejects.toBeInstanceOf(
+			DaemonCapabilityUnavailableError,
+		);
+		await expect(
+			client.request({ ...prepare, restartPolicy: { horizonMinutes: 15, confirmed: [] } }),
+		).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+		expect(wire).not.toHaveBeenCalled();
+		await client.request(probe);
+		await client.request(prepare);
+		expect(wire.mock.calls.map(([command]) => command)).toEqual([probe, prepare]);
+	});
 
 	it("gates new mesh metadata while keeping old unmarked sends compatible", async () => {
 		const command: DaemonCommand = {

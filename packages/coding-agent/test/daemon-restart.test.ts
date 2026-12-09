@@ -104,6 +104,7 @@ describe("daemon restart", () => {
 		launch.mockResolvedValue(complete);
 		vi.mocked(readPersistedDaemonFolders).mockReturnValue({ cwd: process.cwd(), agentDir: process.cwd() });
 		prompt.mockResolvedValue(true);
+		readinessDaemon(false);
 	});
 	afterEach(() => {
 		rmSync(agentDir, { recursive: true, force: true });
@@ -113,13 +114,14 @@ describe("daemon restart", () => {
 		if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdin, "isTTY");
 	});
-	function readinessDaemon(capable: boolean, sessions: unknown[] = []) {
+	function readinessDaemon(capable: boolean, sessions: unknown[] = [], blockerIds?: string[], unknown: string[] = []) {
 		const request = vi.fn(async (input: DaemonCommand) =>
 			success(input.id, input.type, {
 				sampledAt: "2026-01-01T00:00:00.000Z",
 				horizonMinutes: input.type === "restart_readiness" ? input.horizonMinutes : 15,
 				sessions,
-				unknown: [],
+				unknown,
+				...(blockerIds === undefined ? {} : { blockerIds }),
 			}),
 		);
 		vi.spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
@@ -128,20 +130,168 @@ describe("daemon restart", () => {
 				requestWire: request,
 				helloMessage: {
 					protocol: DAEMON_PROTOCOL_INFO,
-					schemaRevision: capable ? 43 : 42,
-					serverCapabilities: capable ? ["restart_readiness"] : [],
+					schemaRevision: blockerIds ? 44 : capable ? 43 : 42,
+					serverCapabilities: blockerIds
+						? ["restart_readiness", "restart_policy"]
+						: capable
+							? ["restart_readiness"]
+							: [],
 				},
 			});
 		});
 		return request;
 	}
 
-	it("pi-hpdal reports an idle session as ready and writes no restart files", async () => {
+	it.each(["legacy", "guarded", "unknown"] as const)(
+		"pi-hpdal handles a failed readiness probe from a %s daemon",
+		async (kind) => {
+			const wire = readinessDaemon(true, [], kind === "legacy" ? undefined : []);
+			if (kind === "unknown") vi.mocked(DaemonClient.prototype.connect).mockRejectedValueOnce(new Error("no hello"));
+			else wire.mockRejectedValueOnce(new Error("readiness failed"));
+			await runRestart(["default"]);
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("restart readiness is unknown"));
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(launch).toHaveBeenCalledOnce();
+			const options = launch.mock.calls[0]?.[0];
+			if (kind === "legacy") expect(options).not.toHaveProperty("restartPolicy");
+			else expect(options?.restartPolicy).toEqual({ horizonMinutes: 15, confirmed: [] });
+		},
+	);
+
+	it("pi-hpdal restarts a ready daemon without prompting", async () => {
+		const wire = readinessDaemon(true, [], []);
+		await runRestart(["default"]);
+		expect(wire.mock.calls[0]?.[0]).toEqual({ type: "restart_readiness", horizonMinutes: 15, includeBlockers: true });
+		expect(prompt).not.toHaveBeenCalled();
+		expect(launch).toHaveBeenCalledWith(
+			expect.objectContaining({ restartPolicy: { horizonMinutes: 15, confirmed: [] } }),
+		);
+		expect(readRestartLog().at(-1)).toMatchObject({ event: "run-end", outcome: "complete" });
+	});
+
+	it.each([false, true])(
+		"pi-hpdal lists busy, waiting and unknown blockers before confirmation (confirm: %s)",
+		async (accepted) => {
+			const blockerIds = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+			const wire = readinessDaemon(
+				true,
+				[
+					{
+						sessionId: "review-session",
+						busyReasons: ["running tools"],
+						waitingOnUser: ["questionnaire"],
+						children: [],
+						dueJobs: [],
+					},
+				],
+				blockerIds,
+				["passive schedules unavailable"],
+			);
+			prompt.mockImplementation(async () => {
+				const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+				for (const reason of ["running tools", "waiting on user (questionnaire)", "passive schedules unavailable"])
+					expect(output).toContain(reason);
+				expect(launch).not.toHaveBeenCalled();
+				expect(wire.mock.calls.map(([command]) => command.type)).toEqual(["restart_readiness"]);
+				return accepted;
+			});
+			await runRestart(["default"]);
+			if (accepted)
+				expect(launch).toHaveBeenCalledWith(
+					expect.objectContaining({ restartPolicy: { horizonMinutes: 15, confirmed: blockerIds } }),
+				);
+			else expect(launch).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["queued", "running"] as const)(
+		"pi-hpdal lists a session with only a %s child as not ready",
+		async (status) => {
+			readinessDaemon(
+				true,
+				[
+					{
+						sessionId: "parent",
+						busyReasons: [],
+						waitingOnUser: [],
+						children: [{ id: "child", status }],
+						dueJobs: [],
+					},
+				],
+				["a".repeat(64)],
+			);
+			let outputAtPrompt: string[] = [];
+			prompt.mockImplementation(async () => {
+				outputAtPrompt = vi.mocked(console.log).mock.calls.flat();
+				return false;
+			});
+			await runRestart(["default"]);
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(outputAtPrompt).toContain(`default: parent: children: child (${status})`);
+			expect(outputAtPrompt).toContainEqual(expect.stringContaining("0 ready, 1 not ready, 0 unknown"));
+			expect(launch).not.toHaveBeenCalled();
+		},
+	);
+
+	it("pi-hpdal refuses a ready non-interactive restart unless forced, and force skips the check", async () => {
+		Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+		const wire = readinessDaemon(true, [], []);
+		await runRestart(["default"]);
+		expect(process.exitCode).toBe(1);
+		expect(launch).not.toHaveBeenCalled();
+		expect(wire).toHaveBeenCalledOnce();
+		await runRestart(["default", "--force"]);
+		expect(wire).toHaveBeenCalledOnce();
+		expect(launch).toHaveBeenCalledOnce();
+		expect(launch.mock.calls[0]?.[0]).not.toHaveProperty("restartPolicy");
+	});
+
+	it("pi-hpdal reports unavailable readiness and confirms before restarting an old daemon", async () => {
+		const wire = readinessDaemon(false);
+		prompt.mockImplementation(async () => {
+			expect(console.log).toHaveBeenCalledWith(expect.stringContaining("restart readiness is unavailable"));
+			expect(launch).not.toHaveBeenCalled();
+			return true;
+		});
+		await runRestart(["default"]);
+		expect(prompt).toHaveBeenCalledOnce();
+		expect(wire).not.toHaveBeenCalled();
+		expect(launch).toHaveBeenCalledOnce();
+		expect(launch.mock.calls[0]?.[0]).not.toHaveProperty("restartPolicy");
+	});
+
+	it("pi-hpdal stops a multi-daemon restart at the first prepare refusal and logs it", async () => {
+		readinessDaemon(true, [], []);
+		launch.mockResolvedValueOnce({
+			...complete,
+			phase: "failed",
+			message: "Restart refused: unconfirmed new dialog",
+		});
+		await runRestart([]);
+		expect(calledPaths()).toEqual([defaultPath]);
+		expect(console.log).toHaveBeenCalledWith(expect.stringContaining("unconfirmed new dialog"));
+		expect(process.exitCode).toBe(1);
+		expect(readRestartLog().map(({ event }) => event)).toEqual([
+			"run-start",
+			"target-start",
+			"target-result",
+			"run-end",
+		]);
+		expect(readRestartLog().at(-1)).toMatchObject({ event: "run-end", outcome: "stopped" });
+	});
+
+	it("pi-hpdal reports an idle session with a completed child as ready and writes no restart files", async () => {
 		readinessDaemon(true, [
-			{ sessionId: "idle-session", busyReasons: [], waitingOnUser: [], children: [], dueJobs: [] },
+			{
+				sessionId: "idle-session",
+				busyReasons: [],
+				waitingOnUser: [],
+				children: [{ id: "child", status: "done" }],
+				dueJobs: [],
+			},
 		]);
 		await runRestartReadiness(["--check", "--daemon-socket", defaultPath]);
-		expect(console.log).toHaveBeenNthCalledWith(1, "default: idle-session: ready");
+		expect(console.log).toHaveBeenNthCalledWith(1, "default: idle-session: ready; children: child (done)");
 		expect(console.log).toHaveBeenNthCalledWith(2, expect.stringContaining("1 ready, 0 not ready, 0 unknown"));
 		expect(process.exitCode).toBeUndefined();
 		expect(launch).not.toHaveBeenCalled();
