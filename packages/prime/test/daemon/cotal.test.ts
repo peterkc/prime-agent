@@ -644,6 +644,108 @@ process.disconnect();`,
 		});
 	});
 
+	describe("Cotal wake after the startup writer lease wait expires", () => {
+		let target: { activeSessionId: string; sessionPath: string; workerPid: number };
+		let closed: typeof target;
+		let received: ReturnType<typeof Promise.withResolvers<string>>;
+		let mesh: CotalMesh;
+		let owner: object;
+		let stored: Awaited<ReturnType<CotalMesh["send"]>>;
+		let closedStored: typeof stored;
+		beforeEach(async () => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			await configureLocalModel();
+			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
+			const original = await forkSupervisor(plainSupervisor);
+			target = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			closed = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
+			await request({ type: "kill", activeSessionId: closed.activeSessionId });
+			await setBrokerAckWait(server, auth, target.activeSessionId);
+			mesh = createMesh("waiting-sender");
+			owner = {};
+			await mesh.register(session("sender"), owner, receiveNothing);
+			received = Promise.withResolvers<string>();
+			const startupOpen = Promise.withResolvers<unknown>();
+			const replacement = join(root, "replacement.mjs");
+			writeFileSync(
+				replacement,
+				`import { fork } from "node:child_process";
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { supervise } from ${JSON.stringify(plainSupervisor.href)};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack() {
+      delivery.ack();
+      process.send({ acked: message.id });
+    },
+  }, meta));
+};
+await supervise(() => {
+  const worker = fork(new URL(${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)}), [],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  const send = worker.send.bind(worker);
+  let openId;
+  worker.send = (frame, ...args) => {
+    if (frame.command?.type === "open") openId = frame.id;
+    return send(frame, ...args);
+  };
+  worker.on("message", (reply) => {
+    if (reply.id === openId) process.send({ openReply: reply });
+  });
+  return worker;
+});
+process.disconnect();`,
+			);
+			process.kill(target.workerPid, "SIGSTOP");
+			try {
+				original.child.kill("SIGKILL");
+				expect(await original.exited).toEqual([null, "SIGKILL"]);
+				await forkSupervisor(replacement, (frame: { acked?: string; openReply?: unknown }) => {
+					if (frame.acked) received.resolve(frame.acked);
+					if (frame.openReply) startupOpen.resolve(frame.openReply);
+				});
+				expect(await startupOpen.promise).toMatchObject({ success: false, code: "session_already_active" });
+				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
+					pid: target.workerPid,
+				});
+				stored = await mesh.send("sender", owner, "target", "wake the hosted root", {});
+				closedStored = await mesh.send("sender", owner, "closed", "remain closed", {});
+				expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual([]);
+			} finally {
+				process.kill(target.workerPid, "SIGCONT");
+				await original.closed;
+			}
+			bodyAt = performance.now();
+		});
+
+		it("wakes only the hosted root on broker delivery without an explicit open", async () => {
+			expect(await received.promise).toBe(stored.cotalId);
+			expect(entriesFor(target.sessionPath, stored.cotalId)).toHaveLength(1);
+			const roster = await request({ type: "list" });
+			expect(roster).toEqual({
+				pid: expect.any(Number),
+				sessions: [expect.objectContaining({ activeSessionId: target.activeSessionId, state: "running" })],
+			});
+			expect(entriesFor(closed.sessionPath, closedStored.cotalId)).toEqual([]);
+			const inbox = (id: string) => {
+				const { identity, lifecycleUid } = JSON.parse(
+					readFileSync(join(meshRoot, "enrollments", `${id}.json`), "utf8"),
+				);
+				return brokerInbox(server, auth, identity.id, lifecycleUid);
+			};
+			expect(await inbox(closed.activeSessionId)).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			await request({ type: "kill", activeSessionId: target.activeSessionId });
+			const next = await mesh.send("sender", owner, "target", "remain closed after wake", {});
+			expect(await inbox(target.activeSessionId)).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
+		});
+	});
+
 	it("uses deterministic Cotal scheduling for siblings, unmarked messages, replies and both parent-child directions", async () => {
 		const mesh = createMesh("family");
 		const owner = {};
@@ -1532,8 +1634,12 @@ async function startSupervisorFixture(
 	return stop;
 }
 
-async function forkSupervisor(script: string | URL) {
+async function forkSupervisor(
+	script: string | URL,
+	observe?: (message: { acked?: string; openReply?: unknown }) => void,
+) {
 	const child = fork(script, [], { stdio: ["ignore", "ignore", "pipe", "ipc"], execArgv: [] });
+	if (observe) child.on("message", observe);
 	child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 	const exited = once(child, "exit");
 	const closed = once(child, "close");

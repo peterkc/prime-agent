@@ -1,2 +1,2 @@
 - Fixed user-stopped sessions resuming a held Cotal follow-up after a controlled reopen.
-- Fixed startup recovery failing to reopen a session while its old worker was releasing the writer lease.
+- Fixed Cotal messages stalling after a supervisor restart while the old worker released the writer lease.
