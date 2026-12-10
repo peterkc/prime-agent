@@ -40,17 +40,14 @@ export async function runCli(): Promise<void> {
 			// Boot a cold daemon concurrently with this process's heavy imports.
 			maybeStartDaemonEarly(process.argv.slice(2));
 		}
-		const [{ EnvHttpProxyAgent, setGlobalDispatcher }, { main }] = await Promise.all([
-			import("undici"),
+		const [{ configureHttpDispatcher }, { main }] = await Promise.all([
+			import("./core/http-dispatcher.js"),
 			import("./main.js"),
 		]);
-
-		// undici's 300s body/headers timeouts abort long local-LLM SSE stalls; provider
-		// SDKs enforce their own deadlines via retry.provider.timeoutMs.
-		setGlobalDispatcher(new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0 }));
+		configureHttpDispatcher();
 
 		try {
-			await main(process.argv.slice(2));
+			await main(process.argv.slice(2), { configureHttpDispatcher });
 		} finally {
 			closeOwnedSessionWorkerOwnerWatch();
 		}

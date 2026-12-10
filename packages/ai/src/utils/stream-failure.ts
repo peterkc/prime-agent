@@ -18,6 +18,7 @@ export type StreamFailureKind =
 	| "permission"
 	| "invalid_request"
 	| "malformed_response"
+	| "timeout"
 	| "unknown";
 
 export interface StreamFailureInfo {
@@ -52,6 +53,7 @@ const KIND_MESSAGES: Record<StreamFailureKind, string> = {
 	permission: "Provider denied access to the requested resource",
 	invalid_request: "Provider rejected the request",
 	malformed_response: "Provider returned a malformed response",
+	timeout: "Provider stream timed out",
 	unknown: "Provider stream failed",
 };
 
@@ -123,9 +125,26 @@ export function truncateRawPayload(raw: string): string {
 	return raw.length > MAX_RAW_LENGTH ? `${raw.slice(0, MAX_RAW_LENGTH)}…` : raw;
 }
 
-function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; detail?: string } {
+function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; detail?: string; message?: string } {
 	if (error instanceof StreamFailureError) return { info: error.info };
 	if (!(error instanceof Error)) return { info: { kind: "unknown" } };
+
+	// Fetch wraps body timeouts in TypeError("terminated"); SDKs can wrap header timeouts again.
+	const seen = new Set<Error>();
+	for (let cause: unknown = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+		seen.add(cause);
+		if (!("code" in cause) || (cause.code !== "UND_ERR_BODY_TIMEOUT" && cause.code !== "UND_ERR_HEADERS_TIMEOUT")) {
+			continue;
+		}
+		const idleMs = "httpIdleTimeoutMs" in cause ? cause.httpIdleTimeoutMs : undefined;
+		return {
+			info: { kind: "timeout", providerErrorType: cause.code },
+			message:
+				typeof idleMs === "number" && idleMs > 0
+					? `No data from provider for ${idleMs / 1000}s (httpIdleTimeoutMs)`
+					: undefined,
+		};
+	}
 
 	const err = error as Error & {
 		status?: unknown;
@@ -227,7 +246,8 @@ export function extractStreamFailureInfo(error: unknown): StreamFailureInfo {
  */
 export function formatStreamFailureMessage(error: unknown): string {
 	if (error instanceof StreamFailureError) return error.message;
-	const { info, detail } = extractStreamFailureParts(error);
+	const { info, detail, message } = extractStreamFailureParts(error);
+	if (message !== undefined) return message;
 	if (info.kind === "unknown") {
 		return error instanceof Error ? error.message : JSON.stringify(error);
 	}
@@ -254,7 +274,8 @@ export function recordStreamFailure(
 	error: unknown,
 ): void {
 	if (output.stopReason !== "error") return;
-	const info = extractStreamFailureInfo(error);
+	const { info, message } = extractStreamFailureParts(error);
+	if (info.kind === "timeout") output.errorMessage = message ?? streamFailureMessage(info);
 	appendAssistantMessageDiagnostic(output, {
 		type: "provider_stream_failure",
 		timestamp: Date.now(),

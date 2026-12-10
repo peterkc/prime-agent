@@ -10,6 +10,7 @@ import type { CodemodeOpenAPIEntry, CodemodeOpenAPISettings } from "./tools/code
 
 const RECENT_MODELS_LIMIT = 20;
 export const DEFAULT_IDLE_EVICTION_MINUTES = 90;
+export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 
 export interface CompactionSettings {
 	enabled?: boolean; // default: true
@@ -255,6 +256,7 @@ export interface Settings {
 	decisionApi?: { systemOneModel?: string };
 	autonomous?: AutonomousSettings;
 	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows)
+	httpIdleTimeoutMs?: number | string;
 	quietStartup?: boolean;
 	codemode?: boolean;
 	monty?: boolean;
@@ -1170,6 +1172,32 @@ export class SettingsManager {
 			maxRetries: this.settings.retry?.maxRetries ?? 3,
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
 		};
+	}
+
+	getHttpIdleTimeoutMs(): number {
+		const setting: unknown = this.settings.httpIdleTimeoutMs;
+		if (setting === undefined) return DEFAULT_HTTP_IDLE_TIMEOUT_MS;
+
+		let timeoutMs = setting;
+		if (typeof setting === "string") {
+			const trimmed = setting.trim();
+			if (trimmed.toLowerCase() === "disabled") return 0;
+			timeoutMs = trimmed === "" ? NaN : Number(trimmed);
+		}
+		if (
+			typeof timeoutMs !== "number" ||
+			!Number.isFinite(timeoutMs) ||
+			timeoutMs < 0 ||
+			(timeoutMs > 0 && timeoutMs < 1)
+		) {
+			const scope = this.projectSettings.httpIdleTimeoutMs !== undefined ? "project" : "global";
+			const dir = this.storage.getDirectory?.(scope);
+			const source = dir ? `${scope} settings file ${join(dir, "settings.json")}` : `${scope} settings`;
+			throw new Error(
+				`Invalid httpIdleTimeoutMs setting in ${source}: ${JSON.stringify(setting)} (expected a non-negative number or 'disabled')`,
+			);
+		}
+		return Math.floor(timeoutMs);
 	}
 
 	getProviderRetrySettings(): { timeoutMs?: number; maxRetryDelayMs: number } {

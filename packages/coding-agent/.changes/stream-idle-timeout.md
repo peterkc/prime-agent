@@ -1,0 +1,1 @@
+- Fixed stalled HTTP model streams hanging indefinitely. Header and body idle waits now default to five minutes. Local models that send no data for longer during prefill may need a larger `httpIdleTimeoutMs` value or `"disabled"` to restore the previous behavior.
