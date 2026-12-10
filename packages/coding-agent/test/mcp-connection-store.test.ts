@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, default as fs, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,18 +40,17 @@ const STORE_MODULE_URL = new URL("../src/core/mcp/connection-store.js", import.m
 
 /**
  * Real-process first-writer worker. Loaded through the project tsx loader so it
- * imports the TS store module directly: each child opens the shared store, posts
- * a ready marker, waits at the file barrier so every process starts its flush
- * at once, then upserts its own record and flushes. Exit codes: 3 barrier
- * timeout, 4 lost own record.
+ * imports the TS store module directly. Each child opens the shared store,
+ * signals readiness on stdout, then waits at the file barrier before writing
+ * and flushing its record. Exit codes: 3 barrier timeout, 4 lost own record.
  */
 const FIRST_CREATE_WORKER_SOURCE = `
-import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { McpConnectionStore } from ${JSON.stringify(STORE_MODULE_URL)};
-const [storePath, barrierPath, readyDir, connectionId] = process.argv.slice(2);
+const [storePath, barrierPath, connectionId] = process.argv.slice(2);
 const store = McpConnectionStore.open(storePath);
-writeFileSync(join(readyDir, "ready-" + connectionId), connectionId);
+if (existsSync(barrierPath)) throw new Error("GO before worker readiness");
+process.stdout.write("R");
 const deadline = Date.now() + 10_000;
 while (!existsSync(barrierPath)) {
 	if (Date.now() > deadline) {
@@ -280,56 +280,45 @@ describe("McpConnectionStore multi-process first create", () => {
 		rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 	});
 
-	it("independent first-time processes never wipe each other's records", async () => {
+	it("pi-s2gsh: independent first-time processes never wipe each other's records", async () => {
 		const workerPath = join(tempDir, "first-create-worker.mts");
 		const barrierPath = join(tempDir, "GO");
 		writeFileSync(workerPath, FIRST_CREATE_WORKER_SOURCE);
 
 		const ids = ["mp-alpha", "mp-beta", "mp-gamma", "mp-delta"];
-		const children = ids.map((id) =>
-			spawn(process.execPath, ["--import", "tsx", workerPath, path, barrierPath, tempDir, id], {
+		const workers = ids.map((id) => {
+			const child = spawn(process.execPath, ["--import", "tsx", workerPath, path, barrierPath, id], {
 				cwd: TEST_DIR,
 				stdio: ["ignore", "pipe", "pipe"],
-			}),
-		);
-		// Real, distinct OS processes — this is not the in-process instance race.
-		expect(new Set(children.map((child) => child.pid)).size).toBe(ids.length);
-		const failures: string[] = [];
-		for (const child of children) {
-			child.stderr?.on("data", (chunk: Buffer) => failures.push(String(chunk)));
-		}
+			});
+			let stderr = "";
+			child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+				stderr += chunk;
+			});
+			const exit = once(child, "close").then(([code]) => {
+				expect(code, stderr).toBe(0);
+				expect(stderr).toBe("");
+			});
+			const ready = Promise.race([
+				once(child.stdout, "data").then(([signal]) => expect(String(signal)).toBe("R")),
+				exit.then(() => {
+					throw new Error(`${id} exited before signaling readiness`);
+				}),
+			]);
+			return { child, ready, exit };
+		});
 
 		try {
-			// Align every first-writer before any of them flushes: the ready
-			// markers are awaited as filesystem EVENTS, never a polling loop.
-			const pending = new Set(ids.filter((id) => !existsSync(join(tempDir, `ready-${id}`))));
-			if (pending.size > 0) {
-				await new Promise<void>((resolve, reject) => {
-					const watcher = fs.watch(tempDir, (_event, filename) => {
-						pending.delete(String(filename).replace(/^ready-/, ""));
-						if (pending.size === 0) {
-							watcher.close();
-							resolve();
-						}
-					});
-					watcher.on("error", reject);
-				});
-			}
+			const exits = Promise.all(workers.map(({ exit }) => exit));
+			await Promise.race([Promise.all(workers.map(({ ready }) => ready)), exits]);
+			expect(new Set(workers.map(({ child }) => child.pid)).size).toBe(ids.length);
 			writeFileSync(barrierPath, "");
-			const exits = await Promise.all(
-				children.map(
-					(child) =>
-						new Promise<number | null>((resolve) => {
-							child.on("close", (code) => resolve(code));
-						}),
-				),
-			);
-			expect(exits).toEqual([0, 0, 0, 0]);
-			expect(failures.join("")).toBe("");
+			await exits;
 		} finally {
-			for (const child of children) {
+			for (const { child } of workers) {
 				if (child.exitCode === null && !child.killed) child.kill();
 			}
+			await Promise.allSettled(workers.map(({ exit }) => exit));
 		}
 
 		const reopened = McpConnectionStore.open(path);
