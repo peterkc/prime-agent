@@ -775,8 +775,8 @@ The `code` of a `target-result` is one of:
 
 - `ok`: the restart completed and no session failed.
 - `skipped`: the daemon was not running.
-- `restore-failed`: the restart completed, but some sessions failed to restore.
-- `coordinator-failed`: the restart failed.
+- `restore-failed`: a legacy coordinator reported a completed restart with failed sessions.
+- `coordinator-failed`: the restart or session recovery failed. A successor daemon may already be running.
 - `launch-error`: the coordinator could not start, exited, or stopped reporting before a final status. The daemon may already be stopped. Read the status file if it exists.
 
 The `outcome` of a `run-end` is one of:
@@ -793,8 +793,12 @@ If a line cannot be written, the command prints one warning and continues. The f
 
 The run stops at the first daemon whose restart fails or that reports a session it could not restore.
 Later daemons are not touched. The command prints the status file of the failed daemon and each failed session file, and exits with code 1.
-To recover, read the status file, then reopen each failed session file with `prime-agent --resume`.
-There is no automatic rollback.
+Read the status file. Keep restored sessions running and do not reopen failed sessions before retrying.
+Retry incomplete recovery with `prime-agent restart --force --daemon-socket <path>` using the same socket.
+While the recovery daemon and incomplete sessions still exist and no restore step has an unknown outcome, the coordinator retries unfinished steps only. If recovery was into the predecessor or an older successor, a successful retry restores sessions but another restart is needed.
+When the recovery daemon is the predecessor or an older successor, every failed restore step counts as having an unknown outcome. Its manifest is then archived and the step is never replayed.
+A failed restore reports the path of its retained recovery manifest. If a retry completes no new step, the coordinator reports failure and archives the manifest instead of blocking the next restart.
+When the restart coordinator runs and finds a manifest that cannot be retried (for example, its format is invalid, the daemon or a session is gone, or a restore outcome is unknown), it moves the manifest to a timestamped sibling file, prints its exact path for inspection, and proceeds with normal restart behavior. The `restart` command selects only reachable daemons, so it cannot archive a manifest for a target that is already unreachable at selection time. Review that file and the session files before manually resuming any lost work. There is no automatic rollback.
 When the command runs inside a session of the daemon it restarts, that daemon goes last.
 If the command stops with that daemon, the log keeps the lines already written and has no `run-end`; the coordinator's status file remains.
 

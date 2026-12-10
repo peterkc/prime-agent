@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { spawn } from "child_process";
-import { readFileSync, rmSync, statSync } from "fs";
-import { resolve, sep } from "path";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync } from "fs";
+import { dirname, resolve, sep } from "path";
 import { selectConfig } from "./cli/config-selector.js";
 import {
 	ensureInteractiveDaemonRunning,
@@ -56,7 +57,13 @@ import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.j
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
 import { SettingsManager } from "./core/settings-manager.js";
-import { DaemonClient, type DaemonHello } from "./modes/daemon/daemon-client.js";
+import {
+	DaemonCapabilityUnavailableError,
+	DaemonClient,
+	type DaemonCommandBody,
+	DaemonCommandNotSentError,
+	type DaemonHello,
+} from "./modes/daemon/daemon-client.js";
 import { DaemonRestartPolicyRefusedError, deserializeDaemonError } from "./modes/daemon/daemon-errors.js";
 import {
 	DAEMON_PROTOCOL_VERSION,
@@ -78,6 +85,7 @@ import {
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 } from "./modes/daemon/daemon-worker-protocol.js";
 import { parseRestartPolicy, type RestartPolicy } from "./modes/daemon/restart-readiness.js";
+import { writeFileAtomicSync } from "./utils/atomic-file.js";
 import { shouldUseWindowsShell } from "./utils/child-process.js";
 import {
 	getLatestPiRelease,
@@ -868,7 +876,64 @@ function parseDaemonUpdateRestartSession(value: unknown): DaemonUpdateRestartSes
 	};
 }
 
-function parseDaemonUpdateRestartManifest(value: unknown): DaemonUpdateRestartManifest {
+const RESTORE_STEPS = [
+	"append_custom_message",
+	"restore_next_turn",
+	"restore_actions",
+	"prompt",
+	"resume_queue",
+] as const;
+type RestoreStep = (typeof RESTORE_STEPS)[number];
+
+interface SessionRestoreProgress {
+	activeSessionId?: string;
+	completed: RestoreStep[];
+	inFlight?: RestoreStep;
+	complete?: boolean;
+}
+
+interface PreparedRestartManifest extends DaemonUpdateRestartManifest {
+	recovery?: { ownerToken?: string; successorStarted: boolean; entries: SessionRestoreProgress[] };
+}
+
+function isRestoreStep(value: unknown): value is RestoreStep {
+	return RESTORE_STEPS.some((step) => step === value);
+}
+
+function parseRestoreProgress(value: unknown, total: number): PreparedRestartManifest["recovery"] {
+	if (value === undefined) return undefined;
+	if (
+		!isRecord(value) ||
+		typeof value.successorStarted !== "boolean" ||
+		!Array.isArray(value.entries) ||
+		value.entries.length !== total
+	) {
+		throw new Error("Invalid restart manifest recovery progress");
+	}
+	const ownerToken = readOptionalString(value.ownerToken, "recovery.ownerToken");
+	const entries = value.entries.map((entry: unknown): SessionRestoreProgress => {
+		if (
+			!isRecord(entry) ||
+			!Array.isArray(entry.completed) ||
+			!entry.completed.every(isRestoreStep) ||
+			(entry.inFlight !== undefined && !isRestoreStep(entry.inFlight)) ||
+			(entry.complete !== undefined && typeof entry.complete !== "boolean")
+		) {
+			throw new Error("Invalid restart manifest session recovery progress");
+		}
+		const activeSessionId = readOptionalString(entry.activeSessionId, "recovery.activeSessionId");
+		if (
+			(!activeSessionId && (entry.complete || entry.completed.length > 0 || entry.inFlight)) ||
+			(entry.complete && entry.inFlight)
+		) {
+			throw new Error("Invalid restart manifest session recovery progress");
+		}
+		return { activeSessionId, completed: entry.completed, inFlight: entry.inFlight, complete: entry.complete };
+	});
+	return { ownerToken, successorStarted: value.successorStarted, entries };
+}
+
+function parseDaemonUpdateRestartManifest(value: unknown): PreparedRestartManifest {
 	if (!isRecord(value)) {
 		throw new Error("Daemon update restart response is invalid");
 	}
@@ -879,10 +944,12 @@ function parseDaemonUpdateRestartManifest(value: unknown): DaemonUpdateRestartMa
 	if (!Array.isArray(sessions)) {
 		throw new Error("Daemon update restart response is missing sessions");
 	}
+	const recovery = parseRestoreProgress(value.recovery, sessions.length);
 	return {
 		formatVersion: DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 		createdAt: readString(value.createdAt, "createdAt"),
 		sessions: sessions.map(parseDaemonUpdateRestartSession),
+		...(recovery ? { recovery } : {}),
 	};
 }
 
@@ -903,7 +970,8 @@ function readPreparedDaemonUpdateRestartManifest(
 	socketPath: string,
 	agentDir: string,
 	notBeforeMs?: number,
-): DaemonUpdateRestartManifest | undefined {
+	onUnreadable?: (path: string, reason: string) => void,
+): PreparedRestartManifest | undefined {
 	for (const manifestPath of [
 		getDaemonUpdateRestartManifestPath(socketPath, agentDir),
 		getLegacyDaemonUpdateRestartManifestPath(agentDir),
@@ -911,28 +979,23 @@ function readPreparedDaemonUpdateRestartManifest(
 		let modifiedAt: number;
 		try {
 			modifiedAt = statSync(manifestPath).mtimeMs;
-		} catch {
-			continue;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw error;
 		}
 		if (notBeforeMs !== undefined && modifiedAt < notBeforeMs - 1000) {
 			continue;
 		}
-		const parsed = JSON.parse(readFileSync(manifestPath, "utf-8")) as unknown;
-		return parseDaemonUpdateRestartManifest(parsed);
+		try {
+			const parsed = JSON.parse(readFileSync(manifestPath, "utf-8")) as unknown;
+			return parseDaemonUpdateRestartManifest(parsed);
+		} catch (error) {
+			if (!onUnreadable)
+				throw new Error(`Could not read restart manifest ${manifestPath}: ${formatUnknownError(error)}`);
+			onUnreadable(manifestPath, `could not read restart manifest: ${formatUnknownError(error)}`);
+		}
 	}
 	return undefined;
-}
-
-function tryReadPreparedDaemonUpdateRestartManifest(
-	socketPath: string,
-	agentDir: string,
-): DaemonUpdateRestartManifest | undefined {
-	try {
-		return readPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
-	} catch {
-		clearPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
-		return undefined;
-	}
 }
 
 function hasRestorableDaemonUpdateRestart(manifest: DaemonUpdateRestartManifest | undefined): boolean {
@@ -974,8 +1037,9 @@ async function prepareConnectedDaemonUpdateRestart(
 	agentDir: string,
 	hello: DaemonHello | undefined,
 	restartPolicy?: RestartPolicy,
-): Promise<DaemonUpdateRestartManifest> {
-	const pendingManifest = tryReadPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
+	archiveConflict?: () => void,
+): Promise<PreparedRestartManifest> {
+	const pendingManifest = readPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
 	let startedAt: number | undefined;
 	let fixedOwnerIdentity: FixedDaemonSupervisorOwnerIdentity | undefined;
 	let fencePersistenceStarted = false;
@@ -996,9 +1060,23 @@ async function prepareConnectedDaemonUpdateRestart(
 		}
 		if (pendingManifest && pendingManifest.sessions.length > 0) {
 			const listResponse = await client.request({ type: "list" }, 30000);
-			if (listResponse.success && !responseHasActiveDaemonSessions(listResponse.data)) {
-				if (restartPolicy)
-					throw new DaemonRestartPolicyRefusedError("A previous restart is pending; use --force to resume it");
+			if (!listResponse.success) throw new Error(`Could not verify pending restart: ${listResponse.error}`);
+			if (restartPolicy)
+				throw new DaemonRestartPolicyRefusedError("A previous restart is pending; use --force to resume it");
+			if (pendingManifest.recovery || responseHasActiveDaemonSessions(listResponse.data)) {
+				if (
+					!pendingManifest.recovery &&
+					archiveConflict &&
+					isRecord(listResponse.data) &&
+					Array.isArray(listResponse.data.sessions)
+				) {
+					archiveConflict();
+				} else {
+					throw new Error(
+						"A previous restart is pending; cannot prepare while there are active sessions or partial recovery",
+					);
+				}
+			} else {
 				await persistPreparedRestartFence();
 				return pendingManifest;
 			}
@@ -1034,7 +1112,7 @@ export async function prepareDaemonUpdateRestart(
 	socketPath: string,
 	agentDir: string,
 ): Promise<DaemonUpdateRestartManifest> {
-	const pendingManifest = tryReadPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
+	const pendingManifest = readPreparedDaemonUpdateRestartManifest(socketPath, agentDir);
 	const client = new DaemonClient(socketPath);
 	let connected = false;
 	try {
@@ -1057,26 +1135,6 @@ function readCreatedActiveSessionId(value: unknown): string {
 		throw new Error("Daemon returned an invalid session create response");
 	}
 	return value.activeSessionId;
-}
-
-async function restoreNextTurnMessages(
-	client: DaemonClient,
-	activeSessionId: string,
-	sessionFile: string,
-	messages: readonly CustomMessage[],
-): Promise<boolean> {
-	if (messages.length === 0) {
-		return true;
-	}
-	const response = await client.request(
-		{ type: "restore_next_turn", activeSessionId, messages: [...messages] },
-		30000,
-	);
-	if (!response.success) {
-		console.error(chalk.yellow(`Warning: could not restore pending context for ${sessionFile}: ${response.error}`));
-		return false;
-	}
-	return true;
 }
 
 interface RestoreDaemonUpdateRestartSessionResult {
@@ -1110,30 +1168,91 @@ function remapDaemonUpdateRestartRuntimeMetadata(
 	};
 }
 
+function isSessionResumed(progress: SessionRestoreProgress): boolean {
+	return progress.completed.includes("prompt") || progress.completed.includes("resume_queue");
+}
+
 async function restoreDaemonUpdateRestartSession(
 	client: DaemonClient,
 	session: DaemonUpdateRestartSession,
+	progress: SessionRestoreProgress,
+	checkpoint: () => void,
 	restoredActiveSessionIds: Map<string, string>,
 	restartOriginActiveSessionId?: string,
 ): Promise<RestoreDaemonUpdateRestartSessionResult> {
-	const runtimeMetadata = remapDaemonUpdateRestartRuntimeMetadata(session, restoredActiveSessionIds);
-	const createResponse = await client.request(
-		{
-			type: "create",
-			sessionPath: session.sessionFile,
-			config: session.config,
-			...(runtimeMetadata ? { runtimeMetadata } : {}),
-			...(session.clientEnv ? { env: session.clientEnv } : {}),
-		},
-		120000,
-	);
-	if (!createResponse.success) {
-		console.error(chalk.yellow(`Warning: could not restore ${session.sessionFile}: ${createResponse.error}`));
-		return { restored: false, resumed: false, failureMessage: createResponse.error };
+	if (progress.complete) return { restored: true, resumed: isSessionResumed(progress) };
+	if (progress.inFlight) {
+		return {
+			restored: false,
+			resumed: isSessionResumed(progress),
+			failureMessage: `${progress.inFlight}: previous outcome unknown; inspect session before replay`,
+		};
 	}
-	const activeSessionId = readCreatedActiveSessionId(createResponse.data);
+	if (!progress.activeSessionId) {
+		const runtimeMetadata = remapDaemonUpdateRestartRuntimeMetadata(session, restoredActiveSessionIds);
+		const createResponse = await client.request(
+			{
+				type: "create",
+				sessionPath: session.sessionFile,
+				config: session.config,
+				...(runtimeMetadata ? { runtimeMetadata } : {}),
+				...(session.clientEnv ? { env: session.clientEnv } : {}),
+			},
+			120000,
+		);
+		if (!createResponse.success)
+			return { restored: false, resumed: false, failureMessage: `create: ${createResponse.error}` };
+		progress.activeSessionId = readCreatedActiveSessionId(createResponse.data);
+		checkpoint();
+	}
+	const activeSessionId = progress.activeSessionId;
 	restoredActiveSessionIds.set(session.activeSessionId, activeSessionId);
-	if (session.activeSessionId === restartOriginActiveSessionId) {
+	const failures: string[] = [];
+	const runStep = async (command: DaemonCommandBody & { type: RestoreStep }, timeoutMs: number): Promise<boolean> => {
+		const step = command.type;
+		if (progress.completed.includes(step)) return true;
+		progress.inFlight = step;
+		try {
+			checkpoint();
+		} catch (error) {
+			progress.inFlight = undefined;
+			throw error;
+		}
+		const clearInFlight = () => {
+			progress.inFlight = undefined;
+			try {
+				checkpoint();
+			} catch (error) {
+				progress.inFlight = step;
+				if (progress.completed.at(-1) === step) progress.completed.pop();
+				throw error;
+			}
+		};
+		const response = await client.request(command, timeoutMs).catch((error: unknown) => {
+			if (
+				error instanceof DaemonCommandNotSentError ||
+				(error instanceof DaemonCapabilityUnavailableError && !error.afterReconnect)
+			)
+				clearInFlight();
+			throw error;
+		});
+		if (
+			!response.success &&
+			(!client.hello || !isCurrentDaemon(client.hello) || response.errorInfo?.code === "command_result_uncertain")
+		)
+			throw new Error(response.error);
+		if (response.success) progress.completed.push(step);
+		clearInFlight();
+		if (!response.success) failures.push(`${step}: ${response.error}`);
+		return response.success;
+	};
+	if (
+		session.activeSessionId === restartOriginActiveSessionId &&
+		!progress.completed.includes("append_custom_message")
+	) {
+		// This notice is informational; it must not prevent actual recovery. Do not replay it after a failed attempt.
+		progress.completed.push("append_custom_message");
+		checkpoint();
 		try {
 			const noticeResponse = await client.request(
 				{
@@ -1148,14 +1267,8 @@ async function restoreDaemonUpdateRestartSession(
 				},
 				30000,
 			);
-			if (!noticeResponse.success) {
-				console.error(
-					chalk.yellow(
-						`Warning: could not record update completion in ${session.sessionFile}: ${noticeResponse.error}`,
-					),
-				);
-			}
-		} catch (error: unknown) {
+			if (!noticeResponse.success) throw new Error(noticeResponse.error);
+		} catch (error) {
 			console.error(
 				chalk.yellow(
 					`Warning: could not record update completion in ${session.sessionFile}: ${formatUnknownError(error)}`,
@@ -1163,69 +1276,62 @@ async function restoreDaemonUpdateRestartSession(
 			);
 		}
 	}
-	await restoreNextTurnMessages(client, activeSessionId, session.sessionFile, session.queue.nextTurn);
-	if (!session.shouldResume) return { restored: true, resumed: false };
-
-	const needsContinuationPrompt =
-		session.wasStreaming ||
-		session.wasCompacting ||
-		session.wasBashRunning ||
-		session.hadRunningRlmChildren ||
-		session.wasRetrying ||
-		session.hadAcceptedPromptInFlight;
-	let resumedSession = false;
-	let restoredQueuedWork = false;
-	if (session.queue.actions.actions.length > 0) {
-		const response = await client.request(
-			{ type: "restore_actions", activeSessionId, snapshot: session.queue.actions },
-			30000,
-		);
-		if (response.success) {
-			restoredQueuedWork = true;
-		} else {
-			console.error(
-				chalk.yellow(`Warning: could not restore queued actions for ${session.sessionFile}: ${response.error}`),
+	if (session.queue.nextTurn.length > 0) {
+		await runStep({ type: "restore_next_turn", activeSessionId, messages: session.queue.nextTurn }, 30000);
+	}
+	if (session.shouldResume) {
+		const needsContinuationPrompt =
+			session.wasStreaming ||
+			session.wasCompacting ||
+			session.wasBashRunning ||
+			session.hadRunningRlmChildren ||
+			session.wasRetrying ||
+			session.hadAcceptedPromptInFlight;
+		const restoredQueuedWork =
+			session.queue.actions.actions.length > 0 &&
+			(await runStep({ type: "restore_actions", activeSessionId, snapshot: session.queue.actions }, 30000));
+		const restoredAcceptedTurn =
+			restoredQueuedWork &&
+			session.queue.actions.actions.some(
+				(action) =>
+					action.payload.kind === "turn" &&
+					!action.payload.queueVisible &&
+					action.payload.acceptedBeforeCompletion,
 			);
+		const prompted =
+			needsContinuationPrompt &&
+			!progress.completed.includes("resume_queue") &&
+			!restoredAcceptedTurn &&
+			(await runStep(
+				{
+					type: "prompt",
+					activeSessionId,
+					message: UPDATE_RESTART_CONTINUATION_PROMPT,
+					expandPromptTemplates: false,
+				},
+				120000,
+			));
+		const promptIndex = progress.completed.indexOf("prompt");
+		const actionsRestoredAfterPrompt =
+			promptIndex >= 0 && promptIndex < progress.completed.indexOf("restore_actions");
+		if (restoredQueuedWork && (!prompted || actionsRestoredAfterPrompt)) {
+			await runStep({ type: "resume_queue", activeSessionId }, 30000);
 		}
 	}
-	const restoredAcceptedTurn =
-		restoredQueuedWork &&
-		session.queue.actions.actions.some(
-			(action) =>
-				action.payload.kind === "turn" && !action.payload.queueVisible && action.payload.acceptedBeforeCompletion,
-		);
-	if (needsContinuationPrompt && !restoredAcceptedTurn) {
-		const promptResponse = await client.request(
-			{
-				type: "prompt",
-				activeSessionId,
-				message: UPDATE_RESTART_CONTINUATION_PROMPT,
-				expandPromptTemplates: false,
-			},
-			120000,
-		);
-		if (!promptResponse.success) {
-			console.error(chalk.yellow(`Warning: could not resume ${session.sessionFile}: ${promptResponse.error}`));
-		} else {
-			resumedSession = true;
-		}
+	if (failures.length > 0) {
+		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 	}
-	if (!resumedSession && restoredQueuedWork) {
-		const response = await client.request({ type: "resume_queue", activeSessionId }, 30000);
-		if (response.success) {
-			resumedSession = true;
-		} else {
-			console.error(
-				chalk.yellow(`Warning: could not resume queued work for ${session.sessionFile}: ${response.error}`),
-			);
-		}
-	}
-	return { restored: true, resumed: resumedSession };
+	progress.complete = true;
+	checkpoint();
+	return { restored: true, resumed: isSessionResumed(progress) };
 }
 
 async function restoreDaemonUpdateRestart(
 	socketPath: string,
-	manifest: DaemonUpdateRestartManifest,
+	manifest: PreparedRestartManifest,
+	agentDir: string,
+	ownerToken: string | undefined,
+	successorStarted: boolean,
 	restartOriginActiveSessionId?: string,
 	onProgress?: (progress: RestoreDaemonUpdateRestartResult) => void,
 ): Promise<RestoreDaemonUpdateRestartResult> {
@@ -1233,19 +1339,44 @@ async function restoreDaemonUpdateRestart(
 	if (manifest.sessions.length === 0) {
 		return { total: 0, restored: 0, resumed: 0, failed: 0, failures: [] };
 	}
+	manifest.recovery ??= {
+		ownerToken,
+		successorStarted,
+		entries: manifest.sessions.map((): SessionRestoreProgress => ({ completed: [] })),
+	};
+	const recovery = manifest.recovery;
+	const path = getDaemonUpdateRestartManifestPath(socketPath, agentDir);
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const checkpoint = () =>
+		writeFileAtomicSync(path, `${JSON.stringify({ ...manifest, recovery })}\n`, {
+			mode: 0o600,
+			fsync: true,
+			fsyncDir: true,
+		});
+	for (const [index, session] of manifest.sessions.entries()) {
+		const activeSessionId = recovery.entries[index]?.activeSessionId;
+		if (activeSessionId) restoredActiveSessionIds.set(session.activeSessionId, activeSessionId);
+	}
 	const client = new DaemonClient(socketPath);
 	let restored = 0;
 	let resumed = 0;
 	const failures: DaemonUpdateRestartFailure[] = [];
 	try {
+		checkpoint();
 		await client.connect(10000);
+		if (ownerToken && (await client.waitForHello(2000)).supervisorOwnerToken !== ownerToken) {
+			throw new Error("Recovery daemon identity changed before restoring");
+		}
 		// readQueuedSessionProgress relies on this serial manifest order and on the counts.total that
 		// runDaemonUpdateRestartCoordinator publishes at "restoring".
-		for (const session of manifest.sessions) {
+		for (const [index, session] of manifest.sessions.entries()) {
+			const entry = recovery.entries[index]!;
 			try {
 				const result = await restoreDaemonUpdateRestartSession(
 					client,
 					session,
+					entry,
+					checkpoint,
 					restoredActiveSessionIds,
 					restartOriginActiveSessionId,
 				);
@@ -1262,8 +1393,9 @@ async function restoreDaemonUpdateRestart(
 					});
 				}
 			} catch (error: unknown) {
-				const message = formatUnknownError(error);
+				const message = `${entry.inFlight ? `${entry.inFlight}: ` : ""}${formatUnknownError(error)}`;
 				console.error(chalk.yellow(`Warning: could not restore ${session.sessionFile}: ${message}`));
+				if (isSessionResumed(entry)) resumed++;
 				failures.push({ sessionFile: session.sessionFile, message });
 			}
 			onProgress?.({
@@ -1308,16 +1440,20 @@ function processIdentityFromDaemonHello(
 	};
 }
 
+function isCurrentDaemon(hello: DaemonHello): boolean {
+	return (
+		hello.protocol.version === DAEMON_PROTOCOL_VERSION &&
+		hello.schemaId === DAEMON_SCHEMA_ID &&
+		hello.appVersion === VERSION
+	);
+}
+
 function validateReplacementDaemon(
 	socketPath: string,
 	hello: DaemonHello,
 	predecessor: DaemonUpdateRestartProcessIdentity | undefined,
 ): DaemonUpdateRestartProcessIdentity {
-	if (
-		hello.protocol.version !== DAEMON_PROTOCOL_VERSION ||
-		hello.schemaId !== DAEMON_SCHEMA_ID ||
-		hello.appVersion !== VERSION
-	) {
+	if (!isCurrentDaemon(hello)) {
 		throw new Error(
 			`Replacement daemon is v${hello.appVersion}/proto${hello.protocol.version}/schema ${hello.schemaId ?? "legacy"}, ` +
 				`expected v${VERSION}/proto${DAEMON_PROTOCOL_VERSION}/schema ${DAEMON_SCHEMA_ID}`,
@@ -1364,7 +1500,44 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 	let lease: Awaited<ReturnType<typeof acquireDaemonUpdateRestartCoordinator>> | undefined;
 	let shutdownAdmission: Awaited<ReturnType<typeof acquireDaemonShutdownAdmission>> | undefined;
 	let connectedClient: DaemonClient | undefined;
-	let manifest: DaemonUpdateRestartManifest | undefined;
+	let manifest: PreparedRestartManifest | undefined;
+	const pendingManifestPath = () => {
+		const path = getDaemonUpdateRestartManifestPath(options.socketPath, options.agentDir);
+		try {
+			statSync(path);
+			return path;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			return getLegacyDaemonUpdateRestartManifestPath(options.agentDir);
+		}
+	};
+	const reportRetained = (
+		pending: PreparedRestartManifest,
+		outcome: string | RestoreDaemonUpdateRestartResult = "Recovery not attempted",
+	) => {
+		const entries = pending.recovery?.entries;
+		if (typeof outcome === "string") {
+			const message = outcome;
+			const failures = pending.sessions
+				.filter((_session, index) => !entries?.[index]?.complete)
+				.map((session) => ({ sessionFile: session.sessionFile, message }));
+			outcome = {
+				total: pending.sessions.length,
+				restored: entries?.filter((entry) => entry.complete).length ?? 0,
+				resumed: entries?.filter(isSessionResumed).length ?? 0,
+				failed: failures.length,
+				failures,
+			};
+		}
+		const { failures, ...counts } = outcome;
+		const path = pendingManifestPath();
+		statusWriter.update({
+			counts,
+			failures,
+			recoveryDisposition: entries?.some((entry) => entry.inFlight) ? "unknown" : "retryable",
+			warnings: [...(statusWriter.current().warnings ?? []), `Recovery manifest retained at ${path}`],
+		});
+	};
 	try {
 		try {
 			lease = await acquireDaemonUpdateRestartCoordinator({
@@ -1384,6 +1557,8 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				...(activeStatus.predecessor ? { predecessor: activeStatus.predecessor } : {}),
 				...(activeStatus.successor ? { successor: activeStatus.successor } : {}),
 				...(activeStatus.failures ? { failures: activeStatus.failures } : {}),
+				...(activeStatus.warnings ? { warnings: activeStatus.warnings } : {}),
+				recoveryDisposition: activeStatus.recoveryDisposition,
 				...(activeStatus.message ? { message: activeStatus.message } : {}),
 			});
 			return statusWriter.current();
@@ -1396,6 +1571,77 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const { failures, ...counts } = progress;
 			statusWriter.update({ counts, failures });
 		};
+		const restoreWithManifest = async (
+			prepared: PreparedRestartManifest,
+			ownerToken: string | undefined,
+			successorStarted: boolean,
+			currentSuccessor = successorStarted,
+		): Promise<RestoreDaemonUpdateRestartResult> => {
+			const path = getDaemonUpdateRestartManifestPath(options.socketPath, options.agentDir);
+			const entries = prepared.recovery?.entries;
+			const stepCount = (entry: SessionRestoreProgress) =>
+				Number(!!entry.activeSessionId) + entry.completed.length + Number(!!entry.complete);
+			const before = entries?.map(stepCount);
+			let result: RestoreDaemonUpdateRestartResult;
+			try {
+				result = await restoreDaemonUpdateRestart(
+					options.socketPath,
+					prepared,
+					options.agentDir,
+					ownerToken,
+					successorStarted,
+					currentSuccessor ? options.originActiveSessionId : undefined,
+					reportRestoreProgress,
+				);
+			} catch (error) {
+				reportRetained(prepared, formatUnknownError(error));
+				throw error;
+			}
+			if (result.failed === 0) {
+				clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
+				statusWriter.update({ recoveryDisposition: undefined });
+			} else if (entries && before && entries.every((entry, index) => stepCount(entry) === before[index])) {
+				archiveManifest(path, "a retry made no progress");
+			} else reportRetained(prepared, result);
+			return result;
+		};
+		const finishRestore = async (
+			prepared: PreparedRestartManifest,
+			ownerToken: string | undefined,
+			successorStarted: boolean,
+			currentSuccessor = successorStarted,
+		) => {
+			const { failures, ...counts } = await restoreWithManifest(
+				prepared,
+				ownerToken,
+				successorStarted,
+				currentSuccessor,
+			);
+			statusWriter.update({
+				phase: counts.failed > 0 || !currentSuccessor ? "failed" : "complete",
+				counts,
+				failures,
+				message: !currentSuccessor
+					? `The daemon still runs the previous version; ${counts.failed > 0 ? "session recovery failed" : "sessions recovered, but restart still needed"}`
+					: counts.failed > 0
+						? `Restarted the daemon with ${counts.failed} session restore failure${counts.failed === 1 ? "" : "s"}`
+						: "Restarted the daemon after the update",
+			});
+		};
+		const archiveManifest = (path: string, reason: string) => {
+			const archived = `${path}.${new Date().toISOString().replaceAll(":", "-")}.${randomUUID()}`;
+			renameSync(path, archived);
+			statusWriter.update({
+				recoveryDisposition: "archived",
+				warnings: [
+					...(statusWriter.current().warnings ?? []),
+					`Recovery manifest kept for inspection at ${archived} (${reason})`,
+				],
+			});
+		};
+		const readPending = () =>
+			readPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir, undefined, archiveManifest);
+		const archivePending = (reason: string) => archiveManifest(pendingManifestPath(), reason);
 		let predecessor: DaemonUpdateRestartProcessIdentity | undefined;
 		if (daemonProbe.reachable) {
 			connectedClient = new DaemonClient(options.socketPath);
@@ -1403,6 +1649,61 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const hello = await connectedClient.waitForHello(2000);
 			predecessor = processIdentityFromDaemonHello(hello);
 			statusWriter.update({ phase: "preparing", ...(predecessor ? { predecessor } : {}) });
+			const pending = readPending();
+			if (pending?.recovery) {
+				const ownerToken = predecessor?.supervisorOwnerToken;
+				if (!ownerToken || ownerToken !== pending.recovery.ownerToken) {
+					archivePending("the recovery daemon identity changed");
+				} else if (pending.recovery.entries.some((entry) => entry.inFlight)) {
+					archivePending("a previous restore step has an unknown outcome");
+				} else {
+					const currentSuccessor = pending.recovery.successorStarted && isCurrentDaemon(hello);
+					if (currentSuccessor) statusWriter.update({ successor: predecessor });
+					const listed = await connectedClient.request({ type: "list" }, 30000).catch((error: unknown) => {
+						reportRetained(pending);
+						throw error;
+					});
+					if (!listed.success) {
+						reportRetained(pending);
+						throw new Error(`Could not verify recovery sessions: ${listed.error}`);
+					}
+					const sessions =
+						isRecord(listed.data) && Array.isArray(listed.data.sessions) ? listed.data.sessions : undefined;
+					if (!sessions) {
+						reportRetained(pending);
+						throw new Error("Could not verify recovery sessions: invalid session list");
+					}
+					if (
+						pending.recovery.entries.some(
+							(entry) =>
+								!entry.complete &&
+								entry.activeSessionId &&
+								!sessions.some(
+									(summary) => isRecord(summary) && summary.activeSessionId === entry.activeSessionId,
+								),
+						)
+					) {
+						archivePending("an incomplete recovery session is missing");
+						statusWriter.update({ successor: undefined });
+					} else {
+						if (options.restartPolicy) {
+							reportRetained(pending);
+							throw new DaemonRestartPolicyRefusedError(
+								"A previous restart is pending; use --force to resume it",
+							);
+						}
+						statusWriter.update({
+							phase: "restoring",
+							counts: { total: pending.sessions.length, restored: 0, resumed: 0, failed: 0 },
+						});
+						await shutdownAdmission.release();
+						shutdownAdmission = undefined;
+						await finishRestore(pending, ownerToken, pending.recovery.successorStarted, currentSuccessor);
+						return statusWriter.current();
+					}
+				}
+			}
+			let archivedConflict = false;
 			try {
 				manifest = await prepareConnectedDaemonUpdateRestart(
 					connectedClient,
@@ -1410,8 +1711,16 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 					options.agentDir,
 					hello,
 					options.restartPolicy,
+					() => {
+						archivePending("a prepared checkpoint conflicts with active sessions");
+						archivedConflict = true;
+					},
 				);
+				statusWriter.update({ recoveryDisposition: undefined });
 			} catch (error: unknown) {
+				if (pending && !pending.recovery && pending.sessions.length > 0 && !archivedConflict) {
+					reportRetained(pending);
+				} else statusWriter.update({ recoveryDisposition: undefined });
 				const daemonLacksPrepareCommand = isUnknownDaemonCommandError(error, "prepare_update_restart");
 				if (options.restartPolicy || daemonProbeMayHaveBusySessions(daemonProbe) || !daemonLacksPrepareCommand) {
 					throw new Error(
@@ -1435,15 +1744,16 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				const remainingDaemon = await probeRunningDaemonSessions(options.socketPath);
 				if (remainingDaemon.reachable) {
 					if (manifest) {
+						await shutdownAdmission.release();
+						shutdownAdmission = undefined;
+						const prepared = manifest;
+						manifest = undefined;
 						try {
-							const restoreResult = await restoreDaemonUpdateRestart(
-								options.socketPath,
-								manifest,
-								options.originActiveSessionId,
-								reportRestoreProgress,
+							const { failures: restoreFailures, ...counts } = await restoreWithManifest(
+								prepared,
+								predecessor?.supervisorOwnerToken,
+								false,
 							);
-							const { failures: restoreFailures, ...counts } = restoreResult;
-							clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
 							statusWriter.update({
 								counts,
 								...(restoreFailures.length > 0 ? { failures: restoreFailures } : {}),
@@ -1458,7 +1768,11 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 		} else {
 			if (options.restartPolicy)
 				throw new DaemonRestartPolicyRefusedError("Daemon became unreachable before prepare");
-			manifest = tryReadPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
+			manifest = readPending();
+			if (manifest?.recovery) {
+				archivePending("the recovery daemon is unreachable");
+				manifest = undefined;
+			}
 			if (!hasRestorableDaemonUpdateRestart(manifest)) {
 				statusWriter.update({ phase: "skipped", message: "No running daemon needed to be restarted" });
 				return statusWriter.current();
@@ -1480,41 +1794,20 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 		} finally {
 			successorClient.close();
 		}
-		let counts: DaemonUpdateRestartCounts = {
+		const counts: DaemonUpdateRestartCounts = {
 			total: manifest?.sessions.length ?? 0,
 			restored: 0,
 			resumed: 0,
 			failed: 0,
 		};
 		statusWriter.update({ phase: "restoring", successor, counts });
-
-		let failures: DaemonUpdateRestartFailure[] = [];
 		if (manifest) {
-			const restoreResult = await restoreDaemonUpdateRestart(
-				options.socketPath,
-				manifest,
-				options.originActiveSessionId,
-				reportRestoreProgress,
-			);
-			counts = {
-				total: restoreResult.total,
-				restored: restoreResult.restored,
-				resumed: restoreResult.resumed,
-				failed: restoreResult.failed,
-			};
-			failures = restoreResult.failures;
-			clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
-		}
-		statusWriter.update({
-			phase: "complete",
-			counts,
-			...(failures.length > 0 ? { failures } : {}),
-			message:
-				counts.failed > 0
-					? `Restarted the daemon with ${counts.failed} session restore failure${counts.failed === 1 ? "" : "s"}`
-					: "Restarted the daemon after the update",
-		});
+			const prepared = manifest;
+			manifest = undefined;
+			await finishRestore(prepared, successor.supervisorOwnerToken, true);
+		} else statusWriter.update({ phase: "complete", counts, message: "Restarted the daemon after the update" });
 	} catch (error: unknown) {
+		if (manifest?.sessions.length) reportRetained(manifest);
 		statusWriter.update({ phase: "failed", message: formatUnknownError(error) });
 	} finally {
 		stopStatusHeartbeat();
