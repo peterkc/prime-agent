@@ -1021,6 +1021,95 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		it("#177 keeps expired OAuth classification without a fallback", async () => {
+			const provider = "demo-oauth-expired";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			authStorage.set(provider, { type: "oauth", access: "old", refresh: "refresh", expires: Date.now() + 60_000 });
+			registry.registerProvider(provider, { ...demoModels(), apiKey: undefined, oauth: demoOAuth(provider) });
+			try {
+				const model = registry.find(provider, "demo-model")!;
+				expect(registry.isUsingOAuth(model)).toBe(true);
+				expect(authStorage.markAuthStale(provider)).toBe(true);
+				expect(registry.isUsingOAuth(model)).toBe(true);
+				expect(await registry.getApiKeyAndHeaders(model)).toEqual({
+					ok: true,
+					apiKey: undefined,
+					headers: undefined,
+				});
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
+		it("#177 omits foreign-provider modifier output", () => {
+			const provider = "demo-oauth-filter";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			authStorage.set(provider, { type: "oauth", access: "old", refresh: "refresh", expires: Date.now() + 60_000 });
+			registry.registerProvider(provider, {
+				...demoModels(),
+				oauth: {
+					...demoOAuth(provider),
+					modifyModels: (rows) => rows.map((row) => ({ ...row, provider: "foreign" })),
+				},
+			});
+			try {
+				expect(registry.getAll().filter((row) => row.provider === provider || row.provider === "foreign")).toEqual(
+					[],
+				);
+				expect(registry.find("foreign", "demo-model")).toBeUndefined();
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
+		it("#177 applies OAuth modifications to ad-hoc models", async () => {
+			const provider = "demo-oauth-ad-hoc";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			registry.registerProvider(provider, {
+				...demoModels(),
+				oauth: {
+					...demoOAuth(provider),
+					modifyModels: (rows) => rows.map((row) => ({ ...row, baseUrl: "https://oauth.invalid" })),
+				},
+			});
+			try {
+				const model = { ...registry.find(provider, "demo-model")!, id: "ad-hoc" };
+				authStorage.set(provider, {
+					type: "oauth",
+					access: "old",
+					refresh: "refresh",
+					expires: Date.now() + 60_000,
+				});
+				expect(await registry.getApiKeyAndHeaders(model)).toMatchObject({
+					ok: true,
+					apiKey: "old",
+					requestModel: { id: "ad-hoc", baseUrl: "https://oauth.invalid" },
+				});
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
+		it("#177 preserves SDK host model overrides without OAuth", async () => {
+			const provider = "demo-oauth-host";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			registry.registerProvider(provider, {
+				...demoModels(),
+				oauth: { ...demoOAuth(provider), modifyModels: (rows) => rows },
+			});
+			try {
+				const model = { ...registry.find(provider, "demo-model")!, baseUrl: "https://host.invalid", maxTokens: 7 };
+				expect(await registry.getApiKeyAndHeaders(model)).toEqual({
+					ok: true,
+					apiKey: "TEST_KEY",
+					headers: undefined,
+				});
+				expect(registry.isUsingOAuth(model)).toBe(false);
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
 		it.each(["explicit models", "modelsFrom", "unchanged"])("#177 preserves %s base URLs across refresh", (mode) => {
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			const config = demoModels();

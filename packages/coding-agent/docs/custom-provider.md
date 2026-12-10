@@ -311,6 +311,8 @@ pi.registerProvider("corporate-ai", {
 
 After registration, users can authenticate via `/login corporate-ai`.
 
+`modifyModels` receives copies of only its own provider’s models. Rows for other providers are ignored, and requests for new model IDs created by the modifier are refused. When OAuth is selected, the modifier runs on every `getAll()`, `find()` and request, so keep it cheap and free of side effects.
+
 ### OAuthLoginCallbacks
 
 The `callbacks` object provides three ways to authenticate:

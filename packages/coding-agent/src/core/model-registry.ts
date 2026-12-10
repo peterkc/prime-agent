@@ -1914,23 +1914,20 @@ export class ModelRegistry {
 					return { ok: false, error: `No canonical model for OAuth model "${model.id}"` };
 				}
 				const provider = getOAuthProvider(model.provider);
-				if (provider?.modifyModels || this.oauthModelSources.has(model)) {
+				requestModel = this.oauthModelSources.get(model);
+				if (credentialType === "oauth" && provider?.modifyModels) {
 					const canonical = this.getOAuthModelSource(model);
-					requestModel = canonical;
-					if (credentialType === "oauth" && provider?.modifyModels) {
-						const credential =
-							authSourceToken &&
-							this.authStorage.getSelectedStoredOAuthCredential(model.provider, authSourceToken);
-						if (!credential)
-							return {
-								ok: false,
-								error: `OAuth credentials changed for "${model.provider}"; retry the request`,
-							};
-						requestModel = this.modifyOAuthModels(provider, credential, canonical).find(
-							(row) => row.id === canonical.id,
-						);
-						if (!requestModel) return { ok: false, error: `OAuth provider no longer offers model "${model.id}"` };
-					}
+					const credential =
+						authSourceToken && this.authStorage.getSelectedStoredOAuthCredential(model.provider, authSourceToken);
+					if (!credential)
+						return {
+							ok: false,
+							error: `OAuth credentials changed for "${model.provider}"; retry the request`,
+						};
+					requestModel = this.modifyOAuthModels(provider, credential, canonical).find(
+						(row) => row.id === canonical.id,
+					);
+					if (!requestModel) return { ok: false, error: `OAuth provider no longer offers model "${model.id}"` };
 				}
 			}
 
@@ -2085,7 +2082,11 @@ export class ModelRegistry {
 	 */
 	isUsingOAuth(model: Model<Api>): boolean {
 		if (model.provider === "xai") return this.isUsingXaiSubscription(model);
-		return this.authStorage.getSelectedStoredOAuthCredential(model.provider) !== undefined;
+		return (
+			this.authStorage.getSelectedStoredOAuthCredential(model.provider) !== undefined ||
+			(this.authStorage.get(model.provider)?.type === "oauth" &&
+				this.getProviderAuthStatus(model.provider).source === "stale")
+		);
 	}
 
 	/**
