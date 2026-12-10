@@ -1069,9 +1069,17 @@ interface AgentMessageDeferred {
 	reject: (error: Error) => void;
 }
 
+type AgentMessageOutcomeKind = "delivery" | "completion";
+type AgentMessageOutcomeObserver = (leg: AgentMessageOutcomeKind, error?: Error) => void;
+
+interface AgentMessageOutcomeLeg {
+	deferred?: AgentMessageDeferred;
+	readonly observers: Set<AgentMessageOutcomeObserver>;
+}
+
 interface AgentMessageOutcome {
-	delivery?: AgentMessageDeferred;
-	completion?: AgentMessageDeferred;
+	delivery?: AgentMessageOutcomeLeg;
+	completion?: AgentMessageOutcomeLeg;
 }
 
 function createAgentMessageDeferred(): AgentMessageDeferred {
@@ -4751,8 +4759,9 @@ export class AgentSession {
 	 */
 	waitForAgentMessagePromptDelivery(agentMessageId: string): Promise<void> {
 		const outcome = this._agentMessageOutcome(agentMessageId);
-		outcome.delivery ??= createAgentMessageDeferred();
-		return outcome.delivery.promise;
+		outcome.delivery ??= { observers: new Set() };
+		outcome.delivery.deferred ??= createAgentMessageDeferred();
+		return outcome.delivery.deferred.promise;
 	}
 
 	hasQueuedAgentMessage(agentMessageId: string): boolean {
@@ -4761,30 +4770,55 @@ export class AgentSession {
 
 	waitForAgentMessagePromptCompletion(agentMessageId: string): Promise<void> {
 		const outcome = this._agentMessageOutcome(agentMessageId);
-		outcome.completion ??= createAgentMessageDeferred();
-		return outcome.completion.promise;
+		outcome.completion ??= { observers: new Set() };
+		outcome.completion.deferred ??= createAgentMessageDeferred();
+		return outcome.completion.deferred.promise;
+	}
+
+	/** Observe future settlement of both legs without retaining promise reactions after unsubscribe. */
+	observeAgentMessagePrompt(agentMessageId: string, observer: AgentMessageOutcomeObserver): () => void {
+		const outcome = this._agentMessageOutcome(agentMessageId);
+		let active = true;
+		const notify: AgentMessageOutcomeObserver = (leg, error) => {
+			if (!active) return;
+			try {
+				observer(leg, error);
+			} catch (observerError) {
+				console.warn("Agent message outcome observer failed:", observerError);
+			}
+		};
+		for (const leg of ["delivery", "completion"] as const) {
+			outcome[leg] ??= { observers: new Set() };
+			outcome[leg].observers.add(notify);
+		}
+		return () => {
+			active = false;
+			for (const leg of ["delivery", "completion"] as const) {
+				const pending = outcome[leg];
+				pending?.observers.delete(notify);
+				if (!pending?.deferred && pending?.observers.size === 0) outcome[leg] = undefined;
+			}
+			if (!outcome.delivery && !outcome.completion && this._agentMessageOutcomes.get(agentMessageId) === outcome)
+				this._agentMessageOutcomes.delete(agentMessageId);
+		};
 	}
 
 	rejectAgentMessagePrompt(agentMessageId: string, error: Error): void {
 		this._rejectAgentMessage(agentMessageId, error);
 	}
 
-	private _settleAgentMessage(
-		agentMessageId: string | undefined,
-		leg: "delivery" | "completion",
-		error?: Error,
-	): void {
+	private _settleAgentMessage(agentMessageId: string | undefined, leg: AgentMessageOutcomeKind, error?: Error): void {
 		if (agentMessageId === undefined) return;
 		const outcome = this._agentMessageOutcomes.get(agentMessageId);
-		if (!outcome) return;
-		const deferred = outcome[leg];
-		if (!deferred) return;
+		const pending = outcome?.[leg];
+		if (!outcome || !pending) return;
 		outcome[leg] = undefined;
 		if (!outcome.delivery && !outcome.completion) {
 			this._agentMessageOutcomes.delete(agentMessageId);
 		}
-		if (error) deferred.reject(error);
-		else deferred.resolve();
+		for (const observer of pending.observers) queueMicrotask(() => observer(leg, error));
+		if (error) pending.deferred?.reject(error);
+		else pending.deferred?.resolve();
 	}
 
 	private _rejectAgentMessage(agentMessageId: string | undefined, error: Error): void {
@@ -6489,12 +6523,13 @@ export class AgentSession {
 
 	async promptAndWait(text: string, options?: PromptOptions): Promise<void> {
 		const agentMessageId = options?.agentMessageId ?? `prompt-wait:${randomUUID()}`;
-		if (this._agentMessageOutcomes.get(agentMessageId)?.completion) {
+		if (this._agentMessageOutcomes.get(agentMessageId)?.completion?.deferred) {
 			throw new Error(`Prompt completion id is already in use: ${agentMessageId}`);
 		}
 		const outcome = this._agentMessageOutcome(agentMessageId);
-		outcome.completion = createAgentMessageDeferred();
-		const completion = outcome.completion.promise;
+		outcome.completion ??= { observers: new Set() };
+		outcome.completion.deferred = createAgentMessageDeferred();
+		const completion = outcome.completion.deferred.promise;
 		const signal = options?.signal;
 		let cancelQueuedPrompt: (() => void) | undefined;
 		try {

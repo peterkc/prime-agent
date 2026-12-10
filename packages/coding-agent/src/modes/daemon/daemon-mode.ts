@@ -492,6 +492,22 @@ export async function runDaemonMode(options: DaemonModeOptions): Promise<never> 
 	return new Promise(() => {});
 }
 
+type MeshMessageTerminal = "persisted" | "cleared" | "closed" | "other";
+
+interface MeshMessageAdmission {
+	readonly promise: Promise<{ status: AgentSessionMessageDeliveryStatus }>;
+	join(startTracking: () => void): void;
+}
+
+interface MeshMessageObserverGroup {
+	pending: number;
+	accepted: boolean;
+	terminal?: MeshMessageTerminal;
+	accept(client: DaemonSocketClient, attemptToken: string): void;
+	cleanup(): void;
+	dropped(error: unknown): void;
+}
+
 export class AgentDaemon {
 	private server?: Server;
 	private shuttingDown = false;
@@ -539,11 +555,9 @@ export class AgentDaemon {
 	private readonly sameIdReplacements = new WeakSet<AgentSession>();
 	private readonly unsafeMeshSessions = new WeakSet<AgentSession>();
 	private readonly meshMessageIds = new WeakMap<AgentSession, Set<string>>();
+	private readonly meshObservers = new WeakMap<AgentSession, Map<string, MeshMessageObserverGroup>>();
 	private readonly meshDeferredOffers = new WeakSet<AgentSession>();
-	private readonly meshAdmissions = new WeakMap<
-		AgentSession,
-		Map<string, Promise<{ status: AgentSessionMessageDeliveryStatus }>>
-	>();
+	private readonly meshAdmissions = new WeakMap<AgentSession, Map<string, MeshMessageAdmission>>();
 	private meshReplacementOffered = false;
 	private meshFollowUpOffered = false;
 	private readonly meshSocketCleanups = new WeakMap<
@@ -6945,119 +6959,192 @@ export class AgentDaemon {
 			this.writeWorkerSuccess(client, command, { status: "deferred", reason: "run_active" });
 			return;
 		}
-		let messageIds = this.meshMessageIds.get(recipientSession) ?? new Set<string>();
-		let accepted = false;
-		let sent = false;
-		let active = true;
-		let deliveryFailure: unknown;
-		let unsubscribe: (() => void) | undefined;
-		let unregisterDispose: (() => void) | undefined;
-		let unregisterSocket: (() => void) | undefined;
-		let tracking = false;
-		const cleanup = () => {
-			active = false;
-			unsubscribe?.();
-			unregisterDispose?.();
-			unregisterSocket?.();
-		};
-		const check = () => {
-			if (!accepted || sent || !active || this.unsafeMeshSessions.has(recipientSession)) return;
-			if (!this.supervisorClaims.has(client) || client.socket.destroyed) {
-				cleanup();
-				return;
-			}
-			const entry = ownEntry();
-			if (!entry || !manager.isEntryPersisted(entry.id)) return;
-			sent = true;
-			cleanup();
-			client.socket.write(
-				encodePrivateFrame<DaemonWorkerFrameHeader>(
-					{ kind: "outbound", outboundType: "agent_message_persisted" },
-					Buffer.from(
-						serializeJsonLine({
-							type: "agent_message_persisted",
-							cotalId: command.cotal!.id,
-							attemptToken: command.cotal!.attemptToken,
-						}),
-					),
-				),
-			);
-		};
-		const dropped = (error: unknown) => {
-			messageIds.delete(payload.id);
-			deliveryFailure = error;
-			check();
-			const reason = this.unsafeMeshSessions.has(recipientSession)
-				? "other"
-				: error instanceof AgentMessageClearedError
-					? "cleared"
-					: this.replacedSessions.has(recipientSession)
-						? "closed"
-						: (this.closingSessions.get(target.activeSessionId)?.messageDropReason ?? "other");
-			if ((!accepted && reason === "other") || sent || !active) return;
-			if (!this.supervisorClaims.has(client) || client.socket.destroyed) {
-				cleanup();
-				return;
-			}
-			sent = true;
-			cleanup();
-			client.socket.write(
-				encodePrivateFrame<DaemonWorkerFrameHeader>(
-					{ kind: "outbound", outboundType: "agent_message_dropped" },
-					Buffer.from(
-						serializeJsonLine({
-							type: "agent_message_dropped",
-							cotalId: command.cotal!.id,
-							attemptToken: command.cotal!.attemptToken,
-							reason,
-						}),
-					),
-				),
-			);
-		};
+		const groups = this.meshObservers.get(recipientSession) ?? new Map<string, MeshMessageObserverGroup>();
+		this.meshObservers.set(recipientSession, groups);
 		const queued = recipientSession.hasQueuedAgentMessage(payload.id);
+		let group: MeshMessageObserverGroup | undefined;
+		const pruneUnowned = (ids: Set<string>, id: string) => {
+			if (
+				!groups.has(id) &&
+				!this.meshAdmissions.get(recipientSession)?.has(id) &&
+				!ownEntry(id) &&
+				!recipientSession.hasQueuedAgentMessage(id)
+			)
+				ids.delete(id);
+		};
+		const release = () => {
+			if (group && --group.pending === 0) group.cleanup();
+			group = undefined;
+		};
 		const startTracking = () => {
-			if (tracking) return;
-			tracking = true;
-			messageIds = this.meshMessageIds.get(recipientSession) ?? messageIds;
-			if (!this.meshMessageIds.has(recipientSession)) {
-				this.meshMessageIds.set(recipientSession, messageIds);
+			if (group && (groups.get(payload.id) === group || group.terminal)) return;
+			release();
+			if (this.supervisorClaims.has(client) && !client.socket.destroyed) {
+				const current = groups.get(payload.id);
+				if (current && (!current.terminal || this.meshAdmissions.get(recipientSession)?.has(payload.id))) {
+					group = current;
+					current.pending++;
+					return;
+				}
+			}
+			let messageIds = this.meshMessageIds.get(recipientSession);
+			if (!messageIds) {
+				const ids = new Set<string>();
+				messageIds = ids;
+				this.meshMessageIds.set(recipientSession, ids);
 				const stopTracking = manager.onPersist(() => {
-					for (const id of messageIds) {
+					for (const id of ids) {
 						const entry = ownEntry(id);
-						if (entry && manager.isEntryPersisted(entry.id)) messageIds.delete(id);
+						if (entry && manager.isEntryPersisted(entry.id)) ids.delete(id);
 					}
+				});
+				// Disconnected IDs still belong to replacement until the queue or transcript releases them.
+				const stopPruning = recipientSession.subscribe((event) => {
+					if (event.type === "session_action_update") for (const id of ids) pruneUnowned(ids, id);
 				});
 				recipientSession.registerDisposeCallback(() => {
 					stopTracking();
-					messageIds.clear();
+					stopPruning();
+					ids.clear();
 					this.meshMessageIds.delete(recipientSession);
 				});
 			}
 			const existing = ownEntry();
 			if (!existing || !manager.isEntryPersisted(existing.id)) messageIds.add(payload.id);
+			if (!this.supervisorClaims.has(client) || client.socket.destroyed) return;
+			const ids = messageIds;
+			let owner: DaemonSocketClient | undefined = client;
+			let attemptToken = command.cotal!.attemptToken;
+			let reported: { client: DaemonSocketClient; attemptToken: string } | undefined;
+			let unregisterSocket: (() => void) | undefined;
+			let unsubscribe: (() => void) | undefined;
+			let unregisterDispose: (() => void) | undefined;
+			let unregisterOutcome: (() => void) | undefined;
+			let cleaned = false;
+			const cleanup = () => {
+				if (groups.get(payload.id) !== tracking) return;
+				if (
+					!tracking.terminal &&
+					(tracking.pending > 0 ||
+						(tracking.accepted && owner && this.supervisorClaims.has(owner) && !owner.socket.destroyed))
+				)
+					return;
+				if (tracking.pending === 0) groups.delete(payload.id);
+				if (cleaned) return;
+				cleaned = true;
+				unsubscribe?.();
+				unregisterDispose?.();
+				unregisterSocket?.();
+				unregisterOutcome?.();
+			};
+			const disconnect = () => {
+				unregisterSocket?.();
+				unregisterSocket = undefined;
+				owner = undefined;
+				tracking.accepted = false;
+				cleanup();
+			};
+			const report = () => {
+				const terminal = tracking.terminal;
+				if (!terminal || !owner || !this.supervisorClaims.has(owner) || owner.socket.destroyed) return;
+				if (reported?.client === owner && reported.attemptToken === attemptToken) return;
+				reported = { client: owner, attemptToken };
+				const frame =
+					terminal === "persisted"
+						? { type: "agent_message_persisted" as const, cotalId: command.cotal!.id, attemptToken }
+						: {
+								type: "agent_message_dropped" as const,
+								cotalId: command.cotal!.id,
+								attemptToken,
+								reason: terminal,
+							};
+				owner.socket.write(
+					encodePrivateFrame<DaemonWorkerFrameHeader>(
+						{ kind: "outbound", outboundType: frame.type },
+						Buffer.from(serializeJsonLine(frame)),
+					),
+				);
+			};
+			const check = () => {
+				if (owner && (!this.supervisorClaims.has(owner) || owner.socket.destroyed)) disconnect();
+				if (
+					tracking.terminal ||
+					groups.get(payload.id) !== tracking ||
+					this.unsafeMeshSessions.has(recipientSession)
+				)
+					return;
+				const entry = ownEntry();
+				if (!entry || !manager.isEntryPersisted(entry.id)) return;
+				tracking.terminal = "persisted";
+				cleanup();
+				if (tracking.accepted) report();
+			};
+			const dropped = (error: unknown) => {
+				if (tracking.terminal || groups.get(payload.id) !== tracking) return;
+				ids.delete(payload.id);
+				check();
+				if (tracking.terminal || groups.get(payload.id) !== tracking) return;
+				tracking.terminal = this.unsafeMeshSessions.has(recipientSession)
+					? "other"
+					: error instanceof AgentMessageClearedError
+						? "cleared"
+						: this.replacedSessions.has(recipientSession)
+							? "closed"
+							: (this.closingSessions.get(target.activeSessionId)?.messageDropReason ?? "other");
+				cleanup();
+				if (tracking.accepted || tracking.terminal !== "other") report();
+			};
+			const tracking: MeshMessageObserverGroup = {
+				pending: 1,
+				accepted: false,
+				cleanup,
+				dropped,
+				accept: (nextOwner: DaemonSocketClient, nextAttemptToken: string) => {
+					// Shared admission can settle before its receipts. Replay only the result, not the listeners.
+					if (tracking.terminal) {
+						owner = nextOwner;
+						attemptToken = nextAttemptToken;
+						report();
+						return;
+					}
+					if (groups.get(payload.id) !== tracking) return;
+					if (owner !== nextOwner) {
+						unregisterSocket?.();
+						owner = nextOwner;
+						unregisterSocket = this.registerMeshSocketCleanup(owner, disconnect);
+					}
+					attemptToken = nextAttemptToken;
+					tracking.accepted = true;
+					check();
+				},
+			};
+			groups.set(payload.id, tracking);
+			group = tracking;
 			unsubscribe = manager.onPersist(check);
 			unregisterDispose = recipientSession.registerDisposeCallback(() =>
 				Promise.resolve().then(() => dropped(new Error("Mesh recipient disposed before persistence"))),
 			);
-			unregisterSocket = this.registerMeshSocketCleanup(client, cleanup);
+			unregisterSocket = this.registerMeshSocketCleanup(client, disconnect);
 			if (!ownEntry()) {
-				void recipientSession.waitForAgentMessagePromptDelivery(payload.id).catch(dropped);
-				void recipientSession.waitForAgentMessagePromptCompletion(payload.id).then(() => {
-					if (!ownEntry()) dropped(new Error("Agent message turn ended without its own entry"));
-				}, dropped);
+				unregisterOutcome = recipientSession.observeAgentMessagePrompt(payload.id, (leg, error) => {
+					if (error) dropped(error);
+					else if (leg === "completion" && !ownEntry())
+						dropped(new Error("Agent message turn ended without its own entry"));
+				});
 			}
 		};
 		if (payload.deliveryMode !== "follow_up") startTracking();
+		let awaitingAdmission = false;
 		try {
 			if (this.unsafeMeshSessions.has(recipientSession)) throw new Error("Mesh session is held for replacement");
 			let status: AgentSessionMessageDeliveryStatus;
-			const admissions = this.meshAdmissions.get(recipientSession) ?? new Map();
+			const admissions = this.meshAdmissions.get(recipientSession) ?? new Map<string, MeshMessageAdmission>();
 			this.meshAdmissions.set(recipientSession, admissions);
 			let admission = admissions.get(payload.id);
 			if (admission) {
-				status = (await admission).status;
-				startTracking();
+				awaitingAdmission = true;
+				admission.join(startTracking);
+				status = (await admission.promise).status;
 			} else if (ownEntry()) {
 				startTracking();
 				status = "delivered";
@@ -7065,33 +7152,51 @@ export class AgentDaemon {
 				startTracking();
 				status = "queued";
 			} else {
-				admission = this.acceptAgentSessionMessage(target, payload, startTracking);
+				awaitingAdmission = true;
+				let waiting: Set<() => void> | undefined = new Set([startTracking]);
+				admission = {
+					promise: this.acceptAgentSessionMessage(target, payload, () => {
+						for (const track of waiting ?? []) track();
+						waiting = undefined;
+					}),
+					join: (track) => {
+						if (waiting) waiting.add(track);
+						else track();
+					},
+				};
 				admissions.set(payload.id, admission);
 				try {
-					status = (await admission).status;
+					status = (await admission.promise).status;
 				} finally {
 					admissions.delete(payload.id);
 				}
 			}
+			awaitingAdmission = false;
 			this.writeWorkerSuccess(client, command, createAgentSessionMessageReceipt(payload, status));
-			accepted = true;
-			check();
-			if (deliveryFailure !== undefined) dropped(deliveryFailure);
+			if (this.supervisorClaims.has(client) && !client.socket.destroyed) {
+				startTracking();
+				group?.accept(client, command.cotal.attemptToken);
+			}
 		} catch (error) {
 			if (error instanceof AgentMessageRunActiveError) {
-				cleanup();
 				this.meshDeferredOffers.add(recipientSession);
 				this.scheduleRosterFlush(target);
 				this.writeWorkerSuccess(client, command, { status: "deferred", reason: "run_active" });
 				return;
 			}
-			target.runtime.session.rejectAgentMessagePrompt(
-				payload.id,
-				error instanceof Error ? error : new Error(String(error)),
-			);
-			dropped(error);
-			cleanup();
+			if (awaitingAdmission && !ownEntry() && !recipientSession.hasQueuedAgentMessage(payload.id)) {
+				recipientSession.rejectAgentMessagePrompt(
+					payload.id,
+					error instanceof Error ? error : new Error(String(error)),
+				);
+				this.meshMessageIds.get(recipientSession)?.delete(payload.id);
+				group?.dropped(error);
+			}
 			throw error;
+		} finally {
+			release();
+			const ids = this.meshMessageIds.get(recipientSession);
+			if (ids) pruneUnowned(ids, payload.id);
 		}
 	}
 
