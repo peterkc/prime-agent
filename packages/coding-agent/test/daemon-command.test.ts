@@ -520,6 +520,11 @@ describe("daemon command", () => {
 				`#!${process.execPath}
 const { readFileSync, writeFileSync, unlinkSync } = require("node:fs");
 const settings = JSON.parse(readFileSync(${JSON.stringify(control)}, "utf8"));
+if (process.argv[2] === "--version") {
+  if (settings.versionFail) process.exit(2);
+  console.log(settings.versionOutput ?? "cotal-ai 0.202.6\\n  adapter test 9.9.9");
+  process.exit(0);
+}
 settings.checked = [...(settings.checked ?? []), process.argv[4]];
 writeFileSync(${JSON.stringify(control)}, JSON.stringify(settings));
 const config = settings.sessions?.[process.argv[4]] ?? settings;
@@ -591,6 +596,23 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 			expect(process.exitCode).toBe(1);
 			expect(deletions()).toHaveLength(1);
 		});
+		it.each([
+			[{ versionOutput: "cotal-ai 0.79.0" }, "0.79.0"],
+			[{ versionOutput: "unknown header" }, "unrecognized"],
+			[{ versionFail: true }, "exit 2"],
+		] as const)(
+			"PR 198 refuses incompatible enrolled delete before a pending probe (%j)",
+			async (version, reason) => {
+				writeJson(control, { pending: 0, ackPending: 0, ...version });
+				await run();
+				expect(process.exitCode).toBe(1);
+				expect(consoleErrorMessages.join(" ")).toContain("required 0.202.6");
+				expect(consoleErrorMessages.join(" ")).toContain(reason);
+				expect(JSON.parse(fs.readFileSync(control, "utf8")).checked).toBeUndefined();
+				expect(deletions()).toEqual([]);
+			},
+		);
+
 		it("W1 refuses a 7-character ID prefix before further daemon requests", async () => {
 			await run("1234567");
 			expect(process.exitCode).toBe(1);

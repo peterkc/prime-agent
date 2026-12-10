@@ -397,7 +397,8 @@ run `prime-agent restart` after changing it.
 Cotal mode requires `mesh/mesh.json` and the private `mesh/signer.json` in the
 agent home directory. Use `prime-agent mesh install` to set them up on macOS.
 Missing or invalid mesh files refuse mesh messages; they do not fall back to native delivery.
-Install, status, doctor and due rotation require Cotal CLI 0.202.6. `--mesh-home` is test-only.
+Install, stop, status, doctor, due rotation and deletion of enrolled sessions require
+Cotal CLI 0.202.6. `--mesh-home` is test-only.
 To roll back, set `"agentMessageTransport": "native"` and run `prime-agent restart`.
 Stored mesh messages wait on the broker; native mode does not deliver them.
 

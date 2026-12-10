@@ -220,8 +220,9 @@ The default, `"native"`, keeps existing family messaging unchanged.
 
 On macOS, `prime-agent mesh install` creates `<agent dir>/mesh`, starts a launchd agent,
 waits for the broker, and creates the private signer. It requires Cotal CLI 0.202.6 on
-`PATH`. Install, status, doctor and due rotation refuse any other version, malformed
-output or version-read failure before using incompatible Cotal commands. The CLI header
+`PATH`. Install, stop, status, doctor, due rotation and deletion of enrolled sessions
+refuse any other version, malformed output or version-read failure before using
+incompatible Cotal commands. The CLI header
 decides compatibility, not adapter versions. An external upgrade is not prevented.
 The service runs `cotal up --space prime --server <URL> --no-manager --foreground` in the mesh home,
 with `COTAL_HOME=<mesh home>/home`. Options are `--mesh-home`, `--server nats://127.0.0.1:<port>`
@@ -230,8 +231,10 @@ launchd own the broker and delivery process; Cotal 0.202.6 otherwise detaches.
 
 To upgrade an existing 0.79.0 mesh, use a coordinated outage:
 
-1. Pause sends and stop all Prime clients, external bridges (including cotal-agy),
-   issuers and resolvers. While the broker still serves, read the `state.messages`
+1. Pause sends. Stop all Prime clients, daemons and workers, external bridges
+   (including cotal-agy), issuers and resolvers. Detaching clients alone leaves workers
+   running; use `prime-agent shutdown` for each relevant daemon and confirm they stopped.
+   While the broker still serves, read the `state.messages`
    count for each JetStream stream `KV_cotal_issued_prime` and `KV_cotal_accepted_prime`.
    Use `nats --server <URL> --creds <scoped-provisioner-creds> stream info <stream> --json`
    with an authorized scoped credential. If either count is nonzero or unavailable,
@@ -241,8 +244,9 @@ To upgrade an existing 0.79.0 mesh, use a coordinated outage:
    and delivery process is stopped. Make a private cold backup of the complete mesh
    home, its Cotal data and all plists.
 3. With jobs still stopped, install Cotal CLI 0.202.6, then the matching Prime build.
-   Do not run mesh commands against mixed versions. From the mesh home, with its
-   existing `COTAL_HOME`, start Cotal once with
+   Do not run mesh commands against mixed versions. From the mesh home, set
+   `COTAL_HOME=<mesh home>/home` and `COTAL_SKIP_CONNECTOR_SEED=1` for both manual
+   Cotal commands below. Start Cotal once with
    `cotal up --space prime --server <URL> --no-manager --recreate-issued-stores <new-private-backup-dir>`.
    The legacy stock File membership store is converted to Memory. Verify broker
    and delivery readiness and the retained durable counts before stopping that
@@ -289,7 +293,8 @@ and doctor report the rotation job's last exit code and fail once either $SYS
 credential is more than 26 hours past its 75% renewal point, even if the job remains
 scheduled. The error names `rotation.log` and `rotation.lock` for investigation.
 
-- `prime-agent mesh start` and `stop` start or stop the installed service. Stop runs
+- `prime-agent mesh start` and `stop` start or stop the installed service. Start
+  refuses a legacy plist without `--foreground`; reinstall the mesh first. Stop runs
   `cotal down --yes` in the installed mesh home so foreground Cotal exits cleanly
   and launchd does not restart it. Stop requires Cotal CLI 0.202.6.
 - `prime-agent mesh status` first checks every RLM ledger locally, even without the
@@ -307,7 +312,8 @@ scheduled. The error names `rotation.log` and `rotation.lock` for investigation.
   is running, status also requires a `delivery.*.pid` record under `<mesh home>/.cotal`
   that names a live process. Missing, dead or unreadable delivery records fail after
   those diagnostics and name `launchctl kickstart -k gui/$UID/<label>` for recovery.
-  This delivery check does not run for a service stopped with `mesh stop`.
+  This delivery check does not run for a service stopped with `mesh stop`. On macOS,
+  a serving broker without a running launchd job also fails status and doctor.
 - `prime-agent mesh doctor` checks the exact CLI version first, then ledger and status
   health, then Cotal auth. A failed version check still stops before ledger diagnosis;
   use `mesh status` for that offline check. An unhealthy check sets exit code 1.

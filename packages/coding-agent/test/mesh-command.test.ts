@@ -118,7 +118,7 @@ if (tool === "launchctl") {
     writeFileSync(join(root, "interrupted"), "yes");
     process.stdout.write("x".repeat(2 * 1024 * 1024)); return;
   }
-  if (args[0] === "status") { const foreign = control.foreignBroker && !args.includes(control.foreignBroker === "server" ? control.expectedServer : "prime"); console.log(control.foreignBroker ? foreign ? "  broker  serving · registered elsewhere" : "  broker  registered" : control.notReady || existsSync(join(root, "stopped")) ? "  broker  registered" : "  broker  serving · registered"); console.log(control.seed); process.exit(1); }
+  if (args[0] === "status") { const foreign = control.foreignBroker && !args.includes(control.foreignBroker === "server" ? control.expectedServer : "prime"); console.log(control.foreignBroker ? foreign ? "  broker  serving · registered elsewhere" : "  broker  registered" : control.notReady || (existsSync(join(root, "stopped")) && readFileSync(join(root, "stopped"), "utf8") !== "detached") ? "  broker  registered" : "  broker  serving · registered"); console.log(control.seed); process.exit(1); }
   if (args[0] === "auth" && args[1] === "signer" && args[2] === "--out") {
     if (!existsSync("auth")) process.exit(4);
     writeFileSync(args[3], control.seed, { mode: 0o600 });
@@ -575,6 +575,48 @@ describe("mesh command", () => {
 			expect(events().filter((event) => event.args[0] === "down")).toHaveLength(failure === "down" ? 1 : 0);
 		},
 	);
+
+	it("PR 198 refuses to start a legacy detached plist", async () => {
+		await command("install");
+		await command("stop");
+		const installed = readFileSync(plist, "utf8");
+		writeFileSync(plist, installed.replace("<string>--foreground</string>", ""));
+		await command("start");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("reinstall the mesh");
+		expect(events().some((event) => event.args[0] === "kickstart")).toBe(false);
+		expect(readFileSync(join(root, "stopped"), "utf8")).toBe("0");
+		writeFileSync(plist, installed);
+		await command("start");
+		expect(process.exitCode).toBeUndefined();
+		expect(existsSync(join(root, "stopped"))).toBe(false);
+	});
+
+	it.each(["status", "doctor"])("PR 198 %s reports a serving unsupervised broker", async (name) => {
+		await command("install");
+		writeFileSync(join(root, "stopped"), "detached");
+		rmSync(join(mesh, ".cotal", "delivery.7072696d65.pid"));
+		enroll("a");
+		await command(name);
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("Launchd: not running");
+		expect(output()).toContain("Broker: serving");
+		expect(output()).toContain("Session a: 5 unacknowledged");
+		expect(output()).toContain("not supervised by launchd");
+		expect(output()).not.toContain("Auth: healthy");
+	});
+
+	it.each(["status", "doctor"])("PR 198 %s needs no launchd on Linux", async (name) => {
+		await command("install");
+		rmSync(join(root, "bin", "launchctl"));
+		await runMeshCommand([name, "--label", "ai.prime.mesh.test", "--server", server], {
+			...clock,
+			platform: "linux",
+		});
+		expect(process.exitCode).toBeUndefined();
+		expect(output()).toContain("Launchd: unavailable on this platform");
+		expect(output()).toContain("Broker: serving");
+	});
 
 	it("starts, stops, uninstalls and keeps enrollments and signer", async () => {
 		await command("install");
@@ -1220,6 +1262,28 @@ describe("mesh command", () => {
 		expect(process.exitCode).toBe(1);
 		expect(output()).toContain("start rotation broker: launchctl bootstrap rotation boot failed");
 		expect(output()).toContain("Release mesh rotation lock");
+	});
+
+	it("PR 198 rotation rejects a mismatched working directory before effects", async () => {
+		await command("install");
+		await command("stop");
+		const other = join(root, "other-mesh");
+		mkdirSync(join(other, ".cotal"), { recursive: true });
+		writeFileSync(join(other, "mesh.json"), JSON.stringify({ space: "prime", server }));
+		writeFileSync(
+			plist,
+			readFileSync(plist, "utf8").replace(
+				`<key>WorkingDirectory</key><string>${mesh}</string>`,
+				`<key>WorkingDirectory</key><string>${other}</string>`,
+			),
+		);
+		rmSync(join(root, "events.jsonl"));
+		await command("rotate");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("Mesh home differs");
+		expect(events().filter((event) => ["bootout", "bootstrap", "down"].includes(event.args[0]!))).toEqual([]);
+		expect(readFileSync(join(root, "stopped"), "utf8")).toBe("0");
+		expect(existsSync(join(mesh, "rotation.lock"))).toBe(false);
 	});
 
 	it.each([
