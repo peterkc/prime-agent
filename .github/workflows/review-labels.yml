@@ -2,6 +2,7 @@
 # review bot; orbit-agy is agy's.
 # needs-axr: open, and orbit-axr has not approved the current head.
 # needs-agy: open, orbit-axr approved the current head, orbit-agy has not.
+# ready-to-merge: open, not draft, both bots' latest decisive reviews approve the current head.
 # Labels report state only. They do not block a merge.
 # Every run reads the live PR, so a skipped or cancelled run cannot leave a wrong
 # label: the last run to finish sets the right state.
@@ -9,7 +10,7 @@ name: review-labels
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, closed]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
   pull_request_review:
     types: [submitted, dismissed]
 
@@ -32,20 +33,22 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          pr=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,labels)
+          pr=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,labels,isDraft)
           state=$(jq -r .state <<<"$pr")
           head=$(jq -r .headRefOid <<<"$pr")
+          draft=$(jq -r .isDraft <<<"$pr")
           labels=$(jq -r '.labels[].name' <<<"$pr")
 
           # The latest approve, request-changes or dismissed review by a bot on
-          # the current head decides; comments do not.
+          # the current head decides; comments do not. In latest mode, the
+          # latest decisive review must itself be for the current head.
           approved() {
             gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]' |
-              jq -rs --arg bot "$1" --arg head "$head" '
-                [.[] | select(.user.login == $bot and .commit_id == $head
+              jq -rs --arg bot "$1" --arg head "$head" --arg scope "${2:-head}" '
+                [.[] | select(.user.login == $bot and ($scope == "latest" or .commit_id == $head)
                   and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
                        or .state == "DISMISSED"))]
-                | sort_by(.submitted_at) | last | .state // "NONE"' |
+                | sort_by(.submitted_at) | last | select(.commit_id == $head) | .state // "NONE"' |
               grep -qx APPROVED
           }
 
@@ -53,11 +56,13 @@ jobs:
           if [ "$state" = "OPEN" ]; then
             if ! approved 'orbit-axr[bot]'; then want=needs-axr
             elif ! approved 'orbit-agy[bot]'; then want=needs-agy
+            elif [ "$draft" = false ] && approved 'orbit-axr[bot]' latest &&
+                 approved 'orbit-agy[bot]' latest; then want=ready-to-merge
             fi
           fi
 
           args=()
-          for label in needs-axr needs-agy; do
+          for label in needs-axr needs-agy ready-to-merge; do
             if grep -qx "$label" <<<"$labels"; then
               [ "$label" = "$want" ] || args+=(--remove-label "$label")
             elif [ "$label" = "$want" ]; then
@@ -65,5 +70,12 @@ jobs:
             fi
           done
           if [ ${#args[@]} -eq 0 ]; then echo "labels already right (${want:-none})"; exit 0; fi
+          if [ "$want" = ready-to-merge ] && ! grep -qx "$want" <<<"$labels"; then
+            repo_labels=$(gh api --paginate "repos/$REPO/labels" --jq '.[].name')
+            if ! grep -qx "$want" <<<"$repo_labels"; then
+              gh label create "$want" --repo "$REPO" --color 0E8A16 \
+                --description 'Both review bots approved the current head; PR is not draft' --force
+            fi
+          fi
           gh pr edit "$PR" --repo "$REPO" "${args[@]}"
           echo "set: ${want:-none} (${args[*]})"
