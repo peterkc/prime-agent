@@ -227,12 +227,6 @@ prime-agent --offline
 | `branchSummary.reserveTokens` | number | `16384` | Tokens reserved for branch summarization |
 | `branchSummary.skipPrompt` | boolean | `false` | Skip "Summarize branch?" prompt on `/tree` navigation (defaults to no summary) |
 
-### HTTP idle timeout
-
-`httpIdleTimeoutMs` defaults to `300000` (five minutes). It bounds the wait for HTTP response headers and the gap between response body chunks, not the total stream duration. Set it to `0` or `"disabled"` to turn off the idle timeout. If a local model sends no data for more than five minutes during prefill, set a larger value or use `"disabled"` to restore the previous behavior. The setting is read at startup; restart the session worker to apply changes. It does not change `retry.provider.timeoutMs`.
-
-A project `httpIdleTimeoutMs` applies only to workers started in that project; woken or restarted daemon workers and workers created with only `sessionPath` start in the supervisor’s working directory and use the global value.
-
 ### Retry
 
 | Setting | Type | Default | Description |

@@ -1,1 +1,0 @@
-- Fixed generic provider errors for HTTP body idle timeouts and `openai-completions` header idle timeouts by naming `httpIdleTimeoutMs` in the error.

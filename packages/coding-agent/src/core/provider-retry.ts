@@ -174,7 +174,7 @@ export type ProviderWaitClass = "quota" | "transient" | "permanent";
  */
 export function providerWaitClass(kind: string | undefined, status: number | undefined): ProviderWaitClass {
 	if (kind === "rate_limit" || kind === "quota") return "quota";
-	if (kind === "server_error" || kind === "overloaded" || kind === "timeout" || kind === "unknown") return "transient";
+	if (kind === "server_error" || kind === "overloaded" || kind === "unknown") return "transient";
 	if (kind === "invalid_request" && status === 404) return "transient";
 	return "permanent";
 }
