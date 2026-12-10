@@ -134,10 +134,11 @@ async function readCotalVersion(cotal: string, options: MeshOptions): Promise<st
 	}
 }
 
-async function requireCotalVersion(cotal: string, options: MeshOptions): Promise<void> {
+async function requireCotalVersion(cotal: string, options: MeshOptions): Promise<string> {
 	const version = await readCotalVersion(cotal, options);
 	if (version !== REQUIRED_COTAL_VERSION)
 		throw new Error(`cotal CLI version ${version}; required ${REQUIRED_COTAL_VERSION}`);
+	return version;
 }
 
 function xml(value: string): string {
@@ -188,7 +189,7 @@ function agentPlist(
 						"--mesh-home",
 						options.meshHome,
 					]
-				: [program, "up", "--space", "prime", "--server", options.server, "--no-manager"];
+				: [program, "up", "--space", "prime", "--server", options.server, "--no-manager", "--foreground"];
 	const log = xml(
 		join(options.meshHome, kind === "renewal" ? "renewal.log" : kind === "rotation" ? "rotation.log" : "service.log"),
 	);
@@ -306,6 +307,7 @@ function rotationBootPlist(service: string): string {
 	if (
 		!service.includes(keepAlive) ||
 		!service.includes("</array>") ||
+		!service.includes("<string>--foreground</string>") ||
 		service.includes("<string>--rotate-sys</string>")
 	)
 		throw new Error("Unrecognized mesh service plist; reinstall the mesh before rotating");
@@ -803,13 +805,7 @@ async function status(
 	if (!existsSync(join(options.meshHome, ".cotal")))
 		throw new Error("Mesh home has no .cotal directory; install it first");
 	const cotal = await executable("cotal");
-	let versionUnavailable = false;
-	try {
-		console.log(`Cotal CLI: ${await readCotalVersion(cotal, options)}`);
-	} catch (error) {
-		console.log(error instanceof Error ? error.message : "Cannot read cotal CLI version");
-		versionUnavailable = true;
-	}
+	console.log(`Cotal CLI: ${await requireCotalVersion(cotal, options)}`);
 	const config = await meshConfig(options);
 	const job = launchctl ? await runTool(launchctl, ["print", target], options) : undefined;
 	const state =
@@ -904,7 +900,6 @@ async function status(
 		throw new Error(`Mesh delivery process is unavailable; restart delivery: launchctl kickstart -k ${target}`);
 	if (credentialsUnavailable) throw new Error("Mesh $SYS credential lifetimes are unavailable");
 	if (countUnavailable) throw new Error("Mesh session counts are unavailable");
-	if (versionUnavailable) throw new Error("Mesh CLI version is unavailable");
 }
 
 export async function runMeshCommand(args: readonly string[], runtime: MeshRuntime = defaultRuntime): Promise<void> {

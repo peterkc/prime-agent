@@ -79,7 +79,11 @@ if (tool === "launchctl") {
     const argv = [.../<key>ProgramArguments<\/key><array>(.*?)<\/array>/.exec(plist)[1].matchAll(/<string>(.*?)<\/string>/g)].map(m => decode(m[1]));
     if (!existsSync(join(cwd, "mesh.json")) || !existsSync(join(cwd, ".cotal"))) process.exit(3);
     if (!job.endsWith(".rotate")) execFileSync(argv[0], argv.slice(1), { cwd, env: { ...process.env, COTAL_HOME: home } });
-    writeFileSync(loaded, "yes"); if (!job.endsWith(".renew") && !job.endsWith(".rotate") && existsSync(join(root, "stopped"))) unlinkSync(join(root, "stopped"));
+    writeFileSync(loaded, "yes");
+    if (argv[1] === "up") {
+      if (!argv.includes("--foreground")) writeFileSync(join(root, "stopped"), "detached");
+      else if (existsSync(join(root, "stopped"))) unlinkSync(join(root, "stopped"));
+    }
   }
   if (args[0] === "bootout" && control.killBootout && !existsSync(join(root, "rotated"))) { writeFileSync(join(root, "removing"), "yes"); process.kill(process.pid, "SIGKILL"); }
   if (args[0] === "bootout") { if (!existsSync(loaded)) process.exit(3); if (stalled) process.exit(3); if (control.deferredBootout) writeFileSync(join(root, "removing"), "yes"); else unlinkSync(loaded); if (control.bootoutNonzero) process.exit(3); }
@@ -285,6 +289,15 @@ describe("mesh command", () => {
 			writeFileSync(join(mesh, ".cotal", "delivery.7072696d65.pid"), "27805");
 			mkdirSync(join(mesh, ".cotal", "space.7072696d65"), { recursive: true });
 			for (const file of ["membership-observer.creds", "connection-evictor.creds"]) credentials(0, file);
+			mkdirSync(join(mesh, "enrollments"));
+			writeFileSync(
+				join(mesh, "enrollments", "session-a.json"),
+				JSON.stringify({
+					sessionId: "session-a",
+					identity: { id: "UABC" },
+					lifecycleUid: "0123456789abcdefghijklmnop",
+				}),
+			);
 		}
 		rmSync(join(root, "events.jsonl"));
 		await command("doctor");
@@ -294,13 +307,15 @@ describe("mesh command", () => {
 		if (!matches) expect(output()).not.toContain("RLM ledger health");
 		vi.mocked(console.log).mockClear();
 		vi.mocked(console.error).mockClear();
+		rmSync(join(root, "events.jsonl"));
 		await command("status");
-		expect(process.exitCode).toBe(kind === "failed" || kind === "malformed" ? 1 : undefined);
-		expect(output()).toContain(
-			kind === "failed" || kind === "malformed"
-				? "Cannot read cotal CLI version"
-				: `Cotal CLI: ${kind === "mismatch" ? "0.79.0" : "0.202.6"}`,
-		);
+		expect(process.exitCode).toBe(matches ? undefined : 1);
+		expect(output()).toContain(matches ? "Cotal CLI: 0.202.6" : "required 0.202.6");
+		if (!matches) {
+			expect(events().map((event) => event.args[0])).toEqual(["--version"]);
+			expect(output()).toContain(kind === "mismatch" ? "0.79.0" : kind === "failed" ? "exit 2" : "unrecognized");
+			expect(output()).not.toContain("invalid counts");
+		}
 		expect(output()).not.toContain(seed);
 		const source = readFileSync(new URL("../src/cli/mesh-command.ts", import.meta.url), "utf8");
 		expect(source).not.toMatch(/from ["'](?:@cotal-ai|@nats-io|nats)/);
@@ -357,7 +372,12 @@ describe("mesh command", () => {
 			"--server",
 			server,
 			"--no-manager",
+			"--foreground",
 		]);
+		expect(job).toContain("<string>--no-manager</string><string>--foreground</string>");
+		await command("status");
+		expect(output()).toContain("Launchd: running");
+		expect(output()).toContain("Delivery: running");
 		expect(lstatSync(mesh).mode & 0o777).toBe(0o700);
 		expect(lstatSync(join(mesh, ".cotal")).mode & 0o777).toBe(0o700);
 		expect(readFileSync(join(mesh, "signer.json"), "utf8")).toBe(seed);
@@ -882,7 +902,7 @@ describe("mesh command", () => {
 					`gui/${process.getuid!()}/ai.prime.mesh.test`,
 				]);
 				expect(effects[3]).toMatchObject({
-					args: ["up", "--space", "prime", "--server", server, "--no-manager", "--rotate-sys"],
+					args: ["up", "--space", "prime", "--server", server, "--no-manager", "--foreground", "--rotate-sys"],
 					cwd: mesh,
 					home: join(mesh, "home"),
 					skipSeed: "1",
@@ -1139,6 +1159,7 @@ describe("mesh command", () => {
 		"duplicate-jwt",
 		"server",
 		"unknown-plist",
+		"detached-plist",
 		"rotating-plist",
 		"leftover",
 		"service-plist",
@@ -1162,6 +1183,8 @@ describe("mesh command", () => {
 		if (failure === "server")
 			writeFileSync(join(mesh, "mesh.json"), JSON.stringify({ space: "prime", server: "nats://127.0.0.1:1" }));
 		if (failure === "unknown-plist") writeFileSync(plist, "unrecognized");
+		if (failure === "detached-plist")
+			writeFileSync(plist, readFileSync(plist, "utf8").replace("<string>--foreground</string>", ""));
 		if (failure === "rotating-plist")
 			writeFileSync(plist, readFileSync(plist, "utf8").replace("</array>", "<string>--rotate-sys</string></array>"));
 		if (failure === "leftover") writeFileSync(join(mesh, "rotation-boot.plist"), "leftover");

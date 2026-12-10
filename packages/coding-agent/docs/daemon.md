@@ -220,13 +220,40 @@ The default, `"native"`, keeps existing family messaging unchanged.
 
 On macOS, `prime-agent mesh install` creates `<agent dir>/mesh`, starts a launchd agent,
 waits for the broker, and creates the private signer. It requires Cotal CLI 0.202.6 on
-`PATH`. Install and doctor refuse any other version, malformed output or version-read
-failure before installation changes or doctor diagnostics. The CLI header decides
-compatibility, not adapter versions. Keep the resolved executable at 0.202.6; an external
-upgrade after installation is not prevented.
-The service runs `cotal up --space prime --server <URL> --no-manager` in the mesh home,
+`PATH`. Install, status, doctor and due rotation refuse any other version, malformed
+output or version-read failure before using incompatible Cotal commands. The CLI header
+decides compatibility, not adapter versions. An external upgrade is not prevented.
+The service runs `cotal up --space prime --server <URL> --no-manager --foreground` in the mesh home,
 with `COTAL_HOME=<mesh home>/home`. Options are `--mesh-home`, `--server nats://127.0.0.1:<port>`
-and `--label ai.prime.mesh.<name>`. `--mesh-home` is test-only.
+and `--label ai.prime.mesh.<name>`. `--mesh-home` is test-only. Foreground mode lets
+launchd own the broker and delivery process; Cotal 0.202.6 otherwise detaches.
+
+To upgrade an existing 0.79.0 mesh, use a coordinated outage:
+
+1. Pause sends and stop all Prime clients, external bridges (including cotal-agy),
+   issuers and resolvers. While the broker still serves, check the native issued and
+   accepted store counts. If either has rows, stop for an operator decision:
+   recreation invalidates existing issued generations even though it backs them up.
+2. Unload the rotation, renewal and mesh jobs, in that order. Confirm every broker
+   and delivery process is stopped. Make a private cold backup of the complete mesh
+   home, its Cotal data and all plists.
+3. With jobs still stopped, install Cotal CLI 0.202.6, then the matching Prime build.
+   Do not run mesh commands against mixed versions. From the mesh home, with its
+   existing `COTAL_HOME`, start Cotal once with
+   `cotal up --space prime --server <URL> --no-manager --recreate-issued-stores <new-private-backup-dir>`.
+   The legacy stock File membership store is converted to Memory. Verify broker
+   and delivery readiness and the retained durable counts before stopping that
+   one-shot start with `cotal down --yes`.
+4. Run `prime-agent mesh uninstall` and then `prime-agent mesh install` with the
+   original label and server. This replaces the old plists with foreground ones
+   without deleting enrollment data or the existing signer. Do not simply start
+   the old plists after upgrading; they no longer keep Cotal in the foreground.
+5. Check `prime-agent mesh doctor`, native durable counts and delivery health.
+   Restart the matching Prime daemons and upgraded external bridge before resuming
+   sends; confirm a message can be delivered and acknowledged. If a check fails,
+   keep writers stopped. Restore the complete cold backup with both old versions
+   to roll back; downgrading only the executables does not reverse the store migration.
+
 Cotal renews its 24-hour daemon credentials only from its manager, which `--no-manager`
 omits. Install therefore adds a second launchd agent, `<label>.renew`, that runs
 `cotal doctor auth --fix` in the mesh home at load and every 10 minutes. Cotal's repair
