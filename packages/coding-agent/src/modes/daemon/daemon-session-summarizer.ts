@@ -175,7 +175,7 @@ export async function generateAgentStatus(params: GenerateAgentStatusParams): Pr
 		const response = await completeWithProviderRetry(
 			() =>
 				completeSimple(
-					model,
+					auth.requestModel ?? model,
 					{
 						systemPrompt: AGENT_STATUS_SYSTEM_PROMPT,
 						messages: [

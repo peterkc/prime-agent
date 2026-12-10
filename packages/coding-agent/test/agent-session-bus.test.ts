@@ -299,6 +299,26 @@ describe("agent session bus", () => {
 			expect(body.messages[1]?.content).toBe(`<message>\n${message}\n</message>`);
 			expectLog(reason);
 		});
+		it("#177 uses the resolved request model for can-wait classification", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
+			const model = registry.find("codex-lb", "gpt-6.2-sol")!;
+			const resolve = vi.spyOn(registry, "getApiKeyAndHeaders").mockResolvedValue({
+				ok: true,
+				apiKey: "test-key",
+				requestModel: { ...model, baseUrl: `${model.baseUrl}/resolved` },
+			});
+			const urls: (string | undefined)[] = [];
+			server.prependListener("request", (req) => urls.push(req.url));
+			try {
+				const pending = checkAgentMessageCanWait(registry, message);
+				answer((await request.promise).res, "NO");
+				expect(await pending).toBe(true);
+				expect(urls).toEqual(["/resolved/chat/completions"]);
+			} finally {
+				resolve.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
 		it("pi-5232c sends distinct non-empty session IDs for concurrent classifier calls", async () => {
 			const requests: { sessionId: string | string[] | undefined; res: ServerResponse }[] = [];
 			server.removeAllListeners("request");

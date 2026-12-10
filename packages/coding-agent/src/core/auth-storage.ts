@@ -446,7 +446,16 @@ export class AuthStorage {
 		if (credential.type !== "oauth") return undefined;
 		const provider = getOAuthProvider(providerId);
 		const apiKey = provider?.getApiKey(credential) ?? credential.access;
-		return `oauth:${apiKey}\0${credential.refresh}\0${credential.expires}`;
+		const persisted = JSON.stringify(credential, (_key, value: unknown) => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+			const entries = value as Record<string, unknown>;
+			return Object.fromEntries(
+				Object.keys(entries)
+					.sort()
+					.map((key) => [key, entries[key]]),
+			);
+		});
+		return `oauth:${apiKey}\0${persisted}`;
 	}
 
 	private getRuntimeAuthCandidate(provider: string): AuthSourceCandidate | undefined {
@@ -467,9 +476,9 @@ export class AuthStorage {
 
 	private getStoredAuthCandidate(
 		provider: string,
-		options?: { resolvedCommandValue?: string },
+		options?: { resolvedCommandValue?: string; credential?: AuthCredential },
 	): AuthSourceCandidate | undefined {
-		const credential = this.data[provider];
+		const credential = options?.credential ?? this.data[provider];
 		if (!credential) {
 			return undefined;
 		}
@@ -1203,7 +1212,9 @@ export class AuthStorage {
 					try {
 						const result = await this.refreshOAuthTokenWithLock(providerId);
 						if (result) {
-							const refreshedCandidate = this.getStoredAuthCandidate(providerId);
+							const refreshedCandidate = this.getStoredAuthCandidate(providerId, {
+								credential: { type: "oauth", ...result.newCredentials },
+							});
 							return {
 								apiKey: result.apiKey,
 								credentialType: "oauth",

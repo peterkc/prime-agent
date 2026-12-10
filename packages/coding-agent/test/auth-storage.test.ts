@@ -527,6 +527,31 @@ describe("AuthStorage", () => {
 		});
 	});
 
+	test("#177 keeps source identity stable for reordered persisted OAuth metadata", async () => {
+		const provider = "metadata-oauth";
+		const credential = { type: "oauth" as const, access: "fake", refresh: "fake", expires: Date.now() + 60_000 };
+		authStorage = AuthStorage.inMemory();
+		registerOAuthProvider({
+			id: provider,
+			name: "Metadata OAuth",
+			login: async () => credential,
+			refreshToken: async () => credential,
+			getApiKey: (value) => value.access,
+		});
+		try {
+			authStorage.set(provider, { ...credential, info: { zone: "test", tags: ["a", "b"] } });
+			const source = authStorage.getCurrentAuthSourceToken(provider);
+			expect(source?.valueFingerprint).toMatch(/^stored:[0-9a-f]{64}$/);
+			authStorage.set(provider, { info: { tags: ["a", "b"], zone: "test" }, ...credential });
+			expect(authStorage.getCurrentAuthSourceToken(provider)).toEqual(source);
+			expect((await authStorage.getApiKeyWithSourceToken(provider)).sourceToken).toEqual(source);
+			authStorage.set(provider, { ...credential, info: { zone: "test", tags: ["a", "c"] } });
+			expect(authStorage.getCurrentAuthSourceToken(provider)?.valueFingerprint).not.toBe(source?.valueFingerprint);
+		} finally {
+			unregisterOAuthProvider(provider);
+		}
+	});
+
 	describe("oauth lock compromise handling", () => {
 		test.each([false, true])("drains a held OAuth refresh, including failure=%s (pi #11692)", async (fails) => {
 			const providerId = "drain-oauth";

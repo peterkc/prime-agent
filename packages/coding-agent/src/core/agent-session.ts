@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	Agent,
 	type AgentContext,
@@ -11688,18 +11689,23 @@ export class AgentSession {
 	}
 
 	refreshModelMetadata(): void {
-		if (this.model?.provider === "xai") {
-			this.agent.state.model = this._modelRegistry.getModelForCurrentAuth(this.model);
-			this.setThinkingLevel(this._thinkingLevelPreference?.level ?? this.thinkingLevel, {
-				persist: this._thinkingLevelPreference?.persist,
-			});
-			this._clampServiceTierForModel();
+		const current = this.model;
+		if (current) {
+			const model = this._modelRegistry.getModelForCurrentAuth(current);
+			if (current.provider === "xai" || !isDeepStrictEqual(model, current)) {
+				this.agent.state.model = model;
+				this.setThinkingLevel(this._thinkingLevelPreference?.level ?? this.thinkingLevel, {
+					persist: this._thinkingLevelPreference?.persist,
+				});
+				this._clampServiceTierForModel();
+			}
 		}
-		this._scopedModels = this._scopedModels.map((scoped) =>
-			scoped.model.provider === "xai"
-				? { ...scoped, model: this._modelRegistry.getModelForCurrentAuth(scoped.model) }
-				: scoped,
-		);
+		this._scopedModels = this._scopedModels.map((scoped) => {
+			const model = this._modelRegistry.getModelForCurrentAuth(scoped.model);
+			return scoped.model.provider === "xai" || !isDeepStrictEqual(model, scoped.model)
+				? { ...scoped, model }
+				: scoped;
+		});
 	}
 
 	private _refreshCurrentModelFromRegistry(): void {

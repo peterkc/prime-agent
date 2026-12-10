@@ -1003,7 +1003,7 @@ export class ModelRegistry {
 	): Model<Api>[] {
 		const canonical = this.models.filter((model) => model.provider === provider.id);
 		if (adHoc && !canonical.some((model) => model.id === adHoc.id)) canonical.push(adHoc);
-		const rows = provider.modifyModels!(structuredClone(canonical), credential).filter(
+		const rows = provider.modifyModels!(structuredClone(canonical), structuredClone(credential)).filter(
 			(model) => model.provider === provider.id,
 		);
 		for (const row of rows) {
@@ -1016,8 +1016,8 @@ export class ModelRegistry {
 
 	private getOAuthModelSource(model: Model<Api>): Model<Api> {
 		return (
-			this.oauthModelSources.get(model) ??
 			this.models.find((row) => row.provider === model.provider && row.id === model.id) ??
+			this.oauthModelSources.get(model) ??
 			model
 		);
 	}
@@ -1025,13 +1025,17 @@ export class ModelRegistry {
 	getModelForCurrentAuth(model: Model<Api>): Model<Api> {
 		if (model.provider !== "xai") {
 			const provider = getOAuthProvider(model.provider);
-			const source = this.oauthModelSources.get(model) ?? model;
-			if (!provider?.modifyModels || this.unmappedOAuthModels.has(model)) return source;
-			const credential = this.authStorage.getSelectedStoredOAuthCredential(model.provider);
-			const canonical = this.getOAuthModelSource(model);
-			return credential
-				? (this.modifyOAuthModels(provider, credential, canonical).find((row) => row.id === model.id) ?? canonical)
-				: canonical;
+			if (provider?.modifyModels && !this.unmappedOAuthModels.has(model)) {
+				const credential = this.authStorage.getSelectedStoredOAuthCredential(model.provider);
+				if (credential) {
+					const canonical = this.getOAuthModelSource(model);
+					return (
+						this.modifyOAuthModels(provider, credential, canonical).find((row) => row.id === model.id) ??
+						canonical
+					);
+				}
+			}
+			return this.oauthModelSources.has(model) ? this.getOAuthModelSource(model) : model;
 		}
 		const source = this.xaiModelSources.get(model) ?? model;
 		return this.isUsingXaiSubscription(source) ? (this.getXaiSubscriptionModel(source) ?? source) : source;
@@ -1045,11 +1049,7 @@ export class ModelRegistry {
 	}
 
 	private isUsingXaiSubscription(model: Model<Api>): boolean {
-		return (
-			model.provider === "xai" &&
-			this.authStorage.get("xai")?.type === "oauth" &&
-			this.getProviderAuthStatus("xai").source === "stored"
-		);
+		return model.provider === "xai" && this.authStorage.getSelectedStoredOAuthCredential("xai") !== undefined;
 	}
 
 	/**
@@ -1573,7 +1573,7 @@ export class ModelRegistry {
 			if (credential) return this.modifyOAuthModels(oauthProvider, credential).find((model) => model.id === modelId);
 		}
 		const model = this.models.find((m) => m.provider === provider && m.id === modelId);
-		return model ? this.getModelForCurrentAuth(model) : undefined;
+		return model && provider === "xai" ? this.getModelForCurrentAuth(model) : model;
 	}
 
 	/**
@@ -1914,7 +1914,6 @@ export class ModelRegistry {
 					return { ok: false, error: `No canonical model for OAuth model "${model.id}"` };
 				}
 				const provider = getOAuthProvider(model.provider);
-				requestModel = this.oauthModelSources.get(model);
 				if (credentialType === "oauth" && provider?.modifyModels) {
 					const canonical = this.getOAuthModelSource(model);
 					const credential =
@@ -1928,6 +1927,8 @@ export class ModelRegistry {
 						(row) => row.id === canonical.id,
 					);
 					if (!requestModel) return { ok: false, error: `OAuth provider no longer offers model "${model.id}"` };
+				} else if (this.oauthModelSources.has(model)) {
+					requestModel = this.getOAuthModelSource(model);
 				}
 			}
 
@@ -2122,12 +2123,12 @@ export class ModelRegistry {
 	 * Upsert a provider config into registeredProviders.
 	 * If the provider is already registered, defined values in the incoming config
 	 * override existing ones; undefined values are preserved from the stored config.
-	 * If the provider is not registered, the incoming config is stored as-is.
+	 * If the provider is not registered, the incoming config is copied.
 	 */
 	private upsertRegisteredProvider(providerName: string, config: ProviderConfigInput): void {
 		const existing = this.registeredProviders.get(providerName);
 		if (!existing) {
-			this.registeredProviders.set(providerName, config);
+			this.registeredProviders.set(providerName, { ...config });
 			return;
 		}
 		if (config.baseUrl && !config.models && existing.models) {

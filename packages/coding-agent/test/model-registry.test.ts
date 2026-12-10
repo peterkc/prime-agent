@@ -1097,6 +1097,68 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		it("#177 keeps modifier input separate from the stored credential", () => {
+			vi.stubEnv("PI_OFFLINE", "1");
+			const provider = "demo-modifier-input";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const credential = { type: "oauth" as const, access: "fake", refresh: "fake", expires: Date.now() + 60_000 };
+			authStorage.set(provider, { ...credential, description: "Original" });
+			registry.registerProvider(provider, {
+				...demoModels(),
+				oauth: {
+					...demoOAuth(provider),
+					modifyModels: (rows, input) => {
+						input.description = "Presentation";
+						return rows.map((row) => ({ ...row, name: String(input.description) }));
+					},
+				},
+			});
+			try {
+				expect(registry.find(provider, "demo-model")?.name).toBe("Presentation");
+				expect(authStorage.get(provider)).toEqual({ ...credential, description: "Original" });
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
+		it("#177 resolves held OAuth metadata against the live registration", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
+			const provider = "demo-oauth-live";
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			authStorage.set(provider, { type: "oauth", access: "fake", refresh: "fake", expires: Date.now() + 60_000 });
+			registry.registerProvider(provider, {
+				...demoModels(),
+				oauth: {
+					...demoOAuth(provider),
+					modifyModels: (rows) => rows.map((row) => ({ ...row, name: "OAuth presentation" })),
+				},
+			});
+			try {
+				const held = registry.find(provider, "demo-model")!;
+				registry.registerProvider(provider, { baseUrl: "https://updated.invalid" });
+				authStorage.remove(provider);
+				registry.refresh();
+				const current = registry.find(provider, held.id);
+				expect(current?.baseUrl).toBe("https://updated.invalid");
+				expect(registry.getModelForCurrentAuth(held)).toEqual(current);
+				expect(await registry.getApiKeyAndHeaders(held)).toMatchObject({ ok: true, requestModel: current });
+			} finally {
+				registry.unregisterProvider(provider);
+			}
+		});
+
+		it("#177 preserves the caller's provider config across registration and refresh", () => {
+			vi.stubEnv("PI_OFFLINE", "1");
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const config = demoModels();
+			const original = structuredClone(config);
+			registry.registerProvider("demo-config", config);
+			registry.registerProvider("demo-config", { baseUrl: "https://updated.invalid" });
+			registry.refresh();
+			expect(registry.find("demo-config", "demo-model")?.baseUrl).toBe("https://updated.invalid");
+			expect(config).toEqual(original);
+		});
+
 		it("#177 preserves SDK host model overrides without OAuth", async () => {
 			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-host";
@@ -1107,6 +1169,7 @@ describe("ModelRegistry", () => {
 			});
 			try {
 				const model = { ...registry.find(provider, "demo-model")!, baseUrl: "https://host.invalid", maxTokens: 7 };
+				expect(registry.getModelForCurrentAuth(model)).toBe(model);
 				expect(await registry.getApiKeyAndHeaders(model)).toEqual({
 					ok: true,
 					apiKey: "TEST_KEY",
