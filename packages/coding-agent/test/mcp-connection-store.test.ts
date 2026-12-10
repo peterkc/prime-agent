@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import {
 	logoutMcpAccount,
@@ -336,6 +336,13 @@ describe("McpConnectionStore multi-process first create", () => {
 	}, 30_000);
 });
 
+function removeBatchedStoreAfterTest(store: McpConnectionStore, tempDir: string): void {
+	// One-shot results can settle while a trailing flush can still reach the next test's write mock.
+	onTestFinished(() =>
+		store.flush().finally(() => rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })),
+	);
+}
+
 describe("ENG-6108 durable account reservations", () => {
 	const nonce = (): string => `attempt-${randomUUID()}`;
 	const record = (connectionId: string, at: number, attemptId: string) => ({
@@ -417,31 +424,26 @@ describe("ENG-6108 durable account reservations", () => {
 		rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 	});
 
-	it("TWO reserves batched into one failing write: BOTH resolve false (no hang), no ghost, retry works", async () => {
+	it("TWO reserves batched into one failing write: BOTH resolve false (no hang), no ghost, retry works (pi-sze3t)", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "reserve-batch-fail-"));
 		const path = join(tempDir, "mcp-connections.json");
 		const client = McpConnectionStore.open(path);
+		removeBatchedStoreAfterTest(client, tempDir);
 		const at = Date.now();
 		vi.mocked(writeFileAtomicSync).mockImplementationOnce(() => {
 			throw new Error("simulated batched write failure");
 		});
-		// Both reserves queue into the SAME first flush (flushChain serializes
-		// runs, but both ops are already enqueued before the first run starts).
+		// Queue both reserves before the first flush starts.
 		const [first, second] = await Promise.all([
 			client.reserveConnectionId(record("acme-2", at, nonce())),
 			client.reserveConnectionId(record("acme-3", at, nonce())),
 		]);
-		// Explicit settlement: every one-shot resolves exactly once — false here.
-		expect(first).toBe(false);
-		expect(second).toBe(false);
-		// No durable marker for either id (no ghost), and a retry succeeds.
-		const fresh = McpConnectionStore.open(path);
-		expect(fresh.get("acme-2")).toBeUndefined();
-		expect(fresh.get("acme-3")).toBeUndefined();
+		expect([first, second]).toEqual([false, false]);
+		await client.flush();
+		expect(McpConnectionStore.open(path).records()).toEqual([]);
 		const retryNonce = nonce();
 		await expect(client.reserveConnectionId(record("acme-2", at, retryNonce))).resolves.toBe(true);
 		expect(McpConnectionStore.open(path).get("acme-2")?.attemptId).toBe(retryNonce);
-		rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 	});
 
 	it("a finalize whose RECORD write fails compensates: staged credential restored, real key untouched, no record", async () => {
@@ -582,6 +584,7 @@ describe("ENG-6108 durable account reservations", () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "claim-fail-"));
 		const path = join(tempDir, "mcp-connections.json");
 		const client = McpConnectionStore.open(path);
+		removeBatchedStoreAfterTest(client, tempDir);
 		const at = Date.now();
 		// A finished account to claim.
 		const mine = nonce();
@@ -617,7 +620,6 @@ describe("ENG-6108 durable account reservations", () => {
 		await expect(client.releaseClaim({ connectionId: "acme-2", attemptId: retryNonce })).resolves.toBe(false);
 		expect(McpConnectionStore.open(path).get("acme-2")?.attemptId).toBeUndefined();
 		expect(McpConnectionStore.open(path).get("acme-2")?.status).toBe("connected");
-		rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
 	});
 
 	it("a claim's finalize on an EXISTING (non-pending) record commits, consumes the nonce, and rolls back with the previous credential", async () => {
