@@ -62,6 +62,7 @@ export interface DaemonUpdateRestartStatus {
 	successor?: DaemonUpdateRestartProcessIdentity;
 	counts: DaemonUpdateRestartCounts;
 	failures?: DaemonUpdateRestartFailure[];
+	warnings?: string[];
 	message?: string;
 	startedAt: string;
 	updatedAt: string;
@@ -123,13 +124,21 @@ const COORDINATOR_REGISTRY_LOCK_RETRIES = 500;
 const COORDINATOR_REGISTRY_LOCK_RETRY_MS = 10;
 const PROCESS_START_ID_RECHECK_MS = 1000;
 
+export function formatRecoveryRetryCommand(socketPath: string): string {
+	const path = /^[a-zA-Z0-9_./-]+$/.test(socketPath) ? socketPath : `'${socketPath.replaceAll("'", "'\"'\"'")}'`;
+	return `prime-agent restart --force --daemon-socket ${path}`;
+}
+
 export function buildDaemonUpdateRestartReport(status: DaemonUpdateRestartStatus): DaemonUpdateRestartReport {
-	const report: DaemonUpdateRestartReport = { info: [], warnings: [] };
+	const report: DaemonUpdateRestartReport = { info: [], warnings: [...(status.warnings ?? [])] };
 	if (status.phase === "failed") {
-		report.warnings.push(`Updated, but could not restart the daemon (${status.message ?? "unknown error"}).`);
+		const outcome = status.successor
+			? "Updated, but daemon session recovery failed"
+			: "Updated, but could not restart the daemon";
+		report.warnings.push(`${outcome} (${status.message ?? "unknown error"}).`);
 		report.warnings.push(
 			status.successor || status.counts.restored > 0 || status.counts.failed > 0
-				? "Keep restored sessions running. Inspect the recovery status and retry incomplete recovery with `prime-agent daemon restart --force` on the same socket."
+				? `${status.successor ? "" : "The daemon still runs the previous version. "}Keep restored sessions running. Inspect the recovery status and retry with \`${formatRecoveryRetryCommand(status.socketPath)}\`.`
 				: "The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
 		);
 	}
@@ -229,6 +238,8 @@ function isDaemonUpdateRestartStatus(value: unknown): value is DaemonUpdateResta
 		(status.successor === undefined || isProcessIdentity(status.successor)) &&
 		isCounts(status.counts) &&
 		(status.failures === undefined || isFailures(status.failures)) &&
+		(status.warnings === undefined ||
+			(Array.isArray(status.warnings) && status.warnings.every((warning) => typeof warning === "string"))) &&
 		(status.message === undefined || typeof status.message === "string") &&
 		typeof status.startedAt === "string" &&
 		typeof status.updatedAt === "string" &&
@@ -288,6 +299,7 @@ export class DaemonUpdateRestartStatusWriter {
 			failures: update.failures
 				? update.failures.map((failure) => ({ ...failure }))
 				: this.status.failures?.map((failure) => ({ ...failure })),
+			warnings: update.warnings ? [...update.warnings] : this.status.warnings,
 			updatedAt: now,
 			heartbeatAt: now,
 		};
@@ -299,6 +311,7 @@ export class DaemonUpdateRestartStatusWriter {
 			...this.status,
 			counts: { ...this.status.counts },
 			failures: this.status.failures?.map((failure) => ({ ...failure })),
+			warnings: this.status.warnings ? [...this.status.warnings] : undefined,
 		};
 	}
 

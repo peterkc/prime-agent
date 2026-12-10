@@ -19,6 +19,7 @@ import { pluralizeSessions, promptYesNo } from "./daemon-stop-confirm.js";
 import {
 	createDaemonUpdateRestartStatusPath,
 	type DaemonUpdateRestartStatus,
+	formatRecoveryRetryCommand,
 	launchDaemonUpdateRestartCoordinator,
 } from "./daemon-update-restart.js";
 
@@ -38,7 +39,7 @@ interface RestartTarget {
 }
 
 type RestartResult = Pick<RestartTarget, "name" | "socketPath"> &
-	Pick<DaemonUpdateRestartStatus, "phase" | "counts" | "failures" | "message">;
+	Pick<DaemonUpdateRestartStatus, "phase" | "counts" | "failures" | "message" | "warnings">;
 
 function parseRestartOptions(args: readonly string[]): RestartOptions | { readonly error: string } {
 	const names: string[] = [];
@@ -195,7 +196,7 @@ async function restartDaemon(
 	if (folders !== undefined) process.env[ENV_SESSION_DIR] = folders.sessionDir ?? "";
 	const { name, socketPath } = target;
 	try {
-		const { phase, counts, failures, message } = await launchDaemonUpdateRestartCoordinator({
+		const { phase, counts, failures, message, warnings } = await launchDaemonUpdateRestartCoordinator({
 			socketPath,
 			agentDir,
 			cwd,
@@ -210,7 +211,7 @@ async function restartDaemon(
 					: counts.failed > 0
 						? "restore-failed"
 						: "ok";
-		return { result: { name, socketPath, phase, counts, failures, message }, code };
+		return { result: { name, socketPath, phase, counts, failures, message, warnings }, code };
 	} catch (error) {
 		return {
 			code: "launch-error",
@@ -433,6 +434,7 @@ export async function runRestart(args: readonly string[]): Promise<void> {
 			});
 			const stopped = restartFailed(result);
 			if (!options.json) printRestartResult(result);
+			for (const warning of result.warnings ?? []) console.error(warning);
 			if (!options.json || stopped) {
 				for (const failure of result.failures ?? []) {
 					console.error(`${result.name}: ${failure.sessionFile}: ${failure.message}`);
@@ -440,7 +442,10 @@ export async function runRestart(args: readonly string[]): Promise<void> {
 			}
 			if (stopped) {
 				console.error(`${target.name}: restart stopped; status file: ${statusPath}`);
-				if (result.failures?.length) console.error("Reopen failed session files with prime-agent --resume.");
+				if (result.failures?.length)
+					console.error(
+						`Inspect the recovery status and retry with ${formatRecoveryRetryCommand(target.socketPath)} before reopening failed sessions.`,
+					);
 				process.exitCode = 1;
 				outcome = "stopped";
 				return;

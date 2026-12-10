@@ -267,6 +267,22 @@ describe("formatDaemonReconnectBanner", () => {
 });
 
 describe("buildDaemonUpdateRestartReport", () => {
+	it("#178 reports the archive path even when a restart succeeds", () => {
+		const warning = "Recovery manifest kept for inspection at /tmp/example.json.2026-12-10";
+		expect(
+			buildDaemonUpdateRestartReport({
+				version: 1,
+				requestId: "test-request",
+				socketPath: "/tmp/custom-daemon.sock",
+				phase: "complete",
+				coordinator: { pid: process.pid },
+				counts: { total: 0, restored: 0, resumed: 0, failed: 0 },
+				startedAt: "now",
+				updatedAt: "now",
+				warnings: [warning],
+			}),
+		).toEqual({ info: [], warnings: [warning] });
+	});
 	it("#178 reports recovery results without a shutdown recommendation when the daemon restart partially fails", () => {
 		const report = buildDaemonUpdateRestartReport({
 			version: 1,
@@ -289,6 +305,8 @@ describe("buildDaemonUpdateRestartReport", () => {
 			"Could not restore /tmp/failed.jsonl: create failed",
 		]);
 		expect(report.warnings.join("\n")).not.toContain("prime-agent shutdown");
+		expect(report.warnings.join("\n")).toContain("still runs the previous version");
+		expect(report.warnings.join("\n")).toContain("prime-agent restart --force --daemon-socket");
 	});
 
 	it("#178 keeps the pre-stop refusal guidance", () => {

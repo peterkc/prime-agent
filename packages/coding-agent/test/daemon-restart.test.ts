@@ -9,6 +9,7 @@ import type * as StopConfirm from "../src/cli/daemon-stop-confirm.js";
 import { promptYesNo } from "../src/cli/daemon-stop-confirm.js";
 import type * as Coordinator from "../src/cli/daemon-update-restart.js";
 import {
+	buildDaemonUpdateRestartReport,
 	type DaemonUpdateRestartStatus,
 	launchDaemonUpdateRestartCoordinator,
 } from "../src/cli/daemon-update-restart.js";
@@ -157,6 +158,35 @@ describe("daemon restart", () => {
 			else expect(options?.restartPolicy).toEqual({ horizonMinutes: 15, confirmed: [] });
 		},
 	);
+
+	it.each([true, false])(
+		"#178 printed recovery command selects the same daemon (successor: %s)",
+		async (successor) => {
+			const report = buildDaemonUpdateRestartReport({
+				...complete,
+				phase: "failed",
+				socketPath: workPath,
+				counts: { total: 2, restored: 1, resumed: 0, failed: 1 },
+				...(successor ? { successor: { pid: 42 } } : {}),
+			});
+			const guidance = report.warnings.join("\n");
+			const command = guidance.match(/`prime-agent ([^`]+)`/)?.[1];
+			expect(command).toBeDefined();
+			const [subcommand, ...args] = command!.split(" ");
+			expect(subcommand).toBe("restart");
+			await runRestart(args);
+			expect(calledPaths()).toEqual([workPath]);
+			expect(launch.mock.calls[0]?.[0]).not.toHaveProperty("restartPolicy");
+		},
+	);
+
+	it("#178 reports archived recovery on a successful restart", async () => {
+		const warning = "Recovery manifest kept for inspection at /tmp/example.json.2026-12-10";
+		launch.mockResolvedValue({ ...complete, warnings: [warning] } as DaemonUpdateRestartStatus);
+		await runRestart(["--force", "--daemon-socket", workPath]);
+		expect(console.error).toHaveBeenCalledWith(warning);
+		expect(process.exitCode).toBeUndefined();
+	});
 
 	it("pi-hpdal restarts a ready daemon without prompting", async () => {
 		const wire = readinessDaemon(true, [], []);
@@ -619,7 +649,7 @@ describe("daemon restart", () => {
 			expect(errors).toContain(`status file: ${statusPath}`);
 			if (kind !== "throws") {
 				expect(errors).toContain(failures[0].sessionFile);
-				expect(errors).toContain("prime-agent --resume");
+				expect(errors).toContain("prime-agent restart --force --daemon-socket");
 			}
 		}
 		if (json) {

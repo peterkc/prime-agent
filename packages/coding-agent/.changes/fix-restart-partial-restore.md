@@ -1,1 +1,2 @@
 - Fixed daemon update-restart recovery so failed session restore steps retain their manifest and can be retried without replaying completed work.
+- Fixed daemon restart recovery so an unusable checkpoint is kept for inspection without blocking future restarts, and restored queues are not resumed again through a continuation prompt.

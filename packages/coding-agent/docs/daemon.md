@@ -775,8 +775,8 @@ The `code` of a `target-result` is one of:
 
 - `ok`: the restart completed and no session failed.
 - `skipped`: the daemon was not running.
-- `restore-failed`: the restart completed, but some sessions failed to restore.
-- `coordinator-failed`: the restart failed.
+- `restore-failed`: a legacy coordinator reported a completed restart with failed sessions.
+- `coordinator-failed`: the restart or session recovery failed. A successor daemon may already be running.
 - `launch-error`: the coordinator could not start, exited, or stopped reporting before a final status. The daemon may already be stopped. Read the status file if it exists.
 
 The `outcome` of a `run-end` is one of:
@@ -793,8 +793,10 @@ If a line cannot be written, the command prints one warning and continues. The f
 
 The run stops at the first daemon whose restart fails or that reports a session it could not restore.
 Later daemons are not touched. The command prints the status file of the failed daemon and each failed session file, and exits with code 1.
-To recover, read the status file, then reopen each failed session file with `prime-agent --resume`.
-There is no automatic rollback.
+Read the status file. Keep restored sessions running and do not reopen failed sessions before retrying.
+Retry incomplete recovery with `prime-agent restart --force --daemon-socket <path>` using the same socket.
+While the recovery daemon and incomplete sessions still exist and no restore step has an unknown outcome, the coordinator retries unfinished steps only. If recovery was into the predecessor, a successful retry restores sessions but the previous daemon version still runs; another restart is needed.
+When a manifest cannot be retried (for example, its format is invalid, the daemon or a session is gone, or a restore outcome is unknown), the next attempt moves it to a timestamped sibling file, prints its exact path for inspection, and proceeds with normal restart behavior. Review that file and the session files before manually resuming any lost work. There is no automatic rollback.
 When the command runs inside a session of the daemon it restarts, that daemon goes last.
 If the command stops with that daemon, the log keeps the lines already written and has no `run-end`; the coordinator's status file remains.
 
