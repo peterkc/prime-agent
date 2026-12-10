@@ -34,9 +34,10 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 				get(target, key) {
 					if (key === "onResponseError" && target.onResponseError) {
 						return (controller: Dispatcher.DispatchController, error: Error) => {
-							if ("code" in error && error.code === "UND_ERR_HEADERS_TIMEOUT") {
+							const code = (error as { code?: unknown } | null | undefined)?.code;
+							if (code === "UND_ERR_HEADERS_TIMEOUT") {
 								Object.assign(error, { httpIdleTimeoutMs: options.headersTimeout ?? timeoutMs });
-							} else if ("code" in error && error.code === "UND_ERR_BODY_TIMEOUT") {
+							} else if (code === "UND_ERR_BODY_TIMEOUT") {
 								Object.assign(error, { httpIdleTimeoutMs: options.bodyTimeout ?? timeoutMs });
 							}
 							target.onResponseError?.(controller, error);

@@ -1184,7 +1184,12 @@ export class SettingsManager {
 			if (trimmed.toLowerCase() === "disabled") return 0;
 			timeoutMs = trimmed === "" ? NaN : Number(trimmed);
 		}
-		if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+		if (
+			typeof timeoutMs !== "number" ||
+			!Number.isFinite(timeoutMs) ||
+			timeoutMs < 0 ||
+			(timeoutMs > 0 && timeoutMs < 1)
+		) {
 			const scope = this.projectSettings.httpIdleTimeoutMs !== undefined ? "project" : "global";
 			const dir = this.storage.getDirectory?.(scope);
 			const source = dir ? `${scope} settings file ${join(dir, "settings.json")}` : `${scope} settings`;

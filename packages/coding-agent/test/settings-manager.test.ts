@@ -41,12 +41,15 @@ describe("SettingsManager", () => {
 			expect(SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toBe(expected);
 		});
 
-		it.each([-1, "", "Infinity", "bogus", false, null, []])("rejects invalid global value %j", (setting) => {
-			writeSettings(globalPath, { httpIdleTimeoutMs: setting });
-			expect(() => SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toThrow(
-				"Invalid httpIdleTimeoutMs setting",
-			);
-		});
+		it.each([-1, 0.5, "0.5", "", "Infinity", "bogus", false, null, []])(
+			"rejects invalid global value %j",
+			(setting) => {
+				writeSettings(globalPath, { httpIdleTimeoutMs: setting });
+				expect(() => SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toThrow(
+					"Invalid httpIdleTimeoutMs setting",
+				);
+			},
+		);
 	});
 
 	it.each(["false", "true", 1])("session-model save-model policy accepts only boolean true: %s", (value) => {

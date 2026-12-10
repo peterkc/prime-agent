@@ -71,6 +71,28 @@ it.each(["HEADERS", "BODY"] as const)(
 	},
 );
 
+it.each(["x", 42])("pi-6b7ht: forwards a non-object abort reason %j to the response handler", async (reason) => {
+	await withServer(60_000, beginStream, async (origin) => {
+		const aborted = createDeferred<void>();
+		let responseError: unknown;
+		getGlobalDispatcher().dispatch(
+			{ origin, path: "/", method: "GET" },
+			{
+				onRequestStart(controller) {
+					controller.abort(reason as unknown as Error);
+					aborted.resolve();
+				},
+				onResponseError(_controller, error) {
+					responseError = error;
+				},
+			},
+		);
+		// Undici calls the response error handler from abort().
+		await aborted.promise;
+		expect(responseError).toBe(reason);
+	});
+});
+
 it("pi #6133: survives a response error callback throwing during a body timeout", async () => {
 	await withServer(100, beginStream, async (origin) => {
 		const failure = createDeferred<Error>();
