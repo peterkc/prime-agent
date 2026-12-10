@@ -345,6 +345,56 @@ describe("AgentSession queue characterization", () => {
 		);
 	});
 
+	it.each(["before delivery", "between legs"] as const)("#180 unsubscribes outcome observers %s", async (when) => {
+		const blocked = createDeferred();
+		const harness = await createHarness({
+			extensionFactories: [(pi) => pi.on("turn_start", () => blocked.promise)],
+		});
+		harnesses.push(harness);
+		const id = "agentmsg_observed";
+		const observer = vi.fn();
+		const unsubscribe = harness.session.observeAgentMessagePrompt(id, observer);
+		const delivery = harness.session.waitForAgentMessagePromptDelivery(id);
+		const completion = harness.session.waitForAgentMessagePromptCompletion(id);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		if (when === "before delivery") unsubscribe();
+		const running = harness.session.prompt("observed", { agentMessageId: id });
+		try {
+			await delivery;
+			if (when === "between legs") unsubscribe();
+		} finally {
+			blocked.resolve();
+			await running;
+		}
+		await completion;
+		expect(observer.mock.calls).toEqual(when === "before delivery" ? [] : [["delivery", undefined]]);
+	});
+
+	it("#180 isolates throwing observers and settles promise waiters on dispose", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const id = "agentmsg_disposed";
+		const throwing = vi.fn(() => {
+			throw new Error("observer failed");
+		});
+		const observer = vi.fn();
+		harness.session.observeAgentMessagePrompt(id, throwing);
+		harness.session.observeAgentMessagePrompt(id, observer);
+		const delivery = expect(harness.session.waitForAgentMessagePromptDelivery(id)).rejects.toThrow(
+			"Session disposed before prompt delivery",
+		);
+		const completion = expect(harness.session.waitForAgentMessagePromptCompletion(id)).rejects.toThrow(
+			"Session disposed before prompt completion",
+		);
+		harness.session.dispose();
+		await Promise.all([delivery, completion]);
+		expect(throwing).toHaveBeenCalledTimes(2);
+		expect(observer.mock.calls).toEqual([
+			["delivery", expect.any(Error)],
+			["completion", expect.any(Error)],
+		]);
+	});
+
 	it("resolves pre-registered queued and direct agent-message delivery waiters once prompts start", async () => {
 		const blocked = createDeferred();
 		const harness = await createHarness({

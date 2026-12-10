@@ -1,0 +1,1 @@
+- Fixed same-message mesh retries retaining duplicate observers or falsely dropping an accepted delivery when a retry fails ([#180](https://github.com/peterkc/prime-agent/issues/180)).
