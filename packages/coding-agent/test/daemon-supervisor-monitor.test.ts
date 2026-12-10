@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
@@ -127,7 +128,7 @@ vi.mock("../src/cli/subprocess-launch.js", async (importOriginal) => {
 					command: process.execPath,
 					args: [
 						"--eval",
-						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); fs.writeFileSync(${markerPath}, marker); setInterval(() => {}, 1000);`,
+						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
 					],
 				};
 			}
@@ -210,14 +211,12 @@ async function waitForCapturedChildClose(child: ChildProcess): Promise<void> {
 	await new Promise<void>((resolveClose) => child.once("close", () => resolveClose()));
 }
 
-async function waitForFile(path: string): Promise<void> {
-	const deadline = Date.now() + 1000;
-	while (!existsSync(path) && Date.now() < deadline) {
-		await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
-	}
-	if (!existsSync(path)) {
-		throw new Error(`Timed out waiting for ${path}`);
-	}
+async function waitForStartupMarker(path: string): Promise<void> {
+	const stderr = workerLaunchTestState.spawned.at(-1)?.child.stderr;
+	if (!stderr) throw new Error("Worker stderr was not captured");
+	// The fixture closes stderr only after writing the marker. Reject EOF from a premature exit.
+	await finished(stderr, { cleanup: true, signal: AbortSignal.timeout(1000) });
+	expect(readFileSync(path, "utf8")).toBe("start\n");
 }
 
 function createExistingLaunchWorker(root: string, descriptorDir: string) {
@@ -753,7 +752,7 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.gateMarkerPath = markerPath;
 		const workers = new Map<string, unknown>();
 		const connectWorker = vi.fn(async (worker: { descriptor: { rootActiveSessionId: string } }) => {
-			await waitForFile(markerPath);
+			await waitForStartupMarker(markerPath);
 			return {
 				request: vi.fn(async () => ({
 					success: true,
@@ -801,7 +800,7 @@ describe("daemon worker supervisor monitoring", () => {
 		await closed;
 	});
 
-	it("rolls back a published worker when shutdown admission and rollback persistence fail", async () => {
+	it("rolls back a published worker when shutdown admission and rollback persistence fail (pi-cieby)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-cancelled-launch-test-"));
 		const descriptorDir = join(root, "descriptors");
 		const markerPath = join(root, "startup-marker");
@@ -820,7 +819,7 @@ describe("daemon worker supervisor monitoring", () => {
 		let persistenceCalls = 0;
 		const workers = new Map<string, unknown>();
 		const connectWorker = vi.fn(async () => {
-			await waitForFile(markerPath);
+			await waitForStartupMarker(markerPath);
 			throw cancellation;
 		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
@@ -879,7 +878,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const workers = new Map<string, object>([[existing.descriptor.workerId, existing]]);
 		const deferWorkerRecovery = vi.fn();
 		const connectWorker = vi.fn(async () => {
-			await waitForFile(markerPath);
+			await waitForStartupMarker(markerPath);
 			throw cancellation;
 		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
@@ -970,7 +969,7 @@ describe("daemon worker supervisor monitoring", () => {
 			]);
 		});
 		const connectWorker = vi.fn(async () => {
-			await waitForFile(markerPath);
+			await waitForStartupMarker(markerPath);
 			throw cancellation;
 		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
