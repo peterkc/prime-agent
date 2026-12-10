@@ -35,7 +35,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
 import { parseStreamingJson, parseToolCallArguments } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
-import { extractStreamFailureInfo, recordStreamFailure } from "../utils/stream-failure.js";
+import { recordStreamFailure } from "../utils/stream-failure.js";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.js";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.js";
 import { withOpenCodeHeaders } from "./opencode-headers.js";
@@ -165,16 +165,6 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			timestamp: Date.now(),
 		};
 
-		// The SDK replaces a header timeout with APIConnectionTimeoutError, dropping its cause.
-		let fetchTimeout: unknown;
-		const fetchForRequest: typeof fetch = async (input, init) => {
-			try {
-				return await fetch(input, init);
-			} catch (error) {
-				if (extractStreamFailureInfo(error).kind === "timeout") fetchTimeout = error;
-				throw error;
-			}
-		};
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const compat = getCompat(model);
@@ -188,7 +178,6 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			const client = createClient(
 				model,
 				context,
-				fetchForRequest,
 				apiKey,
 				options?.headers,
 				cacheSessionId,
@@ -507,9 +496,6 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			// Some providers via OpenRouter give additional information in this field.
 			const rawMetadata = (error as any)?.error?.metadata?.raw;
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			if (fetchTimeout !== undefined && error instanceof OpenAI.APIConnectionTimeoutError) {
-				error.cause = fetchTimeout;
-			}
 			recordStreamFailure(model, output, error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
@@ -547,7 +533,6 @@ export const streamSimpleOpenAICompletions: StreamFunction<"openai-completions",
 function createClient(
 	model: Model<"openai-completions">,
 	context: Context,
-	fetchForRequest: typeof fetch,
 	apiKey?: string,
 	optionsHeaders?: Record<string, string>,
 	cacheSessionId?: string,
@@ -598,7 +583,6 @@ function createClient(
 		dangerouslyAllowBrowser: true,
 		defaultHeaders: withOpenCodeHeaders(model.provider, conversationId, defaultHeaders),
 		maxRetries: 0,
-		fetch: fetchForRequest,
 	});
 }
 
