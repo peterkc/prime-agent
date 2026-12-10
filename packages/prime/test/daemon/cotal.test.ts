@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, fork, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createModelServer } from "node:http";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -686,15 +686,22 @@ describe("authenticated standalone broker", () => {
 		const owner = {};
 		const on = CotalEndpoint.prototype.on;
 		const events: string[] = [];
+		let rejectedLog = "";
+		let expectedIds: string[] = [];
 		const marked = Promise.withResolvers<void>();
 		vi.spyOn(console, "warn").mockImplementation((line) => {
-			if (String(line).startsWith("Rejected mesh delivery:")) events.push("record");
+			if (String(line).startsWith("Rejected mesh delivery")) {
+				events.push("record");
+				rejectedLog = String(line);
+			}
 		});
 		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
 			if (name !== "message") return on.call(this, name, listener);
 			return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
+				const invalid = { ...msg, ...patch };
+				expectedIds = [invalid.id, invalid.from.id, "receiver"];
 				listener(
-					{ ...msg, ...patch },
+					invalid,
 					{
 						...delivery,
 						ack() {
@@ -714,6 +721,7 @@ describe("authenticated standalone broker", () => {
 		await mesh.send("source", owner, "receiver", "invalid after ingress", {});
 		await marked.promise;
 		expect(events).toEqual(["record", "ack"]);
+		for (const id of expectedIds) expect(rejectedLog).toContain(JSON.stringify(id));
 		expect(handoff).not.toHaveBeenCalled();
 	});
 
@@ -766,6 +774,55 @@ describe("authenticated standalone broker", () => {
 			target: { sessionId: "legacy" },
 		});
 		expect(routed[0]).toBe("holder");
+	});
+
+	it("retries enrollment on the next send after the names-lease wait expires", async () => {
+		const mesh = createMesh("names-late-release");
+		const owner = {};
+		const deliver = Promise.withResolvers<void>();
+		await mesh.register(session("receiver"), owner, async () => deliver.resolve());
+		const lock = acquireSessionLease(join(meshRoot, "names"));
+		try {
+			await mesh.register(session("sender"), owner, receiveNothing);
+			expect(existsSync(join(meshRoot, "directory", "sender.json"))).toBe(false);
+		} finally {
+			lock.release();
+		}
+		await expect(mesh.send("sender", owner, "receiver", "message", {})).resolves.toMatchObject({
+			deliveryStatus: "stored",
+		});
+		await deliver.promise;
+	});
+
+	it("does not reread an unchanged transcript on a second name lookup", async () => {
+		const mesh = createMesh("name-cache");
+		const owner = {};
+		const target = session("receiver", "first");
+		await mesh.register(session("sender"), owner, receiveNothing);
+		await mesh.register(target, owner, async () => {});
+		writeFileSync(target.path, '{"type":"session_info","name":"renamed"}\n', { flag: "a" });
+		const read = vi.spyOn(fs, "readFileSync");
+		syncBuiltinESMExports();
+		try {
+			await mesh.send("sender", owner, "renamed", "first lookup", {});
+			expect(read.mock.calls.filter(([path]) => path === target.path)).toHaveLength(1);
+			await mesh.send("sender", owner, "renamed", "second lookup", {});
+			expect(read.mock.calls.filter(([path]) => path === target.path)).toHaveLength(1);
+		} finally {
+			read.mockRestore();
+			syncBuiltinESMExports();
+		}
+	});
+
+	it("refuses a new conflicting name instead of enrolling it by ID", async () => {
+		const mesh = createMesh("new-name-conflict");
+		const owner = {};
+		await mesh.register(session("holder", "shared"), owner, receiveNothing);
+		await mesh.register({ ...session("created", "Shared"), creating: true }, owner, receiveNothing);
+		expect(mesh.reason).toContain("session_name_in_use");
+		await expect(mesh.send("created", owner, "holder", "must not store", {})).rejects.toMatchObject({
+			code: "mesh_not_stored",
+		});
 	});
 
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
@@ -1193,4 +1250,34 @@ it("waits for a local child to finish opening before sending through Cotal", asy
 		await sending;
 	}
 	expect(send).toHaveBeenCalledExactlyOnceWith("child", "wait", {});
+});
+
+it("waits out a held names lease when creating a named hosted session", async () => {
+	const faux = fauxProvider({ provider: "faux-named-open", models: [{ id: "echo" }] });
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"),
+		modelsPath: join(root, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const lock = acquireSessionLease(join(meshRoot, "names"));
+	const wait = vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+		lock.release();
+		return "ok";
+	});
+	try {
+		const hosted = await openHostedSession({
+			descriptor: { activeSessionId: "named", sessionPath: join(root, "named.jsonl"), name: "named", cwd: root },
+			agentDir: root,
+			modelRuntime,
+			create: { depth: 0 },
+			selection: { model: faux.getModel() },
+			mesh: { root: meshRoot, register: vi.fn(), close: vi.fn(), delete: vi.fn(), send: vi.fn() },
+		});
+		cleanups.push(() => hosted.close("restart"));
+		expect(wait).toHaveBeenCalledWith(expect.any(Int32Array), 0, 0, 10);
+		expect(hosted.session.sessionName).toBe("named");
+	} finally {
+		lock.release();
+		wait.mockRestore();
+	}
 });

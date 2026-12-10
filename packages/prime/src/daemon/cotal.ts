@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
 	CotalEndpoint,
@@ -16,7 +16,13 @@ import {
 	type SpaceAuth,
 	writeSecretFileCreateOnly,
 } from "@cotal-ai/core";
-import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
+import {
+	acquireSessionLease,
+	canonicalSessionPath,
+	SessionAlreadyActiveError,
+	type SessionLease,
+	waitForSessionLease,
+} from "./lease.ts";
 import {
 	AGENT_MESSAGE_CUSTOM_TYPE,
 	type AgentMessageDelivery,
@@ -236,7 +242,23 @@ function directoryEntries(root: string): DirectoryEntry[] {
 		});
 }
 
-function sessionInfo(file: string, sessionId: string): HostedName & { name?: string } {
+type SessionInfo = HostedName & { name?: string };
+const transcriptInfo = new Map<
+	string,
+	{ size: number; modified: number; changed: number; inode: number; data: SessionInfo }
+>();
+
+function sessionInfo(file: string, sessionId: string): SessionInfo {
+	const stat = statSync(file);
+	const cached = transcriptInfo.get(file);
+	if (
+		cached?.data.sessionId === sessionId &&
+		cached.size === stat.size &&
+		cached.modified === stat.mtimeMs &&
+		cached.changed === stat.ctimeMs &&
+		cached.inode === stat.ino
+	)
+		return cached.data;
 	const lines = readFileSync(file, "utf8").trimEnd().split("\n");
 	const header = object(JSON.parse(lines[0]!));
 	if (header?.type !== "session" || header.id !== sessionId)
@@ -253,13 +275,23 @@ function sessionInfo(file: string, sessionId: string): HostedName & { name?: str
 			if (index !== lines.length - 2) throw error;
 		}
 	}
-	return { sessionId, depth, parent, name };
+	const data = { sessionId, depth, parent, name };
+	// A supervisor can visit a shared directory over its lifetime; bound retained metadata.
+	if (!cached && transcriptInfo.size >= 512) transcriptInfo.delete(transcriptInfo.keys().next().value!);
+	transcriptInfo.set(file, { size: stat.size, modified: stat.mtimeMs, changed: stat.ctimeMs, inode: stat.ino, data });
+	return data;
 }
 
 /** Serialize checking and publishing a name across daemons, including hosted storage writes. */
-export function withMeshName<T>(root: string, claimant: HostedName, name: string, write: () => T): T {
+export function withMeshName<T>(
+	root: string,
+	claimant: HostedName,
+	name: string,
+	write: () => T,
+	acquire = waitForSessionLease,
+): T {
 	mkSecretDir(root);
-	const lock = acquireSessionLease(join(root, "names"));
+	const lock = acquire(join(root, "names"));
 	try {
 		for (const entry of directoryEntries(root)) {
 			if (entry.sessionId === claimant.sessionId || entry.idOnly) continue;
@@ -268,11 +300,10 @@ export function withMeshName<T>(root: string, claimant: HostedName, name: string
 				const record = readEnrollment(root, entry.sessionId);
 				if (!record || !existsSync(record.sessionFile)) continue;
 				holder = sessionInfo(record.sessionFile, entry.sessionId);
-				holder.name ??= holder.sessionId;
 			} catch {
 				holder = { sessionId: entry.sessionId, name: entry.name, depth: 0 };
 			}
-			if (holder.name?.toLowerCase() !== name.toLowerCase()) continue;
+			if ((holder.name ?? holder.sessionId).toLowerCase() !== name.toLowerCase()) continue;
 			if (holder.depth === 0 || claimant.depth === 0 || holder.parent === claimant.parent)
 				throw new DaemonError(
 					"session_name_in_use",
@@ -350,7 +381,9 @@ export class CotalMesh {
 		row.startup ??= this.start(row).catch((error: unknown) => {
 			const reason =
 				error instanceof SessionAlreadyActiveError &&
-				error.sessionPath === canonicalSessionPath(recordPath(this.chosen.meshRoot, row.session.endpoint.sessionId))
+				(error.sessionPath ===
+					canonicalSessionPath(recordPath(this.chosen.meshRoot, row.session.endpoint.sessionId)) ||
+					error.sessionPath === canonicalSessionPath(join(this.chosen.meshRoot, "names")))
 					? CLAIMED
 					: meshError(error);
 			if (row.failure !== reason) console.error(`Mesh session ${row.session.endpoint.sessionId}: ${reason}`);
@@ -441,7 +474,7 @@ export class CotalMesh {
 						}),
 					);
 				try {
-					withMeshName(meshRoot, current, name, () => publish(false));
+					withMeshName(meshRoot, current, name, () => publish(false), acquireSessionLease);
 				} catch (error) {
 					if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
 						throw error;
@@ -622,7 +655,12 @@ export class CotalMesh {
 			try {
 				payload = parseDelivery(message);
 			} catch (error) {
-				console.warn(`Rejected mesh delivery: ${meshError(error)}`);
+				const from = object(object(message)?.from)?.id;
+				const logId = (value: unknown) =>
+					typeof value === "string" ? JSON.stringify(value.slice(0, 100)) : "<unknown>";
+				console.warn(
+					`Rejected mesh delivery ${logId(id)} from ${logId(from)} to ${logId(row.session.endpoint.sessionId)}: ${meshError(error)}`,
+				);
 				delivery.ack();
 				return;
 			}
