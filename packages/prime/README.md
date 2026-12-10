@@ -30,6 +30,16 @@ A daemon session can use `rlm.spawn`, `rlm.list_subagents`, `rlm.collect`, `rlm.
 
 If a child ledger is quarantined, fix the `.rejected` file (or its suffixed copy) and rename it back to `<transcript>.rlm-children.json`. To start with an empty roster, write `{"version":1,"children":[]}` to that path instead. An empty roster leaves the old child directories on disk but removes their link to the parent.
 
+### Agent message transport
+
+The daemon defaults to Cotal. Install `cotal` on `PATH` and configure an existing local mesh under `mesh/` in the agent folder. Set `"agentMessageTransport": "native"` in the agent folder's `settings.json` to use same-daemon family delivery without opening a broker connection. Native mode refuses name-only and cross-daemon sends.
+
+The supervisor decides once at startup. If the Cotal CLI or mesh configuration is missing, `daemon start` and `daemon status` report why native mode is active until restart. If the mesh is configured but refuses the connection, `daemon status` reports the error and sends fail without trying native delivery. A `stored` receipt means the broker stored the message, not that the recipient read it. Do not automatically resend if storage is uncertain. If a session’s first enrollment fails for a reason other than mesh claim contention, repair the mesh and restart the session or daemon to enroll again.
+
+The no-off-machine guarantee holds only when the local broker is standalone, which is how `cotal up` starts it. A clustered broker can announce peers that the client may dial on reconnect.
+
+The daemon downloads nothing. `prime-agent mesh install` is planned for a later stage.
+
 ## Python tool
 
 The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/installation/) to set up its Python runtime. Run:
@@ -53,16 +63,6 @@ Use `await rlm.mcp.list_tools("server")` or `await rlm.mcp.call_tool("server", "
 For stdio, use absolute paths for `command` and `cwd` if they depend on the session directory. The Python helper does not expand `~` in the command, arguments or working directory. Relative `cwd` resolves against the kernel's current working directory, which a cell can change.
 
 ## Python kernel limits
-
-### Agent message transport
-
-The daemon defaults to Cotal. Install `cotal` on `PATH` and configure an existing local mesh under `mesh/` in the agent folder. Set `"agentMessageTransport": "native"` in the agent folder's `settings.json` to use same-daemon family delivery without opening a broker connection. Native mode refuses name-only and cross-daemon sends.
-
-The supervisor decides once at startup. If the Cotal CLI or mesh configuration is missing, `daemon start` and `daemon status` report why native mode is active until restart. If the mesh is configured but refuses the connection, `daemon status` reports the error and sends fail without trying native delivery. A `stored` receipt means the broker stored the message, not that the recipient read it. Do not automatically resend if storage is uncertain. If a session’s first enrollment fails for a reason other than mesh claim contention, repair the mesh and restart the session or daemon to enroll again.
-
-The no-off-machine guarantee holds only when the local broker is standalone, which is how `cotal up` starts it. A clustered broker can announce peers that the client may dial on reconnect.
-
-The daemon downloads nothing. `prime-agent mesh install` is planned for a later stage.
 
 Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.
 

@@ -118,14 +118,18 @@ function invertRelationship(relationship: AgentFamilyRelationship): AgentFamilyR
 	return relationship === "parent" ? "child" : relationship === "child" ? "parent" : "sibling";
 }
 
+function agentMessageContent(delivery: AgentMessageDelivery): string {
+	const sender =
+		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
+	return `[agent-message from ${delivery.fromRelationship ?? "mesh"}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`;
+}
+
 export async function deliverAgentMessage(
 	runtime: FamilyRuntime,
 	target: AgentSessionMessageEndpoint,
 	delivery: AgentMessageDelivery,
 ): Promise<AgentMessageReceipt> {
-	const sender =
-		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
-	const content = `[agent-message from ${delivery.fromRelationship ?? "mesh"}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`;
+	const content = agentMessageContent(delivery);
 	const deliveryMode = "steer";
 	const deliveryStatus = await runtime.inputController.admitAgentMessage({
 		customType: AGENT_MESSAGE_CUSTOM_TYPE,
@@ -168,12 +172,10 @@ export async function deliverCotalMessage(
 			)
 	)
 		return;
-	const sender =
-		(delivery.from.sessionName ?? delivery.from.sessionId).replace(/[\s,:[\]]+/g, " ").trim() || "unknown";
 	await runtime.inputController.admitCotal(
 		{
 			customType: AGENT_MESSAGE_CUSTOM_TYPE,
-			content: `[agent-message from ${delivery.fromRelationship ?? "mesh"}:${sender}]\nMessage id: ${delivery.id}\n\n${delivery.message}`,
+			content: agentMessageContent(delivery),
 			display: true,
 			details: { ...delivery, target, cotalId, deliveryMode: mode },
 		},

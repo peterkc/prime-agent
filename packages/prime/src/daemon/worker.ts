@@ -110,7 +110,7 @@ interface FamilyParent {
 }
 interface WorkerMesh {
 	readonly root?: string;
-	readonly register: (session: MeshSession, row: () => LocalFamilyRow) => Promise<void>;
+	readonly register: (session: MeshSession, row: () => LocalFamilyRow, ready: Promise<void>) => Promise<void>;
 	readonly close: (sessionId: string) => Promise<void>;
 	readonly delete: (sessionId: string, path: string) => Promise<void>;
 	readonly send: (
@@ -172,6 +172,9 @@ export async function openHostedSession({
 	let heartbeats: SessionHeartbeats | undefined;
 	let opened = false;
 	let meshSessionId: string | undefined;
+	// Broker deliveries wait until held inputs and pause state are restored.
+	const meshReady = Promise.withResolvers<void>();
+	void meshReady.promise.catch(() => {});
 	let closing: Promise<void> | undefined;
 	function close(reason: "restart" | "delete") {
 		closing ??= dispose(reason);
@@ -379,14 +382,17 @@ export async function openHostedSession({
 			await mesh.register(
 				{ endpoint: current().endpoint, path: lease.sessionPath, creating: create !== undefined },
 				current,
+				meshReady.promise,
 			);
 		}
 		scheduled.start();
 		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
 		if (!create) rlm.recover(recovered);
+		meshReady.resolve();
 		return { session, inputController, close, recovered, current, familyHandlers, heartbeats: scheduled };
 	} catch (error) {
+		meshReady.reject(error);
 		try {
 			await close("restart");
 		} catch (cleanup) {
@@ -434,10 +440,10 @@ export async function serveWorker(channel: WorkerChannel) {
 			return (await requestFamily({ type: "family_send", target, delivery })) as AgentMessageReceipt;
 		},
 	};
-	const meshRecipients = new Map<string, () => LocalFamilyRow>();
+	const meshRecipients = new Map<string, { current: () => LocalFamilyRow; ready: Promise<void> }>();
 	const mesh: WorkerMesh = {
-		async register(session, current) {
-			meshRecipients.set(session.endpoint.sessionId, current);
+		async register(session, current, ready) {
+			meshRecipients.set(session.endpoint.sessionId, { current, ready });
 			await requestFamily({ type: "mesh_register", session });
 		},
 		async close(sessionId) {
@@ -464,7 +470,9 @@ export async function serveWorker(channel: WorkerChannel) {
 		channel,
 		async (command) => {
 			if (command.type === "mesh_deliver") {
-				const recipient = meshRecipients.get(command.sessionId)?.();
+				const entry = meshRecipients.get(command.sessionId);
+				await entry?.ready;
+				const recipient = entry?.current();
 				if (!recipient?.runtime) throw new Error("Mesh recipient is not currently hosted");
 				await deliverCotalMessage(
 					recipient.runtime,

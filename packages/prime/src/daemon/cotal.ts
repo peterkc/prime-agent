@@ -321,9 +321,14 @@ export function withMeshName<T>(
 }
 
 function endpointName(row: DirectoryEntry, root: string): string | undefined {
-	const record = readEnrollment(root, row.sessionId);
-	if (row.idOnly || !record || !existsSync(record.sessionFile)) return undefined;
-	return sessionInfo(record.sessionFile, row.sessionId).name ?? row.sessionId;
+	try {
+		const record = readEnrollment(root, row.sessionId);
+		if (row.idOnly || !record || !existsSync(record.sessionFile)) return undefined;
+		return sessionInfo(record.sessionFile, row.sessionId).name ?? row.sessionId;
+	} catch {
+		// One unreadable peer must not break name lookups between healthy peers.
+		return undefined;
+	}
 }
 
 function meshError(error: unknown) {
@@ -668,12 +673,20 @@ export class CotalMesh {
 			const destination = row.session.endpoint;
 			const { meshRoot } = this.chosen;
 			const sender = directoryEntries(meshRoot).find((entry) => entry.principal === message.from.id);
-			const fromInfo = sender && readEnrollment(meshRoot, sender.sessionId);
 			const targetInfo = sessionInfo(row.session.path, destination.sessionId);
-			const sourceInfo =
-				fromInfo && existsSync(fromInfo.sessionFile)
-					? sessionInfo(fromInfo.sessionFile, fromInfo.sessionId)
-					: undefined;
+			// Sender details only label the message; unreadable sender files must not block delivery.
+			let fromInfo: Enrollment | undefined;
+			let sourceInfo: SessionInfo | undefined;
+			try {
+				fromInfo = sender && readEnrollment(meshRoot, sender.sessionId);
+				sourceInfo =
+					fromInfo && existsSync(fromInfo.sessionFile)
+						? sessionInfo(fromInfo.sessionFile, fromInfo.sessionId)
+						: undefined;
+			} catch {
+				fromInfo = undefined;
+				sourceInfo = undefined;
+			}
 			const relation =
 				fromInfo?.sessionFile === targetInfo.parent
 					? fromInfo
@@ -681,7 +694,10 @@ export class CotalMesh {
 						: undefined
 					: sourceInfo?.parent === canonicalSessionPath(row.session.path)
 						? "child"
-						: sourceInfo
+						: sourceInfo &&
+								sourceInfo.sessionId !== targetInfo.sessionId &&
+								sourceInfo.parent === targetInfo.parent &&
+								(sourceInfo.parent !== undefined || sender?.homeSocket === this.socket)
 							? "sibling"
 							: undefined;
 			const from: AgentSessionMessageEndpoint = {

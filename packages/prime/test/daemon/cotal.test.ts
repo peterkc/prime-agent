@@ -1,7 +1,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, fork, spawn } from "node:child_process";
-import { once } from "node:events";
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import fs, {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer as createModelServer } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { type AddressInfo, createServer } from "node:net";
@@ -35,10 +44,10 @@ import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } fro
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { deliverCotalMessage, familyMessageHostHandlers } from "../../src/daemon/messages.ts";
-import { request, type WorkerInbound } from "../../src/daemon/protocol.ts";
+import { request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
 import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { openHostedSession } from "../../src/daemon/worker.ts";
+import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 
 let root: string;
@@ -782,10 +791,20 @@ describe("authenticated standalone broker", () => {
 		const deliver = Promise.withResolvers<void>();
 		await mesh.register(session("receiver"), owner, async () => deliver.resolve());
 		const lock = acquireSessionLease(join(meshRoot, "names"));
+		const schedule = globalThis.setTimeout;
+		let waits = 0;
+		// Exercise all 100 attempts without spending the test budget on real timer delays.
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((run, ms, ...args) => {
+			if (ms !== 10) return schedule(run, ms, ...args);
+			waits++;
+			return setImmediate(run, ...args) as unknown as NodeJS.Timeout;
+		});
 		try {
 			await mesh.register(session("sender"), owner, receiveNothing);
+			expect(waits).toBe(99);
 			expect(existsSync(join(meshRoot, "directory", "sender.json"))).toBe(false);
 		} finally {
+			timer.mockRestore();
 			lock.release();
 		}
 		await expect(mesh.send("sender", owner, "receiver", "message", {})).resolves.toMatchObject({
@@ -823,6 +842,187 @@ describe("authenticated standalone broker", () => {
 		await expect(mesh.send("created", owner, "holder", "must not store", {})).rejects.toMatchObject({
 			code: "mesh_not_stored",
 		});
+	});
+
+	it("restores a stopped root before admitting a broker message queued while it was down", async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		const model = await configureLocalModel();
+		const mesh = createMesh("reopening-worker");
+		const owner = {};
+		const target = session("reopen");
+		await mesh.register(session("sender"), owner, receiveNothing);
+		await mesh.register(target, owner, receiveNothing);
+		await mesh.remove("reopen", owner);
+		const heldPath = `${target.path}.held-inputs.json`;
+		writeFileSync(
+			heldPath,
+			JSON.stringify([
+				{ kind: "local", paused: true, id: "held", input: { type: "user", text: "parked", behavior: "prompt" } },
+			]),
+		);
+		const receipt = await mesh.send("sender", owner, "reopen", "must stay queued", {});
+		const offered = Promise.withResolvers<void>();
+		const admitted = Promise.withResolvers<void>();
+		const order: string[] = [];
+		const recover = DaemonInput.prototype.recover;
+		vi.spyOn(DaemonInput.prototype, "recover").mockImplementation(function (this: DaemonInput, lease) {
+			const result = recover.call(this, lease);
+			order.push("recovered");
+			return result;
+		});
+		const admit = DaemonInput.prototype.admitCotal;
+		vi.spyOn(DaemonInput.prototype, "admitCotal").mockImplementation(function (this: DaemonInput, message, behavior) {
+			const result = admit.call(this, message, behavior);
+			order.push("admitted");
+			admitted.resolve();
+			return result;
+		});
+		const channel = new EventEmitter();
+		const port = Object.assign(channel, {
+			connected: true,
+			send(frame: WorkerOutbound, flushed: (error?: Error | null) => void) {
+				flushed();
+				if (frame.type === "mesh_register") {
+					void (async () => {
+						await mesh.register(frame.session, owner, async (delivery, cotalId, mode) => {
+							channel.emit("message", {
+								id: "delivery",
+								command: { type: "mesh_deliver", sessionId: "reopen", delivery, cotalId, mode },
+							});
+							offered.resolve();
+							await checkedReply(channel, "delivery");
+						});
+						await offered.promise;
+						channel.emit("message", {
+							type: "family_result",
+							reply: { success: true, id: frame.id, data: undefined },
+						});
+					})();
+				} else if (frame.type === "mesh_close") {
+					void mesh.remove(frame.sessionId, owner).then(() =>
+						channel.emit("message", {
+							type: "family_result",
+							reply: { success: true, id: frame.id, data: undefined },
+						}),
+					);
+				} else channel.emit("reply", frame);
+				return true;
+			},
+		});
+		const running = serveWorker(port);
+		try {
+			const open = checkedReply(channel, "open");
+			channel.emit("message", {
+				id: "open",
+				command: {
+					type: "open",
+					create: false,
+					mesh: { root: meshRoot },
+					descriptor: { activeSessionId: "reopen", sessionPath: target.path, cwd: root },
+				},
+			});
+			await open;
+			await admitted.promise;
+			expect(order).toEqual(["recovered", "admitted"]);
+			expect(entriesFor(target.path, receipt.cotalId)).toEqual([]);
+			const closed = checkedReply(channel, "close");
+			channel.emit("message", { id: "close", command: { type: "close" } });
+			await closed;
+			expect(JSON.parse(readFileSync(heldPath, "utf8"))).toEqual([
+				expect.objectContaining({ id: "held", paused: true }),
+			]);
+			expect(model.requests).toEqual([]);
+		} finally {
+			port.connected = false;
+			channel.emit("disconnect");
+			await running;
+		}
+	});
+
+	it("skips a peer with unreadable enrollment during an unrelated name lookup", async () => {
+		const mesh = createMesh("unreadable-directory");
+		const owner = {};
+		await mesh.register(session("sender"), owner, receiveNothing);
+		await mesh.register(session("broken"), owner, receiveNothing);
+		await mesh.register(session("target", "correct name"), owner, async () => {});
+		chmodSync(join(meshRoot, "enrollments", "broken.json"), 0o644);
+		await expect(mesh.send("sender", owner, "correct name", "healthy", {})).resolves.toMatchObject({
+			deliveryStatus: "stored",
+		});
+	});
+
+	it("acknowledges a delivered DM when sender enrollment cannot enrich its label", async () => {
+		const mesh = createMesh("unreadable-sender");
+		const owner = {};
+		const source = session("sender");
+		const arrived = Promise.withResolvers<void>();
+		const ack = Promise.withResolvers<void>();
+		const on = CotalEndpoint.prototype.on;
+		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
+			if (name !== "message") return on.call(this, name, listener);
+			return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
+				chmodSync(join(meshRoot, "enrollments", "sender.json"), 0o644);
+				listener(
+					msg,
+					{
+						...delivery,
+						ack() {
+							delivery.ack();
+							ack.resolve();
+						},
+					},
+					meta,
+				);
+				arrived.resolve();
+			});
+		});
+		const handoff = vi.fn(async () => {});
+		await mesh.register(source, owner, receiveNothing);
+		await mesh.register(session("target"), owner, handoff);
+		await mesh.send("sender", owner, "target", "message", {});
+		await arrived.promise;
+		expect(handoff).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ fromRelationship: undefined }),
+			expect.any(String),
+			"steer",
+		);
+		await ack.promise;
+	});
+
+	it("labels only distinct same-parent or same-daemon roots as siblings", async () => {
+		const local = createMesh("local");
+		const remote = createMesh("remote");
+		const owner = {};
+		const observed = new Map<string, string | undefined>();
+		const done = Promise.withResolvers<void>();
+		const receive = async (entry: { message: string; fromRelationship?: string }) => {
+			observed.set(entry.message, entry.fromRelationship);
+			if (observed.size === 5) done.resolve();
+		};
+		for (const [mesh, ctx] of [
+			[local, session("target")],
+			[local, session("sibling")],
+			[remote, session("remote")],
+			[local, session("child-a", "child-a", join(root, "parent-a.jsonl"))],
+			[local, session("child-b", "child-b", join(root, "parent-a.jsonl"))],
+			[local, session("cousin", "cousin", join(root, "parent-b.jsonl"))],
+		] as const)
+			await mesh.register(ctx, owner, receive);
+		await local.send("sibling", owner, "target", "same daemon", {});
+		await remote.send("remote", owner, "target", "different daemon", {});
+		await local.send("target", owner, "target", "itself", {});
+		await local.send("child-a", owner, "child-b", "same parent", {});
+		await local.send("cousin", owner, "child-b", "different parent", {});
+		await done.promise;
+		expect(observed).toEqual(
+			new Map([
+				["same daemon", "sibling"],
+				["different daemon", undefined],
+				["itself", undefined],
+				["same parent", "sibling"],
+				["different parent", undefined],
+			]),
+		);
 	});
 
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
@@ -972,11 +1172,13 @@ it("refuses a broker persistence confirmation if controlled stop interrupts it",
 async function configureLocalModel(hold?: string, cell?: string) {
 	const held = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
+	const requests: string[] = [];
 	const server = createModelServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
 		const last = JSON.parse(body).messages.at(-1)?.content;
 		const prompt = typeof last === "string" ? last : last?.[0]?.text;
+		requests.push(prompt);
 		if (hold !== undefined && prompt === hold) {
 			held.resolve();
 			await release.promise;
@@ -1040,7 +1242,7 @@ async function configureLocalModel(hold?: string, cell?: string) {
 			cacheWarming: "off",
 		}),
 	);
-	return { held: held.promise, release: release.resolve };
+	return { held: held.promise, release: release.resolve, requests };
 }
 
 function workerScript(mode: "before" | "after" | "stop") {
@@ -1281,3 +1483,15 @@ it("waits out a held names lease when creating a named hosted session", async ()
 		wait.mockRestore();
 	}
 });
+
+function checkedReply(channel: EventEmitter, id: string): Promise<void> {
+	return new Promise((resolve, reject) => {
+		function reply(frame: WorkerOutbound) {
+			if (frame.id !== id || frame.type !== undefined) return;
+			channel.off("reply", reply);
+			if (frame.success) resolve();
+			else reject(new Error(frame.error));
+		}
+		channel.on("reply", reply);
+	});
+}
