@@ -652,7 +652,7 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(workers.size).toBe(0);
 	});
 
-	it("rolls back promptly when the child closes its startup gate before commit", async () => {
+	it("rolls back promptly when the child closes its startup gate before commit (pi-gji4x)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-closed-gate-test-"));
 		const descriptorDir = join(root, "descriptors");
 		mkdirSync(descriptorDir, { recursive: true });
@@ -686,25 +686,22 @@ describe("daemon worker supervisor monitoring", () => {
 			launchWorker(command: { type: "create"; config: { cwd: string; agentDir: string } }): Promise<unknown>;
 		};
 
-		const timeoutError = new Error("startup gate rejection timed out");
-		const result = await Promise.race([
-			supervisor
-				.launchWorker({ type: "create", config: { cwd: root, agentDir: root } })
-				.then(() => ({ value: "resolved" as const, error: undefined }))
-				.catch((error: unknown) => ({ value: "rejected" as const, error })),
-			new Promise<{ value: "timed-out"; error: Error }>((resolveTimeout) =>
-				setTimeout(() => resolveTimeout({ value: "timed-out", error: timeoutError }), 1000),
-			),
-		]);
-
-		expect(result.value).toBe("rejected");
-		expect(result.error).not.toBe(timeoutError);
-		expect(result.error).toBeInstanceOf(Error);
+		// Wait on child close and rollback without advancing any timeout or retry timer.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			await expect(
+				supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }),
+			).rejects.toMatchObject({
+				code: expect.stringMatching(/^ERR_STREAM_(?:WRITE_AFTER_END|DESTROYED)$/),
+			});
+		} finally {
+			vi.useRealTimers();
+		}
 		expect(connectWorker).not.toHaveBeenCalled();
 		expect(workers.size).toBe(0);
 		expect(readdirSync(descriptorDir).filter((name) => name.endsWith(".json"))).toEqual([]);
 		const child = workerLaunchTestState.spawned.at(-1)?.child;
-		expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
+		expect(child?.exitCode).toBe(0);
 	});
 
 	it("fails the create with the spawn error when the worker process cannot be spawned", async () => {
