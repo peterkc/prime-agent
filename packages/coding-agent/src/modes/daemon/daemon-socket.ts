@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, type Stats, statSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 import { normalizeSocketPath } from "../../utils/daemon-socket-path.js";
 
@@ -285,7 +285,7 @@ function daemonSocketPathLimit(): number {
 
 function defaultDaemonSocketLocation(): { dir: string; sharedParent: boolean } {
 	const suffix = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-	const tempRoot = tmpdir();
+	const tempRoot = process.platform === "win32" ? tmpdir() : resolve(tmpdir());
 	const dir = join(tempRoot, `prime-agent-${suffix}`);
 	if (process.platform === "win32" || Buffer.byteLength(join(dir, WORKER_SOCKET_NAME)) <= daemonSocketPathLimit()) {
 		return { dir, sharedParent: process.platform !== "win32" && dirname(dir) === "/tmp" };
@@ -307,9 +307,13 @@ export function isDefaultDaemonSocketPath(socketPath: string): boolean {
 }
 
 export function defaultDaemonSocketDir(): string {
+	return defaultDaemonSocketLocation().dir;
+}
+
+export function ensureSharedDefaultDaemonSocketDir(socketPath: string): void {
+	if (process.platform === "win32") return;
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
-	if (sharedParent) ensureSharedDaemonSocketDir(dir);
-	return dir;
+	if (sharedParent && dirname(normalizeSocketPath(socketPath)) === dir) ensureSharedDaemonSocketDir(dir);
 }
 
 function ensureSharedDaemonSocketDir(dir: string): void {
@@ -349,7 +353,8 @@ function assertDaemonSocketDir(dir: string, stat: Stats, sharedParent: boolean):
 	if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
 		throw new Error(`Daemon socket directory is not owned by the current user: ${dir}`);
 	}
-	if (sharedParent && (stat.mode & 0o7777) !== DAEMON_SOCKET_DIR_MODE) {
+	// Linux mkdir can inherit setgid from the parent without widening access.
+	if (sharedParent && (stat.mode & 0o5777) !== DAEMON_SOCKET_DIR_MODE) {
 		throw new Error(`Daemon socket directory must have 0700 permissions: ${dir}`);
 	}
 }

@@ -31,7 +31,11 @@ import {
 	meetsDaemonCommandCompatibility,
 } from "../modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../modes/daemon/daemon-session-list.js";
-import { defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 import { deleteDaemonSavedSession, listDaemonSavedSessions } from "../modes/daemon/saved-session-catalog.js";
 import { spawnHidden } from "../utils/child-process.js";
 import { isLocalPath } from "../utils/paths.js";
@@ -890,6 +894,7 @@ export async function runStart(
 	parsed: ParsedDaemonClientCommand,
 	options: { readonly quiet?: boolean } = {},
 ): Promise<void> {
+	ensureSharedDefaultDaemonSocketDir(parsed.socketPath);
 	if (await canConnectToDaemon(parsed.socketPath, 250)) {
 		if (!options.quiet) console.log(`Daemon already running on ${parsed.socketPath}`);
 		return;

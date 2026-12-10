@@ -16,6 +16,7 @@ import {
 	type DaemonServerCapability,
 	isDaemonResponse,
 } from "./daemon-protocol.js";
+import { ensureSharedDefaultDaemonSocketDir } from "./daemon-socket.js";
 import {
 	type DaemonPeerCommand,
 	type DaemonPeerCommandBody,
@@ -82,6 +83,7 @@ export class DaemonWorkerClient {
 		if (this.socket) {
 			throw new Error("Daemon worker client is already connected");
 		}
+		ensureSharedDefaultDaemonSocketDir(this.socketPath);
 		const socket = createConnection(this.socketPath);
 		this.socket = socket;
 		this.channel = new PrivateFramedChannel(socket, isDaemonWorkerFrameHeader);

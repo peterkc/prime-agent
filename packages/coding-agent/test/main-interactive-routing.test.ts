@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider, setLogSink } from "@earendil-works/pi-ai";
@@ -157,8 +157,7 @@ describe.skipIf(process.platform === "win32")("#175 daemon socket resolution dur
 					kind === "explicit client" ? explicitSocket : join(fallbackDir, "daemon.sock"),
 				);
 			}
-			if (kind === "default client") expect(lstatSync(fallbackDir).mode & 0o7777).toBe(0o700);
-			else expect(existsSync(fallbackDir)).toBe(false);
+			expect(existsSync(fallbackDir)).toBe(false);
 		} finally {
 			stopThemeWatcher();
 			restoreStdout();

@@ -1,7 +1,8 @@
 import * as cp from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
@@ -182,6 +183,8 @@ const spawnMock = vi.hoisted(() => {
 		},
 	};
 });
+
+vi.mock("node:os", { spy: true });
 
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
 
@@ -946,6 +949,36 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		expect(process.exitCode).toBe(1);
 		expect(consoleErrorMessages.join(" ")).toContain("Unknown sessions option: --bogus");
 	});
+
+	// test-policy: allow conditional-or-disabled-test -- Unix fallback permissions are not used by Windows named pipes.
+	it.skipIf(process.platform === "win32")(
+		"#175 refuses an explicit shared socket before attempting a daemon start",
+		async () => {
+			const root = mkdtempSync("/tmp/pa175-start-");
+			const longRoot = join(root, "é".repeat(60));
+			const fallback = join(
+				"/tmp",
+				`prime-agent-${process.getuid?.()}-${createHash("sha256").update(longRoot).digest("hex").slice(0, 12)}`,
+			);
+			try {
+				vi.spyOn(os, "tmpdir").mockReturnValue(longRoot);
+				mkdirSync(fallback, { mode: 0o755 });
+				fs.chmodSync(fallback, 0o755);
+				spawnMock.calls.length = 0;
+				await handleDaemonCommand(["daemon", "--socket", join(fallback, "explicit.sock"), "start"]);
+				expect(process.exitCode).toBe(1);
+				expect(consoleErrorMessages.join(" ")).toContain("0700 permissions");
+				expect(daemonClientMock.instances).toHaveLength(0);
+				expect(spawnMock.calls).toHaveLength(0);
+				expect(fs.lstatSync(fallback).mode & 0o777).toBe(0o755);
+			} finally {
+				vi.mocked(os.tmpdir).mockReset();
+				vi.restoreAllMocks();
+				rmSync(fallback, { recursive: true, force: true });
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("reports the startup timeout at 30 seconds when the daemon never listens", async () => {
 		const socket = join(tmpdir(), `pa-start-${randomUUID()}.sock`);

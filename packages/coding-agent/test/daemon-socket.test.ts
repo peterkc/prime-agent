@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { describe, expect, it, vi } from "vitest";
 import { repositoryRootForSocket } from "../src/cli/repository-daemon.js";
+import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import {
 	acquireDaemonSocketPathLease,
 	cleanupDaemonSocketPath,
@@ -20,6 +21,7 @@ import {
 	prepareDaemonSocketPath,
 } from "../src/modes/daemon/daemon-socket.js";
 import { currentDaemonStateRoot } from "../src/modes/daemon/daemon-state-root.js";
+import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
 
 vi.mock("node:fs", { spy: true });
 
@@ -327,6 +329,8 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			const socketPath = join(fallbackDir, "daemon.sock");
 			expect(existsSync(fallbackDir)).toBe(false);
 			expect(defaultDaemonSocketPath()).toBe(socketPath);
+			expect(existsSync(fallbackDir)).toBe(false);
+			await prepareDaemonSocketPath(socketPath);
 			const initial = lstatSync(fallbackDir);
 			expect(initial.uid).toBe(process.getuid?.());
 			expect(initial.mode & 0o7777).toBe(0o700);
@@ -356,7 +360,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			const readStat = vi.spyOn(fs, "lstatSync").mockReturnValueOnce(parent).mockReturnValueOnce(undefined);
 			const createDirectory = vi.spyOn(fs, "mkdirSync").mockClear();
 			try {
-				expect(defaultDaemonSocketPath()).toBe(join(fallbackDir, "daemon.sock"));
+				await prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"));
 				expect(createDirectory).toHaveBeenCalledExactlyOnceWith(fallbackDir, { mode: 0o700 });
 				expect(lstatSync(fallbackDir).ino).toBe(before.ino);
 			} finally {
@@ -365,6 +369,87 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			}
 		}),
 	);
+
+	it(
+		"#175 budgets a relative temp root using its absolute path",
+		withTempRoot(async (root) => {
+			const previousCwd = process.cwd();
+			process.chdir(root);
+			const resolved = process.cwd();
+			const fallback = join(
+				"/tmp",
+				`prime-agent-${process.getuid?.()}-${createHash("sha256").update(resolved).digest("hex").slice(0, 12)}`,
+			);
+			try {
+				vi.stubEnv("TMPDIR", ".");
+				expect(defaultDaemonSocketDir()).toBe(fallback);
+				expect(existsSync(fallback)).toBe(false);
+			} finally {
+				process.chdir(previousCwd);
+				rmSync(fallback, { recursive: true, force: true });
+			}
+		}),
+	);
+
+	it(
+		"#175 accepts a fresh private directory with inherited setgid",
+		withTempRoot(async (root, fallbackDir) => {
+			// Model the mode Linux returns after mkdir under a setgid parent.
+			const parent = lstatSync("/tmp");
+			const inherited = Object.assign(lstatSync(root), { mode: 0o042700 });
+			vi.spyOn(fs, "lstatSync")
+				.mockReturnValueOnce(parent)
+				.mockReturnValueOnce(undefined)
+				.mockReturnValueOnce(inherited);
+			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).resolves.toBeUndefined();
+			expect(existsSync(fallbackDir)).toBe(true);
+		}),
+	);
+
+	it.each([
+		["loose", DaemonClient],
+		["foreign-owned", DaemonClient],
+		["loose", DaemonWorkerClient],
+		["foreign-owned", DaemonWorkerClient],
+	] as const)("#175 rejects a %s explicit shared socket before connecting (%s)", async (kind, Client) => {
+		const uid = kind === "foreign-owned" ? 123456789 : process.getuid?.();
+		await withTempRoot(async (_root, fallbackDir) => {
+			mkdirSync(fallbackDir, { mode: 0o700 });
+			if (kind === "loose") chmodSync(fallbackDir, 0o755);
+			else vi.spyOn(process, "getuid").mockReturnValue(123456789);
+			const client = new Client(join(fallbackDir, "explicit.sock"));
+			try {
+				await expect(client.connect()).rejects.toThrow(kind === "loose" ? /0700 permissions/ : /not owned/);
+				expect(client.isConnected).toBe(false);
+			} finally {
+				client.close();
+			}
+		}, uid)();
+	});
+
+	it("#175 connects to an unrelated explicit socket without preparing the shared fallback", async () => {
+		const root = mkdtempSync("/tmp/pa175-client-");
+		const tempRoot = join(root, "é".repeat(60));
+		const fallback = join(
+			"/tmp",
+			`prime-agent-${process.getuid?.()}-${createHash("sha256").update(tempRoot).digest("hex").slice(0, 12)}`,
+		);
+		const socketPath = join(root, "custom.sock");
+		const client = new DaemonClient(socketPath);
+		const server = createServer((connection) => connection.end());
+		try {
+			vi.stubEnv("TMPDIR", tempRoot);
+			await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+			await expect(client.connect()).resolves.toBeUndefined();
+			expect(existsSync(fallback)).toBe(false);
+		} finally {
+			client.close();
+			if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+			vi.unstubAllEnvs();
+			rmSync(fallback, { recursive: true, force: true });
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 
 	it.each([501, 12345])("preserves the exact legacy path at the worker limit (uid %s)", (uid) => {
 		vi.spyOn(process, "getuid").mockReturnValue(uid);
@@ -414,7 +499,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		withTempRoot(async (_root, fallbackDir) => {
 			mkdirSync(fallbackDir, { mode: 0o700 });
 			chmodSync(fallbackDir, 0o755);
-			expect(() => defaultDaemonSocketPath()).toThrow(/permissions/i);
+			expect(defaultDaemonSocketPath()).toBe(join(fallbackDir, "daemon.sock"));
 			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).rejects.toThrow(/permissions/i);
 			expect(lstatSync(fallbackDir).mode & 0o777).toBe(0o755);
 		}),
@@ -425,16 +510,16 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		withTempRoot(async (_root, fallbackDir) => {
 			mkdirSync(fallbackDir, { mode: 0o700 });
 			vi.spyOn(process, "getuid").mockReturnValue(123456789);
-			expect(() => defaultDaemonSocketPath()).toThrow(/not owned/i);
+			expect(defaultDaemonSocketPath()).toBe(join(fallbackDir, "daemon.sock"));
 			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).rejects.toThrow(/not owned/i);
 		}, 123456789),
 	);
 
-	it.each(["file", "symlink"])("refuses a non-directory fallback during default resolution (%s)", async (kind) => {
+	it.each(["file", "symlink"])("refuses a non-directory fallback during bind preparation (%s)", async (kind) => {
 		await withTempRoot(async (root, fallbackDir) => {
 			if (kind === "file") fs.writeFileSync(fallbackDir, "not a directory");
 			else fs.symlinkSync(root, fallbackDir);
-			expect(() => defaultDaemonSocketPath()).toThrow(/not a directory/i);
+			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).rejects.toThrow(/not a directory/i);
 		})();
 	});
 
@@ -457,7 +542,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		}
 	});
 
-	it("preserves the legacy default under a current-user-owned /tmp", () => {
+	it("preserves the legacy default under a current-user-owned /tmp", async () => {
 		const fixture = mkdtempSync("/tmp/pa175-");
 		try {
 			const uid = 12345;
@@ -467,6 +552,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			vi.spyOn(fs, "statSync").mockReturnValue(directory);
 			vi.spyOn(fs, "lstatSync").mockReturnValue(directory);
 			expect(defaultDaemonSocketPath()).toBe(`/tmp/prime-agent-${uid}/daemon.sock`);
+			await expect(prepareDaemonSocketPath(defaultDaemonSocketPath())).resolves.toBeUndefined();
 		} finally {
 			vi.mocked(fs.statSync).mockReset();
 			vi.mocked(fs.lstatSync).mockReset();
@@ -476,7 +562,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		}
 	});
 
-	it("validates directory permissions for the legacy default under /tmp", () => {
+	it("validates directory permissions for the legacy default under /tmp", async () => {
 		const fixture = mkdtempSync("/tmp/pa175-");
 		try {
 			vi.stubEnv("TMPDIR", "/tmp");
@@ -486,7 +572,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			readStat.mockImplementation((path) =>
 				path === "/tmp" ? parent : Object.assign(directory, { mode: 0o040755 }),
 			);
-			expect(() => defaultDaemonSocketPath()).toThrow(/permissions/i);
+			await expect(prepareDaemonSocketPath(defaultDaemonSocketPath())).rejects.toThrow(/permissions/i);
 		} finally {
 			vi.mocked(fs.statSync).mockReset();
 			vi.mocked(fs.lstatSync).mockReset();
@@ -533,12 +619,12 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		["directory owner", "statSync", { uid: 1 }],
 		["missing sticky bit", "statSync", { mode: 0o040777 }],
 		["not a directory", "statSync", { isDirectory: () => false }],
-	] as const)("refuses an unsafe fallback parent (%s)", (_name, readStat, overrides) => {
+	] as const)("refuses an unsafe fallback parent (%s)", async (_name, readStat, overrides) => {
 		const original = readStat === "lstatSync" ? fs.lstatSync("/tmp") : fs.statSync("/tmp");
 		try {
 			vi.stubEnv("TMPDIR", join(tmpdir(), "é".repeat(60)));
 			vi.spyOn(fs, readStat).mockReturnValueOnce(Object.assign(original, overrides));
-			expect(() => defaultDaemonSocketDir()).toThrow(/unsafe.*fallback/i);
+			await expect(prepareDaemonSocketPath(defaultDaemonSocketPath())).rejects.toThrow(/unsafe.*fallback/i);
 		} finally {
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();

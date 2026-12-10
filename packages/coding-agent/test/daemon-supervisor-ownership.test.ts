@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +102,42 @@ describe("daemon supervisor ownership registry", () => {
 			await ownership.release();
 		}
 	});
+
+	// test-policy: allow conditional-or-disabled-test -- Unix fallback directories are not used by Windows named pipes.
+	it.skipIf(process.platform === "win32").each(["missing", "loose"])(
+		"#175 retains and discovers a healthy claim with a %s unrelated fallback directory",
+		async (kind) => {
+			const paths = createPaths();
+			const home = join(paths.root, "home");
+			const longRoot = join(paths.root, "é".repeat(60));
+			const fallback = join(
+				"/tmp",
+				`prime-agent-${process.getuid?.()}-${createHash("sha256").update(longRoot).digest("hex").slice(0, 12)}`,
+			);
+			const registryDir = join(home, ".prime", "supervisor-owners");
+			vi.stubEnv("HOME", home);
+			vi.stubEnv("TMPDIR", longRoot);
+			vi.stubEnv(registryDirEnv, undefined);
+			try {
+				if (kind === "loose") mkdirSync(fallback, { mode: 0o755 });
+				const owner = await acquire({ ...paths, registryDir });
+				try {
+					const { generation, pid, processStartId, socketPath } = owner.record;
+					const claim = { generation, pid, processStartId, socketPath };
+					const fingerprint = await assertDaemonSupervisorOwnerCurrent(claim);
+					await expect(assertDaemonSupervisorOwnerCurrent(claim, fingerprint)).resolves.toBe(fingerprint);
+					expect(listDaemonSupervisorSocketPathsForAgentDir(paths.agentDir)).toEqual([socketPath]);
+					expect(existsSync(fallback)).toBe(kind === "loose");
+					if (kind === "loose") expect(readdirSync(fallback)).toEqual([]);
+				} finally {
+					await owner.release();
+				}
+			} finally {
+				vi.unstubAllEnvs();
+				rmSync(fallback, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("finds a live pre-move owner through the legacy registry when persisting a fence", async () => {
 		const paths = createPaths();

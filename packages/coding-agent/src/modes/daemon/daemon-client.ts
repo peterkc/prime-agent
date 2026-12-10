@@ -21,6 +21,7 @@ import {
 	isDaemonResponse,
 	meetsDaemonCommandCompatibility,
 } from "./daemon-protocol.js";
+import { ensureSharedDefaultDaemonSocketDir } from "./daemon-socket.js";
 import type { DaemonWorkerCommand, DaemonWorkerCommandBody } from "./daemon-worker-protocol.js";
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
@@ -216,6 +217,7 @@ export class DaemonClient {
 		}
 		this.helloMessage = undefined;
 		this.daemonClosingReason = undefined;
+		ensureSharedDefaultDaemonSocketDir(this.socketPath);
 		const socket = createConnection(this.socketPath);
 		this.socket = socket;
 		this.detachReader = attachJsonlLineReader(socket, (line) => this.handleLine(line));

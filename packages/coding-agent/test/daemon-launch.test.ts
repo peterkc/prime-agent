@@ -248,26 +248,12 @@ describe("shouldStartDaemonEarly", () => {
 				});
 			}
 			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
-			let finish = () => {};
-			const settled = new Promise<void>((resolve) => {
-				finish = resolve;
+			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+				throw new Error("unexpected spawn");
 			});
-			vi.spyOn(DaemonClient.prototype, "waitForHello").mockResolvedValue({
-				type: "daemon_hello",
-				socketPath: join(root, "d.sock"),
-				clientId: "test-client",
-				serverCapabilities: [],
-				protocol: { name: "prime-agent.daemon", version: DAEMON_PROTOCOL_VERSION },
-				schemaId: DAEMON_SCHEMA_ID,
-				appVersion: VERSION,
-			});
-			vi.spyOn(DaemonClient.prototype, "close").mockImplementation(finish);
-			try {
-				expect(() => maybeStartDaemonEarly([])).toThrow(error);
-				expect(connects).not.toHaveBeenCalled();
-			} finally {
-				if (connects.mock.calls.length > 0) await settled;
-			}
+			await expect(ensureInteractiveDaemonRunning(defaultDaemonSocketPath())).rejects.toThrow(error);
+			expect(connects).not.toHaveBeenCalled();
+			expect(spawn).not.toHaveBeenCalled();
 		} finally {
 			vi.mocked(fs.lstatSync).mockReset();
 			vi.mocked(fs.mkdirSync).mockReset();
@@ -370,13 +356,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 		await Promise.all(cleanups.splice(0).map((fn) => fn()));
 	});
 
-	it.each([
-		["client auto-start", true],
-		["shared default", false],
-		["repository", false],
-		["external restart successor", false],
-		["#175 explicit with unsafe fallback parent", true],
-	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", async (kind, marksIdle) => {
+	async function checkIdleExit(kind: string, marksIdle: boolean) {
 		const directory = mkdtempSync(join(tmpdir(), "pa-launch-idle-"));
 		try {
 			vi.stubEnv(DAEMON_EXIT_WHEN_IDLE_ENV, "1");
@@ -408,7 +388,19 @@ describe("ensureInteractiveDaemonRunning", () => {
 			vi.unstubAllEnvs();
 			rmSync(directory, { recursive: true, force: true });
 		}
-	});
+	}
+
+	it.each([
+		["client auto-start", true],
+		["shared default", false],
+		["repository", false],
+		["external restart successor", false],
+	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", checkIdleExit);
+
+	// test-policy: allow conditional-or-disabled-test -- Unix /tmp ownership does not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32")("#175 explicit custom socket ignores an unsafe fallback parent", () =>
+		checkIdleExit("#175 explicit with unsafe fallback parent", true),
+	);
 
 	it("pi-5bkna: marks a custom socket on stale-client replacement", async () => {
 		const daemon = await startFakeDaemon({ appVersion: VERSION, schemaId: "stale-schema" });

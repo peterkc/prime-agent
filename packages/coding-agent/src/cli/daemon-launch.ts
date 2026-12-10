@@ -15,6 +15,7 @@ import { getDaemonRuntimeIdentity } from "../modes/daemon/daemon-runtime-identit
 import { isSessionSummaryBusy, type SessionSummary } from "../modes/daemon/daemon-session-list.js";
 import {
 	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
 	isDefaultDaemonSocketPath,
 	normalizeSocketPath,
 } from "../modes/daemon/daemon-socket.js";
@@ -362,6 +363,7 @@ interface DaemonLaunchOptions {
 }
 
 async function ensureDaemonRunning(socketPath: string, options: DaemonLaunchOptions): Promise<void> {
+	ensureSharedDefaultDaemonSocketDir(socketPath);
 	const probeStartedAt = Date.now();
 	let probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "unresponsive") {
