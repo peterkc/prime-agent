@@ -6,6 +6,7 @@ import { ensureInteractiveDaemonRunning } from "../src/cli/daemon-launch.js";
 import type * as DaemonUpdateRestartModule from "../src/cli/daemon-update-restart.js";
 import {
 	acquireDaemonUpdateRestartCoordinator,
+	buildDaemonUpdateRestartReport,
 	type DaemonUpdateRestartStatus,
 	DaemonUpdateRestartStatusWriter,
 	launchDaemonUpdateRestartCoordinator,
@@ -390,11 +391,15 @@ vi.mock("../src/modes/daemon/daemon-client.js", async (importOriginal) => ({
 		}
 
 		async request(request: MockDaemonRequest): Promise<MockDaemonResponse> {
-			this.observedHello ??= mockState.hello;
+			if (!this.observedHello) await this.waitForHello();
 			mockState.calls.push(`daemon-request:${request.type}`);
 			mockState.requestPayloads.push(request);
 			if (request.type === mockState.uncertainStep)
-				return { success: false, error: "worker response lost", errorInfo: { code: "command_result_uncertain" } };
+				return {
+					success: false,
+					error: "worker response lost",
+					...(mockState.appVersionOverride ? {} : { errorInfo: { code: "command_result_uncertain" } }),
+				};
 			if (request.type === mockState.unsentStep) throw new DaemonCommandNotSentError("not dispatched");
 			if (mockState.disconnectRequestTypes.includes(request.type)) {
 				this.connected = false;
@@ -1431,6 +1436,101 @@ describe("self-update daemon restart", () => {
 			} else {
 				expect(status.successor?.supervisorOwnerToken).toBe("replacement-owner-token");
 			}
+		},
+	);
+
+	it.each(["successor", "predecessor"] as const)(
+		"#178 older %s never replays a lost worker response",
+		async (target) => {
+			mockState.prepareManifest = createAcceptedRecoveryManifest();
+			if (target === "successor") {
+				mockState.createFailures = 1;
+				await performUpdateAndRunCoordinator();
+				mockState.listResponse = { success: true, data: { sessions: [] } };
+			} else {
+				useFixedOwnerHello();
+				mockState.helloOverrides.set(1, "owner-token");
+				mockState.shutdownResult = false;
+			}
+			mockState.appVersionOverride = "0.9.7";
+			mockState.uncertainStep = "restore_actions";
+			const options = { agentDir, statusPath: join(agentDir, "retry.json"), socketPath: mockState.socketPath };
+			const failure = await runDaemonUpdateRestartCoordinator(options);
+			const checkpoint = readFileSync(mockState.preparedManifestPath, "utf8");
+			expect(JSON.parse(checkpoint).recovery.entries[0].inFlight).toBe("restore_actions");
+			expect(failure.recoveryDisposition).toBe("unknown");
+			mockState.appVersionOverride = mockState.uncertainStep = undefined;
+			mockState.shutdownResult = true;
+			if (target === "predecessor") mockState.helloOverrides.set(mockState.helloCount, "owner-token");
+			mockState.newSuccessorAt = mockState.helloCount + 1;
+			mockState.prepareManifest = { ...mockState.prepareManifest, sessions: [] };
+			mockState.requestPayloads = [];
+			const status = await runDaemonUpdateRestartCoordinator(options);
+			expect(status.phase).toBe("complete");
+			expectArchive(checkpoint, status);
+			expect(status.warnings?.join("\n")).toContain("unknown outcome");
+			expect(mockState.requestPayloads.map((request) => request.type)).toEqual(["prepare_update_restart"]);
+		},
+	);
+
+	it.each(["no earlier archive", "earlier archive"] as const)(
+		"#178 successor validation failure reports the new retained manifest: %s",
+		async (prior) => {
+			if (prior === "earlier archive") writeFileSync(mockState.preparedManifestPath, "{");
+			mockState.prepareManifest = createAcceptedRecoveryManifest();
+			mockState.successorSocketPath = join(tempDir, "wrong-daemon.sock");
+			await performUpdateAndRunCoordinator();
+			const status = mockState.lastCoordinatorStatus!;
+			expect(status).toMatchObject({
+				phase: "failed",
+				recoveryDisposition: "retryable",
+				counts: { total: 1, restored: 0, resumed: 0, failed: 1 },
+				failures: [
+					{ sessionFile: mockState.prepareManifest.sessions[0]!.sessionFile, message: "Recovery not attempted" },
+				],
+			});
+			expect(JSON.parse(readFileSync(mockState.preparedManifestPath, "utf8"))).toEqual(mockState.prepareManifest);
+			const warnings = buildDaemonUpdateRestartReport(status).warnings.join("\n");
+			expect(warnings).toContain(`Recovery manifest retained at ${mockState.preparedManifestPath}`);
+			expect(warnings).toContain("prime-agent restart --force");
+			expect(warnings).not.toContain("Inspect the archived recovery manifest");
+		},
+	);
+
+	it("#178 archived unreadable scoped manifest does not hide a retained legacy manifest", async () => {
+		writeFileSync(mockState.preparedManifestPath, "{");
+		const legacy = getLegacyDaemonUpdateRestartManifestPath(agentDir);
+		const checkpoint = JSON.stringify(createAcceptedRecoveryManifest());
+		writeFileSync(legacy, checkpoint);
+		mockState.listResponse = { success: false, error: "list failed" };
+		await performUpdateAndRunCoordinator();
+		const status = mockState.lastCoordinatorStatus!;
+		expect(status).toMatchObject({
+			phase: "failed",
+			recoveryDisposition: "retryable",
+			counts: { total: 1, failed: 1 },
+		});
+		expect(status.warnings).toContain(`Recovery manifest retained at ${legacy}`);
+		expect(readFileSync(legacy, "utf8")).toBe(checkpoint);
+		expectArchive("{", status);
+	});
+
+	it.each(["unreadable manifest", "prepared conflict"] as const)(
+		"#178 fresh prepare failure does not use stale archive guidance: %s",
+		async (prior) => {
+			const checkpoint = prior === "unreadable manifest" ? "{" : JSON.stringify(createAcceptedRecoveryManifest());
+			writeFileSync(mockState.preparedManifestPath, checkpoint);
+			mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "live-active" }] } };
+			mockState.prepareError = "prepare failed";
+			await performUpdateAndRunCoordinator();
+			const status = mockState.lastCoordinatorStatus!;
+			expect(status.phase).toBe("failed");
+			expect(status.message).toContain("prepare failed");
+			expect(status.recoveryDisposition).toBeUndefined();
+			expectArchive(checkpoint, status);
+			expect(buildDaemonUpdateRestartReport(status).warnings.join("\n")).not.toContain(
+				"Inspect the archived recovery manifest",
+			);
 		},
 	);
 

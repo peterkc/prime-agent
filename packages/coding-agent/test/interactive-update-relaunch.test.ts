@@ -147,6 +147,7 @@ describe("interactive self-update relaunch", () => {
 		[false, "complete"],
 		[true, "complete"],
 		[false, "failed current"],
+		[false, "unknown current"],
 		[false, "failed other"],
 	] as const;
 	it.skipIf(process.platform === "win32").each(relaunchCases)(
@@ -169,10 +170,10 @@ describe("interactive self-update relaunch", () => {
 					phase: recovery === "complete" ? "complete" : "failed",
 					...(recovery !== "complete"
 						? {
-								recoveryDisposition: "retryable",
+								recoveryDisposition: recovery === "unknown current" ? "unknown" : "retryable",
 								failures: [
 									{
-										sessionFile: recovery === "failed current" ? "/tmp/session.jsonl" : "/tmp/other.jsonl",
+										sessionFile: recovery === "failed other" ? "/tmp/other.jsonl" : "/tmp/session.jsonl",
 										message: "create failed",
 									},
 								],
@@ -225,17 +226,22 @@ describe("interactive self-update relaunch", () => {
 				}
 			).handleUpdateCommand;
 
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
 			try {
 				await handleUpdateCommand.call(receiver, "");
+				if (recovery === "failed current" || recovery === "unknown current") {
+					expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+				} else expect(exit).not.toHaveBeenCalled();
 			} finally {
 				updateMocks.binary = false;
+				exit.mockRestore();
 				updateProcess.execve = originalExecve;
 				if (originalNodeVersion) {
 					Object.defineProperty(process.versions, "node", originalNodeVersion);
 				}
 			}
 
-			if (recovery === "failed current") {
+			if (recovery === "failed current" || recovery === "unknown current") {
 				expect(execve).not.toHaveBeenCalled();
 				expect(updateMocks.spawnSync).toHaveBeenCalledTimes(1);
 				return;
