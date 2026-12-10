@@ -552,6 +552,59 @@ describe("AuthStorage", () => {
 		}
 	});
 
+	test.each([
+		{ name: "another account", access: "account-b", refresh: "account-b-refresh" },
+		{ name: "the same tokens with another route", access: "rotated-a", refresh: "rotated-a-refresh" },
+	])(
+		"#177 binds a settled OAuth refresh to the credential it refreshed, not to $name stored meanwhile",
+		async ({ access, refresh }) => {
+			const providerId = "bound-refresh-oauth";
+			const expired = {
+				type: "oauth" as const,
+				access: "a",
+				refresh: "a-refresh",
+				expires: 0,
+				enterpriseUrl: "a.invalid",
+			};
+			const rotated = {
+				...expired,
+				access: "rotated-a",
+				refresh: "rotated-a-refresh",
+				expires: Date.now() + 60_000,
+			};
+			const replacement = { ...rotated, access, refresh, enterpriseUrl: "b.invalid" };
+			registerOAuthProvider({
+				id: providerId,
+				name: "Bound Refresh OAuth",
+				login: async () => rotated,
+				refreshToken: async () => rotated,
+				getApiKey: (credential) => credential.access,
+			});
+			try {
+				writeAuthJson({ [providerId]: expired });
+				authStorage = AuthStorage.create(authJsonPath);
+				// Store credential B after the refresh of A releases the lock but before the lookup returns.
+				const realLock = lockfile.lock.bind(lockfile);
+				vi.spyOn(lockfile, "lock").mockImplementationOnce(async (file, options) => {
+					const release = await realLock(file, options);
+					return async () => {
+						await release();
+						authStorage.set(providerId, replacement);
+					};
+				});
+				const result = await authStorage.getApiKeyWithSourceToken(providerId);
+				expect(result.apiKey).toBe("rotated-a");
+				expect(authStorage.get(providerId)).toEqual(replacement);
+				expect(AuthStorage.create(authJsonPath).get(providerId)).toEqual(replacement);
+				expect(result.sourceToken).toBeDefined();
+				expect(result.sourceToken).not.toEqual(authStorage.getCurrentAuthSourceToken(providerId));
+				expect(authStorage.getSelectedStoredOAuthCredential(providerId, result.sourceToken)).toBeUndefined();
+			} finally {
+				unregisterOAuthProvider(providerId);
+			}
+		},
+	);
+
 	describe("oauth lock compromise handling", () => {
 		test.each([false, true])("drains a held OAuth refresh, including failure=%s (pi #11692)", async (fails) => {
 			const providerId = "drain-oauth";
