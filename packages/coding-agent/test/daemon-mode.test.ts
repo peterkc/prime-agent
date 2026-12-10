@@ -8797,6 +8797,84 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
+	it.each(["custom", "assistant"] as const)(
+		"#172 persists an accepted input after deferred dispatch (%s publication)",
+		async (role) => {
+			const { live, h, receive } = await liveFixture();
+			const { session, sessionManager: manager } = live;
+			const entered = createDeferred();
+			const release = createDeferred();
+			const terminal = createDeferred();
+			const error = new Error("Deferred dispatch failed");
+			const originalEnd = session.extensionRunner.emitMessageEnd.bind(session.extensionRunner);
+			const blocked = vi.spyOn(session.extensionRunner, "emitMessageEnd").mockImplementation(async (event) => {
+				if (event.message.role === role) {
+					entered.resolve();
+					await release.promise;
+					if (role === "assistant") throw new Error("Assistant publication failed");
+				}
+				return originalEnd(event);
+			});
+			const originalPrompt = session.agent.prompt.bind(session.agent);
+			const prompt = vi.spyOn(session.agent, "prompt").mockImplementationOnce(async (messages) => {
+				await originalPrompt(messages);
+				session.abortForUpdateRestart();
+				throw error;
+			});
+			const write = h.socket.write;
+			const terminalFrames = () =>
+				h
+					.frames()
+					.filter((frame) => frame.type === "agent_message_persisted" || frame.type === "agent_message_dropped");
+			h.socket.write = (data) => {
+				const result = write(data);
+				if (terminalFrames().length > 0) terminal.resolve();
+				return result;
+			};
+			const ownEntries = (sessionManager: SessionManager) =>
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "custom_message" && entry.customType === "agent_message");
+			h.written.length = 0;
+			live.setResponses([fauxAssistantMessage("done")]);
+			const completion = session.waitForAgentMessagePromptCompletion("agentmsg_deferred");
+			const receiving = receive({
+				id: "delivery",
+				message: "hello",
+				cotal: { id: "deferred", deliveryCount: 1, attemptToken: "first" },
+			});
+			try {
+				await receiving;
+				expect(h.frames()).toMatchObject([{ command: "worker_deliver_message", success: true }]);
+				await entered.promise;
+				await expect(completion).rejects.toBe(error);
+				await session.waitForSessionInputIdle();
+				expect(session.unfinishedActionCount).toBe(0);
+				const entries = ownEntries(manager);
+				expect(entries).toHaveLength(role === "custom" ? 0 : 1);
+				expect(entries.map((entry) => manager.isEntryPersisted(entry.id))).toEqual(
+					role === "custom" ? [] : [false],
+				);
+				expect(terminalFrames()).toEqual([]);
+				release.resolve();
+				await terminal.promise;
+				await session.waitForIdle();
+				expect(terminalFrames()).toEqual([
+					{ type: "agent_message_persisted", cotalId: "deferred", attemptToken: "first" },
+				]);
+				expect(ownEntries(SessionManager.open(session.sessionFile!))).toEqual(ownEntries(manager));
+				expect(ownEntries(manager)).toMatchObject([{ details: { id: "agentmsg_deferred", message: "hello" } }]);
+			} finally {
+				release.resolve();
+				await receiving;
+				await session.waitForSessionInputCheckpoint();
+				prompt.mockRestore();
+				blocked.mockRestore();
+				live.cleanup();
+			}
+		},
+	);
+
 	it.each(["abort", "dispose", "append-event-error"])(
 		"tracks the own entry when ending a native delivery after message_start (%s)",
 		async (outcome) => {

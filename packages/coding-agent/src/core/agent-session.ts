@@ -4804,6 +4804,11 @@ export class AgentSession {
 		};
 	}
 
+	/** Wait for the agent events already queued for publication, without waiting for action settlement. */
+	waitForAgentEventPublication(): Promise<void> {
+		return this._agentEventQueue;
+	}
+
 	rejectAgentMessagePrompt(agentMessageId: string, error: Error): void {
 		this._rejectAgentMessage(agentMessageId, error);
 	}
@@ -7917,6 +7922,7 @@ export class AgentSession {
 					const transcript = this.agent.state.messages;
 					const delivered = new Set(transcript);
 					const undelivered: QueuedSessionAction[] = [];
+					const durable: QueuedSessionAction[] = [];
 					for (const action of actions) {
 						if (action.payload.kind !== "turn" || action.lifecycle.state === "cancelled") continue;
 						for (const record of action.payload.records) record.durable ||= delivered.has(record.message);
@@ -7925,9 +7931,19 @@ export class AgentSession {
 							if (record.role === "next_turn") return record.durable;
 							return true;
 						});
-						if (!primaryDeliveryRecord(action).durable) undelivered.push(action);
+						if (primaryDeliveryRecord(action).durable) durable.push(action);
+						else undelivered.push(action);
 					}
 					if (this._isDeferredSessionInputError(error, epoch)) {
+						const terminalError = this._asError(error);
+						for (const action of durable) {
+							transitionSessionAction(action, { state: "failed", error: terminalError });
+							const ticket = this._actionStore.ticketFor(action);
+							ticket.settleDelivered({ status: "delivered" });
+							this._settleAgentMessage(action.agentMessageId, "delivery");
+							ticket.settleCompleted(terminalError);
+							this._settleAgentMessage(action.agentMessageId, "completion", terminalError);
+						}
 						for (const action of undelivered) {
 							if (action.lifecycle.state === "committing") {
 								this._actionStore.rollback(action, {
