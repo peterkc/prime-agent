@@ -1,0 +1,1 @@
+- Fixed security advisories in the MCP SDK dependency ([#171](https://github.com/peterkc/prime-agent/issues/171)).

@@ -1,0 +1,1 @@
+- Fixed security advisories in MCP, HTTP, shell quoting, and glob expansion dependencies ([#171](https://github.com/peterkc/prime-agent/issues/171)).
