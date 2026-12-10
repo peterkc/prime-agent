@@ -395,6 +395,13 @@ export class CotalMesh {
 		};
 	}
 
+	async hasEndpoint(sessionId: string, owner: object): Promise<boolean> {
+		const row = this.sessions.get(sessionId);
+		if (!row || row.owner !== owner) return false;
+		await row.startup;
+		return row.endpoint !== undefined && !row.failure && !row.abort.signal.aborted;
+	}
+
 	async register(session: MeshSession, owner: object, handoff: Resident["handoff"]): Promise<void> {
 		const id = session.endpoint.sessionId;
 		if (this.sessions.has(id)) throw new Error("Mesh session already registered");

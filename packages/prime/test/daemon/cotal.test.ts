@@ -45,7 +45,7 @@ import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } fro
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { deliverCotalMessage, familyMessageHostHandlers } from "../../src/daemon/messages.ts";
-import { request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
+import { type Reply, request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
 import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -502,6 +502,7 @@ describe("authenticated standalone broker", () => {
 			expect(statSync(path).mode & 0o777).toBe(0o600);
 			const reopened = (await request({ type: "create", cwd: root, sessionPath })) as typeof rootSession;
 			await reoffered.promise;
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
 			await request({ type: "wait_for_idle", activeSessionId: reopened.activeSessionId });
 			expect(model.requests).toEqual([]);
 			expect(entriesFor(sessionPath, receipt.cotalId)).toEqual([]);
@@ -646,33 +647,90 @@ process.disconnect();`,
 
 	describe("Cotal wake after the startup writer lease wait expires", () => {
 		let target: { activeSessionId: string; sessionPath: string; workerPid: number };
-		let closed: typeof target;
 		let received: ReturnType<typeof Promise.withResolvers<string>>;
 		let mesh: CotalMesh;
 		let owner: object;
 		let stored: Awaited<ReturnType<CotalMesh["send"]>>;
+		let closed: typeof target;
 		let closedStored: typeof stored;
-		beforeEach(async () => {
+		let parked: ReturnType<typeof Promise.withResolvers<void>>;
+		let registered: ReturnType<typeof Promise.withResolvers<void>>;
+		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let enrollment: string;
+		const inbox = (id = target.activeSessionId) => {
+			const path = join(meshRoot, "enrollments", `${id}.json`);
+			const { identity, lifecycleUid } = JSON.parse(readFileSync(path, "utf8"));
+			return brokerInbox(server, auth, identity.id, lifecycleUid);
+		};
+		const sendFromTarget = () =>
+			request({ type: "prompt", activeSessionId: target.activeSessionId, message: "send while refused" });
+		beforeEach(async ({ task }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
-			await configureLocalModel();
+			await configureLocalModel(
+				undefined,
+				'await agent_message.send("from the recovered root", receiver_name="sender")',
+			);
 			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
 			const original = await forkSupervisor(plainSupervisor);
 			target = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
-			closed = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
-			await request({ type: "kill", activeSessionId: closed.activeSessionId });
+			enrollment = join(meshRoot, "enrollments", `${target.activeSessionId}.json`);
+			if (task.name.includes("sends from a woken root")) {
+				closed = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
+				await request({ type: "kill", activeSessionId: closed.activeSessionId });
+			}
 			await setBrokerAckWait(server, auth, target.activeSessionId);
 			mesh = createMesh("waiting-sender");
 			owner = {};
-			await mesh.register(session("sender"), owner, receiveNothing);
+			await mesh.register(session("sender"), owner, async () => {});
 			received = Promise.withResolvers<string>();
-			const startupOpen = Promise.withResolvers<unknown>();
+			failedRecover = Promise.withResolvers<Reply>();
+			outbound = Promise.withResolvers<Reply>();
+			parked = Promise.withResolvers<void>();
+			registered = Promise.withResolvers<void>();
+			const startupOpen = Promise.withResolvers<Reply>();
+			const failRecoverOnce = join(root, "fail-recover-once");
+			const workerScript = join(root, "recovery-worker.mjs");
+			if (task.name.includes("failed worker recovery")) writeFileSync(failRecoverOnce, "");
+			writeFileSync(
+				workerScript,
+				`import { existsSync, unlinkSync } from "node:fs";
+import { DaemonInput } from ${JSON.stringify(new URL("../../dist/daemon/input.js", import.meta.url).href)};
+import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+const recover = DaemonInput.prototype.recover;
+DaemonInput.prototype.recover = function (...args) {
+  const flag = ${JSON.stringify(failRecoverOnce)};
+  if (existsSync(flag)) {
+    unlinkSync(flag);
+    throw new Error("injected worker recovery failure");
+  }
+  return recover.apply(this, args);
+};
+await serveWorker(process);
+process.exit(0);`,
+			);
 			const replacement = join(root, "replacement.mjs");
 			writeFileSync(
 				replacement,
 				`import { fork } from "node:child_process";
 import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { CotalMesh } from ${JSON.stringify(new URL("../../dist/daemon/cotal.js", import.meta.url).href)};
 import { supervise } from ${JSON.stringify(plainSupervisor.href)};
+let refuse = ${task.name.includes("failed parked enrollment")};
+const start = CotalEndpoint.prototype.start;
+CotalEndpoint.prototype.start = function (...args) {
+  if (refuse && this.card.name === "target") {
+    refuse = false;
+    throw new Error("injected parked enrollment failure");
+  }
+  return start.apply(this, args);
+};
+const register = CotalMesh.prototype.register;
+CotalMesh.prototype.register = async function (session, owner, handoff) {
+  await register.call(this, session, owner, handoff);
+  process.send({ owner: typeof owner.send === "function" ? "worker" : "root" });
+};
 const on = CotalEndpoint.prototype.on;
 CotalEndpoint.prototype.on = function (event, receive) {
   if (event !== "message") return on.call(this, event, receive);
@@ -685,16 +743,22 @@ CotalEndpoint.prototype.on = function (event, receive) {
   }, meta));
 };
 await supervise(() => {
-  const worker = fork(new URL(${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)}), [],
+  const worker = fork(${JSON.stringify(workerScript)}, [],
     { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
   const send = worker.send.bind(worker);
   let openId;
+  let sendId;
   worker.send = (frame, ...args) => {
     if (frame.command?.type === "open") openId = frame.id;
+    if (frame.type === "family_result" && frame.reply.id === sendId) process.send({ sendReply: frame.reply });
     return send(frame, ...args);
   };
   worker.on("message", (reply) => {
-    if (reply.id === openId) process.send({ openReply: reply });
+    if (reply.type === "mesh_send") sendId = reply.id;
+    if (reply.id !== openId) return;
+    if (reply.error === "injected worker recovery failure") {
+      worker.once("exit", () => setImmediate(() => process.send({ openReply: reply })));
+    } else process.send({ openReply: reply });
   });
   return worker;
 });
@@ -704,17 +768,26 @@ process.disconnect();`,
 			try {
 				original.child.kill("SIGKILL");
 				expect(await original.exited).toEqual([null, "SIGKILL"]);
-				await forkSupervisor(replacement, (frame: { acked?: string; openReply?: unknown }) => {
+				await forkSupervisor(replacement, (frame) => {
 					if (frame.acked) received.resolve(frame.acked);
-					if (frame.openReply) startupOpen.resolve(frame.openReply);
+					if (frame.owner === "root") parked.resolve();
+					if (frame.owner === "worker") registered.resolve();
+					if (frame.openReply) {
+						startupOpen.resolve(frame.openReply);
+						if (!frame.openReply.success && frame.openReply.error === "injected worker recovery failure")
+							failedRecover.resolve(frame.openReply);
+					}
+					if (frame.sendReply) outbound.resolve(frame.sendReply);
 				});
 				expect(await startupOpen.promise).toMatchObject({ success: false, code: "session_already_active" });
 				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
 					pid: target.workerPid,
 				});
-				stored = await mesh.send("sender", owner, "target", "wake the hosted root", {});
-				closedStored = await mesh.send("sender", owner, "closed", "remain closed", {});
-				expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual([]);
+				if (task.name.includes("sends from a woken root")) {
+					stored = await mesh.send("sender", owner, "target", "wake the hosted root", {});
+					closedStored = await mesh.send("sender", owner, "closed", "remain closed", {});
+					expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual([]);
+				}
 			} finally {
 				process.kill(target.workerPid, "SIGCONT");
 				await original.closed;
@@ -722,27 +795,59 @@ process.disconnect();`,
 			bodyAt = performance.now();
 		});
 
-		it("wakes only the hosted root on broker delivery without an explicit open", async () => {
+		it("sends from a woken root without an explicit open", async () => {
 			expect(await received.promise).toBe(stored.cotalId);
 			expect(entriesFor(target.sessionPath, stored.cotalId)).toHaveLength(1);
-			const roster = await request({ type: "list" });
-			expect(roster).toEqual({
-				pid: expect.any(Number),
-				sessions: [expect.objectContaining({ activeSessionId: target.activeSessionId, state: "running" })],
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({
+				success: true,
+				data: { deliveryStatus: "stored", cotalId: expect.any(String) },
 			});
 			expect(entriesFor(closed.sessionPath, closedStored.cotalId)).toEqual([]);
-			const inbox = (id: string) => {
-				const { identity, lifecycleUid } = JSON.parse(
-					readFileSync(join(meshRoot, "enrollments", `${id}.json`), "utf8"),
-				);
-				return brokerInbox(server, auth, identity.id, lifecycleUid);
-			};
 			expect(await inbox(closed.activeSessionId)).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
 			await request({ type: "kill", activeSessionId: target.activeSessionId });
 			const next = await mesh.send("sender", owner, "target", "remain closed after wake", {});
-			expect(await inbox(target.activeSessionId)).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
 			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
+		});
+
+		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
+			await parked.promise;
+			const receipt = await mesh.send("sender", owner, "target", "deliver after failed open", {});
+			await failedRecover.promise;
+			const activeSessionId = target.activeSessionId;
+			await request({ type: "wait_for_idle", activeSessionId });
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
+			expect(await received.promise).toBe(receipt.cotalId);
+			expect(entriesFor(target.sessionPath, receipt.cotalId)).toHaveLength(1);
+		});
+
+		it("replaces a failed parked enrollment when a client opens the root", async () => {
+			await parked.promise;
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
+		});
+
+		it("kills a parked root before any offer and leaves its inbox pending", async () => {
+			await parked.promise;
+			expect(existsSync(`${enrollment}.lock`)).toBe(true);
+			await request({ type: "kill", activeSessionId: target.activeSessionId });
+			expect(existsSync(`${enrollment}.lock`)).toBe(false);
+			const result = await mesh.send("sender", owner, "target", "remain closed", {});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			expect(entriesFor(target.sessionPath, result.cotalId)).toEqual([]);
+		});
+
+		it("restarts a parked root before any offer with a worker-owned endpoint", async () => {
+			await parked.promise;
+			await request({ type: "restart", activeSessionId: target.activeSessionId });
+			await registered.promise;
+			const result = await mesh.send("sender", owner, "target", "after restart", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
 		});
 	});
 
@@ -1634,10 +1739,14 @@ async function startSupervisorFixture(
 	return stop;
 }
 
-async function forkSupervisor(
-	script: string | URL,
-	observe?: (message: { acked?: string; openReply?: unknown }) => void,
-) {
+interface SupervisorFixtureFrame {
+	readonly acked?: string;
+	readonly openReply?: Reply;
+	readonly sendReply?: Reply;
+	readonly owner?: "root" | "worker";
+}
+
+async function forkSupervisor(script: string | URL, observe?: (message: SupervisorFixtureFrame) => void) {
 	const child = fork(script, [], { stdio: ["ignore", "ignore", "pipe", "ipc"], execArgv: [] });
 	if (observe) child.on("message", observe);
 	child.stderr?.on("data", (chunk) => process.stderr.write(chunk));

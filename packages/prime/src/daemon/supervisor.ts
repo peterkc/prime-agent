@@ -199,13 +199,13 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
-	async function openFamilyTarget(target: Root, assertAvailable: () => void): Promise<RootWorker> {
+	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
 			await Promise.race(familyWakes);
 		assertAvailable();
-		if (target.worker || target.opening) return open(target, false);
-		const opening = open(target, false);
+		if (target.worker || target.opening) return open(target, false, recovering);
+		const opening = open(target, false, recovering);
 		// The initiating send gets the open error; later sends only wait for the free slot.
 		const done = opening
 			.then(
@@ -232,6 +232,12 @@ export async function supervise(
 		if (!result || typeof result !== "object" || !("persisted" in result) || result.persisted !== true)
 			throw new Error("Worker did not confirm mesh persistence");
 	}
+	async function removeWakeMesh(root: Root) {
+		const id = root.wakeMeshId;
+		if (!id) return;
+		root.wakeMeshId = undefined;
+		await mesh?.remove(id, root);
+	}
 	async function parkMeshRoot(root: Root) {
 		if (!mesh || stopping || root.removing || root.closing || root.worker || root.opening) return;
 		const session = mesh.enrolledRoot(root.descriptor);
@@ -239,10 +245,14 @@ export async function supervise(
 		const id = session.endpoint.sessionId;
 		root.wakeMeshId = id;
 		await mesh.register(session, root, async (delivery, cotalId, mode) => {
-			const worker = await openFamilyTarget(root, () => {
-				if (stopping || root.removing || root.closing || root.wakeMeshId !== id)
-					throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
-			});
+			const worker = await openFamilyTarget(
+				root,
+				() => {
+					if (stopping || root.removing || root.closing || root.wakeMeshId !== id)
+						throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
+				},
+				true,
+			);
 			await deliverMesh(root, worker, id, delivery, cotalId, mode);
 		});
 	}
@@ -272,11 +282,16 @@ export async function supervise(
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
 				if (request.type === "mesh_close")
-					return mesh?.remove(request.sessionId, request.sessionId === root.wakeMeshId ? root : worker);
+					return request.sessionId === root.wakeMeshId
+						? removeWakeMesh(root)
+						: mesh?.remove(request.sessionId, worker);
 				if (request.type === "mesh_delete") return mesh?.delete(request.sessionId, request.path);
 				if (request.type === "mesh_register") {
 					const id = request.session.endpoint.sessionId;
-					if (id === root.wakeMeshId) return;
+					if (id === root.wakeMeshId) {
+						if (await mesh?.hasEndpoint(id, root)) return;
+						await removeWakeMesh(root);
+					}
 					return mesh?.register(request.session, worker, (delivery, cotalId, mode) =>
 						deliverMesh(root, worker, id, delivery, cotalId, mode),
 					);
@@ -375,10 +390,7 @@ export async function supervise(
 				: root.worker;
 			if (w) await w.close();
 			await root.meshClosing;
-			if (root.wakeMeshId) {
-				await mesh?.remove(root.wakeMeshId, root);
-				root.wakeMeshId = undefined;
-			}
+			await removeWakeMesh(root);
 		})().finally(() => {
 			root.closing = undefined;
 		});
