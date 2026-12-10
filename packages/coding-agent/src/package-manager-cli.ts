@@ -1317,7 +1317,7 @@ async function restoreDaemonUpdateRestart(
 		checkpoint();
 		await client.connect(10000);
 		if (ownerToken && (await client.waitForHello(2000)).supervisorOwnerToken !== ownerToken) {
-			throw new Error("Recovery daemon identity changed before restoring; recovery manifest retained");
+			throw new Error("Recovery daemon identity changed before restoring");
 		}
 		// readQueuedSessionProgress relies on this serial manifest order and on the counts.total that
 		// runDaemonUpdateRestartCoordinator publishes at "restoring".
@@ -1481,29 +1481,56 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const { failures, ...counts } = progress;
 			statusWriter.update({ counts, failures });
 		};
+		const restoreWithManifest = async (
+			prepared: PreparedRestartManifest,
+			ownerToken: string | undefined,
+			successorStarted: boolean,
+		): Promise<RestoreDaemonUpdateRestartResult> => {
+			const path = getDaemonUpdateRestartManifestPath(options.socketPath, options.agentDir);
+			const reportRetained = () => {
+				statusWriter.update({
+					warnings: [...(statusWriter.current().warnings ?? []), `Recovery manifest retained at ${path}`],
+				});
+			};
+			const entries = prepared.recovery?.entries;
+			const stepCount = (entry: SessionRestoreProgress) =>
+				Number(!!entry.activeSessionId) + entry.completed.length + Number(!!entry.complete);
+			const before = entries?.map(stepCount);
+			let result: RestoreDaemonUpdateRestartResult;
+			try {
+				result = await restoreDaemonUpdateRestart(
+					options.socketPath,
+					prepared,
+					options.agentDir,
+					ownerToken,
+					successorStarted,
+					options.originActiveSessionId,
+					reportRestoreProgress,
+				);
+			} catch (error) {
+				reportRetained();
+				throw error;
+			}
+			if (result.failed === 0) clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
+			else if (entries && before && entries.every((entry, index) => stepCount(entry) === before[index])) {
+				archiveManifest(path, "a retry made no progress");
+			} else reportRetained();
+			return result;
+		};
 		const finishRestore = async (
 			prepared: PreparedRestartManifest,
 			ownerToken: string | undefined,
 			successorStarted: boolean,
 		) => {
-			const { failures, ...counts } = await restoreDaemonUpdateRestart(
-				options.socketPath,
-				prepared,
-				options.agentDir,
-				ownerToken,
-				successorStarted,
-				options.originActiveSessionId,
-				reportRestoreProgress,
-			);
-			if (counts.failed === 0) clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
+			const { failures, ...counts } = await restoreWithManifest(prepared, ownerToken, successorStarted);
 			statusWriter.update({
 				phase: counts.failed > 0 || !successorStarted ? "failed" : "complete",
 				counts,
 				failures,
 				message: !successorStarted
-					? `The daemon still runs the previous version; ${counts.failed > 0 ? "recovery manifest retained" : "sessions recovered, but restart still needed"}`
+					? `The daemon still runs the previous version; ${counts.failed > 0 ? "session recovery failed" : "sessions recovered, but restart still needed"}`
 					: counts.failed > 0
-						? `Restarted the daemon with ${counts.failed} session restore failure${counts.failed === 1 ? "" : "s"}; recovery manifest retained`
+						? `Restarted the daemon with ${counts.failed} session restore failure${counts.failed === 1 ? "" : "s"}`
 						: "Restarted the daemon after the update",
 			});
 		};
@@ -1628,18 +1655,11 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				if (remainingDaemon.reachable) {
 					if (manifest) {
 						try {
-							const restoreResult = await restoreDaemonUpdateRestart(
-								options.socketPath,
+							const { failures: restoreFailures, ...counts } = await restoreWithManifest(
 								manifest,
-								options.agentDir,
 								predecessor?.supervisorOwnerToken,
 								false,
-								options.originActiveSessionId,
-								reportRestoreProgress,
 							);
-							const { failures: restoreFailures, ...counts } = restoreResult;
-							if (counts.failed === 0)
-								clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
 							statusWriter.update({
 								counts,
 								...(restoreFailures.length > 0 ? { failures: restoreFailures } : {}),

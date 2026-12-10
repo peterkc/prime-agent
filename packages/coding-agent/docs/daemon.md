@@ -796,6 +796,7 @@ Later daemons are not touched. The command prints the status file of the failed 
 Read the status file. Keep restored sessions running and do not reopen failed sessions before retrying.
 Retry incomplete recovery with `prime-agent restart --force --daemon-socket <path>` using the same socket.
 While the recovery daemon and incomplete sessions still exist and no restore step has an unknown outcome, the coordinator retries unfinished steps only. If recovery was into the predecessor, a successful retry restores sessions but the previous daemon version still runs; another restart is needed.
+A failed restore reports the path of its retained recovery manifest. If a retry completes no new step, the coordinator reports failure and archives the manifest instead of blocking the next restart.
 When a manifest cannot be retried (for example, its format is invalid, the daemon or a session is gone, or a restore outcome is unknown), the next attempt moves it to a timestamped sibling file, prints its exact path for inspection, and proceeds with normal restart behavior. Review that file and the session files before manually resuming any lost work. There is no automatic rollback.
 When the command runs inside a session of the daemon it restarts, that daemon goes last.
 If the command stops with that daemon, the log keeps the lines already written and has no `run-end`; the coordinator's status file remains.
