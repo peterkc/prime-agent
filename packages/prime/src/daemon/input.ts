@@ -64,15 +64,18 @@ const heldSchema = Type.Array(
 	}),
 );
 
+const pausedQueue = Type.Object({ paused: Type.Literal(true) }, { additionalProperties: false });
+
 function decodeHeldInputs(raw: string) {
 	const held: unknown = JSON.parse(raw);
+	if (Check(pausedQueue, held)) return { paused: true, items: [] };
 	if (!Check(heldSchema, held)) throw new Error("Invalid held input file");
 	const ids = new Set<string>();
 	for (const item of held) {
 		if (ids.has(item.id)) throw new Error(`Duplicate held input id: ${item.id}`);
 		ids.add(item.id);
 	}
-	return held;
+	return { paused: held.some((item) => item.paused), items: held };
 }
 
 function action(input: SessionInput, id: string, broker: boolean) {
@@ -265,7 +268,11 @@ export class DaemonInput implements SessionInputController {
 				};
 			});
 		lease.assertHeld();
-		writeAtomic(`${lease.sessionPath}.held-inputs.json`, JSON.stringify(pending));
+		// The broker holds its own messages, so a paused queue may have no local rows.
+		writeAtomic(
+			`${lease.sessionPath}.held-inputs.json`,
+			JSON.stringify(this.paused && !pending.length ? { paused: true } : pending),
+		);
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
 	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {
@@ -289,18 +296,22 @@ export class DaemonInput implements SessionInputController {
 			return [];
 		}
 		const recovered: { input: SessionInput; ticket: InputTicket }[] = [];
-		this.paused ||= held.some((item) => item.paused);
-		for (const [index, item] of held.entries()) {
+		this.paused ||= held.paused;
+		if (held.paused && !held.items.length) {
+			lease.assertHeld();
+			writeAtomic(path, "[]");
+		}
+		for (const [index, item] of held.items.entries()) {
 			if (this.suspended) throw new Error("Session input is suspended");
 			lease.assertHeld();
-			writeAtomic(path, JSON.stringify(held.slice(index + 1)));
+			writeAtomic(path, JSON.stringify(held.items.slice(index + 1)));
 			let ticket: InputTicket;
 			try {
 				// Pi takes display as given at runtime, even when an untyped extension omits it.
 				ticket = this.admitLocal(item.input as SessionInput, item.id);
 			} catch (error) {
 				lease.assertHeld();
-				writeAtomic(path, JSON.stringify(held.slice(index)));
+				writeAtomic(path, JSON.stringify(held.items.slice(index)));
 				throw error;
 			}
 			recovered.push({ input: item.input as SessionInput, ticket });

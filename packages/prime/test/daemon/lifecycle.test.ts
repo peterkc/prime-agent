@@ -152,14 +152,16 @@ function fixture() {
 		running = supervise(worker, () => ready.resolve());
 		await Promise.race([ready.promise, running]);
 	}
-	async function launchSupervisor() {
-		const child = fork(new URL("../../dist/daemon/supervisor.js", import.meta.url), [], {
+	async function launchSupervisor(script: URL | string = new URL("../../dist/daemon/supervisor.js", import.meta.url)) {
+		const child = fork(script, [], {
 			cwd: dir,
 			env,
-			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
 			execArgv: [],
 		});
 		const exited = once(child, "exit");
+		const closed = once(child, "close");
+		child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 		const supervisor = { child, exited, ready: false };
 		supervisors.push(supervisor);
 		const [ready] = await Promise.race([
@@ -174,7 +176,7 @@ function fixture() {
 			notice: expect.stringContaining("using native agent messages until restart"),
 		});
 		supervisor.ready = true;
-		return { child, exited };
+		return { child, exited, closed };
 	}
 	return {
 		dir,
@@ -465,6 +467,68 @@ describe("supervisor process", () => {
 		const { pid } = replacement;
 		expect(pid).not.toBe(original.child.pid);
 		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+	});
+
+	describe("a root still owned by a worker after supervisor SIGKILL", () => {
+		let hosted: Root;
+		let opened: unknown;
+		let replacementPid: number | undefined;
+		beforeEach(async () => {
+			await f.startModel();
+			const settings = join(f.agent, "settings.json");
+			const config = JSON.parse(readFileSync(settings, "utf8"));
+			delete config.agentMessageTransport;
+			writeFileSync(settings, JSON.stringify(config));
+			hosted = await f.create({ name: "leased" });
+			const worker = join(f.dir, "contended-worker.mjs");
+			writeFileSync(
+				worker,
+				`import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+const wait = Atomics.wait;
+Atomics.wait = (...args) => {
+  // Release the old process only after the replacement has observed lease contention.
+  Atomics.wait = wait;
+  process.kill(${hosted.workerPid}, "SIGCONT");
+  return wait(...args);
+};
+await serveWorker(process);
+process.exit(0);`,
+			);
+			const script = join(f.dir, "contended-supervisor.mjs");
+			writeFileSync(
+				script,
+				`import { fork } from "node:child_process";
+import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
+await supervise(() => {
+  const worker = fork(${JSON.stringify(worker)}, [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  worker.once("message", (reply) => process.send({ openReply: reply }));
+  return worker;
+});
+process.disconnect();`,
+			);
+			process.kill(hosted.workerPid, "SIGSTOP");
+			try {
+				original.child.kill("SIGKILL");
+				expect(await original.exited).toEqual([null, "SIGKILL"]);
+				const replacement = await f.launchSupervisor(script);
+				replacementPid = replacement.child.pid;
+				[opened] = await once(replacement.child, "message");
+			} finally {
+				if (isProcessAlive(hosted.workerPid)) process.kill(hosted.workerPid, "SIGCONT");
+				await original.closed;
+			}
+		});
+
+		it("automatically reopens the hosted root when the old worker releases its writer lease", async () => {
+			expect(opened).toMatchObject({ openReply: { success: true, data: { opened: true } } });
+			const roster = await request({ type: "list" });
+			expect(roster).toMatchObject({
+				pid: replacementPid,
+				sessions: [{ activeSessionId: hosted.activeSessionId, name: "leased", state: "running" }],
+			});
+			const owner = JSON.parse(readFileSync(join(`${hosted.sessionPath}.lock`, "owner.json"), "utf8"));
+			expect(owner.pid).not.toBe(hosted.workerPid);
+		});
 	});
 
 	describe("with live leases", () => {

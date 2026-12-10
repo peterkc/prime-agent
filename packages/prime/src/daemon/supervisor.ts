@@ -217,14 +217,14 @@ export async function supervise(
 		familyWakes.add(done);
 		return opening;
 	}
-	async function open(root: Root, create: boolean): Promise<RootWorker> {
+	async function open(root: Root, create: boolean, recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
 		if (root.meshClosing) {
 			await root.meshClosing;
-			return open(root, create);
+			return open(root, create, recovering);
 		}
 		const worker = new RootWorker(
 			launch(),
@@ -316,6 +316,7 @@ export async function supervise(
 						type: "open",
 						descriptor: root.descriptor,
 						create,
+						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
 							: {}),
@@ -542,7 +543,7 @@ export async function supervise(
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
 			for (const root of pending) {
-				await open(root, false).catch(() => {
+				await open(root, false, true).catch(() => {
 					/* open records the cause for status. */
 				});
 			}

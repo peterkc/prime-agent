@@ -16,7 +16,7 @@ import type { HostRequestHandlers } from "../kernel/shared.ts";
 import { type MeshSession, withMeshName } from "./cotal.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
-import { acquireSessionLease } from "./lease.ts";
+import { acquireSessionLease, waitForSessionLease } from "./lease.ts";
 import {
 	type AgentMessageReceipt,
 	type AgentMessageSchedulingOptions,
@@ -122,6 +122,7 @@ interface WorkerMesh {
 }
 interface HostedSessionOptions {
 	readonly descriptor: Descriptor;
+	readonly recovering?: true;
 	readonly modelRuntime: ModelRuntime;
 	readonly agentDir: string;
 	readonly create?: { depth: number; maxDepth?: number; parentSession?: string };
@@ -137,6 +138,7 @@ interface HostedSessionOptions {
 
 export async function openHostedSession({
 	descriptor,
+	recovering,
 	modelRuntime,
 	agentDir,
 	create,
@@ -149,7 +151,7 @@ export async function openHostedSession({
 	inputController = new DaemonInput(),
 	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
-	const lease = acquireSessionLease(descriptor.sessionPath);
+	const lease = (recovering ? waitForSessionLease : acquireSessionLease)(descriptor.sessionPath);
 	const names = mesh?.root;
 	const storage = new DaemonStorage(
 		lease,
@@ -487,6 +489,7 @@ export async function serveWorker(channel: WorkerChannel) {
 				opening = ModelRuntime.create().then((modelRuntime) =>
 					openHostedSession({
 						descriptor: command.descriptor,
+						recovering: command.recovering,
 						modelRuntime,
 						agentDir: getAgentDir(),
 						inputController,
