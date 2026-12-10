@@ -6508,20 +6508,19 @@ export class DaemonSupervisor {
 		if (typeof workerToken !== "string" || !workerToken || typeof activeSessionId !== "string" || !activeSessionId)
 			throw new Error("Worker authentication failed");
 		const worker = [...this.workers.values()].find((worker) => worker.descriptor.authenticationToken === workerToken);
-		const connection = worker?.client;
-		if (!worker || !connection || worker.descriptor.lifecycle !== "ready" || this.isWorkerStopping(worker))
-			throw new Error("Worker authentication failed");
+		if (!worker || this.isWorkerStopping(worker)) throw new Error("Worker authentication failed");
 		const findExactSource = () =>
 			this.workerRosterEntries(worker).find(
 				(entry) => !entry.queuedChild && (entry.summary.activeSessionId ?? entry.summary.id) === activeSessionId,
 			);
 		let entry = findExactSource();
 		if (!entry) {
+			const connection = worker.client;
+			if (!connection) throw new Error("Worker authentication failed");
 			await this.refreshWorkerSummaries(worker, false, true);
 			if (
 				this.workers.get(worker.descriptor.workerId) !== worker ||
 				worker.client !== connection ||
-				worker.descriptor.lifecycle !== "ready" ||
 				this.isWorkerStopping(worker)
 			)
 				throw new Error("Worker authentication failed");
