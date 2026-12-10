@@ -1,0 +1,1 @@
+- Fixed `mesh status` and `mesh doctor` to keep reporting enrollment counts when individual probes fail, with a time limit for the scan.

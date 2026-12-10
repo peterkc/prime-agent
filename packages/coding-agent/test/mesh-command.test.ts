@@ -34,6 +34,12 @@ vi.mock("node:child_process", async (original) => {
 					expect(params[2]?.timeout).toBe(5000);
 					error = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" as const });
 				}
+				if (params[1]?.[0] === "deliver") {
+					const id = params[1][2]!;
+					elapsed += (control.probeMs as Record<string, number> | undefined)?.[id] ?? 0;
+					if (id === control.slowSession)
+						error = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" as const });
+				}
 				params[3]?.(error, stdout, stderr);
 			}),
 		),
@@ -105,7 +111,7 @@ if (tool === "launchctl") {
     writeFileSync(args[3], control.seed, { mode: 0o600 });
     console.log(control.seed);
   }
-  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify({ pending: 3, ackPending: 2 })); console.log("message-id sender message-content " + control.seed); }
+  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify(control.counts?.[args[2]] ?? { pending: 3, ackPending: 2 })); console.log("message-id sender message-content " + control.seed); }
   if (args[0] === "doctor") console.log(control.seed);
 }
 `;
@@ -123,6 +129,7 @@ let plist: string;
 let server: string;
 let control: Record<string, unknown>;
 let now = 0;
+let elapsed = 0;
 const originalArgv = [...process.argv];
 const clock = {
 	platform: "darwin" as const,
@@ -143,6 +150,28 @@ function events(): Event[] {
 				.map((line) => JSON.parse(line))
 		: [];
 }
+function enroll(...ids: string[]): void {
+	const dir = join(mesh, "enrollments");
+	mkdirSync(dir, { recursive: true });
+	for (const sessionId of ids) {
+		writeFileSync(
+			join(dir, `${sessionId}.json`),
+			JSON.stringify({
+				sessionId,
+				identity: { id: "UABC", seed },
+				lifecycleUid: "0123456789abcdefghijklmnop",
+			}),
+		);
+	}
+}
+
+function pendingCalls(): [string | undefined, number | undefined][] {
+	return vi
+		.mocked(subprocessTools.execFile)
+		.mock.calls.filter(([, args]) => args?.[0] === "deliver")
+		.map(([, args, options]) => [args?.[2], options?.timeout]);
+}
+
 function output(): string {
 	return [...vi.mocked(console.log).mock.calls, ...vi.mocked(console.error).mock.calls].flat().join("\n");
 }
@@ -216,6 +245,7 @@ describe("mesh command", () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		control = {};
 		now = 0;
+		elapsed = 0;
 		configure();
 		server = `nats://127.0.0.1:${await freePort()}`;
 	});
@@ -589,6 +619,54 @@ describe("mesh command", () => {
 		expect(output()).not.toContain(seed);
 	});
 
+	it.each(["status", "doctor"])("pi-072fh %s reports later counts after slow and malformed probes", async (name) => {
+		await command("install");
+		enroll("a", "b", "c");
+		vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		configure({
+			slowSession: "a",
+			probeMs: { a: 5000 },
+			counts: {
+				b: { pending: Number.MAX_SAFE_INTEGER, ackPending: 1 },
+				c: { pending: 0, ackPending: 0 },
+			},
+		});
+		await command(name);
+		expect(pendingCalls()).toEqual([
+			["a", 5000],
+			["b", 5000],
+			["c", 5000],
+		]);
+		expect(output().match(/^Session .*$/gm)).toEqual([
+			"Session a: count unavailable",
+			"Session b: count unavailable",
+			"Session c: 0 unacknowledged",
+		]);
+		expect(process.exitCode).toBe(1);
+	});
+
+	it.each([2000, 1999.5])(
+		"pi-072fh caps the final probe and never starts a zero-timeout probe (%s ms)",
+		async (spent) => {
+			await command("install");
+			enroll("a", "b", "c", "d", "e", "f", "g", "h");
+			vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+			configure({
+				slowSession: "g",
+				probeMs: { a: 5000, b: 5000, c: 5000, d: 5000, e: 5000, f: 3000, g: spent },
+				leaveDuring: spent === 2000 ? { g: ["h"] } : undefined,
+			});
+			await command("status");
+			expect(pendingCalls()).toEqual([...["a", "b", "c", "d", "e", "f"].map((id) => [id, 5000]), ["g", 2000]]);
+			expect(output().match(/^Session .*$/gm)).toEqual([
+				...["a", "b", "c", "d", "e", "f"].map((id) => `Session ${id}: 5 unacknowledged`),
+				"Session g: count unavailable",
+				"Session h: count unavailable",
+			]);
+			expect(process.exitCode).toBe(1);
+		},
+	);
+
 	it.each(["missing", "dead", "live", "stopped", "malformed"])("pi-sbmfy delivery health (%s)", async (state) => {
 		await command("install");
 		if (state === "missing" || state === "stopped") rmSync(join(mesh, ".cotal", "delivery.7072696d65.pid"));
@@ -601,6 +679,7 @@ describe("mesh command", () => {
 			expect(process.exitCode).toBe(failed ? 1 : undefined);
 			expect(output().includes(`launchctl kickstart -k gui/${process.getuid!()}/ai.prime.mesh.test`)).toBe(failed);
 			expect(output()).toContain("Enrolled sessions: 0");
+			expect(pendingCalls()).toEqual([]);
 		}
 	});
 
@@ -654,11 +733,14 @@ describe("mesh command", () => {
 				expect(output()).toContain("Session bad: count unavailable");
 				expect(output()).toContain("Session good: 5 unacknowledged");
 			}
-			const dir = /dir\.json: unreadable$/m;
-			const expected: Record<string, RegExp> = { mesh: /mesh\.json: missing/, directory: dir, symlink: dir };
-			expect(output()).toMatch(
-				expected[broken] ?? /unreadable|invalid counts|not serving|doctor auth failed|counts are unavailable/,
-			);
+			const expected: Record<string, RegExp> = {
+				mesh: /mesh\.json: missing/,
+				broker: /broker is not serving/,
+				auth: /doctor auth failed/,
+				directory: /Session dir: count unavailable/,
+				symlink: /Session dir: count unavailable/,
+			};
+			expect(output()).toMatch(expected[broken] ?? /Session bad: count unavailable/);
 		},
 	);
 

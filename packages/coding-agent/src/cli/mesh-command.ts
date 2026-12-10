@@ -880,19 +880,22 @@ async function status(
 	const consumers = await inboxConsumerCounts(options.meshHome, config.space);
 	for (const [index, stream] of [`DM_${config.space}`, `DLV_${config.space}`].entries())
 		console.log(`${stream}: ${consumers[index]} consumers / 1000`);
+	// Match the broker status probe's 30-second diagnostic budget, not 5 seconds per enrollment.
+	const pendingDeadline = performance.now() + 30_000;
 	for (const file of records) {
 		const sessionId = file.slice(0, -5);
-		const pending = await meshSessionPending(cotal, options, config, sessionId);
-		if (pending.status === "left") {
+		const pending =
+			performance.now() < pendingDeadline
+				? await meshSessionPending(cotal, options, config, sessionId, pendingDeadline).catch(() => undefined)
+				: undefined;
+		if (pending?.status === "left") {
 			console.log(`Session ${sessionId}: left during the check`);
-			continue;
-		}
-		if (pending.status === "unavailable") {
+		} else if (pending?.status === "count") {
+			console.log(`Session ${sessionId}: ${pending.count} unacknowledged`);
+		} else {
 			console.log(`Session ${sessionId}: count unavailable`);
 			countUnavailable = true;
-			continue;
 		}
-		console.log(`Session ${sessionId}: ${pending.count} unacknowledged`);
 	}
 	if (job && job.code !== 0) throw new Error("Mesh launchd service is absent or inaccessible");
 	if (renewal && renewal.code !== 0) throw new Error("Mesh credential renewal job is absent; reinstall the mesh");
