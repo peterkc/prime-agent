@@ -9,12 +9,14 @@ import {
 } from "../src/core/agent-messages.js";
 import { getSessionArtifactPathForFile, readSessionInfo, SessionManager } from "../src/core/session-manager.js";
 import { sessionArchivePath } from "../src/core/session-storage-paths.js";
+import { type WorkerRosterEntry, workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { success } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import { DAEMON_WORKER_SUPERVISOR_SOCKET_ENV } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
 
@@ -37,12 +39,13 @@ interface SupervisorInternals {
 	familyCatalogEntry(summary: SessionSummary): AgentFamilyCatalogEntry;
 	handleCommand(client: object, command: Record<string, unknown>): Promise<unknown>;
 	seedRosterLedger(): Promise<void>;
+	writeRosterEntry(entry: WorkerRosterEntry, worker: WorkerFixture): unknown;
 }
 
 interface WorkerFixture {
 	descriptor: {
 		workerId: string;
-		lifecycle: "ready" | "starting";
+		lifecycle: "ready" | "starting" | "recovering";
 		rootActiveSessionId: string;
 		rootSessionId: string;
 		pid: number;
@@ -95,6 +98,71 @@ function worker(workerId: string, summaries: SessionSummary[] = []): WorkerFixtu
 		},
 		summaries: new Map(summaries.map((entry) => [entry.activeSessionId ?? entry.id, entry])),
 	};
+}
+
+function workerSourceFixture(seedSource = true) {
+	const directory = mkdtempSync(join(tmpdir(), "prime-worker-source-"));
+	tempDirs.push(directory);
+	const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
+		defaultSessionConfig: { agentDir: directory, cwd: directory },
+		descriptorDir: join(directory, "workers"),
+	}) as unknown as SupervisorInternals;
+	const sourceSummary = summary({
+		id: "owned-active-aabbccdd",
+		sessionId: "owned-saved",
+		sessionName: "owned-name",
+		rlmDepth: 0,
+		sessionFile: join(directory, "source.jsonl"),
+	});
+	const source = worker("owned", [sourceSummary]);
+	source.descriptor.ownerClientId = "owner";
+	source.client.request.mockResolvedValue(success(undefined, "list", { sessions: [sourceSummary] }));
+	const target = worker("resident", [summary({ id: "resident-active", sessionId: "resident-saved", rlmDepth: 0 })]);
+	target.client.request.mockImplementation(async ({ type }: { type: string }) =>
+		type === "list" ? success(undefined, "list", { sessions: [] }) : success(undefined, "send_message"),
+	);
+	target.client.requestWorker.mockResolvedValue({
+		type: "response",
+		command: "worker_deliver_message",
+		success: true,
+	});
+	supervisor.workers.set("owned", source);
+	supervisor.workers.set("resident", target);
+	seedSupervisorRoster(supervisor, ...(seedSource ? [source, target] : [target]));
+	const send = {
+		type: "send_message",
+		fromActiveSessionId: sourceSummary.id,
+		targetActiveSessionId: "resident-active",
+		message: "hello",
+		agentOrigin: true,
+	};
+	const replaceFile = {
+		type: "mesh_replace",
+		fromActiveSessionId: sourceSummary.id,
+		sessionId: sourceSummary.sessionId,
+		sessionFile: sourceSummary.sessionFile,
+		token: "barrier-token",
+	};
+	const meshSend = {
+		type: "mesh_send",
+		fromActiveSessionId: sourceSummary.id,
+		targetSessionId: "resident-saved",
+		message: "hello",
+	};
+	const mesh = {
+		resolveAddress: vi.fn(async (address: string) => address),
+		send: vi.fn(async () => ({ cotalId: "stored" })),
+		beginReplacement: vi.fn(async () => "barrier-token"),
+		finishReplacement: vi.fn(async () => "finished"),
+		releaseDeferral: vi.fn(),
+		hasQueuedFollowUps: vi.fn(() => false),
+		retryClaimedEnrollment: vi.fn(async () => {}),
+	};
+	return { directory, supervisor, source, sourceSummary, target, send, replaceFile, meshSend, mesh };
+}
+
+function authClient(id = "worker-link") {
+	return { id, attachedActiveSessionIds: new Set<string>() };
 }
 
 describe("daemon supervisor passive subagent topology", () => {
@@ -574,6 +642,276 @@ describe("daemon supervisor passive subagent topology", () => {
 		expect(secondWorker.client.request).not.toHaveBeenCalled();
 		releaseRename();
 		await expect(first).resolves.toMatchObject({ success: true });
+	});
+
+	it("#176 delivers native mail from a client-owned worker over its private supervisor link", async () => {
+		const { directory, supervisor, source, sourceSummary, target } = workerSourceFixture(false);
+		const socketPath = join(directory, "daemon.sock");
+		supervisor.workers.clear();
+		const receipt = { id: "mail-1", deliveryStatus: "queued" };
+		target.client.requestWorker.mockResolvedValue({
+			type: "response",
+			command: "worker_deliver_message",
+			success: true,
+			data: receipt,
+		});
+		const daemon = new AgentDaemon(join(directory, "worker.sock"), {
+			createRuntime: vi.fn(),
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			worker: { authenticationToken: source.descriptor.authenticationToken },
+		});
+		const previousSocket = process.env[DAEMON_WORKER_SUPERVISOR_SOCKET_ENV];
+		try {
+			process.env[DAEMON_WORKER_SUPERVISOR_SOCKET_ENV] = socketPath;
+			await supervisor.start();
+			supervisor.workers.set("owned", source);
+			supervisor.workers.set("resident", target);
+			seedSupervisorRoster(supervisor, source, target);
+			await expect(
+				Reflect.get(daemon, "sendRemoteAgentSessionMessage").call(
+					daemon,
+					{ activeSessionId: sourceSummary.id },
+					"resident-active",
+					"hello sibling",
+				),
+			).resolves.toEqual(receipt);
+			expect(target.client.requestWorker).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					type: "worker_deliver_message",
+					targetActiveSessionId: "resident-active",
+					message: "hello sibling",
+					sender: expect.objectContaining({ activeSessionId: sourceSummary.id, sessionId: "owned-saved" }),
+				}),
+				expect.any(Number),
+			);
+		} finally {
+			if (previousSocket === undefined) delete process.env[DAEMON_WORKER_SUPERVISOR_SOCKET_ENV];
+			else process.env[DAEMON_WORKER_SUPERVISOR_SOCKET_ENV] = previousSocket;
+			Reflect.get(daemon, "supervisorLinkInstance")?.close();
+			supervisor.workers.clear();
+			await supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it.each([
+		["forged", { workerToken: "forged" }],
+		["prefix", { workerToken: "owned" }],
+		["different case", { workerToken: "OWNED-TOKEN" }],
+		["trailing space", { workerToken: "owned-token " }],
+		["another worker’s", { workerToken: "resident-token" }],
+		["empty", { workerToken: "" }],
+		["null", { workerToken: null }],
+		["non-string", { workerToken: 42 }],
+		["without native agent origin", { workerToken: "owned-token", agentOrigin: false }],
+		["without source", { workerToken: "owned-token", fromActiveSessionId: undefined }],
+		["for a saved ID", { workerToken: "owned-token", fromActiveSessionId: "owned-saved" }],
+		["for a name", { workerToken: "owned-token", fromActiveSessionId: "owned-name" }],
+		["for a suffix", { workerToken: "owned-token", fromActiveSessionId: "aabbccdd" }],
+		["for a queued child", { workerToken: "owned-token", fromActiveSessionId: "queued-child" }],
+	] as const)("#176 rejects %s worker proof without delivery", async (kind, override) => {
+		const { supervisor, source, sourceSummary, target, send } = workerSourceFixture();
+		if (kind === "for a queued child") {
+			const queued = summary({
+				id: "queued-child",
+				sessionId: "queued-child",
+				runtimeKind: "subagent",
+				rlmChildId: "queued-child",
+				parentActiveSessionId: sourceSummary.id,
+				parentSessionId: sourceSummary.sessionId,
+				rlmDepth: 1,
+			});
+			supervisor.writeRosterEntry({ ...workerRosterEntryFromSummary(queued), queuedChild: true }, source);
+		}
+		await expect(supervisor.handleCommand(authClient("owner"), { ...send, ...override })).rejects.toThrow(
+			"Worker authentication failed",
+		);
+		expect(target.client.requestWorker).not.toHaveBeenCalled();
+		expect(target.client.request).not.toHaveBeenCalledWith(
+			expect.objectContaining({ type: "send_message" }),
+			expect.any(Number),
+		);
+	});
+
+	it("#176 refuses proof from a stopping worker", async () => {
+		const { supervisor, source, target, send } = workerSourceFixture();
+		Object.assign(source, { intentionalStop: true });
+		await expect(
+			supervisor.handleCommand(authClient("owner"), { ...send, workerToken: "owned-token" }),
+		).rejects.toThrow("Worker authentication failed");
+		expect(target.client.requestWorker).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["starting", "send_message"],
+		["recovering", "send_message"],
+		["disconnected", "send_message"],
+		["recovering", "mesh_send"],
+		["disconnected", "mesh_send"],
+		["recovering", "mesh_replace"],
+		["disconnected", "mesh_replace"],
+	] as const)("#176 preserves resident %s source for %s with worker proof", async (state, type) => {
+		const { supervisor, source, target, send, meshSend, replaceFile, mesh } = workerSourceFixture();
+		delete source.descriptor.ownerClientId;
+		if (state === "disconnected") Object.assign(source, { client: undefined });
+		else source.descriptor.lifecycle = state;
+		Object.assign(source, { meshDeliveryCapable: true, meshReplacementCapable: true });
+		if (type !== "send_message") Object.assign(supervisor, { mesh });
+		const command =
+			type === "send_message"
+				? send
+				: type === "mesh_send"
+					? meshSend
+					: { ...replaceFile, phase: "begin", overwrite: true };
+		const legacy = await supervisor.handleCommand(authClient(), command);
+		expect(legacy).toMatchObject({ success: true });
+		await expect(
+			supervisor.handleCommand(authClient(), { ...command, workerToken: source.descriptor.authenticationToken }),
+		).resolves.toEqual(legacy);
+		if (type === "send_message") expect(target.client.requestWorker).toHaveBeenCalledTimes(2);
+		if (type === "mesh_send") expect(mesh.send).toHaveBeenCalledTimes(2);
+		if (type === "mesh_replace") expect(mesh.beginReplacement).toHaveBeenCalledTimes(2);
+	});
+
+	it("#176 requires a published source when the worker control connection is disconnected", async () => {
+		const { supervisor, source, target, send } = workerSourceFixture(false);
+		Object.assign(source, { client: undefined });
+		await expect(supervisor.handleCommand(authClient(), { ...send, workerToken: "owned-token" })).rejects.toThrow(
+			"Worker authentication failed",
+		);
+		expect(target.client.requestWorker).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		"published",
+		"worker recovering",
+		"connection changed",
+		"ownership changed",
+		"worker removed",
+		"worker replaced",
+		"worker stopping",
+		"still absent",
+	] as const)("#176 checks exact worker ownership after one roster refresh: %s", async (outcome) => {
+		const { supervisor, source, sourceSummary, target, send } = workerSourceFixture(false);
+		const oldClient = source.client;
+		oldClient.request.mockImplementationOnce(async () => {
+			if (outcome === "connection changed") {
+				source.client = worker("new").client;
+				seedSupervisorRoster(supervisor, source);
+			}
+			if (outcome === "ownership changed") seedSupervisorRoster(supervisor, worker("resident", [sourceSummary]));
+			if (outcome === "worker removed" || outcome === "worker replaced") {
+				seedSupervisorRoster(supervisor, source);
+				if (outcome === "worker removed") supervisor.workers.delete("owned");
+				else supervisor.workers.set("owned", worker("owned"));
+			}
+			if (outcome === "worker recovering") source.descriptor.lifecycle = "recovering";
+			if (outcome === "worker stopping") Object.assign(source, { intentionalStop: true });
+			return success(undefined, "list", { sessions: outcome === "still absent" ? [] : [sourceSummary] });
+		});
+		const result = supervisor.handleCommand(authClient(), { ...send, workerToken: "owned-token" });
+		if (outcome === "published" || outcome === "worker recovering") {
+			await expect(result).resolves.toMatchObject({ success: true });
+			expect(target.client.requestWorker).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ sender: expect.objectContaining({ activeSessionId: sourceSummary.id }) }),
+				expect.any(Number),
+			);
+		} else {
+			await expect(result).rejects.toThrow("Worker authentication failed");
+			expect(target.client.requestWorker).not.toHaveBeenCalled();
+		}
+		expect(oldClient.request).toHaveBeenCalledExactlyOnceWith({ type: "list" }, expect.any(Number));
+		expect(target.client.request).not.toHaveBeenCalled();
+	});
+
+	it.each(["send_message", "mesh_send", "mesh_replace"] as const)(
+		"#176 preserves old owner visibility for %s without proof",
+		async (type) => {
+			const { supervisor, source, send, meshSend, replaceFile, mesh } = workerSourceFixture();
+			Object.assign(source, { meshDeliveryCapable: true, meshReplacementCapable: true });
+			if (type !== "send_message") Object.assign(supervisor, { mesh });
+			const command =
+				type === "send_message"
+					? send
+					: type === "mesh_send"
+						? meshSend
+						: { ...replaceFile, phase: "begin", overwrite: true };
+			const selector = type === "mesh_replace" ? command.fromActiveSessionId : "owned-name";
+			const legacy = { ...command, fromActiveSessionId: selector };
+			await expect(supervisor.handleCommand(authClient(), legacy)).rejects.toThrow(
+				`Unknown active session: ${selector}`,
+			);
+			await expect(supervisor.handleCommand(authClient("owner"), legacy)).resolves.toMatchObject({ success: true });
+		},
+	);
+
+	it("#176 preserves no-source native forwarding and the native family refusal", async () => {
+		const { supervisor, target, send } = workerSourceFixture();
+		const noSource = { ...send, agentOrigin: undefined, fromActiveSessionId: undefined };
+		await expect(supervisor.handleCommand(authClient(), noSource)).resolves.toMatchObject({ success: true });
+		expect(target.client.request).toHaveBeenCalledExactlyOnceWith(noSource, expect.any(Number));
+		seedSupervisorRoster(
+			supervisor,
+			worker("resident", [
+				summary({
+					id: "resident-active",
+					sessionId: "resident-saved",
+					rlmDepth: 1,
+					parentSessionId: "unrelated",
+				}),
+			]),
+		);
+		for (const workerToken of [undefined, "owned-token"]) {
+			await expect(supervisor.handleCommand(authClient("owner"), { ...send, workerToken })).rejects.toThrow(
+				"Agent reach is limited to parent, siblings, and children",
+			);
+		}
+		expect(target.client.requestWorker).not.toHaveBeenCalled();
+	});
+
+	it("#176 authenticates Cotal send and every replacement phase without changing the barrier token", async () => {
+		const { supervisor, source, sourceSummary, meshSend, replaceFile, mesh } = workerSourceFixture();
+		Object.assign(supervisor, { mesh });
+		const proof = { workerToken: "owned-token" };
+		const begin = { ...replaceFile, phase: "begin", overwrite: true, ...proof };
+		const send = { ...meshSend, ...proof };
+		for (const [command, error] of [
+			[send, "restart that session to use mesh messaging"],
+			[begin, "Mesh replacement refused: restart that session"],
+		] as const) {
+			await expect(supervisor.handleCommand(authClient(), command)).rejects.toThrow(error);
+			await expect(
+				supervisor.handleCommand(authClient("owner"), { ...command, workerToken: "forged" }),
+			).rejects.toThrow("Worker authentication failed");
+		}
+		expect(mesh.resolveAddress).not.toHaveBeenCalled();
+		expect(mesh.beginReplacement).not.toHaveBeenCalled();
+		Object.assign(source, { meshDeliveryCapable: true, meshReplacementCapable: true });
+		await expect(supervisor.handleCommand(authClient(), send)).resolves.toMatchObject({
+			data: { cotalId: "stored" },
+		});
+		expect(mesh.send).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ activeSessionId: sourceSummary.id, sessionId: sourceSummary.sessionId }),
+			"resident-saved",
+			"hello",
+			expect.any(Object),
+		);
+		await expect(supervisor.handleCommand(authClient(), begin)).resolves.toMatchObject({
+			data: { required: true, token: "barrier-token" },
+		});
+		expect(mesh.beginReplacement).toHaveBeenCalledExactlyOnceWith(sourceSummary.sessionId, source, "barrier-token");
+		for (const phase of ["completed", "cancelled", "failed"] as const) {
+			await expect(
+				supervisor.handleCommand(authClient(), { ...replaceFile, phase, ...proof }),
+			).resolves.toMatchObject({ data: { outcome: "finished" } });
+		}
+		expect(mesh.finishReplacement.mock.calls).toEqual(
+			["completed", "cancelled", "failed"].map((phase) => [
+				sourceSummary.sessionId,
+				"barrier-token",
+				phase,
+				sourceSummary.sessionFile,
+			]),
+		);
 	});
 
 	it("allows only a resident worker token to rename a client-owned session", async () => {

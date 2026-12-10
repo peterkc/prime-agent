@@ -1,6 +1,6 @@
-import type { DaemonCommandBody } from "./daemon-client.js";
+import type { DaemonCommandBody, DaemonHello } from "./daemon-client.js";
 import { DaemonClient, DaemonSocketClosedError } from "./daemon-client.js";
-import type { DaemonResponse } from "./daemon-protocol.js";
+import { DAEMON_WORKER_SOURCE_AUTH, type DaemonResponse, meetsDaemonCommandCompatibility } from "./daemon-protocol.js";
 
 /**
  * Long-lived supervisor connection for a daemon worker.
@@ -15,7 +15,7 @@ import type { DaemonResponse } from "./daemon-protocol.js";
 
 export interface DaemonClientLike {
 	connect(timeoutMs: number): Promise<void>;
-	waitForHello(timeoutMs?: number): Promise<unknown>;
+	waitForHello(timeoutMs?: number): Promise<DaemonHello>;
 	request(command: DaemonCommandBody, timeoutMs: number): Promise<DaemonResponse>;
 	onClose(listener: () => void): () => void;
 	close(): void;
@@ -23,6 +23,7 @@ export interface DaemonClientLike {
 
 export interface SupervisorLinkOptions {
 	socketPath: string;
+	workerToken?: string;
 	connectTimeoutMs?: number;
 	/** Request-level default; call sites may override per request. */
 	requestTimeoutMs?: number;
@@ -57,6 +58,14 @@ export class SupervisorLink {
 		if (this.closed) throw new Error("Supervisor link is closed");
 		const client = await this.ensureConnected();
 		try {
+			const { workerToken } = this.options;
+			if (
+				workerToken &&
+				(command.type === "send_message" || command.type === "mesh_send" || command.type === "mesh_replace") &&
+				meetsDaemonCommandCompatibility(await client.waitForHello(), DAEMON_WORKER_SOURCE_AUTH)
+			) {
+				return await client.request({ ...command, workerToken }, timeoutMs);
+			}
 			return await client.request(command, timeoutMs);
 		} catch (error) {
 			// A command-level failure (timeout, rejection) leaves a healthy

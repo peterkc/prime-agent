@@ -85,8 +85,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 42 keeps the ask time but removes optional message content from the deferred questionnaire list.
 // Revision 43 adds the capability-gated, read-only restart readiness check.
 // Revision 44 adds optional blocker identities and an interruption policy for manual restart.
-export const DAEMON_SCHEMA_REVISION = 44;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-44-restart-policy";
+// Revision 45 adds capability-gated worker source authentication for messaging and replacement.
+export const DAEMON_SCHEMA_REVISION = 45;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-45-worker-source-auth";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -143,7 +144,8 @@ export type DaemonServerCapability =
 	| "abort_and_send_queued"
 	| "render_mode"
 	| "restart_readiness"
-	| "restart_policy";
+	| "restart_policy"
+	| "worker_source_auth";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -543,6 +545,7 @@ export type DaemonCommand =
 			targetActiveSessionId: string;
 			message: string;
 			fromActiveSessionId?: string;
+			workerToken?: string;
 			/** Internal worker-origin marker; public clients remain unrestricted. */
 			agentOrigin?: boolean;
 			deliveryMode?: AgentSessionMessageDeliveryMode;
@@ -555,6 +558,7 @@ export type DaemonCommand =
 			id?: string;
 			type: "mesh_send";
 			fromActiveSessionId: string;
+			workerToken?: string;
 			targetSessionId: string;
 			message: string;
 			canWait?: boolean;
@@ -565,6 +569,7 @@ export type DaemonCommand =
 			id?: string;
 			type: "mesh_replace";
 			fromActiveSessionId: string;
+			workerToken?: string;
 			sessionId: string;
 			sessionFile: string;
 			phase: "begin";
@@ -575,6 +580,7 @@ export type DaemonCommand =
 			id?: string;
 			type: "mesh_replace";
 			fromActiveSessionId: string;
+			workerToken?: string;
 			sessionId: string;
 			sessionFile: string;
 			phase: "completed" | "cancelled" | "failed";
@@ -1103,8 +1109,20 @@ export function isSessionPlaneDaemonCommand(type: string): boolean {
 	return (DAEMON_COMMAND_PLANE as Record<string, "session" | "control" | undefined>)[type] === "session";
 }
 
+export const DAEMON_WORKER_SOURCE_AUTH = {
+	minProtocol: 7,
+	minSchemaRevision: 45,
+	capability: "worker_source_auth",
+} as const satisfies DaemonCommandCompatibility;
+
 export function getDaemonCommandCompatibilities(command: DaemonCommand): readonly DaemonCommandCompatibility[] {
 	const requirements: DaemonCommandCompatibility[] = [];
+	if (
+		(command.type === "send_message" || command.type === "mesh_send" || command.type === "mesh_replace") &&
+		command.workerToken !== undefined
+	) {
+		requirements.push(DAEMON_WORKER_SOURCE_AUTH);
+	}
 	if (
 		(command.type === "restart_readiness" && command.includeBlockers !== undefined) ||
 		(command.type === "prepare_update_restart" && command.restartPolicy !== undefined)

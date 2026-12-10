@@ -279,6 +279,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"session_move",
 	"restart_readiness",
 	"restart_policy",
+	"worker_source_auth",
 ];
 const PEER_TRANSPORT_GRANT_TTL_MS = 10_000;
 const WORKER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -3317,7 +3318,7 @@ export class DaemonSupervisor {
 
 		if (command.type === "mesh_replace") {
 			if (!this.mesh) throw new Error("Mesh replacement refused: Cotal transport is not enabled");
-			const source = await this.findWorkerForClient(client, command.fromActiveSessionId);
+			const source = await this.resolveWorkerSource(client, command.fromActiveSessionId, command.workerToken);
 			if (!source.worker.meshDeliveryCapable || !source.worker.meshReplacementCapable)
 				throw new Error("Mesh replacement refused: restart that session");
 			if (command.phase === "begin") {
@@ -3378,7 +3379,7 @@ export class DaemonSupervisor {
 
 		if (command.type === "mesh_send") {
 			if (!this.mesh) throw new Error("Message was not stored: Cotal transport is not enabled");
-			const source = await this.findWorkerForClient(client, command.fromActiveSessionId);
+			const source = await this.resolveWorkerSource(client, command.fromActiveSessionId, command.workerToken);
 			if (!source.worker.meshDeliveryCapable || !source.worker.meshReplacementCapable)
 				throw new Error("Message was not stored: restart that session to use mesh messaging");
 			if (!source.summary.sessionFile || !source.summary.sessionId)
@@ -3413,9 +3414,11 @@ export class DaemonSupervisor {
 						? "Message was not stored: native forwarding is disabled on the mesh; restart that session"
 						: 'agent messages from daemon clients are not supported while agentMessageTransport is "cotal"',
 				);
+			if (command.workerToken !== undefined && (command.agentOrigin !== true || !command.fromActiveSessionId))
+				throw new Error("Worker authentication failed");
 			// agentOrigin without fromActiveSessionId is trusted only at the direct socket-client boundary.
 			const source = command.fromActiveSessionId
-				? await this.findWorkerForClient(client, command.fromActiveSessionId)
+				? await this.resolveWorkerSource(client, command.fromActiveSessionId, command.workerToken)
 				: undefined;
 			let target: WorkerMatch;
 			try {
@@ -6494,6 +6497,37 @@ export class DaemonSupervisor {
 
 	private findWorkerForClient(client: DaemonSocketClient, selector: string): Promise<WorkerMatch> {
 		return this.findWorker(selector, (worker) => this.isWorkerAccessibleToClient(client, worker));
+	}
+
+	private async resolveWorkerSource(
+		client: DaemonSocketClient,
+		activeSessionId: string,
+		workerToken: string | undefined,
+	): Promise<WorkerMatch> {
+		if (workerToken === undefined) return this.findWorkerForClient(client, activeSessionId);
+		if (typeof workerToken !== "string" || !workerToken || typeof activeSessionId !== "string" || !activeSessionId)
+			throw new Error("Worker authentication failed");
+		const worker = [...this.workers.values()].find((worker) => worker.descriptor.authenticationToken === workerToken);
+		if (!worker || this.isWorkerStopping(worker)) throw new Error("Worker authentication failed");
+		const findExactSource = () =>
+			this.workerRosterEntries(worker).find(
+				(entry) => !entry.queuedChild && (entry.summary.activeSessionId ?? entry.summary.id) === activeSessionId,
+			);
+		let entry = findExactSource();
+		if (!entry) {
+			const connection = worker.client;
+			if (!connection) throw new Error("Worker authentication failed");
+			await this.refreshWorkerSummaries(worker, false, true);
+			if (
+				this.workers.get(worker.descriptor.workerId) !== worker ||
+				worker.client !== connection ||
+				this.isWorkerStopping(worker)
+			)
+				throw new Error("Worker authentication failed");
+			entry = findExactSource();
+		}
+		if (!entry) throw new Error("Worker authentication failed");
+		return { worker, summary: sessionSummaryFromRosterEntry(entry) };
 	}
 
 	private isWorkerAccessibleToClient(client: DaemonSocketClient, worker: ResidentWorker): boolean {
