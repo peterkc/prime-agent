@@ -85,7 +85,7 @@ if (tool === "launchctl") {
   if (args[0] === "bootout") { if (!existsSync(loaded)) process.exit(3); if (stalled) process.exit(3); if (control.deferredBootout) writeFileSync(join(root, "removing"), "yes"); else unlinkSync(loaded); if (control.bootoutNonzero) process.exit(3); }
 } else {
   if (control.fail === args[0]) { console.error(control.seed); process.exit(2); }
-  if (args[0] === "--version") { console.log(control.versionOutput ?? "cotal-ai 0.79.0\n  adapter test 9.9.9"); process.exit(0); }
+  if (args[0] === "--version") { console.log(control.versionOutput ?? "cotal-ai 0.202.6\n  adapter test 9.9.9"); process.exit(0); }
   if (args[0] === "up") {
     if (args.includes("--rotate-sys") && control.failRotate) process.exit(6);
     if (args.includes("--rotate-sys")) writeFileSync(join(root, "rotated"), "yes");
@@ -109,12 +109,12 @@ if (tool === "launchctl") {
     process.stdout.write("x".repeat(2 * 1024 * 1024)); return;
   }
   if (args[0] === "status") { const foreign = control.foreignBroker && !args.includes(control.foreignBroker === "server" ? control.expectedServer : "prime"); console.log(control.foreignBroker ? foreign ? "  broker  serving · registered elsewhere" : "  broker  registered" : control.notReady ? "  broker  registered" : "  broker  serving · registered"); console.log(control.seed); process.exit(1); }
-  if (args[0] === "mint") {
+  if (args[0] === "auth" && args[1] === "signer" && args[2] === "--out") {
     if (!existsSync("auth")) process.exit(4);
     writeFileSync(args[3], control.seed, { mode: 0o600 });
     console.log(control.seed);
   }
-  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify(control.counts?.[args[2]] ?? { pending: 3, ackPending: 2 })); console.log("message-id sender message-content " + control.seed); }
+  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify({ schemaVersion: 1, command: "deliver", outcome: "ok", completeness: "complete", result: { kind: "pending-dm-durable", durable: args[args.indexOf("--durable") + 1], ...(control.counts?.[args[2]] ?? { pending: 3, ackPending: 2 }), candidates: [{ id: "message-id", from: "sender", text: "message-content " + control.seed }] } })); }
   if (args[0] === "doctor") console.log(control.seed);
 }
 `;
@@ -262,10 +262,10 @@ describe("mesh command", () => {
 	});
 
 	it.each([
-		["matching", "cotal-ai 0.79.0\n  adapter test 9.9.9", undefined],
-		["mismatch", "cotal-ai 0.80.0\n  adapter test 0.79.0", undefined],
-		["malformed", "not a version\n  adapter test 0.79.0", undefined],
-		["failed", "cotal-ai 0.79.0", "--version"],
+		["matching", "cotal-ai 0.202.6\n  adapter test 9.9.9", undefined],
+		["mismatch", "cotal-ai 0.79.0\n  adapter test 0.202.6", undefined],
+		["malformed", "not a version\n  adapter test 0.202.6", undefined],
+		["failed", "cotal-ai 0.202.6", "--version"],
 	] as const)("AC-39 checks the CLI header before effects (%s)", async (kind, versionOutput, fail) => {
 		configure({ versionOutput, fail });
 		expect(existsSync(mesh)).toBe(false);
@@ -277,8 +277,8 @@ describe("mesh command", () => {
 		expect(events().find((event) => event.args[0] === "--version")?.cwd).toBe(root);
 		if (!matches) {
 			expect(events().map((event) => event.args[0])).toEqual(["print", "print", "print", "--version"]);
-			expect(output()).toContain("required 0.79.0");
-			expect(output()).toContain(kind === "mismatch" ? "0.80.0" : kind === "failed" ? "exit 2" : "unrecognized");
+			expect(output()).toContain("required 0.202.6");
+			expect(output()).toContain(kind === "mismatch" ? "0.79.0" : kind === "failed" ? "exit 2" : "unrecognized");
 			mkdirSync(join(mesh, ".cotal"), { recursive: true });
 			writeFileSync(join(mesh, "mesh.json"), JSON.stringify({ space: "prime", server }));
 			for (const job of ["loaded", "loaded-renew", "loaded-rotate"]) writeFileSync(join(root, job), "yes");
@@ -299,11 +299,21 @@ describe("mesh command", () => {
 		expect(output()).toContain(
 			kind === "failed" || kind === "malformed"
 				? "Cannot read cotal CLI version"
-				: `Cotal CLI: ${kind === "mismatch" ? "0.80.0" : "0.79.0"}`,
+				: `Cotal CLI: ${kind === "mismatch" ? "0.79.0" : "0.202.6"}`,
 		);
 		expect(output()).not.toContain(seed);
 		const source = readFileSync(new URL("../src/cli/mesh-command.ts", import.meta.url), "utf8");
 		expect(source).not.toMatch(/from ["'](?:@cotal-ai|@nats-io|nats)/);
+	});
+
+	it("refuses rotation with an old CLI before stopping jobs", async () => {
+		await command("install");
+		configure({ versionOutput: "cotal-ai 0.79.0" });
+		rmSync(join(root, "events.jsonl"));
+		await command("rotate");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("required 0.202.6");
+		expect(events().filter((event) => ["bootout", "bootstrap"].includes(event.args[0]!))).toEqual([]);
 	});
 
 	it("installs in order, accepts serving with exit 1, and preserves an existing signer", async () => {
@@ -317,7 +327,7 @@ describe("mesh command", () => {
 			"launchctl bootstrap",
 			"cotal up",
 			"cotal status",
-			"cotal mint",
+			"cotal auth",
 			"launchctl bootstrap",
 			"cotal doctor",
 			"launchctl bootstrap",
@@ -351,15 +361,21 @@ describe("mesh command", () => {
 		expect(lstatSync(mesh).mode & 0o777).toBe(0o700);
 		expect(lstatSync(join(mesh, ".cotal")).mode & 0o777).toBe(0o700);
 		expect(readFileSync(join(mesh, "signer.json"), "utf8")).toBe(seed);
+		expect(events().find((event) => event.args[0] === "auth")?.args).toEqual([
+			"auth",
+			"signer",
+			"--out",
+			"signer.json",
+		]);
 		await command("uninstall");
 		await command("install");
-		expect(events().filter((event) => event.args[0] === "mint")).toHaveLength(1);
+		expect(events().filter((event) => event.args[0] === "auth")).toHaveLength(1);
 		for (const event of events().filter((event) => event.tool === "cotal" && event.args[0] !== "--version"))
 			expect(event).toMatchObject({ cwd: mesh, cotalRoot: mesh, home: join(mesh, "home"), skipSeed: "1" });
 		expect(output()).not.toContain(seed);
 	});
 
-	it.each(["bootstrap", "readiness", "mint"])("cleans a failed %s step and retains the mesh home", async (step) => {
+	it.each(["bootstrap", "readiness", "auth"])("cleans a failed %s step and retains the mesh home", async (step) => {
 		configure(step === "readiness" ? { notReady: true } : { fail: step });
 		await command("install");
 		expect(process.exitCode).toBe(1);
@@ -446,17 +462,17 @@ describe("mesh command", () => {
 		["uninstall", "renew"],
 	] as const)("retains only the unconfirmed plist when %s cannot confirm bootout (%s)", async (step, stalled) => {
 		if (step === "uninstall") await command("install");
-		configure({ stalledBootout: stalled, fail: step === "rollback" ? "mint" : "" });
+		configure({ stalledBootout: stalled, fail: step === "rollback" ? "auth" : "" });
 		await command(step === "rollback" ? "install" : "uninstall");
 		expect(process.exitCode).toBe(1);
 		expect(existsSync(plist)).toBe(stalled === true);
 		expect(existsSync(join(root, "loaded"))).toBe(stalled === true);
-		// Rollback after a failed mint has no renewal job to stall.
+		// Rollback after a failed signer export has no renewal job to stall.
 		expect(existsSync(plist.replace(".plist", ".renew.plist"))).toBe(step === "uninstall");
 		expect(now).toBe(step === "uninstall" && stalled === true ? 60_000 : 30_000);
 		const label = stalled === true ? "ai.prime.mesh.test" : "ai.prime.mesh.test.renew";
 		expect(output()).toContain(`${label}: Mesh launchd service is still loaded after bootout`);
-		if (step === "rollback") expect(output()).toContain("cotal mint --signer failed (exit 2); rollback incomplete:");
+		if (step === "rollback") expect(output()).toContain("cotal auth signer failed (exit 2); rollback incomplete:");
 	});
 
 	it.each(["absent-label", "absent-plist", "nonzero-bootout", "absent-main"])("uninstalls with %s", async (state) => {
@@ -599,6 +615,12 @@ describe("mesh command", () => {
 		expect(output()).toContain("Service log: 17 bytes");
 		expect(output()).toContain("Launchd last exit code: 78");
 		expect(output()).toContain("Session session-a: 5 unacknowledged");
+		expect(subprocessTools.execFile).toHaveBeenCalledWith(
+			expect.stringContaining("cotal"),
+			["doctor", "auth"],
+			expect.objectContaining({ timeout: 30_000 }),
+			expect.any(Function),
+		);
 		expect(output()).toContain("Auth: healthy");
 		for (const event of events().filter((event) => event.tool === "cotal")) expect(event.skipSeed).toBe("1");
 		const pending = events().filter((event) => event.args[0] === "deliver");

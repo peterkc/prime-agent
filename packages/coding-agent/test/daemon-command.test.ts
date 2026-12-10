@@ -528,7 +528,9 @@ if (config.leave) unlinkSync(${JSON.stringify(enrollment)});
 if (config.directory) writeFileSync(${JSON.stringify(directory)}, "{}");
 if (config.fail) process.exit(1);
 if (config.killed) process.kill(process.pid, "SIGKILL");
-console.log(config.invalid ? "bad counts" : JSON.stringify(config));
+const durable = process.argv[process.argv.indexOf("--durable") + 1];
+const result = { kind: "pending-dm-durable", durable, pending: config.pending, ackPending: config.ackPending, ...config.result };
+console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { schemaVersion: 1, command: "deliver", outcome: "ok", completeness: "complete", result, ...config.envelope }));
 `,
 				{ mode: 0o700 },
 			);
@@ -615,6 +617,24 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 			await run();
 			expect(process.exitCode).toBe(1);
 			expect(consoleErrorMessages.join(" ")).toContain("5 unacknowledged mesh messages");
+			expect(deletions()).toEqual([]);
+		});
+		it.each([
+			{ receipt: { pending: 0, ackPending: 0 } },
+			{ envelope: { schemaVersion: 2 } },
+			{ envelope: { command: "other" } },
+			{ envelope: { outcome: "partial" } },
+			{ envelope: { completeness: "partial" } },
+			{ result: { kind: "wrong" } },
+			{ result: { durable: "other" } },
+			{ result: { pending: -1 } },
+			{ result: { ackPending: 0.5 } },
+			{ result: { pending: Number.MAX_SAFE_INTEGER, ackPending: 1 } },
+		])("refuses invalid Cotal pending receipt %j without deletion", async (invalid) => {
+			writeJson(control, { pending: 0, ackPending: 0, ...invalid });
+			await run();
+			expect(process.exitCode).toBe(1);
+			expect(consoleErrorMessages.join(" ")).toContain("invalid counts");
 			expect(deletions()).toEqual([]);
 		});
 		it.each([

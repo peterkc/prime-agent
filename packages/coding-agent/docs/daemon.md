@@ -219,10 +219,10 @@ operator approval; after approval, run `prime-agent restart` after changing it.
 The default, `"native"`, keeps existing family messaging unchanged.
 
 On macOS, `prime-agent mesh install` creates `<agent dir>/mesh`, starts a launchd agent,
-waits for the broker, and creates the private signer. It requires Cotal CLI 0.79.0 on
+waits for the broker, and creates the private signer. It requires Cotal CLI 0.202.6 on
 `PATH`. Install and doctor refuse any other version, malformed output or version-read
 failure before installation changes or doctor diagnostics. The CLI header decides
-compatibility, not adapter versions. Keep the resolved executable at 0.79.0; an external
+compatibility, not adapter versions. Keep the resolved executable at 0.202.6; an external
 upgrade after installation is not prevented.
 The service runs `cotal up --space prime --server <URL> --no-manager` in the mesh home,
 with `COTAL_HOME=<mesh home>/home`. Options are `--mesh-home`, `--server nats://127.0.0.1:<port>`

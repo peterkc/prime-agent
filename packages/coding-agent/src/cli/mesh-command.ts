@@ -115,7 +115,7 @@ function requireSuccess(result: ToolResult, step: string): void {
 	if (result.code !== 0) throw new Error(`${step} failed (exit ${result.code})`);
 }
 
-const REQUIRED_COTAL_VERSION = "0.79.0";
+const REQUIRED_COTAL_VERSION = "0.202.6";
 
 async function readCotalVersion(cotal: string, options: MeshOptions): Promise<string> {
 	try {
@@ -475,12 +475,9 @@ async function install(options: MeshOptions, launchctl: string, target: string, 
 		);
 		await waitForBroker(cotal, options, runtime, "prime");
 		if (!existsSync(join(options.meshHome, "signer.json"))) {
-			requireSuccess(
-				await runTool(cotal, ["mint", "--signer", "--out", "signer.json"], options),
-				"cotal mint --signer",
-			);
+			requireSuccess(await runTool(cotal, ["auth", "signer", "--out", "signer.json"], options), "cotal auth signer");
 			if (!existsSync(join(options.meshHome, "signer.json")))
-				throw new Error("cotal mint did not create signer.json");
+				throw new Error("cotal auth signer did not create signer.json");
 		}
 		await writeFile(renewal.plist, agentPlist(options, cotal, "renewal"), { flag: "wx", mode: 0o600 });
 		requireSuccess(
@@ -514,7 +511,7 @@ interface SystemCredential {
 const SYSTEM_CREDENTIAL_FILES = ["membership-observer.creds", "connection-evictor.creds"] as const;
 
 async function systemCredential(options: MeshOptions, space: string, file: string): Promise<SystemCredential> {
-	// Cotal 0.79.0 spaceSegment: lowercase hex of the space's UTF-8 bytes, under .cotal (not auth).
+	// Cotal spaceSegment: lowercase hex of the space's UTF-8 bytes, under .cotal (not auth).
 	const directory = join(options.meshHome, ".cotal", `space.${Buffer.from(space, "utf8").toString("hex")}`);
 	try {
 		const text = await readFile(join(directory, file), "utf8");
@@ -929,7 +926,7 @@ export async function runMeshCommand(args: readonly string[], runtime: MeshRunti
 		if (command === "status" || command === "doctor") {
 			await status(options, launchctl, target, runtime);
 			if (command === "doctor") {
-				const auth = await runTool(await executable("cotal"), ["doctor", "auth"], options);
+				const auth = await runTool(await executable("cotal"), ["doctor", "auth"], options, 30_000);
 				requireSuccess(auth, "cotal doctor auth");
 				console.log("Auth: healthy");
 			}

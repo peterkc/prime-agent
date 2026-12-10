@@ -75,16 +75,35 @@ export async function meshConfig(
 	return { space: config.space, server: config.server };
 }
 
-function pendingCount(stdout: string): number {
-	let value: unknown;
+function pendingCount(stdout: string, durable: string): number {
+	let receipt: unknown;
 	try {
-		value = JSON.parse(stdout.split(/\r?\n/, 1)[0]!);
+		receipt = JSON.parse(stdout);
 	} catch {
 		throw new Error("cotal deliver pending returned invalid counts");
 	}
 	if (
+		!receipt ||
+		typeof receipt !== "object" ||
+		!("schemaVersion" in receipt) ||
+		receipt.schemaVersion !== 1 ||
+		!("command" in receipt) ||
+		receipt.command !== "deliver" ||
+		!("outcome" in receipt) ||
+		receipt.outcome !== "ok" ||
+		!("completeness" in receipt) ||
+		receipt.completeness !== "complete" ||
+		!("result" in receipt)
+	)
+		throw new Error("cotal deliver pending returned invalid counts");
+	const value = receipt.result;
+	if (
 		!value ||
 		typeof value !== "object" ||
+		!("kind" in value) ||
+		value.kind !== "pending-dm-durable" ||
+		!("durable" in value) ||
+		value.durable !== durable ||
 		!("pending" in value) ||
 		!("ackPending" in value) ||
 		typeof value.pending !== "number" ||
@@ -161,7 +180,7 @@ export async function meshSessionPending(
 	) {
 		throw new Error(`Mesh enrollment ${file}: unreadable record`);
 	}
-	// Cotal 0.79.0 dmDurable("local", id, uid).
+	// Cotal dmDurable("local", id, uid).
 	const durable = `dm_local-${record.identity.id}-${record.lifecycleUid}`;
 	const pending = await runTool(
 		cotal,
@@ -188,7 +207,7 @@ export async function meshSessionPending(
 	if (pending.code !== 0) {
 		return { status: "unavailable" };
 	}
-	return { status: "count", count: pendingCount(pending.stdout) };
+	return { status: "count", count: pendingCount(pending.stdout, durable) };
 }
 
 export async function sessionPendingForDelete(
