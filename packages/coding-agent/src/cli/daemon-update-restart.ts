@@ -128,7 +128,9 @@ export function buildDaemonUpdateRestartReport(status: DaemonUpdateRestartStatus
 	if (status.phase === "failed") {
 		report.warnings.push(`Updated, but could not restart the daemon (${status.message ?? "unknown error"}).`);
 		report.warnings.push(
-			"The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
+			status.successor || status.counts.restored > 0 || status.counts.failed > 0
+				? "Keep restored sessions running. Inspect the recovery status and retry incomplete recovery with `prime-agent daemon restart --force` on the same socket."
+				: "The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
 		);
 	}
 	if (status.phase !== "complete" && status.phase !== "failed") {

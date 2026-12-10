@@ -267,7 +267,7 @@ describe("formatDaemonReconnectBanner", () => {
 });
 
 describe("buildDaemonUpdateRestartReport", () => {
-	it("reports recovery results when the daemon restart fails", () => {
+	it("#178 reports recovery results without a shutdown recommendation when the daemon restart partially fails", () => {
 		const report = buildDaemonUpdateRestartReport({
 			version: 1,
 			requestId: "test-request",
@@ -284,9 +284,25 @@ describe("buildDaemonUpdateRestartReport", () => {
 		expect(report.info).toEqual(["Restored 2 daemon sessions", "Resumed 1 interrupted session"]);
 		expect(report.warnings).toEqual([
 			"Updated, but could not restart the daemon (could not stop predecessor).",
-			"The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
+			expect.stringContaining("recovery"),
 			"1 daemon session could not be restored.",
 			"Could not restore /tmp/failed.jsonl: create failed",
 		]);
+		expect(report.warnings.join("\n")).not.toContain("prime-agent shutdown");
+	});
+
+	it("#178 keeps the pre-stop refusal guidance", () => {
+		const report = buildDaemonUpdateRestartReport({
+			version: 1,
+			requestId: "refused",
+			socketPath: "/tmp/custom-daemon.sock",
+			phase: "failed",
+			coordinator: { pid: process.pid },
+			counts: { total: 0, restored: 0, resumed: 0, failed: 0 },
+			message: "restart refused",
+			startedAt: "now",
+			updatedAt: "now",
+		});
+		expect(report.warnings.join("\n")).toContain("prime-agent shutdown");
 	});
 });

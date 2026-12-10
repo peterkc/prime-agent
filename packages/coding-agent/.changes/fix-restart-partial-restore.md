@@ -1,0 +1,1 @@
+- Fixed daemon update-restart recovery so failed session restore steps retain their manifest and can be retried without replaying completed work.
