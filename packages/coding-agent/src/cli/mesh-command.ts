@@ -882,17 +882,15 @@ async function status(
 		console.log(`${stream}: ${consumers[index]} consumers / 1000`);
 	for (const file of records) {
 		const sessionId = file.slice(0, -5);
-		const pending = await meshSessionPending(cotal, options, config, sessionId);
-		if (pending.status === "left") {
+		const pending = await meshSessionPending(cotal, options, config, sessionId).catch(() => undefined);
+		if (pending?.status === "left") {
 			console.log(`Session ${sessionId}: left during the check`);
-			continue;
-		}
-		if (pending.status === "unavailable") {
+		} else if (pending?.status === "count") {
+			console.log(`Session ${sessionId}: ${pending.count} unacknowledged`);
+		} else {
 			console.log(`Session ${sessionId}: count unavailable`);
 			countUnavailable = true;
-			continue;
 		}
-		console.log(`Session ${sessionId}: ${pending.count} unacknowledged`);
 	}
 	if (job && job.code !== 0) throw new Error("Mesh launchd service is absent or inaccessible");
 	if (renewal && renewal.code !== 0) throw new Error("Mesh credential renewal job is absent; reinstall the mesh");

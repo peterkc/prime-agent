@@ -527,6 +527,7 @@ if (config.change) writeFileSync(${JSON.stringify(enrollment)}, "{}");
 if (config.leave) unlinkSync(${JSON.stringify(enrollment)});
 if (config.directory) writeFileSync(${JSON.stringify(directory)}, "{}");
 if (config.fail) process.exit(1);
+if (config.killed) process.kill(process.pid, "SIGKILL");
 console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 `,
 				{ mode: 0o700 },
@@ -762,6 +763,7 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 		});
 		it.each([
 			"fail",
+			"killed",
 			"invalid",
 			"change",
 			"leave",
@@ -772,7 +774,7 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 			"bad-config",
 			"bad-directory",
 			"dangling-directory",
-		])("refuses unreadable or changing mesh state (%s)", async (kind) => {
+		])("pi-072fh refuses unreadable or changing mesh state (%s)", async (kind) => {
 			writeJson(control, { pending: 0, ackPending: 0, [kind]: true });
 			if (kind === "dangling") {
 				rmSync(enrollment);
@@ -791,7 +793,9 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 			if (kind === "bad-config") writeFileSync(join(folder, "mesh", "mesh.json"), "{}");
 			await run();
 			expect(process.exitCode).toBe(1);
-			expect(consoleErrorMessages.join(" ")).toMatch(/mesh|Mesh|counts|ENOENT/);
+			expect(consoleErrorMessages.join(" ")).toMatch(
+				kind === "killed" ? /cotal deliver could not complete/ : /mesh|Mesh|counts|ENOENT/,
+			);
 			expect(deletions()).toEqual([]);
 		});
 	});
