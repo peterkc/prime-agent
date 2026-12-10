@@ -1,0 +1,1 @@
+- Fixed durable session actions remaining stuck after deferred dispatch, blocking completion and restart readiness ([#172](https://github.com/peterkc/prime-agent/issues/172)).

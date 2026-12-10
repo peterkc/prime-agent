@@ -2202,6 +2202,87 @@ describe("AgentSession queue regressions", () => {
 		expect(getUserTexts(harness)).toEqual(["start"]);
 	});
 
+	it.each([
+		{ name: "restart epoch", count: 1, delivered: 1 },
+		{ name: "busy handoff", count: 1, delivered: 1 },
+		{ name: "mixed batch", count: 2, delivered: 1 },
+		{ name: "undelivered batch", count: 2, delivered: 0 },
+	])("#172 settles only durable actions after deferred dispatch: $name", async ({ name, count, delivered }) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const store = fenceInternals(harness)._actionStore;
+		session.setFollowUpMode("all");
+		harness.setResponses([fauxAssistantMessage("done")]);
+		const texts = Array.from({ length: count }, (_, index) => `message ${index}`);
+		const waiters = [];
+		withStreaming(harness, true);
+		try {
+			for (const text of texts) {
+				const delivery = session.waitForAgentMessagePromptDelivery(text);
+				const completion = session.waitForAgentMessagePromptCompletion(text);
+				expect(await session.followUp(text, undefined, { agentMessageId: text })).toBe(true);
+				const action = store.queuedActions().at(-1);
+				if (!action) throw new Error("Expected queued turn action");
+				waiters.push({ delivery, completion, ticket: store.ticketFor(action).ticket });
+			}
+		} finally {
+			withStreaming(harness, false);
+		}
+
+		const error = new Error("deferred dispatch failed");
+		const busy = vi.spyOn(session, "isBashRunning", "get");
+		const prompt = vi.spyOn(session.agent, "prompt").mockImplementationOnce(async (messages) => {
+			const batch = Array.isArray(messages) ? messages : [messages];
+			const userMessages = batch.filter((message) => message.role === "user");
+			expect(userMessages.map(getMessageText)).toEqual(texts);
+			session.agent.state.messages.push(...userMessages.slice(0, delivered));
+			if (name === "busy handoff") busy.mockReturnValue(true);
+			else session.abortForUpdateRestart();
+			throw error;
+		});
+		try {
+			session.resumeQueuedWork();
+			await session.waitForSessionInputIdle();
+			expect(session.unfinishedActionCount).toBe(count - delivered);
+			expect(session.isSessionActive).toBe(count !== delivered || name === "busy handoff");
+			expect(session.getFollowUpMessages()).toEqual(texts.slice(delivered));
+			expect(getUserTexts(harness)).toEqual(texts.slice(0, delivered));
+			for (const [index, waiter] of waiters.entries()) {
+				// Race against an immediately resolved sentinel so a missing settlement fails, not hangs.
+				const observed = <T>(promise: Promise<T>) => Promise.race([promise, Promise.resolve("pending")]);
+				if (index < delivered) {
+					await expect(observed(waiter.ticket.delivered)).resolves.toEqual({ status: "delivered" });
+					await expect(observed(waiter.delivery)).resolves.toBeUndefined();
+					await expect(observed(waiter.ticket.completed)).rejects.toBe(error);
+					await expect(observed(waiter.completion)).rejects.toBe(error);
+				} else {
+					await expect(observed(waiter.ticket.delivered)).resolves.toBe("pending");
+					await expect(observed(waiter.delivery)).resolves.toBe("pending");
+					await expect(observed(waiter.ticket.completed)).resolves.toBe("pending");
+					await expect(observed(waiter.completion)).resolves.toBe("pending");
+				}
+			}
+		} finally {
+			busy.mockRestore();
+		}
+		session.resumeQueuedWork();
+		await session.waitForSessionInputIdle();
+		expect(session.unfinishedActionCount).toBe(0);
+		expect(session.isSessionActive).toBe(false);
+		expect(session.getSessionActionRecoverySnapshot().actions).toEqual([]);
+		await session.waitForSessionInputCheckpoint();
+		await session.waitForIdle();
+		expect(getUserTexts(harness)).toEqual(texts);
+		expect(prompt).toHaveBeenCalledTimes(delivered === count ? 1 : 2);
+		for (const waiter of waiters.slice(delivered)) {
+			await expect(waiter.ticket.delivered).resolves.toEqual({ status: "delivered" });
+			await expect(waiter.delivery).resolves.toBeUndefined();
+			await expect(waiter.ticket.completed).resolves.toBeUndefined();
+			await expect(waiter.completion).resolves.toBeUndefined();
+		}
+	});
+
 	it("ENG-4530: retries only undelivered input after partial scheduler delivery", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
