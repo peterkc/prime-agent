@@ -15,7 +15,14 @@ import {
 	DAEMON_SCHEMA_ID,
 	type DaemonRuntimeIdentity,
 } from "../modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketDir, defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	assertExistingSharedDefaultDaemonSocketDir,
+	DaemonSocketDirectoryError,
+	defaultDaemonSocketDir,
+	defaultDaemonSocketPath,
+	isInDefaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 import { createDaemonStateRootMatcher } from "../modes/daemon/daemon-state-root.js";
 import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js";
 import { acquireDaemonShutdownAdmission } from "../modes/daemon/daemon-supervisor-ownership.js";
@@ -244,6 +251,7 @@ function scanSocketDir(): string[] {
 		return [];
 	}
 	const dir = defaultDaemonSocketDir();
+	assertExistingSharedDefaultDaemonSocketDir();
 	if (!existsSync(dir)) {
 		return [];
 	}
@@ -277,8 +285,9 @@ async function probeDaemon(socketPath: string): Promise<ProbeResult> {
 	const client = new DaemonClient(socketPath);
 	try {
 		await client.connect(300);
-	} catch {
+	} catch (error) {
 		client.close();
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return { reachable: false };
 	}
 	try {
@@ -907,6 +916,7 @@ async function terminateVerifiedListener(
 	if (getProcessStartId(listener.pid) !== processStartId) {
 		return false;
 	}
+	if (isInDefaultDaemonSocketDir(listener.socketPath)) assertExistingSharedDefaultDaemonSocketDir();
 	killDaemon(listener.pid);
 	const deadline = Date.now() + 1000;
 	while (getProcessStartId(listener.pid) === processStartId && Date.now() < deadline) {
@@ -917,6 +927,7 @@ async function terminateVerifiedListener(
 		if (getProcessStartId(listener.pid) !== processStartId) {
 			return false;
 		}
+		if (isInDefaultDaemonSocketDir(listener.socketPath)) assertExistingSharedDefaultDaemonSocketDir();
 		try {
 			process.kill(listener.pid, "SIGKILL");
 		} catch {
@@ -1011,6 +1022,7 @@ async function forceStopTrackedWorkers(
 	const failures: string[] = [];
 	for (const worker of findTrackedWorkers(supervisorSocketPath)) {
 		const { descriptor } = worker;
+		if (isInDefaultDaemonSocketDir(descriptor.socketPath)) assertExistingSharedDefaultDaemonSocketDir();
 		let cleanupWorkerRecords = await stopTrackedProcess(descriptor.pid, descriptor.processStartId, assertAdmission);
 		if (!cleanupWorkerRecords) {
 			failures.push(`could not safely stop worker ${descriptor.workerId} (pid ${descriptor.pid})`);
@@ -1279,6 +1291,7 @@ async function reapReachableDaemon(socketPath: string, pid: number | undefined):
 }
 
 function removeSocketFile(socketPath: string): boolean {
+	if (isInDefaultDaemonSocketDir(socketPath)) assertExistingSharedDefaultDaemonSocketDir();
 	try {
 		if (existsSync(socketPath)) {
 			unlinkSync(socketPath);
@@ -1322,7 +1335,8 @@ async function canConnectToSocket(socketPath: string, timeoutMs: number): Promis
 	try {
 		await client.connect(timeoutMs);
 		return true;
-	} catch {
+	} catch (error) {
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return false;
 	} finally {
 		client.close();
@@ -1338,8 +1352,9 @@ async function shutdownDaemon(socketPath: string, force: boolean): Promise<boole
 	const client = new DaemonClient(socketPath);
 	try {
 		await client.connect(1000);
-	} catch {
+	} catch (error) {
 		client.close();
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return false;
 	}
 	try {

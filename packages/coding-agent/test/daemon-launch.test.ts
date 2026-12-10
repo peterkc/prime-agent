@@ -18,7 +18,7 @@ import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getDaemonLogPath, VERSION } from "../src/config.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
+import { defaultDaemonSocketDir, defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import * as childProcess from "../src/utils/child-process.js";
 
 vi.mock("node:fs", { spy: true });
@@ -178,6 +178,26 @@ server.listen(socketPath, () => process.stdout.write("ready\\n"));`,
 	};
 }
 
+// test-policy: allow conditional-or-disabled-test -- Unix directory modes do not apply to Windows named pipes.
+it.skipIf(process.platform === "win32").each([
+	["session probe", probeRunningDaemonSessions],
+	["version probe", probeDaemonVersion],
+	["shutdown probe", shutdownDaemonAndWait],
+] as const)("#175 %s surfaces shared directory refusal", async (_name, probe) => {
+	const root = mkdtempSync("/tmp/pa175-probe-");
+	vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+	const dir = defaultDaemonSocketDir();
+	try {
+		mkdirSync(dir, { mode: 0o700 });
+		fs.chmodSync(dir, 0o755);
+		await expect(probe(join(dir, "daemon.sock"))).rejects.toThrow(/0700 permissions/);
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 describe("probeRunningDaemonSessions", () => {
 	const cleanups: Array<() => Promise<void>> = [];
 	afterEach(async () => {
@@ -220,49 +240,6 @@ describe("probeRunningDaemonSessions", () => {
 });
 
 describe("shouldStartDaemonEarly", () => {
-	// test-policy: allow conditional-or-disabled-test -- Unix directory ownership and permissions do not apply to Windows named pipes.
-	it.skipIf(process.platform === "win32").each([
-		["loose", "existing", /0700 permissions/],
-		["foreign-owned", "existing", /not owned by the current user/],
-		["loose", "creation conflict", /0700 permissions/],
-		["foreign-owned", "creation conflict", /not owned by the current user/],
-	] as const)("#175 refuses a %s default socket directory (%s) before connecting", async (kind, state, error) => {
-		const root = mkdtempSync("/tmp/pa175-client-");
-		try {
-			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
-			vi.stubEnv("PI_STARTUP_BENCHMARK", "0");
-			vi.spyOn(repository, "repositoryDaemon").mockReturnValue(undefined);
-			const parent = fs.lstatSync("/tmp");
-			const directory = fs.lstatSync(root);
-			if (kind === "loose") directory.mode = 0o040755;
-			else directory.uid += 1;
-			let creationConflict = state === "creation conflict";
-			vi.spyOn(fs, "lstatSync").mockImplementation((path) => {
-				if (path === "/tmp") return parent;
-				return creationConflict ? undefined : directory;
-			});
-			if (creationConflict) {
-				vi.spyOn(fs, "mkdirSync").mockImplementationOnce(() => {
-					creationConflict = false;
-					throw Object.assign(new Error("directory exists"), { code: "EEXIST" });
-				});
-			}
-			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
-			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
-				throw new Error("unexpected spawn");
-			});
-			await expect(ensureInteractiveDaemonRunning(defaultDaemonSocketPath())).rejects.toThrow(error);
-			expect(connects).not.toHaveBeenCalled();
-			expect(spawn).not.toHaveBeenCalled();
-		} finally {
-			vi.mocked(fs.lstatSync).mockReset();
-			vi.mocked(fs.mkdirSync).mockReset();
-			vi.restoreAllMocks();
-			vi.unstubAllEnvs();
-			rmSync(root, { recursive: true, force: true });
-		}
-	});
-
 	it.each([
 		["--cwd", "B"],
 		["--cwd", "A", "--cwd", "B"],
@@ -351,6 +328,47 @@ describe("shouldStartDaemonEarly", () => {
 });
 
 describe("ensureInteractiveDaemonRunning", () => {
+	// test-policy: allow conditional-or-disabled-test -- Unix directory ownership and permissions do not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32").each([
+		["loose", "existing", /0700 permissions/],
+		["foreign-owned", "existing", /not owned by the current user/],
+		["loose", "creation conflict", /0700 permissions/],
+		["foreign-owned", "creation conflict", /not owned by the current user/],
+	] as const)("#175 refuses a %s default socket directory (%s) before connecting", async (kind, state, error) => {
+		const root = mkdtempSync("/tmp/pa175-client-");
+		try {
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			const parent = fs.lstatSync("/tmp");
+			const directory = fs.lstatSync(root);
+			if (kind === "loose") directory.mode = 0o040755;
+			else directory.uid += 1;
+			let creationConflict = state === "creation conflict";
+			vi.spyOn(fs, "lstatSync").mockImplementation((path) => {
+				if (path === "/tmp") return parent;
+				return creationConflict ? undefined : directory;
+			});
+			if (creationConflict) {
+				vi.spyOn(fs, "mkdirSync").mockImplementationOnce(() => {
+					creationConflict = false;
+					throw Object.assign(new Error("directory exists"), { code: "EEXIST" });
+				});
+			}
+			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
+			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+				throw new Error("unexpected spawn");
+			});
+			await expect(ensureInteractiveDaemonRunning(defaultDaemonSocketPath())).rejects.toThrow(error);
+			expect(connects).not.toHaveBeenCalled();
+			expect(spawn).not.toHaveBeenCalled();
+		} finally {
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.mocked(fs.mkdirSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	const cleanups: Array<() => Promise<void>> = [];
 	afterEach(async () => {
 		await Promise.all(cleanups.splice(0).map((fn) => fn()));

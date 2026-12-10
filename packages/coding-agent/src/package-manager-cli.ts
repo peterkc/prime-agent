@@ -73,7 +73,11 @@ import {
 	type DaemonUpdateRestartSession,
 	isUnknownDaemonCommandError,
 } from "./modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketPath, normalizeSocketPath } from "./modes/daemon/daemon-socket.js";
+import {
+	DaemonSocketDirectoryError,
+	defaultDaemonSocketPath,
+	normalizeSocketPath,
+} from "./modes/daemon/daemon-socket.js";
 import { readPersistedDaemonFolders } from "./modes/daemon/daemon-supervisor.js";
 import {
 	acquireDaemonShutdownAdmission,
@@ -1121,6 +1125,7 @@ export async function prepareDaemonUpdateRestart(
 		const hello = await client.waitForHello(2000).catch(() => undefined);
 		return await prepareConnectedDaemonUpdateRestart(client, socketPath, agentDir, hello);
 	} catch (error) {
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		if (!connected && pendingManifest && pendingManifest.sessions.length > 0) {
 			return pendingManifest;
 		}

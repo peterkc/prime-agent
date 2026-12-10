@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAgentDir } from "../src/config.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
+import { defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import {
 	acquireDaemonShutdownAdmission,
@@ -135,6 +145,33 @@ describe("daemon supervisor ownership registry", () => {
 			} finally {
 				vi.unstubAllEnvs();
 				rmSync(fallback, { recursive: true, force: true });
+			}
+		},
+	);
+
+	// test-policy: allow conditional-or-disabled-test -- Shared Unix directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32")(
+		"#175 only reads legacy ownership from a private shared directory",
+		async () => {
+			const paths = createPaths();
+			vi.stubEnv("TMPDIR", join(paths.root, "é".repeat(60)));
+			vi.stubEnv("HOME", join(paths.root, "home"));
+			vi.stubEnv(registryDirEnv, undefined);
+			const dir = defaultDaemonSocketDir();
+			mkdirSync(dir, { mode: 0o700 });
+			try {
+				const owner = await acquire({ ...paths, registryDir: join(dir, "supervisor-owners") });
+				try {
+					expect(listDaemonSupervisorSocketPathsForAgentDir(paths.agentDir)).toEqual([paths.socketPath]);
+					chmodSync(dir, 0o755);
+					expect(listDaemonSupervisorSocketPathsForAgentDir(paths.agentDir)).toEqual([]);
+				} finally {
+					chmodSync(dir, 0o700);
+					await owner.release();
+				}
+			} finally {
+				vi.unstubAllEnvs();
+				rmSync(dir, { recursive: true, force: true });
 			}
 		},
 	);

@@ -13,7 +13,7 @@ import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
 import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
-import { normalizeSocketPath } from "../src/modes/daemon/daemon-socket.js";
+import { ensureSharedDefaultDaemonSocketDir, normalizeSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import { RlmSpawnLedger, withPassiveRlmDescendantInfos } from "../src/modes/daemon/rlm-ledger.js";
 
 const daemonClientMock = vi.hoisted(() => {
@@ -975,6 +975,42 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 				vi.mocked(os.tmpdir).mockReset();
 				vi.restoreAllMocks();
 				rmSync(fallback, { recursive: true, force: true });
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	// test-policy: allow conditional-or-disabled-test -- Unix directory modes are not used by Windows named pipes.
+	it.skipIf(process.platform === "win32").each(["list", "sessions"])(
+		"#175 %s reports a shared directory refusal instead of a missing daemon",
+		async (command) => {
+			const root = mkdtempSync("/tmp/pa175-probe-");
+			const longRoot = join(root, "é".repeat(60));
+			vi.spyOn(os, "tmpdir").mockReturnValue(longRoot);
+			const dir = join(
+				"/tmp",
+				`prime-agent-${process.getuid?.()}-${createHash("sha256").update(longRoot).digest("hex").slice(0, 12)}`,
+			);
+			try {
+				mkdirSync(dir, { mode: 0o700 });
+				fs.chmodSync(dir, 0o755);
+				cp.execFileSync("git", ["init"], { cwd: root });
+				vi.spyOn(process, "cwd").mockReturnValue(root);
+				vi.stubEnv("PRIME_AGENT_SESSION_DIR", undefined);
+				vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect").mockImplementation(async function (
+					this: InstanceType<typeof daemonClientMock.MockDaemonClient>,
+				) {
+					ensureSharedDefaultDaemonSocketDir(this.socketPath);
+				});
+				const spawns = spawnMock.calls.length;
+				await handleDaemonCommand(["daemon", command]);
+				expect(process.exitCode).toBe(1);
+				expect(consoleErrorMessages.join(" ")).toContain("0700 permissions");
+				expect(spawnMock.calls).toHaveLength(spawns);
+			} finally {
+				vi.mocked(os.tmpdir).mockReset();
+				vi.unstubAllEnvs();
+				rmSync(dir, { recursive: true, force: true });
 				rmSync(root, { recursive: true, force: true });
 			}
 		},

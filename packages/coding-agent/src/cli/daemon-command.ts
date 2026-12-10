@@ -32,6 +32,7 @@ import {
 } from "../modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../modes/daemon/daemon-session-list.js";
 import {
+	DaemonSocketDirectoryError,
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
 	normalizeSocketPath,
@@ -959,7 +960,8 @@ async function canConnectToDaemon(socketPath: string, timeoutMs: number): Promis
 	try {
 		await client.connect(timeoutMs);
 		return true;
-	} catch {
+	} catch (error) {
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return false;
 	} finally {
 		client.close();

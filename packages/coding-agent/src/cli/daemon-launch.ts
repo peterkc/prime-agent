@@ -14,6 +14,7 @@ import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../modes/daemon/daemo
 import { getDaemonRuntimeIdentity } from "../modes/daemon/daemon-runtime-identity.js";
 import { isSessionSummaryBusy, type SessionSummary } from "../modes/daemon/daemon-session-list.js";
 import {
+	DaemonSocketDirectoryError,
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
 	isDefaultDaemonSocketPath,
@@ -65,7 +66,8 @@ async function canConnectToDaemon(socketPath: string, timeoutMs: number): Promis
 	try {
 		await client.connect(timeoutMs);
 		return true;
-	} catch {
+	} catch (error) {
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return false;
 	} finally {
 		client.close();
@@ -95,8 +97,9 @@ export async function probeDaemonVersion(socketPath: string, helloTimeoutMs = 20
 			await candidate.connect(timeoutMs);
 			client = candidate;
 			break;
-		} catch {
+		} catch (error) {
 			candidate.close();
+			if (error instanceof DaemonSocketDirectoryError) throw error;
 		}
 	}
 	if (!client) {
@@ -296,8 +299,9 @@ export async function probeRunningDaemonSessions(socketPath: string): Promise<Ru
 	const client = new DaemonClient(socketPath);
 	try {
 		await client.connect(1000);
-	} catch {
+	} catch (error) {
 		client.close();
+		if (error instanceof DaemonSocketDirectoryError) throw error;
 		return { reachable: false };
 	}
 	try {

@@ -310,10 +310,27 @@ export function defaultDaemonSocketDir(): string {
 	return defaultDaemonSocketLocation().dir;
 }
 
-export function ensureSharedDefaultDaemonSocketDir(socketPath: string): void {
+export class DaemonSocketDirectoryError extends Error {}
+
+export function ensureSharedDefaultDaemonSocketDir(socketPath?: string): void {
 	if (process.platform === "win32") return;
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
-	if (sharedParent && dirname(normalizeSocketPath(socketPath)) === dir) ensureSharedDaemonSocketDir(dir);
+	if (!sharedParent || (socketPath !== undefined && dirname(normalizeSocketPath(socketPath)) !== dir)) return;
+	try {
+		ensureSharedDaemonSocketDir(dir);
+	} catch (error) {
+		throw new DaemonSocketDirectoryError(error instanceof Error ? error.message : String(error), { cause: error });
+	}
+}
+
+/** Read-only consumers must not create the directory merely to inspect it. */
+export function assertExistingSharedDefaultDaemonSocketDir(): void {
+	const { dir, sharedParent } = defaultDaemonSocketLocation();
+	if (!sharedParent) return;
+	const existing = lstatSync(dir, { throwIfNoEntry: false });
+	if (!existing) return;
+	assertSafeSharedParent();
+	assertDaemonSocketDir(dir, existing, true);
 }
 
 function ensureSharedDaemonSocketDir(dir: string): void {
