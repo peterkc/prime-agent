@@ -747,6 +747,24 @@ describe("AgentSession queue characterization", () => {
 		}
 	});
 
+	it("#174 caps repeated admissions of one agent message ID", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const message = () => createAgentSessionMessage(agentMessagePayload("agentmsg-dup", "dup", session.sessionId));
+		const queue = () => session.queueAgentMessagePrompt("dup", "followUp", message());
+		withStreaming(harness, true);
+		try {
+			for (let index = 0; index < 20; index++) {
+				await expect(queue()).resolves.toBe(true);
+			}
+			await expect(queue()).rejects.toThrow(AgentMessageQueueCapacityError);
+			expect(session.unfinishedActionCount).toBe(20);
+		} finally {
+			withStreaming(harness, false);
+		}
+	});
+
 	it("#174 does not charge delivered next-turn records while their run is active", async () => {
 		const reached = createDeferred();
 		const release = createDeferred();

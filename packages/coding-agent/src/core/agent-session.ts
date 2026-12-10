@@ -7604,6 +7604,7 @@ export class AgentSession {
 		if (!isAgentSessionMessage(incoming)) return;
 
 		const pendingIds = new Set<string>();
+		let agentActions = 0;
 		const count = (message: AgentMessage) => {
 			if (isAgentSessionMessage(message)) pendingIds.add(message.details.id);
 		};
@@ -7611,11 +7612,15 @@ export class AgentSession {
 		for (const message of this._pendingNextTurnMessages) count(message);
 		for (const pending of this._actionStore.unfinishedActions()) {
 			if (pending.payload.kind !== "turn") continue;
+			const primary = primaryDeliveryRecord(pending);
+			if (!primary.durable && isAgentSessionMessage(primary.message)) agentActions++;
 			for (const record of pending.payload.records) {
 				if (!record.durable) count(record.message);
 			}
 		}
-		if (!pendingIds.has(incoming.details.id)) assertAgentMessageQueueCapacity(pendingIds.size);
+		assertAgentMessageQueueCapacity(
+			Math.max(pendingIds.has(incoming.details.id) ? 0 : pendingIds.size, agentActions),
+		);
 	}
 
 	private _admitSessionInput(
