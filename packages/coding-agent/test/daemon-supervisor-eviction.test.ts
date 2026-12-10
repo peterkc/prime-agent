@@ -437,6 +437,110 @@ describe("daemon supervisor whole-tree eviction", () => {
 		expect(supervisor.workers.get("blind")).toBe(worker);
 	});
 
+	it.each<{
+		name: string;
+		pull?: Partial<SessionSummary>;
+		push?: Partial<SessionSummary>;
+		wakeable?: boolean;
+		evict: boolean;
+	}>([
+		{ name: "busy pull", pull: { isSessionActive: true }, evict: false },
+		{ name: "attached pull", pull: { directAttachedClients: 1 }, evict: false },
+		{ name: "cron pull", pull: { hasRegisteredCronJob: true }, wakeable: true, evict: false },
+		{ name: "wake-blind heartbeat pull", pull: { hasRegisteredHeartbeat: true }, evict: false },
+		{ name: "running children pull", pull: { hasRunningRlmChildren: true }, evict: false },
+		{ name: "newer pull", pull: { lastActivityAt: "2026-08-01T11:58:00.000Z" }, evict: false },
+		{ name: "newer push", push: { lastActivityAt: "2026-08-01T11:58:00.000Z" }, evict: false },
+		{ name: "busy push", push: { isSessionActive: true }, evict: false },
+		{ name: "attached push", push: { directAttachedClients: 1 }, evict: false },
+		{ name: "cron push", push: { hasRegisteredCronJob: true }, wakeable: true, evict: false },
+		{ name: "wake-blind heartbeat push", push: { hasRegisteredHeartbeat: true }, evict: false },
+		{ name: "wakeable heartbeat pull", pull: { hasRegisteredHeartbeat: true }, wakeable: true, evict: true },
+		{ name: "invalid pull timestamp", pull: { lastActivityAt: "invalid" }, evict: true },
+		{ name: "invalid push timestamp", push: { lastActivityAt: "invalid" }, evict: true },
+		{
+			name: "both timestamps invalid",
+			pull: { lastActivityAt: "invalid" },
+			push: { lastActivityAt: "invalid" },
+			evict: false,
+		},
+		{ name: "unknown busy state", pull: { isSessionActive: undefined }, evict: false },
+		{ name: "unchanged idle", evict: true },
+	])("#173: reconciles roster and fenced list ($name)", async ({ pull, push, wakeable, evict }) => {
+		const now = Date.parse("2026-08-01T12:00:00.000Z");
+		const supervisor = makeSupervisor();
+		const idle = makeSummary("root", now);
+		const worker = makeWorker("worker", [idle]);
+		const sessionDir = wakeable
+			? getSessionsDir(supervisor.defaultSessionConfig.agentDir ?? "")
+			: join(supervisor.descriptorDir, "custom");
+		mkdirSync(sessionDir, { recursive: true });
+		worker.descriptor.sessionFile = join(sessionDir, "root.jsonl");
+		supervisor.workers.set("worker", worker);
+		seedSupervisorRoster(supervisor, worker);
+		let enterFence!: () => void;
+		const fenced = new Promise<void>((resolve) => {
+			enterFence = resolve;
+		});
+		let releaseFence!: () => void;
+		const release = new Promise<void>((resolve) => {
+			releaseFence = resolve;
+		});
+		worker
+			.client!.request.mockImplementationOnce(async () => success(undefined, "list", { sessions: [idle] }))
+			.mockImplementationOnce(async () => {
+				enterFence();
+				await release;
+				return success(undefined, "list", { sessions: [{ ...idle, ...pull }] });
+			});
+		const sweep = supervisor.runIdleEvictionSweep(now);
+		try {
+			await Promise.race([
+				fenced,
+				sweep.then(() => {
+					throw new Error("Sweep finished before fenced refresh");
+				}),
+			]);
+			expect(supervisor.idleEvictionFence).toBeDefined();
+			if (push) supervisor.writeRosterEntry(workerRosterEntryFromSummary({ ...idle, ...push }), worker);
+		} finally {
+			releaseFence();
+			await sweep;
+		}
+		if (evict) {
+			expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+			expect(supervisor.log).toHaveBeenCalledWith(expect.stringMatching(/idleMinutes=120 sessions=1$/));
+		} else expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(supervisor.workers.has("worker")).toBe(!evict);
+	});
+
+	it.each(["no sessions", "queued child", "pull-only busy child", "roster-only busy child"] as const)(
+		"#173: respects the worker tree (%s)",
+		async (kind) => {
+			const now = Date.parse("2026-08-01T12:00:00.000Z");
+			const supervisor = makeSupervisor();
+			const root = makeSummary("root", now);
+			const worker = makeWorker("worker", kind === "no sessions" ? [] : [root]);
+			supervisor.workers.set("worker", worker);
+			seedSupervisorRoster(supervisor, worker);
+			const child = makeSummary("child", now, { isSessionActive: true, parentActiveSessionId: "root" });
+			if (kind === "queued child" || kind === "roster-only busy child") {
+				supervisor.writeRosterEntry(
+					{
+						...workerRosterEntryFromSummary(child),
+						...(kind === "queued child" ? { queuedChild: true } : {}),
+					},
+					worker,
+				);
+			} else if (kind === "pull-only busy child") {
+				worker.client!.request.mockResolvedValue(success(undefined, "list", { sessions: [root, child] }));
+			}
+			await supervisor.runIdleEvictionSweep(now);
+			if (kind === "queued child") expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+			else expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		},
+	);
+
 	it("delegates capped child passivation only to live non-evictable workers", async () => {
 		const now = Date.parse("2026-08-01T12:00:00.000Z");
 		const supervisor = makeSupervisor();
