@@ -1185,7 +1185,12 @@ export class SettingsManager {
 			timeoutMs = trimmed === "" ? NaN : Number(trimmed);
 		}
 		if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-			throw new Error("Invalid httpIdleTimeoutMs setting: expected a non-negative number or 'disabled'");
+			const scope = this.projectSettings.httpIdleTimeoutMs !== undefined ? "project" : "global";
+			const dir = this.storage.getDirectory?.(scope);
+			const source = dir ? `${scope} settings file ${join(dir, "settings.json")}` : `${scope} settings`;
+			throw new Error(
+				`Invalid httpIdleTimeoutMs setting in ${source}: ${JSON.stringify(setting)} (expected a non-negative number or 'disabled')`,
+			);
 		}
 		return Math.floor(timeoutMs);
 	}

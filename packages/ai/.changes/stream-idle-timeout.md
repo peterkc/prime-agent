@@ -1,0 +1,1 @@
+- Fixed HTTP stream idle timeouts appearing as generic provider errors.

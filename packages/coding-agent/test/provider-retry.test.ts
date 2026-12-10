@@ -100,6 +100,7 @@ describe("providerWaitClass", () => {
 		// 503 "Service temporarily at capacity" burst observed 2026-09-13.
 		expect(providerWaitClass("server_error", 503)).toBe("transient");
 		expect(providerWaitClass("overloaded", 529)).toBe("transient");
+		expect(providerWaitClass("timeout", undefined)).toBe("transient");
 		expect(providerWaitClass("unknown", undefined)).toBe("transient"); // network errors carry no kind
 		// A live model briefly 404s on routing blips (observed killing active sessions).
 		expect(providerWaitClass("invalid_request", 404)).toBe("transient");
