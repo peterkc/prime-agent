@@ -298,6 +298,17 @@ async function waitForBootout(
 	throw new Error("Mesh launchd service is still loaded after bootout");
 }
 
+async function stopCotal(cotal: string, options: MeshOptions): Promise<void> {
+	const service = await readFile(options.plist, "utf8");
+	if (!service.includes(`<key>WorkingDirectory</key><string>${xml(options.meshHome)}</string>`))
+		throw new Error("Mesh home differs from the installed service; use its --mesh-home");
+	const root = join(options.meshHome, ".cotal");
+	if (!existsSync(root) || !(await lstat(root)).isDirectory())
+		throw new Error("Mesh home has no .cotal directory; install it first");
+	// SIGTERM makes foreground up exit 143, which KeepAlive treats as a restart.
+	requireSuccess(await runTool(cotal, ["down", "--yes"], options, 30_000), "cotal down");
+}
+
 function rotationBootPath(options: MeshOptions): string {
 	return join(options.meshHome, "rotation-boot.plist");
 }
@@ -700,10 +711,7 @@ async function rotateCredentials(options: MeshOptions, launchctl: string, runtim
 		}
 		if (!serviceWasRunning) {
 			try {
-				requireSuccess(
-					await runTool(launchctl, ["kill", "SIGTERM", targetOf(options)], options),
-					"launchctl kill restored service",
-				);
+				await stopCotal(cotal, options);
 			} catch (error) {
 				failures.push(`stop restored service: ${error instanceof Error ? error.message : "failed"}`);
 			}
@@ -950,9 +958,12 @@ export async function runMeshCommand(args: readonly string[], runtime: MeshRunti
 			case "start":
 				requireSuccess(await runTool(launchctl, ["kickstart", target], toolOptions), "launchctl kickstart");
 				break;
-			case "stop":
-				requireSuccess(await runTool(launchctl, ["kill", "SIGTERM", target], toolOptions), "launchctl kill");
+			case "stop": {
+				const cotal = await executable("cotal");
+				await requireCotalVersion(cotal, options);
+				await stopCotal(cotal, options);
 				break;
+			}
 			default: {
 				const unhandled: never = command;
 				return unhandled;
