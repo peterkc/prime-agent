@@ -494,6 +494,11 @@ export async function runDaemonMode(options: DaemonModeOptions): Promise<never> 
 
 type MeshMessageTerminal = "persisted" | "cleared" | "closed" | "other";
 
+interface MeshMessageAdmission {
+	readonly promise: Promise<{ status: AgentSessionMessageDeliveryStatus }>;
+	join(startTracking: () => void): void;
+}
+
 interface MeshMessageObserverGroup {
 	pending: number;
 	accepted: boolean;
@@ -552,10 +557,7 @@ export class AgentDaemon {
 	private readonly meshMessageIds = new WeakMap<AgentSession, Set<string>>();
 	private readonly meshObservers = new WeakMap<AgentSession, Map<string, MeshMessageObserverGroup>>();
 	private readonly meshDeferredOffers = new WeakSet<AgentSession>();
-	private readonly meshAdmissions = new WeakMap<
-		AgentSession,
-		Map<string, Promise<{ status: AgentSessionMessageDeliveryStatus }>>
-	>();
+	private readonly meshAdmissions = new WeakMap<AgentSession, Map<string, MeshMessageAdmission>>();
 	private meshReplacementOffered = false;
 	private meshFollowUpOffered = false;
 	private readonly meshSocketCleanups = new WeakMap<
@@ -6971,7 +6973,7 @@ export class AgentDaemon {
 				ids.delete(id);
 		};
 		const release = () => {
-			if (group && --group.pending === 0 && (!group.accepted || group.terminal)) group.cleanup();
+			if (group && --group.pending === 0) group.cleanup();
 			group = undefined;
 		};
 		const startTracking = () => {
@@ -7011,7 +7013,7 @@ export class AgentDaemon {
 			if (!existing || !manager.isEntryPersisted(existing.id)) messageIds.add(payload.id);
 			if (!this.supervisorClaims.has(client) || client.socket.destroyed) return;
 			const ids = messageIds;
-			let owner = client;
+			let owner: DaemonSocketClient | undefined = client;
 			let attemptToken = command.cotal!.attemptToken;
 			let reported: { client: DaemonSocketClient; attemptToken: string } | undefined;
 			let unregisterSocket: (() => void) | undefined;
@@ -7021,7 +7023,13 @@ export class AgentDaemon {
 			let cleaned = false;
 			const cleanup = () => {
 				if (groups.get(payload.id) !== tracking) return;
-				if (!tracking.terminal || tracking.pending === 0) groups.delete(payload.id);
+				if (
+					!tracking.terminal &&
+					(tracking.pending > 0 ||
+						(tracking.accepted && owner && this.supervisorClaims.has(owner) && !owner.socket.destroyed))
+				)
+					return;
+				if (tracking.pending === 0) groups.delete(payload.id);
 				if (cleaned) return;
 				cleaned = true;
 				unsubscribe?.();
@@ -7029,9 +7037,16 @@ export class AgentDaemon {
 				unregisterSocket?.();
 				unregisterOutcome?.();
 			};
+			const disconnect = () => {
+				unregisterSocket?.();
+				unregisterSocket = undefined;
+				owner = undefined;
+				tracking.accepted = false;
+				cleanup();
+			};
 			const report = () => {
 				const terminal = tracking.terminal;
-				if (!terminal || !this.supervisorClaims.has(owner) || owner.socket.destroyed) return;
+				if (!terminal || !owner || !this.supervisorClaims.has(owner) || owner.socket.destroyed) return;
 				if (reported?.client === owner && reported.attemptToken === attemptToken) return;
 				reported = { client: owner, attemptToken };
 				const frame =
@@ -7051,22 +7066,18 @@ export class AgentDaemon {
 				);
 			};
 			const check = () => {
+				if (owner && (!this.supervisorClaims.has(owner) || owner.socket.destroyed)) disconnect();
 				if (
-					!tracking.accepted ||
 					tracking.terminal ||
 					groups.get(payload.id) !== tracking ||
 					this.unsafeMeshSessions.has(recipientSession)
 				)
 					return;
-				if (!this.supervisorClaims.has(owner) || owner.socket.destroyed) {
-					cleanup();
-					return;
-				}
 				const entry = ownEntry();
 				if (!entry || !manager.isEntryPersisted(entry.id)) return;
 				tracking.terminal = "persisted";
 				cleanup();
-				report();
+				if (tracking.accepted) report();
 			};
 			const dropped = (error: unknown) => {
 				if (tracking.terminal || groups.get(payload.id) !== tracking) return;
@@ -7100,7 +7111,7 @@ export class AgentDaemon {
 					if (owner !== nextOwner) {
 						unregisterSocket?.();
 						owner = nextOwner;
-						unregisterSocket = this.registerMeshSocketCleanup(owner, cleanup);
+						unregisterSocket = this.registerMeshSocketCleanup(owner, disconnect);
 					}
 					attemptToken = nextAttemptToken;
 					tracking.accepted = true;
@@ -7113,7 +7124,7 @@ export class AgentDaemon {
 			unregisterDispose = recipientSession.registerDisposeCallback(() =>
 				Promise.resolve().then(() => dropped(new Error("Mesh recipient disposed before persistence"))),
 			);
-			unregisterSocket = this.registerMeshSocketCleanup(owner, cleanup);
+			unregisterSocket = this.registerMeshSocketCleanup(client, disconnect);
 			if (!ownEntry()) {
 				unregisterOutcome = recipientSession.observeAgentMessagePrompt(payload.id, (leg, error) => {
 					if (error) dropped(error);
@@ -7127,13 +7138,13 @@ export class AgentDaemon {
 		try {
 			if (this.unsafeMeshSessions.has(recipientSession)) throw new Error("Mesh session is held for replacement");
 			let status: AgentSessionMessageDeliveryStatus;
-			const admissions = this.meshAdmissions.get(recipientSession) ?? new Map();
+			const admissions = this.meshAdmissions.get(recipientSession) ?? new Map<string, MeshMessageAdmission>();
 			this.meshAdmissions.set(recipientSession, admissions);
 			let admission = admissions.get(payload.id);
 			if (admission) {
 				awaitingAdmission = true;
-				status = (await admission).status;
-				startTracking();
+				admission.join(startTracking);
+				status = (await admission.promise).status;
 			} else if (ownEntry()) {
 				startTracking();
 				status = "delivered";
@@ -7142,10 +7153,20 @@ export class AgentDaemon {
 				status = "queued";
 			} else {
 				awaitingAdmission = true;
-				admission = this.acceptAgentSessionMessage(target, payload, startTracking);
+				let waiting: Set<() => void> | undefined = new Set([startTracking]);
+				admission = {
+					promise: this.acceptAgentSessionMessage(target, payload, () => {
+						for (const track of waiting ?? []) track();
+						waiting = undefined;
+					}),
+					join: (track) => {
+						if (waiting) waiting.add(track);
+						else track();
+					},
+				};
 				admissions.set(payload.id, admission);
 				try {
-					status = (await admission).status;
+					status = (await admission.promise).status;
 				} finally {
 					admissions.delete(payload.id);
 				}

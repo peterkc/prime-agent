@@ -1,1 +1,2 @@
 - Fixed same-message mesh retries retaining duplicate observers or falsely dropping an accepted delivery when a retry fails ([#180](https://github.com/peterkc/prime-agent/issues/180)).
+- Fixed mesh receipts losing persistence or drop notifications when a shared delivery settles during admission or supervisor reconnect.

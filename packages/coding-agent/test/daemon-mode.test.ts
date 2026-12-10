@@ -5775,6 +5775,225 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
+	it("#180 reports persistence before disposal even when the receipt is pending", async () => {
+		const { live, h, receive } = await liveFixture();
+		const admitted = createDeferred();
+		const receipt = createDeferred();
+		const accept = live.session.acceptAgentMessagePrompt.bind(live.session);
+		vi.spyOn(live.session, "acceptAgentMessagePrompt").mockImplementationOnce(async (text, options) => {
+			await accept(text, options);
+			admitted.resolve();
+			await receipt.promise;
+		});
+		live.setResponses([fauxAssistantMessage("done")]);
+		const receiving = receive({
+			message: "durable",
+			cotal: { id: "durable", deliveryCount: 1, attemptToken: "first" },
+		});
+		try {
+			await admitted.promise;
+			await live.session.waitForSessionInputIdle();
+			const entry = live.sessionManager
+				.getEntries()
+				.find((entry) => entry.type === "custom_message" && entry.customType === "agent_message");
+			expect(entry && live.sessionManager.isEntryPersisted(entry.id)).toBe(true);
+			live.session.dispose();
+			await Promise.resolve();
+			expect(h.frames().filter((frame) => frame.cotalId === "durable")).toEqual([]);
+			receipt.resolve();
+			await receiving;
+			expect(
+				h.frames().filter((frame) => frame.command === "worker_deliver_message" || frame.cotalId === "durable"),
+			).toEqual([
+				expect.objectContaining({ command: "worker_deliver_message", success: true }),
+				{ type: "agent_message_persisted", cotalId: "durable", attemptToken: "first" },
+			]);
+		} finally {
+			receipt.resolve();
+			await Promise.allSettled([receiving]);
+			live.cleanup();
+		}
+	});
+
+	it.each(["before commit", "after commit"] as const)(
+		"#180 replays a cleared held follow-up for a duplicate joining %s",
+		async (timing) => {
+			const { live, h, started, release, receive } = await liveFixture(
+				{ initialGoal: { objective: "original goal" } },
+				true,
+			);
+			const entered = createDeferred();
+			const commit = createDeferred();
+			const admitted = createDeferred();
+			const joined = createDeferred();
+			const receipt = createDeferred();
+			const accept = live.session.acceptAgentMessagePrompt.bind(live.session);
+			const admission = vi
+				.spyOn(live.session, "acceptAgentMessagePrompt")
+				.mockImplementationOnce(async (text, options) => {
+					entered.resolve();
+					await commit.promise;
+					await accept(text, options);
+					admitted.resolve();
+					await receipt.promise;
+				});
+			live.session.setMeshFollowUpPending(true);
+			live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
+			const running = live.session.prompt("original");
+			const offer = (attemptToken: string) =>
+				receive({ message: "held", canWait: true, cotal: { id: "held-replay", deliveryCount: 2, attemptToken } });
+			let first: Promise<void> | undefined;
+			let second: Promise<void> | undefined;
+			try {
+				await started.promise;
+				const stopping = live.session.abort({ userStop: true });
+				release.resolve();
+				await stopping;
+				await running;
+				live.session.setMeshFollowUpPending(false);
+				first = offer("first");
+				await entered.promise;
+				if (timing === "after commit") {
+					commit.resolve();
+					await admitted.promise;
+				}
+				const queued = live.session.hasQueuedAgentMessage.bind(live.session);
+				vi.spyOn(live.session, "hasQueuedAgentMessage").mockImplementationOnce((id) => {
+					joined.resolve();
+					return queued(id);
+				});
+				second = offer("second");
+				await joined.promise;
+				if (timing === "before commit") {
+					expect(h.socket.listenerCount("close")).toBe(0);
+					commit.resolve();
+					await admitted.promise;
+				}
+				expect(admission).toHaveBeenCalledTimes(1);
+				expect(live.session.hasQueuedAgentMessage("agentmsg_held-replay")).toBe(true);
+				live.session.clearQueuedAgentMessages();
+				receipt.resolve();
+				await Promise.all([first, second]);
+				expect(h.frames().filter((frame) => frame.command === "worker_deliver_message")).toHaveLength(2);
+				expect(h.frames().filter((frame) => frame.cotalId === "held-replay")).toEqual(
+					["first", "second"].map((attemptToken) => ({
+						type: "agent_message_dropped",
+						cotalId: "held-replay",
+						attemptToken,
+						reason: "cleared",
+					})),
+				);
+				expect(h.socket.listenerCount("close")).toBe(0);
+			} finally {
+				commit.resolve();
+				receipt.resolve();
+				release.resolve();
+				await Promise.allSettled([first, second, running]);
+				live.cleanup();
+			}
+		},
+	);
+
+	it.each(["close", "revocation", "both close"] as const)(
+		"#180 keeps pending receipt observation after supervisor %s",
+		async (disconnect) => {
+			const { live, h, started, release, receive } = await liveFixture({}, true);
+			const admitted = createDeferred();
+			const receipt = createDeferred();
+			const joined = createDeferred();
+			const accept = live.session.acceptAgentMessagePrompt.bind(live.session);
+			vi.spyOn(live.session, "acceptAgentMessagePrompt").mockImplementationOnce(async (text, options) => {
+				await accept(text, options);
+				admitted.resolve();
+				await receipt.promise;
+			});
+			live.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			const running = live.session.prompt("original");
+			const secondWrites: Buffer[] = [];
+			const secondSocket = Object.assign(new EventEmitter(), {
+				destroyed: false,
+				end: vi.fn(),
+				write: (data: Buffer) => {
+					secondWrites.push(data);
+					return true;
+				},
+			});
+			const secondClient = {
+				...h.client,
+				authenticated: false,
+				socket: secondSocket,
+			} as unknown as DaemonSocketClient;
+			const cotal = { id: "pending-reconnect", deliveryCount: 1, attemptToken: "old" };
+			let first: Promise<void> | undefined;
+			let second: Promise<void> | undefined;
+			try {
+				await started.promise;
+				first = receive({ message: "same", cotal });
+				await admitted.promise;
+				await h.internals.handleLine(
+					secondClient,
+					JSON.stringify({
+						type: "worker_auth",
+						token: "token",
+						supervisorGeneration: "second",
+						supervisorPid: process.pid,
+						supervisorSocketPath: join(h.root, "supervisor.sock"),
+						agentMessageTransport: "cotal",
+					}),
+				);
+				const queued = live.session.hasQueuedAgentMessage.bind(live.session);
+				vi.spyOn(live.session, "hasQueuedAgentMessage").mockImplementationOnce((id) => {
+					joined.resolve();
+					return queued(id);
+				});
+				second = h.internals.receiveMeshMessage(secondClient, {
+					type: "worker_deliver_message",
+					targetActiveSessionId: "target",
+					sender: { sessionName: "peer" },
+					message: "same",
+					cotal: { ...cotal, deliveryCount: 2, attemptToken: "new" },
+				});
+				await joined.promise;
+				if (disconnect === "revocation") {
+					// Persist an unrelated entry with the old claim revoked but before its socket closes.
+					const unrelated = live.sessionManager.appendCustomEntry("unrelated", { value: 1 });
+					expect(live.sessionManager.isEntryPersisted(unrelated)).toBe(true);
+				} else h.socket.emit("close");
+				expect(h.socket.listenerCount("close")).toBe(0);
+				expect(live.session.hasQueuedAgentMessage("agentmsg_pending-reconnect")).toBe(true);
+				if (disconnect === "both close") {
+					secondSocket.destroyed = true;
+					secondSocket.emit("close");
+				} else live.session.clearQueuedAgentMessages();
+				receipt.resolve();
+				await Promise.all([first, second]);
+				const secondFrames = new PrivateFrameDecoder(isDaemonWorkerFrameHeader)
+					.push(Buffer.concat(secondWrites))
+					.map((frame) => JSON.parse(frame.payload.toString("utf8")));
+				expect(secondFrames.filter((frame) => frame.cotalId === cotal.id)).toEqual(
+					disconnect === "both close"
+						? []
+						: [{ type: "agent_message_dropped", cotalId: cotal.id, attemptToken: "new", reason: "cleared" }],
+				);
+				const outcomes = (live.session as unknown as { _agentMessageOutcomes: Map<string, unknown> })
+					._agentMessageOutcomes;
+				expect(outcomes.has("agentmsg_pending-reconnect")).toBe(false);
+				expect(h.frames().filter((frame) => frame.cotalId === cotal.id)).toEqual([]);
+				expect(secondSocket.listenerCount("close")).toBe(0);
+			} finally {
+				receipt.resolve();
+				release.resolve();
+				await Promise.allSettled([first, second, running]);
+				h.socket.emit("close");
+				secondSocket.emit("close");
+				live.cleanup();
+			}
+		},
+	);
+
 	it("#180 clears disconnected custody when the queued owner is cleared", async () => {
 		const { live, h, started, release, receive } = await liveFixture({}, true);
 		const ids = (h.internals as unknown as { meshMessageIds: WeakMap<AgentSession, Set<string>> }).meshMessageIds;
@@ -7113,7 +7332,7 @@ describe("mesh worker persistence", () => {
 		const live = await createHarness({ persistSession: true });
 		const fence = createDeferred();
 		const entered = createDeferred();
-		const observed = createDeferred();
+		const joined = createDeferred();
 		Object.assign(live.session, { _sessionActionCommitTail: fence.promise });
 		const state = makeState("target");
 		state.runtime = { ...state.runtime, session: live.session } as ActiveSessionState["runtime"];
@@ -7125,13 +7344,7 @@ describe("mesh worker persistence", () => {
 			entered.resolve();
 			return accepting;
 		});
-		const onPersist = live.sessionManager.onPersist.bind(live.sessionManager);
-		let observers = 0;
-		const persist = vi.spyOn(live.sessionManager, "onPersist").mockImplementation((listener) => {
-			const off = onPersist(listener);
-			if (++observers === 3) observed.resolve(); // Session custody plus both attempt observers.
-			return off;
-		});
+		const persist = vi.spyOn(live.sessionManager, "onPersist");
 		const secondWrites: Buffer[] = [];
 		const persistedOnDisk: boolean[] = [];
 		const secondSocket = Object.assign(new EventEmitter(), {
@@ -7176,12 +7389,18 @@ describe("mesh worker persistence", () => {
 				}),
 			);
 			expect(decodeSecond().at(-1)).toMatchObject({ command: "worker_auth", success: true });
+			const checkQueued = live.session.hasQueuedAgentMessage.bind(live.session);
+			vi.spyOn(live.session, "hasQueuedAgentMessage").mockImplementationOnce((id) => {
+				joined.resolve();
+				return checkQueued(id);
+			});
 			second = h.internals.receiveMeshMessage(secondClient, {
 				...command,
 				cotal: { ...command.cotal, deliveryCount: 2, attemptToken: "S2" },
 			});
 			void second.catch(() => undefined);
-			await observed.promise;
+			await joined.promise;
+			expect(persist).toHaveBeenCalledTimes(2); // Session custody and the retained shared observer.
 			expect(accept).toHaveBeenCalledTimes(1);
 			expect(live.session.getSessionActionSnapshot().queuedCount).toBe(0);
 			expect(decodeSecond().filter((frame) => frame.type === "agent_message_persisted")).toEqual([]);
