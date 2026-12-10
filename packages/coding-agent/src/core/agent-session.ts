@@ -62,7 +62,6 @@ import {
 	assertDirectAgentMessageTarget,
 	checkAgentMessageCanWait,
 	createAgentMessageHostHandlers,
-	DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
 	formatAgentSessionNameUnavailable,
 	isAgentSessionMessage,
 	isAgentSessionMessageId,
@@ -6791,7 +6790,7 @@ export class AgentSession {
 				);
 			}
 			const schedule = options?.streamingBehavior ?? "followUp";
-			const prefixMessages = visibleQueued ? this._takePendingNextTurnMessages() : undefined;
+			const prefixMessages = visibleQueued ? this._pendingNextTurnMessages.slice() : undefined;
 			const action = this._createPreparedTurnAction(schedule, text, undefined, {
 				message,
 				prefixMessages,
@@ -6811,10 +6810,10 @@ export class AgentSession {
 			});
 			const result = this._admitSessionInput(action, {
 				immediatelyEligible: !visibleQueued,
+				parkedPrefixCount: prefixMessages?.length,
 			});
 			admissionFence.release();
 			if (!result.accepted || !result.ticket) {
-				if (prefixMessages) this._pendingNextTurnMessages.unshift(...prefixMessages);
 				reportPreflight(false, false);
 				return;
 			}
@@ -6949,7 +6948,6 @@ export class AgentSession {
 					);
 				}
 				const schedule = options?.streamingBehavior ?? "followUp";
-				const prefixMessages = visibleQueued ? this._takePendingNextTurnMessages() : undefined;
 				const content = options?.content
 					? options.content.map((block) => ({ ...block }))
 					: this._buildPromptContent(normalized.text, normalized.images);
@@ -6964,6 +6962,7 @@ export class AgentSession {
 							timestamp: Date.now(),
 						} satisfies UserMessage);
 				const acceptedAgentMessage = options?.skipPrePromptWork === true && options.returnAfterAccepted === true;
+				const prefixMessages = visibleQueued ? this._pendingNextTurnMessages.slice() : undefined;
 				const action = this._createPreparedTurnAction(schedule, normalized.text, normalized.images, {
 					agentMessageId: options?.agentMessageId,
 					queueKey: options?.followUpQueueKey,
@@ -6988,16 +6987,16 @@ export class AgentSession {
 					acceptedAgentMessage,
 					acceptedBeforeCompletion: options?.returnAfterAccepted === true,
 				});
-				if (!acceptedAgentMessage && action.priority === "user") this._resumeStopPausedGoal();
 				if (action.suppressAutonomousContinuation) {
 					this._markAutonomousContinuationSuppressed(primaryDeliveryRecord(action).message);
 				}
 				const result = this._admitSessionInput(action, {
 					immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(),
+					parkedPrefixCount: prefixMessages?.length,
 				});
+				if (result.accepted && !acceptedAgentMessage && action.priority === "user") this._resumeStopPausedGoal();
 				commitFence?.release();
 				if (!result.accepted || !result.ticket) {
-					if (prefixMessages) this._pendingNextTurnMessages.unshift(...prefixMessages);
 					reportPreflight(false, false);
 					return;
 				}
@@ -7599,6 +7598,31 @@ export class AgentSession {
 		}
 	}
 
+	private _assertAgentMessageAdmissionCapacity(action: QueuedSessionAction): void {
+		if (action.payload.kind !== "turn") return;
+		const incoming = primaryDeliveryRecord(action).message;
+		if (!isAgentSessionMessage(incoming)) return;
+
+		const pendingIds = new Set<string>();
+		let agentActions = 0;
+		const count = (message: AgentMessage) => {
+			if (isAgentSessionMessage(message)) pendingIds.add(message.details.id);
+		};
+		// Captured prefixes are still parked until the action is enqueued.
+		for (const message of this._pendingNextTurnMessages) count(message);
+		for (const pending of this._actionStore.unfinishedActions()) {
+			if (pending.payload.kind !== "turn") continue;
+			const primary = primaryDeliveryRecord(pending);
+			if (!primary.durable && isAgentSessionMessage(primary.message)) agentActions++;
+			for (const record of pending.payload.records) {
+				if (!record.durable) count(record.message);
+			}
+		}
+		assertAgentMessageQueueCapacity(
+			Math.max(pendingIds.has(incoming.details.id) ? 0 : pendingIds.size, agentActions),
+		);
+	}
+
 	private _admitSessionInput(
 		action: QueuedSessionAction,
 		options: {
@@ -7607,6 +7631,7 @@ export class AgentSession {
 			preserveOrder?: boolean;
 			wake?: boolean;
 			immediatelyEligible?: boolean;
+			parkedPrefixCount?: number;
 		} = {},
 	): {
 		accepted: boolean;
@@ -7621,16 +7646,7 @@ export class AgentSession {
 				"Cannot admit a session action while session input admission is paused.",
 			);
 		}
-		if (
-			options.restore !== true &&
-			action.payload.kind === "turn" &&
-			isAgentSessionMessage(primaryDeliveryRecord(action).message)
-		) {
-			assertAgentMessageQueueCapacity(
-				this._actionStore.unfinishedActions().length,
-				DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
-			);
-		}
+		if (!options.restore) this._assertAgentMessageAdmissionCapacity(action);
 		const coalescedOwner = options.restore ? undefined : this._coalescedFollowUpOwner(action);
 		if (coalescedOwner) {
 			if (action.agentMessageId !== coalescedOwner.agentMessageId) {
@@ -7650,6 +7666,8 @@ export class AgentSession {
 				? "tail"
 				: "priority";
 		this._actionStore.enqueue(action, placement);
+		// Only the store can restore these prefixes after it takes ownership.
+		if (options.parkedPrefixCount) this._pendingNextTurnMessages.splice(0, options.parkedPrefixCount);
 		const spawn = this._rlmSpawnRun;
 		if (
 			spawn &&

@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	AGENT_MESSAGE_SOURCE,
+	AgentMessageQueueCapacityError,
 	type AgentSessionMessagePayload,
 	createAgentSessionMessage,
 	createAgentSessionMessagePrompt,
@@ -417,7 +418,7 @@ describe("AgentSession queue characterization", () => {
 		},
 	);
 
-	it("enforces the agent message queue cap inside core admission and restores the snapshot", async () => {
+	it("#174 restores queued actions even when parked messages fill the available capacity", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const pause = harness.session.acquireQueuedWorkPause();
@@ -442,6 +443,10 @@ describe("AgentSession queue characterization", () => {
 		const restored = await createHarness();
 		harnesses.push(restored);
 		const restoredPause = restored.session.acquireQueuedWorkPause();
+		await restored.session.sendCustomMessage(
+			createAgentSessionMessage(agentMessagePayload("already-parked", "already parked", restored.session.sessionId)),
+			{ deliverAs: "nextTurn" },
+		);
 		await expect(restored.session.restoreSessionActions(snapshot)).resolves.toBe(20);
 		expect(restored.session.unfinishedActionCount).toBe(20);
 		restored.session.dispose();
@@ -687,6 +692,218 @@ describe("AgentSession queue characterization", () => {
 		await resume(harness);
 		await harness.session.waitForIdle();
 		expect(getUserTexts(harness)).toEqual(userTexts);
+	});
+
+	it("#174 counts distinct typed IDs in parked, prefix, primary and next-turn records", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const message = (index: number) =>
+			createAgentSessionMessage(agentMessagePayload(`agentmsg-${index}`, `message ${index}`, session.sessionId));
+		const queue = (index: number) => session.queueAgentMessagePrompt(`message ${index}`, "followUp", message(index));
+		const park = (index: number) => session.sendCustomMessage(message(index), { deliverAs: "nextTurn" });
+		withStreaming(harness, true);
+		try {
+			await queue(0);
+			const snapshot = session.getSessionActionRecoverySnapshot();
+			const [action] = snapshot.actions;
+			if (action.payload.kind !== "turn") throw new Error("Expected a recovery turn");
+			const prefixes = Array.from({ length: 18 }, (_, index) => ({
+				id: `restored-record-${index}`,
+				ownerActionId: action.id,
+				role: index > 15 ? ("next_turn" as const) : ("prefix" as const),
+				message: message(index + 1),
+			}));
+			session.clearQueue();
+			await session.restoreSessionActions({
+				...snapshot,
+				actions: [{ ...action, payload: { ...action.payload, records: [...prefixes, ...action.payload.records] } }],
+			});
+
+			await park(18); // Same ID in recovery and in the parked buffer.
+			await session.sendCustomMessage(
+				{ ...message(99), customType: "not-an-agent-message" },
+				{ deliverAs: "nextTurn" },
+			);
+			await expect(queue(19)).resolves.toBe(true); // The 20th distinct typed ID.
+			expect(session.clearQueuedUserMessagesMatching((text) => text === "message 19").followUp).toEqual([
+				"message 19",
+			]);
+			await park(19); // This ID now exists only in parked context.
+			await expect(queue(19)).resolves.toBe(true); // An incoming duplicate does not need a slot.
+			// Keep the 20th ID exclusively parked so omitting parked IDs would let overflow through.
+			expect(session.clearQueuedUserMessagesMatching((text) => text === "message 19").followUp).toEqual([
+				"message 19",
+			]);
+			const parked = session.getPendingNextTurnMessageSnapshots();
+			await expect(
+				session.acceptAgentMessagePrompt("overflow", { streamingBehavior: "steer", customMessage: message(20) }),
+			).rejects.toThrow(AgentMessageQueueCapacityError);
+			expect(session.getFollowUpMessages()).toEqual(["message 0"]);
+			expect(session.getSteeringMessages()).toEqual([]);
+			expect(session.getPendingNextTurnMessageSnapshots()).toEqual(parked);
+		} finally {
+			withStreaming(harness, false);
+		}
+	});
+
+	it("#174 caps repeated admissions of one agent message ID", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const message = () => createAgentSessionMessage(agentMessagePayload("agentmsg-dup", "dup", session.sessionId));
+		const queue = () => session.queueAgentMessagePrompt("dup", "followUp", message());
+		withStreaming(harness, true);
+		try {
+			for (let index = 0; index < 20; index++) {
+				await expect(queue()).resolves.toBe(true);
+			}
+			await expect(queue()).rejects.toThrow(AgentMessageQueueCapacityError);
+			expect(session.unfinishedActionCount).toBe(20);
+		} finally {
+			withStreaming(harness, false);
+		}
+	});
+
+	it("#174 does not charge delivered next-turn records while their run is active", async () => {
+		const reached = createDeferred();
+		const release = createDeferred();
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const message = (index: number) =>
+			createAgentSessionMessage(agentMessagePayload(`agentmsg-${index}`, `message ${index}`, session.sessionId));
+		await session.sendCustomMessage(message(0), { deliverAs: "nextTurn" });
+		harness.setResponses([
+			async () => {
+				reached.resolve();
+				await release.promise;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		const running = session.prompt("running");
+		try {
+			await reached.promise;
+			for (let index = 1; index <= 20; index++) {
+				await session.queueAgentMessagePrompt(`queued ${index}`, "followUp", message(index));
+			}
+			expect(session.getFollowUpMessages()).toHaveLength(20);
+			session.clearQueue();
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+
+	it.each(["ordinary", "injected"] as const)("#174 leaves context parked when %s enqueue throws", async (kind) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const failure = new Error("enqueue failed");
+		const enqueue = vi.spyOn(fenceInternals(harness)._actionStore, "enqueue").mockImplementationOnce(() => {
+			throw failure;
+		});
+		withStreaming(harness, true);
+		try {
+			await parkNextTurn(harness, "context A");
+			await parkNextTurn(harness, "context B");
+			const submit =
+				kind === "ordinary"
+					? () => session.prompt("user turn", { streamingBehavior: "followUp" })
+					: () => session.promptHeartbeat(heartbeatJob(), { streamingBehavior: "followUp" });
+			await expect(submit()).rejects.toThrow(failure);
+			expect(session.queuedActionCount).toBe(0);
+			expect(session.getPendingNextTurnMessageSnapshots().map(getMessageText)).toEqual(["context A", "context B"]);
+			await submit();
+			expect(session.queuedActionCount).toBe(1);
+			expect(session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+			session.clearQueue();
+			expect(session.getPendingNextTurnMessageSnapshots().map(getMessageText)).toEqual(["context A", "context B"]);
+		} finally {
+			enqueue.mockRestore();
+			withStreaming(harness, false);
+		}
+	});
+
+	it("#174 keeps prefixes singly owned across reentrant queue admission and cancellation", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		await parkNextTurn(harness, "context A");
+		await parkNextTurn(harness, "context B");
+		const originalPrefixes = session.getPendingNextTurnMessageSnapshots();
+		expect(originalPrefixes.map(getMessageText)).toEqual(["context A", "context B"]);
+
+		function prefixOwnership() {
+			return {
+				actions: session.getSessionActionRecoverySnapshot().actions.map(({ payload }) =>
+					payload.kind === "turn"
+						? {
+								text: payload.text,
+								prefixes: payload.records
+									.filter((record) => record.role === "prefix")
+									.map((record) => record.message),
+							}
+						: payload,
+				),
+				parked: session.getPendingNextTurnMessageSnapshots(),
+			};
+		}
+
+		let submitted = false;
+		let secondPrompt: Promise<void> | undefined;
+		let beforeCancel: ReturnType<typeof prefixOwnership> | undefined;
+		withStreaming(harness, true);
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "session_action_update" || submitted) return;
+			submitted = true;
+			secondPrompt = session.prompt("second", { streamingBehavior: "followUp" });
+			beforeCancel = prefixOwnership();
+			session.clearQueue();
+		});
+		try {
+			await session.prompt("first", { streamingBehavior: "followUp" });
+			await secondPrompt;
+			expect(beforeCancel).toEqual({
+				actions: [
+					{ text: "first", prefixes: originalPrefixes },
+					{ text: "second", prefixes: [] },
+				],
+				parked: [],
+			});
+			expect(prefixOwnership()).toEqual({ actions: [], parked: originalPrefixes });
+			expect(session.queuedActionCount).toBe(0);
+		} finally {
+			unsubscribe();
+			withStreaming(harness, false);
+		}
+	});
+
+	it("#174 admits the first agent steer behind 20 human follow-ups without losing parked context", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const text = agentPromptText("agentmsg_first", "first agent message");
+		const message = createAgentSessionMessage(
+			agentMessagePayload("agentmsg_first", "first agent message", harness.session.sessionId),
+		);
+		const followUps = Array.from({ length: 20 }, (_, index) => `human ${index}`);
+		withStreaming(harness, true);
+		try {
+			for (const followUp of followUps) await harness.session.followUp(followUp);
+			await parkNextTurn(harness, "context A");
+			await parkNextTurn(harness, "context B");
+			await harness.session.acceptAgentMessagePrompt(text, { streamingBehavior: "steer", customMessage: message });
+			expect(harness.session.getFollowUpMessages()).toEqual(followUps);
+			expect(harness.session.getSteeringMessages()).toEqual([text]);
+			expect(harness.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+			harness.session.clearQueue();
+			expect(harness.session.getPendingNextTurnMessageSnapshots().map(getMessageText)).toEqual([
+				"context A",
+				"context B",
+			]);
+		} finally {
+			withStreaming(harness, false);
+		}
 	});
 
 	it("restores next-turn context from cancelled actions in action order", async () => {

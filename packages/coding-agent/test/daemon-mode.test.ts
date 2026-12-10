@@ -5542,7 +5542,7 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each(["complete", "disconnect", "dispose"] as const)(
-		"bounds 19 pending socket observers and cleans every attempt (%s)",
+		"bounds 20 pending socket observers and cleans every attempt (%s)",
 		async (ending) => {
 			const { live, h, state, started: entered, release, receive } = await liveFixture({}, true);
 			live.setResponses([
@@ -5555,7 +5555,7 @@ describe("mesh worker persistence", () => {
 			process.on("warning", onWarning);
 			try {
 				await entered.promise;
-				for (let index = 0; index < 19; index++)
+				for (let index = 0; index < 20; index++)
 					await receive({
 						message: `steer ${index}`,
 						cotal: { id: `observer-${index}`, deliveryCount: 1, attemptToken: `attempt-${index}` },
@@ -5579,7 +5579,7 @@ describe("mesh worker persistence", () => {
 				expect(h.socket.listenerCount("close")).toBe(0);
 				expect(warnings.filter((warning) => warning.name === "MaxListenersExceededWarning")).toEqual([]);
 				expect(h.frames().filter((frame) => frame.type === "agent_message_persisted")).toHaveLength(
-					ending === "complete" ? 19 : 0,
+					ending === "complete" ? 20 : 0,
 				);
 				if (ending === "complete") {
 					const worker = h.internals as unknown as { clients: Set<DaemonSocketClient>; flushRoster(): void };
