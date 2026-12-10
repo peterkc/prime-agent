@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import lockfile from "proper-lockfile";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { createDecisionApiHostHandler } from "../src/core/decision-api.js";
@@ -505,7 +505,7 @@ describe("decision_api.decide", () => {
 		expect(requests).toHaveLength(mode === "success" ? 1 : 0);
 	});
 	it.each([undefined, "", "  ", "  typesafe/jev-1.13.0  ", 42, null])(
-		"normalizes the setting and gates the bundled skill for %j",
+		"normalizes the setting and gates the bundled skill for %j (pi-wzylg)",
 		async (value) => {
 			const settings = SettingsManager.inMemory(
 				JSON.parse(JSON.stringify({ decisionApi: { systemOneModel: value } })),
@@ -522,6 +522,8 @@ describe("decision_api.decide", () => {
 				settingsManager: settings,
 				bundledSkillsDir: bundled,
 			});
+			vi.stubEnv("HOME", dir);
+			onTestFinished(() => void vi.unstubAllEnvs());
 			const resources = await manager.resolve();
 			expect(resources.skills).toEqual([expect.objectContaining({ path, enabled: expected !== undefined })]);
 		},
