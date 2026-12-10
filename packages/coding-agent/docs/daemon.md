@@ -219,14 +219,48 @@ operator approval; after approval, run `prime-agent restart` after changing it.
 The default, `"native"`, keeps existing family messaging unchanged.
 
 On macOS, `prime-agent mesh install` creates `<agent dir>/mesh`, starts a launchd agent,
-waits for the broker, and creates the private signer. It requires Cotal CLI 0.79.0 on
-`PATH`. Install and doctor refuse any other version, malformed output or version-read
-failure before installation changes or doctor diagnostics. The CLI header decides
-compatibility, not adapter versions. Keep the resolved executable at 0.79.0; an external
-upgrade after installation is not prevented.
-The service runs `cotal up --space prime --server <URL> --no-manager` in the mesh home,
+waits for the broker, and creates the private signer. It requires Cotal CLI 0.202.6 on
+`PATH`. Install, stop, status, doctor, due rotation and deletion of enrolled sessions
+refuse any other version, malformed output or version-read failure before using
+incompatible Cotal commands. The CLI header
+decides compatibility, not adapter versions. An external upgrade is not prevented.
+The service runs `cotal up --space prime --server <URL> --no-manager --foreground` in the mesh home,
 with `COTAL_HOME=<mesh home>/home`. Options are `--mesh-home`, `--server nats://127.0.0.1:<port>`
-and `--label ai.prime.mesh.<name>`. `--mesh-home` is test-only.
+and `--label ai.prime.mesh.<name>`. `--mesh-home` is test-only. Foreground mode lets
+launchd own the broker and delivery process; Cotal 0.202.6 otherwise detaches.
+
+To upgrade an existing 0.79.0 mesh, use a coordinated outage:
+
+1. Pause sends. Stop all Prime clients, daemons and workers, external bridges
+   (including cotal-agy), issuers and resolvers. Detaching clients alone leaves workers
+   running; use `prime-agent shutdown` for each relevant daemon and confirm they stopped.
+   While the broker still serves, read the `state.messages`
+   count for each JetStream stream `KV_cotal_issued_prime` and `KV_cotal_accepted_prime`.
+   Use `nats --server <URL> --creds <scoped-provisioner-creds> stream info <stream> --json`
+   with an authorized scoped credential. If either count is nonzero or unavailable,
+   stop for an operator decision: recreation invalidates existing issued generations
+   even though it backs them up.
+2. Unload the rotation, renewal and mesh jobs, in that order. Confirm every broker
+   and delivery process is stopped. Make a private cold backup of the complete mesh
+   home, its Cotal data and all plists.
+3. With jobs still stopped, install Cotal CLI 0.202.6, then the matching Prime build.
+   Do not run mesh commands against mixed versions. From the mesh home, set
+   `COTAL_HOME=<mesh home>/home` and `COTAL_SKIP_CONNECTOR_SEED=1` for both manual
+   Cotal commands below. Start Cotal once with
+   `cotal up --space prime --server <URL> --no-manager --recreate-issued-stores <new-private-backup-dir>`.
+   The legacy stock File membership store is converted to Memory. Verify broker
+   and delivery readiness and the retained durable counts before stopping that
+   one-shot start with `cotal down --yes`.
+4. Run `prime-agent mesh uninstall` and then `prime-agent mesh install` with the
+   original label and server. This replaces the old plists with foreground ones
+   without deleting enrollment data or the existing signer. Do not simply start
+   the old plists after upgrading; they no longer keep Cotal in the foreground.
+5. Check `prime-agent mesh doctor`, native durable counts and delivery health.
+   Restart the matching Prime daemons and upgraded external bridge before resuming
+   sends; confirm a message can be delivered and acknowledged. If a check fails,
+   keep writers stopped. Restore the complete cold backup with both old versions
+   to roll back; downgrading only the executables does not reverse the store migration.
+
 Cotal renews its 24-hour daemon credentials only from its manager, which `--no-manager`
 omits. Install therefore adds a second launchd agent, `<label>.renew`, that runs
 `cotal doctor auth --fix` in the mesh home at load and every 10 minutes. Cotal's repair
@@ -259,11 +293,15 @@ and doctor report the rotation job's last exit code and fail once either $SYS
 credential is more than 26 hours past its 75% renewal point, even if the job remains
 scheduled. The error names `rotation.log` and `rotation.lock` for investigation.
 
-- `prime-agent mesh start` and `stop` start or stop the installed service.
+- `prime-agent mesh start` and `stop` start or stop the installed service. Start
+  refuses a legacy plist without `--foreground`; reinstall the mesh first. Stop runs
+  `cotal down --yes` in the installed mesh home so foreground Cotal exits cleanly
+  and launchd does not restart it. Stop requires Cotal CLI 0.202.6.
 - `prime-agent mesh status` first checks every RLM ledger locally, even without the
   mesh home, broker or Cotal CLI. If the mesh home or its `.cotal` directory is missing,
-  it stops after that check. Full status output includes the CLI version or its read
-  failure, service state, renewal-agent and rotation-agent states, the rotation job's
+  it stops after that check. Status then requires the exact CLI version before
+  launchd or Cotal health probes. Full output includes the CLI version, service
+  state, renewal-agent and rotation-agent states, the rotation job's
   last exit code, $SYS last-rotation and expiry times, store bytes, service-log and
   renewal-log bytes, enrolled-session count, and each
   session's stored, unacknowledged message count. A session that unenrolls during the
@@ -274,7 +312,8 @@ scheduled. The error names `rotation.log` and `rotation.lock` for investigation.
   is running, status also requires a `delivery.*.pid` record under `<mesh home>/.cotal`
   that names a live process. Missing, dead or unreadable delivery records fail after
   those diagnostics and name `launchctl kickstart -k gui/$UID/<label>` for recovery.
-  This delivery check does not run for a service stopped with `mesh stop`.
+  This delivery check does not run for a service stopped with `mesh stop`. On macOS,
+  a serving broker without a running launchd job also fails status and doctor.
 - `prime-agent mesh doctor` checks the exact CLI version first, then ledger and status
   health, then Cotal auth. A failed version check still stops before ledger diagnosis;
   use `mesh status` for that offline check. An unhealthy check sets exit code 1.
@@ -288,11 +327,11 @@ scheduled. The error names `rotation.log` and `rotation.lock` for investigation.
   without changes.
 
 Rotation normally causes an outage of up to about a minute. The configured waits
-and tool timeouts allow up to 272 seconds (about 4.5 minutes) including failure
+and tool timeouts allow up to 297 seconds (about 5 minutes) including failure
 and recovery. This excludes filesystem delays and process-scheduling overhead.
 Sessions reconnect afterward. If the service was stopped with `mesh stop`, rotation
-still renews the credentials, then sends SIGTERM to the restored service to keep
-it stopped, including after a failed rotation. Rotation refuses, before stopping
+still renews the credentials, then runs `cotal down --yes` for the restored service
+so it stays stopped, including after a failed rotation. Rotation refuses, before stopping
 anything, a service in any other launchd state, such as a pending respawn.
 It stops the renewal and service jobs, then waits for the broker port and recorded
 Cotal processes to stop. A temporary foreground launchd job boots the same service
@@ -300,9 +339,9 @@ with `--rotate-sys` and no `KeepAlive`. After both $SYS issue times advance and 
 30-day lifetimes are verified, rotation stops that job, removes the temporary plist
 once launchd confirms the job is gone, waits for its processes to exit, and restores
 the installed service and renewal jobs. The installed service plist never changes.
-Cotal 0.79.0 on macOS cannot reliably stop its delivery daemon through `cotal down`;
-rotation uses launchd and waits for that daemon to exit itself. If the daemon
-outlives that wait, rotation still restores both jobs and exits nonzero with
+Rotation unloads jobs with launchd bootout and waits for Cotal processes to exit.
+Unlike Cotal 0.79.0, Cotal 0.202.6 also stops delivery during `down`.
+If the daemon outlives the rotation stop wait, rotation still restores both jobs and exits nonzero with
 "temporary rotation job removed, processes still stopping". When every earlier
 step succeeded, the credentials are already renewed. The temporary plist is gone,
 so a later rotation can run once the process exits. The restored service reuses that
@@ -317,12 +356,13 @@ Each stop wait has a 30-second deadline; its final port probe can take one secon
 more. No failed step is hidden; recovery still attempts to restore both installed
 jobs, even when a job lookup fails or is killed.
 SIGINT, SIGTERM and SIGHUP are deferred while jobs are stopped; recovery finishes
-before rotation exits nonzero naming the signal. The 272-second bound includes
+before rotation exits nonzero naming the signal. The 297-second bound includes
 three bootouts (5-second calls plus 30-second removal waits), two process/port
 stop waits (up to 31 seconds each, including the final 1-second port probe), two
-30-second readiness waits, and nine other 5-second calls (version, preflight
-lookups, temporary bootstrap, restore lookups and bootstraps, and a final stop).
-The scheduled agent sets `ExitTimeOut` to 330 seconds, leaving 58 seconds of margin.
+30-second readiness waits, eight other 5-second calls (version, preflight
+lookups, temporary bootstrap, restore lookups and bootstraps), and a final
+30-second `cotal down` when restoring a previously stopped service.
+The scheduled agent sets `ExitTimeOut` to 330 seconds, leaving 33 seconds of margin.
 
 Rotation holds `<mesh home>/rotation.lock` exclusively and records its owner PID.
 A concurrent rotation refuses to run while that PID is live. A later rotation takes

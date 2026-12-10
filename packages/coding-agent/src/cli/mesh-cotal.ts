@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { canonicalSessionPath } from "../core/session-lease.js";
 import { directoryPath, enrollmentPath, readDirectoryAsync } from "../modes/daemon/cotal/mesh-shared.js";
@@ -56,6 +57,32 @@ export function runTool(
 	});
 }
 
+const REQUIRED_COTAL_VERSION = "0.202.6";
+
+async function readCotalVersion(cotal: string): Promise<string> {
+	try {
+		const result = await runTool(cotal, ["--version"], { meshHome: homedir() });
+		if (result.code !== 0) throw new Error(`cotal --version failed (exit ${result.code})`);
+		const version = /^cotal-ai (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$/.exec(
+			result.stdout.split(/\r?\n/, 1)[0] ?? "",
+		)?.[1];
+		if (!version) throw new Error("unrecognized cotal-ai version header");
+		return version;
+	} catch (error) {
+		throw new Error(
+			`Cannot read cotal CLI version: ${error instanceof Error ? error.message : String(error)}; required ${REQUIRED_COTAL_VERSION}`,
+			{ cause: error },
+		);
+	}
+}
+
+export async function requireCotalVersion(cotal: string): Promise<string> {
+	const version = await readCotalVersion(cotal);
+	if (version !== REQUIRED_COTAL_VERSION)
+		throw new Error(`cotal CLI version ${version}; required ${REQUIRED_COTAL_VERSION}`);
+	return version;
+}
+
 export async function meshConfig(
 	options: MeshToolOptions,
 ): Promise<{ readonly space: string; readonly server: string }> {
@@ -75,16 +102,35 @@ export async function meshConfig(
 	return { space: config.space, server: config.server };
 }
 
-function pendingCount(stdout: string): number {
-	let value: unknown;
+function pendingCount(stdout: string, durable: string): number {
+	let receipt: unknown;
 	try {
-		value = JSON.parse(stdout.split(/\r?\n/, 1)[0]!);
+		receipt = JSON.parse(stdout);
 	} catch {
 		throw new Error("cotal deliver pending returned invalid counts");
 	}
 	if (
+		!receipt ||
+		typeof receipt !== "object" ||
+		!("schemaVersion" in receipt) ||
+		receipt.schemaVersion !== 1 ||
+		!("command" in receipt) ||
+		receipt.command !== "deliver" ||
+		!("outcome" in receipt) ||
+		receipt.outcome !== "ok" ||
+		!("completeness" in receipt) ||
+		receipt.completeness !== "complete" ||
+		!("result" in receipt)
+	)
+		throw new Error("cotal deliver pending returned invalid counts");
+	const value = receipt.result;
+	if (
 		!value ||
 		typeof value !== "object" ||
+		!("kind" in value) ||
+		value.kind !== "pending-dm-durable" ||
+		!("durable" in value) ||
+		value.durable !== durable ||
 		!("pending" in value) ||
 		!("ackPending" in value) ||
 		typeof value.pending !== "number" ||
@@ -161,7 +207,7 @@ export async function meshSessionPending(
 	) {
 		throw new Error(`Mesh enrollment ${file}: unreadable record`);
 	}
-	// Cotal 0.79.0 dmDurable("local", id, uid).
+	// Cotal dmDurable("local", id, uid).
 	const durable = `dm_local-${record.identity.id}-${record.lifecycleUid}`;
 	const pending = await runTool(
 		cotal,
@@ -188,7 +234,7 @@ export async function meshSessionPending(
 	if (pending.code !== 0) {
 		return { status: "unavailable" };
 	}
-	return { status: "count", count: pendingCount(pending.stdout) };
+	return { status: "count", count: pendingCount(pending.stdout, durable) };
 }
 
 export async function sessionPendingForDelete(
@@ -216,7 +262,9 @@ export async function sessionPendingForDelete(
 	if (directoryBefore !== undefined && !(await readDirectoryAsync(meshHome, sessionId)))
 		throw new Error(`Session ${sessionId}: mesh directory entry disappeared`);
 	const options = { meshHome };
-	const pending = await meshSessionPending(await executable("cotal"), options, await meshConfig(options), sessionId);
+	const cotal = await executable("cotal");
+	await requireCotalVersion(cotal);
+	const pending = await meshSessionPending(cotal, options, await meshConfig(options), sessionId);
 	if (pending.status !== "count") throw new Error(`Session ${sessionId}: mesh count unavailable (${pending.status})`);
 	const directoryAfter = (await absent(directory)) ? undefined : await readFile(directory, "utf8");
 	if ((await readFile(enrollment, "utf8")) !== before || directoryAfter !== directoryBefore)

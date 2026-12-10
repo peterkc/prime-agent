@@ -68,24 +68,30 @@ if (tool === "launchctl") {
   if (args[0] === "print" && control.killRestartPrint && job.endsWith(".test") && existsSync(join(root, "rotated")) && !existsSync(join(root, "agent", "mesh", "rotation-boot.plist"))) process.kill(process.pid, "SIGKILL");
   if (args[0] === "print") { console.log("state = " + (control.serviceState ?? (existsSync(join(root, "stopped")) ? "not running" : "running")) + "\nlast exit code = 78" + (control.symbolicExit ? ": EX_CONFIG" : "")); if (existsSync(loaded) && (stalled || existsSync(join(root, "removing"))) && !existsSync(join(root, "Library", "LaunchAgents", "ai.prime.mesh.test.plist"))) process.exit(2); if (existsSync(join(root, "removing"))) { unlinkSync(join(root, "removing")); unlinkSync(loaded); process.exit(0); } process.exit(existsSync(loaded) ? 0 : 113); }
   if (control.fail === args[0]) { console.error(control.seed); process.exit(2); }
-  if (args[0] === "kill") { writeFileSync(join(root, "stopped"), "yes"); if (existsSync(join(cotalRoot, ".cotal", "nats.pid"))) unlinkSync(join(cotalRoot, ".cotal", "nats.pid")); }
-  if (args[0] === "bootstrap") {
+  if (args[0] === "kill") { const service = readFileSync(readFileSync(loaded, "utf8"), "utf8"); if (!service.includes("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>")) writeFileSync(join(root, "stopped"), "143"); }
+  if (args[0] === "bootstrap" || args[0] === "kickstart") {
+    if (args[0] === "kickstart" && !existsSync(join(root, "stopped"))) process.exit(0);
     if ((control.failRenewBootstrap && job.endsWith(".renew")) || (control.failRotateBootstrap && job.endsWith(".rotate")) || (control.failRestart && existsSync(join(root, "rotated")) && !job.endsWith(".renew"))) process.exit(5);
-    const plist = readFileSync(args[2], "utf8");
-    if (args[2].endsWith("rotation-boot.plist")) writeFileSync(join(root, "rotation-boot-copy.plist"), plist);
+    const plistPath = args[0] === "bootstrap" ? args[2] : readFileSync(loaded, "utf8");
+    const plist = readFileSync(plistPath, "utf8");
+    if (plistPath.endsWith("rotation-boot.plist")) writeFileSync(join(root, "rotation-boot-copy.plist"), plist);
     const decode = x => x.replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
     const cwd = decode(/<key>WorkingDirectory<\/key><string>(.*?)<\/string>/.exec(plist)[1]);
     const home = decode(/<key>COTAL_HOME<\/key><string>(.*?)<\/string>/.exec(plist)[1]);
     const argv = [.../<key>ProgramArguments<\/key><array>(.*?)<\/array>/.exec(plist)[1].matchAll(/<string>(.*?)<\/string>/g)].map(m => decode(m[1]));
     if (!existsSync(join(cwd, "mesh.json")) || !existsSync(join(cwd, ".cotal"))) process.exit(3);
     if (!job.endsWith(".rotate")) execFileSync(argv[0], argv.slice(1), { cwd, env: { ...process.env, COTAL_HOME: home } });
-    writeFileSync(loaded, "yes"); if (!job.endsWith(".renew") && !job.endsWith(".rotate") && existsSync(join(root, "stopped"))) unlinkSync(join(root, "stopped"));
+    writeFileSync(loaded, plistPath);
+    if (argv[1] === "up") {
+      if (!argv.includes("--foreground")) writeFileSync(join(root, "stopped"), "detached");
+      else if (existsSync(join(root, "stopped"))) unlinkSync(join(root, "stopped"));
+    }
   }
   if (args[0] === "bootout" && control.killBootout && !existsSync(join(root, "rotated"))) { writeFileSync(join(root, "removing"), "yes"); process.kill(process.pid, "SIGKILL"); }
   if (args[0] === "bootout") { if (!existsSync(loaded)) process.exit(3); if (stalled) process.exit(3); if (control.deferredBootout) writeFileSync(join(root, "removing"), "yes"); else unlinkSync(loaded); if (control.bootoutNonzero) process.exit(3); }
 } else {
   if (control.fail === args[0]) { console.error(control.seed); process.exit(2); }
-  if (args[0] === "--version") { console.log(control.versionOutput ?? "cotal-ai 0.79.0\n  adapter test 9.9.9"); process.exit(0); }
+  if (args[0] === "--version") { console.log(control.versionOutput ?? "cotal-ai 0.202.6\n  adapter test 9.9.9"); process.exit(0); }
   if (args[0] === "up") {
     if (args.includes("--rotate-sys") && control.failRotate) process.exit(6);
     if (args.includes("--rotate-sys")) writeFileSync(join(root, "rotated"), "yes");
@@ -104,17 +110,21 @@ if (tool === "launchctl") {
       for (const file of ["membership-observer.creds", "connection-evictor.creds"]) writeFileSync(join(dir, file), "-----BEGIN NATS USER JWT-----\n" + jwt + "\n------END NATS USER JWT------\n" + control.seed);
     }
   }
+  if (args[0] === "down") {
+    for (const file of ["nats.pid", "delivery.7072696d65.pid"]) if (existsSync(join(cotalRoot, ".cotal", file))) unlinkSync(join(cotalRoot, ".cotal", file));
+    writeFileSync(join(root, "stopped"), "0");
+  }
   if (args[0] === "status" && control.interruptedStatus && !existsSync(join(root, "interrupted"))) {
     writeFileSync(join(root, "interrupted"), "yes");
     process.stdout.write("x".repeat(2 * 1024 * 1024)); return;
   }
-  if (args[0] === "status") { const foreign = control.foreignBroker && !args.includes(control.foreignBroker === "server" ? control.expectedServer : "prime"); console.log(control.foreignBroker ? foreign ? "  broker  serving · registered elsewhere" : "  broker  registered" : control.notReady ? "  broker  registered" : "  broker  serving · registered"); console.log(control.seed); process.exit(1); }
-  if (args[0] === "mint") {
+  if (args[0] === "status") { const foreign = control.foreignBroker && !args.includes(control.foreignBroker === "server" ? control.expectedServer : "prime"); console.log(control.foreignBroker ? foreign ? "  broker  serving · registered elsewhere" : "  broker  registered" : control.notReady || (existsSync(join(root, "stopped")) && readFileSync(join(root, "stopped"), "utf8") !== "detached") ? "  broker  registered" : "  broker  serving · registered"); console.log(control.seed); process.exit(1); }
+  if (args[0] === "auth" && args[1] === "signer" && args[2] === "--out") {
     if (!existsSync("auth")) process.exit(4);
     writeFileSync(args[3], control.seed, { mode: 0o600 });
     console.log(control.seed);
   }
-  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify(control.counts?.[args[2]] ?? { pending: 3, ackPending: 2 })); console.log("message-id sender message-content " + control.seed); }
+  if (args[0] === "deliver") { for (const id of control.leaveDuring?.[args[2]] ?? []) unlinkSync(join(cotalRoot, "enrollments", id + ".json")); if (args[2] === control.failedSession) process.exit(1); console.log(control.invalidCounts ? "{broken" : JSON.stringify({ schemaVersion: 1, command: "deliver", outcome: "ok", completeness: "complete", result: { kind: "pending-dm-durable", durable: args[args.indexOf("--durable") + 1], ...(control.counts?.[args[2]] ?? { pending: 3, ackPending: 2 }), candidates: [{ id: "message-id", from: "sender", text: "message-content " + control.seed }] } })); }
   if (args[0] === "doctor") console.log(control.seed);
 }
 `;
@@ -262,10 +272,10 @@ describe("mesh command", () => {
 	});
 
 	it.each([
-		["matching", "cotal-ai 0.79.0\n  adapter test 9.9.9", undefined],
-		["mismatch", "cotal-ai 0.80.0\n  adapter test 0.79.0", undefined],
-		["malformed", "not a version\n  adapter test 0.79.0", undefined],
-		["failed", "cotal-ai 0.79.0", "--version"],
+		["matching", "cotal-ai 0.202.6\n  adapter test 9.9.9", undefined],
+		["mismatch", "cotal-ai 0.79.0\n  adapter test 0.202.6", undefined],
+		["malformed", "not a version\n  adapter test 0.202.6", undefined],
+		["failed", "cotal-ai 0.202.6", "--version"],
 	] as const)("AC-39 checks the CLI header before effects (%s)", async (kind, versionOutput, fail) => {
 		configure({ versionOutput, fail });
 		expect(existsSync(mesh)).toBe(false);
@@ -277,14 +287,23 @@ describe("mesh command", () => {
 		expect(events().find((event) => event.args[0] === "--version")?.cwd).toBe(root);
 		if (!matches) {
 			expect(events().map((event) => event.args[0])).toEqual(["print", "print", "print", "--version"]);
-			expect(output()).toContain("required 0.79.0");
-			expect(output()).toContain(kind === "mismatch" ? "0.80.0" : kind === "failed" ? "exit 2" : "unrecognized");
+			expect(output()).toContain("required 0.202.6");
+			expect(output()).toContain(kind === "mismatch" ? "0.79.0" : kind === "failed" ? "exit 2" : "unrecognized");
 			mkdirSync(join(mesh, ".cotal"), { recursive: true });
 			writeFileSync(join(mesh, "mesh.json"), JSON.stringify({ space: "prime", server }));
 			for (const job of ["loaded", "loaded-renew", "loaded-rotate"]) writeFileSync(join(root, job), "yes");
 			writeFileSync(join(mesh, ".cotal", "delivery.7072696d65.pid"), "27805");
 			mkdirSync(join(mesh, ".cotal", "space.7072696d65"), { recursive: true });
 			for (const file of ["membership-observer.creds", "connection-evictor.creds"]) credentials(0, file);
+			mkdirSync(join(mesh, "enrollments"));
+			writeFileSync(
+				join(mesh, "enrollments", "session-a.json"),
+				JSON.stringify({
+					sessionId: "session-a",
+					identity: { id: "UABC" },
+					lifecycleUid: "0123456789abcdefghijklmnop",
+				}),
+			);
 		}
 		rmSync(join(root, "events.jsonl"));
 		await command("doctor");
@@ -294,16 +313,28 @@ describe("mesh command", () => {
 		if (!matches) expect(output()).not.toContain("RLM ledger health");
 		vi.mocked(console.log).mockClear();
 		vi.mocked(console.error).mockClear();
+		rmSync(join(root, "events.jsonl"));
 		await command("status");
-		expect(process.exitCode).toBe(kind === "failed" || kind === "malformed" ? 1 : undefined);
-		expect(output()).toContain(
-			kind === "failed" || kind === "malformed"
-				? "Cannot read cotal CLI version"
-				: `Cotal CLI: ${kind === "mismatch" ? "0.80.0" : "0.79.0"}`,
-		);
+		expect(process.exitCode).toBe(matches ? undefined : 1);
+		expect(output()).toContain(matches ? "Cotal CLI: 0.202.6" : "required 0.202.6");
+		if (!matches) {
+			expect(events().map((event) => event.args[0])).toEqual(["--version"]);
+			expect(output()).toContain(kind === "mismatch" ? "0.79.0" : kind === "failed" ? "exit 2" : "unrecognized");
+			expect(output()).not.toContain("invalid counts");
+		}
 		expect(output()).not.toContain(seed);
 		const source = readFileSync(new URL("../src/cli/mesh-command.ts", import.meta.url), "utf8");
 		expect(source).not.toMatch(/from ["'](?:@cotal-ai|@nats-io|nats)/);
+	});
+
+	it("refuses rotation with an old CLI before stopping jobs", async () => {
+		await command("install");
+		configure({ versionOutput: "cotal-ai 0.79.0" });
+		rmSync(join(root, "events.jsonl"));
+		await command("rotate");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("required 0.202.6");
+		expect(events().filter((event) => ["bootout", "bootstrap"].includes(event.args[0]!))).toEqual([]);
 	});
 
 	it("installs in order, accepts serving with exit 1, and preserves an existing signer", async () => {
@@ -317,7 +348,7 @@ describe("mesh command", () => {
 			"launchctl bootstrap",
 			"cotal up",
 			"cotal status",
-			"cotal mint",
+			"cotal auth",
 			"launchctl bootstrap",
 			"cotal doctor",
 			"launchctl bootstrap",
@@ -347,19 +378,30 @@ describe("mesh command", () => {
 			"--server",
 			server,
 			"--no-manager",
+			"--foreground",
 		]);
+		expect(job).toContain("<string>--no-manager</string><string>--foreground</string>");
+		await command("status");
+		expect(output()).toContain("Launchd: running");
+		expect(output()).toContain("Delivery: running");
 		expect(lstatSync(mesh).mode & 0o777).toBe(0o700);
 		expect(lstatSync(join(mesh, ".cotal")).mode & 0o777).toBe(0o700);
 		expect(readFileSync(join(mesh, "signer.json"), "utf8")).toBe(seed);
+		expect(events().find((event) => event.args[0] === "auth")?.args).toEqual([
+			"auth",
+			"signer",
+			"--out",
+			"signer.json",
+		]);
 		await command("uninstall");
 		await command("install");
-		expect(events().filter((event) => event.args[0] === "mint")).toHaveLength(1);
+		expect(events().filter((event) => event.args[0] === "auth")).toHaveLength(1);
 		for (const event of events().filter((event) => event.tool === "cotal" && event.args[0] !== "--version"))
 			expect(event).toMatchObject({ cwd: mesh, cotalRoot: mesh, home: join(mesh, "home"), skipSeed: "1" });
 		expect(output()).not.toContain(seed);
 	});
 
-	it.each(["bootstrap", "readiness", "mint"])("cleans a failed %s step and retains the mesh home", async (step) => {
+	it.each(["bootstrap", "readiness", "auth"])("cleans a failed %s step and retains the mesh home", async (step) => {
 		configure(step === "readiness" ? { notReady: true } : { fail: step });
 		await command("install");
 		expect(process.exitCode).toBe(1);
@@ -446,17 +488,17 @@ describe("mesh command", () => {
 		["uninstall", "renew"],
 	] as const)("retains only the unconfirmed plist when %s cannot confirm bootout (%s)", async (step, stalled) => {
 		if (step === "uninstall") await command("install");
-		configure({ stalledBootout: stalled, fail: step === "rollback" ? "mint" : "" });
+		configure({ stalledBootout: stalled, fail: step === "rollback" ? "auth" : "" });
 		await command(step === "rollback" ? "install" : "uninstall");
 		expect(process.exitCode).toBe(1);
 		expect(existsSync(plist)).toBe(stalled === true);
 		expect(existsSync(join(root, "loaded"))).toBe(stalled === true);
-		// Rollback after a failed mint has no renewal job to stall.
+		// Rollback after a failed signer export has no renewal job to stall.
 		expect(existsSync(plist.replace(".plist", ".renew.plist"))).toBe(step === "uninstall");
 		expect(now).toBe(step === "uninstall" && stalled === true ? 60_000 : 30_000);
 		const label = stalled === true ? "ai.prime.mesh.test" : "ai.prime.mesh.test.renew";
 		expect(output()).toContain(`${label}: Mesh launchd service is still loaded after bootout`);
-		if (step === "rollback") expect(output()).toContain("cotal mint --signer failed (exit 2); rollback incomplete:");
+		if (step === "rollback") expect(output()).toContain("cotal auth signer failed (exit 2); rollback incomplete:");
 	});
 
 	it.each(["absent-label", "absent-plist", "nonzero-bootout", "absent-main"])("uninstalls with %s", async (state) => {
@@ -492,22 +534,114 @@ describe("mesh command", () => {
 		expect(existsSync(mesh)).toBe(false);
 	});
 
+	it("Cotal foreground SIGTERM restarts a KeepAlive job", async () => {
+		await command("install");
+		subprocessTools.execFileSync(
+			join(root, "bin", "launchctl"),
+			["kill", "SIGTERM", `gui/${process.getuid!()}/ai.prime.mesh.test`],
+			{ cwd: root },
+		);
+		await command("status");
+		expect(output()).toContain("Launchd: running");
+		expect(output()).not.toContain("Launchd: not running");
+		expect(existsSync(join(root, "stopped"))).toBe(false);
+	});
+
+	it.each(["down", "version", "foreign-root", "missing-root"])(
+		"refuses an unsafe or failed mesh stop (%s)",
+		async (failure) => {
+			await command("install");
+			const foreign = join(root, "foreign");
+			if (failure === "foreign-root") mkdirSync(join(foreign, ".cotal"), { recursive: true });
+			if (failure === "missing-root") rmSync(join(mesh, ".cotal"), { recursive: true });
+			configure({
+				fail: failure === "down" ? "down" : undefined,
+				versionOutput: failure === "version" ? "cotal-ai 0.79.0" : undefined,
+			});
+			await command("stop", ...(failure === "foreign-root" ? ["--mesh-home", foreign] : []));
+			expect(process.exitCode).toBe(1);
+			expect(output()).toContain(
+				failure === "down"
+					? "cotal down failed (exit 2)"
+					: failure === "version"
+						? "required 0.202.6"
+						: failure === "foreign-root"
+							? "Mesh home differs"
+							: "no .cotal directory",
+			);
+			expect(output()).not.toContain("Mesh stop:");
+			expect(existsSync(join(root, "loaded"))).toBe(true);
+			expect(existsSync(join(root, "stopped"))).toBe(false);
+			expect(events().filter((event) => event.args[0] === "down")).toHaveLength(failure === "down" ? 1 : 0);
+		},
+	);
+
+	it("PR 198 refuses to start a legacy detached plist", async () => {
+		await command("install");
+		await command("stop");
+		const installed = readFileSync(plist, "utf8");
+		writeFileSync(plist, installed.replace("<string>--foreground</string>", ""));
+		await command("start");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("reinstall the mesh");
+		expect(events().some((event) => event.args[0] === "kickstart")).toBe(false);
+		expect(readFileSync(join(root, "stopped"), "utf8")).toBe("0");
+		writeFileSync(plist, installed);
+		await command("start");
+		expect(process.exitCode).toBeUndefined();
+		expect(existsSync(join(root, "stopped"))).toBe(false);
+	});
+
+	it.each(["status", "doctor"])("PR 198 %s reports a serving unsupervised broker", async (name) => {
+		await command("install");
+		writeFileSync(join(root, "stopped"), "detached");
+		rmSync(join(mesh, ".cotal", "delivery.7072696d65.pid"));
+		enroll("a");
+		await command(name);
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("Launchd: not running");
+		expect(output()).toContain("Broker: serving");
+		expect(output()).toContain("Session a: 5 unacknowledged");
+		expect(output()).toContain("not supervised by launchd");
+		expect(output()).not.toContain("Auth: healthy");
+	});
+
+	it.each(["status", "doctor"])("PR 198 %s needs no launchd on Linux", async (name) => {
+		await command("install");
+		rmSync(join(root, "bin", "launchctl"));
+		await runMeshCommand([name, "--label", "ai.prime.mesh.test", "--server", server], {
+			...clock,
+			platform: "linux",
+		});
+		expect(process.exitCode).toBeUndefined();
+		expect(output()).toContain("Launchd: unavailable on this platform");
+		expect(output()).toContain("Broker: serving");
+	});
+
 	it("starts, stops, uninstalls and keeps enrollments and signer", async () => {
 		await command("install");
 		mkdirSync(join(mesh, "enrollments"));
 		writeFileSync(join(mesh, "enrollments", "retained.json"), "retained");
-		await command("start");
 		await command("stop");
+		expect(process.exitCode).toBeUndefined();
+		expect(existsSync(join(root, "loaded"))).toBe(true);
+		expect(readFileSync(join(root, "stopped"), "utf8")).toBe("0");
+		expect(existsSync(join(mesh, ".cotal", "nats.pid"))).toBe(false);
+		expect(existsSync(join(mesh, ".cotal", "delivery.7072696d65.pid"))).toBe(false);
+		await command("start");
+		expect(process.exitCode).toBeUndefined();
+		expect(existsSync(join(root, "stopped"))).toBe(false);
+		expect(existsSync(join(mesh, ".cotal", "nats.pid"))).toBe(true);
 		configure({ deferredBootout: true });
 		await command("uninstall");
 		expect(process.exitCode).toBeUndefined();
 		expect(
 			events()
-				.filter((event) => ["kickstart", "kill", "bootout"].includes(event.args[0]!))
+				.filter((event) => ["kickstart", "kill", "down", "bootout"].includes(event.args[0]!))
 				.map((event) => event.args),
 		).toEqual([
+			["down", "--yes"],
 			["kickstart", `gui/${process.getuid!()}/ai.prime.mesh.test`],
-			["kill", "SIGTERM", `gui/${process.getuid!()}/ai.prime.mesh.test`],
 			["bootout", `gui/${process.getuid!()}/ai.prime.mesh.test.rotate`],
 			["bootout", `gui/${process.getuid!()}/ai.prime.mesh.test.renew`],
 			["bootout", `gui/${process.getuid!()}/ai.prime.mesh.test`],
@@ -599,6 +733,12 @@ describe("mesh command", () => {
 		expect(output()).toContain("Service log: 17 bytes");
 		expect(output()).toContain("Launchd last exit code: 78");
 		expect(output()).toContain("Session session-a: 5 unacknowledged");
+		expect(subprocessTools.execFile).toHaveBeenCalledWith(
+			expect.stringContaining("cotal"),
+			["doctor", "auth"],
+			expect.objectContaining({ timeout: 30_000 }),
+			expect.any(Function),
+		);
 		expect(output()).toContain("Auth: healthy");
 		for (const event of events().filter((event) => event.tool === "cotal")) expect(event.skipSeed).toBe("1");
 		const pending = events().filter((event) => event.args[0] === "deliver");
@@ -672,10 +812,12 @@ describe("mesh command", () => {
 		if (state === "stopped") await command("stop");
 		for (const name of ["status", "doctor"]) {
 			await command(name);
-			const failed = state !== "live" && state !== "stopped";
-			expect(process.exitCode).toBe(failed ? 1 : undefined);
-			expect(output().includes(`launchctl kickstart -k gui/${process.getuid!()}/ai.prime.mesh.test`)).toBe(failed);
-			expect(output()).toContain("Enrolled sessions: 0");
+			const deliveryFailed = state !== "live" && state !== "stopped";
+			expect(process.exitCode).toBe(state === "live" ? undefined : 1);
+			expect(output().includes(`launchctl kickstart -k gui/${process.getuid!()}/ai.prime.mesh.test`)).toBe(
+				deliveryFailed,
+			);
+			expect(output()).toContain(state === "stopped" ? "Broker: not serving" : "Enrolled sessions: 0");
 			expect(pendingCalls()).toEqual([]);
 		}
 	});
@@ -860,7 +1002,7 @@ describe("mesh command", () => {
 					`gui/${process.getuid!()}/ai.prime.mesh.test`,
 				]);
 				expect(effects[3]).toMatchObject({
-					args: ["up", "--space", "prime", "--server", server, "--no-manager", "--rotate-sys"],
+					args: ["up", "--space", "prime", "--server", server, "--no-manager", "--foreground", "--rotate-sys"],
 					cwd: mesh,
 					home: join(mesh, "home"),
 					skipSeed: "1",
@@ -1072,16 +1214,28 @@ describe("mesh command", () => {
 		expect(process.listeners(signal)).toEqual(listeners);
 	});
 
-	it.each([false, true, "late-pid"])("PR 52 keeps a stopped service stopped (%s)", async (failRotate) => {
+	it.each([false, true, "late-pid", "down"])("PR 52 keeps a stopped service stopped (%s)", async (failRotate) => {
 		await command("install");
 		await command("stop");
+		expect(process.exitCode).toBeUndefined();
+		expect(existsSync(join(root, "stopped"))).toBe(true);
 		now = Date.UTC(2026, 10, 1);
-		configure({ failRotate: failRotate === true, latePid: failRotate === "late-pid" });
+		configure({
+			failRotate: failRotate === true,
+			latePid: failRotate === "late-pid",
+			fail: failRotate === "down" ? "down" : undefined,
+		});
 		await command("rotate");
 		expect(process.exitCode).toBe(failRotate ? 1 : undefined);
 		expect(output()).not.toContain("once it exits, restart delivery");
+		expect(events().filter((event) => event.args[0] === "down")).toEqual([
+			expect.objectContaining({ args: ["down", "--yes"], cwd: mesh, home: join(mesh, "home") }),
+			expect.objectContaining({ args: ["down", "--yes"], cwd: mesh, home: join(mesh, "home") }),
+		]);
 		await command("status");
-		expect(output()).toContain("Launchd: not running");
+		expect(output()).toContain(failRotate === "down" ? "Launchd: running" : "Launchd: not running");
+		if (failRotate === "down") expect(output()).toContain("stop restored service: cotal down failed (exit 2)");
+		else expect(existsSync(join(mesh, ".cotal", "nats.pid"))).toBe(false);
 		if (!failRotate) expect(output()).toContain("Mesh credentials rotated");
 	});
 
@@ -1110,6 +1264,28 @@ describe("mesh command", () => {
 		expect(output()).toContain("Release mesh rotation lock");
 	});
 
+	it("PR 198 rotation rejects a mismatched working directory before effects", async () => {
+		await command("install");
+		await command("stop");
+		const other = join(root, "other-mesh");
+		mkdirSync(join(other, ".cotal"), { recursive: true });
+		writeFileSync(join(other, "mesh.json"), JSON.stringify({ space: "prime", server }));
+		writeFileSync(
+			plist,
+			readFileSync(plist, "utf8").replace(
+				`<key>WorkingDirectory</key><string>${mesh}</string>`,
+				`<key>WorkingDirectory</key><string>${other}</string>`,
+			),
+		);
+		rmSync(join(root, "events.jsonl"));
+		await command("rotate");
+		expect(process.exitCode).toBe(1);
+		expect(output()).toContain("Mesh home differs");
+		expect(events().filter((event) => ["bootout", "bootstrap", "down"].includes(event.args[0]!))).toEqual([]);
+		expect(readFileSync(join(root, "stopped"), "utf8")).toBe("0");
+		expect(existsSync(join(mesh, "rotation.lock"))).toBe(false);
+	});
+
 	it.each([
 		"missing",
 		"garbled",
@@ -1117,6 +1293,7 @@ describe("mesh command", () => {
 		"duplicate-jwt",
 		"server",
 		"unknown-plist",
+		"detached-plist",
 		"rotating-plist",
 		"leftover",
 		"service-plist",
@@ -1140,6 +1317,8 @@ describe("mesh command", () => {
 		if (failure === "server")
 			writeFileSync(join(mesh, "mesh.json"), JSON.stringify({ space: "prime", server: "nats://127.0.0.1:1" }));
 		if (failure === "unknown-plist") writeFileSync(plist, "unrecognized");
+		if (failure === "detached-plist")
+			writeFileSync(plist, readFileSync(plist, "utf8").replace("<string>--foreground</string>", ""));
 		if (failure === "rotating-plist")
 			writeFileSync(plist, readFileSync(plist, "utf8").replace("</array>", "<string>--rotate-sys</string></array>"));
 		if (failure === "leftover") writeFileSync(join(mesh, "rotation-boot.plist"), "leftover");

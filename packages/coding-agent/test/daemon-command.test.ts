@@ -520,6 +520,11 @@ describe("daemon command", () => {
 				`#!${process.execPath}
 const { readFileSync, writeFileSync, unlinkSync } = require("node:fs");
 const settings = JSON.parse(readFileSync(${JSON.stringify(control)}, "utf8"));
+if (process.argv[2] === "--version") {
+  if (settings.versionFail) process.exit(2);
+  console.log(settings.versionOutput ?? "cotal-ai 0.202.6\\n  adapter test 9.9.9");
+  process.exit(0);
+}
 settings.checked = [...(settings.checked ?? []), process.argv[4]];
 writeFileSync(${JSON.stringify(control)}, JSON.stringify(settings));
 const config = settings.sessions?.[process.argv[4]] ?? settings;
@@ -528,7 +533,9 @@ if (config.leave) unlinkSync(${JSON.stringify(enrollment)});
 if (config.directory) writeFileSync(${JSON.stringify(directory)}, "{}");
 if (config.fail) process.exit(1);
 if (config.killed) process.kill(process.pid, "SIGKILL");
-console.log(config.invalid ? "bad counts" : JSON.stringify(config));
+const durable = process.argv[process.argv.indexOf("--durable") + 1];
+const result = { kind: "pending-dm-durable", durable, pending: config.pending, ackPending: config.ackPending, ...config.result };
+console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { schemaVersion: 1, command: "deliver", outcome: "ok", completeness: "complete", result, ...config.envelope }));
 `,
 				{ mode: 0o700 },
 			);
@@ -589,6 +596,23 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 			expect(process.exitCode).toBe(1);
 			expect(deletions()).toHaveLength(1);
 		});
+		it.each([
+			[{ versionOutput: "cotal-ai 0.79.0" }, "0.79.0"],
+			[{ versionOutput: "unknown header" }, "unrecognized"],
+			[{ versionFail: true }, "exit 2"],
+		] as const)(
+			"PR 198 refuses incompatible enrolled delete before a pending probe (%j)",
+			async (version, reason) => {
+				writeJson(control, { pending: 0, ackPending: 0, ...version });
+				await run();
+				expect(process.exitCode).toBe(1);
+				expect(consoleErrorMessages.join(" ")).toContain("required 0.202.6");
+				expect(consoleErrorMessages.join(" ")).toContain(reason);
+				expect(JSON.parse(fs.readFileSync(control, "utf8")).checked).toBeUndefined();
+				expect(deletions()).toEqual([]);
+			},
+		);
+
 		it("W1 refuses a 7-character ID prefix before further daemon requests", async () => {
 			await run("1234567");
 			expect(process.exitCode).toBe(1);
@@ -615,6 +639,24 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config));
 			await run();
 			expect(process.exitCode).toBe(1);
 			expect(consoleErrorMessages.join(" ")).toContain("5 unacknowledged mesh messages");
+			expect(deletions()).toEqual([]);
+		});
+		it.each([
+			{ receipt: { pending: 0, ackPending: 0 } },
+			{ envelope: { schemaVersion: 2 } },
+			{ envelope: { command: "other" } },
+			{ envelope: { outcome: "partial" } },
+			{ envelope: { completeness: "partial" } },
+			{ result: { kind: "wrong" } },
+			{ result: { durable: "other" } },
+			{ result: { pending: -1 } },
+			{ result: { ackPending: 0.5 } },
+			{ result: { pending: Number.MAX_SAFE_INTEGER, ackPending: 1 } },
+		])("refuses invalid Cotal pending receipt %j without deletion", async (invalid) => {
+			writeJson(control, { pending: 0, ackPending: 0, ...invalid });
+			await run();
+			expect(process.exitCode).toBe(1);
+			expect(consoleErrorMessages.join(" ")).toContain("invalid counts");
 			expect(deletions()).toEqual([]);
 		});
 		it.each([

@@ -14,6 +14,7 @@ import {
 	executable,
 	meshConfig,
 	meshSessionPending,
+	requireCotalVersion,
 	runTool,
 	type ToolResult,
 } from "./mesh-cotal.js";
@@ -115,31 +116,6 @@ function requireSuccess(result: ToolResult, step: string): void {
 	if (result.code !== 0) throw new Error(`${step} failed (exit ${result.code})`);
 }
 
-const REQUIRED_COTAL_VERSION = "0.79.0";
-
-async function readCotalVersion(cotal: string, options: MeshOptions): Promise<string> {
-	try {
-		const result = await runTool(cotal, ["--version"], { ...options, meshHome: homedir() });
-		requireSuccess(result, "cotal --version");
-		const version = /^cotal-ai (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$/.exec(
-			result.stdout.split(/\r?\n/, 1)[0] ?? "",
-		)?.[1];
-		if (!version) throw new Error("unrecognized cotal-ai version header");
-		return version;
-	} catch (error) {
-		throw new Error(
-			`Cannot read cotal CLI version: ${error instanceof Error ? error.message : String(error)}; required ${REQUIRED_COTAL_VERSION}`,
-			{ cause: error },
-		);
-	}
-}
-
-async function requireCotalVersion(cotal: string, options: MeshOptions): Promise<void> {
-	const version = await readCotalVersion(cotal, options);
-	if (version !== REQUIRED_COTAL_VERSION)
-		throw new Error(`cotal CLI version ${version}; required ${REQUIRED_COTAL_VERSION}`);
-}
-
 function xml(value: string): string {
 	return value
 		.replaceAll("&", "&amp;")
@@ -188,7 +164,7 @@ function agentPlist(
 						"--mesh-home",
 						options.meshHome,
 					]
-				: [program, "up", "--space", "prime", "--server", options.server, "--no-manager"];
+				: [program, "up", "--space", "prime", "--server", options.server, "--no-manager", "--foreground"];
 	const log = xml(
 		join(options.meshHome, kind === "renewal" ? "renewal.log" : kind === "rotation" ? "rotation.log" : "service.log"),
 	);
@@ -297,6 +273,20 @@ async function waitForBootout(
 	throw new Error("Mesh launchd service is still loaded after bootout");
 }
 
+function requireMeshHome(service: string, options: MeshOptions): void {
+	if (!service.includes(`<key>WorkingDirectory</key><string>${xml(options.meshHome)}</string>`))
+		throw new Error("Mesh home differs from the installed service; use its --mesh-home");
+}
+
+async function stopCotal(cotal: string, options: MeshOptions): Promise<void> {
+	requireMeshHome(await readFile(options.plist, "utf8"), options);
+	const root = join(options.meshHome, ".cotal");
+	if (!existsSync(root) || !(await lstat(root)).isDirectory())
+		throw new Error("Mesh home has no .cotal directory; install it first");
+	// SIGTERM makes foreground up exit 143, which KeepAlive treats as a restart.
+	requireSuccess(await runTool(cotal, ["down", "--yes"], options, 30_000), "cotal down");
+}
+
 function rotationBootPath(options: MeshOptions): string {
 	return join(options.meshHome, "rotation-boot.plist");
 }
@@ -306,6 +296,7 @@ function rotationBootPlist(service: string): string {
 	if (
 		!service.includes(keepAlive) ||
 		!service.includes("</array>") ||
+		!service.includes("<string>--foreground</string>") ||
 		service.includes("<string>--rotate-sys</string>")
 	)
 		throw new Error("Unrecognized mesh service plist; reinstall the mesh before rotating");
@@ -414,7 +405,7 @@ async function install(options: MeshOptions, launchctl: string, target: string, 
 	}
 	await assertFreePort(options.port);
 	const cotal = await executable("cotal");
-	await requireCotalVersion(cotal, options);
+	await requireCotalVersion(cotal);
 	// A managed native install or a wrapper such as prime-agent.sh names its own upgrade-stable launcher.
 	const declared = process.env[PRIME_AGENT_LAUNCHER_PATH_ENV];
 	const nativeLauncher = (isBunBinary ? getNativeInstallation() : undefined)?.launcher;
@@ -475,12 +466,9 @@ async function install(options: MeshOptions, launchctl: string, target: string, 
 		);
 		await waitForBroker(cotal, options, runtime, "prime");
 		if (!existsSync(join(options.meshHome, "signer.json"))) {
-			requireSuccess(
-				await runTool(cotal, ["mint", "--signer", "--out", "signer.json"], options),
-				"cotal mint --signer",
-			);
+			requireSuccess(await runTool(cotal, ["auth", "signer", "--out", "signer.json"], options), "cotal auth signer");
 			if (!existsSync(join(options.meshHome, "signer.json")))
-				throw new Error("cotal mint did not create signer.json");
+				throw new Error("cotal auth signer did not create signer.json");
 		}
 		await writeFile(renewal.plist, agentPlist(options, cotal, "renewal"), { flag: "wx", mode: 0o600 });
 		requireSuccess(
@@ -514,7 +502,7 @@ interface SystemCredential {
 const SYSTEM_CREDENTIAL_FILES = ["membership-observer.creds", "connection-evictor.creds"] as const;
 
 async function systemCredential(options: MeshOptions, space: string, file: string): Promise<SystemCredential> {
-	// Cotal 0.79.0 spaceSegment: lowercase hex of the space's UTF-8 bytes, under .cotal (not auth).
+	// Cotal spaceSegment: lowercase hex of the space's UTF-8 bytes, under .cotal (not auth).
 	const directory = join(options.meshHome, ".cotal", `space.${Buffer.from(space, "utf8").toString("hex")}`);
 	try {
 		const text = await readFile(join(directory, file), "utf8");
@@ -604,11 +592,13 @@ async function rotateCredentials(options: MeshOptions, launchctl: string, runtim
 		if (config.server !== options.server)
 			throw new Error("Mesh server differs from mesh.json; use the installed --server URL");
 		const cotal = await executable("cotal");
-		await requireCotalVersion(cotal, options);
+		await requireCotalVersion(cotal);
 		const temporary = rotationBootPath(options);
 		if (existsSync(temporary))
 			throw new Error("Temporary rotation plist remains; uninstall and reinstall the mesh before rotating");
-		const bootPlist = rotationBootPlist(await readFile(options.plist, "utf8"));
+		const service = await readFile(options.plist, "utf8");
+		requireMeshHome(service, options);
+		const bootPlist = rotationBootPlist(service);
 		const jobs = [options, renewalOf(options)];
 		let serviceWasRunning = false;
 		for (const job of jobs) {
@@ -701,10 +691,7 @@ async function rotateCredentials(options: MeshOptions, launchctl: string, runtim
 		}
 		if (!serviceWasRunning) {
 			try {
-				requireSuccess(
-					await runTool(launchctl, ["kill", "SIGTERM", targetOf(options)], options),
-					"launchctl kill restored service",
-				);
+				await stopCotal(cotal, options);
 			} catch (error) {
 				failures.push(`stop restored service: ${error instanceof Error ? error.message : "failed"}`);
 			}
@@ -806,13 +793,7 @@ async function status(
 	if (!existsSync(join(options.meshHome, ".cotal")))
 		throw new Error("Mesh home has no .cotal directory; install it first");
 	const cotal = await executable("cotal");
-	let versionUnavailable = false;
-	try {
-		console.log(`Cotal CLI: ${await readCotalVersion(cotal, options)}`);
-	} catch (error) {
-		console.log(error instanceof Error ? error.message : "Cannot read cotal CLI version");
-		versionUnavailable = true;
-	}
+	console.log(`Cotal CLI: ${await requireCotalVersion(cotal)}`);
 	const config = await meshConfig(options);
 	const job = launchctl ? await runTool(launchctl, ["print", target], options) : undefined;
 	const state =
@@ -893,6 +874,8 @@ async function status(
 		}
 	}
 	if (job && job.code !== 0) throw new Error("Mesh launchd service is absent or inaccessible");
+	if (job && state !== "running")
+		throw new Error("Mesh broker is serving but not supervised by launchd; reinstall the mesh");
 	if (renewal && renewal.code !== 0) throw new Error("Mesh credential renewal job is absent; reinstall the mesh");
 	if (rotation && rotation.code !== 0) throw new Error("Mesh credential rotation job is absent; reinstall the mesh");
 	if (existsSync(rotationBootPath(options)))
@@ -907,7 +890,6 @@ async function status(
 		throw new Error(`Mesh delivery process is unavailable; restart delivery: launchctl kickstart -k ${target}`);
 	if (credentialsUnavailable) throw new Error("Mesh $SYS credential lifetimes are unavailable");
 	if (countUnavailable) throw new Error("Mesh session counts are unavailable");
-	if (versionUnavailable) throw new Error("Mesh CLI version is unavailable");
 }
 
 export async function runMeshCommand(args: readonly string[], runtime: MeshRuntime = defaultRuntime): Promise<void> {
@@ -921,7 +903,7 @@ export async function runMeshCommand(args: readonly string[], runtime: MeshRunti
 		let ledgerUnhealthy = false;
 		if (command === "status") ledgerUnhealthy = reportLedgerHealth();
 		if (command === "doctor") {
-			await requireCotalVersion(await executable("cotal"), options);
+			await requireCotalVersion(await executable("cotal"));
 			ledgerUnhealthy = reportLedgerHealth();
 		}
 		const launchctl = runtime.platform === "darwin" ? await executable("launchctl") : undefined;
@@ -929,7 +911,7 @@ export async function runMeshCommand(args: readonly string[], runtime: MeshRunti
 		if (command === "status" || command === "doctor") {
 			await status(options, launchctl, target, runtime);
 			if (command === "doctor") {
-				const auth = await runTool(await executable("cotal"), ["doctor", "auth"], options);
+				const auth = await runTool(await executable("cotal"), ["doctor", "auth"], options, 30_000);
 				requireSuccess(auth, "cotal doctor auth");
 				console.log("Auth: healthy");
 			}
@@ -956,11 +938,16 @@ export async function runMeshCommand(args: readonly string[], runtime: MeshRunti
 				await removeJobs(launchctl, options, runtime);
 				break;
 			case "start":
+				if (!(await readFile(options.plist, "utf8")).includes("<string>--foreground</string>"))
+					throw new Error("Unrecognized mesh service plist; reinstall the mesh before starting");
 				requireSuccess(await runTool(launchctl, ["kickstart", target], toolOptions), "launchctl kickstart");
 				break;
-			case "stop":
-				requireSuccess(await runTool(launchctl, ["kill", "SIGTERM", target], toolOptions), "launchctl kill");
+			case "stop": {
+				const cotal = await executable("cotal");
+				await requireCotalVersion(cotal);
+				await stopCotal(cotal, options);
 				break;
+			}
 			default: {
 				const unhandled: never = command;
 				return unhandled;
