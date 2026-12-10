@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { DaemonCommandBody } from "../src/modes/daemon/daemon-client.js";
+import type { DaemonCommandBody, DaemonHello } from "../src/modes/daemon/daemon-client.js";
 import { DaemonSocketClosedError } from "../src/modes/daemon/daemon-client.js";
-import type { DaemonResponse } from "../src/modes/daemon/daemon-protocol.js";
+import { DAEMON_PROTOCOL_INFO, type DaemonResponse } from "../src/modes/daemon/daemon-protocol.js";
 import { type DaemonClientLike, SupervisorLink } from "../src/modes/daemon/supervisor-link.js";
 
 interface MockClient extends DaemonClientLike {
@@ -10,13 +10,24 @@ interface MockClient extends DaemonClientLike {
 	simulateClose: (() => void) | undefined;
 }
 
+function greeting(schemaRevision = 44, serverCapabilities: DaemonHello["serverCapabilities"] = []): DaemonHello {
+	return {
+		type: "daemon_hello",
+		socketPath: "/tmp/unused.sock",
+		protocol: DAEMON_PROTOCOL_INFO,
+		schemaRevision,
+		clientId: "link",
+		serverCapabilities,
+	};
+}
+
 function makeMockClient(failFirstRequest = false): MockClient {
 	const client = {
 		requests: [] as DaemonCommandBody[],
 		closeCount: 0,
 		simulateClose: undefined as (() => void) | undefined,
 		connect: async () => {},
-		waitForHello: async () => ({}),
+		waitForHello: async () => greeting(),
 		onClose(listener: () => void) {
 			client.simulateClose = listener;
 			return () => {
@@ -184,7 +195,7 @@ describe("SupervisorLink", () => {
 	it("does not let a settled handshake clear a newer in-flight connect", async () => {
 		const clients: MockClient[] = [];
 		const connectWaiters: Array<{ resolve: () => void }> = [];
-		const helloWaiters: Array<{ resolve: (hello: unknown) => void; reject: (error: Error) => void }> = [];
+		const helloWaiters: Array<{ resolve: (hello: DaemonHello) => void; reject: (error: Error) => void }> = [];
 		const link = new SupervisorLink({
 			socketPath: "/tmp/unused.sock",
 			factory: () => {
@@ -225,12 +236,88 @@ describe("SupervisorLink", () => {
 		connectWaiters[1]?.resolve();
 		// B advances from connect() to waitForHello() on the next tick.
 		await withTimeout(new Promise((resolveTick) => setTimeout(resolveTick, 0)), 1000);
-		helloWaiters[1]?.resolve({});
+		helloWaiters[1]?.resolve(greeting());
 		const [clientSecond, clientThird] = await withTimeout(Promise.all([second, third]), 1000);
 		expect(clientSecond).toBe(clients[1]);
 		expect(clientThird).toBe(clients[1]);
 		expect(clients[0].closeCount).toBeGreaterThan(0);
 		link.close();
+	});
+
+	it.each([
+		[45, ["worker_source_auth"], true],
+		[45, [], false],
+		[44, ["worker_source_auth"], false],
+	] as const)(
+		"#176 sends only authorized command fields on schema %s with %j",
+		async (revision, capabilities, useToken) => {
+			const client = makeMockClient(true);
+			client.waitForHello = async () => greeting(revision, capabilities);
+			const link = new SupervisorLink({
+				socketPath: "/tmp/unused.sock",
+				workerToken: "worker-token",
+				factory: () => client,
+			});
+			const replacement = {
+				type: "mesh_replace",
+				fromActiveSessionId: "owned",
+				sessionId: "saved",
+				sessionFile: "/tmp/replacement.jsonl",
+				token: "barrier-token",
+			} as const;
+			const commands: DaemonCommandBody[] = [
+				{
+					type: "send_message",
+					fromActiveSessionId: "owned",
+					targetActiveSessionId: "peer",
+					agentOrigin: true,
+					message: "native",
+				},
+				{ type: "mesh_send", fromActiveSessionId: "owned", targetSessionId: "peer", message: "cotal" },
+				{ ...replacement, phase: "begin", overwrite: true },
+				{ ...replacement, phase: "completed" },
+				{ ...replacement, phase: "cancelled" },
+				{ ...replacement, phase: "failed" },
+			];
+			try {
+				await expect(link.request(commands[0]!)).rejects.toThrow("socket died mid-request");
+				for (const command of commands.slice(1)) await link.request(command);
+				await link.request({ type: "list" });
+				expect(client.requests).toEqual([
+					...commands.map((command) => (useToken ? { ...command, workerToken: "worker-token" } : command)),
+					{ type: "list" },
+				]);
+			} finally {
+				link.close();
+			}
+		},
+	);
+
+	it("#176 renegotiates worker proof after reconnect without resending the previous request", async () => {
+		const newer = makeMockClient();
+		newer.waitForHello = async () => greeting(45, ["worker_source_auth"]);
+		const older = makeMockClient();
+		const clients = [newer, older];
+		const link = new SupervisorLink({
+			socketPath: "/tmp/unused.sock",
+			workerToken: "worker-token",
+			factory: () => clients.shift()!,
+		});
+		const send = {
+			type: "mesh_send",
+			fromActiveSessionId: "owned",
+			targetSessionId: "peer",
+			message: "first",
+		} as const;
+		try {
+			await link.request(send);
+			newer.simulateClose?.();
+			await link.request({ ...send, message: "second" });
+			expect(newer.requests).toEqual([{ ...send, workerToken: "worker-token" }]);
+			expect(older.requests).toEqual([{ ...send, message: "second" }]);
+		} finally {
+			link.close();
+		}
 	});
 
 	it("stops reconnecting after close()", async () => {

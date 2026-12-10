@@ -797,7 +797,10 @@ export class AgentDaemon {
 	private supervisorLink(): SupervisorLink | undefined {
 		const supervisorSocketPath = this.supervisorSocketPathFromEnv();
 		if (!supervisorSocketPath) return undefined;
-		this.supervisorLinkInstance ??= new SupervisorLink({ socketPath: supervisorSocketPath });
+		this.supervisorLinkInstance ??= new SupervisorLink({
+			socketPath: supervisorSocketPath,
+			workerToken: this.options.worker?.authenticationToken,
+		});
 		return this.supervisorLinkInstance;
 	}
 

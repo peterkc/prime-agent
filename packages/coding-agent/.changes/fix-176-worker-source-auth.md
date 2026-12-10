@@ -1,0 +1,1 @@
+- Fixed agent messaging and mesh session replacement from client-owned daemon workers ([#176](https://github.com/peterkc/prime-agent/issues/176)).

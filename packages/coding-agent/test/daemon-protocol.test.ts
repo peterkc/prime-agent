@@ -110,8 +110,6 @@ describe("daemon protocol helpers", () => {
 	] as const)(
 		"pi-hpdal rejects readiness on schema %s without its full capability contract",
 		async (schemaRevision, capability) => {
-			expect(DAEMON_SCHEMA_REVISION).toBe(44);
-			expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-44-restart-policy");
 			expect(DAEMON_PROTOCOL_INFO.version).toBe(7);
 			expect(DAEMON_COMMAND_PLANE.restart_readiness).toBe("control");
 			expect(WORKER_DAEMON_COMMAND_TYPES.has("restart_readiness")).toBe(false);
@@ -159,6 +157,45 @@ describe("daemon protocol helpers", () => {
 		await client.request(probe);
 		await client.request(prepare);
 		expect(wire.mock.calls.map(([command]) => command)).toEqual([probe, prepare]);
+	});
+
+	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
+		expect(DAEMON_SCHEMA_REVISION).toBe(45);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-45-worker-source-auth");
+		const client = new DaemonClient("unused");
+		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
+		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [
+			{
+				type: "send_message",
+				fromActiveSessionId: "owned",
+				targetActiveSessionId: "peer",
+				agentOrigin: true,
+				message: "hello",
+			},
+			{ type: "mesh_send", fromActiveSessionId: "owned", targetSessionId: "peer", message: "hello" },
+			{
+				type: "mesh_replace",
+				fromActiveSessionId: "owned",
+				sessionId: "saved",
+				sessionFile: "/tmp/session.jsonl",
+				phase: "cancelled",
+				token: "barrier",
+			},
+		];
+		const helloMessage = {
+			protocol: DAEMON_PROTOCOL_INFO,
+			schemaRevision: 45,
+			serverCapabilities: ["mesh_send", "mesh_replacement"],
+		};
+		Object.assign(client, { socket: { destroyed: false }, requestWire: wire, helloMessage });
+		for (const command of commands) {
+			await expect(client.request({ ...command, workerToken: "worker-token" })).rejects.toMatchObject({
+				capability: "worker_source_auth",
+			});
+		}
+		expect(wire).not.toHaveBeenCalled();
+		for (const command of commands) await client.request(command);
+		expect(wire.mock.calls.map(([command]) => command)).toEqual(commands);
 	});
 
 	it("gates new mesh metadata while keeping old unmarked sends compatible", async () => {
