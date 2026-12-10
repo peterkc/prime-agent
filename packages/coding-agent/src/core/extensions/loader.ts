@@ -44,7 +44,6 @@ function getAliases(): Record<string, string> {
 export function resolveAliases(filename: string): Record<string, string> {
 	const __dirname = path.dirname(filename);
 	const sourceMode = path.extname(filename) === ".ts";
-	const entryDir = sourceMode ? "src" : "dist";
 	const entryExtension = sourceMode ? ".ts" : ".js";
 	const packageIndex = path.resolve(__dirname, "../..", `index${entryExtension}`);
 
@@ -54,25 +53,23 @@ export function resolveAliases(filename: string): Record<string, string> {
 	const typeboxValueEntry = require.resolve("typebox/value");
 
 	const packagesRoot = path.resolve(__dirname, "../../../../");
-	const resolveWorkspaceOrImport = (workspaceRelativePath: string, specifier: string): string => {
-		const workspacePath = path.join(packagesRoot, workspaceRelativePath);
-		if (fs.existsSync(workspacePath)) {
-			return workspacePath;
+	const resolveWorkspaceOrImport = (pkg: string, entry: string, specifier: string): string => {
+		const distPath = path.join(packagesRoot, pkg, "dist", `${entry}.js`);
+		if (fs.existsSync(distPath)) {
+			return distPath;
+		}
+		const sourcePath = path.join(packagesRoot, pkg, "src", `${entry}.ts`);
+		if (sourceMode && fs.existsSync(sourcePath)) {
+			return sourcePath;
 		}
 		return fileURLToPath(import.meta.resolve(specifier));
 	};
 
 	const piCodingAgentEntry = packageIndex;
-	const piAgentCoreEntry = resolveWorkspaceOrImport(
-		`agent/${entryDir}/index${entryExtension}`,
-		"@earendil-works/pi-agent-core",
-	);
-	const piTuiEntry = resolveWorkspaceOrImport(`tui/${entryDir}/index${entryExtension}`, "@earendil-works/pi-tui");
-	const piAiEntry = resolveWorkspaceOrImport(`ai/${entryDir}/index${entryExtension}`, "@earendil-works/pi-ai");
-	const piAiOauthEntry = resolveWorkspaceOrImport(
-		`ai/${entryDir}/oauth${entryExtension}`,
-		"@earendil-works/pi-ai/oauth",
-	);
+	const piAgentCoreEntry = resolveWorkspaceOrImport("agent", "index", "@earendil-works/pi-agent-core");
+	const piTuiEntry = resolveWorkspaceOrImport("tui", "index", "@earendil-works/pi-tui");
+	const piAiEntry = resolveWorkspaceOrImport("ai", "index", "@earendil-works/pi-ai");
+	const piAiOauthEntry = resolveWorkspaceOrImport("ai", "oauth", "@earendil-works/pi-ai/oauth");
 
 	return {
 		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
@@ -81,7 +78,7 @@ export function resolveAliases(filename: string): Record<string, string> {
 		"@earendil-works/pi-ai": piAiEntry,
 		"@earendil-works/pi-ai/oauth": piAiOauthEntry,
 		...(sourceMode
-			? { "@earendil-works/pi-ai/mcp": resolveWorkspaceOrImport("ai/src/mcp.ts", "@earendil-works/pi-ai/mcp") }
+			? { "@earendil-works/pi-ai/mcp": resolveWorkspaceOrImport("ai", "mcp", "@earendil-works/pi-ai/mcp") }
 			: {}),
 		"@mariozechner/pi-coding-agent": piCodingAgentEntry,
 		"@mariozechner/pi-agent-core": piAgentCoreEntry,

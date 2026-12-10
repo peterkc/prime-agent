@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createJiti } from "jiti/static";
@@ -151,7 +152,7 @@ Project override.`,
 		});
 	});
 
-	it("#181 resolves built workspace aliases to dist even when src exists", async () => {
+	it.each(["dist", "src"])("#181 shares built workspace siblings with the host in %s loader mode", async (mode) => {
 		const entries = {
 			"pi-coding-agent": "coding-agent",
 			"pi-agent-core": "agent",
@@ -167,21 +168,41 @@ Project override.`,
 			]) {
 				const entry = join(tempDir, pkg, dir, `${name}.${ext}`);
 				mkdirSync(dirname(entry), { recursive: true });
-				writeFileSync(entry, `export const value = ${JSON.stringify(`${specifier}:${dir}`)};`);
+				writeFileSync(
+					entry,
+					`export const value = ${JSON.stringify(`${specifier}:${dir}`)};
+export const providers = new Map();
+export class Container {}`,
+				);
 			}
 		}
-		const builtLoader = join(tempDir, "coding-agent", "dist", "core", "extensions", "loader.js");
+		writeFileSync(join(tempDir, "package.json"), '{"type":"module"}');
+		const filename = mode === "src" ? "loader.ts" : "loader.js";
+		const loaderPath = join(tempDir, "coding-agent", mode, "core", "extensions", filename);
 		const extension = join(tempDir, "extension.ts");
-		const jiti = createJiti(builtLoader, { alias: resolveAliases(builtLoader), moduleCache: false });
+		const jiti = createJiti(loaderPath, { alias: resolveAliases(loaderPath), moduleCache: false });
+		const require = createRequire(import.meta.url);
+		const hostOauth: { providers: Map<string, string> } = require(join(tempDir, "ai", "dist", "oauth.js"));
+		const hostTui: { Container: new () => object } = require(join(tempDir, "tui", "dist", "index.js"));
 		for (const scope of ["@earendil-works", "@mariozechner"]) {
 			const specifiers = Object.keys(entries);
 			const imports = specifiers.map(
 				(specifier, index) => `import { value as v${index} } from "${scope}/${specifier}";`,
 			);
 			const values = specifiers.map((_, index) => `v${index}`);
-			writeFileSync(extension, `${imports.join("\n")}\nexport default [${values.join(",")}];`);
-			expect(await jiti.import(extension, { default: true })).toEqual(
-				specifiers.map((specifier) => `${specifier}:dist`),
+			writeFileSync(
+				extension,
+				`${imports.join("\n")}
+import { providers } from "${scope}/pi-ai/oauth";
+import { Container } from "${scope}/pi-tui";
+providers.set(${JSON.stringify(scope)}, "review-181");
+export default { values: [${values.join(",")}], container: new Container() };`,
+			);
+			const loaded = await jiti.import<{ values: string[]; container: object }>(extension, { default: true });
+			expect(hostOauth.providers.get(scope)).toBe("review-181");
+			expect(loaded.container).toBeInstanceOf(hostTui.Container);
+			expect(loaded.values).toEqual(
+				specifiers.map((specifier) => `${specifier}:${specifier === "pi-coding-agent" ? mode : "dist"}`),
 			);
 		}
 		writeFileSync(extension, 'import { missing } from "@earendil-works/pi-unknown-181"; export default missing;');
