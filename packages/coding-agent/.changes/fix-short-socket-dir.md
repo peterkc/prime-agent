@@ -1,0 +1,1 @@
+- Fixed daemon startup with long temporary directory paths or large user IDs, and reported oversized explicit socket paths before binding. ([#175](https://github.com/peterkc/prime-agent/issues/175))

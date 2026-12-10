@@ -130,3 +130,19 @@ it.each([
 	expect(repositoryRootForSocket(root, repositorySocketPath(root))).toBe(root);
 	expect(repositoryRootForSocket(root, repositorySocketPath("/other"))).toBeUndefined();
 });
+
+// test-policy: allow conditional-or-disabled-test -- Unix socket pathname limits do not apply to Windows named pipes.
+it.skipIf(process.platform === "win32")("#175 budgets repository labels under a long TMPDIR", () => {
+	const root = `/repos/${"a".repeat(180)}`;
+	try {
+		vi.stubEnv("TMPDIR", join(tmpdir(), "é".repeat(60)));
+		const socket = repositorySocketPath(root);
+		const sum = cp.execFileSync("cksum", { input: root, encoding: "utf8" }).split(" ")[0];
+		expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(103);
+		expect(socket).toMatch(new RegExp(`-${sum}\\.sock$`));
+		expect(repositorySocketPath(root)).toBe(socket);
+		expect(repositoryRootForSocket(root, socket)).toBe(root);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});

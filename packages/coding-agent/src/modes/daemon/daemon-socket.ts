@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +9,7 @@ export { normalizeSocketPath } from "../../utils/daemon-socket-path.js";
 
 const DAEMON_SOCKET_MODE = 0o600;
 const DAEMON_SOCKET_DIR_MODE = 0o700;
+const WORKER_SOCKET_NAME = "worker-000000000000-000000000000.sock";
 const DAEMON_SOCKET_RELEASE_GRACE_MS = 1000;
 const DAEMON_SOCKET_RELEASE_POLL_MS = 25;
 const DAEMON_SOCKET_LOCK_STALE_MS = 5000;
@@ -278,28 +280,51 @@ function assertSocketLeaseHeld(socketPath: string, lease: DaemonSocketPathLease)
 
 export function defaultDaemonSocketDir(): string {
 	const suffix = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-	return join(tmpdir(), `prime-agent-${suffix}`);
+	const tempRoot = tmpdir();
+	const dir = join(tempRoot, `prime-agent-${suffix}`);
+	if (process.platform === "win32" || Buffer.byteLength(join(dir, WORKER_SOCKET_NAME)) <= 103) {
+		return dir;
+	}
+	// /tmp is a root-owned symlink on macOS. Verify both the link and the directory it resolves to.
+	const parent = statSync("/tmp");
+	if (
+		lstatSync("/tmp").uid !== 0 ||
+		!parent.isDirectory() ||
+		parent.uid !== 0 ||
+		((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
+	) {
+		throw new Error("Unsafe daemon socket fallback parent: /tmp must be root-owned and sticky if writable by others");
+	}
+	const key = createHash("sha256").update(tempRoot).digest("hex").slice(0, 12);
+	return join("/tmp", `prime-agent-${suffix}-${key}`);
 }
 
 function ensureDefaultDaemonSocketDir(socketPath: string): void {
-	if (process.platform === "win32" || dirname(socketPath) !== defaultDaemonSocketDir()) {
-		return;
+	if (process.platform === "win32") return;
+	const limit = process.platform === "linux" ? 107 : 103;
+	if (Buffer.byteLength(socketPath) > limit) {
+		throw new Error(`Daemon socket path is too long (maximum ${limit} UTF-8 bytes): ${socketPath}`);
+	}
+	const dir = defaultDaemonSocketDir();
+	if (dirname(socketPath) !== dir) return;
+	if (!existsSync(dir)) {
+		mkdirSync(dir, { recursive: true, mode: DAEMON_SOCKET_DIR_MODE });
 	}
 
-	if (!existsSync(defaultDaemonSocketDir())) {
-		mkdirSync(defaultDaemonSocketDir(), { recursive: true, mode: DAEMON_SOCKET_DIR_MODE });
-	}
-
-	const stat = lstatSync(defaultDaemonSocketDir());
+	const stat = lstatSync(dir);
 	if (!stat.isDirectory()) {
-		throw new Error(`Daemon socket directory exists and is not a directory: ${defaultDaemonSocketDir()}`);
+		throw new Error(`Daemon socket directory exists and is not a directory: ${dir}`);
 	}
 
 	if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-		throw new Error(`Daemon socket directory is not owned by the current user: ${defaultDaemonSocketDir()}`);
+		throw new Error(`Daemon socket directory is not owned by the current user: ${dir}`);
 	}
 
-	chmodSync(defaultDaemonSocketDir(), DAEMON_SOCKET_DIR_MODE);
+	const legacyDir = join(tmpdir(), `prime-agent-${process.getuid?.() ?? "user"}`);
+	if (dir !== legacyDir && (stat.mode & 0o777) !== DAEMON_SOCKET_DIR_MODE) {
+		throw new Error(`Daemon socket fallback directory must have 0700 permissions: ${dir}`);
+	}
+	chmodSync(dir, DAEMON_SOCKET_DIR_MODE);
 }
 
 function canConnectToUnixSocket(socketPath: string): Promise<boolean> {
