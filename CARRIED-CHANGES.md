@@ -485,3 +485,10 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Let Prime resolve MCP configurations and refresh endpoint-bound OAuth through pi's store.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi exports the same APIs.
+
+## Cotal message transport
+
+- **Files:** `package-lock.json` (2322 added + 9 deleted = 2331 from `next` at `71298115`).
+- **Reason:** Pin the Cotal client and the test-only Cotal CLI with bundled broker.
+- **Kind:** required integration
+- **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.

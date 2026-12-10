@@ -13,12 +13,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
+import { type MeshSession, withMeshName } from "./cotal.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease } from "./lease.ts";
 import {
 	type AgentMessageReceipt,
+	type AgentMessageSchedulingOptions,
 	deliverAgentMessage,
+	deliverCotalMessage,
 	type FamilyPeers,
 	familyMessageHostHandlers,
 	type LocalFamilyRow,
@@ -36,7 +39,7 @@ import {
 	type WorkerOpened,
 	type WorkerOutbound,
 } from "./protocol.ts";
-import { RlmHost } from "./rlm-host.ts";
+import { RlmHost, sessionDepth } from "./rlm-host.ts";
 import { DaemonStorage } from "./storage.ts";
 
 export async function loadWorkerResources(cwd: string, agentDir: string, hostHandlers?: HostRequestHandlers) {
@@ -105,6 +108,18 @@ interface FamilyParent {
 	current(): LocalFamilyRow;
 	children(): LocalFamilyRow[];
 }
+interface WorkerMesh {
+	readonly root?: string;
+	readonly register: (session: MeshSession, row: () => LocalFamilyRow, ready: Promise<void>) => Promise<void>;
+	readonly close: (sessionId: string) => Promise<void>;
+	readonly delete: (sessionId: string, path: string) => Promise<void>;
+	readonly send: (
+		sessionId: string,
+		target: string,
+		message: string,
+		scheduling: AgentMessageSchedulingOptions,
+	) => Promise<AgentMessageReceipt>;
+}
 interface HostedSessionOptions {
 	readonly descriptor: Descriptor;
 	readonly modelRuntime: ModelRuntime;
@@ -115,6 +130,7 @@ interface HostedSessionOptions {
 	readonly parent?: FamilyParent;
 	readonly childId?: string;
 	readonly peers?: FamilyPeers;
+	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
@@ -129,15 +145,36 @@ export async function openHostedSession({
 	parent,
 	childId,
 	peers,
+	mesh,
 	inputController = new DaemonInput(),
 	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
 	const lease = acquireSessionLease(descriptor.sessionPath);
-	const storage = new DaemonStorage(lease);
+	const names = mesh?.root;
+	const storage = new DaemonStorage(
+		lease,
+		names
+			? (name, write) => {
+					const session = runtime?.session;
+					const header = session?.sessionManager.getHeader();
+					if (!session || !header) throw new Error("Session header is missing");
+					withMeshName(
+						names,
+						{ sessionId: header.id, depth: sessionDepth(session), parent: header.parentSession },
+						name,
+						write,
+					);
+				}
+			: undefined,
+	);
 	let runtime: AgentSessionRuntime | undefined;
 	let host: RlmHost | undefined;
 	let heartbeats: SessionHeartbeats | undefined;
 	let opened = false;
+	let meshSessionId: string | undefined;
+	// Broker deliveries wait until held inputs and pause state are restored.
+	const meshReady = Promise.withResolvers<void>();
+	void meshReady.promise.catch(() => {});
 	let closing: Promise<void> | undefined;
 	function close(reason: "restart" | "delete") {
 		closing ??= dispose(reason);
@@ -155,6 +192,7 @@ export async function openHostedSession({
 				errors.push(message);
 			}
 		}
+		if (meshSessionId) await step("Close mesh endpoint", async () => mesh?.close(meshSessionId!));
 		await step("Stop heartbeats", async () => heartbeats?.stop());
 		const active = runtime?.session;
 		if (active && runtime) {
@@ -238,10 +276,12 @@ export async function openHostedSession({
 					note: (message) => rlm.updateProgress(record.id, message),
 					parent: { current, children },
 					childId: record.id,
+					mesh,
 					scheduleChildReopen,
 				}),
 			note ?? (() => {}),
 			scheduleChildReopen,
+			mesh?.delete,
 		);
 		host = rlm;
 		function current(): LocalFamilyRow {
@@ -318,7 +358,11 @@ export async function openHostedSession({
 				...localChildren.sort(byName),
 			];
 		}
-		const familyHandlers = familyMessageHostHandlers(current, family);
+		const familyHandlers = familyMessageHostHandlers(
+			current,
+			family,
+			mesh && ((target, message, scheduling) => mesh.send(session.sessionId, target, message, scheduling)),
+		);
 		const scheduled = new SessionHeartbeats(
 			lease,
 			{
@@ -333,12 +377,22 @@ export async function openHostedSession({
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
 		await session.bindExtensions({ mode: "rpc" });
+		if (mesh) {
+			meshSessionId = session.sessionId;
+			await mesh.register(
+				{ endpoint: current().endpoint, path: lease.sessionPath, creating: create !== undefined },
+				current,
+				meshReady.promise,
+			);
+		}
 		scheduled.start();
 		const recovered = create ? [] : inputController.recover(lease);
 		opened = true;
 		if (!create) rlm.recover(recovered);
+		meshReady.resolve();
 		return { session, inputController, close, recovered, current, familyHandlers, heartbeats: scheduled };
 	} catch (error) {
+		meshReady.reject(error);
 		try {
 			await close("restart");
 		} catch (cleanup) {
@@ -358,9 +412,8 @@ function sequentialChildReopen() {
 	};
 }
 
-type OutboundFamilyRequest =
-	| Omit<Extract<FamilyRequest, { type: "family_roots" }>, "id">
-	| Omit<Extract<FamilyRequest, { type: "family_send" }>, "id">;
+type WithoutId<T> = T extends { id: string } ? Omit<T, "id"> : never;
+type OutboundFamilyRequest = WithoutId<FamilyRequest>;
 
 export async function serveWorker(channel: WorkerChannel) {
 	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
@@ -387,12 +440,49 @@ export async function serveWorker(channel: WorkerChannel) {
 			return (await requestFamily({ type: "family_send", target, delivery })) as AgentMessageReceipt;
 		},
 	};
+	const meshRecipients = new Map<string, { current: () => LocalFamilyRow; ready: Promise<void> }>();
+	const mesh: WorkerMesh = {
+		async register(session, current, ready) {
+			meshRecipients.set(session.endpoint.sessionId, { current, ready });
+			await requestFamily({ type: "mesh_register", session });
+		},
+		async close(sessionId) {
+			meshRecipients.delete(sessionId);
+			if (channel.connected) await requestFamily({ type: "mesh_close", sessionId });
+		},
+		async delete(sessionId, path) {
+			await requestFamily({ type: "mesh_delete", sessionId, path });
+		},
+		async send(sessionId, target, message, scheduling) {
+			return (await requestFamily({
+				type: "mesh_send",
+				sessionId,
+				target,
+				message,
+				scheduling,
+			})) as AgentMessageReceipt;
+		},
+	};
 	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
 	await serveWorkerIpc(
 		channel,
 		async (command) => {
+			if (command.type === "mesh_deliver") {
+				const entry = meshRecipients.get(command.sessionId);
+				await entry?.ready;
+				const recipient = entry?.current();
+				if (!recipient?.runtime) throw new Error("Mesh recipient is not currently hosted");
+				await deliverCotalMessage(
+					recipient.runtime,
+					recipient.endpoint,
+					command.delivery,
+					command.cotalId,
+					command.mode,
+				);
+				return { persisted: true };
+			}
 			if (command.type === "open") {
 				opening = ModelRuntime.create().then((modelRuntime) =>
 					openHostedSession({
@@ -401,6 +491,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						agentDir: getAgentDir(),
 						inputController,
 						peers,
+						mesh: command.mesh && { ...mesh, root: command.mesh.root },
 						create: command.create ? { depth: 0 } : undefined,
 					}),
 				);

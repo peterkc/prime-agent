@@ -166,33 +166,41 @@ function isLeaseOwnerAlive(owner: SessionLeaseOwner): boolean {
 	);
 }
 
-function withLeaseGuard<T>(directory: string, action: () => T): T {
-	let release: (() => void) | undefined;
-	let guardCompromised = false;
-	for (let attempt = 0; attempt < 100; attempt++) {
+/** Extend the existing bounded synchronous lease retry to worker-owned coordination only. */
+export function waitForSessionLease(path: string): SessionLease {
+	return spinLeaseSync(
+		() => acquireSessionLease(path),
+		(error) => error instanceof SessionAlreadyActiveError,
+	);
+}
+
+function spinLeaseSync<T>(acquire: () => T, contended: (error: unknown) => boolean, failure?: () => Error): T {
+	for (let attempt = 0; ; attempt++) {
 		try {
-			release = lockSync(directory, {
+			return acquire();
+		} catch (error) {
+			if (!contended(error)) throw error;
+			if (attempt === 99) throw failure ? failure() : error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+		}
+	}
+}
+
+function withLeaseGuard<T>(directory: string, action: () => T): T {
+	let guardCompromised = false;
+	const release = spinLeaseSync(
+		() =>
+			lockSync(directory, {
 				realpath: false,
 				lockfilePath: `${directory}.guard`,
 				stale: 5000,
 				onCompromised: () => {
 					guardCompromised = true;
 				},
-			});
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ELOCKED") {
-				throw error;
-			}
-			if (attempt === 99) {
-				throw new Error(`Could not coordinate session lease: ${directory}`);
-			}
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-		}
-	}
-	if (!release) {
-		throw new Error(`Could not coordinate session lease: ${directory}`);
-	}
+			}),
+		(error) => (error as NodeJS.ErrnoException).code === "ELOCKED",
+		() => new Error(`Could not coordinate session lease: ${directory}`),
+	);
 	const assertGuardHeld = () => {
 		if (guardCompromised) throw new Error(`Session lease guard was compromised: ${directory}`);
 	};

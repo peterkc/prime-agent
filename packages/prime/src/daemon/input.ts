@@ -75,9 +75,10 @@ function decodeHeldInputs(raw: string) {
 	return held;
 }
 
-function action(input: SessionInput, id: string) {
+function action(input: SessionInput, id: string, broker: boolean) {
 	return {
 		held: { kind: "local" as const, id, input },
+		broker,
 		input,
 		written: false,
 		started: false,
@@ -127,6 +128,12 @@ export class DaemonInput implements SessionInputController {
 			}),
 		]);
 	}
+	/** Broker custody ends only when pi reports its durable host append. */
+	async admitCotal(message: Extract<SessionInput, { type: "custom" }>["message"], behavior: "steer" | "followUp") {
+		if (this.actions.size >= 20) throw new Error("Target session has too many pending messages");
+		const ticket = this.admitLocal({ type: "custom", message, triggerTurn: true, behavior }, randomUUID(), true);
+		await ticket.delivered;
+	}
 	/** Capture outside activity before claiming a tick, so its own prompts cannot defer siblings. */
 	heartbeatDeferral(activity: HeartbeatActivity) {
 		const streaming = activity.isStreaming;
@@ -169,9 +176,9 @@ export class DaemonInput implements SessionInputController {
 				this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
 		}
 	}
-	private admitLocal(input: SessionInput, id: string): InputTicket {
+	private admitLocal(input: SessionInput, id: string, broker = false): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
-		const a = action(input, id);
+		const a = action(input, id, broker);
 		this.actions.set(input, a);
 		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
 			try {
@@ -226,8 +233,9 @@ export class DaemonInput implements SessionInputController {
 		if (reason === "user-stop") this.paused = true;
 		else this.suspended = reason;
 		this.epoch++;
-		if (reason === "dispose")
-			for (const a of this.actions.values()) this.notDelivered(a.input, { error: sessionDisposed });
+		for (const a of this.actions.values())
+			if (reason === "dispose" || (reason === "restart" && a.broker && !a.written))
+				this.notDelivered(a.input, { error: sessionDisposed });
 	}
 	async drain(point: "turn_end" | "settled") {
 		if (point === "settled") {
@@ -244,7 +252,7 @@ export class DaemonInput implements SessionInputController {
 	/** Snapshot only admitted local work whose transcript append has not completed. */
 	hold(lease: SessionLease) {
 		const pending = Array.from(this.actions.values())
-			.filter((a) => !a.written)
+			.filter((a) => !a.written && !a.broker)
 			.map(({ held }) => {
 				const input = held.input;
 				return {

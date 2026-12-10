@@ -105,6 +105,7 @@ export class RlmHost {
 		openChild: OpenChild,
 		note: (note: string) => void,
 		scheduleReopen: (open: () => Promise<void>) => Promise<void>,
+		deleteEnrollment?: (id: string, path: string) => Promise<void>,
 	) {
 		this.parent = parent;
 		this.lease = lease;
@@ -113,6 +114,7 @@ export class RlmHost {
 		this.openChild = openChild;
 		this.note = note;
 		this.scheduleReopen = scheduleReopen;
+		this.deleteEnrollment = deleteEnrollment;
 		this.loadLedger();
 		for (const [name, handler] of Object.entries(this.handlers)) {
 			this.handlers[name] = (payload) => {
@@ -131,6 +133,7 @@ export class RlmHost {
 	private readonly input: DaemonInput;
 	private readonly openChild: OpenChild;
 	private readonly note: (note: string) => void;
+	private readonly deleteEnrollment?: (id: string, path: string) => Promise<void>;
 
 	private loadLedger() {
 		try {
@@ -225,7 +228,7 @@ export class RlmHost {
 				try {
 					if (current.status === "cancelled") {
 						if (!current.cleanupPending) return;
-						this.cleanupDeleted(path, current.sessionId);
+						await this.cleanupDeleted(path, current.sessionId);
 						const cleaned = { ...current, cleanupPending: undefined };
 						this.save(cleaned);
 						this.live.delete(record.id);
@@ -656,7 +659,7 @@ export class RlmHost {
 					this.live.delete(record.id);
 				}
 				await child?.run;
-				this.cleanupDeleted(childSessionPath(this.lease.sessionPath, record.id), record.sessionId);
+				await this.cleanupDeleted(childSessionPath(this.lease.sessionPath, record.id), record.sessionId);
 				const cleaned = { ...this.records.get(record.id)!, cleanupPending: undefined };
 				this.save(cleaned);
 				this.notice(cleaned);
@@ -692,7 +695,7 @@ export class RlmHost {
 			.catch((error) => console.error(`RLM terminal notice: ${errorMessage(error)}`));
 	}
 
-	private cleanupDeleted(path: string, sessionId: string) {
+	private async cleanupDeleted(path: string, sessionId: string) {
 		this.lease.assertHeld();
 		let children: readonly ChildRecord[] = [];
 		try {
@@ -701,9 +704,10 @@ export class RlmHost {
 			// The directory is still ours to remove; the unreadable roster cannot identify descendant artifacts.
 			console.error(`Cannot scan child ledger during deletion: ${errorMessage(error)}`);
 		}
-		for (const child of children) this.cleanupDeleted(childSessionPath(path, child.id), child.sessionId);
+		for (const child of children) await this.cleanupDeleted(childSessionPath(path, child.id), child.sessionId);
 		rmSync(join(getAgentDir(), "session-artifacts", sessionId), { recursive: true, force: true });
 		rmSync(dirname(path), { recursive: true, force: true });
+		await this.deleteEnrollment?.(sessionId, path);
 	}
 }
 
