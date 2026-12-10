@@ -1,0 +1,68 @@
+# Moves the review-queue labels. orbit-axr is pi-review's review bot; orbit-agy is agy's.
+# needs-axr: waiting for orbit-axr's approval of the current head.
+# needs-agy: orbit-axr approved the current head; waiting for orbit-agy.
+# Labels report state only. They do not block a merge.
+name: review-labels
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: review-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Move labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          REVIEW_COMMIT: ${{ github.event.review.commit_id }}
+        run: |
+          set -euo pipefail
+          # Read the head and labels now: the event payload can lag a later push.
+          head=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name')
+          has() { grep -qx "$1" <<<"$labels"; }
+          add=(); remove=()
+          want() { has "$1" || add+=(--add-label "$1"); }
+          drop() { if has "$1"; then remove+=(--remove-label "$1"); fi; }
+
+          case "$EVENT/$ACTION" in
+            pull_request/opened|pull_request/reopened|pull_request/synchronize)
+              want needs-axr; drop needs-agy ;;
+            pull_request/closed)
+              drop needs-axr; drop needs-agy ;;
+            pull_request_review/submitted)
+              # Only an approval of the current head moves a label.
+              if [ "$REVIEW_STATE" != "approved" ] || [ "$REVIEW_COMMIT" != "$head" ]; then exit 0; fi
+              case "$REVIEWER" in
+                orbit-axr\[bot\]) drop needs-axr; want needs-agy ;;
+                orbit-agy\[bot\]) drop needs-agy ;;
+                *) exit 0 ;;
+              esac ;;
+            pull_request_review/dismissed)
+              # A withdrawn orbit-axr approval sends the PR back to its queue.
+              if [ "$REVIEWER" = "orbit-axr[bot]" ] && [ "$REVIEW_COMMIT" = "$head" ]; then
+                want needs-axr; drop needs-agy
+              else exit 0; fi ;;
+            *) exit 0 ;;
+          esac
+
+          if [ ${#add[@]} -eq 0 ] && [ ${#remove[@]} -eq 0 ]; then echo "labels already right"; exit 0; fi
+          gh pr edit "$PR" --repo "$REPO" "${add[@]}" "${remove[@]}"
+          echo "moved: ${add[*]} ${remove[*]}"
