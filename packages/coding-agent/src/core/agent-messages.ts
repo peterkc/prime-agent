@@ -410,13 +410,17 @@ export function assertDirectAgentMessageTarget(target: string): string {
 	return normalized;
 }
 
+export class AgentMessageQueueCapacityError extends Error {
+	override name = "AgentMessageQueueCapacityError";
+}
+
 export function assertAgentMessageQueueCapacity(
-	unfinishedActionCount: number,
+	pendingMessageCount: number,
 	maxPending = DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
 ): void {
-	if (unfinishedActionCount >= maxPending) {
-		throw new Error(
-			`Target session has too many pending messages: ${unfinishedActionCount} unfinished, limit is ${maxPending}`,
+	if (pendingMessageCount >= maxPending) {
+		throw new AgentMessageQueueCapacityError(
+			`Target session has too many pending messages: ${pendingMessageCount} unfinished, limit is ${maxPending}`,
 		);
 	}
 }

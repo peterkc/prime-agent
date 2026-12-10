@@ -34,6 +34,7 @@ import {
 	type Harness,
 	type HarnessOptions,
 } from "./harness.js";
+import { withStreaming } from "./scheduling.js";
 
 function assistantWithUsage(message: string | AssistantMessage, usage: Partial<Usage>): AssistantMessage {
 	const base = typeof message === "string" ? fauxAssistantMessage(message) : message;
@@ -624,6 +625,40 @@ describe("AgentSession goals", () => {
 				await running;
 			}
 		});
+
+		it.each(["rejected", "coalesced"] as const)(
+			"#174 leaves a stopped goal paused when a user follow-up is %s",
+			async (outcome) => {
+				const harness = await stoppedGoal();
+				const { session } = harness;
+				withStreaming(harness, true);
+				const preflightResult = vi.fn();
+				try {
+					await session.followUp("earlier work", undefined, { queueKey: "same-work" });
+					const submit = () =>
+						session.prompt("new work", {
+							streamingBehavior: "followUp",
+							followUpQueueKey: "same-work",
+							preflightResult,
+						});
+					if (outcome === "rejected") {
+						const pause = session.acquireSessionInputPause();
+						try {
+							await expect(submit()).rejects.toThrow("input admission is paused");
+						} finally {
+							pause.release();
+						}
+					} else {
+						await submit();
+					}
+					expect(preflightResult).toHaveBeenCalledExactlyOnceWith(false, false);
+					expect(session.getFollowUpMessages()).toEqual(["earlier work"]);
+					expectStopPaused(harness);
+				} finally {
+					withStreaming(harness, false);
+				}
+			},
+		);
 
 		it("pi-9waqh still runs the user prompt if goal-resume persistence fails", async () => {
 			const harness = await stoppedGoal();

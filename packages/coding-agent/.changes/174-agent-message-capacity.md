@@ -1,0 +1,1 @@
+- Fixed agent-message limits counting unrelated queued work and preserved parked context when a prompt was rejected ([#174](https://github.com/peterkc/prime-agent/issues/174)).
