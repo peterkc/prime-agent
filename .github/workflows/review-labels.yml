@@ -1,0 +1,69 @@
+# Sets the review-queue labels from the PR's live state. orbit-axr is pi-review's
+# review bot; orbit-agy is agy's.
+# needs-axr: open, and orbit-axr has not approved the current head.
+# needs-agy: open, orbit-axr approved the current head, orbit-agy has not.
+# Labels report state only. They do not block a merge.
+# Every run reads the live PR, so a skipped or cancelled run cannot leave a wrong
+# label: the last run to finish sets the right state.
+name: review-labels
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: review-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set labels from live state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,labels)
+          state=$(jq -r .state <<<"$pr")
+          head=$(jq -r .headRefOid <<<"$pr")
+          labels=$(jq -r '.labels[].name' <<<"$pr")
+
+          # The latest approve, request-changes or dismissed review by a bot on
+          # the current head decides; comments do not.
+          approved() {
+            gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]' |
+              jq -rs --arg bot "$1" --arg head "$head" '
+                [.[] | select(.user.login == $bot and .commit_id == $head
+                  and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
+                       or .state == "DISMISSED"))]
+                | sort_by(.submitted_at) | last | .state // "NONE"' |
+              grep -qx APPROVED
+          }
+
+          want=""
+          if [ "$state" = "OPEN" ]; then
+            if ! approved 'orbit-axr[bot]'; then want=needs-axr
+            elif ! approved 'orbit-agy[bot]'; then want=needs-agy
+            fi
+          fi
+
+          args=()
+          for label in needs-axr needs-agy; do
+            if grep -qx "$label" <<<"$labels"; then
+              [ "$label" = "$want" ] || args+=(--remove-label "$label")
+            elif [ "$label" = "$want" ]; then
+              args+=(--add-label "$label")
+            fi
+          done
+          if [ ${#args[@]} -eq 0 ]; then echo "labels already right (${want:-none})"; exit 0; fi
+          gh pr edit "$PR" --repo "$REPO" "${args[@]}"
+          echo "set: ${want:-none} (${args[*]})"
