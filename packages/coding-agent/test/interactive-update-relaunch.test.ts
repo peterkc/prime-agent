@@ -30,7 +30,7 @@ vi.mock("../src/cli/daemon-update-restart.js", async (importOriginal) => ({
 	launchDaemonUpdateRestartCoordinator: updateMocks.launchCoordinator,
 }));
 
-import { buildDaemonUpdateRestartReport } from "../src/cli/daemon-update-restart.js";
+import { buildDaemonUpdateRestartReport, formatRecoveryRetryCommand } from "../src/cli/daemon-update-restart.js";
 import {
 	buildUpdateRelaunchArgs,
 	formatDaemonReconnectBanner,
@@ -143,9 +143,15 @@ describe("tryExecUpdateRelaunch", () => {
 });
 
 describe("interactive self-update relaunch", () => {
-	it.skipIf(process.platform === "win32").each([false, true])(
-		"tears down and relaunches the TUI with the activated application (compiled: %s)",
-		async (binary) => {
+	const relaunchCases = [
+		[false, "complete"],
+		[true, "complete"],
+		[false, "failed current"],
+		[false, "failed other"],
+	] as const;
+	it.skipIf(process.platform === "win32").each(relaunchCases)(
+		"#178 TUI relaunch (compiled: %s, recovery: %s)",
+		async (binary, recovery) => {
 			updateMocks.binary = binary;
 			const events: string[] = [];
 			updateMocks.spawnSync.mockReset();
@@ -160,10 +166,20 @@ describe("interactive self-update relaunch", () => {
 					version: 1,
 					requestId: "test-request",
 					socketPath: "/tmp/update.sock",
-					phase: "complete",
+					phase: recovery === "complete" ? "complete" : "failed",
+					...(recovery !== "complete"
+						? {
+								recoveryDisposition: "retryable",
+								failures: [
+									{
+										sessionFile: recovery === "failed current" ? "/tmp/session.jsonl" : "/tmp/other.jsonl",
+										message: "create failed",
+									},
+								],
+							}
+						: { failures: [] }),
 					coordinator: { pid: process.pid },
 					counts: { total: 0, restored: 0, resumed: 0, failed: 0 },
-					failures: [],
 					startedAt: "2026-08-21T00:00:00.000Z",
 					updatedAt: "2026-08-21T00:00:01.000Z",
 				};
@@ -219,6 +235,11 @@ describe("interactive self-update relaunch", () => {
 				}
 			}
 
+			if (recovery === "failed current") {
+				expect(execve).not.toHaveBeenCalled();
+				expect(updateMocks.spawnSync).toHaveBeenCalledTimes(1);
+				return;
+			}
 			expect(events).toEqual([
 				"loader-stop",
 				"drain-input",
@@ -267,6 +288,30 @@ describe("formatDaemonReconnectBanner", () => {
 });
 
 describe("buildDaemonUpdateRestartReport", () => {
+	it.each(["retryable", "unknown", "archived"] as const)(
+		"#178 guidance uses recovery disposition: %s",
+		(recoveryDisposition) => {
+			const report = buildDaemonUpdateRestartReport({
+				version: 1,
+				requestId: "retry",
+				socketPath: "/tmp/socket.sock",
+				phase: "failed",
+				coordinator: { pid: process.pid },
+				counts: { total: 1, restored: 0, resumed: 0, failed: 0 },
+				startedAt: "now",
+				updatedAt: "now",
+				recoveryDisposition,
+			});
+			const warnings = report.warnings.join("\n");
+			expect(warnings).not.toContain("prime-agent shutdown");
+			if (recoveryDisposition === "retryable") expect(warnings).toContain("prime-agent restart --force");
+			else expect(warnings).not.toContain("prime-agent restart --force");
+		},
+	);
+	it("#178 Windows pipe retry command passes the literal pipe name", () => {
+		const pipe = String.raw`\\.\pipe\prime-agent-daemon`;
+		expect(formatRecoveryRetryCommand(pipe)).toBe(`prime-agent restart --force --daemon-socket ${pipe}`);
+	});
 	it("#178 reports the archive path even when a restart succeeds", () => {
 		const warning = "Recovery manifest kept for inspection at /tmp/example.json.2026-12-10";
 		expect(
@@ -293,6 +338,7 @@ describe("buildDaemonUpdateRestartReport", () => {
 			counts: { total: 3, restored: 2, resumed: 1, failed: 1 },
 			failures: [{ sessionFile: "/tmp/failed.jsonl", message: "create failed" }],
 			message: "could not stop predecessor",
+			recoveryDisposition: "retryable",
 			startedAt: "2026-07-14T00:00:00.000Z",
 			updatedAt: "2026-07-14T00:00:01.000Z",
 		});
@@ -305,7 +351,7 @@ describe("buildDaemonUpdateRestartReport", () => {
 			"Could not restore /tmp/failed.jsonl: create failed",
 		]);
 		expect(report.warnings.join("\n")).not.toContain("prime-agent shutdown");
-		expect(report.warnings.join("\n")).toContain("still runs the previous version");
+		expect(report.warnings.join("\n")).toContain("restart is still needed");
 		expect(report.warnings.join("\n")).toContain("prime-agent restart --force --daemon-socket");
 	});
 

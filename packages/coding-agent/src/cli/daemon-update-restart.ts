@@ -63,6 +63,7 @@ export interface DaemonUpdateRestartStatus {
 	counts: DaemonUpdateRestartCounts;
 	failures?: DaemonUpdateRestartFailure[];
 	warnings?: string[];
+	recoveryDisposition?: "retryable" | "unknown" | "archived";
 	message?: string;
 	startedAt: string;
 	updatedAt: string;
@@ -125,8 +126,26 @@ const COORDINATOR_REGISTRY_LOCK_RETRY_MS = 10;
 const PROCESS_START_ID_RECHECK_MS = 1000;
 
 export function formatRecoveryRetryCommand(socketPath: string): string {
-	const path = /^[a-zA-Z0-9_./-]+$/.test(socketPath) ? socketPath : `'${socketPath.replaceAll("'", "'\"'\"'")}'`;
+	const path =
+		/^[a-zA-Z0-9_./-]+$/.test(socketPath) || /^\\\\\.\\pipe\\[a-zA-Z0-9_.-]+$/i.test(socketPath)
+			? socketPath
+			: `'${socketPath.replaceAll("'", "'\"'\"'")}'`;
 	return `prime-agent restart --force --daemon-socket ${path}`;
+}
+
+export function recoveryGuidance(
+	status: Pick<DaemonUpdateRestartStatus, "recoveryDisposition" | "socketPath">,
+): string | undefined {
+	switch (status.recoveryDisposition) {
+		case "retryable":
+			return `Keep restored sessions running. Inspect the recovery status and retry with \`${formatRecoveryRetryCommand(status.socketPath)}\` before reopening failed sessions.`;
+		case "unknown":
+			return "Keep restored sessions running. Inspect the retained recovery manifest and session files; an unknown restore outcome cannot be retried automatically.";
+		case "archived":
+			return "Keep restored sessions running. Inspect the archived recovery manifest and session files before manually resuming failed sessions.";
+		case undefined:
+			return undefined;
+	}
 }
 
 export function buildDaemonUpdateRestartReport(status: DaemonUpdateRestartStatus): DaemonUpdateRestartReport {
@@ -136,11 +155,19 @@ export function buildDaemonUpdateRestartReport(status: DaemonUpdateRestartStatus
 			? "Updated, but daemon session recovery failed"
 			: "Updated, but could not restart the daemon";
 		report.warnings.push(`${outcome} (${status.message ?? "unknown error"}).`);
-		report.warnings.push(
-			status.successor || status.counts.restored > 0 || status.counts.failed > 0
-				? `${status.successor ? "" : "The daemon still runs the previous version. "}Keep restored sessions running. Inspect the recovery status and retry with \`${formatRecoveryRetryCommand(status.socketPath)}\`.`
-				: "The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
-		);
+		const guidance = recoveryGuidance(status);
+		if (guidance)
+			report.warnings.push(`${status.successor ? "" : "The daemon restart is still needed. "}${guidance}`);
+		else if (status.counts.restored > 0 || status.counts.failed > 0 || status.successor) {
+			report.warnings.push(
+				status.successor
+					? "Keep restored sessions running."
+					: "Keep restored sessions running. Another daemon restart is needed to apply the update.",
+			);
+		} else
+			report.warnings.push(
+				"The daemon still runs the previous version; run `prime-agent shutdown`, then run `prime-agent` to restart and apply the update.",
+			);
 	}
 	if (status.phase !== "complete" && status.phase !== "failed") {
 		return report;
@@ -240,6 +267,10 @@ function isDaemonUpdateRestartStatus(value: unknown): value is DaemonUpdateResta
 		(status.failures === undefined || isFailures(status.failures)) &&
 		(status.warnings === undefined ||
 			(Array.isArray(status.warnings) && status.warnings.every((warning) => typeof warning === "string"))) &&
+		(status.recoveryDisposition === undefined ||
+			status.recoveryDisposition === "retryable" ||
+			status.recoveryDisposition === "unknown" ||
+			status.recoveryDisposition === "archived") &&
 		(status.message === undefined || typeof status.message === "string") &&
 		typeof status.startedAt === "string" &&
 		typeof status.updatedAt === "string" &&

@@ -524,6 +524,43 @@ describe("daemon supervisor prompt admission ownership", () => {
 		);
 	});
 
+	it.each(["response lost", "not connected"] as const)("#178 forwarded restore step: %s", async (mode) => {
+		const request = vi.fn(async () => {
+			throw new Error("worker socket closed");
+		});
+		const worker = {
+			descriptor: { lifecycle: "ready", rootActiveSessionId: "session-1" },
+			client: { isConnected: mode === "response lost", request },
+		};
+		const supervisor = createHarness({
+			findWorker: vi.fn(async () => ({ worker, summary: { id: "session-1", activeSessionId: "session-1" } })),
+		});
+		Reflect.deleteProperty(supervisor, "forwardToWorker");
+		Object.assign(supervisor, { canRetryFailedWorker: () => false, isWorkerStopping: () => false });
+		const owner = client("connection-owner");
+		await supervisor.handleLine(
+			owner,
+			commandLine(
+				{ id: "prompt-1", type: "prompt", activeSessionId: "session-1", message: "continue" },
+				"logical-client",
+			),
+		);
+		const write = (supervisor as unknown as { write: ReturnType<typeof vi.fn> }).write;
+		if (mode === "response lost") {
+			expect(request).toHaveBeenCalledOnce();
+			expect(write).toHaveBeenLastCalledWith(
+				owner,
+				expect.objectContaining({
+					success: false,
+					errorInfo: { code: "command_result_uncertain", clientId: "logical-client", commandId: "prompt-1" },
+				}),
+			);
+		} else {
+			expect(request).not.toHaveBeenCalled();
+			expect(write).toHaveBeenLastCalledWith(owner, expect.objectContaining({ success: false }));
+		}
+	});
+
 	it("does not journal a mutation before an eviction-fence ownership recheck", async () => {
 		const idleEvictionFence = deferred<void>();
 		let ownershipChecks = 0;

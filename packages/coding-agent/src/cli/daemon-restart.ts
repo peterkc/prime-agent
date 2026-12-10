@@ -19,8 +19,8 @@ import { pluralizeSessions, promptYesNo } from "./daemon-stop-confirm.js";
 import {
 	createDaemonUpdateRestartStatusPath,
 	type DaemonUpdateRestartStatus,
-	formatRecoveryRetryCommand,
 	launchDaemonUpdateRestartCoordinator,
+	recoveryGuidance,
 } from "./daemon-update-restart.js";
 
 interface RestartOptions {
@@ -39,7 +39,7 @@ interface RestartTarget {
 }
 
 type RestartResult = Pick<RestartTarget, "name" | "socketPath"> &
-	Pick<DaemonUpdateRestartStatus, "phase" | "counts" | "failures" | "message" | "warnings">;
+	Pick<DaemonUpdateRestartStatus, "phase" | "counts" | "failures" | "message" | "warnings" | "recoveryDisposition">;
 
 function parseRestartOptions(args: readonly string[]): RestartOptions | { readonly error: string } {
 	const names: string[] = [];
@@ -196,13 +196,14 @@ async function restartDaemon(
 	if (folders !== undefined) process.env[ENV_SESSION_DIR] = folders.sessionDir ?? "";
 	const { name, socketPath } = target;
 	try {
-		const { phase, counts, failures, message, warnings } = await launchDaemonUpdateRestartCoordinator({
-			socketPath,
-			agentDir,
-			cwd,
-			statusPath,
-			...(restartPolicy ? { restartPolicy } : {}),
-		});
+		const { phase, counts, failures, message, warnings, recoveryDisposition } =
+			await launchDaemonUpdateRestartCoordinator({
+				socketPath,
+				agentDir,
+				cwd,
+				statusPath,
+				...(restartPolicy ? { restartPolicy } : {}),
+			});
 		const code =
 			phase === "failed"
 				? "coordinator-failed"
@@ -211,7 +212,19 @@ async function restartDaemon(
 					: counts.failed > 0
 						? "restore-failed"
 						: "ok";
-		return { result: { name, socketPath, phase, counts, failures, message, warnings }, code };
+		return {
+			result: {
+				name,
+				socketPath,
+				phase,
+				counts,
+				failures,
+				message,
+				warnings,
+				...(recoveryDisposition ? { recoveryDisposition } : {}),
+			},
+			code,
+		};
 	} catch (error) {
 		return {
 			code: "launch-error",
@@ -442,10 +455,8 @@ export async function runRestart(args: readonly string[]): Promise<void> {
 			}
 			if (stopped) {
 				console.error(`${target.name}: restart stopped; status file: ${statusPath}`);
-				if (result.failures?.length)
-					console.error(
-						`Inspect the recovery status and retry with ${formatRecoveryRetryCommand(target.socketPath)} before reopening failed sessions.`,
-					);
+				const guidance = recoveryGuidance(result);
+				if (guidance) console.error(guidance);
 				process.exitCode = 1;
 				outcome = "stopped";
 				return;

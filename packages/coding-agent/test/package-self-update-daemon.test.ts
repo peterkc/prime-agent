@@ -22,6 +22,8 @@ import {
 	VERSION,
 } from "../src/config.js";
 import type { AgentSessionRuntimeMetadata } from "../src/core/agent-session-runtime.js";
+import type * as DaemonClientModule from "../src/modes/daemon/daemon-client.js";
+import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
 import type * as DaemonSocketModule from "../src/modes/daemon/daemon-socket.js";
 import * as supervisor from "../src/modes/daemon/daemon-supervisor.js";
@@ -30,6 +32,7 @@ import {
 	prepareDaemonUpdateRestart,
 	runDaemonUpdateRestartCoordinator,
 } from "../src/package-manager-cli.js";
+import type * as AtomicFileModule from "../src/utils/atomic-file.js";
 
 vi.mock("../src/config.js", async (orig) => ({ ...(await orig<object>()), VERSION: "0.9.8" }));
 
@@ -126,7 +129,12 @@ interface MockDaemonRequest {
 
 type MockDaemonResponse =
 	| { success: true; data?: unknown }
-	| { success: false; error: string; data?: unknown; errorInfo?: { code: "restart_policy_refused" } };
+	| {
+			success: false;
+			error: string;
+			data?: unknown;
+			errorInfo?: { code: "restart_policy_refused" | "command_result_uncertain" };
+	  };
 
 const mockState = vi.hoisted(() => ({
 	calls: [] as string[],
@@ -151,6 +159,12 @@ const mockState = vi.hoisted(() => ({
 	noticeCheckpoint: undefined as unknown,
 	lastCoordinatorStatus: undefined as DaemonUpdateRestartStatus | undefined,
 	listResponse: undefined as MockDaemonResponse | undefined,
+	uncertainStep: undefined as string | undefined,
+	checkpointFailure: false,
+	connectFailureAt: undefined as number | undefined,
+	shutdownAdmissionHeld: false,
+	unsentStep: undefined as string | undefined,
+	appVersionOverride: undefined as string | undefined,
 	noticeError: undefined as string | undefined,
 	prepareError: undefined as string | undefined,
 	prepareManifest: {
@@ -232,6 +246,24 @@ vi.mock("../src/cli/daemon-update-restart.js", async (importOriginal) => {
 	};
 });
 
+vi.mock("../src/utils/atomic-file.js", async (importOriginal) => {
+	const original = await importOriginal<typeof AtomicFileModule>();
+	return {
+		...original,
+		writeFileAtomicSync(path: string, data: string, options: AtomicFileModule.WriteFileAtomicOptions) {
+			if (
+				mockState.checkpointFailure &&
+				path === mockState.preparedManifestPath &&
+				data.includes('"inFlight":"restore_actions"')
+			) {
+				mockState.checkpointFailure = false;
+				throw new Error("checkpoint write failed before sending");
+			}
+			original.writeFileAtomicSync(path, data, options);
+		},
+	};
+});
+
 vi.mock("../src/modes/daemon/daemon-socket.js", async (importOriginal) => ({
 	...(await importOriginal<typeof DaemonSocketModule>()),
 	defaultDaemonSocketPath: () => mockState.socketPath,
@@ -240,12 +272,14 @@ vi.mock("../src/modes/daemon/daemon-socket.js", async (importOriginal) => ({
 vi.mock("../src/modes/daemon/daemon-supervisor-ownership.js", () => ({
 	acquireDaemonShutdownAdmission: vi.fn(async () => {
 		mockState.calls.push("acquire-daemon-shutdown-admission");
+		mockState.shutdownAdmissionHeld = true;
 		return {
 			assertOrRenew: vi.fn(async () => {
 				mockState.calls.push("renew-daemon-shutdown-admission");
 			}),
 			release: vi.fn(async () => {
 				mockState.calls.push("release-daemon-shutdown-admission");
+				mockState.shutdownAdmissionHeld = false;
 			}),
 		};
 	}),
@@ -288,7 +322,8 @@ vi.mock("../src/cli/daemon-launch.js", () => ({
 	}),
 }));
 
-vi.mock("../src/modes/daemon/daemon-client.js", () => ({
+vi.mock("../src/modes/daemon/daemon-client.js", async (importOriginal) => ({
+	...(await importOriginal<typeof DaemonClientModule>()),
 	DaemonClient: class {
 		private connected = false;
 		private observedHello: typeof mockState.hello | undefined;
@@ -301,6 +336,8 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 
 		async connect(): Promise<void> {
 			mockState.calls.push(`daemon-connect:${this.socketPath}`);
+			if (mockState.calls.filter((call) => call.startsWith("daemon-connect:")).length === mockState.connectFailureAt)
+				throw new Error("connect failed");
 			this.connected = true;
 		}
 
@@ -347,6 +384,7 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 				hello.supervisorPid = 1003;
 			}
 			hello.supervisorOwnerToken = mockState.helloOverrides.get(helloCount) ?? hello.supervisorOwnerToken;
+			hello.appVersion = mockState.appVersionOverride ?? hello.appVersion;
 			this.observedHello = hello;
 			return hello;
 		}
@@ -355,6 +393,9 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 			this.observedHello ??= mockState.hello;
 			mockState.calls.push(`daemon-request:${request.type}`);
 			mockState.requestPayloads.push(request);
+			if (request.type === mockState.uncertainStep)
+				return { success: false, error: "worker response lost", errorInfo: { code: "command_result_uncertain" } };
+			if (request.type === mockState.unsentStep) throw new DaemonCommandNotSentError("not dispatched");
 			if (mockState.disconnectRequestTypes.includes(request.type)) {
 				this.connected = false;
 				throw new Error(`${request.type} disconnected`);
@@ -388,6 +429,8 @@ vi.mock("../src/modes/daemon/daemon-client.js", () => ({
 				return response;
 			}
 			if (request.type === "create") {
+				if (mockState.shutdownAdmissionHeld)
+					return { success: false, error: "Daemon shutdown admission cancelled worker recovery" };
 				if (mockState.createFailures > 0) {
 					mockState.createFailures--;
 					return { success: false, error: "create rejected" };
@@ -513,6 +556,11 @@ describe("self-update daemon restart", () => {
 		mockState.noticeCheckpoint = undefined;
 		mockState.lastCoordinatorStatus = undefined;
 		mockState.listResponse = undefined;
+		mockState.uncertainStep = undefined;
+		mockState.checkpointFailure = false;
+		mockState.connectFailureAt = undefined;
+		mockState.unsentStep = undefined;
+		mockState.appVersionOverride = undefined;
 		mockState.noticeError = undefined;
 		mockState.prepareError = undefined;
 		mockState.socketPath = join(tempDir, "daemon.sock");
@@ -539,6 +587,7 @@ describe("self-update daemon restart", () => {
 		mockState.resumeQueueFailures = 0;
 		mockState.spawnExitCodes = [];
 		mockState.shutdownResult = true;
+		mockState.shutdownAdmissionHeld = false;
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(agentDir, "daemon-update-restarts"), { recursive: true });
 		mkdirSync(projectDir, { recursive: true });
@@ -1313,6 +1362,133 @@ describe("self-update daemon restart", () => {
 		expect(mockState.calls).not.toContain("daemon-request:prepare_update_restart");
 	});
 
+	it("#178 fallback connect failure names retained recovery instead of advising shutdown", async () => {
+		mockState.prepareManifest = createAcceptedRecoveryManifest();
+		mockState.shutdownResult = false;
+		mockState.connectFailureAt = 2;
+		await performUpdateAndRunCoordinator();
+		const status = mockState.lastCoordinatorStatus!;
+		expect(status).toMatchObject({
+			phase: "failed",
+			recoveryDisposition: "retryable",
+			counts: { total: 1, failed: 1 },
+		});
+		expect(status.warnings).toContain(`Recovery manifest retained at ${mockState.preparedManifestPath}`);
+		expect(existsSync(mockState.preparedManifestPath)).toBe(true);
+	});
+
+	it.each(["force", "policy", "list error"] as const)(
+		"#178 prepared-only active-session conflict: %s",
+		async (mode) => {
+			const checkpoint = JSON.stringify(createAcceptedRecoveryManifest());
+			writeFileSync(mockState.preparedManifestPath, checkpoint);
+			mockState.listResponse =
+				mode === "list error"
+					? { success: false, error: "list failed" }
+					: { success: true, data: { sessions: [{ activeSessionId: "new-active" }] } };
+			const status = await runDaemonUpdateRestartCoordinator({
+				agentDir,
+				statusPath: join(agentDir, "retry.json"),
+				socketPath: mockState.socketPath,
+				...(mode === "policy" ? { restartPolicy: { horizonMinutes: 15, confirmed: [] } } : {}),
+			});
+			if (mode === "force") {
+				expect(status.phase).toBe("complete");
+				expectArchive(checkpoint, status);
+				expect(mockState.calls).toContain("daemon-request:prepare_update_restart");
+			} else {
+				expect(status.phase).toBe("failed");
+				expect(readFileSync(mockState.preparedManifestPath, "utf8")).toBe(checkpoint);
+				expect(mockState.calls).not.toContain("shutdown-daemon");
+			}
+		},
+	);
+
+	it.each(["older", "list error", "policy"] as const)(
+		"#178 recorded successor reflects the live version: %s",
+		async (mode) => {
+			mockState.prepareManifest = createAcceptedRecoveryManifest();
+			mockState.resumeQueueFailures = 1;
+			await performUpdateAndRunCoordinator();
+			mockState.appVersionOverride = mode === "older" ? "0.9.7" : undefined;
+			mockState.listResponse =
+				mode === "list error"
+					? { success: false, error: "list failed" }
+					: { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
+			mockState.requestPayloads = [];
+			const status = await runDaemonUpdateRestartCoordinator({
+				agentDir,
+				statusPath: join(agentDir, "retry.json"),
+				socketPath: mockState.socketPath,
+				...(mode === "policy" ? { restartPolicy: { horizonMinutes: 15, confirmed: [] } } : {}),
+			});
+			expect(status.phase).toBe("failed");
+			if (mode === "older") {
+				expect(status.successor).toBeUndefined();
+				expect(status.message).toContain("restart still needed");
+				expect(status.counts.restored).toBe(1);
+				expect(existsSync(mockState.preparedManifestPath)).toBe(false);
+			} else {
+				expect(status.successor?.supervisorOwnerToken).toBe("replacement-owner-token");
+			}
+		},
+	);
+
+	it("#178 a failed pre-send checkpoint cannot poison another session's checkpoint", async () => {
+		mockState.prepareManifest = createAcceptedRecoveryManifest();
+		const first = mockState.prepareManifest.sessions[0]!;
+		mockState.prepareManifest.sessions.push({
+			...first,
+			activeSessionId: "other",
+			sessionFile: join(projectDir, "other.jsonl"),
+		});
+		mockState.createActiveSessionIds = ["restored-active", "other-active"];
+		mockState.checkpointFailure = true;
+		await performUpdateAndRunCoordinator();
+		const entries = JSON.parse(readFileSync(mockState.preparedManifestPath, "utf8")).recovery.entries;
+		expect(entries[0].inFlight).toBeUndefined();
+		expect(entries[1].complete).toBe(true);
+		expect(
+			mockState.requestPayloads
+				.filter((request) => request.type === "restore_actions")
+				.map((request) => request.activeSessionId),
+		).toEqual(["other-active"]);
+	});
+
+	it.each(["uncertain", "unsent"] as const)("#178 restore transport outcome: %s", async (mode) => {
+		mockState.prepareManifest = createAcceptedRecoveryManifest();
+		if (mode === "uncertain") mockState.uncertainStep = "restore_actions";
+		else mockState.unsentStep = "restore_actions";
+		await performUpdateAndRunCoordinator();
+		const checkpoint = readFileSync(mockState.preparedManifestPath, "utf8");
+		const entry = JSON.parse(checkpoint).recovery.entries[0];
+		expect(entry.inFlight).toBe(mode === "uncertain" ? "restore_actions" : undefined);
+		expect(mockState.lastCoordinatorStatus?.recoveryDisposition).toBe(mode === "uncertain" ? "unknown" : "retryable");
+		expect(mockState.requestPayloads.map((request) => request.type)).toEqual([
+			"prepare_update_restart",
+			"create",
+			"restore_actions",
+		]);
+		mockState.uncertainStep = mockState.unsentStep = undefined;
+		mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
+		mockState.requestPayloads = [];
+		mockState.prepareManifest = { ...mockState.prepareManifest, sessions: [] };
+		if (mode === "uncertain") mockState.newSuccessorAt = mockState.helloCount + 1;
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "retry.json"),
+			socketPath: mockState.socketPath,
+		});
+		if (mode === "uncertain") expectArchive(checkpoint, status);
+		else
+			expect(mockState.requestPayloads.map((request) => request.type)).toEqual([
+				"list",
+				"restore_actions",
+				"resume_queue",
+			]);
+		expect(status.phase).toBe("complete");
+	});
+
 	it.each(["restore_next_turn", "restore_actions", "resume_queue"] as const)(
 		"#178 reports and retains recovery when %s fails",
 		async (step) => {
@@ -1427,6 +1603,7 @@ describe("self-update daemon restart", () => {
 				expect(commands).toEqual(["list", "create"]);
 				expectArchive(checkpoint, status);
 				expect(status.warnings?.join("\n")).toContain("a retry made no progress");
+				expect(status.recoveryDisposition).toBe("archived");
 				mockState.prepareManifest = { ...mockState.prepareManifest, sessions: [] };
 				mockState.newSuccessorAt = mockState.helloCount + 1;
 			} else {
@@ -1513,6 +1690,7 @@ describe("self-update daemon restart", () => {
 		action.payload.acceptedBeforeCompletion = false;
 		action.payload.queueVisible = true;
 		mockState.restoreActionFailures = 1;
+		mockState.resumeQueueFailures = 1;
 		await performUpdateAndRunCoordinator();
 		expect(mockState.lastCoordinatorStatus?.phase).toBe("failed");
 		mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
@@ -1522,12 +1700,22 @@ describe("self-update daemon restart", () => {
 			socketPath: mockState.socketPath,
 			statusPath: join(agentDir, "retry.json"),
 		});
-		expect(status.phase).toBe("complete");
+		expect(status.phase).toBe("failed");
 		expect(mockState.requestPayloads.map((request) => request.type)).toEqual([
 			"list",
 			"restore_actions",
 			"resume_queue",
 		]);
+		expect(existsSync(mockState.preparedManifestPath)).toBe(true);
+		mockState.requestPayloads = [];
+		const third = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "third.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(third.phase).toBe("complete");
+		expect(mockState.requestPayloads.map((request) => request.type)).toEqual(["list", "resume_queue"]);
+		expect(existsSync(mockState.preparedManifestPath)).toBe(false);
 	});
 
 	it("skips predecessor fencing when the daemon hello has no fixed-owner identity", async () => {

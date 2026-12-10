@@ -11806,6 +11806,11 @@ export class InteractiveMode {
 					for (const warning of report.warnings) {
 						console.error(`Warning: ${warning}`);
 					}
+					if (
+						(status.recoveryDisposition === "retryable" || status.recoveryDisposition === "unknown") &&
+						status.failures?.some((failure) => failure.sessionFile === this.connectionState?.sessionFile)
+					)
+						return;
 				} catch (error: unknown) {
 					console.error(
 						`Warning: updated, but could not coordinate the daemon restart (${error instanceof Error ? error.message : String(error)}).`,

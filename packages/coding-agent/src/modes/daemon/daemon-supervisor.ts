@@ -497,6 +497,8 @@ class SnapshotLoadInvalidatedError extends Error {}
 
 class WorkerStopTimeoutError extends Error {}
 
+class WorkerRestoreResultUncertainError extends Error {}
+
 function isSupervisorGenerationStale(error: unknown): boolean {
 	return (
 		typeof error === "object" &&
@@ -2626,7 +2628,14 @@ export class DaemonSupervisor {
 			}
 		} catch (error) {
 			this.log(`Supervisor command ${command.type} failed: ${error instanceof Error ? error.stack : String(error)}`);
-			let response = failure(command.id, command.type, error, serializeDaemonError(error));
+			let response = failure(
+				command.id,
+				command.type,
+				error,
+				journalIdentity && error instanceof WorkerRestoreResultUncertainError
+					? { code: "command_result_uncertain", ...journalIdentity }
+					: serializeDaemonError(error),
+			);
 			if (journalIdentity && !isSupervisorGenerationStale(error)) {
 				try {
 					await this.assertCurrentOwnership();
@@ -6666,7 +6675,19 @@ export class DaemonSupervisor {
 			await worker.recovery;
 		}
 		const client = this.requireAvailableWorkerClient(worker, command.type === "kill");
-		const response = await client.request(withoutCommandId(command), timeoutMs);
+		const restoreStep =
+			command.type === "restore_next_turn" ||
+			command.type === "restore_actions" ||
+			command.type === "prompt" ||
+			command.type === "resume_queue";
+		if (restoreStep && client.isConnected === false) throw new Error("Session worker is not connected");
+		const response = await client.request(withoutCommandId(command), timeoutMs).catch((error: unknown) => {
+			if (restoreStep)
+				throw new WorkerRestoreResultUncertainError(error instanceof Error ? error.message : String(error), {
+					cause: error,
+				});
+			throw error;
+		});
 		if (command.type === "get_state" && response.success && isSessionSummary(response.data)) {
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}

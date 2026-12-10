@@ -167,6 +167,7 @@ describe("daemon restart", () => {
 				phase: "failed",
 				socketPath: workPath,
 				counts: { total: 2, restored: 1, resumed: 0, failed: 1 },
+				recoveryDisposition: "retryable",
 				...(successor ? { successor: { pid: 42 } } : {}),
 			});
 			const guidance = report.warnings.join("\n");
@@ -177,6 +178,23 @@ describe("daemon restart", () => {
 			await runRestart(args);
 			expect(calledPaths()).toEqual([workPath]);
 			expect(launch.mock.calls[0]?.[0]).not.toHaveProperty("restartPolicy");
+		},
+	);
+
+	it.each(["retryable", "unknown", "archived"] as const)(
+		"#178 restart guidance follows %s checkpoint",
+		async (recoveryDisposition) => {
+			launch.mockResolvedValue({
+				...complete,
+				phase: "failed",
+				counts: { total: 1, restored: 0, resumed: 0, failed: 1 },
+				failures: [{ sessionFile: "/tmp/session.jsonl", message: "restore failed" }],
+				recoveryDisposition,
+			});
+			await runRestart(["--force", "--daemon-socket", workPath]);
+			const errors = vi.mocked(console.error).mock.calls.flat().join("\n");
+			if (recoveryDisposition === "retryable") expect(errors).toContain("prime-agent restart --force");
+			else expect(errors).not.toContain("prime-agent restart --force");
 		},
 	);
 
@@ -632,7 +650,14 @@ describe("daemon restart", () => {
 			.mockImplementationOnce(async ({ statusPath }) => {
 				expectPreLaunch("work", workPath, root, statusPath);
 				if (kind === "throws") throw new Error(message);
-				return { ...complete, phase, counts, failures, message };
+				return {
+					...complete,
+					phase,
+					counts,
+					failures,
+					message,
+					...(kind === "failed" || failed ? { recoveryDisposition: "retryable" as const } : {}),
+				};
 			})
 			.mockImplementationOnce(async ({ statusPath }) => {
 				expectPreLaunch("later", thirdPath, null, statusPath);
@@ -656,7 +681,15 @@ describe("daemon restart", () => {
 			expect(console.log).toHaveBeenCalledTimes(1);
 			expect(JSON.parse(vi.mocked(console.log).mock.calls[0]![0])).toEqual([
 				{ name: "default", socketPath: defaultPath, phase: "complete", counts: complete.counts },
-				{ name: "work", socketPath: workPath, phase, counts, failures, message },
+				{
+					name: "work",
+					socketPath: workPath,
+					phase,
+					counts,
+					failures,
+					message,
+					...(kind === "failed" || failed ? { recoveryDisposition: "retryable" } : {}),
+				},
 			]);
 			expect(console.error).toHaveBeenCalledWith(`later: ${thirdPath} (2 sessions)`);
 		} else {
