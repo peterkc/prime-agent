@@ -1,0 +1,2 @@
+- Fixed OAuth model routing when credentials change and preserved dynamic provider base URL updates across refresh ([#177](https://github.com/peterkc/prime-agent/issues/177)).
+- Fixed malformed auth.json diagnostics exposing credential contents ([#177](https://github.com/peterkc/prime-agent/issues/177)).

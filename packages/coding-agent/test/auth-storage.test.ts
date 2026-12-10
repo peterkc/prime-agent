@@ -1117,6 +1117,35 @@ describe("AuthStorage", () => {
 			expect(() => authStorage.removeVerified("mcp:remote")).toThrow();
 		});
 
+		test.each([
+			["snippet", "sk-test-SECRET", /position unavailable/],
+			["position", '{"key":"sk-test-SECRET",}', /position 24/],
+		])("#177 redacts malformed auth.json diagnostics (%s)", (_label, content, position) => {
+			const log = vi.spyOn(console, "log");
+			const warn = vi.spyOn(console, "warn");
+			const errorLog = vi.spyOn(console, "error");
+			writeFileSync(authJsonPath, content);
+			authStorage = AuthStorage.create(authJsonPath);
+			expect(() => authStorage.set("openai", { type: "api_key", key: "fake-key" })).toThrow(/auth.json/);
+			const errors = authStorage.drainErrors();
+			expect(errors).toHaveLength(3);
+			for (const error of errors) {
+				expect(error.message).toMatch(/auth.json/);
+				expect(error.message).toMatch(position);
+				expect(error.message).not.toContain("sk-test-SECRET");
+				expect(error.cause).toBeUndefined();
+				expect(String(error)).not.toContain("sk-test-SECRET");
+			}
+			for (const args of [...log.mock.calls, ...warn.mock.calls, ...errorLog.mock.calls]) {
+				expect(String(args)).not.toContain("sk-test-SECRET");
+			}
+			expect(readFileSync(authJsonPath, "utf8")).toBe(content);
+			writeAuthJson({ openai: { type: "api_key", key: "fake-key" } });
+			authStorage.reload();
+			expect(authStorage.get("openai")).toEqual({ type: "api_key", key: "fake-key" });
+			expect(authStorage.drainErrors()).toEqual([]);
+		});
+
 		test("reload records parse errors and drainErrors clears buffer", () => {
 			writeAuthJson({
 				anthropic: { type: "api_key", key: "anthropic-key" },
