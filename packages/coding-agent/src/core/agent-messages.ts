@@ -640,7 +640,7 @@ export async function checkAgentMessageCanWait(
 		if (!auth.ok || !auth.apiKey) return "no-auth";
 		// As with other model calls, pi-ai logs provider failure text separately.
 		const response = await completeSimple(
-			model,
+			auth.requestModel ?? model,
 			{
 				systemPrompt: CAN_WAIT_SYSTEM_PROMPT,
 				messages: [{ role: "user", content: `<message>\n${message}\n</message>`, timestamp: 0 }],

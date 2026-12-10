@@ -22,7 +22,12 @@ import {
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { registerBuiltinMcpOAuthProviders } from "@earendil-works/pi-ai/mcp";
-import { getXaiSubscriptionModel, registerOAuthProvider, resetOAuthProviders } from "@earendil-works/pi-ai/oauth";
+import {
+	getOAuthProvider,
+	getXaiSubscriptionModel,
+	registerOAuthProvider,
+	resetOAuthProviders,
+} from "@earendil-works/pi-ai/oauth";
 import { existsSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 import { type Static, type TProperties, Type } from "typebox";
@@ -31,7 +36,7 @@ import type { TLocalizedValidationError } from "typebox/error";
 import { Value } from "typebox/value";
 import { getAgentDir } from "../config.js";
 import { writeFileAtomicSync } from "../utils/atomic-file.js";
-import type { AuthSourceToken, AuthStatus, AuthStorage } from "./auth-storage.js";
+import type { AuthSourceToken, AuthStatus, AuthStorage, OAuthCredential } from "./auth-storage.js";
 import { getBundledModels } from "./bundled-model-catalog.js";
 import { refreshDefaultModelCatalog } from "./default-model-catalog.js";
 import { CATALOG_REFRESH_INTERVAL_MS, CatalogCache, isCatalogOffline } from "./model-catalog-cache.js";
@@ -549,6 +554,8 @@ export class ModelRegistry {
 		{ settings: string; fingerprint: string; models: Static<typeof ModelDefinitionSchema>[]; refreshedAt: number }
 	>();
 	private xaiModelSources = new WeakMap<Model<Api>, Model<Api>>();
+	private readonly oauthModelSources = new WeakMap<Model<Api>, Model<Api>>();
+	private readonly unmappedOAuthModels = new WeakSet<Model<Api>>();
 	private providerRequestConfigs: Map<string, ProviderRequestConfig> = new Map();
 	private staleProviderRequestAuthSources: Map<string, AuthSourceToken[]> = new Map();
 	private lastProviderAuthSourceTokens: Map<string, AuthSourceToken> = new Map();
@@ -710,16 +717,7 @@ export class ModelRegistry {
 			...this.loadBuiltInModels(overrides, modelOverrides, this.livePrimeInferenceModels),
 			...privateModels.values(),
 		];
-		let combined = this.mergeCustomModels(builtInModels, customModels);
-
-		for (const oauthProvider of this.authStorage.getOAuthProviders()) {
-			const cred = this.authStorage.get(oauthProvider.id);
-			if (cred?.type === "oauth" && oauthProvider.modifyModels) {
-				combined = oauthProvider.modifyModels(combined, cred);
-			}
-		}
-
-		this.models = combined;
+		this.models = this.mergeCustomModels(builtInModels, customModels);
 	}
 
 	/** Load built-in models and apply provider/model overrides */
@@ -978,11 +976,67 @@ export class ModelRegistry {
 	 * If models.json had errors, returns only built-in models.
 	 */
 	getAll(): Model<Api>[] {
-		return this.models.map((model) => this.getModelForCurrentAuth(model));
+		const transformed = new Map<string, Model<Api>[]>();
+		for (const provider of this.authStorage.getOAuthProviders()) {
+			if (!provider.modifyModels || provider.id === "xai") continue;
+			const credential = this.authStorage.getSelectedStoredOAuthCredential(provider.id);
+			if (credential) transformed.set(provider.id, this.modifyOAuthModels(provider, credential));
+		}
+		const result: Model<Api>[] = [];
+		for (const model of this.models) {
+			const rows = transformed.get(model.provider);
+			if (rows) {
+				result.push(...rows);
+				transformed.set(model.provider, []);
+			} else {
+				result.push(model.provider === "xai" ? this.getModelForCurrentAuth(model) : model);
+			}
+		}
+		for (const rows of transformed.values()) result.push(...rows);
+		return result;
+	}
+
+	private modifyOAuthModels(
+		provider: OAuthProviderInterface,
+		credential: OAuthCredential,
+		adHoc?: Model<Api>,
+	): Model<Api>[] {
+		const canonical = this.models.filter((model) => model.provider === provider.id);
+		if (adHoc && !canonical.some((model) => model.id === adHoc.id)) canonical.push(adHoc);
+		const rows = provider.modifyModels!(structuredClone(canonical), structuredClone(credential)).filter(
+			(model) => model.provider === provider.id,
+		);
+		for (const row of rows) {
+			const source = canonical.find((model) => model.id === row.id);
+			if (source) this.oauthModelSources.set(row, source);
+			else this.unmappedOAuthModels.add(row);
+		}
+		return rows;
+	}
+
+	private getOAuthModelSource(model: Model<Api>): Model<Api> {
+		return (
+			this.models.find((row) => row.provider === model.provider && row.id === model.id) ??
+			this.oauthModelSources.get(model) ??
+			model
+		);
 	}
 
 	getModelForCurrentAuth(model: Model<Api>): Model<Api> {
-		if (model.provider !== "xai") return model;
+		if (model.provider !== "xai") {
+			const provider = getOAuthProvider(model.provider);
+			if (provider?.modifyModels && !this.unmappedOAuthModels.has(model)) {
+				const credential = this.authStorage.getSelectedStoredOAuthCredential(model.provider);
+				if (credential) {
+					const canonical = this.getOAuthModelSource(model);
+					return (
+						this.modifyOAuthModels(provider, credential, canonical).find((row) => row.id === model.id) ??
+						canonical
+					);
+				}
+			}
+			return this.oauthModelSources.has(model) ? this.getOAuthModelSource(model) : model;
+		}
 		const source = this.xaiModelSources.get(model) ?? model;
 		return this.isUsingXaiSubscription(source) ? (this.getXaiSubscriptionModel(source) ?? source) : source;
 	}
@@ -995,11 +1049,7 @@ export class ModelRegistry {
 	}
 
 	private isUsingXaiSubscription(model: Model<Api>): boolean {
-		return (
-			model.provider === "xai" &&
-			this.authStorage.get("xai")?.type === "oauth" &&
-			this.getProviderAuthStatus("xai").source === "stored"
-		);
+		return model.provider === "xai" && this.authStorage.getSelectedStoredOAuthCredential("xai") !== undefined;
 	}
 
 	/**
@@ -1517,8 +1567,13 @@ export class ModelRegistry {
 	 * Find a model by provider and ID.
 	 */
 	find(provider: string, modelId: string): Model<Api> | undefined {
+		const oauthProvider = getOAuthProvider(provider);
+		if (provider !== "xai" && oauthProvider?.modifyModels) {
+			const credential = this.authStorage.getSelectedStoredOAuthCredential(provider);
+			if (credential) return this.modifyOAuthModels(oauthProvider, credential).find((model) => model.id === modelId);
+		}
 		const model = this.models.find((m) => m.provider === provider && m.id === modelId);
-		return model ? this.getModelForCurrentAuth(model) : undefined;
+		return model && provider === "xai" ? this.getModelForCurrentAuth(model) : model;
 	}
 
 	/**
@@ -1854,6 +1909,29 @@ export class ModelRegistry {
 				}
 			}
 
+			if (model.provider !== "xai") {
+				if (this.unmappedOAuthModels.has(model)) {
+					return { ok: false, error: `No canonical model for OAuth model "${model.id}"` };
+				}
+				const provider = getOAuthProvider(model.provider);
+				if (credentialType === "oauth" && provider?.modifyModels) {
+					const canonical = this.getOAuthModelSource(model);
+					const credential =
+						authSourceToken && this.authStorage.getSelectedStoredOAuthCredential(model.provider, authSourceToken);
+					if (!credential)
+						return {
+							ok: false,
+							error: `OAuth credentials changed for "${model.provider}"; retry the request`,
+						};
+					requestModel = this.modifyOAuthModels(provider, credential, canonical).find(
+						(row) => row.id === canonical.id,
+					);
+					if (!requestModel) return { ok: false, error: `OAuth provider no longer offers model "${model.id}"` };
+				} else if (this.oauthModelSources.has(model)) {
+					requestModel = this.getOAuthModelSource(model);
+				}
+			}
+
 			const providerHeaders = resolveHeadersOrThrow(
 				providerConfig?.headers,
 				`provider "${model.provider}"`,
@@ -1867,9 +1945,10 @@ export class ModelRegistry {
 				storedModelHeaders?.fromExtension,
 			);
 
+			const modelDefaults = model.provider !== "xai" && requestModel ? requestModel.headers : model.headers;
 			let headers =
-				model.headers || authStorageHeaders || providerHeaders || modelHeaders
-					? { ...model.headers, ...authStorageHeaders, ...providerHeaders, ...modelHeaders }
+				modelDefaults || authStorageHeaders || providerHeaders || modelHeaders
+					? { ...modelDefaults, ...authStorageHeaders, ...providerHeaders, ...modelHeaders }
 					: undefined;
 
 			if (providerConfig?.authHeader) {
@@ -2004,8 +2083,11 @@ export class ModelRegistry {
 	 */
 	isUsingOAuth(model: Model<Api>): boolean {
 		if (model.provider === "xai") return this.isUsingXaiSubscription(model);
-		const cred = this.authStorage.get(model.provider);
-		return cred?.type === "oauth";
+		return (
+			this.authStorage.getSelectedStoredOAuthCredential(model.provider) !== undefined ||
+			(this.authStorage.get(model.provider)?.type === "oauth" &&
+				this.getProviderAuthStatus(model.provider).source === "stale")
+		);
 	}
 
 	/**
@@ -2041,13 +2123,16 @@ export class ModelRegistry {
 	 * Upsert a provider config into registeredProviders.
 	 * If the provider is already registered, defined values in the incoming config
 	 * override existing ones; undefined values are preserved from the stored config.
-	 * If the provider is not registered, the incoming config is stored as-is.
+	 * If the provider is not registered, the incoming config is copied.
 	 */
 	private upsertRegisteredProvider(providerName: string, config: ProviderConfigInput): void {
 		const existing = this.registeredProviders.get(providerName);
 		if (!existing) {
-			this.registeredProviders.set(providerName, config);
+			this.registeredProviders.set(providerName, { ...config });
 			return;
+		}
+		if (config.baseUrl && !config.models && existing.models) {
+			existing.models = existing.models.map((model) => ({ ...model, baseUrl: config.baseUrl }));
 		}
 		for (const k of Object.keys(config) as (keyof ProviderConfigInput)[]) {
 			if (config[k] !== undefined) {
@@ -2156,12 +2241,6 @@ export class ModelRegistry {
 					headers: undefined,
 					compat: modelDef.compat,
 				} as Model<Api>);
-			}
-			if (config.oauth?.modifyModels) {
-				const cred = this.authStorage.get(providerName);
-				if (cred?.type === "oauth") {
-					this.models = config.oauth.modifyModels(this.models, cred);
-				}
 			}
 		} else if (config.baseUrl || config.headers) {
 			this.models = this.models.map((m) => {

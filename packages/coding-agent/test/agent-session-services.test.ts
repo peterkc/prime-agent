@@ -15,6 +15,7 @@ import { digestReloadInputs } from "../src/core/reload-inputs.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
+import { createHarness } from "./suite/harness.js";
 
 describe("createAgentSessionFromServices", () => {
 	const cleanupPaths: string[] = [];
@@ -31,6 +32,47 @@ describe("createAgentSessionFromServices", () => {
 			if (path && existsSync(path)) {
 				rmSync(path, { recursive: true, force: true });
 			}
+		}
+	});
+
+	it("#177 refreshes generic current and scoped models and leaves ordinary metadata alone", async () => {
+		vi.stubEnv("PI_OFFLINE", "1");
+		const harness = await createHarness();
+		const { session, authStorage } = harness;
+		const model = harness.getModel();
+		const registry = session.modelRegistry;
+		const credential = { access: "fake", refresh: "fake", expires: Date.now() + 60_000 };
+		try {
+			registry.registerProvider(model.provider, {
+				oauth: {
+					name: "Faux OAuth",
+					login: async () => credential,
+					refreshToken: async () => credential,
+					getApiKey: (value) => value.access,
+					modifyModels: (rows) => rows.map((row) => ({ ...row, maxTokens: 123 })),
+				},
+			});
+			const ordinary = { ...model, provider: "ordinary" };
+			session.setScopedModels([{ model }, { model: ordinary }]);
+			const initial = session.model;
+			session.refreshModelMetadata();
+			expect(session.model).toBe(initial);
+			authStorage.removeRuntimeApiKey(model.provider);
+			authStorage.set(model.provider, { type: "oauth", ...credential });
+			session.refreshModelMetadata();
+			expect(session.model?.maxTokens).toBe(123);
+			expect(session.scopedModels[0]?.model.maxTokens).toBe(123);
+			expect(session.scopedModels[1]?.model).toBe(ordinary);
+			const selected = session.model;
+			session.refreshModelMetadata();
+			expect(session.model).toBe(selected);
+			authStorage.remove(model.provider);
+			session.refreshModelMetadata();
+			expect(session.model?.maxTokens).toBe(model.maxTokens);
+			expect(session.scopedModels[0]?.model.maxTokens).toBe(model.maxTokens);
+		} finally {
+			registry.unregisterProvider(model.provider);
+			harness.cleanup();
 		}
 	});
 

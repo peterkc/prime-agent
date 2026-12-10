@@ -140,7 +140,7 @@ async function resolveDecisionModel(reference: string, registry: ModelRegistry):
 	if (!model) throw new DecisionApiError(unusableMessage(reference), "not_configured", "rejected");
 	const auth = await registry.getApiKeyAndHeaders(model);
 	if (!auth.ok) throw new DecisionApiError(unusableMessage(reference), "not_configured", "rejected");
-	return { model, apiKey: auth.apiKey, headers: auth.headers };
+	return { model: auth.requestModel ?? model, apiKey: auth.apiKey, headers: auth.headers };
 }
 
 function invalidReply(message: string): never {

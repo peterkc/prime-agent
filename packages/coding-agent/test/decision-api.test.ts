@@ -127,6 +127,23 @@ describe("decision_api.decide", () => {
 		}
 	});
 
+	it("#177 uses the resolved request model for a decision", async () => {
+		vi.stubEnv("PI_OFFLINE", "1");
+		const model = registry.find("typesafe-test", "decision-model")!;
+		const resolve = vi.spyOn(registry, "getApiKeyAndHeaders").mockResolvedValue({
+			ok: true,
+			apiKey: KEY,
+			requestModel: { ...model, baseUrl: `${model.baseUrl}/resolved` },
+		});
+		try {
+			await handler({ request: question() });
+			expect(requests.map((request) => request.path)).toEqual(["/resolved/systemone"]);
+		} finally {
+			resolve.mockRestore();
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("sends the upstream body, defaults null instructions, returns usage and one safe ok log", async () => {
 		const request = question({
 			type: "choice",

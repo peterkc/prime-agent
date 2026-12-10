@@ -1,8 +1,10 @@
 import * as ai from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { AuthStorage } from "../src/core/auth-storage.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
-import { DaemonSessionSummarizer } from "../src/modes/daemon/daemon-session-summarizer.js";
+import { DaemonSessionSummarizer, generateAgentStatus } from "../src/modes/daemon/daemon-session-summarizer.js";
 
 // The debounce the summarizer waits for after a turn settles (kept in sync with
 // SETTLE_DEBOUNCE_MS in the module).
@@ -55,6 +57,20 @@ describe("DaemonSessionSummarizer lifecycle", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
+
+	test("#177 uses the resolved request model for status summaries", async () => {
+		vi.stubEnv("PI_OFFLINE", "1");
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const model = { ...openAiMini, baseUrl: "https://summary.invalid" };
+		const requestModel = { ...model, baseUrl: "https://summary.invalid/resolved" };
+		vi.spyOn(registry, "find").mockReturnValue(model);
+		vi.spyOn(registry, "hasConfiguredAuth").mockReturnValue(true);
+		vi.spyOn(registry, "getApiKeyAndHeaders").mockResolvedValue({ ok: true, apiKey: "test-key", requestModel });
+		const complete = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("test completion"));
+		await generateAgentStatus({ registry, messages: makeState().runtime.session.messages, isWorking: false });
+		expect(complete.mock.calls[0]?.[0]).toEqual(requestModel);
 	});
 
 	test.each([

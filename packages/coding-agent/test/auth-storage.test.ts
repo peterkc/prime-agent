@@ -527,6 +527,84 @@ describe("AuthStorage", () => {
 		});
 	});
 
+	test("#177 keeps source identity stable for reordered persisted OAuth metadata", async () => {
+		const provider = "metadata-oauth";
+		const credential = { type: "oauth" as const, access: "fake", refresh: "fake", expires: Date.now() + 60_000 };
+		authStorage = AuthStorage.inMemory();
+		registerOAuthProvider({
+			id: provider,
+			name: "Metadata OAuth",
+			login: async () => credential,
+			refreshToken: async () => credential,
+			getApiKey: (value) => value.access,
+		});
+		try {
+			authStorage.set(provider, { ...credential, info: { zone: "test", tags: ["a", "b"] } });
+			const source = authStorage.getCurrentAuthSourceToken(provider);
+			expect(source?.valueFingerprint).toMatch(/^stored:[0-9a-f]{64}$/);
+			authStorage.set(provider, { info: { tags: ["a", "b"], zone: "test" }, ...credential });
+			expect(authStorage.getCurrentAuthSourceToken(provider)).toEqual(source);
+			expect((await authStorage.getApiKeyWithSourceToken(provider)).sourceToken).toEqual(source);
+			authStorage.set(provider, { ...credential, info: { zone: "test", tags: ["a", "c"] } });
+			expect(authStorage.getCurrentAuthSourceToken(provider)?.valueFingerprint).not.toBe(source?.valueFingerprint);
+		} finally {
+			unregisterOAuthProvider(provider);
+		}
+	});
+
+	test.each([
+		{ name: "another account", access: "account-b", refresh: "account-b-refresh" },
+		{ name: "the same tokens with another route", access: "rotated-a", refresh: "rotated-a-refresh" },
+	])(
+		"#177 binds a settled OAuth refresh to the credential it refreshed, not to $name stored meanwhile",
+		async ({ access, refresh }) => {
+			const providerId = "bound-refresh-oauth";
+			const expired = {
+				type: "oauth" as const,
+				access: "a",
+				refresh: "a-refresh",
+				expires: 0,
+				enterpriseUrl: "a.invalid",
+			};
+			const rotated = {
+				...expired,
+				access: "rotated-a",
+				refresh: "rotated-a-refresh",
+				expires: Date.now() + 60_000,
+			};
+			const replacement = { ...rotated, access, refresh, enterpriseUrl: "b.invalid" };
+			registerOAuthProvider({
+				id: providerId,
+				name: "Bound Refresh OAuth",
+				login: async () => rotated,
+				refreshToken: async () => rotated,
+				getApiKey: (credential) => credential.access,
+			});
+			try {
+				writeAuthJson({ [providerId]: expired });
+				authStorage = AuthStorage.create(authJsonPath);
+				// Store credential B after the refresh of A releases the lock but before the lookup returns.
+				const realLock = lockfile.lock.bind(lockfile);
+				vi.spyOn(lockfile, "lock").mockImplementationOnce(async (file, options) => {
+					const release = await realLock(file, options);
+					return async () => {
+						await release();
+						authStorage.set(providerId, replacement);
+					};
+				});
+				const result = await authStorage.getApiKeyWithSourceToken(providerId);
+				expect(result.apiKey).toBe("rotated-a");
+				expect(authStorage.get(providerId)).toEqual(replacement);
+				expect(AuthStorage.create(authJsonPath).get(providerId)).toEqual(replacement);
+				expect(result.sourceToken).toBeDefined();
+				expect(result.sourceToken).not.toEqual(authStorage.getCurrentAuthSourceToken(providerId));
+				expect(authStorage.getSelectedStoredOAuthCredential(providerId, result.sourceToken)).toBeUndefined();
+			} finally {
+				unregisterOAuthProvider(providerId);
+			}
+		},
+	);
+
 	describe("oauth lock compromise handling", () => {
 		test.each([false, true])("drains a held OAuth refresh, including failure=%s (pi #11692)", async (fails) => {
 			const providerId = "drain-oauth";
@@ -1115,6 +1193,35 @@ describe("AuthStorage", () => {
 			writeFileSync(authJsonPath, "{invalid-json", "utf-8");
 
 			expect(() => authStorage.removeVerified("mcp:remote")).toThrow();
+		});
+
+		test.each([
+			["snippet", "sk-test-SECRET", /position unavailable/],
+			["position", '{"key":"sk-test-SECRET",}', /position 24/],
+		])("#177 redacts malformed auth.json diagnostics (%s)", (_label, content, position) => {
+			const log = vi.spyOn(console, "log");
+			const warn = vi.spyOn(console, "warn");
+			const errorLog = vi.spyOn(console, "error");
+			writeFileSync(authJsonPath, content);
+			authStorage = AuthStorage.create(authJsonPath);
+			expect(() => authStorage.set("openai", { type: "api_key", key: "fake-key" })).toThrow(/auth.json/);
+			const errors = authStorage.drainErrors();
+			expect(errors).toHaveLength(3);
+			for (const error of errors) {
+				expect(error.message).toMatch(/auth.json/);
+				expect(error.message).toMatch(position);
+				expect(error.message).not.toContain("sk-test-SECRET");
+				expect(error.cause).toBeUndefined();
+				expect(String(error)).not.toContain("sk-test-SECRET");
+			}
+			for (const args of [...log.mock.calls, ...warn.mock.calls, ...errorLog.mock.calls]) {
+				expect(String(args)).not.toContain("sk-test-SECRET");
+			}
+			expect(readFileSync(authJsonPath, "utf8")).toBe(content);
+			writeAuthJson({ openai: { type: "api_key", key: "fake-key" } });
+			authStorage.reload();
+			expect(authStorage.get("openai")).toEqual({ type: "api_key", key: "fake-key" });
+			expect(authStorage.drainErrors()).toEqual([]);
 		});
 
 		test("reload records parse errors and drainErrors clears buffer", () => {

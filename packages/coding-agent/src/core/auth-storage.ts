@@ -446,7 +446,16 @@ export class AuthStorage {
 		if (credential.type !== "oauth") return undefined;
 		const provider = getOAuthProvider(providerId);
 		const apiKey = provider?.getApiKey(credential) ?? credential.access;
-		return `oauth:${apiKey}\0${credential.refresh}\0${credential.expires}`;
+		const persisted = JSON.stringify(credential, (_key, value: unknown) => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+			const entries = value as Record<string, unknown>;
+			return Object.fromEntries(
+				Object.keys(entries)
+					.sort()
+					.map((key) => [key, entries[key]]),
+			);
+		});
+		return `oauth:${apiKey}\0${persisted}`;
 	}
 
 	private getRuntimeAuthCandidate(provider: string): AuthSourceCandidate | undefined {
@@ -467,9 +476,9 @@ export class AuthStorage {
 
 	private getStoredAuthCandidate(
 		provider: string,
-		options?: { resolvedCommandValue?: string },
+		options?: { resolvedCommandValue?: string; credential?: AuthCredential },
 	): AuthSourceCandidate | undefined {
-		const credential = this.data[provider];
+		const credential = options?.credential ?? this.data[provider];
 		if (!credential) {
 			return undefined;
 		}
@@ -646,6 +655,23 @@ export class AuthStorage {
 		};
 	}
 
+	/** Return stored OAuth only when selected, optionally matching the source already resolved for a request. */
+	getSelectedStoredOAuthCredential(provider: string, expectedSource?: AuthSourceToken): OAuthCredential | undefined {
+		const credential = this.data[provider];
+		if (credential?.type !== "oauth") return undefined;
+		const { candidate } = this.getAvailableAuthCandidate(provider, { includeFallback: false });
+		if (candidate?.source !== "stored") return undefined;
+		if (
+			expectedSource &&
+			(expectedSource.provider !== provider ||
+				expectedSource.source !== candidate.source ||
+				expectedSource.identityFingerprint !== candidate.identityFingerprint ||
+				expectedSource.valueFingerprint !== candidate.valueFingerprint)
+		)
+			return undefined;
+		return credential;
+	}
+
 	getCurrentAuthSourceToken(provider: string): AuthSourceToken | undefined {
 		const { candidate } = this.getAvailableAuthCandidate(provider);
 		if (!candidate) {
@@ -696,7 +722,19 @@ export class AuthStorage {
 		if (!content) {
 			return {};
 		}
-		const data: unknown = JSON.parse(content);
+		let data: unknown;
+		try {
+			data = JSON.parse(content);
+		} catch (error) {
+			// V8 may include credential material in the exception. Keep only its numeric position, if present.
+			const position =
+				error instanceof SyntaxError
+					? / at position (\d+) \(line \d+ column \d+\)$/.exec(error.message)?.[1]
+					: undefined;
+			throw new Error(
+				`Invalid auth.json JSON (${position === undefined ? "position unavailable" : `position ${position}`})`,
+			);
+		}
 		if (typeof data !== "object" || data === null || Array.isArray(data)) {
 			throw new Error("Invalid auth storage: expected a JSON object");
 		}
@@ -1174,7 +1212,9 @@ export class AuthStorage {
 					try {
 						const result = await this.refreshOAuthTokenWithLock(providerId);
 						if (result) {
-							const refreshedCandidate = this.getStoredAuthCandidate(providerId);
+							const refreshedCandidate = this.getStoredAuthCandidate(providerId, {
+								credential: { type: "oauth", ...result.newCredentials },
+							});
 							return {
 								apiKey: result.apiKey,
 								credentialType: "oauth",
