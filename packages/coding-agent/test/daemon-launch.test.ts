@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -19,6 +20,8 @@ import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
 import { defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import * as childProcess from "../src/utils/child-process.js";
+
+vi.mock("node:fs", { spy: true });
 
 interface FakeDaemonOptions {
 	/** Sessions returned for a `list` command. */
@@ -217,6 +220,50 @@ describe("probeRunningDaemonSessions", () => {
 });
 
 describe("shouldStartDaemonEarly", () => {
+	// test-policy: allow conditional-or-disabled-test -- Unix directory ownership and permissions do not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32").each([
+		["loose", /0700 permissions/],
+		["foreign-owned", /not owned by the current user/],
+	] as const)("#175 refuses a %s default socket directory before connecting", async (kind, error) => {
+		const root = mkdtempSync("/tmp/pa175-client-");
+		try {
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			vi.stubEnv("PI_STARTUP_BENCHMARK", "0");
+			vi.spyOn(repository, "repositoryDaemon").mockReturnValue(undefined);
+			const parent = fs.lstatSync("/tmp");
+			const directory = fs.lstatSync(root);
+			if (kind === "loose") directory.mode = 0o040755;
+			else directory.uid += 1;
+			vi.spyOn(fs, "lstatSync").mockImplementation((path) => (path === "/tmp" ? parent : directory));
+			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
+			let finish = () => {};
+			const settled = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			vi.spyOn(DaemonClient.prototype, "waitForHello").mockResolvedValue({
+				type: "daemon_hello",
+				socketPath: join(root, "d.sock"),
+				clientId: "test-client",
+				serverCapabilities: [],
+				protocol: { name: "prime-agent.daemon", version: DAEMON_PROTOCOL_VERSION },
+				schemaId: DAEMON_SCHEMA_ID,
+				appVersion: VERSION,
+			});
+			vi.spyOn(DaemonClient.prototype, "close").mockImplementation(finish);
+			try {
+				expect(() => maybeStartDaemonEarly([])).toThrow(error);
+				expect(connects).not.toHaveBeenCalled();
+			} finally {
+				if (connects.mock.calls.length > 0) await settled;
+			}
+		} finally {
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it.each([
 		["--cwd", "B"],
 		["--cwd", "A", "--cwd", "B"],
@@ -315,10 +362,16 @@ describe("ensureInteractiveDaemonRunning", () => {
 		["shared default", false],
 		["repository", false],
 		["external restart successor", false],
+		["#175 explicit with unsafe fallback parent", true],
 	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", async (kind, marksIdle) => {
 		const directory = mkdtempSync(join(tmpdir(), "pa-launch-idle-"));
 		try {
 			vi.stubEnv(DAEMON_EXIT_WHEN_IDLE_ENV, "1");
+			if (kind === "#175 explicit with unsafe fallback parent") {
+				vi.stubEnv("TMPDIR", join(directory, "é".repeat(60)));
+				const unsafeParent = Object.assign(fs.statSync("/tmp"), { uid: 1 });
+				vi.spyOn(fs, "statSync").mockReturnValueOnce(unsafeParent);
+			}
 			vi.spyOn(DaemonClient.prototype, "connect").mockRejectedValue(new Error("no listener"));
 			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
 				throw new Error("captured spawn");
@@ -337,6 +390,7 @@ describe("ensureInteractiveDaemonRunning", () => {
 			).rejects.toThrow("captured spawn");
 			expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe(marksIdle ? "1" : undefined);
 		} finally {
+			vi.mocked(fs.statSync).mockReset();
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
 			rmSync(directory, { recursive: true, force: true });

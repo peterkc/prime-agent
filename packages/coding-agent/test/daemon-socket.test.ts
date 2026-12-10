@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { describe, expect, it, vi } from "vitest";
+import { repositoryRootForSocket } from "../src/cli/repository-daemon.js";
 import {
 	acquireDaemonSocketPathLease,
 	cleanupDaemonSocketPath,
@@ -17,7 +18,6 @@ import {
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 } from "../src/modes/daemon/daemon-socket.js";
-
 import { currentDaemonStateRoot } from "../src/modes/daemon/daemon-state-root.js";
 
 vi.mock("node:fs", { spy: true });
@@ -301,7 +301,7 @@ describe.skipIf(process.platform === "win32")("DaemonSocketPathLease compromise 
 describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", () => {
 	function withTempRoot(run: (root: string, fallbackDir: string) => Promise<void>, uid = process.getuid?.()) {
 		return async () => {
-			const parent = mkdtempSync(join(tmpdir(), "pa175-"));
+			const parent = mkdtempSync("/tmp/pa175-");
 			const root = join(parent, "é".repeat(60));
 			const fallbackDir = join(
 				"/tmp",
@@ -345,10 +345,11 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 	it.each([501, 12345])("preserves the exact legacy path at the worker limit (uid %s)", (uid) => {
 		vi.spyOn(process, "getuid").mockReturnValue(uid);
 		const suffix = `prime-agent-${uid}`;
-		const normalRoot = `/tmp/${"a".repeat(103 - Buffer.byteLength(join("/tmp", suffix, "worker-0123456789ab-0123456789ab.sock")) - 1)}`;
+		const limit = process.platform === "linux" ? 107 : 103;
+		const normalRoot = `/tmp/${"a".repeat(limit - Buffer.byteLength(join("/tmp", suffix, "worker-0123456789ab-0123456789ab.sock")) - 1)}`;
 		try {
 			vi.stubEnv("TMPDIR", normalRoot);
-			expect(Buffer.byteLength(join(normalRoot, suffix, "worker-0123456789ab-0123456789ab.sock"))).toBe(103);
+			expect(Buffer.byteLength(join(normalRoot, suffix, "worker-0123456789ab-0123456789ab.sock"))).toBe(limit);
 			expect(defaultDaemonSocketPath()).toBe(join(normalRoot, suffix, "daemon.sock"));
 			vi.stubEnv("TMPDIR", `${normalRoot}a`);
 			expect(defaultDaemonSocketDir()).toMatch(/^\/tmp\/prime-agent-\d+-[0-9a-f]{12}$/);
@@ -362,7 +363,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		["lease", acquireDaemonSocketPathLease],
 		["prepare", prepareDaemonSocketPath],
 	] as const)("rejects oversized explicit paths before %s creates the default dir", async (_name, prepare) => {
-		const root = mkdtempSync(join(tmpdir(), "pa175-"));
+		const root = mkdtempSync("/tmp/pa175-");
 		try {
 			vi.stubEnv("TMPDIR", root);
 			const dir = defaultDaemonSocketDir();
@@ -386,6 +387,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		withTempRoot(async (_root, fallbackDir) => {
 			mkdirSync(fallbackDir, { mode: 0o700 });
 			chmodSync(fallbackDir, 0o755);
+			expect(() => defaultDaemonSocketPath()).toThrow(/permissions/i);
 			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).rejects.toThrow(/permissions/i);
 			expect(lstatSync(fallbackDir).mode & 0o777).toBe(0o755);
 		}),
@@ -396,12 +398,60 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		withTempRoot(async (_root, fallbackDir) => {
 			mkdirSync(fallbackDir, { mode: 0o700 });
 			vi.spyOn(process, "getuid").mockReturnValue(123456789);
+			expect(() => defaultDaemonSocketPath()).toThrow(/not owned/i);
 			await expect(prepareDaemonSocketPath(join(fallbackDir, "daemon.sock"))).rejects.toThrow(/not owned/i);
 		}, 123456789),
 	);
 
+	it.each(["file", "symlink"])("refuses a non-directory fallback during default resolution (%s)", async (kind) => {
+		await withTempRoot(async (root, fallbackDir) => {
+			if (kind === "file") fs.writeFileSync(fallbackDir, "not a directory");
+			else fs.symlinkSync(root, fallbackDir);
+			expect(() => defaultDaemonSocketPath()).toThrow(/not a directory/i);
+		})();
+	});
+
+	it("prepares an explicit socket without consulting the default fallback parent", async () => {
+		const root = mkdtempSync("/tmp/pa175-");
+		try {
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			const unsafeParent = Object.assign(fs.statSync("/tmp"), { uid: 1 });
+			const readStat = vi.spyOn(fs, "statSync").mockClear().mockReturnValueOnce(unsafeParent);
+			const socketPath = join(root, "custom.sock");
+			await expect(prepareDaemonSocketPath(socketPath)).resolves.toBeUndefined();
+			expect(repositoryRootForSocket(root, socketPath)).toBeUndefined();
+			expect(readStat).not.toHaveBeenCalledWith("/tmp");
+		} finally {
+			vi.mocked(fs.statSync).mockReset();
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("validates directory permissions for the legacy default under /tmp", () => {
+		const fixture = mkdtempSync("/tmp/pa175-");
+		try {
+			vi.stubEnv("TMPDIR", "/tmp");
+			const parent = lstatSync("/tmp");
+			const directory = lstatSync(fixture);
+			const readStat = vi.spyOn(fs, "lstatSync");
+			readStat.mockImplementation((path) =>
+				path === "/tmp" ? parent : Object.assign(directory, { mode: 0o040755 }),
+			);
+			expect(() => defaultDaemonSocketPath()).toThrow(/permissions/i);
+		} finally {
+			vi.mocked(fs.statSync).mockReset();
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+
 	it("preserves the normal default directory and repairs its permissions", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pa175-"));
+		const root = mkdtempSync("/tmp/pa175-");
 		try {
 			vi.stubEnv("TMPDIR", root);
 			const dir = join(root, `prime-agent-${process.getuid?.()}`);
@@ -417,7 +467,7 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 	});
 
 	it("accepts an explicit path at the platform byte limit", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pa175-"));
+		const root = mkdtempSync("/tmp/pa175-");
 		try {
 			const limit = process.platform === "linux" ? 107 : 103;
 			const socketPath = join(root, "a".repeat(limit - Buffer.byteLength(root) - 1));

@@ -13,7 +13,11 @@ import { DaemonClient, type DaemonHello } from "../modes/daemon/daemon-client.js
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../modes/daemon/daemon-protocol.js";
 import { getDaemonRuntimeIdentity } from "../modes/daemon/daemon-runtime-identity.js";
 import { isSessionSummaryBusy, type SessionSummary } from "../modes/daemon/daemon-session-list.js";
-import { defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	defaultDaemonSocketPath,
+	isDefaultDaemonSocketPath,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
@@ -407,7 +411,7 @@ Then retry the original command.`,
 	const cwd = repositoryDaemonRoot(socketPath) ?? options.spawnCwd ?? process.cwd();
 	if (
 		options.exitWhenIdle !== false &&
-		normalizeSocketPath(socketPath) !== normalizeSocketPath(defaultDaemonSocketPath()) &&
+		!isDefaultDaemonSocketPath(socketPath) &&
 		repositoryRootForSocket(cwd, socketPath) === undefined
 	) {
 		env[DAEMON_EXIT_WHEN_IDLE_ENV] = "1";

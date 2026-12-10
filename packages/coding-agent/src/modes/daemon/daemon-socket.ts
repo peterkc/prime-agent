@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, type Stats, statSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
+import { normalizeSocketPath } from "../../utils/daemon-socket-path.js";
 
 export { normalizeSocketPath } from "../../utils/daemon-socket-path.js";
 
@@ -278,13 +279,44 @@ function assertSocketLeaseHeld(socketPath: string, lease: DaemonSocketPathLease)
 	}
 }
 
-export function defaultDaemonSocketDir(): string {
+function daemonSocketPathLimit(): number {
+	return process.platform === "linux" ? 107 : 103;
+}
+
+function defaultDaemonSocketLocation(): { dir: string; sharedParent: boolean } {
 	const suffix = typeof process.getuid === "function" ? String(process.getuid()) : "user";
 	const tempRoot = tmpdir();
 	const dir = join(tempRoot, `prime-agent-${suffix}`);
-	if (process.platform === "win32" || Buffer.byteLength(join(dir, WORKER_SOCKET_NAME)) <= 103) {
-		return dir;
+	if (process.platform === "win32" || Buffer.byteLength(join(dir, WORKER_SOCKET_NAME)) <= daemonSocketPathLimit()) {
+		return { dir, sharedParent: process.platform !== "win32" && dirname(dir) === "/tmp" };
 	}
+	const key = createHash("sha256").update(tempRoot).digest("hex").slice(0, 12);
+	return { dir: join("/tmp", `prime-agent-${suffix}-${key}`), sharedParent: true };
+}
+
+export function isInDefaultDaemonSocketDir(socketPath: string): boolean {
+	return normalizeSocketPath(dirname(socketPath)) === normalizeSocketPath(defaultDaemonSocketLocation().dir);
+}
+
+export function isDefaultDaemonSocketPath(socketPath: string): boolean {
+	const path =
+		process.platform === "win32"
+			? "\\\\.\\pipe\\prime-agent-daemon"
+			: join(defaultDaemonSocketLocation().dir, "daemon.sock");
+	return normalizeSocketPath(socketPath) === normalizeSocketPath(path);
+}
+
+export function defaultDaemonSocketDir(): string {
+	const { dir, sharedParent } = defaultDaemonSocketLocation();
+	if (sharedParent) {
+		assertSafeSharedParent();
+		const stat = lstatSync(dir, { throwIfNoEntry: false });
+		if (stat) assertDaemonSocketDir(dir, stat, true);
+	}
+	return dir;
+}
+
+function assertSafeSharedParent(): void {
 	// /tmp is a root-owned symlink on macOS. Verify both the link and the directory it resolves to.
 	const parent = statSync("/tmp");
 	if (
@@ -295,35 +327,34 @@ export function defaultDaemonSocketDir(): string {
 	) {
 		throw new Error("Unsafe daemon socket fallback parent: /tmp must be root-owned and sticky if writable by others");
 	}
-	const key = createHash("sha256").update(tempRoot).digest("hex").slice(0, 12);
-	return join("/tmp", `prime-agent-${suffix}-${key}`);
+}
+
+function assertDaemonSocketDir(dir: string, stat: Stats, sharedParent: boolean): void {
+	if (!stat.isDirectory()) {
+		throw new Error(`Daemon socket directory exists and is not a directory: ${dir}`);
+	}
+	if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+		throw new Error(`Daemon socket directory is not owned by the current user: ${dir}`);
+	}
+	if (sharedParent && (stat.mode & 0o7777) !== DAEMON_SOCKET_DIR_MODE) {
+		throw new Error(`Daemon socket directory must have 0700 permissions: ${dir}`);
+	}
 }
 
 function ensureDefaultDaemonSocketDir(socketPath: string): void {
 	if (process.platform === "win32") return;
-	const limit = process.platform === "linux" ? 107 : 103;
+	const limit = daemonSocketPathLimit();
 	if (Buffer.byteLength(socketPath) > limit) {
 		throw new Error(`Daemon socket path is too long (maximum ${limit} UTF-8 bytes): ${socketPath}`);
 	}
-	const dir = defaultDaemonSocketDir();
-	if (dirname(socketPath) !== dir) return;
-	if (!existsSync(dir)) {
+	const { dir, sharedParent } = defaultDaemonSocketLocation();
+	if (dirname(normalizeSocketPath(socketPath)) !== normalizeSocketPath(dir)) return;
+	if (sharedParent) assertSafeSharedParent();
+	const existing = lstatSync(dir, { throwIfNoEntry: false });
+	if (!existing) {
 		mkdirSync(dir, { recursive: true, mode: DAEMON_SOCKET_DIR_MODE });
 	}
-
-	const stat = lstatSync(dir);
-	if (!stat.isDirectory()) {
-		throw new Error(`Daemon socket directory exists and is not a directory: ${dir}`);
-	}
-
-	if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-		throw new Error(`Daemon socket directory is not owned by the current user: ${dir}`);
-	}
-
-	const legacyDir = join(tmpdir(), `prime-agent-${process.getuid?.() ?? "user"}`);
-	if (dir !== legacyDir && (stat.mode & 0o777) !== DAEMON_SOCKET_DIR_MODE) {
-		throw new Error(`Daemon socket fallback directory must have 0700 permissions: ${dir}`);
-	}
+	assertDaemonSocketDir(dir, existing ?? lstatSync(dir), sharedParent);
 	chmodSync(dir, DAEMON_SOCKET_DIR_MODE);
 }
 
