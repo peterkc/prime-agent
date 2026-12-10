@@ -1742,6 +1742,33 @@ export class DaemonSupervisor {
 	}
 
 	private workerEvictionSnapshot(worker: ResidentWorker): WorkerEvictionSnapshot {
+		const rosterEntries = this.workerRosterEntries(worker);
+		const summaries = [
+			...rosterEntries.filter((entry) => !entry.queuedChild).map(sessionSummaryFromRosterEntry),
+			...worker.summaries.values(),
+		];
+		// The push may lag the fenced pull (or vice versa). Either source can veto eviction.
+		const sessions = new Map<string, WorkerEvictionSnapshot["sessions"][number]>();
+		for (const summary of summaries) {
+			const activeSessionId = summary.activeSessionId ?? summary.id;
+			const previous = sessions.get(activeSessionId);
+			const lastActivityAt = Date.parse(summary.lastActivityAt ?? "");
+			sessions.set(activeSessionId, {
+				isSessionActive:
+					previous?.isSessionActive === true ||
+					typeof summary.isSessionActive !== "boolean" ||
+					isSessionSummaryBusy(summary),
+				attachedClients: Math.max(
+					previous?.attachedClients ?? 0,
+					this.attachedClientCount(summary, activeSessionId),
+				),
+				hasRegisteredCronJob: previous?.hasRegisteredCronJob === true || summary.hasRegisteredCronJob === true,
+				lastActivityAt: Math.max(
+					previous?.lastActivityAt ?? -Infinity,
+					Number.isFinite(lastActivityAt) ? lastActivityAt : -Infinity,
+				),
+			});
+		}
 		return {
 			lifecycle: worker.descriptor.lifecycle,
 			isConnected: worker.client !== undefined,
@@ -1749,31 +1776,26 @@ export class DaemonSupervisor {
 			hasOwnerClient: worker.descriptor.ownerClientId !== undefined,
 			isPreparingUpdateRestart:
 				this.updateRestartPhase !== undefined || worker.updateRestartPrepareClient !== undefined,
-			hasWakeBlindSchedule: this.isWakeBlindScheduledWorker(worker),
-			sessions: this.workerRosterEntries(worker)
-				.filter((entry) => !entry.queuedChild)
-				.map(sessionSummaryFromRosterEntry)
-				.map((summary) => {
-					const activeSessionId = summary.activeSessionId ?? summary.id;
-					return {
-						isSessionActive: isSessionSummaryBusy(summary),
-						attachedClients: this.attachedClientCount(summary, activeSessionId),
-						hasRegisteredCronJob: summary.hasRegisteredCronJob === true,
-						lastActivityAt: Date.parse(summary.lastActivityAt ?? ""),
-					};
-				}),
+			hasWakeBlindSchedule: this.isWakeBlindScheduledWorker(worker, [
+				...rosterEntries.map((entry) => entry.summary),
+				...worker.summaries.values(),
+			]),
+			sessions: [...sessions.values()],
 		};
 	}
 
 	/** A schedule whose root file sits outside the enumerable sessions root is invisible to the wake scan; keep it resident. */
-	private isWakeBlindScheduledWorker(worker: ResidentWorker): boolean {
+	private isWakeBlindScheduledWorker(
+		worker: ResidentWorker,
+		summaries: readonly Pick<SessionSummary, "hasRegisteredHeartbeat" | "hasRegisteredCronJob">[],
+	): boolean {
 		const sessionFile = worker.descriptor.sessionFile ?? worker.descriptor.createCommand.sessionPath;
 		const agentDir = this.defaultSessionConfig.agentDir;
 		if (!sessionFile || !agentDir) return false;
 		const sessionsRoot = canonicalSessionPath(this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir));
 		if (dirname(canonicalSessionPath(sessionFile)) === sessionsRoot) return false;
-		return this.workerRosterEntries(worker).some(
-			(entry) => entry.summary.hasRegisteredHeartbeat === true || entry.summary.hasRegisteredCronJob === true,
+		return summaries.some(
+			(summary) => summary.hasRegisteredHeartbeat === true || summary.hasRegisteredCronJob === true,
 		);
 	}
 
@@ -1932,7 +1954,10 @@ export class DaemonSupervisor {
 			this.updateRestartPhase !== undefined ||
 			this.workers.get(worker.descriptor.workerId) !== worker ||
 			this.isWorkerStopping(worker) ||
-			this.isWakeBlindScheduledWorker(worker)
+			this.isWakeBlindScheduledWorker(
+				worker,
+				this.workerRosterEntries(worker).map((entry) => entry.summary),
+			)
 		) {
 			return false;
 		}

@@ -1,0 +1,1 @@
+- Fixed idle eviction ignoring fresh worker activity, attachments, or schedules when the daemon roster lags behind the worker response ([#173](https://github.com/peterkc/prime-agent/issues/173)).
