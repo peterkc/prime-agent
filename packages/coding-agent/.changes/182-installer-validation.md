@@ -1,0 +1,1 @@
+- Fixed Node installation to reject malformed release versions and ambiguous or invalid checksum records. ([#182](https://github.com/peterkc/prime-agent/issues/182))
