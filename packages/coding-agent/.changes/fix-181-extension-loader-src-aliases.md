@@ -1,0 +1,1 @@
+- Fixed extension imports of workspace packages when running from the TypeScript source checkout ([#181](https://github.com/peterkc/prime-agent/issues/181)).

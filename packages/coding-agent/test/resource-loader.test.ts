@@ -1,8 +1,10 @@
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createJiti } from "jiti/static";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { resolveAliases } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
@@ -147,6 +149,99 @@ Project override.`,
 			expect(websearch?.kind).toBe("markdown");
 			expect(diagnostics.some((d) => d.type === "collision" && d.collision?.name === "websearch")).toBe(true);
 		});
+	});
+
+	it("#181 resolves built workspace aliases to dist even when src exists", async () => {
+		const entries = {
+			"pi-coding-agent": "coding-agent",
+			"pi-agent-core": "agent",
+			"pi-tui": "tui",
+			"pi-ai": "ai",
+			"pi-ai/oauth": "ai",
+		};
+		for (const [specifier, pkg] of Object.entries(entries)) {
+			const name = specifier.endsWith("/oauth") ? "oauth" : "index";
+			for (const [dir, ext] of [
+				["src", "ts"],
+				["dist", "js"],
+			]) {
+				const entry = join(tempDir, pkg, dir, `${name}.${ext}`);
+				mkdirSync(dirname(entry), { recursive: true });
+				writeFileSync(entry, `export const value = ${JSON.stringify(`${specifier}:${dir}`)};`);
+			}
+		}
+		const builtLoader = join(tempDir, "coding-agent", "dist", "core", "extensions", "loader.js");
+		const extension = join(tempDir, "extension.ts");
+		const jiti = createJiti(builtLoader, { alias: resolveAliases(builtLoader), moduleCache: false });
+		for (const scope of ["@earendil-works", "@mariozechner"]) {
+			const specifiers = Object.keys(entries);
+			const imports = specifiers.map(
+				(specifier, index) => `import { value as v${index} } from "${scope}/${specifier}";`,
+			);
+			const values = specifiers.map((_, index) => `v${index}`);
+			writeFileSync(extension, `${imports.join("\n")}\nexport default [${values.join(",")}];`);
+			expect(await jiti.import(extension, { default: true })).toEqual(
+				specifiers.map((specifier) => `${specifier}:dist`),
+			);
+		}
+		writeFileSync(extension, 'import { missing } from "@earendil-works/pi-unknown-181"; export default missing;');
+		await expect(jiti.import(extension, { default: true })).rejects.toThrow(
+			"Cannot find module '@earendil-works/pi-unknown-181'",
+		);
+	});
+
+	it.each(["@earendil-works", "@mariozechner"])(
+		"#181 loads runtime workspace imports from %s and reloads",
+		async (scope) => {
+			const extensionPath = join(tempDir, "workspace.ts");
+			const source = `
+import { createEventBus, type ExtensionAPI } from "${scope}/pi-coding-agent";
+import { Type } from "${scope}/pi-ai";
+import { Agent } from "${scope}/pi-agent-core";
+import { visibleWidth } from "${scope}/pi-tui";
+import { getOAuthProvider } from "${scope}/pi-ai/oauth";
+export default function(pi: ExtensionAPI) {
+  const description = [typeof createEventBus, Type.String().type, typeof Agent, visibleWidth("abc"), getOAuthProvider("openai-codex")?.id].join(":");
+  pi.registerCommand("workspace", { description, handler: async () => {} });
+}`;
+			writeFileSync(extensionPath, source);
+			const loader = new DefaultResourceLoader({ cwd, agentDir, additionalExtensionPaths: [extensionPath] });
+			await loader.reload();
+			const result = loader.getExtensions();
+			expect(result.errors).toEqual([]);
+			expect(result.extensions).toHaveLength(1);
+			expect(result.extensions[0].commands.get("workspace")?.description).toBe(
+				"function:string:function:3:openai-codex",
+			);
+
+			writeFileSync(extensionPath, source.replace('"abc"', '"abcd"'));
+			await loader.reload();
+			const reloaded = loader.getExtensions();
+			expect(reloaded.errors).toEqual([]);
+			expect(reloaded.extensions).toHaveLength(1);
+			expect(reloaded.extensions[0].commands.get("workspace")?.description).toBe(
+				"function:string:function:4:openai-codex",
+			);
+		},
+	);
+
+	it("#181 reports an unknown workspace alias and still loads the next extension", async () => {
+		const unknown = join(tempDir, "unknown.ts");
+		const valid = join(tempDir, "valid.ts");
+		writeFileSync(
+			unknown,
+			'import { missing } from "@earendil-works/pi-unknown-181"; export default function() { return missing; }',
+		);
+		writeFileSync(valid, 'export default function(pi) { pi.registerCommand("valid", { handler: async () => {} }); }');
+		const loader = new DefaultResourceLoader({ cwd, agentDir, additionalExtensionPaths: [unknown, valid] });
+		await loader.reload();
+		const { extensions, errors } = loader.getExtensions();
+		expect(errors).toEqual([
+			{ path: unknown, error: expect.stringContaining("Cannot find module '@earendil-works/pi-unknown-181'") },
+		]);
+		expect(extensions.map((extension) => [extension.path, [...extension.commands.keys()]])).toEqual([
+			[valid, ["valid"]],
+		]);
 	});
 
 	describe("extension conflict detection", () => {
