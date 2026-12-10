@@ -1,2 +1,3 @@
 - Fixed daemon startup with long temporary directory paths or large user IDs, and reported oversized explicit socket paths before binding. ([#175](https://github.com/peterkc/prime-agent/issues/175))
-- Fixed default sockets in shared temporary directories to reject unsafe directory ownership or permissions.
+- Fixed default sockets under `/tmp` to reject unsafe directory ownership or permissions before connecting. A legacy socket directory changed to `0755` by hand is now refused instead of repaired.
+- Fixed explicit socket classification on the client to avoid requiring access to `/tmp`.

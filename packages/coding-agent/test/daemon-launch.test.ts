@@ -222,9 +222,11 @@ describe("probeRunningDaemonSessions", () => {
 describe("shouldStartDaemonEarly", () => {
 	// test-policy: allow conditional-or-disabled-test -- Unix directory ownership and permissions do not apply to Windows named pipes.
 	it.skipIf(process.platform === "win32").each([
-		["loose", /0700 permissions/],
-		["foreign-owned", /not owned by the current user/],
-	] as const)("#175 refuses a %s default socket directory before connecting", async (kind, error) => {
+		["loose", "existing", /0700 permissions/],
+		["foreign-owned", "existing", /not owned by the current user/],
+		["loose", "creation conflict", /0700 permissions/],
+		["foreign-owned", "creation conflict", /not owned by the current user/],
+	] as const)("#175 refuses a %s default socket directory (%s) before connecting", async (kind, state, error) => {
 		const root = mkdtempSync("/tmp/pa175-client-");
 		try {
 			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
@@ -234,7 +236,17 @@ describe("shouldStartDaemonEarly", () => {
 			const directory = fs.lstatSync(root);
 			if (kind === "loose") directory.mode = 0o040755;
 			else directory.uid += 1;
-			vi.spyOn(fs, "lstatSync").mockImplementation((path) => (path === "/tmp" ? parent : directory));
+			let creationConflict = state === "creation conflict";
+			vi.spyOn(fs, "lstatSync").mockImplementation((path) => {
+				if (path === "/tmp") return parent;
+				return creationConflict ? undefined : directory;
+			});
+			if (creationConflict) {
+				vi.spyOn(fs, "mkdirSync").mockImplementationOnce(() => {
+					creationConflict = false;
+					throw Object.assign(new Error("directory exists"), { code: "EEXIST" });
+				});
+			}
 			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
 			let finish = () => {};
 			const settled = new Promise<void>((resolve) => {
@@ -258,6 +270,7 @@ describe("shouldStartDaemonEarly", () => {
 			}
 		} finally {
 			vi.mocked(fs.lstatSync).mockReset();
+			vi.mocked(fs.mkdirSync).mockReset();
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
 			rmSync(root, { recursive: true, force: true });

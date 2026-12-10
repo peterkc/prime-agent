@@ -15,6 +15,7 @@ import {
 	defaultDaemonSocketDir,
 	defaultDaemonSocketPath,
 	getDaemonSocketIdentity,
+	isDefaultDaemonSocketPath,
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 } from "../src/modes/daemon/daemon-socket.js";
@@ -324,20 +325,43 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		"uses a stable, private fallback for a long UTF-8 temporary root",
 		withTempRoot(async (_root, fallbackDir) => {
 			const socketPath = join(fallbackDir, "daemon.sock");
+			expect(existsSync(fallbackDir)).toBe(false);
 			expect(defaultDaemonSocketPath()).toBe(socketPath);
+			const initial = lstatSync(fallbackDir);
+			expect(initial.uid).toBe(process.getuid?.());
+			expect(initial.mode & 0o7777).toBe(0o700);
 			expect(defaultDaemonSocketDir()).toBe(fallbackDir);
 			expect(currentDaemonStateRoot().defaultSocketPath).toBe(socketPath);
 			expect(Buffer.byteLength(join(fallbackDir, "worker-0123456789ab-0123456789ab.sock"))).toBeLessThanOrEqual(103);
-			expect(existsSync(fallbackDir)).toBe(false);
 			const lease = await acquireDaemonSocketPathLease(socketPath);
 			try {
 				await prepareDaemonSocketPath(socketPath, lease);
 				const stat = lstatSync(fallbackDir);
 				expect(stat.uid).toBe(process.getuid?.());
 				expect(stat.mode & 0o777).toBe(0o700);
+				expect(stat.ino).toBe(initial.ino);
 				expect(defaultDaemonSocketPath()).toBe(socketPath);
 			} finally {
 				await lease?.release();
+			}
+		}),
+	);
+
+	it(
+		"accepts a private fallback directory after a concurrent creation",
+		withTempRoot(async (_root, fallbackDir) => {
+			mkdirSync(fallbackDir, { mode: 0o700 });
+			const before = lstatSync(fallbackDir);
+			const parent = lstatSync("/tmp");
+			const readStat = vi.spyOn(fs, "lstatSync").mockReturnValueOnce(parent).mockReturnValueOnce(undefined);
+			const createDirectory = vi.spyOn(fs, "mkdirSync").mockClear();
+			try {
+				expect(defaultDaemonSocketPath()).toBe(join(fallbackDir, "daemon.sock"));
+				expect(createDirectory).toHaveBeenCalledExactlyOnceWith(fallbackDir, { mode: 0o700 });
+				expect(lstatSync(fallbackDir).ino).toBe(before.ino);
+			} finally {
+				readStat.mockReset();
+				createDirectory.mockReset();
 			}
 		}),
 	);
@@ -351,8 +375,11 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			vi.stubEnv("TMPDIR", normalRoot);
 			expect(Buffer.byteLength(join(normalRoot, suffix, "worker-0123456789ab-0123456789ab.sock"))).toBe(limit);
 			expect(defaultDaemonSocketPath()).toBe(join(normalRoot, suffix, "daemon.sock"));
-			vi.stubEnv("TMPDIR", `${normalRoot}a`);
-			expect(defaultDaemonSocketDir()).toMatch(/^\/tmp\/prime-agent-\d+-[0-9a-f]{12}$/);
+			const longRoot = `${normalRoot}a`;
+			vi.stubEnv("TMPDIR", longRoot);
+			const key = createHash("sha256").update(longRoot).digest("hex").slice(0, 12);
+			expect(isDefaultDaemonSocketPath(join("/tmp", `${suffix}-${key}`, "daemon.sock"))).toBe(true);
+			expect(isDefaultDaemonSocketPath(join(longRoot, suffix, "daemon.sock"))).toBe(false);
 		} finally {
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
@@ -427,6 +454,25 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves the legacy default under a current-user-owned /tmp", () => {
+		const fixture = mkdtempSync("/tmp/pa175-");
+		try {
+			const uid = 12345;
+			vi.spyOn(process, "getuid").mockReturnValue(uid);
+			vi.stubEnv("TMPDIR", "/tmp");
+			const directory = Object.assign(lstatSync(fixture), { uid, mode: 0o040700 });
+			vi.spyOn(fs, "statSync").mockReturnValue(directory);
+			vi.spyOn(fs, "lstatSync").mockReturnValue(directory);
+			expect(defaultDaemonSocketPath()).toBe(`/tmp/prime-agent-${uid}/daemon.sock`);
+		} finally {
+			vi.mocked(fs.statSync).mockReset();
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(fixture, { recursive: true, force: true });
 		}
 	});
 

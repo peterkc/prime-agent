@@ -308,24 +308,37 @@ export function isDefaultDaemonSocketPath(socketPath: string): boolean {
 
 export function defaultDaemonSocketDir(): string {
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
-	if (sharedParent) {
-		assertSafeSharedParent();
-		const stat = lstatSync(dir, { throwIfNoEntry: false });
-		if (stat) assertDaemonSocketDir(dir, stat, true);
-	}
+	if (sharedParent) ensureSharedDaemonSocketDir(dir);
 	return dir;
 }
 
+function ensureSharedDaemonSocketDir(dir: string): void {
+	assertSafeSharedParent();
+	const existing = lstatSync(dir, { throwIfNoEntry: false });
+	if (!existing) {
+		try {
+			mkdirSync(dir, { mode: DAEMON_SOCKET_DIR_MODE });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+	assertDaemonSocketDir(dir, existing ?? lstatSync(dir), true);
+}
+
 function assertSafeSharedParent(): void {
-	// /tmp is a root-owned symlink on macOS. Verify both the link and the directory it resolves to.
+	// /tmp is a symlink on macOS. Verify both the link and the directory it resolves to.
+	const uid = process.getuid?.();
+	const link = lstatSync("/tmp");
 	const parent = statSync("/tmp");
 	if (
-		lstatSync("/tmp").uid !== 0 ||
+		(link.uid !== 0 && link.uid !== uid) ||
 		!parent.isDirectory() ||
-		parent.uid !== 0 ||
+		(parent.uid !== 0 && parent.uid !== uid) ||
 		((parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0)
 	) {
-		throw new Error("Unsafe daemon socket fallback parent: /tmp must be root-owned and sticky if writable by others");
+		throw new Error(
+			"Unsafe daemon socket fallback parent: /tmp must be owned by root or the current user and sticky if writable by others",
+		);
 	}
 }
 
@@ -349,12 +362,15 @@ function ensureDefaultDaemonSocketDir(socketPath: string): void {
 	}
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
 	if (dirname(normalizeSocketPath(socketPath)) !== normalizeSocketPath(dir)) return;
-	if (sharedParent) assertSafeSharedParent();
+	if (sharedParent) {
+		ensureSharedDaemonSocketDir(dir);
+		return;
+	}
 	const existing = lstatSync(dir, { throwIfNoEntry: false });
 	if (!existing) {
 		mkdirSync(dir, { recursive: true, mode: DAEMON_SOCKET_DIR_MODE });
 	}
-	assertDaemonSocketDir(dir, existing ?? lstatSync(dir), sharedParent);
+	assertDaemonSocketDir(dir, existing ?? lstatSync(dir), false);
 	chmodSync(dir, DAEMON_SOCKET_DIR_MODE);
 }
 
