@@ -1054,11 +1054,15 @@ normalize_version() {
 			printf 'error: empty Prime Agent version.\n' >&2
 			exit 1
 			;;
-		*[!0-9A-Za-z.-]*)
+		.*|*.|*..*|*[!0-9A-Za-z.-]*)
 			printf 'error: invalid Prime Agent version: %s\n' "$1" >&2
 			exit 1
 			;;
 	esac
+	if ! awk -v version="$version" 'BEGIN { exit version !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ }'; then
+		printf 'error: invalid Prime Agent version: %s\n' "$1" >&2
+		exit 1
+	fi
 	printf '%s' "$version"
 }
 
@@ -1562,9 +1566,9 @@ verify_prime_agent_package_checksum() {
 	tarball_name=$(basename "$tarball_path")
 	selected_checksums_path="$checksum_dir/SHA256SUMS.selected"
 
-	if ! awk -v file="$tarball_name" '$2 == file { print; found = 1; exit } END { if (!found) exit 1 }' \
+	if ! awk -v file="$tarball_name" '$2 == file { count++; hash=$1; fields=NF } END { if (count != 1 || fields != 2 || length(hash) != 64 || hash ~ /[^0-9a-fA-F]/) exit 1; print tolower(hash) "  " file }' \
 		"$checksums_path" >"$selected_checksums_path"; then
-		printf 'error: checksum for %s was not found in %s\n' "$tarball_name" "$checksums_path" >&2
+		printf 'error: expected exactly one valid checksum for %s in %s\n' "$tarball_name" "$checksums_path" >&2
 		exit 1
 	fi
 

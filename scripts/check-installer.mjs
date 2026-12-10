@@ -154,6 +154,7 @@ try {
 	check(compactRows.meta.second.visible === "0", "expected compact row mode to hide the logo");
 
 	checkNpmInstallPolicies();
+	checkReleaseMetadata();
 } finally {
 	rmSync(tempDir, { recursive: true, force: true });
 }
@@ -222,6 +223,69 @@ fi
 		if (result.status !== 0) {
 			failures.push(`npm ${npmVersion}: install policy check failed\n${result.stderr}${result.stdout}`);
 		}
+	}
+}
+
+function checkReleaseMetadata() {
+	const metadataHarnessPath = join(tempDir, "metadata-harness.sh");
+	const channelPath = join(tempDir, "channel-version");
+	const tarballName = "prime-agent-1.2.3.tgz";
+	const tarballPath = join(tempDir, tarballName);
+	const checksumsPath = join(tempDir, "SHA256SUMS");
+	const hash = "15354b9df4470a383c2e9d1d61400b0341181297bb20cbf0e9dfa45a1c967d71";
+	writeFileSync(channelPath, "v1.2.3-beta.1\n", "utf-8");
+	writeFileSync(tarballPath, "installer metadata fixture", "utf-8");
+	writeFileSync(metadataHarnessPath, `${installerSource.slice(0, mainCallIndex)}
+
+prime_agent_run_quiet_with_animation() {
+	shift 3
+	if [ "$1" = prime_agent_run_checksum_check ]; then
+		printf '__VERIFY__\\n'
+	fi
+	"$@"
+}
+prime_agent_curl_download() {
+	cp "$FIXTURE_CHANNEL" "$4"
+}
+"$@"
+`, "utf-8");
+
+	for (const [name, args, envVersion, expected] of [
+		["stable argument", ["resolve_prime_agent_version", "v1.2.3"], "", "1.2.3"],
+		["prerelease argument", ["resolve_prime_agent_version", "1.2.3-rc.1"], "", "1.2.3-rc.1"],
+		["environment version", ["resolve_prime_agent_version"], "v1.2.3-beta.1", "1.2.3-beta.1"],
+		["channel version", ["resolve_prime_agent_version", "beta"], "", "1.2.3-beta.1"],
+	]) {
+		const result = spawnSync("sh", [metadataHarnessPath, ...args], {
+			encoding: "utf-8",
+			env: { ...process.env, PRIME_AGENT_VERSION: envVersion, FIXTURE_CHANNEL: channelPath },
+		});
+		check(result.status === 0 && result.stdout === expected, `#182 ${name}: expected ${expected}, got ${result.stdout}${result.stderr}`);
+	}
+
+	for (const version of ["", ".", "..", ".1.2.3", "1.2.3.", "1..2", "1.2.3-rc..1", "1.2a.3", " 1.2.3", "1.2.3 ", "1.2.3+build"]) {
+		const result = spawnSync("sh", [metadataHarnessPath, "normalize_version", version], { encoding: "utf-8" });
+		check(result.status === 1 && /error: (empty|invalid) Prime Agent version/.test(result.stderr),
+			`#182 malformed version ${JSON.stringify(version)}: expected a version error, got ${result.stdout}${result.stderr}`);
+	}
+
+	const record = `${hash}  ${tarballName}`;
+	for (const [name, contents, verify, status] of [
+		["single matching checksum", `${hash}  other.tgz\n${record}`, true, 0],
+		["missing checksum", `${hash}  other.tgz`, false, 1],
+		["duplicate checksum", `${record}\n${record}`, false, 1],
+		["short checksum", `${hash.slice(1)}  ${tarballName}`, false, 1],
+		["non-hex checksum", `z${hash.slice(1)}  ${tarballName}`, false, 1],
+		["extra checksum field", `${record} extra`, false, 1],
+		["hash mismatch", `${"0".repeat(64)}  ${tarballName}`, true, 1],
+	]) {
+		writeFileSync(checksumsPath, `${contents}\n`, "utf-8");
+		const result = spawnSync("sh", [metadataHarnessPath, "verify_prime_agent_package_checksum", checksumsPath, tarballPath], {
+			encoding: "utf-8",
+		});
+		check(result.status === status && result.stdout.includes("__VERIFY__\n") === verify &&
+			(verify || result.stderr.includes("expected exactly one valid checksum")),
+			`#182 ${name}: expected ${verify ? "hash verification" : "checksum selection error"} with exit ${status}, got ${result.status}: ${result.stdout}${result.stderr}`);
 	}
 }
 
