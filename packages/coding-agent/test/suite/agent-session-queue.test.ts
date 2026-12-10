@@ -2204,6 +2204,7 @@ describe("AgentSession queue regressions", () => {
 
 	it.each([
 		{ name: "restart epoch", count: 1, delivered: 1 },
+		{ name: "running after message_end", count: 1, delivered: 1 },
 		{ name: "busy handoff", count: 1, delivered: 1 },
 		{ name: "mixed batch", count: 2, delivered: 1 },
 		{ name: "undelivered batch", count: 2, delivered: 0 },
@@ -2232,11 +2233,17 @@ describe("AgentSession queue regressions", () => {
 
 		const error = new Error("deferred dispatch failed");
 		const busy = vi.spyOn(session, "isBashRunning", "get");
+		const originalPrompt = session.agent.prompt.bind(session.agent);
 		const prompt = vi.spyOn(session.agent, "prompt").mockImplementationOnce(async (messages) => {
 			const batch = Array.isArray(messages) ? messages : [messages];
 			const userMessages = batch.filter((message) => message.role === "user");
 			expect(userMessages.map(getMessageText)).toEqual(texts);
-			session.agent.state.messages.push(...userMessages.slice(0, delivered));
+			if (name === "running after message_end") {
+				await originalPrompt(messages);
+				expect(store.unfinishedActions().map((action) => action.lifecycle.state)).toEqual(["running"]);
+			} else {
+				session.agent.state.messages.push(...userMessages.slice(0, delivered));
+			}
 			if (name === "busy handoff") busy.mockReturnValue(true);
 			else session.abortForUpdateRestart();
 			throw error;
