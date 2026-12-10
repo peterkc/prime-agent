@@ -807,22 +807,54 @@ describe("AgentSession queue characterization", () => {
 		}
 	});
 
-	it("#174 returns owned prefixes once when a queue subscriber cancels reentrantly", async () => {
+	it("#174 keeps prefixes singly owned across reentrant queue admission and cancellation", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const { session } = harness;
+		await parkNextTurn(harness, "context A");
+		await parkNextTurn(harness, "context B");
+		const originalPrefixes = session.getPendingNextTurnMessageSnapshots();
+		expect(originalPrefixes.map(getMessageText)).toEqual(["context A", "context B"]);
+
+		function prefixOwnership() {
+			return {
+				actions: session.getSessionActionRecoverySnapshot().actions.map(({ payload }) =>
+					payload.kind === "turn"
+						? {
+								text: payload.text,
+								prefixes: payload.records
+									.filter((record) => record.role === "prefix")
+									.map((record) => record.message),
+							}
+						: payload,
+				),
+				parked: session.getPendingNextTurnMessageSnapshots(),
+			};
+		}
+
+		let submitted = false;
+		let secondPrompt: Promise<void> | undefined;
+		let beforeCancel: ReturnType<typeof prefixOwnership> | undefined;
 		withStreaming(harness, true);
 		const unsubscribe = session.subscribe((event) => {
-			if (event.type !== "session_action_update") return;
-			unsubscribe();
+			if (event.type !== "session_action_update" || submitted) return;
+			submitted = true;
+			secondPrompt = session.prompt("second", { streamingBehavior: "followUp" });
+			beforeCancel = prefixOwnership();
 			session.clearQueue();
 		});
 		try {
-			await parkNextTurn(harness, "context A");
-			await parkNextTurn(harness, "context B");
-			await session.prompt("cancel me", { streamingBehavior: "followUp" });
+			await session.prompt("first", { streamingBehavior: "followUp" });
+			await secondPrompt;
+			expect(beforeCancel).toEqual({
+				actions: [
+					{ text: "first", prefixes: originalPrefixes },
+					{ text: "second", prefixes: [] },
+				],
+				parked: [],
+			});
+			expect(prefixOwnership()).toEqual({ actions: [], parked: originalPrefixes });
 			expect(session.queuedActionCount).toBe(0);
-			expect(session.getPendingNextTurnMessageSnapshots().map(getMessageText)).toEqual(["context A", "context B"]);
 		} finally {
 			unsubscribe();
 			withStreaming(harness, false);
