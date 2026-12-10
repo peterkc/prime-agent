@@ -901,6 +901,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it.each(["runtime", "stale", "refresh", "stored"])("#177 follows %s OAuth routing", async (transition) => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-routing";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			const credential = { type: "oauth" as const, access: "old", refresh: "refresh", expires: Date.now() + 60_000 };
@@ -952,6 +953,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 uses the selected Copilot source for models loaded from disk", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "github-copilot";
 			writeModelsJson({ [provider]: demoModels() });
 			authStorage.set(provider, {
@@ -976,6 +978,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it.each(["credential changed", "model removed"])("#177 refuses OAuth request when %s", async (mode) => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-change";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			const credential = { type: "oauth" as const, access: "old", refresh: "fake", expires: Date.now() + 60_000 };
@@ -1005,6 +1008,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 refuses a modifier-created model with no canonical source", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-unmapped";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			authStorage.set(provider, { type: "oauth", access: "old", refresh: "refresh", expires: Date.now() + 60_000 });
@@ -1022,6 +1026,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 keeps expired OAuth classification without a fallback", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-expired";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			authStorage.set(provider, { type: "oauth", access: "old", refresh: "refresh", expires: Date.now() + 60_000 });
@@ -1042,6 +1047,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 omits foreign-provider modifier output", () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-filter";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			authStorage.set(provider, { type: "oauth", access: "old", refresh: "refresh", expires: Date.now() + 60_000 });
@@ -1063,6 +1069,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 applies OAuth modifications to ad-hoc models", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-ad-hoc";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			registry.registerProvider(provider, {
@@ -1091,6 +1098,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it("#177 preserves SDK host model overrides without OAuth", async () => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const provider = "demo-oauth-host";
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			registry.registerProvider(provider, {
@@ -1111,6 +1119,7 @@ describe("ModelRegistry", () => {
 		});
 
 		it.each(["explicit models", "modelsFrom", "unchanged"])("#177 preserves %s base URLs across refresh", (mode) => {
+			vi.stubEnv("PI_OFFLINE", "1");
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			const config = demoModels();
 			config.models![0].baseUrl = "https://per-model.invalid";
