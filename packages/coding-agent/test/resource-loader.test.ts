@@ -152,21 +152,23 @@ Project override.`,
 		});
 	});
 
-	it.each(["dist", "src"])("#181 shares built workspace siblings with the host in %s loader mode", async (mode) => {
+	it.each([
+		{ name: "dist loader", mode: "dist", siblingDir: "dist" },
+		{ name: "src loader with built siblings", mode: "src", siblingDir: "dist" },
+		{ name: "src loader without built siblings", mode: "src", siblingDir: "src" },
+	])("#181 resolves workspace aliases in $name", async ({ mode, siblingDir }) => {
 		const entries = {
 			"pi-coding-agent": "coding-agent",
 			"pi-agent-core": "agent",
 			"pi-tui": "tui",
 			"pi-ai": "ai",
 			"pi-ai/oauth": "ai",
+			...(mode === "src" ? { "pi-ai/mcp": "ai" } : {}),
 		};
 		for (const [specifier, pkg] of Object.entries(entries)) {
-			const name = specifier.endsWith("/oauth") ? "oauth" : "index";
-			for (const [dir, ext] of [
-				["src", "ts"],
-				["dist", "js"],
-			]) {
-				const entry = join(tempDir, pkg, dir, `${name}.${ext}`);
+			const name = specifier.split("/")[1] ?? "index";
+			for (const dir of siblingDir === "src" ? ["src"] : ["src", "dist"]) {
+				const entry = join(tempDir, pkg, dir, `${name}.${dir === "src" ? "ts" : "js"}`);
 				mkdirSync(dirname(entry), { recursive: true });
 				writeFileSync(
 					entry,
@@ -182,10 +184,10 @@ export class Container {}`,
 		const extension = join(tempDir, "extension.ts");
 		const jiti = createJiti(loaderPath, { alias: resolveAliases(loaderPath), moduleCache: false });
 		const require = createRequire(import.meta.url);
-		const hostOauth: { providers: Map<string, string> } = require(join(tempDir, "ai", "dist", "oauth.js"));
-		const hostTui: { Container: new () => object } = require(join(tempDir, "tui", "dist", "index.js"));
 		for (const scope of ["@earendil-works", "@mariozechner"]) {
-			const specifiers = Object.keys(entries);
+			const specifiers = Object.keys(entries).filter(
+				(specifier) => specifier !== "pi-ai/mcp" || scope === "@earendil-works",
+			);
 			const imports = specifiers.map(
 				(specifier, index) => `import { value as v${index} } from "${scope}/${specifier}";`,
 			);
@@ -199,11 +201,15 @@ providers.set(${JSON.stringify(scope)}, "review-181");
 export default { values: [${values.join(",")}], container: new Container() };`,
 			);
 			const loaded = await jiti.import<{ values: string[]; container: object }>(extension, { default: true });
-			expect(hostOauth.providers.get(scope)).toBe("review-181");
-			expect(loaded.container).toBeInstanceOf(hostTui.Container);
 			expect(loaded.values).toEqual(
-				specifiers.map((specifier) => `${specifier}:${specifier === "pi-coding-agent" ? mode : "dist"}`),
+				specifiers.map((specifier) => `${specifier}:${specifier === "pi-coding-agent" ? mode : siblingDir}`),
 			);
+			if (siblingDir === "dist") {
+				const hostOauth: { providers: Map<string, string> } = require(join(tempDir, "ai", "dist", "oauth.js"));
+				const hostTui: { Container: new () => object } = require(join(tempDir, "tui", "dist", "index.js"));
+				expect(hostOauth.providers.get(scope)).toBe("review-181");
+				expect(loaded.container).toBeInstanceOf(hostTui.Container);
+			}
 		}
 		writeFileSync(extension, 'import { missing } from "@earendil-works/pi-unknown-181"; export default missing;');
 		await expect(jiti.import(extension, { default: true })).rejects.toThrow(
@@ -215,14 +221,15 @@ export default { values: [${values.join(",")}], container: new Container() };`,
 		"#181 loads runtime workspace imports from %s and reloads",
 		async (scope) => {
 			const extensionPath = join(tempDir, "workspace.ts");
+			// The alias fixture above exercises the coding-agent runtime entry without starting its full module graph.
 			const source = `
-import { createEventBus, type ExtensionAPI } from "${scope}/pi-coding-agent";
+import type { ExtensionAPI } from "${scope}/pi-coding-agent";
 import { Type } from "${scope}/pi-ai";
 import { Agent } from "${scope}/pi-agent-core";
 import { visibleWidth } from "${scope}/pi-tui";
 import { getOAuthProvider } from "${scope}/pi-ai/oauth";
 export default function(pi: ExtensionAPI) {
-  const description = [typeof createEventBus, Type.String().type, typeof Agent, visibleWidth("abc"), getOAuthProvider("openai-codex")?.id].join(":");
+  const description = [Type.String().type, typeof Agent, visibleWidth("abc"), getOAuthProvider("openai-codex")?.id].join(":");
   pi.registerCommand("workspace", { description, handler: async () => {} });
 }`;
 			writeFileSync(extensionPath, source);
@@ -231,18 +238,14 @@ export default function(pi: ExtensionAPI) {
 			const result = loader.getExtensions();
 			expect(result.errors).toEqual([]);
 			expect(result.extensions).toHaveLength(1);
-			expect(result.extensions[0].commands.get("workspace")?.description).toBe(
-				"function:string:function:3:openai-codex",
-			);
+			expect(result.extensions[0].commands.get("workspace")?.description).toBe("string:function:3:openai-codex");
 
 			writeFileSync(extensionPath, source.replace('"abc"', '"abcd"'));
 			await loader.reload();
 			const reloaded = loader.getExtensions();
 			expect(reloaded.errors).toEqual([]);
 			expect(reloaded.extensions).toHaveLength(1);
-			expect(reloaded.extensions[0].commands.get("workspace")?.description).toBe(
-				"function:string:function:4:openai-codex",
-			);
+			expect(reloaded.extensions[0].commands.get("workspace")?.description).toBe("string:function:4:openai-codex");
 		},
 	);
 
