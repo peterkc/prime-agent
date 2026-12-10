@@ -7126,10 +7126,37 @@ export class AgentDaemon {
 			);
 			unregisterSocket = this.registerMeshSocketCleanup(client, disconnect);
 			if (!ownEntry()) {
+				let delivered = false;
+				const live = () => !tracking.terminal && groups.get(payload.id) === tracking;
 				unregisterOutcome = recipientSession.observeAgentMessagePrompt(payload.id, (leg, error) => {
-					if (error) dropped(error);
-					else if (leg === "completion" && !ownEntry())
-						dropped(new Error("Agent message turn ended without its own entry"));
+					if (leg === "delivery") {
+						if (error) dropped(error);
+						else delivered = true;
+						return;
+					}
+					if (!error) {
+						if (!ownEntry()) dropped(new Error("Agent message turn ended without its own entry"));
+						return;
+					}
+					if (!delivered || !live() || error instanceof AgentMessageClearedError) {
+						dropped(error);
+						return;
+					}
+					// Dispatch can settle before message_end publication, or before a buffered entry reaches disk.
+					void (async () => {
+						await Promise.allSettled([recipientSession.waitForAgentEventPublication()]);
+						if (!live()) return;
+						const entry = ownEntry();
+						if (entry && !manager.isEntryPersisted(entry.id) && !this.unsafeMeshSessions.has(recipientSession)) {
+							try {
+								manager.flushNow();
+							} catch (persistError) {
+								dropped(persistError);
+								return;
+							}
+						}
+						dropped(error);
+					})();
 				});
 			}
 		};

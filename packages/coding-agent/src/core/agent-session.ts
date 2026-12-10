@@ -4804,6 +4804,11 @@ export class AgentSession {
 		};
 	}
 
+	/** Wait for the agent events already queued for publication, without waiting for action settlement. */
+	waitForAgentEventPublication(): Promise<void> {
+		return this._agentEventQueue;
+	}
+
 	rejectAgentMessagePrompt(agentMessageId: string, error: Error): void {
 		this._rejectAgentMessage(agentMessageId, error);
 	}
