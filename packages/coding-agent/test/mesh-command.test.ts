@@ -36,8 +36,11 @@ vi.mock("node:child_process", async (original) => {
 				}
 				if (params[1]?.[0] === "deliver") {
 					const id = params[1][2]!;
-					elapsed += (control.probeMs as Record<string, number> | undefined)?.[id] ?? 0;
-					if (id === control.slowSession)
+					const duration = (control.probeMs as Record<string, number> | undefined)?.[id] ?? 0;
+					const timeout = params[2]?.timeout ?? 0;
+					const timedOut = timeout > 0 && duration > timeout;
+					elapsed += timedOut ? timeout : duration;
+					if (timedOut || id === control.slowSession)
 						error = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" as const });
 				}
 				params[3]?.(error, stdout, stderr);
@@ -645,27 +648,21 @@ describe("mesh command", () => {
 		expect(process.exitCode).toBe(1);
 	});
 
-	it.each([2000, 1999.5])(
-		"pi-072fh caps the final probe and never starts a zero-timeout probe (%s ms)",
-		async (spent) => {
-			await command("install");
-			enroll("a", "b", "c", "d", "e", "f", "g", "h");
-			vi.spyOn(performance, "now").mockImplementation(() => elapsed);
-			configure({
-				slowSession: "g",
-				probeMs: { a: 5000, b: 5000, c: 5000, d: 5000, e: 5000, f: 3000, g: spent },
-				leaveDuring: spent === 2000 ? { g: ["h"] } : undefined,
-			});
-			await command("status");
-			expect(pendingCalls()).toEqual([...["a", "b", "c", "d", "e", "f"].map((id) => [id, 5000]), ["g", 2000]]);
-			expect(output().match(/^Session .*$/gm)).toEqual([
-				...["a", "b", "c", "d", "e", "f"].map((id) => `Session ${id}: 5 unacknowledged`),
-				"Session g: count unavailable",
-				"Session h: count unavailable",
-			]);
-			expect(process.exitCode).toBe(1);
-		},
-	);
+	it("pi-072fh keeps scanning after repeated probes exceed the five-second cap", async () => {
+		await command("install");
+		const slow = ["a", "b", "c", "d", "e", "f", "g"];
+		enroll(...slow, "h");
+		vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		configure({ probeMs: Object.fromEntries(slow.map((id) => [id, 6000])) });
+		await command("status");
+		expect(pendingCalls()).toEqual([...slow, "h"].map((id) => [id, 5000]));
+		expect(elapsed).toBe(35_000);
+		expect(output().match(/^Session .*$/gm)).toEqual([
+			...slow.map((id) => `Session ${id}: count unavailable`),
+			"Session h: 5 unacknowledged",
+		]);
+		expect(process.exitCode).toBe(1);
+	});
 
 	it.each(["missing", "dead", "live", "stopped", "malformed"])("pi-sbmfy delivery health (%s)", async (state) => {
 		await command("install");

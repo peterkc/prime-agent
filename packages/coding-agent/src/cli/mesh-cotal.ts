@@ -31,13 +31,11 @@ export async function executable(name: string): Promise<string> {
 	throw new Error(`${name} is missing from PATH`);
 }
 
-const TOOL_TIMEOUT_MS = 5000;
-
 export function runTool(
 	path: string,
 	args: readonly string[],
 	options: MeshToolOptions,
-	timeout = TOOL_TIMEOUT_MS,
+	timeout = 5000,
 ): Promise<ToolResult> {
 	return new Promise((resolveResult, reject) => {
 		execFile(
@@ -137,7 +135,6 @@ export async function meshSessionPending(
 	options: MeshToolOptions,
 	config: { readonly space: string; readonly server: string },
 	sessionId: string,
-	deadline?: number,
 ): Promise<MeshSessionPending> {
 	const file = `${sessionId}.json`;
 	const path = join(options.meshHome, "enrollments", file);
@@ -166,10 +163,6 @@ export async function meshSessionPending(
 	}
 	// Cotal 0.79.0 dmDurable("local", id, uid).
 	const durable = `dm_local-${record.identity.id}-${record.lifecycleUid}`;
-	const timeout =
-		deadline === undefined ? TOOL_TIMEOUT_MS : Math.min(TOOL_TIMEOUT_MS, Math.floor(deadline - performance.now()));
-	// Zero disables execFile's timeout. The enrollment read may have spent the remaining budget.
-	if (timeout <= 0) return { status: "unavailable" };
 	const pending = await runTool(
 		cotal,
 		[
@@ -187,7 +180,6 @@ export async function meshSessionPending(
 			"--json",
 		],
 		options,
-		timeout,
 	);
 	// Recheck after either result: a count for a session that has left is stale.
 	if (await absent(path)) {

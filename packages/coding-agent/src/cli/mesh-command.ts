@@ -880,14 +880,9 @@ async function status(
 	const consumers = await inboxConsumerCounts(options.meshHome, config.space);
 	for (const [index, stream] of [`DM_${config.space}`, `DLV_${config.space}`].entries())
 		console.log(`${stream}: ${consumers[index]} consumers / 1000`);
-	// Match the broker status probe's 30-second diagnostic budget, not 5 seconds per enrollment.
-	const pendingDeadline = performance.now() + 30_000;
 	for (const file of records) {
 		const sessionId = file.slice(0, -5);
-		const pending =
-			performance.now() < pendingDeadline
-				? await meshSessionPending(cotal, options, config, sessionId, pendingDeadline).catch(() => undefined)
-				: undefined;
+		const pending = await meshSessionPending(cotal, options, config, sessionId).catch(() => undefined);
 		if (pending?.status === "left") {
 			console.log(`Session ${sessionId}: left during the check`);
 		} else if (pending?.status === "count") {
