@@ -2393,48 +2393,45 @@ describe("AgentSession queue regressions", () => {
 		}
 	});
 
-	it.each([true, false])(
-		"#208 terminal preflight failure preserves recovered context: %s",
-		async (recovered) => {
-			const harness = await createHarness();
-			harnesses.push(harness);
-			const { session } = harness;
-			const notice = createContextMessage("recovered context");
-			if (recovered) session.restorePendingNextTurnMessages([notice]);
-			await session.sendCustomMessage(
-				{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: "ordinary context", display: false },
-				{ deliverAs: "nextTurn" },
-			);
-			withStreaming(harness, true);
-			try {
-				await session.prompt("failing turn", { streamingBehavior: "followUp", agentMessageId: "failing" });
-			} finally {
-				withStreaming(harness, false);
-			}
-			const model = vi.spyOn(session, "model", "get").mockReturnValue(undefined);
-			const failed = expect(session.waitForAgentMessagePromptCompletion("failing")).rejects.toThrow("No model");
-			try {
-				session.resumeQueuedWork();
-				await failed;
-				await session.waitForIdle();
-			} finally {
-				model.mockRestore();
-			}
-			expect(session.getNextTurnRecoverySnapshot()).toEqual({ ordinary: [], recovered: recovered ? [notice] : [] });
-			expect(session.hasRecoveredNextTurnContext).toBe(recovered);
-			expect(session.unfinishedActionCount).toBe(0);
-			expect(getUserTexts(harness)).toEqual([]);
+	it.each([true, false])("#208 terminal preflight failure preserves recovered context: %s", async (recovered) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const notice = createContextMessage("recovered context");
+		if (recovered) session.restorePendingNextTurnMessages([notice]);
+		await session.sendCustomMessage(
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: "ordinary context", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		withStreaming(harness, true);
+		try {
+			await session.prompt("failing turn", { streamingBehavior: "followUp", agentMessageId: "failing" });
+		} finally {
+			withStreaming(harness, false);
+		}
+		const model = vi.spyOn(session, "model", "get").mockReturnValue(undefined);
+		const failed = expect(session.waitForAgentMessagePromptCompletion("failing")).rejects.toThrow("No model");
+		try {
+			session.resumeQueuedWork();
+			await failed;
+			await session.waitForIdle();
+		} finally {
+			model.mockRestore();
+		}
+		expect(session.getNextTurnRecoverySnapshot()).toEqual({ ordinary: [], recovered: recovered ? [notice] : [] });
+		expect(session.hasRecoveredNextTurnContext).toBe(recovered);
+		expect(session.unfinishedActionCount).toBe(0);
+		expect(getUserTexts(harness)).toEqual([]);
 
-			harness.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("again")]);
-			await session.prompt("retry");
-			await session.prompt("later");
-			expect(conversationMessages(session).filter((message) => message.role === "custom")).toEqual(
-				recovered ? [notice] : [],
-			);
-			expect(getUserTexts(harness)).toEqual(["retry", "later"]);
-			expect(session.hasRecoveredNextTurnContext).toBe(false);
-		},
-	);
+		harness.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("again")]);
+		await session.prompt("retry");
+		await session.prompt("later");
+		expect(conversationMessages(session).filter((message) => message.role === "custom")).toEqual(
+			recovered ? [notice] : [],
+		);
+		expect(getUserTexts(harness)).toEqual(["retry", "later"]);
+		expect(session.hasRecoveredNextTurnContext).toBe(false);
+	});
 
 	it("#208 replays only undelivered recovered prefixes after terminal dispatch failure", async () => {
 		const harness = await createHarness();
