@@ -230,7 +230,6 @@ import {
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 	restrictDaemonSocketPath,
-	withCheckedDaemonSocketDir,
 } from "./daemon-socket.js";
 import { assertDaemonSupervisorOwnerCurrent, isDaemonShutdownAdmissionActive } from "./daemon-supervisor-ownership.js";
 import {
@@ -1104,9 +1103,7 @@ export class AgentDaemon {
 						this.log(`launched replacement supervisor on ${supervisorSocketPath}`);
 						return;
 					}
-					if (child.exitCode === null && child.signalCode === null) {
-						withCheckedDaemonSocketDir(supervisorSocketPath, () => child.kill("SIGKILL"));
-					}
+					if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 					await waitForPromptAdmission(childExited, AbortSignal.timeout(Math.max(1, deadline - Date.now())));
 					this.log(`stopped losing replacement supervisor ${child.pid} on ${supervisorSocketPath}`);
 					return;

@@ -2100,7 +2100,10 @@ export async function handlePackageCommand(args: string[]): Promise<boolean> {
 					const daemonSocketPath = resolveUpdateDaemonSocketPath(options.daemonSocketPath);
 					const daemonProbe = await probeRunningDaemonSessions(daemonSocketPath).catch(
 						(error): RunningDaemonProbe => {
-							if (error instanceof DaemonSocketDirectoryError) return { reachable: true };
+							if (error instanceof DaemonSocketDirectoryError) {
+								console.error(chalk.yellow(error.message));
+								return { reachable: true };
+							}
 							throw error;
 						},
 					);

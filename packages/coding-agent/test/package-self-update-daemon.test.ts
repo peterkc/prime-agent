@@ -796,7 +796,7 @@ describe("self-update daemon restart", () => {
 	});
 
 	// test-policy: allow conditional-or-disabled-test -- Unix directory modes do not apply to Windows named pipes.
-	it.skipIf(process.platform === "win32").each(["force", "decline", "accept"] as const)(
+	it.skipIf(process.platform === "win32").each(["force", "decline", "accept", "non-tty"] as const)(
 		"#175 update with unsafe shared directory: %s",
 		async (choice) => {
 			vi.stubEnv("TMPDIR", join(tempDir, "é".repeat(60)));
@@ -805,7 +805,7 @@ describe("self-update daemon restart", () => {
 			const error = vi.spyOn(console, "error").mockImplementation(() => {});
 			const log = vi.spyOn(console, "log").mockImplementation(() => {});
 			const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-			Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+			Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: choice !== "non-tty" });
 			const originalProbe = vi.mocked(probeRunningDaemonSessions).getMockImplementation()!;
 			const originalCoordinator = vi.mocked(launchDaemonUpdateRestartCoordinator).getMockImplementation()!;
 			const probe = vi.mocked(probeRunningDaemonSessions).mockImplementationOnce(async () => {
@@ -834,10 +834,17 @@ describe("self-update daemon restart", () => {
 						...(choice === "force" ? ["--force"] : []),
 					]),
 				).resolves.toBe(true);
-				expect(question).toHaveBeenCalledTimes(choice === "force" ? 0 : 1);
-				expect(mockState.calls.some((call) => call.startsWith("spawn:npm "))).toBe(choice !== "decline");
-				expect(process.exitCode).toBe(choice === "decline" ? 1 : undefined);
-				if (choice !== "decline")
+				expect(error.mock.calls[0]?.[0]).toEqual(expect.stringContaining("0700 permissions"));
+				expect(error.mock.calls[0]?.[0]).not.toContain("updated, but");
+				expect(error.mock.calls[0]?.[0]).toContain(dir);
+				const cancelled = choice === "decline" || choice === "non-tty";
+				expect(question).toHaveBeenCalledTimes(choice === "force" || choice === "non-tty" ? 0 : 1);
+				if (choice === "decline" || choice === "accept") {
+					expect(error.mock.invocationCallOrder[0]).toBeLessThan(question.mock.invocationCallOrder[0]!);
+				}
+				expect(mockState.calls.some((call) => call.startsWith("spawn:npm "))).toBe(!cancelled);
+				expect(process.exitCode).toBe(cancelled ? 1 : undefined);
+				if (!cancelled)
 					expect(error).toHaveBeenCalledWith(
 						expect.stringContaining("updated, but could not coordinate the daemon restart"),
 					);

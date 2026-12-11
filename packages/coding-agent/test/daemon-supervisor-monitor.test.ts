@@ -1,6 +1,15 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +36,7 @@ import {
 	success,
 } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
-import { DaemonSocketPathLease } from "../src/modes/daemon/daemon-socket.js";
+import { DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import {
 	DaemonSupervisor,
 	handshakeBudgetMs,
@@ -1126,6 +1135,82 @@ describe("daemon worker supervisor monitoring", () => {
 			aliveSpy.mockRestore();
 		}
 	});
+
+	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32").each(["TERM", "KILL"] as const)(
+		"#175 completes supervisor shutdown when the tracked worker directory changes before %s",
+		async (phase) => {
+			vi.useFakeTimers();
+			const root = mkdtempSync(join(tmpdir(), "pa175-shutdown-"));
+			supervisorRegistryDirs.add(root);
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			const dir = defaultDaemonSocketDir();
+			supervisorRegistryDirs.add(dir);
+			mkdirSync(dir, { mode: 0o700 });
+			const worker = createExistingLaunchWorker(root, root);
+			worker.descriptor.socketPath = join(dir, "worker.sock");
+			worker.descriptor.pid = process.pid;
+			worker.descriptor.processStartId = getProcessStartId(process.pid);
+			expect(worker.descriptor.processStartId).toBeDefined();
+			const workers = new Map([[worker.descriptor.workerId, worker]]);
+			let alive = true;
+			const catalogStop = vi.fn(async () => undefined);
+			const exits = vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+			const exists = vi.spyOn(childProcessModule, "processIdExists").mockImplementation(() => alive);
+			const living = vi.spyOn(childProcessModule, "isProcessAlive").mockImplementation(() => alive);
+			const signal = vi.spyOn(childProcessModule, "signalProcessGroupOrProcess").mockImplementation((_pid, kind) => {
+				if (kind === "SIGTERM" && phase === "KILL") chmodSync(dir, 0o755);
+				else alive = false;
+			});
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				shuttingDown: false,
+				signalCleanupHandlers: [],
+				workers,
+				clients: new Set(),
+				persistWorker: vi.fn(),
+				reclaimStoppedWorkerCronLock: vi.fn(),
+				finalizeArchivedWorkerStop: vi.fn(async () => undefined),
+				sessionInputPauses: new Map(),
+				deleteWorkerDescriptor: vi.fn(),
+				flipWorkerRosterEntriesInactive: vi.fn(),
+				hasPersistedWorkerDescriptors: vi.fn(() => false),
+				supervisorConfigPath: join(root, "config"),
+				catalog: { stop: catalogStop },
+				cleanupSocket: vi.fn(),
+				snapshotCacheRoot: join(root, "cache"),
+				log: vi.fn(),
+			}) as {
+				shutdown(exitCode: number, stopWorkers: boolean, relaunch: boolean, forceWorkers: boolean): Promise<never>;
+			};
+			try {
+				if (phase === "TERM") chmodSync(dir, 0o755);
+				const shutdown = supervisor.shutdown(0, true, false, true).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				await vi.advanceTimersByTimeAsync(2000);
+				await expect(shutdown).resolves.toEqual(new Error("exit 0"));
+				expect(signal.mock.calls).toEqual(
+					phase === "TERM"
+						? [[process.pid, "SIGTERM"]]
+						: [
+								[process.pid, "SIGTERM"],
+								[process.pid, "SIGKILL"],
+							],
+				);
+				expect(workers.size).toBe(0);
+				expect(catalogStop).toHaveBeenCalledOnce();
+			} finally {
+				exits.mockRestore();
+				exists.mockRestore();
+				living.mockRestore();
+				signal.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		},
+	);
 
 	it("fences the startup socket and leaves resource cleanup to the startup failure path after lease compromise", () => {
 		const cleanupSupervisorResources = vi.fn(async () => {});
@@ -2697,7 +2782,7 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
-	it("escalates a stuck stop to SIGKILL before finalizing", async () => {
+	async function assertStuckStopFinalizes(dir?: string): Promise<void> {
 		vi.useFakeTimers();
 		const processStartId = getProcessStartId(process.pid);
 		if (processStartId === undefined) {
@@ -2708,6 +2793,7 @@ describe("daemon worker supervisor monitoring", () => {
 				workerId: "worker-stuck-stop",
 				pid: process.pid,
 				processStartId,
+				socketPath: dir === undefined ? undefined : join(dir, "worker.sock"),
 				rootActiveSessionId: "active-1",
 				stopRequestedAt: new Date().toISOString(),
 				archiveOnStop: true,
@@ -2728,7 +2814,6 @@ describe("daemon worker supervisor monitoring", () => {
 		}) as {
 			scheduleWorkerStopFinalization(target: object): void;
 		};
-		const childProcessModule = await import("../src/utils/child-process.js");
 		const aliveSpy = vi.spyOn(childProcessModule, "isProcessAlive").mockImplementation(() => alive);
 		const killSpy = vi.spyOn(childProcessModule, "signalProcessGroupOrProcess").mockImplementation((_pid, signal) => {
 			if (signal === "SIGKILL") {
@@ -2737,10 +2822,14 @@ describe("daemon worker supervisor monitoring", () => {
 		});
 		try {
 			supervisor.scheduleWorkerStopFinalization(worker);
-			const finalization = worker.stopFinalization;
-
+			const finalization = worker.stopFinalization!.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await vi.advanceTimersByTimeAsync(1000);
+			if (dir !== undefined) chmodSync(dir, 0o755);
 			await vi.advanceTimersByTimeAsync(10_000);
-			await finalization;
+			await expect(finalization).resolves.toBeUndefined();
 
 			expect(killSpy).toHaveBeenCalledWith(worker.descriptor.pid, "SIGKILL");
 			expect(stopWorker).toHaveBeenCalledWith(worker, true, true, true);
@@ -2748,7 +2837,27 @@ describe("daemon worker supervisor monitoring", () => {
 			aliveSpy.mockRestore();
 			killSpy.mockRestore();
 		}
-	});
+	}
+
+	it("escalates a stuck stop to SIGKILL before finalizing", () => assertStuckStopFinalizes());
+
+	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32")(
+		"#175 escalates a stuck stop to SIGKILL before finalizing after the directory changes",
+		async () => {
+			const root = mkdtempSync(join(tmpdir(), "pa175-finalize-"));
+			supervisorRegistryDirs.add(root);
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			const dir = defaultDaemonSocketDir();
+			supervisorRegistryDirs.add(dir);
+			try {
+				mkdirSync(dir, { mode: 0o700 });
+				await assertStuckStopFinalizes(dir);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
 
 	it("never follows a relaunched worker pid after a retry rescinds the stop", async () => {
 		vi.useFakeTimers();

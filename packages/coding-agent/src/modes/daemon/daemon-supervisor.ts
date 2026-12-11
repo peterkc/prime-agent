@@ -186,7 +186,6 @@ import {
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 	restrictDaemonSocketPath,
-	withCheckedDaemonSocketDir,
 } from "./daemon-socket.js";
 import {
 	acquireDaemonSupervisorOwnership,
@@ -5025,9 +5024,7 @@ export class DaemonSupervisor {
 		// The one deliberate kill of a live worker: it authenticated as ours and predates the roster
 		// protocol, so this identity-verified upgrade replaces it. No await between recheck and signal.
 		if (identity() === "current") {
-			withCheckedDaemonSocketDir(worker.descriptor.socketPath, () =>
-				signalProcessGroupOrProcess(worker.descriptor.pid, "SIGKILL"),
-			);
+			signalProcessGroupOrProcess(worker.descriptor.pid, "SIGKILL");
 			// SIGKILL is uninterceptable; this wait only covers kernel teardown of the old process and socket.
 			const killDeadline = Date.now() + 1000;
 			while (identity() === "current" && Date.now() < killDeadline) {
@@ -5622,8 +5619,7 @@ export class DaemonSupervisor {
 					if (!shouldReapOrphanProcess(orphan)) {
 						continue;
 					}
-					if (!withCheckedDaemonSocketDir(worker.descriptor.socketPath, () => killOrphanProcess(orphan.pid)))
-						reapFailed = true;
+					if (!killOrphanProcess(orphan.pid)) reapFailed = true;
 				}
 				if (!reapFailed || !retryIsSafe) clearOrphanProcessJournal(orphanProcessJournalPath);
 			} catch (error) {
@@ -8371,11 +8367,9 @@ export class DaemonSupervisor {
 			worker.client.close();
 			worker.client = undefined;
 		} else if (directChild) {
-			withCheckedDaemonSocketDir(worker.descriptor.socketPath, () => directChild.child.kill("SIGTERM"));
+			directChild.child.kill("SIGTERM");
 		} else if (this.processIdentity(entryPid, entryStartId) === "current") {
-			withCheckedDaemonSocketDir(worker.descriptor.socketPath, () =>
-				signalProcessGroupOrProcess(entryPid, "SIGTERM"),
-			);
+			signalProcessGroupOrProcess(entryPid, "SIGTERM");
 		}
 		// Identity-aware in both directions: a replaced pid counts as gone (never
 		// signal a recycled pid) while an unknown identity counts as alive (never
@@ -8404,14 +8398,10 @@ export class DaemonSupervisor {
 		let sigkillSent = false;
 		if (force && isWorkerProcessAlive()) {
 			if (directChild) {
-				sigkillSent = withCheckedDaemonSocketDir(worker.descriptor.socketPath, () =>
-					directChild.child.kill("SIGKILL"),
-				);
+				sigkillSent = directChild.child.kill("SIGKILL");
 			} else if (this.processIdentity(entryPid, entryStartId) === "current") {
 				// Recheck without the cache: the pid may have been recycled.
-				withCheckedDaemonSocketDir(worker.descriptor.socketPath, () =>
-					signalProcessGroupOrProcess(entryPid, "SIGKILL"),
-				);
+				signalProcessGroupOrProcess(entryPid, "SIGKILL");
 				sigkillSent = true;
 			}
 			const forceDeadline = Date.now() + 1000;
@@ -8528,9 +8518,7 @@ export class DaemonSupervisor {
 				// armed so a wedged worker is still killed on a later pass.
 				const observedNow = processStartId === undefined ? undefined : getProcessStartId(pid);
 				if (processStartId === undefined || observedNow === processStartId) {
-					withCheckedDaemonSocketDir(worker.descriptor.socketPath, () =>
-						signalProcessGroupOrProcess(pid, "SIGKILL"),
-					);
+					signalProcessGroupOrProcess(pid, "SIGKILL");
 					killed = true;
 				}
 			}
