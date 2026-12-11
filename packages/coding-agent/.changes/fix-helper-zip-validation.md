@@ -1,0 +1,1 @@
+- Fixed Windows helper ZIP extraction to reject unsafe archives before installing tools ([#179](https://github.com/peterkc/prime-agent/issues/179)).
