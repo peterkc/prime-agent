@@ -488,7 +488,8 @@ New fork-only files are not changes to pi-owned files.
 
 ## Cotal message transport
 
-- **Files:** `package-lock.json` (2322 added + 9 deleted = 2331 from `next` at `71298115`).
+- **Files:** `package-lock.json` (2464 added + 9 deleted = 2473 from `next` at `71298115`).
 - **Reason:** Pin the Cotal client and the test-only Cotal CLI with bundled broker.
+- **0.202.8 upgrade:** 275 added + 133 deleted = 408 lock lines in this upgrade alone. The plan’s D22 exception covered only the 12 named Cotal packages for one lock refresh. Both the lock refresh and the subsequent install ran with lifecycle scripts disabled.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
