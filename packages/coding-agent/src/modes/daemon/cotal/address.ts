@@ -36,6 +36,32 @@ export function resolveMeshAddress(
 	};
 }
 
+export async function scanMeshDirectory(
+	meshRoot: string,
+	onInvalidEntry?: (file: string) => void,
+): Promise<MeshDirectoryEntry[]> {
+	const directory = join(meshRoot, "directory");
+	const entries: MeshDirectoryEntry[] = [];
+	let files: string[];
+	try {
+		files = (await readdir(directory, { withFileTypes: true }))
+			.filter((file) => file.isFile() && file.name.endsWith(".json"))
+			.map((file) => file.name);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return [];
+	}
+	for (const file of files.sort()) {
+		try {
+			const entry = await readDirectoryAsync(meshRoot, file.slice(0, -5));
+			if (entry) entries.push(entry);
+		} catch {
+			onInvalidEntry?.(file);
+		}
+	}
+	return entries;
+}
+
 export async function resolveDirectoryAddress(
 	meshRoot: string,
 	localSpace: string,
@@ -51,24 +77,7 @@ export async function resolveDirectoryAddress(
 			// The scan below checks the actual filename, including on a case-insensitive filesystem.
 		}
 	}
-	const directory = join(meshRoot, "directory");
-	const entries: MeshDirectoryEntry[] = [];
-	let files: string[];
-	try {
-		files = await readdir(directory);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		files = [];
-	}
-	for (const file of files.sort()) {
-		if (!file.endsWith(".json")) continue;
-		try {
-			const entry = await readDirectoryAsync(meshRoot, file.slice(0, -5));
-			if (entry) entries.push(entry);
-		} catch {
-			onInvalidEntry(file);
-		}
-	}
+	const entries = await scanMeshDirectory(meshRoot, onInvalidEntry);
 	const local = resolveMeshAddress({ space: localSpace, target: selector }, localSpace, entries);
 	if (local.ok || local.reason !== "unknown") return local;
 	const separator = selector.indexOf("/");

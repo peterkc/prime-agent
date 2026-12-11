@@ -12479,6 +12479,7 @@ export class AgentSession {
 			Object.assign(
 				handlers,
 				createAgentMessageHostHandlers({
+					listMeshPeers: messageController.listMeshPeers?.bind(messageController),
 					checkCanWait: (message, signal) => checkAgentMessageCanWait(this._modelRegistry, message, signal),
 					family: async () => {
 						if (!messageController.family)

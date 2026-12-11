@@ -14,6 +14,12 @@ ReceiverRole = Literal["parent", "sibling", "child"]
 _MESSAGE_DISPLAY_MIME = "application/vnd.prime-agent.agent-message+json"
 
 
+async def list_mesh_peers() -> list[dict[str, str]]:
+    """List enrolled Cotal peer addresses, excluding this session."""
+    result = await host_request("agent_message.list_mesh_peers", {})
+    return result["peers"]
+
+
 async def send(
     message: str,
     broadcast_message: str | None = None,

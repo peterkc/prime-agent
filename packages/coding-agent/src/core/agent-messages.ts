@@ -214,8 +214,15 @@ export interface AgentSessionMessageSendInput extends AgentMessageSchedulingOpti
 	targetKind?: "name";
 }
 
+export interface AgentMessageMeshPeer {
+	readonly sessionId: string;
+	readonly sessionName: string;
+	readonly homeSocket: string;
+}
+
 export interface AgentSessionMessageController {
 	listAgents(): AgentSessionMessageListResult | Promise<AgentSessionMessageListResult>;
+	listMeshPeers?(): Promise<AgentMessageMeshPeer[]>;
 	family?(): AgentFamilyMember[] | Promise<AgentFamilyMember[]>;
 	awaitPendingChildPublication?(selector: string): Promise<string | undefined>;
 	assertSessionNameAvailable?(input: AgentSessionNameAvailabilityInput): void | Promise<void>;
@@ -679,7 +686,10 @@ export async function checkAgentMessageCanWait(
 }
 
 export function createAgentMessageHostHandlers(
-	controller: Pick<AgentSessionMessageController, "sendAgentMessage" | "awaitPendingChildPublication"> & {
+	controller: Pick<
+		AgentSessionMessageController,
+		"sendAgentMessage" | "awaitPendingChildPublication" | "listMeshPeers"
+	> & {
 		family(): Promise<AgentFamilyMember[]>;
 		/** Without a check, applicable marks are dropped. */
 		checkCanWait?(message: string, signal?: AbortSignal): Promise<boolean>;
@@ -691,6 +701,10 @@ export function createAgentMessageHostHandlers(
 				"agent_message.list_agents was removed; the family roster now lives in agent_observe.list_agents(). " +
 					"Restart the Python kernel to load the current skills, then call await agent_observe.list_agents().",
 			);
+		},
+		"agent_message.list_mesh_peers": async () => {
+			if (!controller.listMeshPeers) throw new Error("Mesh peer discovery is not available in this session");
+			return { peers: await controller.listMeshPeers() };
 		},
 		"agent_message.send": async (payload, cell) => {
 			if (typeof payload.message !== "string") {
