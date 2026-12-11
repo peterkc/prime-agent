@@ -54,6 +54,11 @@ if child is not None:
   before storage. The whole selector is tried as a local ID or name first,
   including names containing `/`. If no local match exists,
   `"space/name-or-session-id"` qualifies the space; only the local space works.
+- `await agent_message.list_mesh_peers()` — returns enrolled Cotal peer addresses
+  as a list of `{sessionId, sessionName, homeSocket}` records, excluding this
+  session. `homeSocket` is copied from the directory row; for example, the agy
+  bridge writes `"external:agy"`. Requires `agentMessageTransport: "cotal"`.
+  A listing does not prove liveness or delivery.
 - On Cotal, every successful send returns `deliveryStatus: "stored"`, `sequence`
   and `cotalId`. This proves broker storage, not delivery to the target. It carries
   neither `deliveredAt` nor `queuedAt`. A storage-outcome-unknown error must not be

@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,12 +9,15 @@ import {
 	createAgentMessageHostHandlers,
 } from "../src/core/agent-messages.js";
 import { ensureKernelPython } from "../src/core/kernel/bootstrap.js";
-import type { KernelSentAgentMessage } from "../src/core/kernel/index.js";
+import type { HostRequestHandlers, KernelSentAgentMessage } from "../src/core/kernel/index.js";
 import type { PythonSkillRuntimeInfo } from "../src/core/skills.js";
+import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
+import { createHarness } from "./suite/harness.js";
+import { createTestResourceLoader } from "./utilities.js";
 
 /** Runtime info for a bundled Python skill, e.g. ("agent-message", "agent_message"). */
 function bundledSkill(name: string, importName: string): PythonSkillRuntimeInfo {
@@ -112,6 +115,71 @@ describe("agent-message skill over the kernel host bridge", () => {
 		expect(result.status).toBe(expected.length ? "ok" : "error");
 		if (!expected.length) expect(JSON.stringify(result)).toContain("No child matches");
 		expect(targets).toEqual(expected);
+	});
+
+	it("pi-jf2ao lists Prime and external agy addresses through the Python skill", async () => {
+		const directory = join(tempDir, "mesh", "directory");
+		mkdirSync(directory, { recursive: true });
+		const peers = [
+			{ sessionId: "agy-id", sessionName: "Agy", homeSocket: "external:agy" },
+			{ sessionId: "prime-id", sessionName: "Prime", homeSocket: join(tempDir, "other.sock") },
+		];
+		for (const { sessionId, sessionName, homeSocket } of peers)
+			writeFileSync(
+				join(directory, `${sessionId}.json`),
+				JSON.stringify({
+					sessionId,
+					name: sessionName,
+					homeSocket,
+					principal: "test.actor",
+					extra: "not an address field",
+				}),
+			);
+		const daemon = new AgentDaemon(join(tempDir, "worker.sock"), {
+			defaultSessionConfig: { agentDir: tempDir, cwd: tempDir },
+			createRuntime: vi.fn(),
+		});
+		const worker = daemon as unknown as {
+			agentMessageTransport: "cotal";
+			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+		};
+		worker.agentMessageTransport = "cotal";
+		const getState = () =>
+			({
+				runtime: { session: { sessionId: "self" }, services: { agentDir: tempDir } },
+			}) as ActiveSessionState;
+		const skill = bundledAgentMessageSkill();
+		const filePath = join(skill.packagePath, "SKILL.md");
+		const harness = await createHarness({
+			agentMessageController: worker.createAgentMessageController(getState),
+			resourceLoader: createTestResourceLoader({
+				skills: [
+					{
+						name: skill.name,
+						description: "Agent messaging",
+						filePath,
+						baseDir: skill.packagePath,
+						sourceInfo: createSyntheticSourceInfo(filePath, { source: "test" }),
+						disableModelInvocation: false,
+						kind: "python",
+						python: { ...skill },
+					},
+				],
+			}),
+		});
+		try {
+			const session = harness.session as unknown as { _createKernelHostHandlers(): HostRequestHandlers };
+			provisioner = new IpythonKernelProvisioner(tempDir, {
+				pythonSkills: [skill],
+				hostHandlers: session._createKernelHostHandlers(),
+			});
+			const manager = await provisioner.ensure();
+			const result = await manager.execute("import json\nprint(json.dumps(await agent_message.list_mesh_peers()))");
+			expect(result.status, JSON.stringify(result)).toBe("ok");
+			expect(JSON.parse(result.stdout.trim())).toEqual(peers);
+		} finally {
+			harness.cleanup();
+		}
 	});
 
 	it("sends without exposing a spoofable sender and rejects the removed roster call", async () => {

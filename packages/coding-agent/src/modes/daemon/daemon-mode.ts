@@ -166,6 +166,7 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
+import { scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
@@ -3559,6 +3560,16 @@ export class AgentDaemon {
 		};
 		return {
 			listAgents: () => this.createAgentMessageListResult(requireCurrentState()),
+			listMeshPeers: async () => {
+				if (this.agentMessageTransport !== "cotal")
+					throw new Error('Mesh peer discovery requires agentMessageTransport "cotal"');
+				const { session, services } = requireCurrentState().runtime;
+				const currentId = session.sessionId;
+				const entries = await scanMeshDirectory(join(services.agentDir, "mesh"));
+				return entries
+					.filter(({ sessionId }) => sessionId !== currentId)
+					.map(({ sessionId, name, homeSocket }) => ({ sessionId, sessionName: name, homeSocket }));
+			},
 			family: () => this.createAgentFamily(requireCurrentState()),
 			assertSessionNameAvailable: (input) => this.assertFamilySessionNameAvailable(input),
 			setSessionName: (name) => this.setStateSessionNameViaSupervisor(requireCurrentState(), name),

@@ -447,6 +447,13 @@ describe("agent session bus", () => {
 		});
 	});
 
+	it("pi-jf2ao rejects mesh discovery when the controller does not support it", async () => {
+		const handlers = createAgentMessageHostHandlers({ family: async () => [], sendAgentMessage: vi.fn() });
+		await expect(handlers["agent_message.list_mesh_peers"]!({})).rejects.toThrow(
+			"Mesh peer discovery is not available in this session",
+		);
+	});
+
 	it("rejects non-all string targets and the removed roster call at the host boundary", async () => {
 		const sendAgentMessage = vi.fn();
 		const handlers = createAgentMessageHostHandlers({ family: async () => [], sendAgentMessage });

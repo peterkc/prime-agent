@@ -1,0 +1,1 @@
+- Added `agent_message.list_mesh_peers()` to discover enrolled Cotal peer addresses.

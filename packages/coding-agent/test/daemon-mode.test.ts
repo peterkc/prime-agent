@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import fsPromises from "node:fs/promises";
@@ -28,13 +29,14 @@ import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
+	type AgentFamilyCatalogEntry,
 	type AgentSessionMessage,
 	type AgentSessionMessageAgentSummary,
 	type AgentSessionMessageController,
 	type AgentSessionMessageReceipt,
 	createAgentMessageHostHandlers,
 } from "../src/core/agent-messages.js";
-import type { AgentObserveController } from "../src/core/agent-observe.js";
+import { type AgentObserveController, createAgentObserveHostHandlers } from "../src/core/agent-observe.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import {
 	AgentSessionRuntime,
@@ -64,6 +66,7 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import { parseCommittedQuestionnaire } from "../src/core/tools/questionnaire-open-state.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
+import { resolveDirectoryAddress } from "../src/modes/daemon/cotal/address.js";
 import { MeshEndpoints } from "../src/modes/daemon/cotal/mesh-endpoints.js";
 import { DaemonCapabilityUnavailableError } from "../src/modes/daemon/daemon-client.js";
 import { bindActiveSessionState } from "../src/modes/daemon/daemon-extension-binding.js";
@@ -3789,6 +3792,174 @@ describe("pi-hpdal worker restart readiness", () => {
 			]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("mesh peer discovery", () => {
+	function fixture(transport: "cotal" | "native" = "cotal") {
+		const root = mkdtempSync(join(tmpdir(), "pa-mesh-list-"));
+		const directory = join(root, "mesh", "directory");
+		const daemon = new AgentDaemon(join(root, "worker.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root, sessionDir: join(root, "sessions") },
+			createRuntime: vi.fn(),
+		});
+		const worker = daemon as unknown as {
+			agentMessageTransport: typeof transport;
+			sessions: Map<string, ActiveSessionState>;
+			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+			createAgentObserveController(getState: () => ActiveSessionState): AgentObserveController;
+			createAgentFamilyCatalog(state: ActiveSessionState): Promise<AgentFamilyCatalogEntry[]>;
+		};
+		worker.agentMessageTransport = transport;
+		const { state } = makeAgentFamilyState("self", "Self");
+		Object.assign(state.runtime, { services: makeRuntimeServices(root, root) });
+		worker.sessions.set(state.activeSessionId, state);
+		const controller = worker.createAgentMessageController(() => state);
+		const handlers = createAgentMessageHostHandlers({ ...controller, family: async () => controller.family!() });
+		function writePeer(sessionId: string, name: string, homeSocket = "external:agy") {
+			mkdirSync(directory, { recursive: true });
+			writeFileSync(
+				join(directory, `${sessionId}.json`),
+				JSON.stringify({ sessionId, name, homeSocket, principal: "test.actor" }),
+			);
+		}
+		return {
+			root,
+			directory,
+			writePeer,
+			list: () => handlers["agent_message.list_mesh_peers"]!({}),
+			observe: () =>
+				createAgentObserveHostHandlers(worker.createAgentObserveController(() => state))["agent_observe.list"](),
+			catalog: () => worker.createAgentFamilyCatalog(state),
+			cleanup: () => rmSync(root, { recursive: true, force: true }),
+		};
+	}
+
+	it("pi-jf2ao excludes the current persisted session, not the active ID", async () => {
+		const h = fixture();
+		try {
+			h.writePeer("session-self", "Self");
+			h.writePeer("self", "Another peer");
+			await expect(h.list()).resolves.toEqual({
+				peers: [{ sessionId: "self", sessionName: "Another peer", homeSocket: "external:agy" }],
+			});
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("pi-jf2ao lists and resolves linked rows but skips malformed and mismatched rows", async () => {
+		const h = fixture();
+		try {
+			h.writePeer("valid", "Valid");
+			writeFileSync(join(h.directory, "valid.back"), "not a peer row");
+			writeFileSync(join(h.directory, "broken.json"), "invalid JSON");
+			writeFileSync(
+				join(h.directory, "mismatch.json"),
+				JSON.stringify({
+					sessionId: "different",
+					name: "Mismatch",
+					homeSocket: "external:agy",
+					principal: "test.actor",
+				}),
+			);
+			const outside = join(h.root, "outside.json");
+			writeFileSync(
+				outside,
+				JSON.stringify({
+					sessionId: "linked",
+					name: "Linked",
+					homeSocket: "external:agy",
+					principal: "test.actor",
+				}),
+			);
+			symlinkSync(outside, join(h.directory, "linked.json"));
+			mkdirSync(join(h.directory, "unreadable.json"));
+			await expect(h.list()).resolves.toEqual({
+				peers: [
+					{ sessionId: "linked", sessionName: "Linked", homeSocket: "external:agy" },
+					{ sessionId: "valid", sessionName: "Valid", homeSocket: "external:agy" },
+				],
+			});
+			const invalid: string[] = [];
+			await expect(
+				resolveDirectoryAddress(join(h.root, "mesh"), "prime", "LINKED", (file) => invalid.push(file)),
+			).resolves.toMatchObject({
+				ok: true,
+				entry: { sessionId: "linked", name: "Linked", homeSocket: "external:agy" },
+			});
+			expect(invalid).toEqual(["broken.json", "mismatch.json", "unreadable.json"]);
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it.each([
+		["cotal", false, undefined],
+		["cotal", true, "ENOTDIR"],
+		["native", true, 'requires agentMessageTransport "cotal"'],
+	] as const)("pi-jf2ao handles %s (non-directory: %s)", async (transport, blocked, failure) => {
+		const h = fixture(transport);
+		try {
+			if (blocked) {
+				mkdirSync(join(h.root, "mesh"));
+				writeFileSync(h.directory, "not a directory");
+			}
+			if (failure) await expect(h.list()).rejects.toThrow(failure);
+			else await expect(h.list()).resolves.toEqual({ peers: [] });
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("pi-jf2ao lists the same directory records that send-by-name resolves", async () => {
+		const h = fixture();
+		try {
+			h.writePeer("b", "Same");
+			h.writePeer("a", "same", "worker.sock");
+			const resolve = (name: string) => resolveDirectoryAddress(join(h.root, "mesh"), "prime", name, () => {});
+			await expect(h.list()).resolves.toEqual({
+				peers: [
+					{ sessionId: "a", sessionName: "same", homeSocket: "worker.sock" },
+					{ sessionId: "b", sessionName: "Same", homeSocket: "external:agy" },
+				],
+			});
+			writeFileSync(join(h.directory, "malformed.json"), "invalid JSON");
+			await expect(resolve("Malformed")).resolves.toMatchObject({ ok: false, reason: "unknown" });
+			await expect(resolve("Same")).resolves.toMatchObject({ ok: false, reason: "ambiguous" });
+			h.writePeer("b", "Renamed", "moved.sock");
+			await expect(h.list()).resolves.toEqual({
+				peers: [
+					{ sessionId: "a", sessionName: "same", homeSocket: "worker.sock" },
+					{ sessionId: "b", sessionName: "Renamed", homeSocket: "moved.sock" },
+				],
+			});
+			await expect(resolve("RENAMED")).resolves.toMatchObject({
+				ok: true,
+				entry: { sessionId: "b", name: "Renamed", homeSocket: "moved.sock" },
+			});
+			await expect(resolve("SAME")).resolves.toMatchObject({
+				ok: true,
+				entry: { sessionId: "a", name: "same", homeSocket: "worker.sock" },
+			});
+		} finally {
+			h.cleanup();
+		}
+	});
+
+	it("pi-jf2ao leaves the observe roster and family catalog unchanged", async () => {
+		const h = fixture();
+		try {
+			const observed = await h.observe();
+			const catalog = await h.catalog();
+			expect(observed).toMatchObject({ current: { sessionId: "session-self" }, agents: [] });
+			expect(catalog.map(({ id }) => id)).toEqual(["session-self"]);
+			h.writePeer("outside", "Not family");
+			await expect(h.catalog()).resolves.toStrictEqual(catalog);
+			await expect(h.observe()).resolves.toStrictEqual(observed);
+		} finally {
+			h.cleanup();
 		}
 	});
 });
