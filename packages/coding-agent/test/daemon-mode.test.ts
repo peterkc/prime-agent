@@ -3849,7 +3849,7 @@ describe("mesh peer discovery", () => {
 		}
 	});
 
-	it("pi-jf2ao skips malformed, mismatched and linked rows", async () => {
+	it("pi-jf2ao lists and resolves linked rows but skips malformed and mismatched rows", async () => {
 		const h = fixture();
 		try {
 			h.writePeer("valid", "Valid");
@@ -3875,9 +3875,21 @@ describe("mesh peer discovery", () => {
 				}),
 			);
 			symlinkSync(outside, join(h.directory, "linked.json"));
+			mkdirSync(join(h.directory, "unreadable.json"));
 			await expect(h.list()).resolves.toEqual({
-				peers: [{ sessionId: "valid", sessionName: "Valid", homeSocket: "external:agy" }],
+				peers: [
+					{ sessionId: "linked", sessionName: "Linked", homeSocket: "external:agy" },
+					{ sessionId: "valid", sessionName: "Valid", homeSocket: "external:agy" },
+				],
 			});
+			const invalid: string[] = [];
+			await expect(
+				resolveDirectoryAddress(join(h.root, "mesh"), "prime", "LINKED", (file) => invalid.push(file)),
+			).resolves.toMatchObject({
+				ok: true,
+				entry: { sessionId: "linked", name: "Linked", homeSocket: "external:agy" },
+			});
+			expect(invalid).toEqual(["broken.json", "mismatch.json", "unreadable.json"]);
 		} finally {
 			h.cleanup();
 		}

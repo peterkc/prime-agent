@@ -44,14 +44,13 @@ export async function scanMeshDirectory(
 	const entries: MeshDirectoryEntry[] = [];
 	let files: string[];
 	try {
-		files = (await readdir(directory, { withFileTypes: true }))
-			.filter((file) => file.isFile() && file.name.endsWith(".json"))
-			.map((file) => file.name);
+		files = await readdir(directory);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		return [];
 	}
 	for (const file of files.sort()) {
+		if (!file.endsWith(".json")) continue;
 		try {
 			const entry = await readDirectoryAsync(meshRoot, file.slice(0, -5));
 			if (entry) entries.push(entry);
