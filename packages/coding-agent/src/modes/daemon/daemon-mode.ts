@@ -166,7 +166,6 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
-import { scanMeshDirectory } from "./cotal/address.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
@@ -3565,6 +3564,7 @@ export class AgentDaemon {
 					throw new Error('Mesh peer discovery requires agentMessageTransport "cotal"');
 				const { session, services } = requireCurrentState().runtime;
 				const currentId = session.sessionId;
+				const { scanMeshDirectory } = await import("./cotal/address.js");
 				const entries = await scanMeshDirectory(join(services.agentDir, "mesh"));
 				return entries
 					.filter(({ sessionId }) => sessionId !== currentId)
