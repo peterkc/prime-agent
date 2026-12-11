@@ -223,13 +223,16 @@ import {
 } from "./daemon-session-list.js";
 import { DaemonSessionSummarizer } from "./daemon-session-summarizer.js";
 import {
+	assertExistingSharedDefaultDaemonSocketDir,
 	cleanupDaemonSocketPath,
 	type DaemonSocketIdentity,
 	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
 	getDaemonSocketIdentity,
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 	restrictDaemonSocketPath,
+	withCheckedDaemonSocketDir,
 } from "./daemon-socket.js";
 import { assertDaemonSupervisorOwnerCurrent, isDaemonShutdownAdmissionActive } from "./daemon-supervisor-ownership.js";
 import {
@@ -1007,6 +1010,11 @@ export class AgentDaemon {
 	}
 
 	private canConnectToSupervisor(socketPath: string): Promise<boolean> {
+		try {
+			assertExistingSharedDefaultDaemonSocketDir(socketPath);
+		} catch {
+			return Promise.resolve(false);
+		}
 		return new Promise((resolveConnect) => {
 			const socket = createConnection(socketPath);
 			let settled = false;
@@ -1035,6 +1043,7 @@ export class AgentDaemon {
 		const lockDirectory = join(dirname(supervisorSocketPath), `.supervisor-launch-${key}.lock`);
 		let ownsLock = false;
 		try {
+			ensureSharedDefaultDaemonSocketDir(supervisorSocketPath);
 			for (let attempt = 0; attempt < 3 && !ownsLock; attempt++) {
 				const result = await tryAcquireDirLock(lockDirectory, (ownerPid) =>
 					ownerPid !== undefined ? isProcessAlive(ownerPid) : false,
@@ -1115,7 +1124,13 @@ export class AgentDaemon {
 			this.log(`failed to launch replacement supervisor: ${String(error)}`);
 		} finally {
 			if (ownsLock) {
-				rmSync(lockDirectory, { recursive: true, force: true });
+				try {
+					withCheckedDaemonSocketDir(supervisorSocketPath, () =>
+						rmSync(lockDirectory, { recursive: true, force: true }),
+					);
+				} catch (error) {
+					this.log(`failed to remove replacement supervisor lock: ${String(error)}`);
+				}
 			}
 			this.supervisorLaunchInProgress = false;
 		}

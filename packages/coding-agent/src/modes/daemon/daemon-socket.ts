@@ -214,6 +214,11 @@ export function cleanupDaemonSocketPath(
 		}
 		return;
 	}
+	try {
+		assertExistingSharedDefaultDaemonSocketDir(socketPath);
+	} catch {
+		return;
+	}
 	let releaseLock: (() => void) | undefined;
 	let lockCompromised = false;
 	try {

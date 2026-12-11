@@ -451,24 +451,30 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		}
 	});
 
-	it(
-		"#175 server cleanup preserves a socket in an unsafe shared directory",
-		withTempRoot(async (_root, fallbackDir) => {
-			const socketPath = join(fallbackDir, "daemon.sock");
-			const lease = await acquireDaemonSocketPathLease(socketPath);
-			const listener = createServer();
-			try {
-				await new Promise<void>((resolve, reject) => listener.listen(socketPath, resolve).once("error", reject));
-				const identity = getDaemonSocketIdentity(socketPath);
-				chmodSync(fallbackDir, 0o755);
-				cleanupDaemonSocketPath(socketPath, identity, lease);
-				expect(existsSync(socketPath)).toBe(true);
-			} finally {
-				chmodSync(fallbackDir, 0o700);
-				await lease?.release();
-				await new Promise<void>((resolve) => listener.close(() => resolve()));
-			}
-		}),
+	it.each([true, false])(
+		"#175 server cleanup preserves a socket in an unsafe shared directory (lease: %s)",
+		async (withLease) =>
+			withTempRoot(async (_root, fallbackDir) => {
+				const socketPath = join(fallbackDir, "daemon.sock");
+				const lease = withLease ? await acquireDaemonSocketPathLease(socketPath) : undefined;
+				if (!withLease) mkdirSync(fallbackDir, { mode: 0o700 });
+				const listener = createServer();
+				try {
+					await new Promise<void>((resolve, reject) => listener.listen(socketPath, resolve).once("error", reject));
+					const identity = getDaemonSocketIdentity(socketPath);
+					chmodSync(fallbackDir, 0o755);
+					const acquire = vi.spyOn(lockfile, "lockSync").mockImplementation(() => {
+						throw new Error("unexpected lock attempt");
+					});
+					cleanupDaemonSocketPath(socketPath, identity, lease);
+					expect(acquire).not.toHaveBeenCalled();
+					expect(existsSync(socketPath)).toBe(true);
+				} finally {
+					chmodSync(fallbackDir, 0o700);
+					await lease?.release();
+					await new Promise<void>((resolve) => listener.close(() => resolve()));
+				}
+			})(),
 	);
 
 	it.each([501, 12345])("preserves the exact legacy path at the worker limit (uid %s)", (uid) => {
