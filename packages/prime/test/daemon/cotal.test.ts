@@ -44,9 +44,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
-import { deliverCotalMessage, familyMessageHostHandlers } from "../../src/daemon/messages.ts";
+import {
+	AGENT_MESSAGE_CUSTOM_TYPE,
+	deliverCotalMessage,
+	familyMessageHostHandlers,
+} from "../../src/daemon/messages.ts";
 import { type Reply, request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
-import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
+import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
@@ -1058,6 +1062,259 @@ process.disconnect();`,
 			await active;
 		}
 	});
+
+	it.each(["written", "selected"] as const)(
+		"#174 Cotal recipient capacity counts only unwritten typed inputs (%s)",
+		async (state) => {
+			const input = new DaemonInput();
+			const target = session("capacity-target");
+			const mesh = createMesh("capacity");
+			const owner = {};
+			const selected = Promise.withResolvers<SessionInput>();
+			const release = Promise.withResolvers<void>();
+			input.bind({
+				busy: () => false,
+				transcript: () => [],
+				append: vi.fn(),
+				inject: vi.fn(),
+				async run(inputs) {
+					selected.resolve(inputs[0]!);
+					await release.promise;
+					return true;
+				},
+			});
+			const acks: string[] = [];
+			const acked = Promise.withResolvers<void>();
+			const on = CotalEndpoint.prototype.on;
+			vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, handler) {
+				if (name !== "message") return on.call(this, name, handler);
+				const endpoint = this;
+				return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) =>
+					handler(
+						msg,
+						{
+							...delivery,
+							ack() {
+								expect(entriesFor(target.path, msg.id)).toHaveLength(1);
+								acks.push(msg.id);
+								delivery.ack();
+								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(endpoint, "nc");
+								void nc.flush().then(acked.resolve, acked.reject);
+							},
+						},
+						meta,
+					),
+				);
+			});
+			await mesh.register(session("capacity-source"), owner, receiveNothing);
+			let offered = Promise.withResolvers<number>();
+			let refused = Promise.withResolvers<unknown>();
+			await mesh.register(target, owner, async (delivery, cotalId) => {
+				const pending = input.admitCotal(
+					{
+						customType: AGENT_MESSAGE_CUSTOM_TYPE,
+						content: delivery.message,
+						display: true,
+						details: { ...delivery, cotalId },
+					},
+					"steer",
+				);
+				offered.resolve(input.queuedCount);
+				try {
+					await pending;
+				} catch (error) {
+					refused.resolve(error);
+					throw error;
+				}
+			});
+			async function sendOne(message: string) {
+				offered = Promise.withResolvers<number>();
+				refused = Promise.withResolvers<unknown>();
+				const receipt = await mesh.send("capacity-source", owner, "capacity-target", message, {});
+				expect(receipt.deliveryStatus).toBe("stored");
+				return { receipt, count: await offered.promise };
+			}
+			const lease = acquireSessionLease(target.path);
+			try {
+				const first = await sendOne("first");
+				const held = await selected.promise;
+				const deliver = async () => {
+					if (held.type !== "custom") throw new Error("Expected broker input");
+					new DaemonStorage(lease).append(target.path, {
+						type: "custom_message",
+						id: "held",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						...held.message,
+					});
+					input.delivered(held);
+					await acked.promise;
+				};
+				if (state === "written") await deliver();
+				for (let i = 0; i < 20; i++) input.admit({ type: "user", text: `held ${i}`, behavior: "followUp" });
+				await input.admitHeartbeat("heartbeat:fixture", () => ({
+					type: "custom",
+					message: { customType: "heartbeat", content: "tick", display: true },
+					behavior: "followUp",
+					triggerTurn: true,
+				}));
+				for (const customType of ["other", AGENT_MESSAGE_CUSTOM_TYPE])
+					input.admit({
+						type: "custom",
+						message: { customType, content: "parked", display: true, details: { id: "malformed" } },
+						behavior: "nextTurn",
+					});
+				const count = state === "written" ? 20 : 19;
+				for (let i = 0; i < count; i++) expect((await sendOne(`message-${i}`)).count).toBe(24 + i);
+				const snapshot = () => {
+					input.hold(lease);
+					return readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8");
+				};
+				const before = snapshot();
+				const full = 23 + count;
+				expect((await sendOne("overflow")).count).toBe(full);
+				await expect(refused.promise).resolves.toMatchObject({
+					message: expect.stringContaining("too many pending messages"),
+				});
+				expect(snapshot()).toBe(before);
+				expect(acks).toEqual(state === "written" ? [first.receipt.cotalId] : []);
+				if (state === "selected") {
+					await deliver();
+					expect((await sendOne("replacement")).count).toBe(full + 1);
+					expect((await sendOne("overflow again")).count).toBe(full + 1);
+					await expect(refused.promise).resolves.toMatchObject({
+						message: expect.stringContaining("too many pending messages"),
+					});
+					expect(snapshot()).toBe(before);
+					expect(acks).toEqual([first.receipt.cotalId]);
+				}
+				const { identity, lifecycleUid } = JSON.parse(
+					readFileSync(join(meshRoot, "enrollments", "capacity-target.json"), "utf8"),
+				);
+				const inbox = await brokerInbox(server, auth, identity.id, lifecycleUid);
+				expect(inbox.num_pending + inbox.num_ack_pending).toBe(state === "written" ? 21 : 22);
+			} finally {
+				input.suspend("dispose");
+				release.resolve();
+				await input.waitForIdle();
+				lease.release();
+			}
+		},
+	);
+
+	it.each(["own append", "later append"] as const)(
+		"#180 Cotal terminal handoff after %s failure (#197/#199)",
+		async (failure) => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			await configureLocalModel();
+			const modelRuntime = await ModelRuntime.create();
+			const path = join(root, "terminal.jsonl");
+			const returned = Promise.withResolvers<boolean>();
+			const bind = DaemonInput.prototype.bind;
+			vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+				bind.call(this, {
+					...port,
+					async run(inputs, valid) {
+						const result = await port.run(inputs, valid);
+						returned.resolve(result);
+						return result;
+					},
+				});
+			});
+			const target = await openHostedSession({
+				descriptor: { activeSessionId: "terminal", cwd: root, sessionPath: path, name: "terminal" },
+				modelRuntime,
+				agentDir: root,
+				create: { depth: 0 },
+			});
+			cleanups.push(() => target.close("restart"));
+			const append = DaemonStorage.prototype.append;
+			const injected = vi.fn(() => {
+				throw new Error("fixture append failed once");
+			});
+			vi.spyOn(DaemonStorage.prototype, "append").mockImplementation(function (this: DaemonStorage, file, entry) {
+				const matches =
+					failure === "own append"
+						? entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE
+						: entry.type === "message" && entry.message.role === "assistant";
+				if (file === path && matches && !injected.mock.calls.length) injected();
+				append.call(this, file, entry);
+			});
+			const mesh = createMesh("terminal");
+			const owner = {};
+			const acks: { id: string; entries: string[] }[] = [];
+			const acked = Promise.withResolvers<void>();
+			const on = CotalEndpoint.prototype.on;
+			vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, handler) {
+				if (name !== "message") return on.call(this, name, handler);
+				const thisEndpoint = this;
+				return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) =>
+					handler(
+						msg,
+						{
+							...delivery,
+							ack() {
+								acks.push({ id: msg.id, entries: entriesFor(path, msg.id) });
+								delivery.ack();
+								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(thisEndpoint, "nc");
+								void nc.flush().then(acked.resolve, acked.reject);
+							},
+						},
+						meta,
+					),
+				);
+			});
+			await mesh.register(session("terminal-source"), owner, receiveNothing);
+			const offered = Promise.withResolvers<void>();
+			const fresh = Promise.withResolvers<void>();
+			cleanups.push(() => fresh.resolve());
+			const handoffs: { id: string; outcome: unknown; entries: string[] }[] = [];
+			await mesh.register({ path, endpoint: target.current().endpoint }, owner, async (delivery, id, mode) => {
+				if (handoffs.length) await fresh.promise;
+				offered.resolve();
+				try {
+					await deliverCotalMessage(target, target.current().endpoint, delivery, id, mode);
+					handoffs.push({ id, outcome: "delivered", entries: entriesFor(path, id) });
+				} catch (error) {
+					handoffs.push({ id, outcome: error, entries: entriesFor(path, id) });
+					throw error;
+				}
+			});
+			if (failure === "own append") await setBrokerAckWait(server, auth, "terminal");
+			const receipt = await mesh.send("terminal-source", owner, "terminal", "terminal message", {});
+			await offered.promise;
+			expect(await returned.promise).toBe(true);
+			await target.inputController.waitForIdle();
+			expect(injected).toHaveBeenCalledTimes(1);
+			if (failure === "own append") {
+				expect(handoffs).toEqual([
+					{ id: receipt.cotalId, outcome: expect.objectContaining({ code: "input_not_delivered" }), entries: [] },
+				]);
+				expect(entriesFor(path, receipt.cotalId)).toEqual([]);
+				expect(acks).toEqual([]);
+				expect(
+					target.session.sessionManager
+						.getEntries()
+						.filter((entry) => entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE),
+				).toEqual([]);
+			}
+			fresh.resolve();
+			await acked.promise;
+			await target.inputController.waitForIdle();
+			const durable = entriesFor(path, receipt.cotalId);
+			expect(durable).toHaveLength(1);
+			expect(acks).toEqual([{ id: receipt.cotalId, entries: durable }]);
+			expect(handoffs.at(-1)).toEqual({ id: receipt.cotalId, outcome: "delivered", entries: durable });
+			expect(handoffs).toHaveLength(failure === "own append" ? 2 : 1);
+			const { identity, lifecycleUid } = JSON.parse(
+				readFileSync(join(meshRoot, "enrollments", "terminal.json"), "utf8"),
+			);
+			expect(await brokerInbox(server, auth, identity.id, lifecycleUid)).toMatchObject({
+				num_ack_pending: 0,
+				num_pending: 0,
+			});
+		},
+	);
 
 	it("shares one 30-second deadline between reconnect and a pending publish", async () => {
 		const mesh = createMesh("deadline");

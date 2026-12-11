@@ -11,6 +11,7 @@ import type {
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import type { SessionLease } from "./lease.ts";
+import { AGENT_MESSAGE_CUSTOM_TYPE } from "./messages.ts";
 import { DaemonError } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
@@ -92,6 +93,20 @@ function action(input: SessionInput, id: string, broker: boolean) {
 }
 type Action = ReturnType<typeof action>;
 
+function agentMessageId(message: Extract<SessionInput, { type: "custom" }>["message"]): string | undefined {
+	const details = message.details;
+	if (
+		message.customType === AGENT_MESSAGE_CUSTOM_TYPE &&
+		details &&
+		typeof details === "object" &&
+		"id" in details &&
+		typeof details.id === "string" &&
+		"message" in details &&
+		typeof details.message === "string"
+	)
+		return details.id;
+}
+
 /** Queue state lives with the root worker. Pi owns preparation, transcript append and model execution. */
 export class DaemonInput implements SessionInputController {
 	private port!: SessionInputPort;
@@ -112,11 +127,25 @@ export class DaemonInput implements SessionInputController {
 	get queuedCount(): number {
 		return this.queue.length;
 	}
+	private pendingAgentMessages(message: Extract<SessionInput, { type: "custom" }>["message"]) {
+		const ids = new Set<string>();
+		let triggers = 0;
+		for (const { input, written } of this.actions.values()) {
+			if (written || input.type !== "custom") continue;
+			const id = agentMessageId(input.message);
+			if (id === undefined) continue;
+			ids.add(id);
+			if (input.triggerTurn && input.behavior !== "nextTurn") triggers++;
+		}
+		const incoming = agentMessageId(message);
+		return Math.max(incoming !== undefined && ids.has(incoming) ? 0 : ids.size, triggers);
+	}
 	async admitAgentMessage(
 		message: Extract<SessionInput, { type: "custom" }>["message"],
 	): Promise<"queued" | "delivered"> {
-		if (this.actions.size >= 20)
-			throw new Error(`Target session has too many pending messages: ${this.actions.size} unfinished, limit is 20`);
+		const pending = this.pendingAgentMessages(message);
+		if (pending >= 20)
+			throw new Error(`Target session has too many pending messages: ${pending} unfinished, limit is 20`);
 		const queued = this.running !== undefined || this.paused || this.port.busy();
 		const ticket = this.admit({ type: "custom", message, triggerTurn: true, behavior: "steer" });
 		if (queued) return "queued";
@@ -133,7 +162,7 @@ export class DaemonInput implements SessionInputController {
 	}
 	/** Broker custody ends only when pi reports its durable host append. */
 	async admitCotal(message: Extract<SessionInput, { type: "custom" }>["message"], behavior: "steer" | "followUp") {
-		if (this.actions.size >= 20) throw new Error("Target session has too many pending messages");
+		if (this.pendingAgentMessages(message) >= 20) throw new Error("Target session has too many pending messages");
 		const ticket = this.admitLocal({ type: "custom", message, triggerTurn: true, behavior }, randomUUID(), true);
 		await ticket.delivered;
 	}
@@ -367,6 +396,12 @@ export class DaemonInput implements SessionInputController {
 				}
 				for (const a of [...batch, ...this.injected]) {
 					if (this.suspended === "restart" && !a.written) continue;
+					if (a === batch[0] && a.broker && !a.written) {
+						this.notDelivered(a.input, {
+							error: new DaemonError("input_not_delivered", "Run ended before message delivery"),
+						});
+						continue;
+					}
 					a.completed.resolve();
 					this.actions.delete(a.input);
 				}
