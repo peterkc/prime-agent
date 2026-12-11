@@ -33,7 +33,7 @@ import {
 	normalizeAgentSessionMessage,
 	parseAgentMessageScheduling,
 } from "./messages.ts";
-import { DaemonError } from "./protocol.ts";
+import { DaemonError, type Descriptor } from "./protocol.ts";
 import { writeAtomic } from "./storage.ts";
 
 const CLAIMED = "claimed by another daemon";
@@ -248,11 +248,12 @@ const transcriptInfo = new Map<
 	{ size: number; modified: number; changed: number; inode: number; data: SessionInfo }
 >();
 
-function sessionInfo(file: string, sessionId: string): SessionInfo {
+function sessionInfo(file: string, sessionId?: string): SessionInfo {
 	const stat = statSync(file);
 	const cached = transcriptInfo.get(file);
 	if (
-		cached?.data.sessionId === sessionId &&
+		cached &&
+		(sessionId === undefined || cached.data.sessionId === sessionId) &&
 		cached.size === stat.size &&
 		cached.modified === stat.mtimeMs &&
 		cached.changed === stat.ctimeMs &&
@@ -261,7 +262,11 @@ function sessionInfo(file: string, sessionId: string): SessionInfo {
 		return cached.data;
 	const lines = readFileSync(file, "utf8").trimEnd().split("\n");
 	const header = object(JSON.parse(lines[0]!));
-	if (header?.type !== "session" || header.id !== sessionId)
+	if (
+		header?.type !== "session" ||
+		typeof header.id !== "string" ||
+		(sessionId !== undefined && header.id !== sessionId)
+	)
 		throw new Error("Enrollment transcript identity mismatch");
 	const parent = typeof header.parentSession === "string" ? canonicalSessionPath(header.parentSession) : undefined;
 	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
@@ -275,7 +280,7 @@ function sessionInfo(file: string, sessionId: string): SessionInfo {
 			if (index !== lines.length - 2) throw error;
 		}
 	}
-	const data = { sessionId, depth, parent, name };
+	const data = { sessionId: header.id, depth, parent, name };
 	// A supervisor can visit a shared directory over its lifetime; bound retained metadata.
 	if (!cached && transcriptInfo.size >= 512) transcriptInfo.delete(transcriptInfo.keys().next().value!);
 	transcriptInfo.set(file, { size: stat.size, modified: stat.mtimeMs, changed: stat.ctimeMs, inode: stat.ino, data });
@@ -372,6 +377,29 @@ export class CotalMesh {
 
 	get reason() {
 		return [...this.sessions.values()].find((row) => row.failure && row.failure !== CLAIMED)?.failure;
+	}
+
+	enrolledRoot(descriptor: Descriptor): MeshSession | undefined {
+		const path = canonicalSessionPath(descriptor.sessionPath);
+		const info = sessionInfo(path);
+		const record = readEnrollment(this.chosen.meshRoot, info.sessionId);
+		if (record?.sessionFile !== path) return;
+		return {
+			path,
+			endpoint: {
+				sessionId: info.sessionId,
+				activeSessionId: descriptor.activeSessionId,
+				sessionName: info.name,
+				runtimeKind: "top-level",
+			},
+		};
+	}
+
+	async hasEndpoint(sessionId: string, owner: object): Promise<boolean> {
+		const row = this.sessions.get(sessionId);
+		if (!row || row.owner !== owner) return false;
+		await row.startup;
+		return row.endpoint !== undefined && !row.failure && !row.abort.signal.aborted;
 	}
 
 	async register(session: MeshSession, owner: object, handoff: Resident["handoff"]): Promise<void> {

@@ -9,6 +9,7 @@ import fs, {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer as createModelServer } from "node:http";
@@ -44,7 +45,7 @@ import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } fro
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { deliverCotalMessage, familyMessageHostHandlers } from "../../src/daemon/messages.ts";
-import { request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
+import { type Reply, request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
 import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -64,6 +65,10 @@ beforeEach(() => {
 	mkdirSync(meshRoot);
 	mkdirSync(bin);
 	cleanups = [() => rmSync(root, { recursive: true, force: true })];
+	vi.stubEnv(
+		`${ENV_PREFIX}_KERNEL_VENV`,
+		process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+	);
 	bodyAt = performance.now();
 });
 afterEach(async ({ task }) => {
@@ -177,9 +182,12 @@ async function startBroker(auth: SpaceAuth, port: number) {
 	);
 	const broker = spawn(binary, ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
 	const exited = once(broker, "close");
-	cleanups.push(async () => {
-		if (broker.exitCode === null && broker.signalCode === null) broker.kill("SIGTERM");
-		await exited;
+	async function stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
+		if (broker.exitCode === null && broker.signalCode === null) broker.kill(signal);
+		return exited;
+	}
+	cleanups.splice(1, 0, async () => {
+		await stop();
 	});
 	const ready = performance.now();
 	await Promise.race([
@@ -189,6 +197,7 @@ async function startBroker(auth: SpaceAuth, port: number) {
 		}),
 	]);
 	console.info("disposable broker ready", { port, ms: Math.round(performance.now() - ready) });
+	return stop;
 }
 
 it("reports native startup without a cotal executable", () => {
@@ -249,17 +258,15 @@ it("parses a stored send display emitted by the Python kernel", async () => {
 
 describe("authenticated standalone broker", () => {
 	let server: string;
+	let port: number;
 	let auth: SpaceAuth;
+	let stopBroker: Awaited<ReturnType<typeof startBroker>>;
 	beforeEach(async () => {
-		const port = await reserveLoopback();
+		port = await reserveLoopback();
 		server = `nats://127.0.0.1:${port}`;
 		auth = await createSpaceAuth("prime");
-		await startBroker(auth, port);
-		await setupSpaceStreams({
-			servers: server,
-			space: auth.space,
-			creds: await mintCreds(auth, newIdentity(), "provisioner"),
-		});
+		stopBroker = await startBroker(auth, port);
+		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();
 	});
@@ -332,16 +339,34 @@ describe("authenticated standalone broker", () => {
 		let sourceOwner: object;
 		let reached: ReturnType<typeof Promise.withResolvers<void>>;
 		let acked: ReturnType<typeof Promise.withResolvers<number>>;
-		let mode: "before" | "after" | "stop";
+		let reoffered: ReturnType<typeof Promise.withResolvers<void>>;
+		let acks: string[];
+		let model: Awaited<ReturnType<typeof configureLocalModel>>;
+		let mode: WorkerBoundary;
+		let blockAck: boolean;
 		beforeEach(async ({ task }) => {
-			mode = task.name.includes("before write") ? "before" : task.name.includes("after write") ? "after" : "stop";
+			const title = task.name;
+			mode = title.includes("before write")
+				? "before"
+				: title.includes("after write")
+					? "after"
+					: title.includes("torn JSONL")
+						? "torn"
+						: title.includes("delivery notification")
+							? "notified"
+							: title.includes("persistence reply")
+								? "ack"
+								: "stop";
+			blockAck = mode === "ack";
 			vi.stubEnv(ENV_AGENT_DIR, root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
-			await configureLocalModel();
+			model = await configureLocalModel();
 			const script = join(root, "worker.mjs");
 			writeFileSync(script, workerScript(mode));
 			reached = Promise.withResolvers<void>();
+			reoffered = Promise.withResolvers<void>();
 			acked = Promise.withResolvers<number>();
+			acks = [];
 			const on = CotalEndpoint.prototype.on;
 			vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, handler) {
 				if (name !== "message") return on.call(this, name, handler);
@@ -350,9 +375,18 @@ describe("authenticated standalone broker", () => {
 						msg,
 						{
 							...delivery,
-							ack() {
+							ack: () => {
+								if (blockAck) {
+									reached.resolve();
+									return;
+								}
 								delivery.ack();
-								acked.resolve(delivery.redelivery?.deliveryCount ?? 0);
+								acks.push(msg.id);
+								// Round-trip on the same connection as the ack before reading the durable cursor.
+								const connection: Awaited<ReturnType<typeof connect>> = Reflect.get(this, "nc");
+								void connection
+									.flush()
+									.then(() => acked.resolve(delivery.redelivery?.deliveryCount ?? 0), acked.reject);
 							},
 						},
 						meta,
@@ -363,17 +397,20 @@ describe("authenticated standalone broker", () => {
 			let first = true;
 			const running = supervise(
 				() => {
-					const child = fork(first ? script : new URL("../../dist/daemon/worker.js", import.meta.url), [], {
-						stdio: ["ignore", "ignore", "inherit", "ipc"],
-						execArgv: [],
+					const child = fork(
+						first || mode === "stop" ? script : new URL("../../dist/daemon/worker.js", import.meta.url),
+						[],
+						{
+							stdio: ["ignore", "ignore", "inherit", "ipc"],
+							execArgv: [],
+						},
+					);
+					const boundary = first ? reached : reoffered;
+					child.on("message", (message: object) => {
+						if ("testBoundary" in message) boundary.resolve();
 					});
-					if (first) {
-						first = false;
-						worker = child;
-						child.on("message", (message: object) => {
-							if ("testBoundary" in message) reached.resolve();
-						});
-					}
+					if (first) worker = child;
+					first = false;
 					return child;
 				},
 				() => ready.resolve(),
@@ -392,26 +429,94 @@ describe("authenticated standalone broker", () => {
 			bodyAt = performance.now();
 		});
 
-		it.each(["before write", "after write"])("redelivers once after SIGKILL %s", async (boundary) => {
+		it.each([
+			{ boundary: "before write", count: 0 },
+			{ boundary: "after write", count: 1 },
+			{ boundary: "during torn JSONL append", count: 0 },
+			{ boundary: "after worker delivery notification", count: 1 },
+		])("redelivers once after SIGKILL $boundary", async ({ count }) => {
 			const receipt = await source.send("sender", sourceOwner, "target", "replay", {});
 			await reached.promise;
-			expect(entriesFor(rootSession.sessionPath, receipt.cotalId)).toHaveLength(boundary === "before write" ? 0 : 1);
+			const { sessionPath, activeSessionId } = rootSession;
+			if (mode === "torn") {
+				const tail = readFileSync(sessionPath, "utf8").split("\n").at(-1)!;
+				expect(tail).toMatch(/^\{"type":"custom_message"/);
+				expect(() => JSON.parse(tail)).toThrow(SyntaxError);
+			} else expect(entriesFor(sessionPath, receipt.cotalId)).toHaveLength(count);
+			expect(acks).toEqual([]);
 			const exited = once(worker, "exit");
 			worker.kill("SIGKILL");
 			expect(await exited).toEqual([null, "SIGKILL"]);
-			await request({ type: "restart", activeSessionId: rootSession.activeSessionId });
+			await request({ type: "restart", activeSessionId });
 			expect(await acked.promise).toBeGreaterThan(1);
-			expect(entriesFor(rootSession.sessionPath, receipt.cotalId)).toHaveLength(1);
+			expect(entriesFor(sessionPath, receipt.cotalId)).toHaveLength(1);
+			expect(acks).toEqual([receipt.cotalId]);
 		});
 
-		it("keeps broker custody when controlled restart interrupts an admitted input", async () => {
+		describe.each([
+			{ boundary: "before write", count: 0 },
+			{ boundary: "after persistence reply before ack", count: 1 },
+		])("broker restart with a pending ID $boundary", ({ boundary, count }) => {
+			let cotalId: string | undefined;
+			let inbox: () => ReturnType<typeof brokerInbox>;
+			beforeEach(async () => {
+				const { activeSessionId, sessionPath } = rootSession;
+				const receipt = await source.send("sender", sourceOwner, "target", "broker restart", {});
+				cotalId = receipt.cotalId;
+				await reached.promise;
+				expect(entriesFor(sessionPath, cotalId)).toHaveLength(count);
+				expect(acks).toEqual([]);
+				expect(await stopBroker("SIGKILL")).toEqual([null, "SIGKILL"]);
+				if (!count) {
+					const exited = once(worker, "exit");
+					worker.kill("SIGKILL");
+					expect(await exited).toEqual([null, "SIGKILL"]);
+				}
+				await startBroker(auth, port);
+				// The broker keeps DM state, but Cotal's memory-only presence bucket needs bootstrapping.
+				await bootstrapBroker(server, auth);
+				await request({ type: "kill", activeSessionId });
+				const { identity, lifecycleUid } = JSON.parse(
+					readFileSync(join(meshRoot, "enrollments", `${activeSessionId}.json`), "utf8"),
+				);
+				inbox = () => brokerInbox(server, auth, identity.id, lifecycleUid);
+				const pending = await inbox();
+				expect(pending.num_pending + pending.num_ack_pending).toBe(1);
+				blockAck = false;
+				await request({ type: "create", cwd: root, sessionPath });
+				bodyAt = performance.now();
+			});
+
+			it(`redelivers once after broker SIGKILL ${boundary}`, async () => {
+				expect(await acked.promise).toBeGreaterThan(1);
+				expect(await inbox()).toMatchObject({ num_pending: 0, num_ack_pending: 0 });
+				expect(entriesFor(rootSession.sessionPath, cotalId)).toHaveLength(1);
+				expect(acks).toEqual([cotalId]);
+			});
+		});
+
+		it("keeps a user-stopped Cotal follow-up paused across a controlled reopen until resume", async () => {
+			const { activeSessionId, sessionPath } = rootSession;
+			await request({ type: "abort", activeSessionId });
 			const receipt = await source.send("sender", sourceOwner, "target", "paused", { canWait: true });
 			await reached.promise;
-			await request({ type: "kill", activeSessionId: rootSession.activeSessionId });
-			expect(JSON.parse(readFileSync(`${rootSession.sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
-			await request({ type: "create", cwd: root, sessionPath: rootSession.sessionPath });
+			await request({ type: "kill", activeSessionId });
+			const path = `${sessionPath}.held-inputs.json`;
+			const snapshot = JSON.parse(readFileSync(path, "utf8"));
+			expect(statSync(path).mode & 0o777).toBe(0o600);
+			const reopened = (await request({ type: "create", cwd: root, sessionPath })) as typeof rootSession;
+			await reoffered.promise;
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+			await request({ type: "wait_for_idle", activeSessionId: reopened.activeSessionId });
+			expect(model.requests).toEqual([]);
+			expect(entriesFor(sessionPath, receipt.cotalId)).toEqual([]);
+			expect(acks).toEqual([]);
+			expect(snapshot).toEqual({ paused: true });
+			await request({ type: "prompt", activeSessionId: reopened.activeSessionId, message: "resume" });
 			expect(await acked.promise).toBeGreaterThan(1);
-			expect(entriesFor(rootSession.sessionPath, receipt.cotalId)).toHaveLength(1);
+			await request({ type: "wait_for_idle", activeSessionId: reopened.activeSessionId });
+			expect(entriesFor(sessionPath, receipt.cotalId)).toHaveLength(1);
+			expect(acks).toEqual([receipt.cotalId]);
 		});
 	});
 
@@ -465,6 +570,382 @@ describe("authenticated standalone broker", () => {
 		await restarted.register(source, owner, receiveNothing);
 		expect(publish).toHaveBeenCalledTimes(1);
 		expect(handoff).toHaveBeenCalledTimes(1);
+	});
+
+	describe("sender SIGKILL before its publish receipt", () => {
+		let target: { activeSessionId: string; sessionPath: string };
+		let sender: typeof target;
+		let stored: { cotalId: string; sequence: number };
+		let model: Awaited<ReturnType<typeof configureLocalModel>>;
+		beforeEach(async () => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			model = await configureLocalModel(
+				undefined,
+				`await agent_message.send(
+    "no sender replay", receiver_role="sibling", receiver_name="target"
+)`,
+			);
+			const script = join(root, "publisher.mjs");
+			writeFileSync(
+				script,
+				`import { JetStreamClientImpl } from ${JSON.stringify(import.meta.resolve("@nats-io/jetstream/internal"))};
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack() {
+      delivery.ack();
+      process.send({ persisted: message.id });
+    },
+  }, meta));
+};
+const publish = JetStreamClientImpl.prototype.publish;
+JetStreamClientImpl.prototype.publish = async function (...args) {
+  const ack = await publish.apply(this, args);
+  if (ack.stream !== ${JSON.stringify(dmStream(auth.space))}) return ack;
+  const message = JSON.parse(Buffer.from(args[1]).toString("utf8"));
+  process.send({ cotalId: message.id, sequence: ack.seq });
+  // Withhold the JetStream receipt from Cotal and Prime after the broker stores it.
+  return new Promise(() => {});
+};
+await supervise();
+process.disconnect();`,
+			);
+			const original = await forkSupervisor(script);
+			const published = Promise.withResolvers<typeof stored>();
+			const persisted = Promise.withResolvers<string>();
+			original.child.on("message", (frame: typeof stored | { persisted: string }) => {
+				if ("persisted" in frame) persisted.resolve(frame.persisted);
+				else published.resolve(frame);
+			});
+			target = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			sender = (await request({ type: "create", cwd: root, name: "sender" })) as typeof sender;
+			await request({ type: "prompt", activeSessionId: sender.activeSessionId, message: "send while refused" });
+			stored = await published.promise;
+			const confirmed = await persisted.promise;
+			original.child.kill("SIGKILL");
+			expect(await original.exited).toEqual([null, "SIGKILL"]);
+			await original.closed;
+			expect(confirmed).toBe(stored.cotalId);
+			expect(await brokerDmSequence(server, auth)).toBe(stored.sequence);
+			await forkSupervisor(new URL("../../dist/daemon/supervisor.js", import.meta.url));
+			bodyAt = performance.now();
+		});
+
+		it("does not publish again or fall back to native delivery", async () => {
+			await request({ type: "wait_for_idle", activeSessionId: sender.activeSessionId });
+			await request({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+			const messages = readFileSync(target.sessionPath, "utf8")
+				.split("\n")
+				.filter((line) => line.includes('"customType":"agent_message"'));
+			expect(messages).toHaveLength(1);
+			expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual(messages);
+			expect(await brokerDmSequence(server, auth)).toBe(stored.sequence);
+			expect(model.requests.filter((prompt) => prompt === "send while refused")).toHaveLength(1);
+		});
+	});
+
+	describe("Cotal wake after the startup writer lease wait expires", () => {
+		let target: { activeSessionId: string; sessionPath: string; workerPid: number };
+		let received: ReturnType<typeof Promise.withResolvers<string>>;
+		let mesh: CotalMesh;
+		let owner: object;
+		let stored: Awaited<ReturnType<CotalMesh["send"]>>;
+		let closed: typeof target;
+		let closedStored: typeof stored;
+		let parked: ReturnType<typeof Promise.withResolvers<void>>;
+		let registered: ReturnType<typeof Promise.withResolvers<void>>;
+		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let enrollment: string;
+		let removed: ReturnType<typeof Promise.withResolvers<void>>;
+		let workerClosed: ReturnType<typeof Promise.withResolvers<void>>;
+		let releaseStop: () => void;
+		const inbox = (id = target.activeSessionId) => {
+			const path = join(meshRoot, "enrollments", `${id}.json`);
+			const { identity, lifecycleUid } = JSON.parse(readFileSync(path, "utf8"));
+			return brokerInbox(server, auth, identity.id, lifecycleUid);
+		};
+		const sendFromTarget = () =>
+			request({ type: "prompt", activeSessionId: target.activeSessionId, message: "send while refused" });
+		beforeEach(async ({ task }) => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			await configureLocalModel(
+				undefined,
+				'await agent_message.send("from the recovered root", receiver_name="sender")',
+			);
+			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
+			const original = await forkSupervisor(plainSupervisor);
+			target = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			enrollment = join(meshRoot, "enrollments", `${target.activeSessionId}.json`);
+			if (task.name.includes("sends from a woken root")) {
+				closed = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
+				await request({ type: "kill", activeSessionId: closed.activeSessionId });
+			}
+			await setBrokerAckWait(server, auth, target.activeSessionId);
+			mesh = createMesh("waiting-sender");
+			owner = {};
+			await mesh.register(session("sender"), owner, async () => {});
+			received = Promise.withResolvers<string>();
+			failedRecover = Promise.withResolvers<Reply>();
+			outbound = Promise.withResolvers<Reply>();
+			parked = Promise.withResolvers<void>();
+			registered = Promise.withResolvers<void>();
+			const startupOpen = Promise.withResolvers<Reply>();
+			const failRecoverOnce = join(root, "fail-recover-once");
+			const workerScript = join(root, "recovery-worker.mjs");
+			if (task.name.includes("failed worker recovery")) writeFileSync(failRecoverOnce, "");
+			writeFileSync(
+				workerScript,
+				`import { existsSync, unlinkSync } from "node:fs";
+import { DaemonInput } from ${JSON.stringify(new URL("../../dist/daemon/input.js", import.meta.url).href)};
+import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+const recover = DaemonInput.prototype.recover;
+DaemonInput.prototype.recover = function (...args) {
+  const flag = ${JSON.stringify(failRecoverOnce)};
+  if (existsSync(flag)) {
+    unlinkSync(flag);
+    throw new Error("injected worker recovery failure");
+  }
+  return recover.apply(this, args);
+};
+await serveWorker(process);
+process.exit(0);`,
+			);
+			const replacement = join(root, "replacement.mjs");
+			const killDuringRegister = task.name.includes("worker exits during parked registration");
+			const killDuringStop = task.name.includes("worker exits during parked teardown");
+			removed = Promise.withResolvers<void>();
+			workerClosed = Promise.withResolvers<void>();
+			writeFileSync(
+				replacement,
+				`import { fork } from "node:child_process";
+import { once } from "node:events";
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { CotalMesh } from ${JSON.stringify(new URL("../../dist/daemon/cotal.js", import.meta.url).href)};
+import { supervise } from ${JSON.stringify(plainSupervisor.href)};
+let latestWorker;
+let killDuringRegister = ${killDuringRegister};
+let killDuringStop = ${killDuringStop};
+let refuse = ${task.name.includes("failed parked enrollment") || killDuringRegister};
+if (killDuringRegister) {
+  const hasEndpoint = CotalMesh.prototype.hasEndpoint;
+  const remove = CotalMesh.prototype.remove;
+  CotalMesh.prototype.hasEndpoint = async function (...args) {
+    const reusable = await hasEndpoint.apply(this, args);
+    if (killDuringRegister && !reusable) {
+      killDuringRegister = false;
+      const exited = once(latestWorker, "exit");
+      latestWorker.kill("SIGKILL");
+      await exited;
+    }
+    return reusable;
+  };
+  CotalMesh.prototype.remove = async function (...args) {
+    await remove.apply(this, args);
+    if (args[0] === ${JSON.stringify(target.activeSessionId)} && typeof args[1].send !== "function")
+      setImmediate(() => process.send({ removed: true }));
+  };
+}
+if (killDuringStop) {
+  const stop = CotalEndpoint.prototype.stop;
+  const close = CotalMesh.prototype.close;
+  let stoppingWorker = false;
+  CotalEndpoint.prototype.stop = async function (...args) {
+    if (killDuringStop && this.card.name === "target") {
+      killDuringStop = false;
+      stoppingWorker = true;
+      const released = once(process, "message");
+      latestWorker.kill("SIGKILL");
+      await released;
+    }
+    return stop.apply(this, args);
+  };
+  CotalMesh.prototype.close = async function (owner) {
+    await close.call(this, owner);
+    if (stoppingWorker && owner) {
+      stoppingWorker = false;
+      // Run after the restart's worker-exit continuations, before releasing the stop.
+      setImmediate(() => process.send({ workerClosed: true }));
+    }
+  };
+}
+const start = CotalEndpoint.prototype.start;
+CotalEndpoint.prototype.start = function (...args) {
+  if (refuse && this.card.name === "target") {
+    refuse = false;
+    throw new Error("injected parked enrollment failure");
+  }
+  return start.apply(this, args);
+};
+const register = CotalMesh.prototype.register;
+CotalMesh.prototype.register = async function (session, owner, handoff) {
+  await register.call(this, session, owner, handoff);
+  process.send({ owner: typeof owner.send === "function" ? "worker" : "root" });
+};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack() {
+      delivery.ack();
+      process.send({ acked: message.id });
+    },
+  }, meta));
+};
+await supervise(() => {
+  const worker = fork(${JSON.stringify(workerScript)}, [],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  latestWorker = worker;
+  const send = worker.send.bind(worker);
+  let openId;
+  let sendId;
+  worker.send = (frame, ...args) => {
+    if (frame.command?.type === "open") openId = frame.id;
+    if (frame.type === "family_result" && frame.reply.id === sendId) process.send({ sendReply: frame.reply });
+    return send(frame, ...args);
+  };
+  worker.on("message", (reply) => {
+    if (reply.type === "mesh_send") sendId = reply.id;
+    if (reply.id !== openId) return;
+    if (reply.error === "injected worker recovery failure") {
+      worker.once("exit", () => setImmediate(() => process.send({ openReply: reply })));
+    } else process.send({ openReply: reply });
+  });
+  return worker;
+});
+process.disconnect();`,
+			);
+			process.kill(target.workerPid, "SIGSTOP");
+			try {
+				original.child.kill("SIGKILL");
+				expect(await original.exited).toEqual([null, "SIGKILL"]);
+				const supervisor = await forkSupervisor(replacement, (frame) => {
+					if (frame.removed) removed.resolve();
+					if (frame.workerClosed) workerClosed.resolve();
+					if (frame.acked) received.resolve(frame.acked);
+					if (frame.owner === "root") parked.resolve();
+					if (frame.owner === "worker") registered.resolve();
+					if (frame.openReply) {
+						startupOpen.resolve(frame.openReply);
+						if (!frame.openReply.success && frame.openReply.error === "injected worker recovery failure")
+							failedRecover.resolve(frame.openReply);
+					}
+					if (frame.sendReply) outbound.resolve(frame.sendReply);
+				});
+				releaseStop = () => {
+					if (supervisor.child.connected) supervisor.child.send({ release: true });
+				};
+				if (killDuringStop) cleanups.push(releaseStop);
+				expect(await startupOpen.promise).toMatchObject({ success: false, code: "session_already_active" });
+				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
+					pid: target.workerPid,
+				});
+				if (task.name.includes("sends from a woken root")) {
+					stored = await mesh.send("sender", owner, "target", "wake the hosted root", {});
+					closedStored = await mesh.send("sender", owner, "closed", "remain closed", {});
+					expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual([]);
+				}
+			} finally {
+				process.kill(target.workerPid, "SIGCONT");
+				await original.closed;
+			}
+			bodyAt = performance.now();
+		});
+
+		it("sends from a woken root without an explicit open", async () => {
+			expect(await received.promise).toBe(stored.cotalId);
+			expect(entriesFor(target.sessionPath, stored.cotalId)).toHaveLength(1);
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({
+				success: true,
+				data: { deliveryStatus: "stored", cotalId: expect.any(String) },
+			});
+			expect(entriesFor(closed.sessionPath, closedStored.cotalId)).toEqual([]);
+			expect(await inbox(closed.activeSessionId)).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			await request({ type: "kill", activeSessionId: target.activeSessionId });
+			const next = await mesh.send("sender", owner, "target", "remain closed after wake", {});
+			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
+		});
+
+		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
+			await parked.promise;
+			const receipt = await mesh.send("sender", owner, "target", "deliver after failed open", {});
+			await failedRecover.promise;
+			const activeSessionId = target.activeSessionId;
+			await request({ type: "wait_for_idle", activeSessionId });
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
+			expect(await received.promise).toBe(receipt.cotalId);
+			expect(entriesFor(target.sessionPath, receipt.cotalId)).toHaveLength(1);
+		});
+
+		it("replaces a failed parked enrollment when a client opens the root", async () => {
+			await parked.promise;
+			await sendFromTarget();
+			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
+		});
+
+		it("reopens when a worker exits during parked registration", async () => {
+			await parked.promise;
+			const activeSessionId = target.activeSessionId;
+			await expect(request({ type: "wait_for_idle", activeSessionId })).rejects.toMatchObject({
+				code: "command_result_uncertain",
+			});
+			await removed.promise;
+			await request({ type: "wait_for_idle", activeSessionId });
+			const result = await mesh.send("sender", owner, "target", "after worker exit", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
+		});
+
+		it("restarts when a worker exits during parked teardown", async () => {
+			await parked.promise;
+			const activeSessionId = target.activeSessionId;
+			await request({ type: "wait_for_idle", activeSessionId });
+			const restarted = request({ type: "restart", activeSessionId });
+			void restarted.catch(() => {});
+			try {
+				await workerClosed.promise;
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId, state: "stopping" }],
+				});
+			} finally {
+				releaseStop();
+			}
+			expect(await restarted).toMatchObject({ activeSessionId, state: "running" });
+			const result = await mesh.send("sender", owner, "target", "after parked teardown", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
+		});
+
+		it("kills a parked root before any offer and leaves its inbox pending", async () => {
+			await parked.promise;
+			expect(existsSync(`${enrollment}.lock`)).toBe(true);
+			await request({ type: "kill", activeSessionId: target.activeSessionId });
+			expect(existsSync(`${enrollment}.lock`)).toBe(false);
+			const result = await mesh.send("sender", owner, "target", "remain closed", {});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
+			expect(entriesFor(target.sessionPath, result.cotalId)).toEqual([]);
+		});
+
+		it("restarts a parked root before any offer with a worker-owned endpoint", async () => {
+			await parked.promise;
+			await request({ type: "restart", activeSessionId: target.activeSessionId });
+			await registered.promise;
+			const result = await mesh.send("sender", owner, "target", "after restart", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
+		});
 	});
 
 	it("uses deterministic Cotal scheduling for siblings, unmarked messages, replies and both parent-child directions", async () => {
@@ -1245,26 +1726,48 @@ async function configureLocalModel(hold?: string, cell?: string) {
 	return { held: held.promise, release: release.resolve, requests };
 }
 
-function workerScript(mode: "before" | "after" | "stop") {
-	return `import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+type WorkerBoundary = "before" | "after" | "stop" | "torn" | "notified" | "ack";
+
+function workerScript(mode: WorkerBoundary) {
+	return `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
 import { DaemonStorage } from ${JSON.stringify(new URL("../../dist/daemon/storage.js", import.meta.url).href)};
 import { DaemonInput } from ${JSON.stringify(new URL("../../dist/daemon/input.js", import.meta.url).href)};
 const mode = ${JSON.stringify(mode)};
+function stopAtBoundary() {
+  process.send({ testBoundary: true });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+}
 if (mode === "stop") {
   const admit = DaemonInput.prototype.admitCotal;
   DaemonInput.prototype.admitCotal = function (...args) {
-    this.suspend("user-stop");
     const pending = admit.apply(this, args);
     process.send({ testBoundary: true });
     return pending;
   };
-} else {
+} else if (mode === "torn") {
+  const write = fs.writeFileSync;
+  fs.writeFileSync = function (fd, data, ...args) {
+    if (typeof fd === "number" && typeof data === "string" && data.startsWith('{"type":"custom_message"') && data.includes('"customType":"agent_message"')) {
+      write(fd, data.slice(0, Math.floor(data.length / 2)));
+      stopAtBoundary();
+    }
+    return write(fd, data, ...args);
+  };
+  syncBuiltinESMExports();
+} else if (mode === "notified") {
+  const delivered = DaemonInput.prototype.delivered;
+  DaemonInput.prototype.delivered = function (input) {
+    delivered.call(this, input);
+    if (input.message?.customType === "agent_message") stopAtBoundary();
+  };
+} else if (mode !== "ack") {
   const append = DaemonStorage.prototype.append;
   DaemonStorage.prototype.append = function (path, entry) {
     if (entry.type !== "custom_message" || entry.customType !== "agent_message") return append.call(this, path, entry);
     if (mode === "after") append.call(this, path, entry);
-    process.send({ testBoundary: true });
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    stopAtBoundary();
   };
 }
 await serveWorker(process);
@@ -1298,14 +1801,18 @@ function entriesFor(path: string, cotalId: string | undefined): string[] {
 		});
 }
 
-async function startSupervisorFixture(inspectReply?: (frame: WorkerInbound) => void) {
+async function startSupervisorFixture(
+	inspectReply?: (frame: WorkerInbound) => void,
+	launch = () =>
+		fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		}),
+) {
 	const ready = Promise.withResolvers<void>();
 	const running = supervise(
 		() => {
-			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
-				stdio: ["ignore", "ignore", "inherit", "ipc"],
-				execArgv: [],
-			});
+			const child = launch();
 			if (inspectReply) {
 				const send = child.send.bind(child);
 				child.send = ((frame: WorkerInbound, done: (error: Error | null) => void) => {
@@ -1329,6 +1836,54 @@ async function startSupervisorFixture(inspectReply?: (frame: WorkerInbound) => v
 	return stop;
 }
 
+interface SupervisorFixtureFrame {
+	readonly removed?: boolean;
+	readonly workerClosed?: boolean;
+	readonly acked?: string;
+	readonly openReply?: Reply;
+	readonly sendReply?: Reply;
+	readonly owner?: "root" | "worker";
+}
+
+async function forkSupervisor(script: string | URL, observe?: (message: SupervisorFixtureFrame) => void) {
+	const child = fork(script, [], { stdio: ["ignore", "ignore", "pipe", "ipc"], execArgv: [] });
+	if (observe) child.on("message", observe);
+	child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
+	const exited = once(child, "exit");
+	const closed = once(child, "close");
+	let ready = false;
+	cleanups.push(async () => {
+		if (child.exitCode === null && child.signalCode === null) {
+			if (ready) await request({ type: "shutdown" });
+			else child.kill("SIGTERM");
+		}
+		await closed;
+	});
+	const [frame] = await Promise.race([once(child, "message"), exited]);
+	expect(frame).toMatchObject({ ready: true, pid: child.pid });
+	ready = true;
+	return { child, exited, closed };
+}
+
+async function brokerDmSequence(server: string, auth: SpaceAuth) {
+	const creds = await mintCreds(auth, newIdentity(), "provisioner");
+	const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
+	try {
+		const manager = await jetstreamManager(nc);
+		return (await manager.streams.info(dmStream(auth.space))).state.last_seq;
+	} finally {
+		await nc.close();
+	}
+}
+
+async function bootstrapBroker(server: string, auth: SpaceAuth) {
+	await setupSpaceStreams({
+		servers: server,
+		space: auth.space,
+		creds: await mintCreds(auth, newIdentity(), "provisioner"),
+	});
+}
+
 async function brokerInbox(server: string, auth: SpaceAuth, identity: string, lifecycleUid: string) {
 	const creds = await mintCreds(auth, newIdentity(), "provisioner");
 	const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
@@ -1340,16 +1895,96 @@ async function brokerInbox(server: string, auth: SpaceAuth, identity: string, li
 	}
 }
 
+describe.each(["recipient SIGKILL", "controlled restart"])("native family %s", (stop) => {
+	let recipient: { activeSessionId: string; sessionPath: string };
+	let sender: typeof recipient;
+	let model: Awaited<ReturnType<typeof configureLocalModel>>;
+	let result: ReturnType<typeof Promise.withResolvers<unknown>>;
+	let reached: ReturnType<typeof Promise.withResolvers<void>>;
+	let recipientWorker: ChildProcess | undefined;
+	beforeEach(async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		model = await configureLocalModel(
+			"hold",
+			`await agent_message.send(
+    "native relay", receiver_role="sibling", receiver_name="target"
+)`,
+		);
+		result = Promise.withResolvers<unknown>();
+		reached = Promise.withResolvers<void>();
+		recipientWorker = undefined;
+		const fault = join(root, "recipient.mjs");
+		writeFileSync(fault, workerScript("before"));
+		await startSupervisorFixture(
+			(frame) => {
+				if (frame.type !== "family_result") return;
+				const reply = frame.reply;
+				if (!reply.success || (typeof reply.data === "object" && reply.data && "deliveryStatus" in reply.data))
+					result.resolve(reply);
+			},
+			() => {
+				const inject = !recipientWorker && stop === "recipient SIGKILL";
+				const child = fork(inject ? fault : new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+					stdio: ["ignore", "ignore", "inherit", "ipc"],
+					execArgv: [],
+				});
+				if (inject) {
+					recipientWorker = child;
+					child.on("message", (frame: object) => {
+						if ("testBoundary" in frame) reached.resolve();
+					});
+				}
+				return child;
+			},
+		);
+		cleanups.push(async () => {
+			const child = recipientWorker;
+			if (!child || child.exitCode !== null || child.signalCode !== null) return;
+			const exit = once(child, "exit");
+			child.kill("SIGKILL");
+			await exit;
+		});
+		recipient = (await request({ type: "create", cwd: root, name: "target" })) as typeof recipient;
+		sender = (await request({ type: "create", cwd: root, name: "sender" })) as typeof sender;
+		bodyAt = performance.now();
+	});
+
+	it("settles an in-flight cross-worker family send without replaying it twice", async () => {
+		const { activeSessionId, sessionPath } = recipient;
+		if (stop === "controlled restart") {
+			await request({ type: "prompt", activeSessionId, message: "hold" });
+			await model.held;
+		}
+		await request({ type: "prompt", activeSessionId: sender.activeSessionId, message: "send while refused" });
+		const entries = () =>
+			readFileSync(sessionPath, "utf8")
+				.split("\n")
+				.filter((line) => line.includes('"customType":"agent_message"'));
+		if (recipientWorker) {
+			await reached.promise;
+			expect(entries()).toEqual([]);
+			const exited = once(recipientWorker, "exit");
+			recipientWorker.kill("SIGKILL");
+			expect(await exited).toEqual([null, "SIGKILL"]);
+			expect(await result.promise).toMatchObject({ success: false, code: "command_result_uncertain" });
+		} else {
+			expect(await result.promise).toMatchObject({ success: true, data: { deliveryStatus: "queued" } });
+			expect(entries()).toEqual([]);
+		}
+		await request({ type: "restart", activeSessionId });
+		model.release();
+		await request({ type: "wait_for_idle", activeSessionId });
+		const messages = entries().map((line) => JSON.parse(line).details.message);
+		expect(messages).toEqual(stop === "controlled restart" ? ["native relay"] : []);
+	});
+});
+
 describe("refused mesh in a real worker", () => {
 	let refusalCodes: string[];
 	let parent: { activeSessionId: string; sessionPath: string };
 	beforeEach(async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
-		vi.stubEnv(
-			`${ENV_PREFIX}_KERNEL_VENV`,
-			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
-		);
 		configure(await createSpaceAuth("prime"), `nats://127.0.0.1:${await reserveLoopback()}`);
 		writeFileSync(join(meshRoot, "signer.json"), "{}", { mode: 0o600 });
 		await configureLocalModel(

@@ -98,7 +98,7 @@ export interface Descriptor {
 	thinking?: ThinkingLevel;
 }
 export type WorkerCommand =
-	| { type: "open"; descriptor: Descriptor; create: boolean; mesh?: { root?: string } }
+	| { type: "open"; descriptor: Descriptor; create: boolean; recovering?: true; mesh?: { root?: string } }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {

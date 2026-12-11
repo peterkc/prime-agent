@@ -1,4 +1,4 @@
-import { fork } from "node:child_process";
+import { type ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs, {
 	existsSync,
@@ -164,7 +164,13 @@ async function localModel() {
 	return { held: held.promise, preflight: preflight.promise };
 }
 
-async function daemonFixture() {
+async function daemonFixture(
+	launch = () =>
+		fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		}),
+) {
 	const model = await localModel();
 	let running: Promise<void> | undefined;
 	const stop = async () => {
@@ -177,14 +183,7 @@ async function daemonFixture() {
 	cleanups.push(stop);
 	const start = async () => {
 		const ready = Promise.withResolvers<void>();
-		running = supervise(
-			() =>
-				fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
-					stdio: ["ignore", "ignore", "inherit", "ipc"],
-					execArgv: [],
-				}),
-			() => ready.resolve(),
-		);
+		running = supervise(launch, () => ready.resolve());
 		await Promise.race([ready.promise, running]);
 	};
 	await start();
@@ -199,7 +198,7 @@ async function daemonFixture() {
 describe("daemon recovery", () => {
 	let f: Awaited<ReturnType<typeof daemonFixture>>;
 	beforeEach(async () => {
-		f = await timed("fixture", daemonFixture);
+		f = await timed("fixture", () => daemonFixture());
 		bodyStart = performance.now();
 	});
 	it.each(["shutdown", "restart"] as const)(
@@ -262,6 +261,81 @@ describe("daemon recovery", () => {
 		rmSync(join(dir, "arm"));
 		await f.wait();
 		expect(users(f.root)).not.toContain("crash");
+	});
+});
+
+describe.each([
+	{ operation: "snapshot", side: "before", held: [], final: ["hold"] },
+	{ operation: "snapshot", side: "after", held: ["one", "two"], final: ["hold", "one", "two"] },
+	{ operation: "dequeue", side: "before", held: ["one", "two"], final: ["hold", "one", "two"] },
+	{ operation: "dequeue", side: "after", held: ["two"], final: ["hold", "two"] },
+])("held-input $operation rename ($side)", ({ operation, side, held, final }) => {
+	let f: Awaited<ReturnType<typeof daemonFixture>>;
+	let arm: string;
+	let boundary: ReturnType<typeof Promise.withResolvers<ChildProcess>>;
+	beforeEach(async () => {
+		arm = join(dir, "held-rename");
+		boundary = Promise.withResolvers<ChildProcess>();
+		const script = join(dir, "held-rename.mjs");
+		writeFileSync(
+			script,
+			`import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+const rename = fs.renameSync;
+fs.renameSync = function (from, to) {
+  if (!to.endsWith(".held-inputs.json") || !fs.existsSync(${JSON.stringify(arm)})) return rename(from, to);
+  if (${JSON.stringify(side)} === "after") rename(from, to);
+  process.send({ testBoundary: true });
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+};
+syncBuiltinESMExports();
+await serveWorker(process);
+process.exit(0);`,
+		);
+		f = await daemonFixture(() => {
+			const child = fork(script, [], { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+			child.on("message", (frame: object) => {
+				if ("testBoundary" in frame) {
+					boundary.resolve(child);
+					// A failed row must not leave the synchronous fault barrier armed in cleanup.
+					cleanups.push(async () => {
+						if (child.exitCode !== null || child.signalCode !== null) return;
+						const exit = once(child, "exit");
+						child.kill("SIGKILL");
+						await exit;
+					});
+				}
+			});
+			return child;
+		});
+		await f.prompt("hold");
+		await f.held;
+		await f.prompt("one");
+		await f.prompt("two");
+		if (operation === "dequeue") await f.stop();
+		writeFileSync(arm, "");
+		if (operation === "dequeue") await f.start();
+		bodyStart = performance.now();
+	});
+
+	it("keeps only the inputs owned by the last published snapshot after SIGKILL", async () => {
+		const stopped = operation === "snapshot" ? f.stop() : undefined;
+		const worker = await boundary.promise;
+		const exited = once(worker, "exit");
+		rmSync(arm);
+		worker.kill("SIGKILL");
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		await stopped;
+		const path = heldPath(f.root);
+		const state = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+		expect(state.map((item: { input: { text: string } }) => item.input.text)).toEqual(held);
+		expect(users(f.root)).toEqual(["hold"]);
+		if (operation === "snapshot") await f.start();
+		else await f.restart();
+		await f.wait();
+		expect(users(f.root)).toEqual(final);
+		expect(existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : []).toEqual([]);
 	});
 });
 
@@ -492,11 +566,11 @@ function makeTranscript(worker: ReturnType<typeof workerFixture>) {
 	return heldPath(worker.root);
 }
 
-it("disconnect during extension bind leaves the held input untouched and reopen delivers it once", async () => {
+it.each(["held item", "pause only"] as const)("disconnect during bind preserves %s", async (kind) => {
 	await localModel();
 	const worker = workerFixture();
 	const path = makeTranscript(worker);
-	const held = JSON.stringify([heldPrompt("saved")]);
+	const held = JSON.stringify(kind === "pause only" ? { paused: true } : [heldPrompt("saved")]);
 	writeFileSync(path, held);
 	const entering = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -533,7 +607,10 @@ it("disconnect during extension bind leaves the held input untouched and reopen 
 	const reopened = workerFixture(worker.root.sessionPath);
 	expect(await reopened.open(false)).toMatchObject({ success: true });
 	await reopened.wait();
-	expect(users(worker.root)).toEqual(["saved"]);
+	if (kind === "pause only") {
+		expect(await reopened.close()).toMatchObject({ success: true });
+		expect(readFileSync(path, "utf8")).toBe(held);
+	} else expect(users(worker.root)).toEqual(["saved"]);
 });
 
 it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure in %s", async (fault) => {

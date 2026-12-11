@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
-import type { AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
+import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
 	type Command,
 	DaemonError,
@@ -164,6 +164,8 @@ interface Root {
 	opening?: Promise<RootWorker>;
 	closing?: Promise<void>;
 	meshClosing?: Promise<void>;
+	wakeMeshId?: string;
+	wakeMeshClosing?: Promise<void>;
 	removing?: boolean;
 	lastError?: string;
 }
@@ -198,13 +200,13 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
-	async function openFamilyTarget(target: Root, assertAvailable: () => void): Promise<RootWorker> {
+	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
 			await Promise.race(familyWakes);
 		assertAvailable();
-		if (target.worker || target.opening) return open(target, false);
-		const opening = open(target, false);
+		if (target.worker || target.opening) return open(target, false, recovering);
+		const opening = open(target, false, recovering);
 		// The initiating send gets the open error; later sends only wait for the free slot.
 		const done = opening
 			.then(
@@ -217,14 +219,58 @@ export async function supervise(
 		familyWakes.add(done);
 		return opening;
 	}
-	async function open(root: Root, create: boolean): Promise<RootWorker> {
+	async function deliverMesh(
+		root: Root,
+		worker: RootWorker,
+		sessionId: string,
+		delivery: AgentMessageDelivery,
+		cotalId: string,
+		mode: "steer" | "follow_up",
+	) {
+		if (stopping || root.removing || root.closing || root.worker !== worker)
+			throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
+		const result = await worker.send({ type: "mesh_deliver", sessionId, delivery, cotalId, mode });
+		if (!result || typeof result !== "object" || !("persisted" in result) || result.persisted !== true)
+			throw new Error("Worker did not confirm mesh persistence");
+	}
+	async function removeWakeMesh(root: Root) {
+		const id = root.wakeMeshId;
+		if (id && mesh) {
+			root.wakeMeshId = undefined;
+			const closing = mesh.remove(id, root).finally(() => {
+				if (root.wakeMeshClosing === closing) root.wakeMeshClosing = undefined;
+			});
+			root.wakeMeshClosing = closing;
+		}
+		await root.wakeMeshClosing;
+	}
+	async function parkMeshRoot(root: Root) {
+		if (!mesh || stopping || root.removing || root.closing || root.worker || root.opening) return;
+		const session = mesh.enrolledRoot(root.descriptor);
+		if (!session) return;
+		const id = session.endpoint.sessionId;
+		root.wakeMeshId = id;
+		await mesh.register(session, root, async (delivery, cotalId, mode) => {
+			const worker = await openFamilyTarget(
+				root,
+				() => {
+					if (stopping || root.removing || root.closing || root.wakeMeshId !== id)
+						throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
+				},
+				true,
+			);
+			await deliverMesh(root, worker, id, delivery, cotalId, mode);
+		});
+	}
+	async function open(root: Root, create: boolean, recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
-		if (root.meshClosing) {
-			await root.meshClosing;
-			return open(root, create);
+		const closing = root.wakeMeshClosing ?? root.meshClosing;
+		if (closing) {
+			await closing;
+			return open(root, create, recovering);
 		}
 		const worker = new RootWorker(
 			launch(),
@@ -242,17 +288,22 @@ export async function supervise(
 			},
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
-				if (request.type === "mesh_close") return mesh?.remove(request.sessionId, worker);
+				if (request.type === "mesh_close")
+					return request.sessionId === root.wakeMeshId
+						? removeWakeMesh(root)
+						: mesh?.remove(request.sessionId, worker);
 				if (request.type === "mesh_delete") return mesh?.delete(request.sessionId, request.path);
 				if (request.type === "mesh_register") {
 					const id = request.session.endpoint.sessionId;
-					return mesh?.register(request.session, worker, async (delivery, cotalId, mode) => {
-						if (stopping || root.removing || root.closing || root.worker !== worker)
-							throw new DaemonError("command_not_dispatched", "Mesh recipient is closing");
-						const result = await worker.send({ type: "mesh_deliver", sessionId: id, delivery, cotalId, mode });
-						if (!result || typeof result !== "object" || !("persisted" in result) || result.persisted !== true)
-							throw new Error("Worker did not confirm mesh persistence");
-					});
+					if (id === root.wakeMeshId) {
+						if (await mesh?.hasEndpoint(id, root)) return;
+						await removeWakeMesh(root);
+						if (root.worker !== worker)
+							throw new DaemonError("command_not_dispatched", "Worker is not available");
+					}
+					return mesh?.register(request.session, worker, (delivery, cotalId, mode) =>
+						deliverMesh(root, worker, id, delivery, cotalId, mode),
+					);
 				}
 				if (request.type === "mesh_send") {
 					if (!mesh || stopping || root.removing || root.closing)
@@ -260,7 +311,8 @@ export async function supervise(
 							"mesh_not_stored",
 							`Message was not stored: ${transport.kind === "refused" ? transport.reason : "mesh is unavailable"}`,
 						);
-					return mesh.send(request.sessionId, worker, request.target, request.message, request.scheduling);
+					const owner = request.sessionId === root.wakeMeshId ? root : worker;
+					return mesh.send(request.sessionId, owner, request.target, request.message, request.scheduling);
 				}
 				if (stopping || root.removing || root.closing || root.worker !== worker || !root.endpoint)
 					throw new DaemonError("command_not_dispatched", "Sending root is not available");
@@ -316,6 +368,7 @@ export async function supervise(
 						type: "open",
 						descriptor: root.descriptor,
 						create,
+						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
 							: {}),
@@ -346,6 +399,7 @@ export async function supervise(
 				: root.worker;
 			if (w) await w.close();
 			await root.meshClosing;
+			await removeWakeMesh(root);
 		})().finally(() => {
 			root.closing = undefined;
 		});
@@ -542,9 +596,16 @@ export async function supervise(
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
 			for (const root of pending) {
-				await open(root, false).catch(() => {
-					/* open records the cause for status. */
-				});
+				try {
+					await open(root, false, true);
+				} catch (error) {
+					// An enrolled root can wake on a broker offer even after the startup lease wait expires.
+					if (error instanceof DaemonError && error.code === "session_already_active") {
+						await parkMeshRoot(root).catch((failure: unknown) => {
+							root.lastError = String(failure);
+						});
+					}
+				}
 			}
 		}
 		for (let i = 0; i < ROSTER_OPEN_CONCURRENCY; i++) void recover();
