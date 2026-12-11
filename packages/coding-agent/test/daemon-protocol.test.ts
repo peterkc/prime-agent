@@ -159,9 +159,36 @@ describe("daemon protocol helpers", () => {
 		expect(wire.mock.calls.map(([command]) => command)).toEqual([probe, prepare]);
 	});
 
+	it.each([false, true])("#178 stages only on negotiated schema 46 peers (supported=%s)", async (supported) => {
+		const client = new DaemonClient("unused");
+		const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+		Object.assign(client, {
+			socket: { destroyed: false },
+			requestWire: wire,
+			helloMessage: {
+				protocol: DAEMON_PROTOCOL_INFO,
+				schemaRevision: supported ? 46 : 45,
+				serverCapabilities: supported ? ["staged_next_turn_recovery"] : [],
+			},
+		});
+		const legacy: Extract<DaemonCommand, { type: "restore_next_turn" }> = {
+			type: "restore_next_turn",
+			activeSessionId: "active",
+			messages: [],
+		};
+		const staged = { ...legacy, type: "stage_next_turn" as const };
+		if (supported)
+			await expect(client.request(staged)).resolves.toMatchObject({ command: "stage_next_turn", success: true });
+		else await expect(client.request(staged)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+		await expect(client.request(legacy)).resolves.toMatchObject({ command: "restore_next_turn", success: true });
+		expect(wire.mock.calls.map(([command]) => command.type)).toEqual(
+			supported ? ["stage_next_turn", "restore_next_turn"] : ["restore_next_turn"],
+		);
+	});
+
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(45);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-45-worker-source-auth");
+		expect(DAEMON_SCHEMA_REVISION).toBe(46);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-46-staged-next-turn");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [

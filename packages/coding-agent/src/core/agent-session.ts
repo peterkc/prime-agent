@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -1731,6 +1731,7 @@ export class AgentSession {
 	private readonly _sessionInputCheckpointWaiters = new Set<() => void>();
 	private readonly _sessionInputCheckpointListeners = new Set<() => void>();
 	private _pendingNextTurnMessages: CustomMessage[] = [];
+	private _nextTurnRecovery?: { fingerprint: string; messages: CustomMessage[] };
 
 	private _goalState: GoalState = emptyGoalState();
 	private _goalAccountingStartedAt: number | undefined = undefined;
@@ -5674,6 +5675,7 @@ export class AgentSession {
 			this._deletedRlmChildIds.clear();
 			this._deletedRlmChildRuns.clear();
 			this._pendingNextTurnMessages = [];
+			this._nextTurnRecovery = undefined;
 			const deliveryError = new Error("Session disposed before prompt delivery.");
 			const completionError = new Error("Session disposed before prompt completion.");
 			this._rejectQueuedAgentMessageDeliveries(deliveryError, completionError);
@@ -7318,6 +7320,12 @@ export class AgentSession {
 				throw error;
 			}
 		}
+		const staged = this._nextTurnRecovery?.messages;
+		if (staged?.length) {
+			this._pendingNextTurnMessages.push(...staged);
+			staged.length = 0;
+			if (this._hasDeferredRlmTerminalNotices()) this._flushDeferredRlmTerminalNotices();
+		}
 		return actions.length;
 	}
 
@@ -7651,6 +7659,7 @@ export class AgentSession {
 		};
 		// Captured prefixes are still parked until the action is enqueued.
 		for (const message of this._pendingNextTurnMessages) count(message);
+		for (const message of this._nextTurnRecovery?.messages ?? []) count(message);
 		for (const pending of this._actionStore.unfinishedActions()) {
 			if (pending.payload.kind !== "turn") continue;
 			const primary = primaryDeliveryRecord(pending);
@@ -9208,8 +9217,14 @@ export class AgentSession {
 		}
 	}
 
+	get hasPendingNextTurnContext(): boolean {
+		return this._pendingNextTurnMessages.length > 0 || (this._nextTurnRecovery?.messages.length ?? 0) > 0;
+	}
+
 	getPendingNextTurnMessageSnapshots(): readonly CustomMessage[] {
-		const messages = this._pendingNextTurnMessages.map((message) => cloneCustomMessage(message));
+		const messages = [...this._pendingNextTurnMessages, ...(this._nextTurnRecovery?.messages ?? [])].map((message) =>
+			cloneCustomMessage(message),
+		);
 		for (const action of this._actionStore.unfinishedActions()) {
 			if (
 				action.payload.kind !== "turn" ||
@@ -9230,6 +9245,16 @@ export class AgentSession {
 			);
 		}
 		return messages;
+	}
+
+	stagePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
+		const fingerprint = createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+		if (this._nextTurnRecovery) {
+			if (this._nextTurnRecovery.fingerprint !== fingerprint)
+				throw new Error("Conflicting next-turn recovery context");
+			return;
+		}
+		this._nextTurnRecovery = { fingerprint, messages: messages.map((message) => cloneCustomMessage(message)) };
 	}
 
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {

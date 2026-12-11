@@ -468,6 +468,25 @@ describe("AgentSession queue characterization", () => {
 		},
 	);
 
+	it("#178 counts distinct staged next-turn messages against new admission capacity", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const session = harness.session;
+		const messages = Array.from({ length: 20 }, (_, i) =>
+			createAgentSessionMessage(agentMessagePayload(`agentmsg-${i}`, `staged ${i}`, session.sessionId)),
+		);
+		session.stagePendingNextTurnMessages(messages);
+		const incoming = agentMessagePayload("agentmsg-extra", "extra", session.sessionId);
+		await expect(
+			session.queueAgentMessagePrompt(
+				createAgentSessionMessagePrompt(incoming),
+				"steer",
+				createAgentSessionMessage(incoming),
+			),
+		).rejects.toThrow("Target session has too many pending messages");
+		expect(session.getPendingNextTurnMessageSnapshots()).toEqual(messages);
+	});
+
 	it("#174 restores queued actions even when parked messages fill the available capacity", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

@@ -445,6 +445,8 @@ describe("daemon supervisor whole-tree eviction", () => {
 		evict: boolean;
 	}>([
 		{ name: "busy pull", pull: { isSessionActive: true }, evict: false },
+		{ name: "#178 pending context pull", pull: { hasPendingNextTurnContext: true }, evict: false },
+		{ name: "#178 pending context push", push: { hasPendingNextTurnContext: true }, evict: false },
 		{ name: "attached pull", pull: { directAttachedClients: 1 }, evict: false },
 		{ name: "cron pull", pull: { hasRegisteredCronJob: true }, wakeable: true, evict: false },
 		{ name: "wake-blind heartbeat pull", pull: { hasRegisteredHeartbeat: true }, evict: false },

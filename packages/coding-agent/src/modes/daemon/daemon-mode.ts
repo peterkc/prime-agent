@@ -3150,7 +3150,10 @@ export class AgentDaemon {
 			);
 		return {
 			isSessionActive:
-				summary.isSessionActive || summary.hasRunningRlmChildren === true || this.hasPendingSessionAdmission(state),
+				summary.isSessionActive ||
+				summary.hasPendingNextTurnContext === true ||
+				summary.hasRunningRlmChildren === true ||
+				this.hasPendingSessionAdmission(state),
 			attachedClients: state.clients.size + state.pendingAttaches,
 			hasRegisteredCronJob: jobs.some((job) => !isHeartbeatCronJob(job)),
 			lastActivityAt: Date.parse(summary.lastActivityAt ?? ""),
@@ -4924,12 +4927,21 @@ export class AgentDaemon {
 			case "restore_next_turn": {
 				const state = this.getSessionState(command.activeSessionId);
 				state.runtime.session.restorePendingNextTurnMessages(command.messages);
+				this.scheduleRosterFlush(state);
 				return success(command.id, "restore_next_turn");
+			}
+
+			case "stage_next_turn": {
+				const state = this.getSessionState(command.activeSessionId);
+				state.runtime.session.stagePendingNextTurnMessages(command.messages);
+				this.scheduleRosterFlush(state);
+				return success(command.id, "stage_next_turn");
 			}
 
 			case "restore_actions": {
 				const state = this.getSessionState(command.activeSessionId);
 				const restored = await state.runtime.session.restoreSessionActions(command.snapshot);
+				this.scheduleRosterFlush(state);
 				if (restored > 0) this.recordWorkerRecoveryState(state, "actions_restored", true);
 				return success(command.id, "restore_actions", { restored });
 			}

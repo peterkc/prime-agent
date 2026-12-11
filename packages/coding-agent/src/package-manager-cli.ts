@@ -879,6 +879,7 @@ function parseDaemonUpdateRestartSession(value: unknown): DaemonUpdateRestartSes
 const RESTORE_STEPS = [
 	"append_custom_message",
 	"restore_next_turn",
+	"stage_next_turn",
 	"restore_actions",
 	"prompt",
 	"resume_queue",
@@ -1276,8 +1277,32 @@ async function restoreDaemonUpdateRestartSession(
 			);
 		}
 	}
+	if (session.queue.nextTurn.length > 0 && !client.hello) await client.waitForHello();
+	const stageNextTurn =
+		session.queue.nextTurn.length > 0 &&
+		!progress.completed.includes("restore_next_turn") &&
+		(progress.completed.includes("stage_next_turn") ||
+			(!progress.completed.includes("restore_actions") &&
+				client.supportsServerCapability("staged_next_turn_recovery")));
 	if (session.queue.nextTurn.length > 0) {
-		await runStep({ type: "restore_next_turn", activeSessionId, messages: session.queue.nextTurn }, 30000);
+		const nextTurnRestored = await runStep(
+			{
+				type: stageNextTurn ? "stage_next_turn" : "restore_next_turn",
+				activeSessionId,
+				messages: session.queue.nextTurn,
+			},
+			30000,
+		);
+		if (stageNextTurn && !nextTurnRestored) {
+			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
+		}
+	}
+	const actions = session.queue.actions;
+	const restoredActions =
+		(stageNextTurn || (session.shouldResume && actions.actions.length > 0)) &&
+		(await runStep({ type: "restore_actions", activeSessionId, snapshot: actions }, 30000));
+	if (stageNextTurn && !restoredActions) {
+		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 	}
 	if (session.shouldResume) {
 		const needsContinuationPrompt =
@@ -1287,9 +1312,7 @@ async function restoreDaemonUpdateRestartSession(
 			session.hadRunningRlmChildren ||
 			session.wasRetrying ||
 			session.hadAcceptedPromptInFlight;
-		const restoredQueuedWork =
-			session.queue.actions.actions.length > 0 &&
-			(await runStep({ type: "restore_actions", activeSessionId, snapshot: session.queue.actions }, 30000));
+		const restoredQueuedWork = actions.actions.length > 0 && restoredActions;
 		const restoredAcceptedTurn =
 			restoredQueuedWork &&
 			session.queue.actions.actions.some(

@@ -1408,6 +1408,73 @@ describe("AgentSession rlm recursion", () => {
 		root.dispose();
 	});
 
+	it("#178 applies ordinary staged context on the next prompt, not an intervening prompt", async () => {
+		const restored = createSession();
+		const notice = {
+			role: "custom" as const,
+			customType: "recovered-context",
+			content: "pending context",
+			display: false,
+			timestamp: 1,
+		};
+		restored.stagePendingNextTurnMessages([notice]);
+		const recovered = () =>
+			restored.messages.filter((message) => message.role === "custom" && message.customType === notice.customType);
+		await restored.prompt("intervening prompt");
+		await restored.waitForIdle();
+		expect(recovered()).toEqual([]);
+		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
+		await restored.waitForIdle();
+		expect(recovered()).toEqual([]);
+		await restored.prompt("next prompt");
+		await restored.waitForIdle();
+		expect(recovered()).toEqual([notice]);
+		await restored.prompt("later prompt");
+		await restored.waitForIdle();
+		expect(recovered()).toEqual([notice]);
+	});
+
+	it("#178 defers restored terminal notices until action recovery succeeds and accepts them once", async () => {
+		let turns = 0;
+		const restored = createSession({
+			streamFn: () => {
+				turns++;
+				return streamAnswer("handled recovered notice");
+			},
+		});
+		const notice = {
+			role: "custom" as const,
+			customType: "rlm_child_terminal_notice",
+			content: "recovered terminal notice",
+			display: false,
+			timestamp: 1,
+		};
+		restored.stagePendingNextTurnMessages([notice]);
+		restored.stagePendingNextTurnMessages([notice]);
+		expect(() => restored.stagePendingNextTurnMessages([{ ...notice, content: "different" }])).toThrow("Conflicting");
+		await restored.waitForIdle();
+		expect(turns).toBe(0);
+		expect(restored.hasPendingNextTurnContext).toBe(true);
+		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+		await expect(restored.restoreSessionActions({ formatVersion: 0 as 1, actions: [] })).rejects.toThrow(
+			"Unsupported",
+		);
+		await restored.waitForIdle();
+		expect(turns).toBe(0);
+		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
+		await restored.waitForRlmQuiescence();
+		expect(turns).toBe(1);
+		expect(terminalNotices(restored)).toEqual([notice]);
+		restored.stagePendingNextTurnMessages([notice]);
+		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
+		await restored.waitForRlmQuiescence();
+		expect(turns).toBe(1);
+		expect(terminalNotices(restored)).toEqual([notice]);
+		expect(restored.hasPendingNextTurnContext).toBe(false);
+	});
+
 	it("demotes a pre-admitted terminal action when ACP close suspends before delivery", async () => {
 		const childStarted = deferred<void>();
 		const childCompletion = deferred<void>();

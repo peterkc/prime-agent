@@ -182,6 +182,7 @@ const mockState = vi.hoisted(() => ({
 	disconnectAfterPersistRequestTypes: [] as string[],
 	requestPayloads: [] as MockDaemonRequest[],
 	helloWaitFailures: 0,
+	stagedNextTurnCapability: false,
 	restoreActionFailures: 0,
 	restoreNextTurnFailures: 0,
 	resumeQueueFailures: 0,
@@ -390,6 +391,10 @@ vi.mock("../src/modes/daemon/daemon-client.js", async (importOriginal) => ({
 			return hello;
 		}
 
+		supportsServerCapability(capability: string): boolean {
+			return mockState.stagedNextTurnCapability && capability === "staged_next_turn_recovery";
+		}
+
 		async request(request: MockDaemonRequest): Promise<MockDaemonResponse> {
 			if (!this.observedHello) await this.waitForHello();
 			mockState.calls.push(`daemon-request:${request.type}`);
@@ -450,7 +455,10 @@ vi.mock("../src/modes/daemon/daemon-client.js", async (importOriginal) => ({
 				mockState.restoreActionFailures--;
 				return { success: false, error: "restore failed" };
 			}
-			if (request.type === "restore_next_turn" && mockState.restoreNextTurnFailures > 0) {
+			if (
+				(request.type === "restore_next_turn" || request.type === "stage_next_turn") &&
+				mockState.restoreNextTurnFailures > 0
+			) {
 				mockState.restoreNextTurnFailures--;
 				return { success: false, error: "restore failed" };
 			}
@@ -587,6 +595,7 @@ describe("self-update daemon restart", () => {
 		mockState.probeSocketPaths = [];
 		mockState.requestThrowTypes = [];
 		mockState.requestPayloads = [];
+		mockState.stagedNextTurnCapability = false;
 		mockState.restoreActionFailures = 0;
 		mockState.restoreNextTurnFailures = 0;
 		mockState.resumeQueueFailures = 0;
@@ -1668,6 +1677,62 @@ describe("self-update daemon restart", () => {
 			);
 		}
 	});
+
+	it.each([true, false])(
+		"#178 uses peer-compatible next-turn recovery for idle context (staging=%s)",
+		async (staging) => {
+			mockState.stagedNextTurnCapability = staging;
+			const manifest = createAcceptedRecoveryManifest([
+				{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+			]);
+			const session = manifest.sessions[0];
+			session.shouldResume = false;
+			session.hadAcceptedPromptInFlight = false;
+			session.queue.actions.actions = [];
+			mockState.prepareManifest = manifest;
+			await performUpdateAndRunCoordinator();
+			expect(mockState.lastCoordinatorStatus?.phase).toBe("complete");
+			expect(
+				mockState.requestPayloads
+					.filter((request) =>
+						/^(stage_next_turn|restore_next_turn|restore_actions|prompt|resume_queue)$/.test(request.type),
+					)
+					.map((request) => request.type),
+			).toEqual(staging ? ["stage_next_turn", "restore_actions"] : ["restore_next_turn"]);
+		},
+	);
+
+	it.each(["stage", "actions"] as const)(
+		"#178 retries staged recovery after %s refusal without starting work",
+		async (failure) => {
+			mockState.stagedNextTurnCapability = true;
+			mockState.prepareManifest = createAcceptedRecoveryManifest([
+				{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+			]);
+			if (failure === "stage") mockState.restoreNextTurnFailures = 1;
+			else mockState.restoreActionFailures = 1;
+			await performUpdateAndRunCoordinator();
+			expect(mockState.lastCoordinatorStatus?.phase).toBe("failed");
+			const recovery = JSON.parse(readFileSync(mockState.preparedManifestPath, "utf8")).recovery.entries[0];
+			expect(recovery.completed).toEqual(failure === "stage" ? [] : ["stage_next_turn"]);
+			expect(
+				mockState.requestPayloads.filter((request) => ["prompt", "resume_queue"].includes(request.type)),
+			).toEqual([]);
+			mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
+			mockState.requestPayloads = [];
+			const status = await runDaemonUpdateRestartCoordinator({
+				agentDir,
+				statusPath: join(agentDir, "retry.json"),
+				socketPath: mockState.socketPath,
+			});
+			expect(status.phase).toBe("complete");
+			expect(mockState.requestPayloads.map((request) => request.type)).toEqual(
+				failure === "stage"
+					? ["list", "stage_next_turn", "restore_actions", "resume_queue"]
+					: ["list", "restore_actions", "resume_queue"],
+			);
+		},
+	);
 
 	it.each(["no progress", "create only", "restore step"] as const)(
 		"#178 retry retains recovery only with progress: %s",

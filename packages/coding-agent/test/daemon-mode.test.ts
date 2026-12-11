@@ -2680,6 +2680,23 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it("#178 protects an idle child with pending context from passivation", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-context-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				createRuntime(command: DaemonCommand): Promise<ActiveSessionState>;
+				passivateIdleChildren(threshold: number, now: number, limit: number): Promise<number>;
+			};
+			await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			Object.assign(child.runtime.session, { hasPendingNextTurnContext: true });
+			expect(await internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).toBe(0);
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps ownership of a resident child until passivation succeeds", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-close-failure-"));
 		let releaseAbort!: () => void;
@@ -3552,6 +3569,7 @@ describe("pi-hpdal worker restart readiness", () => {
 
 	it.each([
 		["idle", {}, []],
+		["idle with next-turn context", { hasPendingNextTurnContext: true }, []],
 		[
 			"streaming/tools/bash/unfinished actions",
 			{
@@ -4785,6 +4803,45 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it.each(["restore_next_turn", "stage_next_turn"] as const)(
+		"#178 publishes pending context after %s",
+		async (type) => {
+			const { live, h, state } = await liveFixture();
+			Object.assign(state.runtime, { diagnostics: [] });
+			Reflect.deleteProperty(h.internals, "scheduleRosterFlush");
+			const worker = h.internals as unknown as { clients: Set<DaemonSocketClient>; flushRoster(): void };
+			worker.clients.add(h.client);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setImmediate", "clearImmediate"] });
+			try {
+				worker.flushRoster();
+				h.written.length = 0;
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({
+						id: "pending",
+						type,
+						activeSessionId: state.activeSessionId,
+						messages: [{ role: "custom", customType: "saved", content: "context", display: false, timestamp: 1 }],
+					}),
+				);
+				expect(h.frames().find((frame) => frame.type === "response")).toMatchObject({ success: true });
+				await vi.advanceTimersByTimeAsync(250);
+				const entries = h
+					.frames()
+					.filter((frame) => frame.type === "roster_delta")
+					.flatMap((frame) => frame.entries);
+				expect(entries).toEqual([
+					expect.objectContaining({
+						summary: expect.objectContaining({ hasPendingNextTurnContext: true, isSessionActive: false }),
+					}),
+				]);
+			} finally {
+				vi.useRealTimers();
+				await live.cleanup();
+			}
+		},
+	);
 
 	it("lists deferred forms and ages for a legacy tray subscriber and publishes open and dismiss counts", async () => {
 		const { live, h, state } = await liveFixture();
