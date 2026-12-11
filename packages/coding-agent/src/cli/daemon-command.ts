@@ -32,7 +32,7 @@ import {
 } from "../modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../modes/daemon/daemon-session-list.js";
 import {
-	DaemonSocketDirectoryError,
+	canConnectToDaemon,
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
 	normalizeSocketPath,
@@ -357,7 +357,7 @@ async function runDaemonClientCommand(parsed: ParsedDaemonClientCommand): Promis
 		parsed.repositoryRouted &&
 		(parsed.command === "list" || parsed.command === "sessions") &&
 		!(parsed.command === "list" ? parseListArgs : parseSessionsArgs)(parsed.positionals).all &&
-		!(await canConnectToDaemon(parsed.socketPath, 250))
+		!(await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250))
 	) {
 		if (parsed.json) printJson({ sessions: [] });
 		else console.log("No active agents.");
@@ -485,7 +485,7 @@ async function runShutdown(client: DaemonClient, args: string[], json: boolean):
 
 async function runOpen(parsed: ParsedDaemonClientCommand): Promise<void> {
 	const sessionArgs = parseSessionArgs(parsed.positionals);
-	if (!(await canConnectToDaemon(parsed.socketPath, 250))) {
+	if (!(await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250))) {
 		await runStart({ ...parsed, command: "start", positionals: sessionArgs.daemonArgs });
 	}
 
@@ -896,7 +896,7 @@ export async function runStart(
 	options: { readonly quiet?: boolean } = {},
 ): Promise<void> {
 	ensureSharedDefaultDaemonSocketDir(parsed.socketPath);
-	if (await canConnectToDaemon(parsed.socketPath, 250)) {
+	if (await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250)) {
 		if (!options.quiet) console.log(`Daemon already running on ${parsed.socketPath}`);
 		return;
 	}
@@ -926,7 +926,7 @@ export async function runStart(
 
 	const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
 	while (Date.now() < deadline) {
-		if (await canConnectToDaemon(parsed.socketPath, 250)) {
+		if (await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250)) {
 			if (!options.quiet) console.log(`Daemon started on ${parsed.socketPath} (pid ${child.pid})`);
 			return;
 		}
@@ -953,19 +953,6 @@ async function runPsCommand(parsed: ParsedDaemonClientCommand): Promise<void> {
 		return;
 	}
 	await runPs(parsed.json);
-}
-
-async function canConnectToDaemon(socketPath: string, timeoutMs: number): Promise<boolean> {
-	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(timeoutMs);
-		return true;
-	} catch (error) {
-		if (error instanceof DaemonSocketDirectoryError) throw error;
-		return false;
-	} finally {
-		client.close();
-	}
 }
 
 async function runList(client: DaemonClient, args: string[], json: boolean): Promise<void> {

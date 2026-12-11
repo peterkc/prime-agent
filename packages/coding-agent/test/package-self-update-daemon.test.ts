@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import * as readline from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ensureInteractiveDaemonRunning } from "../src/cli/daemon-launch.js";
+import { ensureInteractiveDaemonRunning, probeRunningDaemonSessions } from "../src/cli/daemon-launch.js";
 import type * as DaemonUpdateRestartModule from "../src/cli/daemon-update-restart.js";
 import {
 	acquireDaemonUpdateRestartCoordinator,
@@ -38,6 +39,7 @@ import {
 import type * as AtomicFileModule from "../src/utils/atomic-file.js";
 
 vi.mock("node:fs", { spy: true });
+vi.mock("node:readline", { spy: true });
 
 vi.mock("../src/config.js", async (orig) => ({ ...(await orig<object>()), VERSION: "0.9.8" }));
 
@@ -792,6 +794,66 @@ describe("self-update daemon restart", () => {
 			logSpy.mockRestore();
 		}
 	});
+
+	// test-policy: allow conditional-or-disabled-test -- Unix directory modes do not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32").each(["force", "decline", "accept"] as const)(
+		"#175 update with unsafe shared directory: %s",
+		async (choice) => {
+			vi.stubEnv("TMPDIR", join(tempDir, "é".repeat(60)));
+			const dir = defaultDaemonSocketDir();
+			const socketPath = join(dir, "daemon.sock");
+			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+			const log = vi.spyOn(console, "log").mockImplementation(() => {});
+			const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+			Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+			const originalProbe = vi.mocked(probeRunningDaemonSessions).getMockImplementation()!;
+			const originalCoordinator = vi.mocked(launchDaemonUpdateRestartCoordinator).getMockImplementation()!;
+			const probe = vi.mocked(probeRunningDaemonSessions).mockImplementationOnce(async () => {
+				ensureSharedDefaultDaemonSocketDir(socketPath);
+				return { reachable: false };
+			});
+			const coordinator = vi.mocked(launchDaemonUpdateRestartCoordinator).mockImplementationOnce(async () => {
+				ensureSharedDefaultDaemonSocketDir(socketPath);
+				throw new Error("expected directory refusal");
+			});
+			const question = vi.fn((_prompt: string, answer: (value: string) => void) =>
+				answer(choice === "accept" ? "y" : "n"),
+			);
+			const prompt = vi
+				.spyOn(readline, "createInterface")
+				.mockReturnValue({ question, close: vi.fn() } as unknown as readline.Interface);
+			try {
+				mkdirSync(dir, { mode: 0o700 });
+				chmodSync(dir, 0o755);
+				await expect(
+					handlePackageCommand([
+						"update",
+						"--self",
+						"--daemon-socket",
+						socketPath,
+						...(choice === "force" ? ["--force"] : []),
+					]),
+				).resolves.toBe(true);
+				expect(question).toHaveBeenCalledTimes(choice === "force" ? 0 : 1);
+				expect(mockState.calls.some((call) => call.startsWith("spawn:npm "))).toBe(choice !== "decline");
+				expect(process.exitCode).toBe(choice === "decline" ? 1 : undefined);
+				if (choice !== "decline")
+					expect(error).toHaveBeenCalledWith(
+						expect.stringContaining("updated, but could not coordinate the daemon restart"),
+					);
+			} finally {
+				probe.mockReset().mockImplementation(originalProbe);
+				coordinator.mockReset().mockImplementation(originalCoordinator);
+				prompt.mockRestore();
+				error.mockRestore();
+				log.mockRestore();
+				if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+				else Reflect.deleteProperty(process.stdin, "isTTY");
+				vi.unstubAllEnvs();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("defers the exact custom-socket restart to the interactive parent", async () => {
 		process.env[SELF_UPDATE_INTERACTIVE_CHILD_ENV] = "1";

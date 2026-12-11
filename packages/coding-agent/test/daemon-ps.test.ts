@@ -50,6 +50,7 @@ async function withPrivateSocketDir(run: (dir: string, root: string) => Promise<
 	vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
 	vi.stubEnv(ENV_AGENT_DIR, root);
 	const dir = defaultDaemonSocketDir();
+	const exitCode = process.exitCode;
 	try {
 		mkdirSync(dir, { mode: 0o700 });
 		await run(dir, root);
@@ -61,6 +62,7 @@ async function withPrivateSocketDir(run: (dir: string, root: string) => Promise<
 		vi.mocked(childProcess.signalProcessGroupIfHeld).mockReset();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
+		process.exitCode = exitCode;
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -159,10 +161,64 @@ it.skipIf(process.platform === "win32").each(["SIGTERM", "SIGKILL"] as const)(
 		}),
 );
 
+// test-policy: allow conditional-or-disabled-test -- Unix socket modes and signals are not used on Windows.
+it.skipIf(process.platform === "win32").each(["shutdown unreachable", "shutdown unresponsive", "reap"] as const)(
+	"#175 %s refuses TERM when the shared socket directory becomes unsafe",
+	async (action) =>
+		withPrivateSocketDir(async (dir) => {
+			const socketPath = join(dir, "repo.sock");
+			const pid = 23456;
+			vi.spyOn(cp, "spawnSync").mockImplementation((command) =>
+				scanFixture(
+					command === "ss"
+						? `u_str LISTEN 0 4096 ${socketPath} 123 * 0 users:(("${APP_NAME}",pid=${pid},fd=3))`
+						: "",
+				),
+			);
+			let probes = 0;
+			vi.spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {
+				if (action === "shutdown unresponsive") {
+					++probes;
+					if (probes === 3) {
+						vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5001);
+					}
+					if (probes === 4) {
+						vi.mocked(Date.now).mockRestore();
+						chmodSync(dir, 0o755);
+					}
+					return;
+				}
+				if (++probes === (action === "reap" ? 2 : 3)) chmodSync(dir, 0o755);
+				throw new Error("ECONNREFUSED");
+			});
+			vi.spyOn(DaemonClient.prototype, "waitForHello").mockResolvedValue({
+				type: "daemon_hello",
+				socketPath,
+				protocol: { ...DAEMON_PROTOCOL_INFO, version: 0 },
+				appVersion: VERSION,
+				clientId: "test",
+				serverCapabilities: [],
+			});
+			vi.spyOn(DaemonClient.prototype, "request").mockResolvedValue({
+				type: "response",
+				command: "list",
+				success: true,
+				data: { sessions: [] },
+			});
+			vi.spyOn(childProcess, "isProcessAlive").mockImplementation((target) => target === process.pid);
+			const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+			const result = await (action === "reap" ? runReap(true, true) : runShutdownAll(true, true)).catch(
+				(error: unknown) => error,
+			);
+			expect(signal.mock.calls.filter(([target]) => target === pid)).toEqual([]);
+			expect(String(result)).toContain("0700 permissions");
+		}),
+);
+
 // test-policy: allow conditional-or-disabled-test -- Unix socket directories and process groups are not used on Windows.
-it.skipIf(process.platform === "win32")(
-	"#175 forced shutdown preserves workers in a newly unsafe shared directory",
-	async () =>
+it.skipIf(process.platform === "win32").each(["SIGTERM", "SIGKILL"] as const)(
+	"#175 forced shutdown preserves workers when %s is refused in a newly unsafe shared directory",
+	async (blocked) =>
 		withPrivateSocketDir(async (dir, root) => {
 			const supervisorSocketPath = join(root, "custom.sock");
 			const pid = 23456;
@@ -184,7 +240,7 @@ it.skipIf(process.platform === "win32")(
 			vi.spyOn(cp, "spawnSync").mockReturnValue(scanFixture());
 			let probes = 0;
 			vi.spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {
-				if (++probes === 3) chmodSync(dir, 0o755);
+				if (++probes === 3 && blocked === "SIGTERM") chmodSync(dir, 0o755);
 				throw new Error("supervisor not listening");
 			});
 			let running = true;
@@ -193,12 +249,16 @@ it.skipIf(process.platform === "win32")(
 				(target) => target === process.pid || (target === pid && running),
 			);
 			vi.spyOn(childProcess, "processGroupHasLiveMember").mockReturnValue(false);
-			const signal = vi.spyOn(childProcess, "signalProcessGroupIfHeld").mockImplementation(() => {
+			const signal = vi.spyOn(childProcess, "signalProcessGroupIfHeld").mockImplementation((_pid, kind) => {
+				if (blocked === "SIGKILL" && kind === "SIGTERM") {
+					chmodSync(dir, 0o755);
+					return true;
+				}
 				running = false;
 				return true;
 			});
 			const result = await runShutdownAll(true, true).catch((error: unknown) => error);
-			expect(signal).not.toHaveBeenCalled();
+			expect(signal.mock.calls).toEqual(blocked === "SIGKILL" ? [[pid, "SIGTERM"]] : []);
 			expect(existsSync(descriptorPath)).toBe(true);
 			expect(String(result)).toContain("0700 permissions");
 		}),
@@ -207,53 +267,41 @@ it.skipIf(process.platform === "win32")(
 // test-policy: allow conditional-or-disabled-test -- Unix socket files and directory modes are not used by Windows named pipes.
 it.skipIf(process.platform === "win32").each(["ps", "reap", "force", "during probe", "empty dir"] as const)(
 	"#175 %s refuses an unsafe shared directory without changing its listener",
-	async (action) => {
-		const root = mkdtempSync("/tmp/pa175-ps-");
-		vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
-		vi.stubEnv(ENV_AGENT_DIR, root);
-		const dir = defaultDaemonSocketDir();
-		const socketPath = join(dir, "repo.sock");
-		mkdirSync(dir, { mode: 0o700 });
-		const server = createServer((socket) => socket.destroy());
-		try {
-			if (action !== "empty dir") {
-				await new Promise<void>((resolve, reject) => server.listen(socketPath, resolve).once("error", reject));
+	async (action) =>
+		withPrivateSocketDir(async (dir) => {
+			const socketPath = join(dir, "repo.sock");
+			const server = createServer((socket) => socket.destroy());
+			try {
+				if (action !== "empty dir") {
+					await new Promise<void>((resolve, reject) => server.listen(socketPath, resolve).once("error", reject));
+				}
+				if (action === "during probe") {
+					const connect = DaemonClient.prototype.connect;
+					vi.spyOn(DaemonClient.prototype, "connect").mockImplementationOnce(async function (
+						this: DaemonClient,
+						timeoutMs,
+					) {
+						chmodSync(dir, 0o755);
+						await connect.call(this, timeoutMs);
+					});
+				} else chmodSync(dir, 0o755);
+				vi.spyOn(cp, "spawnSync").mockReturnValue(
+					scanFixture(
+						action === "force"
+							? `u_str LISTEN 0 4096 ${socketPath} 123 * 0 users:(("${APP_NAME}",pid=123,fd=3))`
+							: "",
+					),
+				);
+				const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+				const task = action === "reap" || action === "force" ? runReap(true, action === "force") : runPs(true);
+				await expect(task).rejects.toThrow(/0700 permissions/);
+				expect(existsSync(socketPath)).toBe(action !== "empty dir");
+				expect(server.listening).toBe(action !== "empty dir");
+				expect(kill).not.toHaveBeenCalled();
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
 			}
-			if (action === "during probe") {
-				const connect = DaemonClient.prototype.connect;
-				vi.spyOn(DaemonClient.prototype, "connect").mockImplementationOnce(async function (
-					this: DaemonClient,
-					timeoutMs,
-				) {
-					chmodSync(dir, 0o755);
-					await connect.call(this, timeoutMs);
-				});
-			} else chmodSync(dir, 0o755);
-			vi.spyOn(cp, "spawnSync").mockReturnValue({
-				pid: 123,
-				status: 0,
-				signal: null,
-				output: [],
-				stderr: "",
-				stdout:
-					action === "force"
-						? `u_str LISTEN 0 4096 ${socketPath} 123 * 0 users:(("${APP_NAME}",pid=123,fd=3))`
-						: "",
-			});
-			const kill = vi.spyOn(process, "kill").mockReturnValue(true);
-			const task = action === "reap" || action === "force" ? runReap(true, action === "force") : runPs(true);
-			await expect(task).rejects.toThrow(/0700 permissions/);
-			expect(existsSync(socketPath)).toBe(action !== "empty dir");
-			expect(server.listening).toBe(action !== "empty dir");
-			expect(kill).not.toHaveBeenCalled();
-		} finally {
-			await new Promise<void>((resolve) => server.close(() => resolve()));
-			vi.restoreAllMocks();
-			vi.unstubAllEnvs();
-			rmSync(dir, { recursive: true, force: true });
-			rmSync(root, { recursive: true, force: true });
-		}
-	},
+		}),
 );
 
 describe("pi-dkwcu shared session folders", () => {

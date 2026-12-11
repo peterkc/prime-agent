@@ -176,7 +176,7 @@ async function prepareUnixDaemonSocketPath(socketPath: string, lease?: DaemonSoc
 	}
 
 	if (lease) assertSocketLeaseHeld(socketPath, lease);
-	unlinkSync(socketPath);
+	withCheckedDaemonSocketDir(socketPath, () => unlinkSync(socketPath));
 }
 
 export function restrictDaemonSocketPath(socketPath: string): void {
@@ -264,7 +264,7 @@ function cleanupUnixDaemonSocketPath(socketPath: string, expectedIdentity?: Daem
 			return;
 		}
 	}
-	unlinkSync(socketPath);
+	withCheckedDaemonSocketDir(socketPath, () => unlinkSync(socketPath));
 }
 
 function assertSocketLease(socketPath: string, lease: DaemonSocketPathLease): void {
@@ -312,6 +312,29 @@ export function defaultDaemonSocketDir(): string {
 
 export class DaemonSocketDirectoryError extends Error {}
 
+interface DaemonProbeClient {
+	connect(timeoutMs: number): Promise<void>;
+	close(): void;
+}
+
+/** Only classify failures from the connection attempt, not subsequent RPCs. */
+export async function connectDaemonIfListening(client: DaemonProbeClient, timeoutMs: number): Promise<boolean> {
+	try {
+		await client.connect(timeoutMs);
+		return true;
+	} catch (error) {
+		client.close();
+		if (error instanceof DaemonSocketDirectoryError) throw error;
+		return false;
+	}
+}
+
+export async function canConnectToDaemon(client: DaemonProbeClient, timeoutMs: number): Promise<boolean> {
+	if (!(await connectDaemonIfListening(client, timeoutMs))) return false;
+	client.close();
+	return true;
+}
+
 export function ensureSharedDefaultDaemonSocketDir(socketPath?: string): void {
 	if (process.platform === "win32") return;
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
@@ -324,13 +347,19 @@ export function ensureSharedDefaultDaemonSocketDir(socketPath?: string): void {
 }
 
 /** Read-only consumers must not create the directory merely to inspect it. */
-export function assertExistingSharedDefaultDaemonSocketDir(): void {
+export function assertExistingSharedDefaultDaemonSocketDir(socketPath?: string): void {
 	const { dir, sharedParent } = defaultDaemonSocketLocation();
-	if (!sharedParent) return;
+	if (!sharedParent || (socketPath !== undefined && dirname(normalizeSocketPath(socketPath)) !== dir)) return;
 	const existing = lstatSync(dir, { throwIfNoEntry: false });
 	if (!existing) return;
 	assertSafeSharedParent();
 	assertDaemonSocketDir(dir, existing, true);
+}
+
+/** Recheck immediately before a destructive operation on a daemon or its socket. */
+export function withCheckedDaemonSocketDir<T>(socketPath: string, action: () => T): T {
+	assertExistingSharedDefaultDaemonSocketDir(socketPath);
+	return action();
 }
 
 function ensureSharedDaemonSocketDir(dir: string): void {

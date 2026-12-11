@@ -451,6 +451,26 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 		}
 	});
 
+	it(
+		"#175 server cleanup preserves a socket in an unsafe shared directory",
+		withTempRoot(async (_root, fallbackDir) => {
+			const socketPath = join(fallbackDir, "daemon.sock");
+			const lease = await acquireDaemonSocketPathLease(socketPath);
+			const listener = createServer();
+			try {
+				await new Promise<void>((resolve, reject) => listener.listen(socketPath, resolve).once("error", reject));
+				const identity = getDaemonSocketIdentity(socketPath);
+				chmodSync(fallbackDir, 0o755);
+				cleanupDaemonSocketPath(socketPath, identity, lease);
+				expect(existsSync(socketPath)).toBe(true);
+			} finally {
+				chmodSync(fallbackDir, 0o700);
+				await lease?.release();
+				await new Promise<void>((resolve) => listener.close(() => resolve()));
+			}
+		}),
+	);
+
 	it.each([501, 12345])("preserves the exact legacy path at the worker limit (uid %s)", (uid) => {
 		vi.spyOn(process, "getuid").mockReturnValue(uid);
 		const suffix = `prime-agent-${uid}`;

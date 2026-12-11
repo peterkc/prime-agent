@@ -18,7 +18,11 @@ import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getDaemonLogPath, VERSION } from "../src/config.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketDir, defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
+import {
+	DaemonSocketDirectoryError,
+	defaultDaemonSocketDir,
+	defaultDaemonSocketPath,
+} from "../src/modes/daemon/daemon-socket.js";
 import * as childProcess from "../src/utils/child-process.js";
 
 vi.mock("node:fs", { spy: true });
@@ -195,6 +199,65 @@ it.skipIf(process.platform === "win32").each([
 		vi.unstubAllEnvs();
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("#175 shutdown reports the first connection's directory refusal", async () => {
+	const error = new DaemonSocketDirectoryError("unsafe directory");
+	const connection = vi
+		.spyOn(DaemonClient.prototype, "connect")
+		.mockRejectedValueOnce(error)
+		.mockRejectedValue(new Error("ECONNREFUSED"));
+	try {
+		await expect(shutdownDaemonAndWait("unused.sock")).rejects.toBe(error);
+	} finally {
+		connection.mockRestore();
+	}
+});
+
+// test-policy: allow conditional-or-disabled-test -- Unix socket paths are not used on Windows.
+it.skipIf(process.platform === "win32").each(["absent", "not listening"] as const)(
+	"#175 accepts a genuinely %s endpoint",
+	async (kind) => {
+		const dir = mkdtempSync(join(tmpdir(), "pa175-probe-"));
+		const socketPath = join(dir, "daemon.sock");
+		try {
+			if (kind === "not listening") writeFileSync(socketPath, "");
+			await expect(probeDaemonVersion(socketPath)).resolves.toEqual({ status: "absent" });
+			await expect(probeRunningDaemonSessions(socketPath)).resolves.toEqual({ reachable: false });
+			await expect(shutdownDaemonAndWait(socketPath)).resolves.toBe(true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it("#175 stale-daemon replacement reports its connection refusal", async () => {
+	const error = new DaemonSocketDirectoryError("unsafe directory");
+	const connection = vi
+		.spyOn(DaemonClient.prototype, "connect")
+		.mockResolvedValueOnce()
+		.mockRejectedValueOnce(error)
+		.mockRejectedValue(new Error("ECONNREFUSED"));
+	const greeting = vi.spyOn(DaemonClient.prototype, "waitForHello").mockResolvedValue({
+		type: "daemon_hello",
+		socketPath: "unused.sock",
+		protocol: { name: "prime-agent.daemon", version: DAEMON_PROTOCOL_VERSION },
+		appVersion: VERSION,
+		schemaId: "old",
+		clientId: "test",
+		serverCapabilities: [],
+	});
+	const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+		throw new Error("unexpected spawn");
+	});
+	try {
+		await expect(ensureInteractiveDaemonRunning("unused.sock")).rejects.toBe(error);
+		expect(spawn).not.toHaveBeenCalled();
+	} finally {
+		connection.mockRestore();
+		greeting.mockRestore();
+		spawn.mockRestore();
 	}
 });
 

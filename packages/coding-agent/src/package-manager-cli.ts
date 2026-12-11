@@ -2098,7 +2098,12 @@ export async function handlePackageCommand(args: string[]): Promise<boolean> {
 					}
 					// Confirm before the install, since upgrading the daemon afterward stops and resumes busy work.
 					const daemonSocketPath = resolveUpdateDaemonSocketPath(options.daemonSocketPath);
-					const daemonProbe = await probeRunningDaemonSessions(daemonSocketPath);
+					const daemonProbe = await probeRunningDaemonSessions(daemonSocketPath).catch(
+						(error): RunningDaemonProbe => {
+							if (error instanceof DaemonSocketDirectoryError) return { reachable: true };
+							throw error;
+						},
+					);
 					if (!(await confirmDaemonSessionLossBeforeUpdate(daemonProbe, options.force))) {
 						if (process.stdin.isTTY) {
 							console.log(chalk.dim("Update cancelled."));
