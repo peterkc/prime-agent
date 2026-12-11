@@ -1,0 +1,1 @@
+- Fixed the loss of unwritten next-turn notes after an interrupted or failed turn.

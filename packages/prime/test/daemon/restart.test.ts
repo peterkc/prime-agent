@@ -27,6 +27,7 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	type SessionInput,
 	type SessionInputPort,
 	SessionManager,
 	SettingsManager,
@@ -37,7 +38,7 @@ import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { type Descriptor, type Reply, request, type WorkerCommand } from "../../src/daemon/protocol.ts";
 import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { serveWorker } from "../../src/daemon/worker.ts";
+import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import ipython from "../../src/ipython.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 
@@ -717,6 +718,100 @@ it("replays a queued custom message without display on the next prompt", async (
 	]);
 });
 
+function nextTurnNote(content: string) {
+	return {
+		type: "custom",
+		behavior: "nextTurn",
+		message: { customType: "queued-note", content, display: false },
+	} as const;
+}
+
+it("recovers one saved note and one model-context copy after a committed append failure (#211)", async () => {
+	const faux = fauxProvider();
+	const agentDir = join(dir, "a");
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(agentDir, "auth.json"),
+		modelsPath: join(agentDir, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+	const sessionPath = join(dir, "note-append.jsonl");
+	const committed: boolean[] = [];
+	const bind = DaemonInput.prototype.bind;
+	vi.spyOn(DaemonInput.prototype, "bind").mockImplementationOnce(function (this: DaemonInput, port) {
+		bind.call(this, {
+			...port,
+			async run(inputs, valid) {
+				const result = await port.run(inputs, valid);
+				committed.push(result);
+				return result;
+			},
+		});
+	});
+	const { inputController, close } = await openHostedSession({
+		descriptor: { activeSessionId: "note-append", cwd: dir, sessionPath },
+		agentDir,
+		modelRuntime,
+		selection: { model: faux.getModel() },
+		create: { depth: 0 },
+	});
+	cleanups.push(() => close("restart"));
+	async function prompt(text: string) {
+		await inputController.admit({ type: "user", behavior: "prompt", text }).accepted;
+		await inputController.waitForIdle();
+	}
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await prompt("warm up the transcript");
+
+	const note = nextTurnNote("a unique next-turn note");
+	const append = DaemonStorage.prototype.append;
+	const injected = vi.fn(() => {
+		throw new Error("one-shot note append failure");
+	});
+	vi.spyOn(DaemonStorage.prototype, "append").mockImplementation(function (this: DaemonStorage, path, entry) {
+		if (
+			path === sessionPath &&
+			entry.type === "custom_message" &&
+			entry.customType === note.message.customType &&
+			!injected.mock.calls.length
+		)
+			injected();
+		append.call(this, path, entry);
+	});
+	const savedNotes = () =>
+		SessionManager.open(sessionPath)
+			.getEntries()
+			.flatMap((entry) =>
+				entry.type === "custom_message" && entry.customType === note.message.customType ? [entry.content] : [],
+			);
+	await inputController.admit(note).accepted;
+	await prompt("first trigger");
+	expect(injected).toHaveBeenCalledTimes(1);
+	expect(committed).toEqual([true, true]);
+	expect(savedNotes()).toEqual([]);
+
+	const requestNoteCounts: number[] = [];
+	faux.setResponses([
+		(context) => {
+			requestNoteCounts.push(
+				context.messages
+					.flatMap((message) => {
+						if (message.role !== "user") return [];
+						if (typeof message.content === "string") return [message.content];
+						return message.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+					})
+					.filter((text) => text === note.message.content).length,
+			);
+			return fauxAssistantMessage("continued");
+		},
+	]);
+	await prompt("next trigger");
+	expect({ durable: savedNotes(), requestNoteCounts }).toEqual({
+		durable: [note.message.content],
+		requestNoteCounts: [1],
+	});
+});
+
 it("logs recovered input preparation failure without replay", async () => {
 	const worker = workerFixture();
 	const path = makeTranscript(worker);
@@ -756,6 +851,103 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 		);
 	return { lease, controller, messages };
 }
+
+it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
+	"keeps only unwritten next-turn notes in order after %s (#211)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const first = nextTurnNote("first");
+		const second = nextTurnNote("second");
+		const later = nextTurnNote("later");
+		const written: string[] = [];
+		let runs = 0;
+		const f = controllerFixture({
+			async run(inputs, valid) {
+				if (++runs === 1) {
+					selected.resolve();
+					await finish.promise;
+					if (ending === "user stop") return valid();
+					if (ending === "committed return") return true;
+					if (ending === "partial throw") {
+						const writtenNote = inputs.find((input) => input === first);
+						if (!writtenNote) throw new Error("first note was not selected");
+						deliver(writtenNote);
+					}
+					throw new Error("fixture run failed");
+				}
+				for (const input of inputs) if (input.type === "custom") deliver(input);
+				return true;
+			},
+		});
+		function deliver(input: SessionInput) {
+			f.controller.delivered(input);
+			if (input.type === "custom") written.push(String(input.message.content));
+		}
+		const firstTicket = f.controller.admit(first);
+		f.controller.admit(second);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+		await selected.promise;
+		f.controller.admit(later);
+		if (ending === "user stop") f.controller.suspend("user-stop");
+		finish.resolve();
+		await f.controller.waitForIdle();
+		expect(runs).toBe(1);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		await f.controller.waitForIdle();
+		expect(written).toEqual(["first", "second", "later"]);
+		await firstTicket.completed;
+		expect(runs).toBe(2);
+	},
+);
+
+it("holds a selected note once when the suspended run throws, then restores it on a new trigger (#211)", async () => {
+	const selected = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const note = nextTurnNote("selected note");
+	const oldRun = vi.fn<SessionInputPort["run"]>(async (inputs) => {
+		for (const input of inputs) if (input.type === "user") old.controller.delivered(input);
+		selected.resolve();
+		await finish.promise;
+		throw new Error("fixture run failed during restart");
+	});
+	const old = controllerFixture({ run: oldRun });
+	old.controller.admit(note);
+	old.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+	await selected.promise;
+	old.controller.suspend("restart");
+	finish.resolve();
+	await old.controller.waitForIdle();
+	old.controller.hold(old.lease);
+	const path = `${old.lease.sessionPath}.held-inputs.json`;
+	expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ input: note }]);
+	expect(oldRun).toHaveBeenCalledTimes(1);
+	expect(old.controller.queuedCount).toBe(0);
+
+	// Restart replaces the controller and uses the same durable held-input file.
+	const written: SessionInput[] = [];
+	const recovered = new DaemonInput();
+	recovered.bind({
+		busy: () => false,
+		transcript: () => [],
+		inject: async () => {},
+		append: () => {},
+		async run(inputs) {
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				recovered.delivered(input);
+			}
+			return true;
+		},
+	});
+	recovered.recover(old.lease);
+	await recovered.waitForIdle();
+	expect(written).toEqual([]);
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+	recovered.admit({ type: "user", behavior: "prompt", text: "resume" });
+	await recovered.waitForIdle();
+	expect(written).toEqual([note]);
+});
 
 it("holds the in-flight prompt that is interrupted during preparation", async () => {
 	const preparing = Promise.withResolvers<void>();
