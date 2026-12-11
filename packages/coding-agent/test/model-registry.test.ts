@@ -1442,6 +1442,7 @@ describe("ModelRegistry", () => {
 
 	describe("auth refresh across processes", () => {
 		test("refreshAvailableModels returns while provider catalog refresh is still pending", async () => {
+			vi.stubEnv("PI_OFFLINE", "0");
 			vi.stubEnv("OPENAI_API_KEY", "test-openai-key");
 			const registry = ModelRegistry.inMemory(authStorage);
 			let providerCatalogRequested = false;
@@ -1464,6 +1465,11 @@ describe("ModelRegistry", () => {
 		});
 
 		test("model catalog includes unauthenticated public models and hides private Prime routes", async () => {
+			vi.stubEnv("PI_OFFLINE", "0");
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response("not found", { status: 404 })),
+			);
 			const savedPrimeApiKey = process.env.PRIME_API_KEY;
 			const savedOpenAiApiKey = process.env.OPENAI_API_KEY;
 			delete process.env.PRIME_API_KEY;
@@ -1887,6 +1893,7 @@ describe("subagent Prime Inference discovery", () => {
 	test("finds a newly fetched public Prime Inference model without opening the picker", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-subagent-models-"));
 		try {
+			vi.stubEnv("PI_OFFLINE", "0");
 			const auth = AuthStorage.create(join(directory, "auth.json"));
 			auth.set("prime-inference", { type: "api_key", key: "prime-key" });
 			const registry = ModelRegistry.create(auth, join(directory, "models.json"));
@@ -1928,6 +1935,7 @@ describe("subagent Prime Inference discovery", () => {
 			).toBe(true);
 		} finally {
 			vi.unstubAllGlobals();
+			vi.unstubAllEnvs();
 			rmSync(directory, { recursive: true, force: true });
 		}
 	});
@@ -1938,11 +1946,13 @@ describe("issue #702 codex model discovery client version", () => {
 	let codexTempDir: string;
 
 	beforeEach(() => {
+		vi.stubEnv("PI_OFFLINE", "0");
 		codexTempDir = mkdtempSync(join(tmpdir(), "codex-client-version-"));
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
+		vi.unstubAllEnvs();
 		rmSync(codexTempDir, { recursive: true, force: true });
 	});
 
