@@ -43,6 +43,7 @@ export interface DeliveryRecord {
 	started: boolean;
 	durable: boolean;
 	ownerActionId: string;
+	recovered?: true;
 }
 
 export interface SessionTurnPayload {

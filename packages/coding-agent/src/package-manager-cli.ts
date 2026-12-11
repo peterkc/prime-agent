@@ -52,7 +52,11 @@ import {
 	VERSION,
 } from "./config.js";
 import type { SessionActionRecoverySnapshot } from "./core/agent-session.js";
-import { SESSION_ACTION_RECOVERY_FORMAT_VERSION } from "./core/agent-session.js";
+import {
+	classifyNextTurnContext,
+	isRlmTerminalNotice,
+	SESSION_ACTION_RECOVERY_FORMAT_VERSION,
+} from "./core/agent-session.js";
 import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.js";
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
@@ -766,6 +770,7 @@ function isSessionActionRecoveryAction(value: unknown): value is SessionActionRe
 				isRecord(record) &&
 				typeof record.id === "string" &&
 				(record.role === "primary" || record.role === "prefix" || record.role === "next_turn") &&
+				(record.recovered === undefined || record.recovered === true) &&
 				record.ownerActionId === value.id &&
 				isQueuedAgentMessage(record.message),
 		) &&
@@ -869,6 +874,9 @@ function parseDaemonUpdateRestartSession(value: unknown): DaemonUpdateRestartSes
 		queue: {
 			actions: parseSessionActionRecoverySnapshot(queue.actions),
 			nextTurn: readCustomMessages(queue.nextTurn, "queue.nextTurn"),
+			...(queue.ordinaryNextTurn !== undefined
+				? { ordinaryNextTurn: readCustomMessages(queue.ordinaryNextTurn, "queue.ordinaryNextTurn") }
+				: {}),
 		},
 		shouldResume: readBoolean(value.shouldResume, "shouldResume"),
 		wasStreaming: readBoolean(value.wasStreaming, "wasStreaming"),
@@ -883,6 +891,7 @@ function parseDaemonUpdateRestartSession(value: unknown): DaemonUpdateRestartSes
 const RESTORE_STEPS = [
 	"append_custom_message",
 	"restore_next_turn",
+	"stage_next_turn",
 	"restore_actions",
 	"prompt",
 	"resume_queue",
@@ -897,7 +906,12 @@ interface SessionRestoreProgress {
 }
 
 interface PreparedRestartManifest extends DaemonUpdateRestartManifest {
-	recovery?: { ownerToken?: string; successorStarted: boolean; entries: SessionRestoreProgress[] };
+	recovery?: {
+		ownerToken?: string;
+		successorStarted: boolean;
+		entries: SessionRestoreProgress[];
+		releaseReason?: string;
+	};
 }
 
 function isRestoreStep(value: unknown): value is RestoreStep {
@@ -934,7 +948,12 @@ function parseRestoreProgress(value: unknown, total: number): PreparedRestartMan
 		}
 		return { activeSessionId, completed: entry.completed, inFlight: entry.inFlight, complete: entry.complete };
 	});
-	return { ownerToken, successorStarted: value.successorStarted, entries };
+	return {
+		ownerToken,
+		successorStarted: value.successorStarted,
+		entries,
+		releaseReason: readOptionalString(value.releaseReason, "recovery.releaseReason"),
+	};
 }
 
 function parseDaemonUpdateRestartManifest(value: unknown): PreparedRestartManifest {
@@ -1281,10 +1300,41 @@ async function restoreDaemonUpdateRestartSession(
 			);
 		}
 	}
-	if (session.queue.nextTurn.length > 0) {
-		await runStep({ type: "restore_next_turn", activeSessionId, messages: session.queue.nextTurn }, 30000);
+	const messages = [...(session.queue.ordinaryNextTurn ?? []), ...session.queue.nextTurn];
+	const { ordinary, recovered } = classifyNextTurnContext(messages);
+	const hasContext = recovered.length > 0 || ordinary.length > 0;
+	if (hasContext && !client.hello) await client.waitForHello();
+	const stageNextTurn =
+		hasContext &&
+		!progress.completed.includes("restore_next_turn") &&
+		(progress.completed.includes("stage_next_turn") ||
+			(!progress.completed.includes("restore_actions") &&
+				client.supportsServerCapability("staged_next_turn_recovery")));
+	if (hasContext) {
+		const nextTurnRestored = await runStep(
+			stageNextTurn
+				? {
+						type: "stage_next_turn",
+						activeSessionId,
+						messages: recovered,
+						...(ordinary.length > 0 ? { ordinaryMessages: ordinary } : {}),
+					}
+				: { type: "restore_next_turn", activeSessionId, messages },
+			30000,
+		);
+		if (stageNextTurn && !nextTurnRestored) {
+			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
+		}
 	}
-	if (session.shouldResume) {
+	const actions = session.queue.actions;
+	const restoredActions =
+		(stageNextTurn || (session.shouldResume && actions.actions.length > 0)) &&
+		(await runStep({ type: "restore_actions", activeSessionId, snapshot: actions }, 30000));
+	if (stageNextTurn && !restoredActions) {
+		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
+	}
+	const restoredTerminalNotices = stageNextTurn && recovered.some(isRlmTerminalNotice);
+	if (session.shouldResume || restoredTerminalNotices) {
 		const needsContinuationPrompt =
 			session.wasStreaming ||
 			session.wasCompacting ||
@@ -1292,9 +1342,7 @@ async function restoreDaemonUpdateRestartSession(
 			session.hadRunningRlmChildren ||
 			session.wasRetrying ||
 			session.hadAcceptedPromptInFlight;
-		const restoredQueuedWork =
-			session.queue.actions.actions.length > 0 &&
-			(await runStep({ type: "restore_actions", activeSessionId, snapshot: session.queue.actions }, 30000));
+		const restoredQueuedWork = (actions.actions.length > 0 || restoredTerminalNotices) && restoredActions;
 		const restoredAcceptedTurn =
 			restoredQueuedWork &&
 			session.queue.actions.actions.some(
@@ -1313,6 +1361,7 @@ async function restoreDaemonUpdateRestartSession(
 					activeSessionId,
 					message: UPDATE_RESTART_CONTINUATION_PROMPT,
 					expandPromptTemplates: false,
+					...(client.supportsServerCapability("staged_next_turn_recovery") ? { recoveryContinuation: true } : {}),
 				},
 				120000,
 			));
@@ -1576,6 +1625,70 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const { failures, ...counts } = progress;
 			statusWriter.update({ counts, failures });
 		};
+		const listRecoverySessions = async (
+			client: DaemonClient,
+			prepared: PreparedRestartManifest,
+		): Promise<unknown[]> => {
+			const listed = await client.request({ type: "list" }, 30000).catch((error: unknown) => {
+				reportRetained(prepared);
+				throw error;
+			});
+			if (!listed.success) {
+				reportRetained(prepared);
+				throw new Error(`Could not verify recovery sessions: ${listed.error}`);
+			}
+			if (!isRecord(listed.data) || !Array.isArray(listed.data.sessions)) {
+				reportRetained(prepared);
+				throw new Error("Could not verify recovery sessions: invalid session list");
+			}
+			return listed.data.sessions;
+		};
+		const releaseAbandonedContext = async (
+			client: DaemonClient,
+			prepared: PreparedRestartManifest,
+			reason: string,
+			sessions?: unknown[],
+		) => {
+			if (!client.supportsServerCapability("staged_next_turn_recovery")) return;
+			sessions ??= await listRecoverySessions(client, prepared);
+			let failed = false;
+			for (const entry of prepared.recovery?.entries ?? []) {
+				if (
+					!entry.activeSessionId ||
+					!sessions.some((summary) => isRecord(summary) && summary.activeSessionId === entry.activeSessionId) ||
+					entry.completed.includes("restore_actions") ||
+					(!entry.completed.includes("stage_next_turn") && entry.inFlight !== "stage_next_turn")
+				)
+					continue;
+				try {
+					const response = await client.request(
+						{ type: "release_next_turn", activeSessionId: entry.activeSessionId },
+						30000,
+					);
+					if (!response.success) throw new Error(response.error);
+				} catch (error) {
+					failed = true;
+					statusWriter.update({
+						warnings: [
+							...(statusWriter.current().warnings ?? []),
+							`Could not release staged recovery context for ${entry.activeSessionId}: ${formatUnknownError(error)}`,
+						],
+					});
+				}
+			}
+			if (failed && prepared.recovery) {
+				prepared.recovery.releaseReason = reason;
+				writeFileAtomicSync(pendingManifestPath(), `${JSON.stringify(prepared)}\n`, {
+					mode: 0o600,
+					fsync: true,
+					fsyncDir: true,
+				});
+				reportRetained(prepared, reason);
+				throw new Error(
+					"Could not release staged recovery context; retry to release it without replaying abandoned actions",
+				);
+			}
+		};
 		const restoreWithManifest = async (
 			prepared: PreparedRestartManifest,
 			ownerToken: string | undefined,
@@ -1606,6 +1719,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
 				statusWriter.update({ recoveryDisposition: undefined });
 			} else if (entries && before && entries.every((entry, index) => stepCount(entry) === before[index])) {
+				if (connectedClient) await releaseAbandonedContext(connectedClient, prepared, "a retry made no progress");
 				archiveManifest(path, "a retry made no progress");
 			} else reportRetained(prepared, result);
 			return result;
@@ -1659,24 +1773,22 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				const ownerToken = predecessor?.supervisorOwnerToken;
 				if (!ownerToken || ownerToken !== pending.recovery.ownerToken) {
 					archivePending("the recovery daemon identity changed");
-				} else if (pending.recovery.entries.some((entry) => entry.inFlight)) {
+				} else if (!pending.recovery.releaseReason && pending.recovery.entries.some((entry) => entry.inFlight)) {
+					await releaseAbandonedContext(
+						connectedClient,
+						pending,
+						"a previous restore step has an unknown outcome",
+					);
 					archivePending("a previous restore step has an unknown outcome");
 				} else {
 					const currentSuccessor = pending.recovery.successorStarted && isCurrentDaemon(hello);
 					if (currentSuccessor) statusWriter.update({ successor: predecessor });
-					const listed = await connectedClient.request({ type: "list" }, 30000).catch((error: unknown) => {
-						reportRetained(pending);
-						throw error;
-					});
-					if (!listed.success) {
-						reportRetained(pending);
-						throw new Error(`Could not verify recovery sessions: ${listed.error}`);
-					}
-					const sessions =
-						isRecord(listed.data) && Array.isArray(listed.data.sessions) ? listed.data.sessions : undefined;
-					if (!sessions) {
-						reportRetained(pending);
-						throw new Error("Could not verify recovery sessions: invalid session list");
+					const sessions = await listRecoverySessions(connectedClient, pending);
+					if (pending.recovery.releaseReason) {
+						await releaseAbandonedContext(connectedClient, pending, pending.recovery.releaseReason, sessions);
+						archivePending(pending.recovery.releaseReason);
+						statusWriter.update({ phase: "failed", message: pending.recovery.releaseReason });
+						return statusWriter.current();
 					}
 					if (
 						pending.recovery.entries.some(
@@ -1688,6 +1800,12 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 								),
 						)
 					) {
+						await releaseAbandonedContext(
+							connectedClient,
+							pending,
+							"an incomplete recovery session is missing",
+							sessions,
+						);
 						archivePending("an incomplete recovery session is missing");
 						statusWriter.update({ successor: undefined });
 					} else {

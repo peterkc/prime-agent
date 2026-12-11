@@ -45,7 +45,11 @@ import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
 import { GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
-import { convertToLlm } from "../src/core/messages.js";
+import {
+	convertToLlm,
+	createRlmChildTerminalNoticeMessage,
+	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+} from "../src/core/messages.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
@@ -2680,6 +2684,35 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it.each([false, true])(
+		"#178 passivates an idle child only with ordinary next-turn context (staged=%s)",
+		async (staged) => {
+			const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-context-"));
+			const live = await createHarness();
+			try {
+				const fixture = makePersistedRlmDaemonFixture(tempDir);
+				const internals = fixture.daemon as unknown as {
+					createRuntime(command: DaemonCommand): Promise<ActiveSessionState>;
+					passivateIdleChildren(threshold: number, now: number, limit: number): Promise<number>;
+				};
+				await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+				const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+				const notice = { customType: "notice", content: "context", display: false };
+				if (staged) live.session.stagePendingNextTurnMessages([{ role: "custom", ...notice, timestamp: 1 }]);
+				else await live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
+				Object.defineProperty(child.runtime.session, "hasRecoveredNextTurnContext", {
+					get: () => live.session.hasRecoveredNextTurnContext,
+				});
+				expect(await internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).toBe(
+					staged ? 0 : 1,
+				);
+			} finally {
+				await live.cleanup();
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("keeps ownership of a resident child until passivation succeeds", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-close-failure-"));
 		let releaseAbort!: () => void;
@@ -3552,6 +3585,7 @@ describe("pi-hpdal worker restart readiness", () => {
 
 	it.each([
 		["idle", {}, []],
+		["idle with next-turn context", { hasRecoveredNextTurnContext: true }, []],
 		[
 			"streaming/tools/bash/unfinished actions",
 			{
@@ -3661,7 +3695,7 @@ describe("pi-hpdal worker restart readiness", () => {
 						if (condition === "new during checkpoint") state.extensionUiRequests.set("new-dialog", request);
 					},
 					getSessionActionRecoverySnapshot: () => ({ actions: [] }),
-					getPendingNextTurnMessageSnapshots: () => [],
+					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
 				});
 				await worker.handleWorkerCommand(client, {
 					type: "worker_prepare_update",
@@ -4785,6 +4819,215 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it("#178 carries ordinary notices through two updates without pinning them", async () => {
+		const first = await liveFixture();
+		const notice = {
+			customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+			content: "[python-state-restored]",
+			display: false,
+		};
+		let source = first;
+		try {
+			await first.live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
+			for (const id of ["first-update", "second-update"]) {
+				const successor = await liveFixture();
+				try {
+					const internals = source.h.internals as unknown as {
+						createUpdateRestartSession(state: ActiveSessionState): {
+							queue: { nextTurn: unknown[]; ordinaryNextTurn?: unknown[] };
+						};
+					};
+					const { queue } = internals.createUpdateRestartSession(source.state);
+					await successor.h.internals.handleLine(
+						successor.h.client,
+						JSON.stringify({
+							id,
+							type: "stage_next_turn",
+							activeSessionId: successor.state.activeSessionId,
+							messages: queue.nextTurn,
+							ordinaryMessages: queue.ordinaryNextTurn,
+						}),
+					);
+					await successor.live.session.restoreSessionActions({ formatVersion: 1, actions: [] });
+					expect(successor.live.session.hasRecoveredNextTurnContext).toBe(false);
+					expect(successor.live.session.getPendingNextTurnMessageSnapshots()).toEqual(
+						first.live.session.getPendingNextTurnMessageSnapshots(),
+					);
+					if (source !== first) await source.live.cleanup();
+					source = successor;
+				} catch (error) {
+					await successor.live.cleanup();
+					throw error;
+				}
+			}
+			await source.live.session.prompt("next");
+			expect(
+				source.live.session.messages.filter(
+					(message) => message.role === "custom" && message.customType === notice.customType,
+				),
+			).toHaveLength(1);
+		} finally {
+			if (source !== first) await source.live.cleanup();
+			await first.live.cleanup();
+		}
+	});
+
+	it("#178 pins deferred RLM terminal context after a refused action restore", async () => {
+		const source = await liveFixture();
+		const pause = source.live.session.acquireSessionInputPause();
+		try {
+			const notice = createRlmChildTerminalNoticeMessage({
+				kind: "cancelled",
+				childId: "child",
+				sessionName: "child",
+			});
+			await (
+				source.live.session as unknown as {
+					_deferRlmTerminalNotice(message: typeof notice): Promise<void>;
+				}
+			)._deferRlmTerminalNotice(notice);
+			expect(source.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+			const internals = source.h.internals as unknown as {
+				createUpdateRestartSession(state: ActiveSessionState): {
+					queue: { nextTurn: unknown[]; ordinaryNextTurn?: unknown[] };
+				};
+			};
+			const { queue } = internals.createUpdateRestartSession(source.state);
+			const successor = await liveFixture();
+			try {
+				await successor.h.internals.handleLine(
+					successor.h.client,
+					JSON.stringify({
+						id: "stage-terminal",
+						type: "stage_next_turn",
+						activeSessionId: successor.state.activeSessionId,
+						messages: queue.nextTurn,
+						ordinaryMessages: queue.ordinaryNextTurn,
+					}),
+				);
+				expect(successor.h.frames().find((frame) => frame.id === "stage-terminal")).toMatchObject({
+					success: true,
+				});
+				await expect(
+					successor.live.session.restoreSessionActions({ formatVersion: 0 as 1, actions: [] }),
+				).rejects.toThrow("Unsupported session action recovery format version");
+				expect(successor.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+				expect(successor.live.session.hasRecoveredNextTurnContext).toBe(true);
+			} finally {
+				await successor.live.cleanup();
+			}
+		} finally {
+			await source.live.cleanup();
+			pause.release();
+		}
+	});
+
+	it("#178 runs the coordinator continuation before a restored user follow-up", async () => {
+		const source = await liveFixture();
+		const successor = await liveFixture({}, false, ["staged_next_turn_recovery", "session_input_admission"]);
+		try {
+			Object.assign(source.live.session.agent.state, { isStreaming: true });
+			await source.live.session.prompt("saved follow-up", { streamingBehavior: "followUp" });
+			const snapshot = source.live.session.getSessionActionRecoverySnapshot();
+			Object.assign(source.live.session.agent.state, { isStreaming: false });
+			const { live, h, state } = successor;
+			live.session.stagePendingNextTurnMessages([
+				{ role: "custom", customType: "saved", content: "saved context", display: false, timestamp: 1 },
+			]);
+			await live.session.restoreSessionActions(snapshot);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({
+					id: "continuation",
+					type: "prompt",
+					activeSessionId: state.activeSessionId,
+					message: "continue",
+					recoveryContinuation: true,
+					expandPromptTemplates: false,
+				}),
+			);
+			await live.session.waitForIdle();
+			expect(h.frames().find((frame) => frame.id === "continuation")).toMatchObject({ success: true });
+			expect(
+				live.session.messages.filter((message) => message.role === "user").map((message) => message.content),
+			).toEqual([[{ type: "text", text: "continue" }], [{ type: "text", text: "saved follow-up" }]]);
+		} finally {
+			Object.assign(source.live.session.agent.state, { isStreaming: false });
+			await source.live.cleanup();
+			await successor.live.cleanup();
+		}
+	});
+
+	it("#178 releases staged context through the worker dispatch without duplicate delivery", async () => {
+		const { live, h, state } = await liveFixture();
+		try {
+			const notice = {
+				role: "custom" as const,
+				customType: "saved",
+				content: "recovered",
+				display: false,
+				timestamp: 1,
+			};
+			live.session.stagePendingNextTurnMessages([notice]);
+			for (const id of ["release", "repeat"]) {
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({ id, type: "release_next_turn", activeSessionId: state.activeSessionId }),
+				);
+				expect(h.frames().find((frame) => frame.type === "response" && frame.id === id)).toMatchObject({
+					success: true,
+				});
+			}
+			await live.session.prompt("next");
+			await live.session.waitForIdle();
+			expect(
+				live.session.messages.filter((message) => message.role === "custom" && message.customType === "saved"),
+			).toEqual([notice]);
+		} finally {
+			await live.cleanup();
+		}
+	});
+
+	it.each(["restore_next_turn", "stage_next_turn"] as const)(
+		"#178 publishes pending context after %s",
+		async (type) => {
+			const { live, h, state } = await liveFixture();
+			Object.assign(state.runtime, { diagnostics: [] });
+			Reflect.deleteProperty(h.internals, "scheduleRosterFlush");
+			const worker = h.internals as unknown as { clients: Set<DaemonSocketClient>; flushRoster(): void };
+			worker.clients.add(h.client);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setImmediate", "clearImmediate"] });
+			try {
+				worker.flushRoster();
+				h.written.length = 0;
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({
+						id: "pending",
+						type,
+						activeSessionId: state.activeSessionId,
+						messages: [{ role: "custom", customType: "saved", content: "context", display: false, timestamp: 1 }],
+					}),
+				);
+				expect(h.frames().find((frame) => frame.type === "response")).toMatchObject({ success: true });
+				await vi.advanceTimersByTimeAsync(250);
+				const entries = h
+					.frames()
+					.filter((frame) => frame.type === "roster_delta")
+					.flatMap((frame) => frame.entries);
+				expect(entries).toEqual([
+					expect.objectContaining({
+						summary: expect.objectContaining({ hasRecoveredNextTurnContext: true, isSessionActive: false }),
+					}),
+				]);
+			} finally {
+				vi.useRealTimers();
+				await live.cleanup();
+			}
+		},
+	);
 
 	it("lists deferred forms and ages for a legacy tray subscriber and publishes open and dismiss counts", async () => {
 		const { live, h, state } = await liveFixture();

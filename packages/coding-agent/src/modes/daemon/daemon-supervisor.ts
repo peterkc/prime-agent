@@ -1759,6 +1759,7 @@ export class DaemonSupervisor {
 				isSessionActive:
 					previous?.isSessionActive === true ||
 					typeof summary.isSessionActive !== "boolean" ||
+					summary.hasRecoveredNextTurnContext === true ||
 					isSessionSummaryBusy(summary),
 				attachedClients: Math.max(
 					previous?.attachedClients ?? 0,
@@ -6677,17 +6678,33 @@ export class DaemonSupervisor {
 		const client = this.requireAvailableWorkerClient(worker, command.type === "kill");
 		const restoreStep =
 			command.type === "restore_next_turn" ||
+			command.type === "stage_next_turn" ||
+			command.type === "release_next_turn" ||
 			command.type === "restore_actions" ||
 			command.type === "prompt" ||
 			command.type === "resume_queue";
 		if (restoreStep && client.isConnected === false) throw new Error("Session worker is not connected");
-		const response = await client.request(withoutCommandId(command), timeoutMs).catch((error: unknown) => {
+		if (command.type === "release_next_turn" && !client.supportsServerCapability("staged_next_turn_recovery")) {
+			// Legacy workers accepted the context immediately; there is nothing to release.
+			return success(command.id, command.type);
+		}
+		const workerCommand =
+			command.type === "stage_next_turn" && !client.supportsServerCapability("staged_next_turn_recovery")
+				? {
+						id: command.id,
+						type: "restore_next_turn" as const,
+						activeSessionId: command.activeSessionId,
+						messages: [...(command.ordinaryMessages ?? []), ...command.messages],
+					}
+				: command;
+		const response = await client.request(withoutCommandId(workerCommand), timeoutMs).catch((error: unknown) => {
 			if (restoreStep)
 				throw new WorkerRestoreResultUncertainError(error instanceof Error ? error.message : String(error), {
 					cause: error,
 				});
 			throw error;
 		});
+		if (command.type === "stage_next_turn") return responseWithId({ ...response, command: command.type }, command.id);
 		if (command.type === "get_state" && response.success && isSessionSummary(response.data)) {
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}

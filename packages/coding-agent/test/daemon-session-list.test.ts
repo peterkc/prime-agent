@@ -12,6 +12,7 @@ import { passivatedWorkerRosterEntry, workerRosterEntryFromSummary } from "../sr
 import {
 	buildRlmChildSnapshots,
 	buildSessionList,
+	isEvictableEmptySessionSummary,
 	latestMessageActivityAt,
 	type MessageActivityMemo,
 	resolveAttachModelFallbackMessage,
@@ -83,6 +84,21 @@ describe("buildSessionList", () => {
 		const summary = summaryForActiveSession(makeState({ activeSessionId: "active-1", ...options }));
 
 		expect(summary).toMatchObject(expected);
+	});
+
+	it("#178 pending context invalidates the memo and prevents empty eviction without changing activity", () => {
+		const state = makeState({ activeSessionId: "pending" });
+		const empty = summaryForActiveSession(state);
+		expect(isEvictableEmptySessionSummary({ ...empty, sessionName: undefined })).toBe(true);
+		Object.assign(state.runtime.session, { hasRecoveredNextTurnContext: true });
+		const pending = summaryForActiveSession(state);
+		expect(pending).toMatchObject({ hasRecoveredNextTurnContext: true, isSessionActive: false, activity: "idle" });
+		expect(isEvictableEmptySessionSummary({ ...pending, sessionName: undefined })).toBe(false);
+		const roster = workerRosterEntryFromSummary(pending);
+		expect(roster.summary.hasRecoveredNextTurnContext).toBe(true);
+		expect(passivatedWorkerRosterEntry(roster).summary.hasRecoveredNextTurnContext).toBeUndefined();
+		Object.assign(state.runtime.session, { hasRecoveredNextTurnContext: false });
+		expect(summaryForActiveSession(state)).toEqual(empty);
 	});
 
 	it("counts direct peers separately so the supervisor can add them to its own attachment count", () => {

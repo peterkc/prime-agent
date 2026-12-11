@@ -1979,6 +1979,52 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(worker.deferredRecoveryRounds).toBe(0);
 	});
 
+	it.each([false, true])("#178 forwards recovery compatibly to worker (staging=%s)", async (staging) => {
+		const { worker } = retryableWorkerFixture("next-turn");
+		worker.descriptor.lifecycle = "ready";
+		const request = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+		worker.client = Object.assign(
+			{ request },
+			{ supportsServerCapability: (capability: string) => staging && capability === "staged_next_turn_recovery" },
+		);
+		const supervisor = retrySupervisor(worker, {}) as {
+			forwardToWorker(target: typeof worker, command: DaemonCommand): Promise<DaemonResponse>;
+		};
+		const legacy: Extract<DaemonCommand, { type: "restore_next_turn" }> = {
+			type: "restore_next_turn",
+			activeSessionId: worker.descriptor.rootActiveSessionId,
+			messages: [],
+		};
+		const ordinary = {
+			role: "custom" as const,
+			customType: "ordinary",
+			content: "ordinary",
+			display: false,
+			timestamp: 1,
+		};
+		await expect(
+			supervisor.forwardToWorker(worker, { ...legacy, type: "stage_next_turn", ordinaryMessages: [ordinary] }),
+		).resolves.toMatchObject({
+			command: "stage_next_turn",
+			success: true,
+		});
+		await expect(
+			supervisor.forwardToWorker(worker, { type: "release_next_turn", activeSessionId: legacy.activeSessionId }),
+		).resolves.toMatchObject({ command: "release_next_turn", success: true });
+		await expect(supervisor.forwardToWorker(worker, legacy)).resolves.toMatchObject({
+			command: "restore_next_turn",
+			success: true,
+		});
+		expect(request.mock.calls[0][0]).toMatchObject(
+			staging ? { messages: [], ordinaryMessages: [ordinary] } : { messages: [ordinary] },
+		);
+		expect(request.mock.calls.map(([command]) => command.type)).toEqual(
+			staging
+				? ["stage_next_turn", "release_next_turn", "restore_next_turn"]
+				: ["restore_next_turn", "restore_next_turn"],
+		);
+	});
+
 	it("recovers a failed identity-current worker when a command is forwarded to it", async () => {
 		const { root, worker } = retryableWorkerFixture("failed-root");
 		const request = vi.fn(async () => ({ type: "response", command: "get_state", success: true, data: root }));
