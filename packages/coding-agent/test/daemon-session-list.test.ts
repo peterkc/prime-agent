@@ -90,14 +90,14 @@ describe("buildSessionList", () => {
 		const state = makeState({ activeSessionId: "pending" });
 		const empty = summaryForActiveSession(state);
 		expect(isEvictableEmptySessionSummary({ ...empty, sessionName: undefined })).toBe(true);
-		Object.assign(state.runtime.session, { hasPendingNextTurnContext: true });
+		Object.assign(state.runtime.session, { hasRecoveredNextTurnContext: true });
 		const pending = summaryForActiveSession(state);
-		expect(pending).toMatchObject({ hasPendingNextTurnContext: true, isSessionActive: false, activity: "idle" });
+		expect(pending).toMatchObject({ hasRecoveredNextTurnContext: true, isSessionActive: false, activity: "idle" });
 		expect(isEvictableEmptySessionSummary({ ...pending, sessionName: undefined })).toBe(false);
 		const roster = workerRosterEntryFromSummary(pending);
-		expect(roster.summary.hasPendingNextTurnContext).toBe(true);
-		expect(passivatedWorkerRosterEntry(roster).summary.hasPendingNextTurnContext).toBeUndefined();
-		Object.assign(state.runtime.session, { hasPendingNextTurnContext: false });
+		expect(roster.summary.hasRecoveredNextTurnContext).toBe(true);
+		expect(passivatedWorkerRosterEntry(roster).summary.hasRecoveredNextTurnContext).toBeUndefined();
+		Object.assign(state.runtime.session, { hasRecoveredNextTurnContext: false });
 		expect(summaryForActiveSession(state)).toEqual(empty);
 	});
 

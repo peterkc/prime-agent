@@ -487,6 +487,41 @@ describe("AgentSession queue characterization", () => {
 		expect(session.getPendingNextTurnMessageSnapshots()).toEqual(messages);
 	});
 
+	it("#178 leaves restored follow-ups paused until the continuation prompt", async () => {
+		const source = await createHarness();
+		harnesses.push(source);
+		withStreaming(source, true);
+		await source.session.prompt("saved follow-up", { streamingBehavior: "followUp" });
+		const snapshot = source.session.getSessionActionRecoverySnapshot();
+		withStreaming(source, false);
+		source.session.dispose();
+
+		const successor = await createHarness();
+		harnesses.push(successor);
+		const release = createDeferred();
+		successor.setResponses([
+			async () => {
+				await release.promise;
+				return fauxAssistantMessage("continued");
+			},
+			fauxAssistantMessage("follow-up complete"),
+		]);
+		const { session } = successor;
+		try {
+			session.stagePendingNextTurnMessages([], [createContextMessage("saved context")]);
+			await expect(session.restoreSessionActions(snapshot)).resolves.toBe(1);
+			// The coordinator sends its next command in a separate event-loop turn.
+			await yieldToEventLoop();
+			await expect(
+				session.promptUntilAccepted("continue interrupted task", { priority: "pinned" }),
+			).resolves.toBeUndefined();
+		} finally {
+			release.resolve();
+			await session.waitForIdle();
+		}
+		expect(getUserTexts(successor)).toEqual(["continue interrupted task", "saved follow-up"]);
+	});
+
 	it("#174 restores queued actions even when parked messages fill the available capacity", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
@@ -927,7 +962,7 @@ describe("AgentSession queue characterization", () => {
 				if (method === "clear") expect(session.clearQueue().followUp).toEqual(["cancel me"]);
 				else expect(session.removeQueuedFollowUp("cancel-key")).toBe(true);
 			}
-			expect(session.hasPendingNextTurnContext).toBe(true);
+			expect(session.hasRecoveredNextTurnContext).toBe(true);
 		} finally {
 			withStreaming(harness, false);
 		}
@@ -939,7 +974,7 @@ describe("AgentSession queue characterization", () => {
 				.filter((message) => message.role === "custom" && getMessageText(message).endsWith(" context"))
 				.map(getMessageText),
 		).toEqual(["ordinary context", "recovered context"]);
-		expect(session.hasPendingNextTurnContext).toBe(false);
+		expect(session.hasRecoveredNextTurnContext).toBe(false);
 	});
 
 	it("#174 keeps prefixes singly owned across reentrant queue admission and cancellation", async () => {
@@ -989,7 +1024,7 @@ describe("AgentSession queue characterization", () => {
 				parked: [],
 			});
 			expect(prefixOwnership()).toEqual({ actions: [], parked: originalPrefixes });
-			expect(session.hasPendingNextTurnContext).toBe(false);
+			expect(session.hasRecoveredNextTurnContext).toBe(false);
 			expect(session.queuedActionCount).toBe(0);
 		} finally {
 			unsubscribe();

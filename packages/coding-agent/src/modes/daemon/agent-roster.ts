@@ -92,7 +92,7 @@ export function passivatedWorkerRosterEntry(
 		hasRegisteredHeartbeat,
 		hasRegisteredCronJob,
 		hasRunningRlmChildren,
-		hasPendingNextTurnContext,
+		hasRecoveredNextTurnContext,
 		isBashRunning,
 		isRunningTools,
 		workerState,

@@ -123,6 +123,7 @@ interface MockDaemonRequest {
 	content?: unknown;
 	messages?: MockCustomMessage[];
 	ordinaryMessages?: MockCustomMessage[];
+	recoveryContinuation?: true;
 	queueKey?: string;
 	snapshot?: unknown;
 	sessionPath?: string;
@@ -1690,7 +1691,7 @@ describe("self-update daemon restart", () => {
 			const session = manifest.sessions[0];
 			const ordinary = {
 				role: "custom" as const,
-				customType: "routine",
+				customType: "ipython_state_restored",
 				content: "ordinary",
 				display: false,
 				timestamp: 2,
@@ -1720,6 +1721,68 @@ describe("self-update daemon restart", () => {
 			);
 		},
 	);
+
+	it.each([false, true])("#178 resumes terminal-only staged recovery (successor capability=%s)", async (staging) => {
+		mockState.stagedNextTurnCapability = staging;
+		const manifest = createAcceptedRecoveryManifest([
+			{
+				role: "custom",
+				customType: "rlm_child_terminal_notice",
+				content: "child ended",
+				display: false,
+				timestamp: 1,
+			},
+		]);
+		const session = manifest.sessions[0];
+		session.shouldResume = false;
+		session.hadAcceptedPromptInFlight = false;
+		session.queue.actions.actions = [];
+		mockState.prepareManifest = manifest;
+		await performUpdateAndRunCoordinator();
+		expect(mockState.lastCoordinatorStatus?.phase).toBe("complete");
+		expect(
+			mockState.requestPayloads
+				.filter((r) => ["stage_next_turn", "restore_next_turn", "restore_actions", "resume_queue"].includes(r.type))
+				.map((r) => r.type),
+		).toEqual(staging ? ["stage_next_turn", "restore_actions", "resume_queue"] : ["restore_next_turn"]);
+	});
+
+	it.each([false, true])("#178 pins the continuation prompt only on capable peers (%s)", async (staging) => {
+		mockState.stagedNextTurnCapability = staging;
+		const manifest = createAcceptedRecoveryManifest();
+		const action = manifest.sessions[0].queue.actions.actions[0];
+		action.payload.acceptedBeforeCompletion = false;
+		action.payload.queueVisible = true;
+		mockState.prepareManifest = manifest;
+		await performUpdateAndRunCoordinator();
+		expect(mockState.lastCoordinatorStatus?.phase).toBe("complete");
+		const prompt = mockState.requestPayloads.find((r) => r.type === "prompt");
+		expect(prompt).toBeDefined();
+		expect(prompt?.recoveryContinuation).toBe(staging ? true : undefined);
+	});
+
+	it("#178 stages legacy python-restored notices as ordinary context", async () => {
+		mockState.stagedNextTurnCapability = true;
+		const notice = {
+			role: "custom" as const,
+			customType: "ipython_state_restored",
+			content: "[python-state-restored]",
+			display: false,
+			timestamp: 1,
+		};
+		const manifest = createAcceptedRecoveryManifest([notice]);
+		const session = manifest.sessions[0];
+		session.shouldResume = false;
+		session.hadAcceptedPromptInFlight = false;
+		session.queue.actions.actions = [];
+		mockState.prepareManifest = manifest;
+		await performUpdateAndRunCoordinator();
+		expect(mockState.lastCoordinatorStatus?.phase).toBe("complete");
+		expect(mockState.requestPayloads.find((request) => request.type === "stage_next_turn")).toMatchObject({
+			messages: [],
+			ordinaryMessages: [notice],
+		});
+	});
 
 	it.each(["stage", "actions"] as const)(
 		"#178 retries staged recovery after %s refusal without starting work",
@@ -1811,6 +1874,58 @@ describe("self-update daemon restart", () => {
 		expect(mockState.requestPayloads.filter((request) => request.type === "release_next_turn")).toEqual([
 			{ type: "release_next_turn", activeSessionId: "present" },
 		]);
+	});
+
+	it("#178 abandons unknown recovery for a closed session without blocking restart", async () => {
+		mockState.stagedNextTurnCapability = true;
+		const manifest = createAcceptedRecoveryManifest();
+		manifest.sessions[0].queue.ordinaryNextTurn = [
+			{ role: "custom", customType: "routine", content: "pending", display: false, timestamp: 1 },
+		];
+		mockState.prepareManifest = manifest;
+		mockState.uncertainStep = "restore_actions";
+		await performUpdateAndRunCoordinator();
+		const checkpoint = readFileSync(mockState.preparedManifestPath, "utf8");
+		expect(JSON.parse(checkpoint).recovery.entries[0]).toMatchObject({
+			completed: ["stage_next_turn"],
+			inFlight: "restore_actions",
+		});
+		mockState.uncertainStep = undefined;
+		mockState.listResponse = { success: true, data: { sessions: [] } };
+		mockState.requestThrowTypes = ["release_next_turn"];
+		mockState.prepareManifest = { ...manifest, sessions: [] };
+		mockState.newSuccessorAt = mockState.helloCount + 1;
+		mockState.requestPayloads = [];
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "closed.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(status.phase, status.message).toBe("complete");
+		expectArchive(checkpoint, status);
+		expect(mockState.requestPayloads.map((request) => request.type)).toEqual(["list", "prepare_update_restart"]);
+	});
+
+	it("#178 retains uncertain recovery when the abandonment list is refused", async () => {
+		mockState.stagedNextTurnCapability = true;
+		mockState.prepareManifest = createAcceptedRecoveryManifest([
+			{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+		]);
+		mockState.uncertainStep = "restore_actions";
+		await performUpdateAndRunCoordinator();
+		const checkpoint = readFileSync(mockState.preparedManifestPath, "utf8");
+		mockState.uncertainStep = undefined;
+		mockState.listResponse = { success: false, error: "list refused" };
+		mockState.requestPayloads = [];
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "list-refused.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(status).toMatchObject({ phase: "failed", recoveryDisposition: "unknown" });
+		expect(status.message).toContain("list refused");
+		expect(mockState.requestPayloads.map((r) => r.type)).toEqual(["list"]);
+		expect(readFileSync(mockState.preparedManifestPath, "utf8")).toBe(checkpoint);
 	});
 
 	it("#178 retains failed release for an idempotent release-only retry", async () => {

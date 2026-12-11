@@ -1759,7 +1759,7 @@ export class DaemonSupervisor {
 				isSessionActive:
 					previous?.isSessionActive === true ||
 					typeof summary.isSessionActive !== "boolean" ||
-					summary.hasPendingNextTurnContext === true ||
+					summary.hasRecoveredNextTurnContext === true ||
 					isSessionSummaryBusy(summary),
 				attachedClients: Math.max(
 					previous?.attachedClients ?? 0,

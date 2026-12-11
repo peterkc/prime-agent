@@ -45,7 +45,11 @@ import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
 import { GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
-import { convertToLlm, IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
+import {
+	convertToLlm,
+	createRlmChildTerminalNoticeMessage,
+	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+} from "../src/core/messages.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
@@ -2696,8 +2700,8 @@ describe("daemon mode helpers", () => {
 				const notice = { customType: "notice", content: "context", display: false };
 				if (staged) live.session.stagePendingNextTurnMessages([{ role: "custom", ...notice, timestamp: 1 }]);
 				else await live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
-				Object.defineProperty(child.runtime.session, "hasPendingNextTurnContext", {
-					get: () => live.session.hasPendingNextTurnContext,
+				Object.defineProperty(child.runtime.session, "hasRecoveredNextTurnContext", {
+					get: () => live.session.hasRecoveredNextTurnContext,
 				});
 				expect(await internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).toBe(
 					staged ? 0 : 1,
@@ -3581,7 +3585,7 @@ describe("pi-hpdal worker restart readiness", () => {
 
 	it.each([
 		["idle", {}, []],
-		["idle with next-turn context", { hasPendingNextTurnContext: true }, []],
+		["idle with next-turn context", { hasRecoveredNextTurnContext: true }, []],
 		[
 			"streaming/tools/bash/unfinished actions",
 			{
@@ -4846,7 +4850,7 @@ describe("mesh worker persistence", () => {
 						}),
 					);
 					await successor.live.session.restoreSessionActions({ formatVersion: 1, actions: [] });
-					expect(successor.live.session.hasPendingNextTurnContext).toBe(false);
+					expect(successor.live.session.hasRecoveredNextTurnContext).toBe(false);
 					expect(successor.live.session.getPendingNextTurnMessageSnapshots()).toEqual(
 						first.live.session.getPendingNextTurnMessageSnapshots(),
 					);
@@ -4866,6 +4870,93 @@ describe("mesh worker persistence", () => {
 		} finally {
 			if (source !== first) await source.live.cleanup();
 			await first.live.cleanup();
+		}
+	});
+
+	it("#178 pins deferred RLM terminal context after a refused action restore", async () => {
+		const source = await liveFixture();
+		const pause = source.live.session.acquireSessionInputPause();
+		try {
+			const notice = createRlmChildTerminalNoticeMessage({
+				kind: "cancelled",
+				childId: "child",
+				sessionName: "child",
+			});
+			await (
+				source.live.session as unknown as {
+					_deferRlmTerminalNotice(message: typeof notice): Promise<void>;
+				}
+			)._deferRlmTerminalNotice(notice);
+			expect(source.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+			const internals = source.h.internals as unknown as {
+				createUpdateRestartSession(state: ActiveSessionState): {
+					queue: { nextTurn: unknown[]; ordinaryNextTurn?: unknown[] };
+				};
+			};
+			const { queue } = internals.createUpdateRestartSession(source.state);
+			const successor = await liveFixture();
+			try {
+				await successor.h.internals.handleLine(
+					successor.h.client,
+					JSON.stringify({
+						id: "stage-terminal",
+						type: "stage_next_turn",
+						activeSessionId: successor.state.activeSessionId,
+						messages: queue.nextTurn,
+						ordinaryMessages: queue.ordinaryNextTurn,
+					}),
+				);
+				expect(successor.h.frames().find((frame) => frame.id === "stage-terminal")).toMatchObject({
+					success: true,
+				});
+				await expect(
+					successor.live.session.restoreSessionActions({ formatVersion: 0 as 1, actions: [] }),
+				).rejects.toThrow("Unsupported session action recovery format version");
+				expect(successor.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+				expect(successor.live.session.hasRecoveredNextTurnContext).toBe(true);
+			} finally {
+				await successor.live.cleanup();
+			}
+		} finally {
+			await source.live.cleanup();
+			pause.release();
+		}
+	});
+
+	it("#178 runs the coordinator continuation before a restored user follow-up", async () => {
+		const source = await liveFixture();
+		const successor = await liveFixture({}, false, ["staged_next_turn_recovery", "session_input_admission"]);
+		try {
+			Object.assign(source.live.session.agent.state, { isStreaming: true });
+			await source.live.session.prompt("saved follow-up", { streamingBehavior: "followUp" });
+			const snapshot = source.live.session.getSessionActionRecoverySnapshot();
+			Object.assign(source.live.session.agent.state, { isStreaming: false });
+			const { live, h, state } = successor;
+			live.session.stagePendingNextTurnMessages([
+				{ role: "custom", customType: "saved", content: "saved context", display: false, timestamp: 1 },
+			]);
+			await live.session.restoreSessionActions(snapshot);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({
+					id: "continuation",
+					type: "prompt",
+					activeSessionId: state.activeSessionId,
+					message: "continue",
+					recoveryContinuation: true,
+					expandPromptTemplates: false,
+				}),
+			);
+			await live.session.waitForIdle();
+			expect(h.frames().find((frame) => frame.id === "continuation")).toMatchObject({ success: true });
+			expect(
+				live.session.messages.filter((message) => message.role === "user").map((message) => message.content),
+			).toEqual([[{ type: "text", text: "continue" }], [{ type: "text", text: "saved follow-up" }]]);
+		} finally {
+			Object.assign(source.live.session.agent.state, { isStreaming: false });
+			await source.live.cleanup();
+			await successor.live.cleanup();
 		}
 	});
 
@@ -4928,7 +5019,7 @@ describe("mesh worker persistence", () => {
 					.flatMap((frame) => frame.entries);
 				expect(entries).toEqual([
 					expect.objectContaining({
-						summary: expect.objectContaining({ hasPendingNextTurnContext: true, isSessionActive: false }),
+						summary: expect.objectContaining({ hasRecoveredNextTurnContext: true, isSessionActive: false }),
 					}),
 				]);
 			} finally {

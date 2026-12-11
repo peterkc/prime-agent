@@ -3151,7 +3151,7 @@ export class AgentDaemon {
 		return {
 			isSessionActive:
 				summary.isSessionActive ||
-				summary.hasPendingNextTurnContext === true ||
+				summary.hasRecoveredNextTurnContext === true ||
 				summary.hasRunningRlmChildren === true ||
 				this.hasPendingSessionAdmission(state),
 			attachedClients: state.clients.size + state.pendingAttaches,
@@ -4812,6 +4812,7 @@ export class AgentDaemon {
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,
+					priority: command.type === "prompt" && command.recoveryContinuation === true ? "pinned" : undefined,
 					...(admission?.controller
 						? {
 								signal: admission.controller.signal,

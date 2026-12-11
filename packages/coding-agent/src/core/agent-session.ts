@@ -897,6 +897,32 @@ export interface SessionActionRecoverySnapshot {
 	actions: SessionActionRecoveryAction[];
 }
 
+/** Split carried context by whether a new runtime can regenerate it. */
+export function classifyNextTurnContext(messages: readonly CustomMessage[]): NextTurnContext {
+	const ordinary: CustomMessage[] = [];
+	const recovered: CustomMessage[] = [];
+	for (const message of messages) {
+		switch (message.customType) {
+			case IPYTHON_STATE_RESTORED_CUSTOM_TYPE:
+			case PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE:
+			case GOAL_CONTEXT_CUSTOM_TYPE:
+			case HARNESS_DIGEST_CUSTOM_TYPE:
+				ordinary.push(message);
+				break;
+			default:
+				recovered.push(message);
+		}
+	}
+	return { ordinary, recovered };
+}
+
+export function isRlmTerminalNotice(message: CustomMessage): boolean {
+	return (
+		message.customType === RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE ||
+		message.customType === RLM_CHILD_FAILURE_CUSTOM_TYPE
+	);
+}
+
 function cloneCustomMessage(message: CustomMessage): CustomMessage {
 	return {
 		...message,
@@ -2741,6 +2767,11 @@ export class AgentSession {
 		this._recoveredNextTurnMessages = this._recoveredNextTurnMessages.filter(
 			(message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE,
 		);
+		const staged = this._nextTurnRecovery?.context;
+		if (staged) {
+			staged.ordinary = staged.ordinary.filter((message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE);
+			staged.recovered = staged.recovered.filter((message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE);
+		}
 		this.agent.removeQueuedMessages(
 			(message) => message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE,
 		);
@@ -6655,15 +6686,8 @@ export class AgentSession {
 		});
 	}
 
-	private _isRlmTerminalNotice(message: CustomMessage): boolean {
-		return (
-			message.customType === RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE ||
-			message.customType === RLM_CHILD_FAILURE_CUSTOM_TYPE
-		);
-	}
-
 	private _assertRlmTerminalNotice(message: CustomMessage): void {
-		if (!this._isRlmTerminalNotice(message)) {
+		if (!isRlmTerminalNotice(message)) {
 			throw new Error("Deferred terminal admission only accepts RLM child terminal notices.");
 		}
 	}
@@ -6671,12 +6695,12 @@ export class AgentSession {
 	private _isRlmTerminalNoticeAction(action: QueuedSessionAction): boolean {
 		if (action.payload.kind !== "turn") return false;
 		const message = primaryDeliveryRecord(action).message;
-		return message.role === "custom" && this._isRlmTerminalNotice(message);
+		return message.role === "custom" && isRlmTerminalNotice(message);
 	}
 
 	private _hasDeferredRlmTerminalNotices(): boolean {
 		return [this._pendingNextTurnMessages, this._recoveredNextTurnMessages].some((messages) =>
-			messages.some((message) => this._isRlmTerminalNotice(message)),
+			messages.some((message) => isRlmTerminalNotice(message)),
 		);
 	}
 
@@ -6702,7 +6726,7 @@ export class AgentSession {
 		}
 	}
 
-	private _flushDeferredRlmTerminalNotices(): void {
+	private _flushDeferredRlmTerminalNotices(options: { wake?: boolean } = {}): void {
 		if (
 			this._sessionInputAdmissionPauses.size > 0 ||
 			this._sessionInputPumpSuspended ||
@@ -6714,7 +6738,7 @@ export class AgentSession {
 		}
 		for (const messages of [this._pendingNextTurnMessages, this._recoveredNextTurnMessages]) {
 			while (true) {
-				const index = messages.findIndex((message) => this._isRlmTerminalNotice(message));
+				const index = messages.findIndex((message) => isRlmTerminalNotice(message));
 				if (index < 0) break;
 				try {
 					this._enqueueRlmTerminalNoticeAction(messages[index], messages === this._recoveredNextTurnMessages);
@@ -6724,7 +6748,7 @@ export class AgentSession {
 				messages.splice(index, 1);
 			}
 		}
-		this._scheduleSessionInputPump();
+		if (options.wake !== false) this._scheduleSessionInputPump();
 	}
 
 	private async _acquireRlmTerminalNoticeRetentionFence(): Promise<{ owner: symbol; release(): void } | undefined> {
@@ -7344,7 +7368,7 @@ export class AgentSession {
 				throw error;
 			}
 		}
-		this.releaseStagedNextTurnMessages();
+		this.releaseStagedNextTurnMessages({ wake: false });
 		return actions.length;
 	}
 
@@ -9261,7 +9285,7 @@ export class AgentSession {
 		}
 	}
 
-	get hasPendingNextTurnContext(): boolean {
+	get hasRecoveredNextTurnContext(): boolean {
 		return (this._nextTurnRecovery?.context.recovered.length ?? 0) > 0 || this._recoveredNextTurnMessages.length > 0;
 	}
 
@@ -9271,12 +9295,12 @@ export class AgentSession {
 	}
 
 	getNextTurnRecoverySnapshot(): NextTurnContext {
-		const ordinary = [...this._pendingNextTurnMessages, ...(this._nextTurnRecovery?.context.ordinary ?? [])].map(
-			cloneCustomMessage,
-		);
-		const recovered = [...this._recoveredNextTurnMessages, ...(this._nextTurnRecovery?.context.recovered ?? [])].map(
-			cloneCustomMessage,
-		);
+		const messages = [
+			...this._pendingNextTurnMessages,
+			...(this._nextTurnRecovery?.context.ordinary ?? []),
+			...this._recoveredNextTurnMessages,
+			...(this._nextTurnRecovery?.context.recovered ?? []),
+		].map(cloneCustomMessage);
 		for (const action of this._actionStore.unfinishedActions()) {
 			if (
 				action.payload.kind !== "turn" ||
@@ -9285,7 +9309,7 @@ export class AgentSession {
 			) {
 				continue;
 			}
-			recovered.push(
+			messages.push(
 				...action.payload.records
 					.filter(
 						(record): record is DeliveryRecord & { message: CustomMessage } =>
@@ -9296,7 +9320,7 @@ export class AgentSession {
 					.map((record) => cloneCustomMessage(record.message)),
 			);
 		}
-		return { ordinary, recovered };
+		return classifyNextTurnContext(messages);
 	}
 
 	stagePendingNextTurnMessages(messages: readonly CustomMessage[], ordinary: readonly CustomMessage[] = []): void {
@@ -9310,23 +9334,25 @@ export class AgentSession {
 		}
 		this._nextTurnRecovery = {
 			fingerprint,
-			context: { ordinary: ordinary.map(cloneCustomMessage), recovered: messages.map(cloneCustomMessage) },
+			context: classifyNextTurnContext([...ordinary, ...messages].map(cloneCustomMessage)),
 		};
 	}
 
-	releaseStagedNextTurnMessages(): boolean {
+	releaseStagedNextTurnMessages(options: { wake?: boolean } = {}): boolean {
 		const staged = this._nextTurnRecovery?.context;
 		if (!staged || (staged.ordinary.length === 0 && staged.recovered.length === 0)) return false;
 		this._pendingNextTurnMessages.push(...staged.ordinary);
 		this._recoveredNextTurnMessages.push(...staged.recovered);
 		staged.ordinary.length = 0;
 		staged.recovered.length = 0;
-		this._flushDeferredRlmTerminalNotices();
+		this._flushDeferredRlmTerminalNotices(options);
 		return true;
 	}
 
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		this._recoveredNextTurnMessages.push(...messages.map(cloneCustomMessage));
+		const { ordinary, recovered } = classifyNextTurnContext(messages.map(cloneCustomMessage));
+		this._pendingNextTurnMessages.push(...ordinary);
+		this._recoveredNextTurnMessages.push(...recovered);
 		this._flushDeferredRlmTerminalNotices();
 	}
 

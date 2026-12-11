@@ -168,7 +168,7 @@ describe("daemon protocol helpers", () => {
 			helloMessage: {
 				protocol: DAEMON_PROTOCOL_INFO,
 				schemaRevision: supported ? 46 : 45,
-				serverCapabilities: supported ? ["staged_next_turn_recovery"] : [],
+				serverCapabilities: ["session_input_admission", ...(supported ? ["staged_next_turn_recovery"] : [])],
 			},
 		});
 		const legacy: Extract<DaemonCommand, { type: "restore_next_turn" }> = {
@@ -178,16 +178,23 @@ describe("daemon protocol helpers", () => {
 		};
 		const staged = { ...legacy, type: "stage_next_turn" as const };
 		const release = { type: "release_next_turn" as const, activeSessionId: legacy.activeSessionId };
+		const prompt = { type: "prompt", activeSessionId: legacy.activeSessionId, message: "continue" } as const;
+		const continuation = { ...prompt, recoveryContinuation: true } as const;
 		if (supported) {
 			await expect(client.request(staged)).resolves.toMatchObject({ command: "stage_next_turn", success: true });
 			await expect(client.request(release)).resolves.toMatchObject({ command: "release_next_turn", success: true });
+			await expect(client.request(continuation)).resolves.toMatchObject({ command: "prompt", success: true });
 		} else {
 			await expect(client.request(staged)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
 			await expect(client.request(release)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+			await expect(client.request(continuation)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
 		}
 		await expect(client.request(legacy)).resolves.toMatchObject({ command: "restore_next_turn", success: true });
+		await expect(client.request(prompt)).resolves.toMatchObject({ command: "prompt", success: true });
 		expect(wire.mock.calls.map(([command]) => command.type)).toEqual(
-			supported ? ["stage_next_turn", "release_next_turn", "restore_next_turn"] : ["restore_next_turn"],
+			supported
+				? ["stage_next_turn", "release_next_turn", "prompt", "restore_next_turn", "prompt"]
+				: ["restore_next_turn", "prompt"],
 		);
 	});
 

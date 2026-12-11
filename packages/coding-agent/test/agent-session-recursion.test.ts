@@ -1415,7 +1415,7 @@ describe("AgentSession rlm recursion", () => {
 			{ deliverAs: "nextTurn" },
 		);
 		expect(restored.getPendingNextTurnMessageSnapshots()).toHaveLength(1);
-		expect(restored.hasPendingNextTurnContext).toBe(false);
+		expect(restored.hasRecoveredNextTurnContext).toBe(false);
 		await restored.prompt("next prompt");
 		await restored.waitForIdle();
 		expect(
@@ -1448,7 +1448,7 @@ describe("AgentSession rlm recursion", () => {
 		await restored.waitForRlmQuiescence();
 		expect(turns).toBe(1);
 		expect(terminalNotices(restored)).toEqual([notice]);
-		expect(restored.hasPendingNextTurnContext).toBe(false);
+		expect(restored.hasRecoveredNextTurnContext).toBe(false);
 	});
 
 	it("#178 applies ordinary staged context on the next prompt, not an intervening prompt", async () => {
@@ -1472,7 +1472,7 @@ describe("AgentSession rlm recursion", () => {
 		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
 		await restored.waitForIdle();
-		expect(restored.hasPendingNextTurnContext).toBe(true);
+		expect(restored.hasRecoveredNextTurnContext).toBe(true);
 		expect(recovered()).toEqual([]);
 		await restored.prompt("next prompt");
 		await restored.waitForIdle();
@@ -1481,10 +1481,37 @@ describe("AgentSession rlm recursion", () => {
 			{ customType: "routine", content: "notice", display: false },
 			{ deliverAs: "nextTurn" },
 		);
-		expect(restored.hasPendingNextTurnContext).toBe(false);
+		expect(restored.hasRecoveredNextTurnContext).toBe(false);
 		await restored.prompt("later prompt");
 		await restored.waitForIdle();
 		expect(recovered()).toEqual([notice]);
+	});
+
+	it.each(["stage", "legacy"] as const)("#178 classifies recovered context by kind for %s", async (mode) => {
+		const restored = createSession();
+		const ordinary = {
+			role: "custom" as const,
+			customType: "ipython_state_restored",
+			content: "notice",
+			display: false,
+			timestamp: 1,
+		};
+		const unknown = { ...ordinary, customType: "unknown-extension", content: "[python-state-restored]" };
+		if (mode === "stage") {
+			restored.stagePendingNextTurnMessages([ordinary], [unknown]);
+		} else {
+			restored.restorePendingNextTurnMessages([ordinary, unknown]);
+		}
+		expect(restored.getNextTurnRecoverySnapshot()).toEqual({ ordinary: [ordinary], recovered: [unknown] });
+		expect(restored.hasRecoveredNextTurnContext).toBe(true);
+		if (mode === "stage") restored.releaseStagedNextTurnMessages();
+		await restored.prompt("consume");
+		expect(
+			restored.messages.filter(
+				(m) => m.role === "custom" && [ordinary.customType, unknown.customType].includes(m.customType),
+			),
+		).toEqual([ordinary, unknown]);
+		expect(restored.hasRecoveredNextTurnContext).toBe(false);
 	});
 
 	it("#178 defers restored terminal notices until action recovery succeeds and accepts them once", async () => {
@@ -1507,9 +1534,12 @@ describe("AgentSession rlm recursion", () => {
 		expect(() => restored.stagePendingNextTurnMessages([{ ...notice, content: "different" }])).toThrow("Conflicting");
 		await restored.waitForIdle();
 		expect(turns).toBe(0);
-		expect(restored.hasPendingNextTurnContext).toBe(true);
+		expect(restored.hasRecoveredNextTurnContext).toBe(true);
 		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(turns).toBe(0);
+		restored.resumeQueuedWork();
 		await restored.waitForRlmQuiescence();
 		expect(turns).toBe(1);
 		expect(terminalNotices(restored)).toEqual([notice]);
@@ -1518,7 +1548,7 @@ describe("AgentSession rlm recursion", () => {
 		await restored.waitForRlmQuiescence();
 		expect(turns).toBe(1);
 		expect(terminalNotices(restored)).toEqual([notice]);
-		expect(restored.hasPendingNextTurnContext).toBe(false);
+		expect(restored.hasRecoveredNextTurnContext).toBe(false);
 	});
 
 	it("demotes a pre-admitted terminal action when ACP close suspends before delivery", async () => {

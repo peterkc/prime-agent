@@ -35,7 +35,7 @@ export interface SessionSummary {
 	activity: SessionActivity;
 	isSessionActive: boolean;
 	/** Pending next-turn context is resident work, not a restart-readiness blocker. */
-	hasPendingNextTurnContext?: boolean;
+	hasRecoveredNextTurnContext?: boolean;
 	hasActiveHeartbeat?: boolean;
 	/** Any active heartbeat registered for this session. Paused heartbeats do not pin residency. */
 	hasRegisteredHeartbeat?: boolean;
@@ -143,7 +143,7 @@ export function isEvictableEmptySessionSummary(summary: SessionSummary): boolean
 		summary.messageCount === 0 &&
 		!summary.sessionName &&
 		!isSessionSummaryBusy(summary) &&
-		summary.hasPendingNextTurnContext !== true &&
+		summary.hasRecoveredNextTurnContext !== true &&
 		summary.hasRegisteredCronJob !== true
 	);
 }
@@ -252,7 +252,7 @@ interface SummaryComposeFingerprint {
 	isBashRunning: boolean;
 	pendingToolCallsSize: number;
 	isSessionActive: boolean;
-	hasPendingNextTurnContext: boolean;
+	hasRecoveredNextTurnContext: boolean;
 	hasRunningRlmChildren: boolean;
 	unfinishedActionCount: number;
 	attachedClients: number;
@@ -340,7 +340,7 @@ export function summaryForActiveSession(
 		isBashRunning: session.isBashRunning,
 		pendingToolCallsSize: session.state.pendingToolCalls.size,
 		isSessionActive: session.isSessionActive,
-		hasPendingNextTurnContext: session.hasPendingNextTurnContext === true,
+		hasRecoveredNextTurnContext: session.hasRecoveredNextTurnContext === true,
 		hasRunningRlmChildren: session.hasRunningRlmChildren(),
 		unfinishedActionCount: session.unfinishedActionCount,
 		attachedClients: activeSession.clients.size,
@@ -383,7 +383,7 @@ export function summaryForActiveSession(
 		lifecycle: activeLifecycleForSession(activeSession),
 		activity: activeActivityForSession(activeSession),
 		isSessionActive: session.isSessionActive,
-		hasPendingNextTurnContext: fingerprint.hasPendingNextTurnContext || undefined,
+		hasRecoveredNextTurnContext: fingerprint.hasRecoveredNextTurnContext || undefined,
 		hasActiveHeartbeat: hasActiveHeartbeat || undefined,
 		hasRegisteredHeartbeat: hasRegisteredHeartbeat || undefined,
 		hasRegisteredCronJob: hasRegisteredCronJob || undefined,

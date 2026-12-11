@@ -482,6 +482,8 @@ export type DaemonCommand =
 			queueIfBusy?: boolean;
 			expandPromptTemplates?: boolean;
 			source?: InputSource;
+			/** The update continuation must precede the restored queue. */
+			recoveryContinuation?: true;
 			agentMessageId?: string;
 			customMessage?: CustomMessage;
 			/** Unique only when the caller needs cancellable pre-ownership admission. */
@@ -1160,6 +1162,9 @@ export function getDaemonCommandCompatibilities(command: DaemonCommand): readonl
 	if (carriesTelemetryPolicy) requirements.push(TELEMETRY_POLICY_COMMAND);
 	if ((command.type === "prompt" || command.type === "prompt_and_wait") && command.admissionId !== undefined) {
 		requirements.push(PROMPT_ADMISSION_CANCELLATION_COMMAND);
+	}
+	if (command.type === "prompt" && command.recoveryContinuation === true) {
+		requirements.push(DAEMON_COMMAND_COMPATIBILITY.stage_next_turn);
 	}
 	if (command.type === "wait_for_headless_completion" && command.waitForRlmQuiescence === true) {
 		requirements.push(RLM_QUIESCENCE_BARRIER_COMMAND);

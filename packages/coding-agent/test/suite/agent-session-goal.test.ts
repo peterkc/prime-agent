@@ -981,6 +981,22 @@ describe("initial goal seeding from config", () => {
 		expect(goalContextMessages(harness)).toHaveLength(0);
 	});
 
+	it("#178 clears staged goal context before releasing recovery", async () => {
+		const harness = await createHarness({ initialGoal: { objective: "Write tests" } });
+		harnesses.push(harness);
+		const { session } = harness;
+		const goal = createGoalContextMessage(session.goalState, "continuation");
+		const ordinaryGoal = { ...goal, timestamp: goal.timestamp + 1 };
+		session.stagePendingNextTurnMessages([goal], [ordinaryGoal]);
+		await session.prompt("/goal clear");
+		expect(session.goalState.status).toBe("idle");
+		session.stagePendingNextTurnMessages([goal], [ordinaryGoal]);
+		session.releaseStagedNextTurnMessages();
+		harness.setResponses([fauxAssistantMessage("ack")]);
+		await session.prompt("hello");
+		expect(goalContextMessages(harness)).toHaveLength(0);
+	});
+
 	it("does not seed initialGoal for subagent sessions (rlmDepth > 0)", async () => {
 		const harness = await createHarness({
 			persistSession: true,

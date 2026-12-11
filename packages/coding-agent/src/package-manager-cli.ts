@@ -52,7 +52,11 @@ import {
 	VERSION,
 } from "./config.js";
 import type { SessionActionRecoverySnapshot } from "./core/agent-session.js";
-import { SESSION_ACTION_RECOVERY_FORMAT_VERSION } from "./core/agent-session.js";
+import {
+	classifyNextTurnContext,
+	isRlmTerminalNotice,
+	SESSION_ACTION_RECOVERY_FORMAT_VERSION,
+} from "./core/agent-session.js";
 import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.js";
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
@@ -1291,8 +1295,9 @@ async function restoreDaemonUpdateRestartSession(
 			);
 		}
 	}
-	const ordinary = session.queue.ordinaryNextTurn ?? [];
-	const hasContext = session.queue.nextTurn.length > 0 || ordinary.length > 0;
+	const messages = [...(session.queue.ordinaryNextTurn ?? []), ...session.queue.nextTurn];
+	const { ordinary, recovered } = classifyNextTurnContext(messages);
+	const hasContext = recovered.length > 0 || ordinary.length > 0;
 	if (hasContext && !client.hello) await client.waitForHello();
 	const stageNextTurn =
 		hasContext &&
@@ -1306,10 +1311,10 @@ async function restoreDaemonUpdateRestartSession(
 				? {
 						type: "stage_next_turn",
 						activeSessionId,
-						messages: session.queue.nextTurn,
+						messages: recovered,
 						...(ordinary.length > 0 ? { ordinaryMessages: ordinary } : {}),
 					}
-				: { type: "restore_next_turn", activeSessionId, messages: [...ordinary, ...session.queue.nextTurn] },
+				: { type: "restore_next_turn", activeSessionId, messages },
 			30000,
 		);
 		if (stageNextTurn && !nextTurnRestored) {
@@ -1323,7 +1328,8 @@ async function restoreDaemonUpdateRestartSession(
 	if (stageNextTurn && !restoredActions) {
 		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 	}
-	if (session.shouldResume) {
+	const restoredTerminalNotices = stageNextTurn && recovered.some(isRlmTerminalNotice);
+	if (session.shouldResume || restoredTerminalNotices) {
 		const needsContinuationPrompt =
 			session.wasStreaming ||
 			session.wasCompacting ||
@@ -1331,7 +1337,7 @@ async function restoreDaemonUpdateRestartSession(
 			session.hadRunningRlmChildren ||
 			session.wasRetrying ||
 			session.hadAcceptedPromptInFlight;
-		const restoredQueuedWork = actions.actions.length > 0 && restoredActions;
+		const restoredQueuedWork = (actions.actions.length > 0 || restoredTerminalNotices) && restoredActions;
 		const restoredAcceptedTurn =
 			restoredQueuedWork &&
 			session.queue.actions.actions.some(
@@ -1350,6 +1356,7 @@ async function restoreDaemonUpdateRestartSession(
 					activeSessionId,
 					message: UPDATE_RESTART_CONTINUATION_PROMPT,
 					expandPromptTemplates: false,
+					...(client.supportsServerCapability("staged_next_turn_recovery") ? { recoveryContinuation: true } : {}),
 				},
 				120000,
 			));
@@ -1613,6 +1620,24 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const { failures, ...counts } = progress;
 			statusWriter.update({ counts, failures });
 		};
+		const listRecoverySessions = async (
+			client: DaemonClient,
+			prepared: PreparedRestartManifest,
+		): Promise<unknown[]> => {
+			const listed = await client.request({ type: "list" }, 30000).catch((error: unknown) => {
+				reportRetained(prepared);
+				throw error;
+			});
+			if (!listed.success) {
+				reportRetained(prepared);
+				throw new Error(`Could not verify recovery sessions: ${listed.error}`);
+			}
+			if (!isRecord(listed.data) || !Array.isArray(listed.data.sessions)) {
+				reportRetained(prepared);
+				throw new Error("Could not verify recovery sessions: invalid session list");
+			}
+			return listed.data.sessions;
+		};
 		const releaseAbandonedContext = async (
 			client: DaemonClient,
 			prepared: PreparedRestartManifest,
@@ -1620,14 +1645,12 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			sessions?: unknown[],
 		) => {
 			if (!client.supportsServerCapability("staged_next_turn_recovery")) return;
+			sessions ??= await listRecoverySessions(client, prepared);
 			let failed = false;
 			for (const entry of prepared.recovery?.entries ?? []) {
 				if (
 					!entry.activeSessionId ||
-					(sessions &&
-						!sessions.some(
-							(summary) => isRecord(summary) && summary.activeSessionId === entry.activeSessionId,
-						)) ||
+					!sessions.some((summary) => isRecord(summary) && summary.activeSessionId === entry.activeSessionId) ||
 					entry.completed.includes("restore_actions") ||
 					(!entry.completed.includes("stage_next_turn") && entry.inFlight !== "stage_next_turn")
 				)
@@ -1755,20 +1778,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				} else {
 					const currentSuccessor = pending.recovery.successorStarted && isCurrentDaemon(hello);
 					if (currentSuccessor) statusWriter.update({ successor: predecessor });
-					const listed = await connectedClient.request({ type: "list" }, 30000).catch((error: unknown) => {
-						reportRetained(pending);
-						throw error;
-					});
-					if (!listed.success) {
-						reportRetained(pending);
-						throw new Error(`Could not verify recovery sessions: ${listed.error}`);
-					}
-					const sessions =
-						isRecord(listed.data) && Array.isArray(listed.data.sessions) ? listed.data.sessions : undefined;
-					if (!sessions) {
-						reportRetained(pending);
-						throw new Error("Could not verify recovery sessions: invalid session list");
-					}
+					const sessions = await listRecoverySessions(connectedClient, pending);
 					if (pending.recovery.releaseReason) {
 						await releaseAbandonedContext(connectedClient, pending, pending.recovery.releaseReason, sessions);
 						archivePending(pending.recovery.releaseReason);
