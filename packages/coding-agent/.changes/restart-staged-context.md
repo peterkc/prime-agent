@@ -1,1 +1,1 @@
-- Fixed daemon update restart to retain next-turn context until queued work is restored and protect pending context from idle eviction and passivation.
+- Fixed daemon update restart to retain next-turn context until queued work is restored and protect pending context from idle eviction and passivation. ([#178](https://github.com/peterkc/prime-agent/issues/178))

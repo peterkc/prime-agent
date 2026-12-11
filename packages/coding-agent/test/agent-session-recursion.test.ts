@@ -1408,6 +1408,51 @@ describe("AgentSession rlm recursion", () => {
 		root.dispose();
 	});
 
+	it("#178 ordinary next-turn notices do not pin an idle session", async () => {
+		const restored = createSession();
+		await restored.sendCustomMessage(
+			{ customType: "routine", content: "notice", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		expect(restored.getPendingNextTurnMessageSnapshots()).toHaveLength(1);
+		expect(restored.hasPendingNextTurnContext).toBe(false);
+		await restored.prompt("next prompt");
+		await restored.waitForIdle();
+		expect(
+			restored.messages.filter((message) => message.role === "custom" && message.customType === "routine"),
+		).toHaveLength(1);
+	});
+
+	it.each(["refusal", "release"] as const)("#178 delivers abandoned staged context once after %s", async (reason) => {
+		const restored = createSession();
+		const notice = {
+			role: "custom" as const,
+			customType: "rlm_child_terminal_notice",
+			content: "recover me",
+			display: false,
+			timestamp: 1,
+		};
+		restored.stagePendingNextTurnMessages([notice]);
+		if (reason === "refusal") {
+			await expect(restored.restoreSessionActions({ formatVersion: 0 as 1, actions: [] })).rejects.toThrow(
+				"Unsupported",
+			);
+		} else restored.releaseStagedNextTurnMessages();
+		await restored.waitForIdle();
+		expect(terminalNotices(restored)).toEqual([]);
+		expect(restored.hasPendingNextTurnContext).toBe(true);
+		await restored.prompt("next prompt");
+		await restored.waitForIdle();
+		const delivered = () => terminalNotices(restored);
+		expect(delivered()).toEqual([notice]);
+		restored.stagePendingNextTurnMessages([notice]);
+		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
+		await restored.prompt("later prompt");
+		await restored.waitForIdle();
+		expect(delivered()).toEqual([notice]);
+		expect(restored.hasPendingNextTurnContext).toBe(false);
+	});
+
 	it("#178 applies ordinary staged context on the next prompt, not an intervening prompt", async () => {
 		const restored = createSession();
 		const notice = {
@@ -1426,10 +1471,16 @@ describe("AgentSession rlm recursion", () => {
 		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
 		await restored.waitForIdle();
+		expect(restored.hasPendingNextTurnContext).toBe(true);
 		expect(recovered()).toEqual([]);
 		await restored.prompt("next prompt");
 		await restored.waitForIdle();
 		expect(recovered()).toEqual([notice]);
+		await restored.sendCustomMessage(
+			{ customType: "routine", content: "notice", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		expect(restored.hasPendingNextTurnContext).toBe(false);
 		await restored.prompt("later prompt");
 		await restored.waitForIdle();
 		expect(recovered()).toEqual([notice]);
@@ -1456,12 +1507,6 @@ describe("AgentSession rlm recursion", () => {
 		await restored.waitForIdle();
 		expect(turns).toBe(0);
 		expect(restored.hasPendingNextTurnContext).toBe(true);
-		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
-		await expect(restored.restoreSessionActions({ formatVersion: 0 as 1, actions: [] })).rejects.toThrow(
-			"Unsupported",
-		);
-		await restored.waitForIdle();
-		expect(turns).toBe(0);
 		expect(restored.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
 		await restored.waitForRlmQuiescence();

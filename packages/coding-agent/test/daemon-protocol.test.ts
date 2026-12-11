@@ -177,12 +177,17 @@ describe("daemon protocol helpers", () => {
 			messages: [],
 		};
 		const staged = { ...legacy, type: "stage_next_turn" as const };
-		if (supported)
+		const release = { type: "release_next_turn" as const, activeSessionId: legacy.activeSessionId };
+		if (supported) {
 			await expect(client.request(staged)).resolves.toMatchObject({ command: "stage_next_turn", success: true });
-		else await expect(client.request(staged)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+			await expect(client.request(release)).resolves.toMatchObject({ command: "release_next_turn", success: true });
+		} else {
+			await expect(client.request(staged)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+			await expect(client.request(release)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+		}
 		await expect(client.request(legacy)).resolves.toMatchObject({ command: "restore_next_turn", success: true });
 		expect(wire.mock.calls.map(([command]) => command.type)).toEqual(
-			supported ? ["stage_next_turn", "restore_next_turn"] : ["restore_next_turn"],
+			supported ? ["stage_next_turn", "release_next_turn", "restore_next_turn"] : ["restore_next_turn"],
 		);
 	});
 

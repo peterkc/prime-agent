@@ -1914,14 +1914,18 @@ describe("daemon worker supervisor monitoring", () => {
 			command: "stage_next_turn",
 			success: true,
 		});
+		await expect(
+			supervisor.forwardToWorker(worker, { type: "release_next_turn", activeSessionId: legacy.activeSessionId }),
+		).resolves.toMatchObject({ command: "release_next_turn", success: true });
 		await expect(supervisor.forwardToWorker(worker, legacy)).resolves.toMatchObject({
 			command: "restore_next_turn",
 			success: true,
 		});
-		expect(request.mock.calls.map(([command]) => command.type)).toEqual([
-			staging ? "stage_next_turn" : "restore_next_turn",
-			"restore_next_turn",
-		]);
+		expect(request.mock.calls.map(([command]) => command.type)).toEqual(
+			staging
+				? ["stage_next_turn", "release_next_turn", "restore_next_turn"]
+				: ["restore_next_turn", "restore_next_turn"],
+		);
 	});
 
 	it("recovers a failed identity-current worker when a command is forwarded to it", async () => {

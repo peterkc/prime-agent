@@ -1732,6 +1732,7 @@ export class AgentSession {
 	private readonly _sessionInputCheckpointListeners = new Set<() => void>();
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	private _nextTurnRecovery?: { fingerprint: string; messages: CustomMessage[] };
+	private readonly _recoveredNextTurnMessages = new WeakSet<CustomMessage>();
 
 	private _goalState: GoalState = emptyGoalState();
 	private _goalAccountingStartedAt: number | undefined = undefined;
@@ -7225,6 +7226,15 @@ export class AgentSession {
 	}
 
 	async restoreSessionActions(snapshot: SessionActionRecoverySnapshot): Promise<number> {
+		try {
+			return this._restoreSessionActions(snapshot);
+		} catch (error) {
+			this.releaseStagedNextTurnMessages();
+			throw error;
+		}
+	}
+
+	private _restoreSessionActions(snapshot: SessionActionRecoverySnapshot): number {
 		if (snapshot.formatVersion !== SESSION_ACTION_RECOVERY_FORMAT_VERSION) {
 			throw new Error(`Unsupported session action recovery format version: ${snapshot.formatVersion}`);
 		}
@@ -7320,11 +7330,8 @@ export class AgentSession {
 				throw error;
 			}
 		}
-		const staged = this._nextTurnRecovery?.messages;
-		if (staged?.length) {
-			this._pendingNextTurnMessages.push(...staged);
-			staged.length = 0;
-			if (this._hasDeferredRlmTerminalNotices()) this._flushDeferredRlmTerminalNotices();
+		if (this.releaseStagedNextTurnMessages() && this._hasDeferredRlmTerminalNotices()) {
+			this._flushDeferredRlmTerminalNotices();
 		}
 		return actions.length;
 	}
@@ -9218,7 +9225,10 @@ export class AgentSession {
 	}
 
 	get hasPendingNextTurnContext(): boolean {
-		return this._pendingNextTurnMessages.length > 0 || (this._nextTurnRecovery?.messages.length ?? 0) > 0;
+		return (
+			(this._nextTurnRecovery?.messages.length ?? 0) > 0 ||
+			this._pendingNextTurnMessages.some((message) => this._recoveredNextTurnMessages.has(message))
+		);
 	}
 
 	getPendingNextTurnMessageSnapshots(): readonly CustomMessage[] {
@@ -9257,8 +9267,23 @@ export class AgentSession {
 		this._nextTurnRecovery = { fingerprint, messages: messages.map((message) => cloneCustomMessage(message)) };
 	}
 
+	releaseStagedNextTurnMessages(): boolean {
+		const staged = this._nextTurnRecovery?.messages;
+		if (!staged?.length) return false;
+		this._parkRecoveredNextTurnMessages(staged);
+		staged.length = 0;
+		return true;
+	}
+
+	private _parkRecoveredNextTurnMessages(messages: readonly CustomMessage[]): void {
+		for (const message of messages) {
+			this._recoveredNextTurnMessages.add(message);
+			this._pendingNextTurnMessages.push(message);
+		}
+	}
+
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		this._pendingNextTurnMessages.push(...messages.map((message) => cloneCustomMessage(message)));
+		this._parkRecoveredNextTurnMessages(messages.map((message) => cloneCustomMessage(message)));
 		this._flushDeferredRlmTerminalNotices();
 	}
 

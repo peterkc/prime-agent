@@ -94,7 +94,9 @@ describe("buildSessionList", () => {
 		const pending = summaryForActiveSession(state);
 		expect(pending).toMatchObject({ hasPendingNextTurnContext: true, isSessionActive: false, activity: "idle" });
 		expect(isEvictableEmptySessionSummary({ ...pending, sessionName: undefined })).toBe(false);
-		expect(workerRosterEntryFromSummary(pending).summary.hasPendingNextTurnContext).toBe(true);
+		const roster = workerRosterEntryFromSummary(pending);
+		expect(roster.summary.hasPendingNextTurnContext).toBe(true);
+		expect(passivatedWorkerRosterEntry(roster).summary.hasPendingNextTurnContext).toBeUndefined();
 		Object.assign(state.runtime.session, { hasPendingNextTurnContext: false });
 		expect(summaryForActiveSession(state)).toEqual(empty);
 	});

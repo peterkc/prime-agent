@@ -2680,22 +2680,34 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
-	it("#178 protects an idle child with pending context from passivation", async () => {
-		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-context-"));
-		try {
-			const fixture = makePersistedRlmDaemonFixture(tempDir);
-			const internals = fixture.daemon as unknown as {
-				createRuntime(command: DaemonCommand): Promise<ActiveSessionState>;
-				passivateIdleChildren(threshold: number, now: number, limit: number): Promise<number>;
-			};
-			await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
-			const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
-			Object.assign(child.runtime.session, { hasPendingNextTurnContext: true });
-			expect(await internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).toBe(0);
-		} finally {
-			rmSync(tempDir, { recursive: true, force: true });
-		}
-	});
+	it.each([false, true])(
+		"#178 passivates an idle child only with ordinary next-turn context (staged=%s)",
+		async (staged) => {
+			const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-context-"));
+			const live = await createHarness();
+			try {
+				const fixture = makePersistedRlmDaemonFixture(tempDir);
+				const internals = fixture.daemon as unknown as {
+					createRuntime(command: DaemonCommand): Promise<ActiveSessionState>;
+					passivateIdleChildren(threshold: number, now: number, limit: number): Promise<number>;
+				};
+				await internals.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+				const child = await internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+				const notice = { customType: "notice", content: "context", display: false };
+				if (staged) live.session.stagePendingNextTurnMessages([{ role: "custom", ...notice, timestamp: 1 }]);
+				else await live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
+				Object.defineProperty(child.runtime.session, "hasPendingNextTurnContext", {
+					get: () => live.session.hasPendingNextTurnContext,
+				});
+				expect(await internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).toBe(
+					staged ? 0 : 1,
+				);
+			} finally {
+				await live.cleanup();
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("keeps ownership of a resident child until passivation succeeds", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-passivation-close-failure-"));
@@ -4803,6 +4815,36 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it("#178 releases staged context through the worker dispatch without duplicate delivery", async () => {
+		const { live, h, state } = await liveFixture();
+		try {
+			const notice = {
+				role: "custom" as const,
+				customType: "saved",
+				content: "recovered",
+				display: false,
+				timestamp: 1,
+			};
+			live.session.stagePendingNextTurnMessages([notice]);
+			for (const id of ["release", "repeat"]) {
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({ id, type: "release_next_turn", activeSessionId: state.activeSessionId }),
+				);
+				expect(h.frames().find((frame) => frame.type === "response" && frame.id === id)).toMatchObject({
+					success: true,
+				});
+			}
+			await live.session.prompt("next");
+			await live.session.waitForIdle();
+			expect(
+				live.session.messages.filter((message) => message.role === "custom" && message.customType === "saved"),
+			).toEqual([notice]);
+		} finally {
+			await live.cleanup();
+		}
+	});
 
 	it.each(["restore_next_turn", "stage_next_turn"] as const)(
 		"#178 publishes pending context after %s",

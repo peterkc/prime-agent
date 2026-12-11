@@ -1594,6 +1594,31 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 			const { failures, ...counts } = progress;
 			statusWriter.update({ counts, failures });
 		};
+		const releaseAbandonedContext = async (client: DaemonClient, prepared: PreparedRestartManifest) => {
+			if (!client.supportsServerCapability("staged_next_turn_recovery")) return;
+			for (const entry of prepared.recovery?.entries ?? []) {
+				if (
+					!entry.activeSessionId ||
+					entry.completed.includes("restore_actions") ||
+					(!entry.completed.includes("stage_next_turn") && entry.inFlight !== "stage_next_turn")
+				)
+					continue;
+				try {
+					const response = await client.request(
+						{ type: "release_next_turn", activeSessionId: entry.activeSessionId },
+						30000,
+					);
+					if (!response.success) throw new Error(response.error);
+				} catch (error) {
+					statusWriter.update({
+						warnings: [
+							...(statusWriter.current().warnings ?? []),
+							`Could not release staged recovery context for ${entry.activeSessionId}: ${formatUnknownError(error)}`,
+						],
+					});
+				}
+			}
+		};
 		const restoreWithManifest = async (
 			prepared: PreparedRestartManifest,
 			ownerToken: string | undefined,
@@ -1624,6 +1649,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				clearPreparedDaemonUpdateRestartManifest(options.socketPath, options.agentDir);
 				statusWriter.update({ recoveryDisposition: undefined });
 			} else if (entries && before && entries.every((entry, index) => stepCount(entry) === before[index])) {
+				if (connectedClient) await releaseAbandonedContext(connectedClient, prepared);
 				archiveManifest(path, "a retry made no progress");
 			} else reportRetained(prepared, result);
 			return result;
@@ -1678,6 +1704,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 				if (!ownerToken || ownerToken !== pending.recovery.ownerToken) {
 					archivePending("the recovery daemon identity changed");
 				} else if (pending.recovery.entries.some((entry) => entry.inFlight)) {
+					await releaseAbandonedContext(connectedClient, pending);
 					archivePending("a previous restore step has an unknown outcome");
 				} else {
 					const currentSuccessor = pending.recovery.successorStarted && isCurrentDaemon(hello);
@@ -1706,6 +1733,7 @@ export async function runDaemonUpdateRestartCoordinator(options: {
 								),
 						)
 					) {
+						await releaseAbandonedContext(connectedClient, pending);
 						archivePending("an incomplete recovery session is missing");
 						statusWriter.update({ successor: undefined });
 					} else {

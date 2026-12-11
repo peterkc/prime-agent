@@ -4938,6 +4938,13 @@ export class AgentDaemon {
 				return success(command.id, "stage_next_turn");
 			}
 
+			case "release_next_turn": {
+				const state = this.getSessionState(command.activeSessionId);
+				state.runtime.session.releaseStagedNextTurnMessages();
+				this.scheduleRosterFlush(state);
+				return success(command.id, "release_next_turn");
+			}
+
 			case "restore_actions": {
 				const state = this.getSessionState(command.activeSessionId);
 				const restored = await state.runtime.session.restoreSessionActions(command.snapshot);

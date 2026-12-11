@@ -1734,6 +1734,37 @@ describe("self-update daemon restart", () => {
 		},
 	);
 
+	it.each(["refused", "uncertain"] as const)(
+		"#178 releases abandoned staged recovery after %s actions",
+		async (outcome) => {
+			mockState.stagedNextTurnCapability = true;
+			mockState.prepareManifest = createAcceptedRecoveryManifest([
+				{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+			]);
+			if (outcome === "uncertain") mockState.uncertainStep = "restore_actions";
+			else mockState.restoreActionFailures = 2;
+			await performUpdateAndRunCoordinator();
+			expect(mockState.lastCoordinatorStatus?.phase).toBe("failed");
+			mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
+			mockState.requestPayloads = [];
+			const status = await runDaemonUpdateRestartCoordinator({
+				agentDir,
+				statusPath: join(agentDir, "retry.json"),
+				socketPath: mockState.socketPath,
+			});
+			expect(mockState.requestPayloads.filter((request) => request.type === "release_next_turn")).toEqual([
+				{ type: "release_next_turn", activeSessionId: "restored-active" },
+			]);
+			if (outcome === "refused") expect(status.recoveryDisposition).toBe("archived");
+			else
+				expect(
+					readdirSync(dirname(mockState.preparedManifestPath)).some((name) =>
+						name.startsWith(`${basename(mockState.preparedManifestPath)}.`),
+					),
+				).toBe(true);
+		},
+	);
+
 	it.each(["no progress", "create only", "restore step"] as const)(
 		"#178 retry retains recovery only with progress: %s",
 		async (progress) => {

@@ -6679,10 +6679,15 @@ export class DaemonSupervisor {
 		const restoreStep =
 			command.type === "restore_next_turn" ||
 			command.type === "stage_next_turn" ||
+			command.type === "release_next_turn" ||
 			command.type === "restore_actions" ||
 			command.type === "prompt" ||
 			command.type === "resume_queue";
 		if (restoreStep && client.isConnected === false) throw new Error("Session worker is not connected");
+		if (command.type === "release_next_turn" && !client.supportsServerCapability("staged_next_turn_recovery")) {
+			// Legacy workers accepted the context immediately; there is nothing to release.
+			return success(command.id, command.type);
+		}
 		const workerCommand =
 			command.type === "stage_next_turn" && !client.supportsServerCapability("staged_next_turn_recovery")
 				? { ...command, type: "restore_next_turn" as const }

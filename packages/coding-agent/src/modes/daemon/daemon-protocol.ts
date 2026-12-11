@@ -535,6 +535,7 @@ export type DaemonCommand =
 	  }
 	| { id?: string; type: "restore_next_turn"; activeSessionId: string; messages: CustomMessage[] }
 	| { id?: string; type: "stage_next_turn"; activeSessionId: string; messages: CustomMessage[] }
+	| { id?: string; type: "release_next_turn"; activeSessionId: string }
 	| { id?: string; type: "restore_actions"; activeSessionId: string; snapshot: SessionActionRecoverySnapshot }
 	| {
 			id?: string;
@@ -861,6 +862,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	follow_up: SESSION_INPUT_ADMISSION_COMMAND,
 	restore_next_turn: LEGACY_DAEMON_COMMAND,
 	stage_next_turn: { minProtocol: 7, minSchemaRevision: 46, capability: "staged_next_turn_recovery" },
+	release_next_turn: { minProtocol: 7, minSchemaRevision: 46, capability: "staged_next_turn_recovery" },
 	restore_actions: LEGACY_DAEMON_COMMAND,
 	append_custom_message: LEGACY_DAEMON_COMMAND,
 	resume_queue: SESSION_INPUT_ADMISSION_COMMAND,
@@ -1013,6 +1015,7 @@ export const DAEMON_COMMAND_PLANE = {
 	follow_up: "session",
 	restore_next_turn: "session",
 	stage_next_turn: "session",
+	release_next_turn: "session",
 	restore_actions: "session",
 	append_custom_message: "session",
 	resume_queue: "session",
