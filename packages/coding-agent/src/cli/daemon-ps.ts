@@ -15,7 +15,15 @@ import {
 	DAEMON_SCHEMA_ID,
 	type DaemonRuntimeIdentity,
 } from "../modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketDir, defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	assertExistingSharedDefaultDaemonSocketDir,
+	canConnectToDaemon,
+	connectDaemonIfListening,
+	defaultDaemonSocketDir,
+	defaultDaemonSocketPath,
+	normalizeSocketPath,
+	withCheckedDaemonSocketDir,
+} from "../modes/daemon/daemon-socket.js";
 import { createDaemonStateRootMatcher } from "../modes/daemon/daemon-state-root.js";
 import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js";
 import { acquireDaemonShutdownAdmission } from "../modes/daemon/daemon-supervisor-ownership.js";
@@ -244,6 +252,7 @@ function scanSocketDir(): string[] {
 		return [];
 	}
 	const dir = defaultDaemonSocketDir();
+	assertExistingSharedDefaultDaemonSocketDir();
 	if (!existsSync(dir)) {
 		return [];
 	}
@@ -275,10 +284,7 @@ interface ProbeResult {
 
 async function probeDaemon(socketPath: string): Promise<ProbeResult> {
 	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(300);
-	} catch {
-		client.close();
+	if (!(await connectDaemonIfListening(client, 300))) {
 		return { reachable: false };
 	}
 	try {
@@ -685,7 +691,7 @@ async function runShutdownAllConverging(
 					);
 				} else if (isDaemonProcessListening(pid!, socketPath)) {
 					await assertAdmission();
-					await forceKillDaemon(pid!);
+					await forceKillDaemon(socketPath, pid!);
 					handledPids.add(pid!);
 					await assertAdmission();
 					removeSocketFile(socketPath);
@@ -907,7 +913,7 @@ async function terminateVerifiedListener(
 	if (getProcessStartId(listener.pid) !== processStartId) {
 		return false;
 	}
-	killDaemon(listener.pid);
+	signalDaemon(listener.socketPath, listener.pid, "SIGTERM");
 	const deadline = Date.now() + 1000;
 	while (getProcessStartId(listener.pid) === processStartId && Date.now() < deadline) {
 		await delay(50);
@@ -917,11 +923,7 @@ async function terminateVerifiedListener(
 		if (getProcessStartId(listener.pid) !== processStartId) {
 			return false;
 		}
-		try {
-			process.kill(listener.pid, "SIGKILL");
-		} catch {
-			// The verified process exited between the identity check and signal.
-		}
+		signalDaemon(listener.socketPath, listener.pid, "SIGKILL");
 	}
 	return getProcessStartId(listener.pid) !== processStartId;
 }
@@ -980,7 +982,7 @@ async function stopBackgroundService(
 		}
 		return { reaped: `stopped background service${pid ? ` (pid ${pid})` : ""}` };
 	}
-	if (!(await canConnectToSocket(socketPath, 250))) {
+	if (!(await canConnectToDaemon(new DaemonClient(socketPath), 250))) {
 		await assertAdmission();
 		removeSocketFile(socketPath);
 		return { reaped: "background service already stopped" };
@@ -992,7 +994,7 @@ async function stopBackgroundService(
 		return { skipped: "did not stop gracefully; retry with --force" };
 	}
 	await assertAdmission();
-	await forceKillDaemon(pid);
+	await forceKillDaemon(socketPath, pid);
 	handledPids.add(pid);
 	await assertAdmission();
 	removeSocketFile(socketPath);
@@ -1011,7 +1013,12 @@ async function forceStopTrackedWorkers(
 	const failures: string[] = [];
 	for (const worker of findTrackedWorkers(supervisorSocketPath)) {
 		const { descriptor } = worker;
-		let cleanupWorkerRecords = await stopTrackedProcess(descriptor.pid, descriptor.processStartId, assertAdmission);
+		let cleanupWorkerRecords = await stopTrackedProcess(
+			descriptor.socketPath,
+			descriptor.pid,
+			descriptor.processStartId,
+			assertAdmission,
+		);
 		if (!cleanupWorkerRecords) {
 			failures.push(`could not safely stop worker ${descriptor.workerId} (pid ${descriptor.pid})`);
 		}
@@ -1026,7 +1033,7 @@ async function forceStopTrackedWorkers(
 				// Pid-only records go through the platform predicate (stopTrackedProcess needs a startId).
 				if (orphan.processStartId === undefined) {
 					if (shouldReapOrphanProcess(orphan)) {
-						killOrphanProcess(orphan.pid);
+						withCheckedDaemonSocketDir(descriptor.socketPath, () => killOrphanProcess(orphan.pid));
 					}
 					continue;
 				}
@@ -1037,7 +1044,7 @@ async function forceStopTrackedWorkers(
 					// taskkill /T, like the sibling reapers: signalling only the shell pid leaves its descendants alive.
 					await assertAdmission();
 					if (isOrphanProcessIdentityCurrent(orphan)) {
-						killOrphanProcess(orphan.pid);
+						withCheckedDaemonSocketDir(descriptor.socketPath, () => killOrphanProcess(orphan.pid));
 						if (isProcessAlive(orphan.pid)) {
 							cleanupWorkerRecords = false;
 							failures.push(`could not stop child process ${orphan.pid} for worker ${descriptor.workerId}`);
@@ -1045,7 +1052,9 @@ async function forceStopTrackedWorkers(
 					}
 					continue;
 				}
-				if (!(await stopTrackedProcess(orphan.pid, orphan.processStartId, assertAdmission))) {
+				if (
+					!(await stopTrackedProcess(descriptor.socketPath, orphan.pid, orphan.processStartId, assertAdmission))
+				) {
 					cleanupWorkerRecords = false;
 					failures.push(`could not stop child process ${orphan.pid} for worker ${descriptor.workerId}`);
 				}
@@ -1137,6 +1146,7 @@ function isTrackedWorkerDescriptor(value: unknown): value is DaemonWorkerDescrip
 }
 
 async function stopTrackedProcess(
+	socketPath: string,
 	pid: number,
 	expectedStartId: string | undefined,
 	assertAdmission: () => Promise<void>,
@@ -1151,7 +1161,7 @@ async function stopTrackedProcess(
 	if (!trackedLeaderIdentityCurrent(pid, expectedStartId)) {
 		return false;
 	}
-	signalProcessGroupIfHeld(pid, "SIGTERM");
+	withCheckedDaemonSocketDir(socketPath, () => signalProcessGroupIfHeld(pid, "SIGTERM"));
 	let deadline = Date.now() + 500;
 	while (!trackedProcessStopped(pid) && Date.now() < deadline) {
 		await delay(25);
@@ -1163,7 +1173,7 @@ async function stopTrackedProcess(
 	if (!trackedLeaderIdentityCurrent(pid, expectedStartId)) {
 		return false;
 	}
-	signalProcessGroupIfHeld(pid, "SIGKILL");
+	withCheckedDaemonSocketDir(socketPath, () => signalProcessGroupIfHeld(pid, "SIGKILL"));
 	deadline = Date.now() + 1000;
 	while (!trackedProcessStopped(pid) && Date.now() < deadline) {
 		await delay(25);
@@ -1215,7 +1225,7 @@ export async function runReap(json: boolean, force: boolean): Promise<void> {
 				// defer to the session-aware shutdown path instead.
 				const recheck = await probeDaemon(socketPath);
 				if (!recheck.reachable) {
-					killDaemon(pid!);
+					signalDaemon(socketPath, pid!, "SIGTERM");
 					removeSocketFile(socketPath);
 					reaped.push({ socketPath, action: `killed unreachable daemon (pid ${pid})` });
 				} else {
@@ -1279,26 +1289,30 @@ async function reapReachableDaemon(socketPath: string, pid: number | undefined):
 }
 
 function removeSocketFile(socketPath: string): boolean {
-	try {
-		if (existsSync(socketPath)) {
-			unlinkSync(socketPath);
+	return withCheckedDaemonSocketDir(socketPath, () => {
+		try {
+			if (existsSync(socketPath)) {
+				unlinkSync(socketPath);
+			}
+			return true;
+		} catch {
+			return false;
 		}
-		return true;
-	} catch {
-		return false;
-	}
+	});
 }
 
-function killDaemon(pid: number): void {
-	try {
-		process.kill(pid, "SIGTERM");
-	} catch {
-		// Process already gone or not permitted; the socket file cleanup still runs.
-	}
+function signalDaemon(socketPath: string, pid: number, signal: "SIGTERM" | "SIGKILL"): void {
+	withCheckedDaemonSocketDir(socketPath, () => {
+		try {
+			process.kill(pid, signal);
+		} catch {
+			// Process already gone or not permitted; the socket file cleanup still runs.
+		}
+	});
 }
 
-async function forceKillDaemon(pid: number): Promise<void> {
-	killDaemon(pid);
+async function forceKillDaemon(socketPath: string, pid: number): Promise<void> {
+	signalDaemon(socketPath, pid, "SIGTERM");
 	const deadline = Date.now() + 1000;
 	while (Date.now() < deadline) {
 		if (!isProcessAlive(pid)) {
@@ -1306,27 +1320,11 @@ async function forceKillDaemon(pid: number): Promise<void> {
 		}
 		await delay(50);
 	}
-	try {
-		process.kill(pid, "SIGKILL");
-	} catch {
-		// Process already exited between the liveness check and the kill.
-	}
+	signalDaemon(socketPath, pid, "SIGKILL");
 }
 
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function canConnectToSocket(socketPath: string, timeoutMs: number): Promise<boolean> {
-	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(timeoutMs);
-		return true;
-	} catch {
-		return false;
-	} finally {
-		client.close();
-	}
 }
 
 /**
@@ -1336,10 +1334,7 @@ async function canConnectToSocket(socketPath: string, timeoutMs: number): Promis
  */
 async function shutdownDaemon(socketPath: string, force: boolean): Promise<boolean> {
 	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(1000);
-	} catch {
-		client.close();
+	if (!(await connectDaemonIfListening(client, 1000))) {
 		return false;
 	}
 	try {
@@ -1352,7 +1347,7 @@ async function shutdownDaemon(socketPath: string, force: boolean): Promise<boole
 
 	const deadline = Date.now() + 5000;
 	while (Date.now() < deadline) {
-		if (!(await canConnectToSocket(socketPath, 250))) {
+		if (!(await canConnectToDaemon(new DaemonClient(socketPath), 250))) {
 			return true;
 		}
 		await delay(50);

@@ -1,7 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { defaultDaemonSocketDir, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	defaultDaemonSocketDir,
+	isInDefaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 
 interface RepositoryDaemon {
 	readonly root: string;
@@ -66,6 +70,7 @@ export function repositoryDaemonRoot(socketPath: string): string | undefined {
 
 export function repositoryRootForSocket(cwd: string, socketPath: string): string | undefined {
 	const socket = normalizeSocketPath(socketPath);
+	if (!isInDefaultDaemonSocketDir(socket)) return undefined;
 	if (repositorySocketPath(cwd) === socket) return cwd;
 	const repository = resolveRepositoryDaemon(cwd);
 	return repository?.socketPath === socket ? repository.root : undefined;

@@ -1,4 +1,5 @@
 import * as cp from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -129,4 +130,29 @@ it.each([
 	expect(repositorySocketPath(root)).toBe(join(defaultDaemonSocketDir(), socket));
 	expect(repositoryRootForSocket(root, repositorySocketPath(root))).toBe(root);
 	expect(repositoryRootForSocket(root, repositorySocketPath("/other"))).toBeUndefined();
+});
+
+// test-policy: allow conditional-or-disabled-test -- Unix socket pathname limits do not apply to Windows named pipes.
+it.skipIf(process.platform === "win32")("#175 budgets repository labels under a long TMPDIR", () => {
+	const root = `/repos/${"a".repeat(180)}`;
+	const parent = fs.mkdtempSync("/tmp/pa175-repo-");
+	const longRoot = join(parent, "é".repeat(60));
+	const fallback = join(
+		"/tmp",
+		`prime-agent-${process.getuid?.()}-${createHash("sha256").update(longRoot).digest("hex").slice(0, 12)}`,
+	);
+	try {
+		vi.stubEnv("TMPDIR", longRoot);
+		const socket = repositorySocketPath(root);
+		const sum = cp.execFileSync("cksum", { input: root, encoding: "utf8" }).split(" ")[0];
+		expect(Buffer.byteLength(socket)).toBeLessThanOrEqual(103);
+		expect(socket).toMatch(new RegExp(`-${sum}\\.sock$`));
+		expect(repositorySocketPath(root)).toBe(socket);
+		expect(repositoryRootForSocket(root, socket)).toBe(root);
+		expect(fs.existsSync(fallback)).toBe(false);
+	} finally {
+		vi.unstubAllEnvs();
+		fs.rmSync(fallback, { recursive: true, force: true });
+		fs.rmSync(parent, { recursive: true, force: true });
+	}
 });

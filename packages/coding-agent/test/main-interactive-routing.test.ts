@@ -1,8 +1,13 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { fauxAssistantMessage, registerFauxProvider, setLogSink } from "@earendil-works/pi-ai";
+import { describe, expect, test, vi } from "vitest";
+import * as daemonLaunch from "../src/cli/daemon-launch.js";
 import { mergeAgentSessionRuntimeConfig } from "../src/core/agent-session-config.js";
+import { restoreStdout } from "../src/core/output-guard.js";
 import type { CreateAgentSessionOptions } from "../src/core/sdk.js";
 import {
 	type DaemonClientStartupDecision,
@@ -10,6 +15,7 @@ import {
 	daemonServerDefaultSessionConfig,
 	findActiveDaemonSessionSummaryForSessionFile,
 	isClientOwnedDaemonSession,
+	main,
 	parseAgentsViewCommand,
 	resolveActiveSessionLookupFailure,
 	resolveRuntimeSessionOptions,
@@ -24,6 +30,9 @@ import {
 } from "../src/main.js";
 import { DaemonSessionRecoveringError } from "../src/modes/daemon/daemon-errors.js";
 import type { SessionSummary } from "../src/modes/index.js";
+import { stopThemeWatcher } from "../src/modes/interactive/theme/theme.js";
+
+vi.mock("node:fs", { spy: true });
 
 describe("interactive startup routing", () => {
 	test.each([
@@ -83,6 +92,84 @@ describe("interactive startup routing", () => {
 		expect(shouldEnsureInteractiveDaemonForStartup(true, undefined)).toBe(true);
 		expect(shouldEnsureInteractiveDaemonForStartup(true, "worker")).toBe(false);
 		expect(shouldEnsureInteractiveDaemonForStartup(false, undefined)).toBe(false);
+	});
+});
+
+// test-policy: allow conditional-or-disabled-test -- Windows uses named pipes, not the Unix fallback directory.
+describe.skipIf(process.platform === "win32")("#175 daemon socket resolution during main startup", () => {
+	test.each(["SDK extension factory", "default client", "explicit client"] as const)("%s", async (kind) => {
+		const directory = mkdtempSync("/tmp/pa175-main-");
+		const cwd = process.cwd();
+		const originalExitCode = process.exitCode;
+		const longRoot = join(directory, "é".repeat(60));
+		const key = createHash("sha256").update(longRoot).digest("hex").slice(0, 12);
+		const fallbackDir = join("/tmp", `prime-agent-${process.getuid?.()}-${key}`);
+		const explicitSocket = join(directory, "custom.sock");
+		const stopClient = new Error("stop before connecting to daemon");
+		try {
+			mkdirSync(longRoot);
+			vi.stubEnv("TMPDIR", longRoot);
+			vi.stubEnv("PI_OFFLINE", "1");
+			vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
+			process.chdir(directory);
+			process.exitCode = undefined;
+			const ensure = vi.spyOn(daemonLaunch, "ensureInteractiveDaemonRunning").mockRejectedValue(stopClient);
+			vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`unexpected exit ${code}`);
+			});
+			if (kind !== "default client") {
+				const realFs = await vi.importActual<typeof fs>("node:fs");
+				vi.spyOn(fs, "mkdirSync").mockImplementation((path, options) => {
+					if (path === fallbackDir) throw Object.assign(new Error("read-only fallback parent"), { code: "EROFS" });
+					return realFs.mkdirSync(path, options);
+				});
+			}
+			if (kind === "SDK extension factory") {
+				vi.stubEnv("PI_STDIN_TIMEOUT_MS", "0");
+				const faux = registerFauxProvider();
+				const model = faux.getModel();
+				try {
+					faux.setResponses([fauxAssistantMessage("local response")]);
+					await expect(
+						main(["--no-session", "--print", "--model", `${model.provider}/${model.id}`, "hello"], {
+							extensionFactories: [
+								(pi) =>
+									pi.registerProvider(model.provider, {
+										baseUrl: model.baseUrl,
+										apiKey: "faux-key",
+										api: faux.api,
+										models: [model],
+									}),
+							],
+						}),
+					).resolves.toBeUndefined();
+					expect(faux.state.callCount).toBe(1);
+					expect(process.exitCode).toBeUndefined();
+					expect(ensure).not.toHaveBeenCalled();
+				} finally {
+					faux.unregister();
+				}
+			} else {
+				const args = ["--no-session", "--mode", "rpc"];
+				if (kind === "explicit client") args.push("--daemon-socket", explicitSocket);
+				await expect(main(args)).rejects.toBe(stopClient);
+				expect(ensure).toHaveBeenCalledExactlyOnceWith(
+					kind === "explicit client" ? explicitSocket : join(fallbackDir, "daemon.sock"),
+				);
+			}
+			expect(existsSync(fallbackDir)).toBe(false);
+		} finally {
+			stopThemeWatcher();
+			restoreStdout();
+			setLogSink(undefined);
+			vi.mocked(fs.mkdirSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			process.chdir(cwd);
+			process.exitCode = originalExitCode;
+			rmSync(fallbackDir, { recursive: true, force: true });
+			rmSync(directory, { recursive: true, force: true });
+		}
 	});
 });
 

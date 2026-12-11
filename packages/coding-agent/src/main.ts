@@ -1274,11 +1274,15 @@ export async function main(args: string[], options?: MainOptions) {
 		(parsed.sessionDir ? expandTildePath(parsed.sessionDir) : undefined) ??
 		getSessionDirEnvOverride() ??
 		startupSettingsManager.getSessionDir();
-	const daemonSocketPath = parsed.daemonSocket ?? repository?.socketPath ?? defaultDaemonSocketPath();
+	let daemonSocketPath = parsed.daemonSocket ?? repository?.socketPath;
+	function resolveDaemonSocketPath(): string {
+		daemonSocketPath ??= defaultDaemonSocketPath();
+		return daemonSocketPath;
+	}
 	// Kick off daemon spawn/readiness immediately so it overlaps session-manager
 	// and runtime-services preparation; attach only connects to an existing daemon.
 	let daemonReady = shouldEnsureInteractiveDaemonForStartup(useDaemonClient, publicCommand.attachAgent)
-		? ensureInteractiveDaemonRunning(daemonSocketPath)
+		? ensureInteractiveDaemonRunning(resolveDaemonSocketPath())
 		: undefined;
 	// Errors are rethrown at the await sites below; this only avoids an unhandled
 	// rejection if startup exits before reaching them.
@@ -1296,7 +1300,7 @@ export async function main(args: string[], options?: MainOptions) {
 	if (shouldLookupDaemonActiveSession && resumeSelector) {
 		try {
 			activeDaemonSessionSummary = await findActiveDaemonSessionSummaryForInteractiveStartup(
-				daemonSocketPath,
+				resolveDaemonSocketPath(),
 				resumeSelector,
 				{ fallbackOnError: !publicCommand.attachAgent },
 			);
@@ -1454,10 +1458,10 @@ export async function main(args: string[], options?: MainOptions) {
 		});
 		const launchAgentsView = async (initialSession?: SessionSummary, initialScopeKey?: AgentsViewScopeKey) => {
 			await runAgentsViewMode({
-				socketPath: daemonSocketPath,
+				socketPath: resolveDaemonSocketPath(),
 				config: defaultSessionConfig,
 				uiServices: daemonUiServices,
-				recoverDaemon: () => ensureInteractiveDaemonRunning(daemonSocketPath),
+				recoverDaemon: () => ensureInteractiveDaemonRunning(resolveDaemonSocketPath()),
 				createUiServicesForSession: async (summary) => {
 					const attachedSessionManager = createSessionManagerForActiveDaemonSummary(
 						summary,
@@ -1516,7 +1520,7 @@ export async function main(args: string[], options?: MainOptions) {
 		let summary: SessionSummary;
 		try {
 			({ connection, summary } = await createDaemonClientConnection({
-				socketPath: daemonSocketPath,
+				socketPath: resolveDaemonSocketPath(),
 				config: defaultSessionConfig,
 				activeSessionId: activeDaemonSessionSummary
 					? getDaemonSummaryActiveSessionId(activeDaemonSessionSummary)
@@ -1541,7 +1545,7 @@ export async function main(args: string[], options?: MainOptions) {
 
 		const interactiveMode = new InteractiveMode({
 			agentConnection,
-			daemonSocketPath,
+			daemonSocketPath: resolveDaemonSocketPath(),
 			uiServices: daemonUiServices,
 			promptStashStore,
 			promptStashSessionId: summary.sessionId,
@@ -1607,7 +1611,7 @@ export async function main(args: string[], options?: MainOptions) {
 		let summary: SessionSummary;
 		try {
 			({ connection, summary } = await createDaemonClientConnection({
-				socketPath: daemonSocketPath,
+				socketPath: resolveDaemonSocketPath(),
 				config: defaultSessionConfig,
 				sessionPath: parsed.noSession ? undefined : sessionManager.getSessionFile(),
 				continueRecent: parsed.continue,

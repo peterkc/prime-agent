@@ -6,7 +6,13 @@ import { ENV_AGENT_DIR, getDaemonUpdateRestartManifestPath, SELF_UPDATE_INTERACT
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../core/orphan-process-journal.js";
 import { getProcessStartId, SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../core/session-lease.js";
 import { DAEMON_UPDATE_RESTART_FORMAT_VERSION } from "../modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketDir, defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	assertExistingSharedDefaultDaemonSocketDir,
+	defaultDaemonSocketDir,
+	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
@@ -377,6 +383,7 @@ function coordinatorRecordPath(registryDir: string, socketPath: string): string 
 }
 
 async function withCoordinatorRegistryGuard<T>(registryDir: string, action: () => T | Promise<T>): Promise<T> {
+	if (resolve(registryDir) === defaultCoordinatorRegistryDir()) ensureSharedDefaultDaemonSocketDir();
 	mkdirSync(registryDir, { recursive: true, mode: 0o700 });
 	let compromisedError: Error | undefined;
 	const assertGuardHeld = () => {
@@ -474,6 +481,7 @@ export function readQueuedSessionProgress(
 	sessionFile: string,
 ): ((generation: string) => number | undefined) | undefined {
 	try {
+		assertExistingSharedDefaultDaemonSocketDir();
 		const record = readCoordinatorRecord(coordinatorRecordPath(defaultCoordinatorRegistryDir(), socketPath));
 		if (!record || record.socketPath !== socketPath) return undefined;
 		const manifest: { formatVersion?: unknown; sessions?: unknown } | null = JSON.parse(

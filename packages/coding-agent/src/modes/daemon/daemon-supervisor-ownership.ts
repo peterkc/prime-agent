@@ -6,7 +6,11 @@ import lockfile from "proper-lockfile";
 import { getProcessStartId } from "../../core/session-lease.js";
 import { writeFileAtomicSync } from "../../utils/atomic-file.js";
 import { isProcessAlive, isZombieProcess, processIdExists } from "../../utils/child-process.js";
-import { defaultDaemonSocketDir, normalizeSocketPath } from "./daemon-socket.js";
+import {
+	assertExistingSharedDefaultDaemonSocketDir,
+	defaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "./daemon-socket.js";
 
 const DAEMON_SUPERVISOR_REGISTRY_DIR_ENV = "PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR";
 
@@ -323,10 +327,14 @@ function defaultDaemonSupervisorRegistryDir(environment: NodeJS.ProcessEnv = pro
  * from before the ~/.prime move may still be running; gated off whenever the
  * registry is overridden. Remove after one release.
  */
-function legacyDaemonSupervisorRegistryDir(environment: NodeJS.ProcessEnv = process.env): string | undefined {
-	return environment[DAEMON_SUPERVISOR_REGISTRY_DIR_ENV]
-		? undefined
-		: resolve(defaultDaemonSocketDir(), "supervisor-owners");
+function readableLegacyDaemonSupervisorRegistryDir(environment: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (environment[DAEMON_SUPERVISOR_REGISTRY_DIR_ENV]) return undefined;
+	try {
+		assertExistingSharedDefaultDaemonSocketDir();
+		return resolve(defaultDaemonSocketDir(), "supervisor-owners");
+	} catch {
+		return undefined; // Unsafe optional legacy metadata cannot supply ownership authority.
+	}
 }
 
 /**
@@ -550,7 +558,9 @@ function isOwnerProcessAlive(pid: number): boolean {
 export function listDaemonSupervisorSocketPathsForAgentDir(
 	agentDir: string,
 	registryDir?: string,
-	legacyRegistryDir: string | undefined = registryDir === undefined ? legacyDaemonSupervisorRegistryDir() : undefined,
+	legacyRegistryDir: string | undefined = registryDir === undefined
+		? readableLegacyDaemonSupervisorRegistryDir()
+		: undefined,
 ): string[] {
 	let canonicalAgentDir: string;
 	try {
@@ -599,7 +609,9 @@ export async function assertDaemonSupervisorOwnerCurrent(
 	},
 	validatedFingerprint?: string,
 	registryDir?: string,
-	legacyRegistryDir: string | undefined = registryDir === undefined ? legacyDaemonSupervisorRegistryDir() : undefined,
+	legacyRegistryDir: string | undefined = registryDir === undefined
+		? readableLegacyDaemonSupervisorRegistryDir()
+		: undefined,
 ): Promise<string> {
 	registryDir ??= defaultDaemonSupervisorRegistryDir();
 	const current =
@@ -664,7 +676,9 @@ export async function persistDaemonStartupFenceFromOwner(
 	socketPath: string,
 	hello: DaemonSupervisorHelloIdentity,
 	registryDir?: string,
-	legacyRegistryDir: string | undefined = registryDir === undefined ? legacyDaemonSupervisorRegistryDir() : undefined,
+	legacyRegistryDir: string | undefined = registryDir === undefined
+		? readableLegacyDaemonSupervisorRegistryDir()
+		: undefined,
 ): Promise<void> {
 	registryDir ??= defaultDaemonSupervisorRegistryDir();
 	mkdirSync(registryDir, { recursive: true, mode: 0o700 });

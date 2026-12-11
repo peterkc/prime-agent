@@ -1,12 +1,17 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
+import { defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import * as childProcesses from "../src/utils/child-process.js";
+import * as dirLocks from "../src/utils/dir-lock.js";
 import { createDeferred } from "./suite/scheduling.js";
+
+vi.mock("node:net", { spy: true });
 
 interface Claim {
 	supervisorGeneration: string;
@@ -23,6 +28,8 @@ interface BoundClaim {
 	ownerFingerprint: string;
 }
 interface Launcher {
+	canConnectToSupervisor(socketPath: string): Promise<boolean>;
+	supervisorLaunchInProgress: boolean;
 	launchReplacementSupervisor(socketPath: string): Promise<void>;
 	assertSupervisorClaimCurrent(claim: Claim, fingerprint?: string): Promise<string>;
 	supervisorClaims: Map<Client, BoundClaim>;
@@ -32,6 +39,7 @@ interface Launcher {
 
 const children: ChildProcess[] = [];
 let directory: string | undefined;
+let sharedDirectory: string | undefined;
 let launcher: Launcher | undefined;
 let launched: Promise<void> | undefined;
 
@@ -55,6 +63,13 @@ function setup() {
 	}) as Launcher;
 	const spawnHidden = vi.spyOn(childProcesses, "spawnHidden").mockImplementation(() => startChild());
 	return { daemon: launcher, socketPath, spawnHidden };
+}
+
+function setupSharedDirectory() {
+	const { daemon, spawnHidden } = setup();
+	vi.stubEnv("TMPDIR", join(directory!, "é".repeat(60)));
+	sharedDirectory = defaultDaemonSocketDir();
+	return { daemon, spawnHidden, dir: sharedDirectory, socketPath: join(sharedDirectory, "daemon.sock") };
 }
 
 function installClaim(daemon: Launcher, socketPath: string, child: ChildProcess) {
@@ -110,6 +125,8 @@ afterEach(async () => {
 	}
 	children.length = 0;
 	vi.unstubAllEnvs();
+	if (sharedDirectory) rmSync(sharedDirectory, { recursive: true, force: true });
+	sharedDirectory = undefined;
 	if (directory) rmSync(directory, { recursive: true, force: true });
 	directory = undefined;
 	launcher = undefined;
@@ -117,6 +134,63 @@ afterEach(async () => {
 });
 
 describe("supervisor replacement launch ownership", () => {
+	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32").each([0o700, 0o755])(
+		"#175 probes the supervisor only in a private shared directory (mode %i)",
+		async (mode) => {
+			const { daemon, dir, socketPath } = setupSharedDirectory();
+			mkdirSync(dir, { mode });
+			const realProbe = Reflect.get(
+				AgentDaemon.prototype,
+				"canConnectToSupervisor",
+			) as Launcher["canConnectToSupervisor"];
+			const connect = vi.spyOn(net, "createConnection").mockClear();
+			await expect(realProbe.call(daemon, socketPath)).resolves.toBe(false);
+			expect(connect).toHaveBeenCalledTimes(mode === 0o700 ? 1 : 0);
+		},
+	);
+
+	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32")(
+		"#175 refuses replacement startup before locking an unsafe shared directory",
+		async () => {
+			const { daemon, dir, socketPath, spawnHidden } = setupSharedDirectory();
+			mkdirSync(dir, { mode: 0o755 });
+			const acquire = vi
+				.spyOn(dirLocks, "tryAcquireDirLock")
+				.mockRejectedValue(new Error("unexpected lock attempt"));
+			await daemon.launchReplacementSupervisor(socketPath);
+			expect(acquire).not.toHaveBeenCalled();
+			expect(spawnHidden).not.toHaveBeenCalled();
+			expect(readdirSync(dir)).toEqual([]);
+			expect(daemon.log).toHaveBeenCalledWith(expect.stringContaining("0700 permissions"));
+			expect(daemon.supervisorLaunchInProgress).toBe(false);
+		},
+	);
+
+	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
+	it.skipIf(process.platform === "win32").each(["missing", "private", "widened"] as const)(
+		"#175 checks the shared supervisor launch lock before removal (%s directory)",
+		async (state) => {
+			const { daemon, dir, socketPath, spawnHidden } = setupSharedDirectory();
+			if (state !== "missing") mkdirSync(dir, { mode: 0o700 });
+			const entriesAtProbe: string[] = [];
+			vi.mocked(daemon.canConnectToSupervisor)
+				.mockReset()
+				.mockImplementation(async () => {
+					entriesAtProbe.push(...readdirSync(dir));
+					if (state === "widened") chmodSync(dir, 0o755);
+					return true;
+				});
+			await daemon.launchReplacementSupervisor(socketPath);
+			expect(entriesAtProbe).toEqual([expect.stringMatching(/^\.supervisor-launch-[0-9a-f]{12}\.lock$/)]);
+			expect(readdirSync(dir)).toEqual(state === "widened" ? entriesAtProbe : []);
+			expect(lstatSync(dir).mode & 0o777).toBe(state === "widened" ? 0o755 : 0o700);
+			expect(spawnHidden).not.toHaveBeenCalled();
+			expect(daemon.supervisorLaunchInProgress).toBe(false);
+		},
+	);
+
 	it.each([false, true])("keeps the current winner alive (own child wins: %s)", async (ownWins) => {
 		const { daemon, socketPath } = setup();
 		const competitor = ownWins ? undefined : startChild();

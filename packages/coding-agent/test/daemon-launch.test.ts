@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,8 +18,14 @@ import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getDaemonLogPath, VERSION } from "../src/config.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
-import { defaultDaemonSocketPath } from "../src/modes/daemon/daemon-socket.js";
+import {
+	DaemonSocketDirectoryError,
+	defaultDaemonSocketDir,
+	defaultDaemonSocketPath,
+} from "../src/modes/daemon/daemon-socket.js";
 import * as childProcess from "../src/utils/child-process.js";
+
+vi.mock("node:fs", { spy: true });
 
 interface FakeDaemonOptions {
 	/** Sessions returned for a `list` command. */
@@ -175,6 +182,85 @@ server.listen(socketPath, () => process.stdout.write("ready\\n"));`,
 	};
 }
 
+// test-policy: allow conditional-or-disabled-test -- Unix directory modes do not apply to Windows named pipes.
+it.skipIf(process.platform === "win32").each([
+	["session probe", probeRunningDaemonSessions],
+	["version probe", probeDaemonVersion],
+	["shutdown probe", shutdownDaemonAndWait],
+] as const)("#175 %s surfaces shared directory refusal", async (_name, probe) => {
+	const root = mkdtempSync("/tmp/pa175-probe-");
+	vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+	const dir = defaultDaemonSocketDir();
+	try {
+		mkdirSync(dir, { mode: 0o700 });
+		fs.chmodSync(dir, 0o755);
+		await expect(probe(join(dir, "daemon.sock"))).rejects.toThrow(/0700 permissions/);
+	} finally {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("#175 shutdown reports the first connection's directory refusal", async () => {
+	const error = new DaemonSocketDirectoryError("unsafe directory");
+	const connection = vi
+		.spyOn(DaemonClient.prototype, "connect")
+		.mockRejectedValueOnce(error)
+		.mockRejectedValue(new Error("ECONNREFUSED"));
+	try {
+		await expect(shutdownDaemonAndWait("unused.sock")).rejects.toBe(error);
+	} finally {
+		connection.mockRestore();
+	}
+});
+
+// test-policy: allow conditional-or-disabled-test -- Unix socket paths are not used on Windows.
+it.skipIf(process.platform === "win32").each(["absent", "not listening"] as const)(
+	"#175 accepts a genuinely %s endpoint",
+	async (kind) => {
+		const dir = mkdtempSync(join(tmpdir(), "pa175-probe-"));
+		const socketPath = join(dir, "daemon.sock");
+		try {
+			if (kind === "not listening") writeFileSync(socketPath, "");
+			await expect(probeDaemonVersion(socketPath)).resolves.toEqual({ status: "absent" });
+			await expect(probeRunningDaemonSessions(socketPath)).resolves.toEqual({ reachable: false });
+			await expect(shutdownDaemonAndWait(socketPath)).resolves.toBe(true);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+it("#175 stale-daemon replacement reports its connection refusal", async () => {
+	const error = new DaemonSocketDirectoryError("unsafe directory");
+	const connection = vi
+		.spyOn(DaemonClient.prototype, "connect")
+		.mockResolvedValueOnce()
+		.mockRejectedValueOnce(error)
+		.mockRejectedValue(new Error("ECONNREFUSED"));
+	const greeting = vi.spyOn(DaemonClient.prototype, "waitForHello").mockResolvedValue({
+		type: "daemon_hello",
+		socketPath: "unused.sock",
+		protocol: { name: "prime-agent.daemon", version: DAEMON_PROTOCOL_VERSION },
+		appVersion: VERSION,
+		schemaId: "old",
+		clientId: "test",
+		serverCapabilities: [],
+	});
+	const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+		throw new Error("unexpected spawn");
+	});
+	try {
+		await expect(ensureInteractiveDaemonRunning("unused.sock")).rejects.toBe(error);
+		expect(spawn).not.toHaveBeenCalled();
+	} finally {
+		connection.mockRestore();
+		greeting.mockRestore();
+		spawn.mockRestore();
+	}
+});
+
 describe("probeRunningDaemonSessions", () => {
 	const cleanups: Array<() => Promise<void>> = [];
 	afterEach(async () => {
@@ -305,20 +391,61 @@ describe("shouldStartDaemonEarly", () => {
 });
 
 describe("ensureInteractiveDaemonRunning", () => {
+	// test-policy: allow conditional-or-disabled-test -- Unix directory ownership and permissions do not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32").each([
+		["loose", "existing", /0700 permissions/],
+		["foreign-owned", "existing", /not owned by the current user/],
+		["loose", "creation conflict", /0700 permissions/],
+		["foreign-owned", "creation conflict", /not owned by the current user/],
+	] as const)("#175 refuses a %s default socket directory (%s) before connecting", async (kind, state, error) => {
+		const root = mkdtempSync("/tmp/pa175-client-");
+		try {
+			vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
+			const parent = fs.lstatSync("/tmp");
+			const directory = fs.lstatSync(root);
+			if (kind === "loose") directory.mode = 0o040755;
+			else directory.uid += 1;
+			let creationConflict = state === "creation conflict";
+			vi.spyOn(fs, "lstatSync").mockImplementation((path) => {
+				if (path === "/tmp") return parent;
+				return creationConflict ? undefined : directory;
+			});
+			if (creationConflict) {
+				vi.spyOn(fs, "mkdirSync").mockImplementationOnce(() => {
+					creationConflict = false;
+					throw Object.assign(new Error("directory exists"), { code: "EEXIST" });
+				});
+			}
+			const connects = vi.spyOn(DaemonClient.prototype, "connect").mockResolvedValue();
+			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+				throw new Error("unexpected spawn");
+			});
+			await expect(ensureInteractiveDaemonRunning(defaultDaemonSocketPath())).rejects.toThrow(error);
+			expect(connects).not.toHaveBeenCalled();
+			expect(spawn).not.toHaveBeenCalled();
+		} finally {
+			vi.mocked(fs.lstatSync).mockReset();
+			vi.mocked(fs.mkdirSync).mockReset();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	const cleanups: Array<() => Promise<void>> = [];
 	afterEach(async () => {
 		await Promise.all(cleanups.splice(0).map((fn) => fn()));
 	});
 
-	it.each([
-		["client auto-start", true],
-		["shared default", false],
-		["repository", false],
-		["external restart successor", false],
-	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", async (kind, marksIdle) => {
+	async function checkIdleExit(kind: string, marksIdle: boolean) {
 		const directory = mkdtempSync(join(tmpdir(), "pa-launch-idle-"));
 		try {
 			vi.stubEnv(DAEMON_EXIT_WHEN_IDLE_ENV, "1");
+			if (kind === "#175 explicit with unsafe fallback parent") {
+				vi.stubEnv("TMPDIR", join(directory, "é".repeat(60)));
+				const unsafeParent = Object.assign(fs.statSync("/tmp"), { uid: 1 });
+				vi.spyOn(fs, "statSync").mockReturnValueOnce(unsafeParent);
+			}
 			vi.spyOn(DaemonClient.prototype, "connect").mockRejectedValue(new Error("no listener"));
 			const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
 				throw new Error("captured spawn");
@@ -337,11 +464,24 @@ describe("ensureInteractiveDaemonRunning", () => {
 			).rejects.toThrow("captured spawn");
 			expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe(marksIdle ? "1" : undefined);
 		} finally {
+			vi.mocked(fs.statSync).mockReset();
 			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
 			rmSync(directory, { recursive: true, force: true });
 		}
-	});
+	}
+
+	it.each([
+		["client auto-start", true],
+		["shared default", false],
+		["repository", false],
+		["external restart successor", false],
+	] as const)("pi-5bkna: sets idle exit only for a custom socket auto-start (%s)", checkIdleExit);
+
+	// test-policy: allow conditional-or-disabled-test -- Unix /tmp ownership does not apply to Windows named pipes.
+	it.skipIf(process.platform === "win32")("#175 explicit custom socket ignores an unsafe fallback parent", () =>
+		checkIdleExit("#175 explicit with unsafe fallback parent", true),
+	);
 
 	it("pi-5bkna: marks a custom socket on stale-client replacement", async () => {
 		const daemon = await startFakeDaemon({ appVersion: VERSION, schemaId: "stale-schema" });

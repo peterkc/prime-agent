@@ -13,7 +13,14 @@ import { DaemonClient, type DaemonHello } from "../modes/daemon/daemon-client.js
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../modes/daemon/daemon-protocol.js";
 import { getDaemonRuntimeIdentity } from "../modes/daemon/daemon-runtime-identity.js";
 import { isSessionSummaryBusy, type SessionSummary } from "../modes/daemon/daemon-session-list.js";
-import { defaultDaemonSocketPath, normalizeSocketPath } from "../modes/daemon/daemon-socket.js";
+import {
+	canConnectToDaemon,
+	connectDaemonIfListening,
+	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
+	isDefaultDaemonSocketPath,
+	normalizeSocketPath,
+} from "../modes/daemon/daemon-socket.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
@@ -55,18 +62,6 @@ function logDaemonLaunch(message: string): void {
 	appendRotatingLog(getClientErrorLogPath(), `[${new Date().toISOString()}] daemon-launch: ${message}`);
 }
 
-async function canConnectToDaemon(socketPath: string, timeoutMs: number): Promise<boolean> {
-	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(timeoutMs);
-		return true;
-	} catch {
-		return false;
-	} finally {
-		client.close();
-	}
-}
-
 type DaemonVersionProbe =
 	| { status: "absent" }
 	| { status: "current"; hello: DaemonHello }
@@ -86,12 +81,9 @@ export async function probeDaemonVersion(socketPath: string, helloTimeoutMs = 20
 	let client: DaemonClient | undefined;
 	for (const timeoutMs of [250, 2000]) {
 		const candidate = new DaemonClient(socketPath);
-		try {
-			await candidate.connect(timeoutMs);
+		if (await connectDaemonIfListening(candidate, timeoutMs)) {
 			client = candidate;
 			break;
-		} catch {
-			candidate.close();
 		}
 	}
 	if (!client) {
@@ -221,7 +213,7 @@ async function waitForDaemonGone(
 	};
 	while (Date.now() < deadline) {
 		if (
-			!(await canConnectToDaemon(socketPath, 250)) &&
+			!(await canConnectToDaemon(new DaemonClient(socketPath), 250)) &&
 			(!requireSocketCleanup || process.platform === "win32" || !existsSync(socketPath)) &&
 			hasExpectedProcessExited()
 		) {
@@ -232,7 +224,11 @@ async function waitForDaemonGone(
 	// A daemon can exit without removing its Unix socket (for example, after a crash
 	// during shutdown). Once the cleanup grace has elapsed, a non-listening socket
 	// is safe for the replacement daemon's guarded startup path to reclaim.
-	return requireSocketCleanup && !(await canConnectToDaemon(socketPath, 250)) && hasExpectedProcessExited(true);
+	return (
+		requireSocketCleanup &&
+		!(await canConnectToDaemon(new DaemonClient(socketPath), 250)) &&
+		hasExpectedProcessExited(true)
+	);
 }
 
 function processIdentityFromDaemonHello(hello: DaemonHello | undefined): DaemonProcessIdentity | undefined {
@@ -267,14 +263,11 @@ export async function shutdownConnectedDaemonAndWait(
 
 export async function shutdownDaemonAndWait(socketPath: string, timeoutMs = 5000): Promise<boolean> {
 	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(1000);
-		const hello = await client.waitForHello(2000).catch(() => undefined);
-		return shutdownConnectedDaemonAndWait(client, socketPath, timeoutMs, hello);
-	} catch {
-		client.close();
+	if (!(await connectDaemonIfListening(client, 1000))) {
 		return waitForDaemonGone(socketPath, timeoutMs);
 	}
+	const hello = await client.waitForHello(2000).catch(() => undefined);
+	return shutdownConnectedDaemonAndWait(client, socketPath, timeoutMs, hello);
 }
 
 // activeSessions is undefined when the daemon is reachable but its sessions couldn't
@@ -289,10 +282,7 @@ export function isSessionBusy(summary: SessionSummary): boolean {
 
 export async function probeRunningDaemonSessions(socketPath: string): Promise<RunningDaemonProbe> {
 	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(1000);
-	} catch {
-		client.close();
+	if (!(await connectDaemonIfListening(client, 1000))) {
 		return { reachable: false };
 	}
 	try {
@@ -317,10 +307,7 @@ type StaleDaemonDisposition = "current" | "stopped" | "busy";
 
 async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDaemonDisposition> {
 	const client = new DaemonClient(socketPath);
-	try {
-		await client.connect(1000);
-	} catch {
-		client.close();
+	if (!(await connectDaemonIfListening(client, 1000))) {
 		return (await waitForDaemonGone(socketPath)) ? "stopped" : "busy";
 	}
 
@@ -358,6 +345,7 @@ interface DaemonLaunchOptions {
 }
 
 async function ensureDaemonRunning(socketPath: string, options: DaemonLaunchOptions): Promise<void> {
+	ensureSharedDefaultDaemonSocketDir(socketPath);
 	const probeStartedAt = Date.now();
 	let probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "unresponsive") {
@@ -407,7 +395,7 @@ Then retry the original command.`,
 	const cwd = repositoryDaemonRoot(socketPath) ?? options.spawnCwd ?? process.cwd();
 	if (
 		options.exitWhenIdle !== false &&
-		normalizeSocketPath(socketPath) !== normalizeSocketPath(defaultDaemonSocketPath()) &&
+		!isDefaultDaemonSocketPath(socketPath) &&
 		repositoryRootForSocket(cwd, socketPath) === undefined
 	) {
 		env[DAEMON_EXIT_WHEN_IDLE_ENV] = "1";
