@@ -566,11 +566,11 @@ function makeTranscript(worker: ReturnType<typeof workerFixture>) {
 	return heldPath(worker.root);
 }
 
-it("disconnect during extension bind leaves the held input untouched and reopen delivers it once", async () => {
+it.each(["held item", "pause only"] as const)("disconnect during bind preserves %s", async (kind) => {
 	await localModel();
 	const worker = workerFixture();
 	const path = makeTranscript(worker);
-	const held = JSON.stringify([heldPrompt("saved")]);
+	const held = JSON.stringify(kind === "pause only" ? { paused: true } : [heldPrompt("saved")]);
 	writeFileSync(path, held);
 	const entering = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -607,7 +607,10 @@ it("disconnect during extension bind leaves the held input untouched and reopen 
 	const reopened = workerFixture(worker.root.sessionPath);
 	expect(await reopened.open(false)).toMatchObject({ success: true });
 	await reopened.wait();
-	expect(users(worker.root)).toEqual(["saved"]);
+	if (kind === "pause only") {
+		expect(await reopened.close()).toMatchObject({ success: true });
+		expect(readFileSync(path, "utf8")).toBe(held);
+	} else expect(users(worker.root)).toEqual(["saved"]);
 });
 
 it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure in %s", async (fault) => {

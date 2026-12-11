@@ -296,6 +296,7 @@ export class DaemonInput implements SessionInputController {
 			return [];
 		}
 		const recovered: { input: SessionInput; ticket: InputTicket }[] = [];
+		if (this.suspended && (held.paused || held.items.length)) throw new Error("Session input is suspended");
 		this.paused ||= held.paused;
 		if (held.paused && !held.items.length) {
 			lease.assertHeld();

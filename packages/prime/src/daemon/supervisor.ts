@@ -165,6 +165,7 @@ interface Root {
 	closing?: Promise<void>;
 	meshClosing?: Promise<void>;
 	wakeMeshId?: string;
+	wakeMeshClosing?: Promise<void>;
 	removing?: boolean;
 	lastError?: string;
 }
@@ -234,9 +235,14 @@ export async function supervise(
 	}
 	async function removeWakeMesh(root: Root) {
 		const id = root.wakeMeshId;
-		if (!id) return;
-		root.wakeMeshId = undefined;
-		await mesh?.remove(id, root);
+		if (id && mesh) {
+			root.wakeMeshId = undefined;
+			const closing = mesh.remove(id, root).finally(() => {
+				if (root.wakeMeshClosing === closing) root.wakeMeshClosing = undefined;
+			});
+			root.wakeMeshClosing = closing;
+		}
+		await root.wakeMeshClosing;
 	}
 	async function parkMeshRoot(root: Root) {
 		if (!mesh || stopping || root.removing || root.closing || root.worker || root.opening) return;
@@ -261,8 +267,9 @@ export async function supervise(
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
-		if (root.meshClosing) {
-			await root.meshClosing;
+		const closing = root.wakeMeshClosing ?? root.meshClosing;
+		if (closing) {
+			await closing;
 			return open(root, create, recovering);
 		}
 		const worker = new RootWorker(
@@ -291,6 +298,8 @@ export async function supervise(
 					if (id === root.wakeMeshId) {
 						if (await mesh?.hasEndpoint(id, root)) return;
 						await removeWakeMesh(root);
+						if (root.worker !== worker)
+							throw new DaemonError("command_not_dispatched", "Worker is not available");
 					}
 					return mesh?.register(request.session, worker, (delivery, cotalId, mode) =>
 						deliverMesh(root, worker, id, delivery, cotalId, mode),

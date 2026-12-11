@@ -662,6 +662,9 @@ process.disconnect();`,
 		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let enrollment: string;
+		let removed: ReturnType<typeof Promise.withResolvers<void>>;
+		let workerClosed: ReturnType<typeof Promise.withResolvers<void>>;
+		let releaseStop: () => void;
 		const inbox = (id = target.activeSessionId) => {
 			const path = join(meshRoot, "enrollments", `${id}.json`);
 			const { identity, lifecycleUid } = JSON.parse(readFileSync(path, "utf8"));
@@ -715,13 +718,63 @@ await serveWorker(process);
 process.exit(0);`,
 			);
 			const replacement = join(root, "replacement.mjs");
+			const killDuringRegister = task.name.includes("worker exits during parked registration");
+			const killDuringStop = task.name.includes("worker exits during parked teardown");
+			removed = Promise.withResolvers<void>();
+			workerClosed = Promise.withResolvers<void>();
 			writeFileSync(
 				replacement,
 				`import { fork } from "node:child_process";
+import { once } from "node:events";
 import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
 import { CotalMesh } from ${JSON.stringify(new URL("../../dist/daemon/cotal.js", import.meta.url).href)};
 import { supervise } from ${JSON.stringify(plainSupervisor.href)};
-let refuse = ${task.name.includes("failed parked enrollment")};
+let latestWorker;
+let killDuringRegister = ${killDuringRegister};
+let killDuringStop = ${killDuringStop};
+let refuse = ${task.name.includes("failed parked enrollment") || killDuringRegister};
+if (killDuringRegister) {
+  const hasEndpoint = CotalMesh.prototype.hasEndpoint;
+  const remove = CotalMesh.prototype.remove;
+  CotalMesh.prototype.hasEndpoint = async function (...args) {
+    const reusable = await hasEndpoint.apply(this, args);
+    if (killDuringRegister && !reusable) {
+      killDuringRegister = false;
+      const exited = once(latestWorker, "exit");
+      latestWorker.kill("SIGKILL");
+      await exited;
+    }
+    return reusable;
+  };
+  CotalMesh.prototype.remove = async function (...args) {
+    await remove.apply(this, args);
+    if (args[0] === ${JSON.stringify(target.activeSessionId)} && typeof args[1].send !== "function")
+      setImmediate(() => process.send({ removed: true }));
+  };
+}
+if (killDuringStop) {
+  const stop = CotalEndpoint.prototype.stop;
+  const close = CotalMesh.prototype.close;
+  let stoppingWorker = false;
+  CotalEndpoint.prototype.stop = async function (...args) {
+    if (killDuringStop && this.card.name === "target") {
+      killDuringStop = false;
+      stoppingWorker = true;
+      const released = once(process, "message");
+      latestWorker.kill("SIGKILL");
+      await released;
+    }
+    return stop.apply(this, args);
+  };
+  CotalMesh.prototype.close = async function (owner) {
+    await close.call(this, owner);
+    if (stoppingWorker && owner) {
+      stoppingWorker = false;
+      // Run after the restart's worker-exit continuations, before releasing the stop.
+      setImmediate(() => process.send({ workerClosed: true }));
+    }
+  };
+}
 const start = CotalEndpoint.prototype.start;
 CotalEndpoint.prototype.start = function (...args) {
   if (refuse && this.card.name === "target") {
@@ -749,6 +802,7 @@ CotalEndpoint.prototype.on = function (event, receive) {
 await supervise(() => {
   const worker = fork(${JSON.stringify(workerScript)}, [],
     { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  latestWorker = worker;
   const send = worker.send.bind(worker);
   let openId;
   let sendId;
@@ -772,7 +826,9 @@ process.disconnect();`,
 			try {
 				original.child.kill("SIGKILL");
 				expect(await original.exited).toEqual([null, "SIGKILL"]);
-				await forkSupervisor(replacement, (frame) => {
+				const supervisor = await forkSupervisor(replacement, (frame) => {
+					if (frame.removed) removed.resolve();
+					if (frame.workerClosed) workerClosed.resolve();
 					if (frame.acked) received.resolve(frame.acked);
 					if (frame.owner === "root") parked.resolve();
 					if (frame.owner === "worker") registered.resolve();
@@ -783,6 +839,10 @@ process.disconnect();`,
 					}
 					if (frame.sendReply) outbound.resolve(frame.sendReply);
 				});
+				releaseStop = () => {
+					if (supervisor.child.connected) supervisor.child.send({ release: true });
+				};
+				if (killDuringStop) cleanups.push(releaseStop);
 				expect(await startupOpen.promise).toMatchObject({ success: false, code: "session_already_active" });
 				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
 					pid: target.workerPid,
@@ -832,6 +892,39 @@ process.disconnect();`,
 			await parked.promise;
 			await sendFromTarget();
 			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
+		});
+
+		it("reopens when a worker exits during parked registration", async () => {
+			await parked.promise;
+			const activeSessionId = target.activeSessionId;
+			await expect(request({ type: "wait_for_idle", activeSessionId })).rejects.toMatchObject({
+				code: "command_result_uncertain",
+			});
+			await removed.promise;
+			await request({ type: "wait_for_idle", activeSessionId });
+			const result = await mesh.send("sender", owner, "target", "after worker exit", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
+		});
+
+		it("restarts when a worker exits during parked teardown", async () => {
+			await parked.promise;
+			const activeSessionId = target.activeSessionId;
+			await request({ type: "wait_for_idle", activeSessionId });
+			const restarted = request({ type: "restart", activeSessionId });
+			void restarted.catch(() => {});
+			try {
+				await workerClosed.promise;
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId, state: "stopping" }],
+				});
+			} finally {
+				releaseStop();
+			}
+			expect(await restarted).toMatchObject({ activeSessionId, state: "running" });
+			const result = await mesh.send("sender", owner, "target", "after parked teardown", {});
+			expect(await received.promise).toBe(result.cotalId);
+			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
 		});
 
 		it("kills a parked root before any offer and leaves its inbox pending", async () => {
@@ -1744,6 +1837,8 @@ async function startSupervisorFixture(
 }
 
 interface SupervisorFixtureFrame {
+	readonly removed?: boolean;
+	readonly workerClosed?: boolean;
 	readonly acked?: string;
 	readonly openReply?: Reply;
 	readonly sendReply?: Reply;
