@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -45,6 +45,31 @@ export async function readDirectoryAsync(meshRoot: string, sessionId: string): P
 		throw new Error(`Mesh directory ${path}: cannot read valid JSON`);
 	}
 	return parseDirectoryEntry(path, sessionId, value);
+}
+
+export async function scanMeshDirectory(
+	meshRoot: string,
+	onInvalidEntry?: (file: string) => void,
+): Promise<MeshDirectoryEntry[]> {
+	const directory = join(meshRoot, "directory");
+	const entries: MeshDirectoryEntry[] = [];
+	let files: string[];
+	try {
+		files = await readdir(directory);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return [];
+	}
+	for (const file of files.sort()) {
+		if (!file.endsWith(".json")) continue;
+		try {
+			const entry = await readDirectoryAsync(meshRoot, file.slice(0, -5));
+			if (entry) entries.push(entry);
+		} catch {
+			onInvalidEntry?.(file);
+		}
+	}
+	return entries;
 }
 
 export function parseMeshPrincipalKey(key: string): { owner: string; actor: string } | null {

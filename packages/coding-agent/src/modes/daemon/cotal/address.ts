@@ -1,7 +1,5 @@
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
 import { readDirectory } from "./enrollment.js";
-import { type MeshDirectoryEntry, readDirectoryAsync } from "./mesh-shared.js";
+import { type MeshDirectoryEntry, scanMeshDirectory } from "./mesh-shared.js";
 
 export interface MeshAddress {
 	readonly space: string;
@@ -34,31 +32,6 @@ export function resolveMeshAddress(
 		reason: "ambiguous",
 		error: `Ambiguous mesh target ${JSON.stringify(address.target)}: ${matches.map((entry) => `${entry.sessionId} (${JSON.stringify(entry.name)})`).join(", ")}`,
 	};
-}
-
-export async function scanMeshDirectory(
-	meshRoot: string,
-	onInvalidEntry?: (file: string) => void,
-): Promise<MeshDirectoryEntry[]> {
-	const directory = join(meshRoot, "directory");
-	const entries: MeshDirectoryEntry[] = [];
-	let files: string[];
-	try {
-		files = await readdir(directory);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		return [];
-	}
-	for (const file of files.sort()) {
-		if (!file.endsWith(".json")) continue;
-		try {
-			const entry = await readDirectoryAsync(meshRoot, file.slice(0, -5));
-			if (entry) entries.push(entry);
-		} catch {
-			onInvalidEntry?.(file);
-		}
-	}
-	return entries;
 }
 
 export async function resolveDirectoryAddress(
