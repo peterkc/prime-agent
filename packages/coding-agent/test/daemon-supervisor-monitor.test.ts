@@ -1910,7 +1910,16 @@ describe("daemon worker supervisor monitoring", () => {
 			activeSessionId: worker.descriptor.rootActiveSessionId,
 			messages: [],
 		};
-		await expect(supervisor.forwardToWorker(worker, { ...legacy, type: "stage_next_turn" })).resolves.toMatchObject({
+		const ordinary = {
+			role: "custom" as const,
+			customType: "ordinary",
+			content: "ordinary",
+			display: false,
+			timestamp: 1,
+		};
+		await expect(
+			supervisor.forwardToWorker(worker, { ...legacy, type: "stage_next_turn", ordinaryMessages: [ordinary] }),
+		).resolves.toMatchObject({
 			command: "stage_next_turn",
 			success: true,
 		});
@@ -1921,6 +1930,9 @@ describe("daemon worker supervisor monitoring", () => {
 			command: "restore_next_turn",
 			success: true,
 		});
+		expect(request.mock.calls[0][0]).toMatchObject(
+			staging ? { messages: [], ordinaryMessages: [ordinary] } : { messages: [ordinary] },
+		);
 		expect(request.mock.calls.map(([command]) => command.type)).toEqual(
 			staging
 				? ["stage_next_turn", "release_next_turn", "restore_next_turn"]

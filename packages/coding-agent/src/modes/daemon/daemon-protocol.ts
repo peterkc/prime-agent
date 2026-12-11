@@ -86,7 +86,7 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 43 adds the capability-gated, read-only restart readiness check.
 // Revision 44 adds optional blocker identities and an interruption policy for manual restart.
 // Revision 45 adds capability-gated worker source authentication for messaging and replacement.
-// Revision 46 adds staged next-turn recovery and optional pending-context residency metadata.
+// Revision 46 adds staged next-turn recovery (separate ordinary context) and optional pending-context residency metadata.
 export const DAEMON_SCHEMA_REVISION = 46;
 export const DAEMON_SCHEMA_ID = "protocol-7-schema-46-staged-next-turn";
 
@@ -380,7 +380,9 @@ export const DAEMON_UPDATE_RESTART_FORMAT_VERSION = 1;
 
 export interface DaemonUpdateRestartQueue {
 	actions: SessionActionRecoverySnapshot;
+	/** Recovered context; older manifests carry all next-turn context here. */
 	nextTurn: CustomMessage[];
+	ordinaryNextTurn?: CustomMessage[];
 }
 
 export interface DaemonUpdateRestartSession {
@@ -534,7 +536,13 @@ export type DaemonCommand =
 			prefixMessages?: CustomMessage[];
 	  }
 	| { id?: string; type: "restore_next_turn"; activeSessionId: string; messages: CustomMessage[] }
-	| { id?: string; type: "stage_next_turn"; activeSessionId: string; messages: CustomMessage[] }
+	| {
+			id?: string;
+			type: "stage_next_turn";
+			activeSessionId: string;
+			messages: CustomMessage[];
+			ordinaryMessages?: CustomMessage[];
+	  }
 	| { id?: string; type: "release_next_turn"; activeSessionId: string }
 	| { id?: string; type: "restore_actions"; activeSessionId: string; snapshot: SessionActionRecoverySnapshot }
 	| {

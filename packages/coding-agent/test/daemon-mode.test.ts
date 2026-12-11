@@ -45,7 +45,7 @@ import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
 import { GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
-import { convertToLlm } from "../src/core/messages.js";
+import { convertToLlm, IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
@@ -3691,7 +3691,7 @@ describe("pi-hpdal worker restart readiness", () => {
 						if (condition === "new during checkpoint") state.extensionUiRequests.set("new-dialog", request);
 					},
 					getSessionActionRecoverySnapshot: () => ({ actions: [] }),
-					getPendingNextTurnMessageSnapshots: () => [],
+					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
 				});
 				await worker.handleWorkerCommand(client, {
 					type: "worker_prepare_update",
@@ -4815,6 +4815,59 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it("#178 carries ordinary notices through two updates without pinning them", async () => {
+		const first = await liveFixture();
+		const notice = {
+			customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+			content: "[python-state-restored]",
+			display: false,
+		};
+		let source = first;
+		try {
+			await first.live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
+			for (const id of ["first-update", "second-update"]) {
+				const successor = await liveFixture();
+				try {
+					const internals = source.h.internals as unknown as {
+						createUpdateRestartSession(state: ActiveSessionState): {
+							queue: { nextTurn: unknown[]; ordinaryNextTurn?: unknown[] };
+						};
+					};
+					const { queue } = internals.createUpdateRestartSession(source.state);
+					await successor.h.internals.handleLine(
+						successor.h.client,
+						JSON.stringify({
+							id,
+							type: "stage_next_turn",
+							activeSessionId: successor.state.activeSessionId,
+							messages: queue.nextTurn,
+							ordinaryMessages: queue.ordinaryNextTurn,
+						}),
+					);
+					await successor.live.session.restoreSessionActions({ formatVersion: 1, actions: [] });
+					expect(successor.live.session.hasPendingNextTurnContext).toBe(false);
+					expect(successor.live.session.getPendingNextTurnMessageSnapshots()).toEqual(
+						first.live.session.getPendingNextTurnMessageSnapshots(),
+					);
+					if (source !== first) await source.live.cleanup();
+					source = successor;
+				} catch (error) {
+					await successor.live.cleanup();
+					throw error;
+				}
+			}
+			await source.live.session.prompt("next");
+			expect(
+				source.live.session.messages.filter(
+					(message) => message.role === "custom" && message.customType === notice.customType,
+				),
+			).toHaveLength(1);
+		} finally {
+			if (source !== first) await source.live.cleanup();
+			await first.live.cleanup();
+		}
+	});
 
 	it("#178 releases staged context through the worker dispatch without duplicate delivery", async () => {
 		const { live, h, state } = await liveFixture();

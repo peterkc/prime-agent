@@ -894,6 +894,54 @@ describe("AgentSession queue characterization", () => {
 		}
 	});
 
+	it.each(["clear", "remove", "abort"] as const)("#178 re-parks recovered prefixes after %s", async (method) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		await parkNextTurn(harness, "ordinary context");
+		const recovered = {
+			role: "custom" as const,
+			customType: "recovered",
+			content: "recovered context",
+			display: false,
+			timestamp: 1,
+		};
+		session.stagePendingNextTurnMessages([recovered]);
+		session.releaseStagedNextTurnMessages();
+		withStreaming(harness, true);
+		try {
+			if (method === "abort") {
+				const abort = new AbortController();
+				const admitted = createDeferred();
+				const prompt = session.promptAndWait("cancel me", {
+					streamingBehavior: "followUp",
+					signal: abort.signal,
+					preflightResult: () => admitted.resolve(),
+				});
+				const rejected = expect(prompt).rejects.toThrow("cancelled");
+				await admitted.promise;
+				abort.abort();
+				await rejected;
+			} else {
+				await session.prompt("cancel me", { streamingBehavior: "followUp", followUpQueueKey: "cancel-key" });
+				if (method === "clear") expect(session.clearQueue().followUp).toEqual(["cancel me"]);
+				else expect(session.removeQueuedFollowUp("cancel-key")).toBe(true);
+			}
+			expect(session.hasPendingNextTurnContext).toBe(true);
+		} finally {
+			withStreaming(harness, false);
+		}
+		harness.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("again")]);
+		await session.prompt("next");
+		await session.prompt("later");
+		expect(
+			conversationMessages(session)
+				.filter((message) => message.role === "custom" && getMessageText(message).endsWith(" context"))
+				.map(getMessageText),
+		).toEqual(["ordinary context", "recovered context"]);
+		expect(session.hasPendingNextTurnContext).toBe(false);
+	});
+
 	it("#174 keeps prefixes singly owned across reentrant queue admission and cancellation", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
@@ -941,6 +989,7 @@ describe("AgentSession queue characterization", () => {
 				parked: [],
 			});
 			expect(prefixOwnership()).toEqual({ actions: [], parked: originalPrefixes });
+			expect(session.hasPendingNextTurnContext).toBe(false);
 			expect(session.queuedActionCount).toBe(0);
 		} finally {
 			unsubscribe();

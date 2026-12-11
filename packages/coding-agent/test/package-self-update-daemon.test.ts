@@ -79,6 +79,7 @@ interface MockUpdateRestartSession {
 	queue: {
 		actions: { formatVersion: 1; actions: MockRecoveryAction[] };
 		nextTurn: MockCustomMessage[];
+		ordinaryNextTurn?: MockCustomMessage[];
 	};
 	shouldResume: boolean;
 	wasStreaming: boolean;
@@ -121,6 +122,7 @@ interface MockDaemonRequest {
 	prefixMessages?: MockCustomMessage[];
 	content?: unknown;
 	messages?: MockCustomMessage[];
+	ordinaryMessages?: MockCustomMessage[];
 	queueKey?: string;
 	snapshot?: unknown;
 	sessionPath?: string;
@@ -1686,6 +1688,14 @@ describe("self-update daemon restart", () => {
 				{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
 			]);
 			const session = manifest.sessions[0];
+			const ordinary = {
+				role: "custom" as const,
+				customType: "routine",
+				content: "ordinary",
+				display: false,
+				timestamp: 2,
+			};
+			session.queue.ordinaryNextTurn = [ordinary];
 			session.shouldResume = false;
 			session.hadAcceptedPromptInFlight = false;
 			session.queue.actions.actions = [];
@@ -1699,6 +1709,15 @@ describe("self-update daemon restart", () => {
 					)
 					.map((request) => request.type),
 			).toEqual(staging ? ["stage_next_turn", "restore_actions"] : ["restore_next_turn"]);
+			expect(
+				mockState.requestPayloads.find(
+					(request) => request.type === (staging ? "stage_next_turn" : "restore_next_turn"),
+				),
+			).toMatchObject(
+				staging
+					? { messages: session.queue.nextTurn, ordinaryMessages: [ordinary] }
+					: { messages: [ordinary, ...session.queue.nextTurn] },
+			);
 		},
 	);
 
@@ -1764,6 +1783,63 @@ describe("self-update daemon restart", () => {
 				).toBe(true);
 		},
 	);
+
+	it("#178 does not release staged context for a missing session", async () => {
+		mockState.stagedNextTurnCapability = true;
+		const manifest = createAcceptedRecoveryManifest([
+			{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+		]);
+		manifest.sessions.push({
+			...manifest.sessions[0],
+			activeSessionId: "other-old",
+			sessionId: "other",
+			sessionFile: join(projectDir, "other.jsonl"),
+		});
+		mockState.prepareManifest = manifest;
+		mockState.createActiveSessionIds = ["present", "missing"];
+		mockState.restoreActionFailures = 2;
+		await performUpdateAndRunCoordinator();
+		mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "present" }] } };
+		mockState.prepareManifest = { ...manifest, sessions: [] };
+		mockState.newSuccessorAt = mockState.helloCount + 1;
+		mockState.requestPayloads = [];
+		await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "missing.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(mockState.requestPayloads.filter((request) => request.type === "release_next_turn")).toEqual([
+			{ type: "release_next_turn", activeSessionId: "present" },
+		]);
+	});
+
+	it("#178 retains failed release for an idempotent release-only retry", async () => {
+		mockState.stagedNextTurnCapability = true;
+		mockState.prepareManifest = createAcceptedRecoveryManifest([
+			{ role: "custom", customType: "saved", content: "pending", display: false, timestamp: 1 },
+		]);
+		mockState.restoreActionFailures = 2;
+		await performUpdateAndRunCoordinator();
+		mockState.listResponse = { success: true, data: { sessions: [{ activeSessionId: "restored-active" }] } };
+		mockState.requestThrowTypes = ["release_next_turn"];
+		const status = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "failed-release.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(status.recoveryDisposition).toBe("retryable");
+		expect(existsSync(mockState.preparedManifestPath)).toBe(true);
+		mockState.requestThrowTypes = [];
+		mockState.requestPayloads = [];
+		const retry = await runDaemonUpdateRestartCoordinator({
+			agentDir,
+			statusPath: join(agentDir, "retry-release.json"),
+			socketPath: mockState.socketPath,
+		});
+		expect(retry.recoveryDisposition).toBe("archived");
+		expect(mockState.requestPayloads.map((request) => request.type)).toEqual(["list", "release_next_turn"]);
+		expect(existsSync(mockState.preparedManifestPath)).toBe(false);
+	});
 
 	it.each(["no progress", "create only", "restore step"] as const)(
 		"#178 retry retains recovery only with progress: %s",

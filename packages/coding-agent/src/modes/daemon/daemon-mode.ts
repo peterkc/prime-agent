@@ -4933,7 +4933,7 @@ export class AgentDaemon {
 
 			case "stage_next_turn": {
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.stagePendingNextTurnMessages(command.messages);
+				state.runtime.session.stagePendingNextTurnMessages(command.messages, command.ordinaryMessages);
 				this.scheduleRosterFlush(state);
 				return success(command.id, "stage_next_turn");
 			}
@@ -7442,11 +7442,13 @@ export class AgentDaemon {
 
 	private createUpdateRestartSession(state: ActiveSessionState): DaemonUpdateRestartSession | undefined {
 		const session = state.runtime.session;
+		const { ordinary, recovered } = session.getNextTurnRecoverySnapshot();
 		const queue = {
 			actions: session.getSessionActionRecoverySnapshot(),
-			nextTurn: [...session.getPendingNextTurnMessageSnapshots()],
+			nextTurn: recovered,
+			ordinaryNextTurn: ordinary,
 		};
-		const hasQueuedMessages = queue.actions.actions.length > 0 || queue.nextTurn.length > 0;
+		const hasQueuedMessages = queue.actions.actions.length > 0 || queue.nextTurn.length > 0 || ordinary.length > 0;
 		const wasStreaming = session.isStreaming;
 		const wasCompacting = session.isCompacting;
 		const wasBashRunning = session.isBashRunning;

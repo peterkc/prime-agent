@@ -1423,8 +1423,14 @@ describe("AgentSession rlm recursion", () => {
 		).toHaveLength(1);
 	});
 
-	it.each(["refusal", "release"] as const)("#178 delivers abandoned staged context once after %s", async (reason) => {
-		const restored = createSession();
+	it("#178 releases a staged terminal notice into its own turn exactly once", async () => {
+		let turns = 0;
+		const restored = createSession({
+			streamFn: () => {
+				turns++;
+				return streamAnswer("handled");
+			},
+		});
 		const notice = {
 			role: "custom" as const,
 			customType: "rlm_child_terminal_notice",
@@ -1433,23 +1439,15 @@ describe("AgentSession rlm recursion", () => {
 			timestamp: 1,
 		};
 		restored.stagePendingNextTurnMessages([notice]);
-		if (reason === "refusal") {
-			await expect(restored.restoreSessionActions({ formatVersion: 0 as 1, actions: [] })).rejects.toThrow(
-				"Unsupported",
-			);
-		} else restored.releaseStagedNextTurnMessages();
+		expect(restored.releaseStagedNextTurnMessages()).toBe(true);
 		await restored.waitForIdle();
-		expect(terminalNotices(restored)).toEqual([]);
-		expect(restored.hasPendingNextTurnContext).toBe(true);
-		await restored.prompt("next prompt");
-		await restored.waitForIdle();
-		const delivered = () => terminalNotices(restored);
-		expect(delivered()).toEqual([notice]);
-		restored.stagePendingNextTurnMessages([notice]);
-		await restored.restoreSessionActions({ formatVersion: 1, actions: [] });
-		await restored.prompt("later prompt");
-		await restored.waitForIdle();
-		expect(delivered()).toEqual([notice]);
+		expect(turns).toBe(1);
+		await restored.waitForRlmQuiescence();
+		expect(terminalNotices(restored)).toEqual([notice]);
+		expect(restored.releaseStagedNextTurnMessages()).toBe(false);
+		await restored.waitForRlmQuiescence();
+		expect(turns).toBe(1);
+		expect(terminalNotices(restored)).toEqual([notice]);
 		expect(restored.hasPendingNextTurnContext).toBe(false);
 	});
 
@@ -1465,6 +1463,9 @@ describe("AgentSession rlm recursion", () => {
 		restored.stagePendingNextTurnMessages([notice]);
 		const recovered = () =>
 			restored.messages.filter((message) => message.role === "custom" && message.customType === notice.customType);
+		await expect(restored.restoreSessionActions({ formatVersion: 0 as 1, actions: [] })).rejects.toThrow(
+			"Unsupported",
+		);
 		await restored.prompt("intervening prompt");
 		await restored.waitForIdle();
 		expect(recovered()).toEqual([]);

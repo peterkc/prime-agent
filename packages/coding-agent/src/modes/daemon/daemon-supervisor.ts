@@ -6690,7 +6690,12 @@ export class DaemonSupervisor {
 		}
 		const workerCommand =
 			command.type === "stage_next_turn" && !client.supportsServerCapability("staged_next_turn_recovery")
-				? { ...command, type: "restore_next_turn" as const }
+				? {
+						id: command.id,
+						type: "restore_next_turn" as const,
+						activeSessionId: command.activeSessionId,
+						messages: [...(command.ordinaryMessages ?? []), ...command.messages],
+					}
 				: command;
 		const response = await client.request(withoutCommandId(workerCommand), timeoutMs).catch((error: unknown) => {
 			if (restoreStep)

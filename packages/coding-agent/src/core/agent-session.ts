@@ -851,6 +851,12 @@ export interface SessionActionRecoveryRecord {
 	role: DeliveryRecord["role"];
 	message: QueuedAgentMessage;
 	ownerActionId: string;
+	recovered?: true;
+}
+
+interface NextTurnContext {
+	ordinary: CustomMessage[];
+	recovered: CustomMessage[];
 }
 
 export type SessionActionRecoveryPayload =
@@ -1731,8 +1737,8 @@ export class AgentSession {
 	private readonly _sessionInputCheckpointWaiters = new Set<() => void>();
 	private readonly _sessionInputCheckpointListeners = new Set<() => void>();
 	private _pendingNextTurnMessages: CustomMessage[] = [];
-	private _nextTurnRecovery?: { fingerprint: string; messages: CustomMessage[] };
-	private readonly _recoveredNextTurnMessages = new WeakSet<CustomMessage>();
+	private _nextTurnRecovery?: { fingerprint: string; context: NextTurnContext };
+	private _recoveredNextTurnMessages: CustomMessage[] = [];
 
 	private _goalState: GoalState = emptyGoalState();
 	private _goalAccountingStartedAt: number | undefined = undefined;
@@ -2665,7 +2671,7 @@ export class AgentSession {
 			);
 		const previousAnchor = preparing.at(-1);
 		const actions = this._actionStore.remove(predicate, candidates);
-		const restorableMessages: CustomMessage[] = [];
+		const restorable: NextTurnContext = { ordinary: [], recovered: [] };
 		const removed = new Set(actions);
 		if (previousAnchor && removed.has(previousAnchor)) {
 			for (const action of preparing) {
@@ -2688,19 +2694,19 @@ export class AgentSession {
 			const dispatched = previousStates.get(action.id) === "committing" && action.payload.kind === "turn";
 			if (action.payload.kind === "turn") {
 				const payload = action.payload;
-				const restorable = payload.records
-					.filter(
-						(record): record is DeliveryRecord & { message: CustomMessage } =>
-							// Prefix records are parked next-turn context the action captured
-							// on admission; a cancelled turn hands them back, like the
-							// admission-rejection and dispatch-failure paths already do.
-							(record.role === "next_turn" || record.role === "prefix") &&
-							record.message.role === "custom" &&
-							record.message.customType !== HARNESS_DIGEST_CUSTOM_TYPE &&
-							!record.durable,
-					)
-					.map((record) => cloneCustomMessage(record.message));
-				restorableMessages.push(...restorable);
+				const records = payload.records.filter(
+					(record): record is DeliveryRecord & { message: CustomMessage } =>
+						// Prefix records are parked next-turn context the action captured
+						// on admission; a cancelled turn hands them back, like the
+						// admission-rejection and dispatch-failure paths already do.
+						(record.role === "next_turn" || record.role === "prefix") &&
+						record.message.role === "custom" &&
+						record.message.customType !== HARNESS_DIGEST_CUSTOM_TYPE &&
+						!record.durable,
+				);
+				for (const record of records) {
+					restorable[record.recovered ? "recovered" : "ordinary"].push(cloneCustomMessage(record.message));
+				}
 				// Lazy injection owns digest delivery: a cancelled turn re-arms it
 				// instead of restoring a possibly stale digest message.
 				if (
@@ -2722,7 +2728,7 @@ export class AgentSession {
 				this._actionStore.releaseTerminal(action);
 			}
 		}
-		this._pendingNextTurnMessages.unshift(...restorableMessages);
+		this._parkNextTurnContext(restorable);
 		if (actions.length > 0) this._notifySessionInputCheckpointChange();
 		return actions;
 	}
@@ -2730,6 +2736,9 @@ export class AgentSession {
 	private _clearQueuedGoalContexts(): void {
 		this._goalContinuationAwaitsRlmWork = false;
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
+			(message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE,
+		);
+		this._recoveredNextTurnMessages = this._recoveredNextTurnMessages.filter(
 			(message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE,
 		);
 		this.agent.removeQueuedMessages(
@@ -5677,6 +5686,7 @@ export class AgentSession {
 			this._deletedRlmChildRuns.clear();
 			this._pendingNextTurnMessages = [];
 			this._nextTurnRecovery = undefined;
+			this._recoveredNextTurnMessages = [];
 			const deliveryError = new Error("Session disposed before prompt delivery.");
 			const completionError = new Error("Session disposed before prompt completion.");
 			this._rejectQueuedAgentMessageDeliveries(deliveryError, completionError);
@@ -6665,10 +6675,12 @@ export class AgentSession {
 	}
 
 	private _hasDeferredRlmTerminalNotices(): boolean {
-		return this._pendingNextTurnMessages.some((message) => this._isRlmTerminalNotice(message));
+		return [this._pendingNextTurnMessages, this._recoveredNextTurnMessages].some((messages) =>
+			messages.some((message) => this._isRlmTerminalNotice(message)),
+		);
 	}
 
-	private _enqueueRlmTerminalNoticeAction(message: CustomMessage): void {
+	private _enqueueRlmTerminalNoticeAction(message: CustomMessage, recovered = false): void {
 		this._assertRlmTerminalNotice(message);
 		const action = this._createPreparedTurnAction("followUp", message.content as string, undefined, {
 			message,
@@ -6678,6 +6690,7 @@ export class AgentSession {
 			executionPolicy: this._turnExecutionPolicy("injected"),
 			queueVisible: false,
 		});
+		if (recovered) primaryDeliveryRecord(action).recovered = true;
 		this._durableRlmTerminalNoticeActionIds.add(action.id);
 		try {
 			const result = this._admitSessionInput(action, { wake: false });
@@ -6699,16 +6712,17 @@ export class AgentSession {
 		) {
 			return;
 		}
-		while (true) {
-			const index = this._pendingNextTurnMessages.findIndex((message) => this._isRlmTerminalNotice(message));
-			if (index < 0) break;
-			const message = this._pendingNextTurnMessages[index];
-			try {
-				this._enqueueRlmTerminalNoticeAction(message);
-			} catch {
-				return;
+		for (const messages of [this._pendingNextTurnMessages, this._recoveredNextTurnMessages]) {
+			while (true) {
+				const index = messages.findIndex((message) => this._isRlmTerminalNotice(message));
+				if (index < 0) break;
+				try {
+					this._enqueueRlmTerminalNoticeAction(messages[index], messages === this._recoveredNextTurnMessages);
+				} catch {
+					return;
+				}
+				messages.splice(index, 1);
 			}
-			this._pendingNextTurnMessages.splice(index, 1);
 		}
 		this._scheduleSessionInputPump();
 	}
@@ -6763,8 +6777,10 @@ export class AgentSession {
 		if (actions.length === 0) return;
 		for (const action of actions) {
 			if (!this._isRlmTerminalNoticeAction(action)) continue;
-			const message = primaryDeliveryRecord(action).message;
-			if (message.role === "custom") this._pendingNextTurnMessages.push(cloneCustomMessage(message));
+			const record = primaryDeliveryRecord(action);
+			const message = record.message;
+			const messages = record.recovered ? this._recoveredNextTurnMessages : this._pendingNextTurnMessages;
+			if (message.role === "custom") messages.push(cloneCustomMessage(message));
 		}
 		const ids = new Set(actions.map((action) => action.id));
 		this._cancelSessionActions(
@@ -6835,9 +6851,11 @@ export class AgentSession {
 			}
 			const schedule = options?.streamingBehavior ?? "followUp";
 			const prefixMessages = visibleQueued ? this._pendingNextTurnMessages.slice() : undefined;
+			const recoveredPrefixes = visibleQueued ? this._recoveredNextTurnMessages.slice() : undefined;
 			const action = this._createPreparedTurnAction(schedule, text, undefined, {
 				message,
 				prefixMessages,
+				recoveredPrefixes,
 				queueKey: options?.followUpQueueKey,
 				previewLabel: injectedMessagePreviewLabel(message),
 				suppressAutonomousContinuation: options?.suppressAutonomousContinuation,
@@ -6855,6 +6873,7 @@ export class AgentSession {
 			const result = this._admitSessionInput(action, {
 				immediatelyEligible: !visibleQueued,
 				parkedPrefixCount: prefixMessages?.length,
+				parkedRecoveredCount: recoveredPrefixes?.length,
 			});
 			admissionFence.release();
 			if (!result.accepted || !result.ticket) {
@@ -7007,12 +7026,14 @@ export class AgentSession {
 						} satisfies UserMessage);
 				const acceptedAgentMessage = options?.skipPrePromptWork === true && options.returnAfterAccepted === true;
 				const prefixMessages = visibleQueued ? this._pendingNextTurnMessages.slice() : undefined;
+				const recoveredPrefixes = visibleQueued ? this._recoveredNextTurnMessages.slice() : undefined;
 				const action = this._createPreparedTurnAction(schedule, normalized.text, normalized.images, {
 					agentMessageId: options?.agentMessageId,
 					queueKey: options?.followUpQueueKey,
 					content,
 					message: primaryMessage,
 					prefixMessages,
+					recoveredPrefixes,
 					suppressAutonomousContinuation: options?.suppressAutonomousContinuation,
 					resumeIfIdle:
 						!visibleQueued ||
@@ -7037,6 +7058,7 @@ export class AgentSession {
 				const result = this._admitSessionInput(action, {
 					immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(),
 					parkedPrefixCount: prefixMessages?.length,
+					parkedRecoveredCount: recoveredPrefixes?.length,
 				});
 				if (result.accepted && !acceptedAgentMessage && action.priority === "user") this._resumeStopPausedGoal();
 				commitFence?.release();
@@ -7226,15 +7248,6 @@ export class AgentSession {
 	}
 
 	async restoreSessionActions(snapshot: SessionActionRecoverySnapshot): Promise<number> {
-		try {
-			return this._restoreSessionActions(snapshot);
-		} catch (error) {
-			this.releaseStagedNextTurnMessages();
-			throw error;
-		}
-	}
-
-	private _restoreSessionActions(snapshot: SessionActionRecoverySnapshot): number {
 		if (snapshot.formatVersion !== SESSION_ACTION_RECOVERY_FORMAT_VERSION) {
 			throw new Error(`Unsupported session action recovery format version: ${snapshot.formatVersion}`);
 		}
@@ -7261,6 +7274,7 @@ export class AgentSession {
 								started: false,
 								durable: false,
 								ownerActionId: record.ownerActionId,
+								...(record.recovered ? { recovered: true } : {}),
 							})),
 							...(recovered.payload.images
 								? {
@@ -7330,9 +7344,7 @@ export class AgentSession {
 				throw error;
 			}
 		}
-		if (this.releaseStagedNextTurnMessages() && this._hasDeferredRlmTerminalNotices()) {
-			this._flushDeferredRlmTerminalNotices();
-		}
+		this.releaseStagedNextTurnMessages();
 		return actions.length;
 	}
 
@@ -7435,10 +7447,22 @@ export class AgentSession {
 		return content;
 	}
 
-	private _takePendingNextTurnMessages(): CustomMessage[] {
-		const messages = this._pendingNextTurnMessages;
+	private _takePendingNextTurnMessages(): NextTurnContext {
+		const context = { ordinary: this._pendingNextTurnMessages, recovered: this._recoveredNextTurnMessages };
 		this._pendingNextTurnMessages = [];
-		return messages;
+		this._recoveredNextTurnMessages = [];
+		return context;
+	}
+
+	private _parkNextTurnContext(context: NextTurnContext): void {
+		for (const [pending, messages] of [
+			[this._pendingNextTurnMessages, context.ordinary],
+			[this._recoveredNextTurnMessages, context.recovered],
+		]) {
+			const parked = messages.filter((message) => message.customType !== HARNESS_DIGEST_CUSTOM_TYPE);
+			if (parked.length !== messages.length) this._harnessDigestPending = true;
+			pending.unshift(...parked);
+		}
 	}
 
 	private _deliveryPolicy(schedule: SessionInputSchedule): DeliveryPolicy {
@@ -7449,6 +7473,7 @@ export class AgentSession {
 		actionId: string,
 		role: DeliveryRecord["role"],
 		message: QueuedAgentMessage,
+		recovered = false,
 	): DeliveryRecord {
 		return {
 			id: randomUUID(),
@@ -7457,6 +7482,7 @@ export class AgentSession {
 			started: false,
 			durable: false,
 			ownerActionId: actionId,
+			...(recovered ? { recovered: true } : {}),
 		};
 	}
 
@@ -7541,6 +7567,7 @@ export class AgentSession {
 			content?: (TextContent | ImageContent)[];
 			message?: QueuedAgentMessage;
 			prefixMessages?: CustomMessage[];
+			recoveredPrefixes?: CustomMessage[];
 			previewLabel?: string;
 			suppressAutonomousContinuation?: boolean;
 			resumeIfIdle?: boolean;
@@ -7569,6 +7596,9 @@ export class AgentSession {
 			text,
 			records: [
 				...prefixMessages.map((prefix) => this._createDeliveryRecord(id, "prefix", prefix)),
+				...(options.recoveredPrefixes ?? []).map((prefix) =>
+					this._createDeliveryRecord(id, "prefix", cloneCustomMessage(prefix), true),
+				),
 				this._createDeliveryRecord(id, "primary", message),
 			],
 			preview,
@@ -7666,7 +7696,9 @@ export class AgentSession {
 		};
 		// Captured prefixes are still parked until the action is enqueued.
 		for (const message of this._pendingNextTurnMessages) count(message);
-		for (const message of this._nextTurnRecovery?.messages ?? []) count(message);
+		for (const message of this._recoveredNextTurnMessages) count(message);
+		for (const message of this._nextTurnRecovery?.context.ordinary ?? []) count(message);
+		for (const message of this._nextTurnRecovery?.context.recovered ?? []) count(message);
 		for (const pending of this._actionStore.unfinishedActions()) {
 			if (pending.payload.kind !== "turn") continue;
 			const primary = primaryDeliveryRecord(pending);
@@ -7689,6 +7721,7 @@ export class AgentSession {
 			wake?: boolean;
 			immediatelyEligible?: boolean;
 			parkedPrefixCount?: number;
+			parkedRecoveredCount?: number;
 		} = {},
 	): {
 		accepted: boolean;
@@ -7725,6 +7758,7 @@ export class AgentSession {
 		this._actionStore.enqueue(action, placement);
 		// Only the store can restore these prefixes after it takes ownership.
 		if (options.parkedPrefixCount) this._pendingNextTurnMessages.splice(0, options.parkedPrefixCount);
+		if (options.parkedRecoveredCount) this._recoveredNextTurnMessages.splice(0, options.parkedRecoveredCount);
 		const spawn = this._rlmSpawnRun;
 		if (
 			spawn &&
@@ -8129,7 +8163,7 @@ export class AgentSession {
 
 	private async _startPreparedTurnActions(actions: QueuedSessionAction[], epoch: number): Promise<void> {
 		if (this._pendingStopNote) await this._pendingStopNote;
-		let nextTurnMessages: CustomMessage[] = [];
+		let nextTurnMessages: NextTurnContext = { ordinary: [], recovered: [] };
 		const activeTurns = () =>
 			actions.filter(
 				(action): action is SessionAction<PreparedTurnPayload> =>
@@ -8139,14 +8173,9 @@ export class AgentSession {
 		if (!firstTurn) return;
 		const executionPolicy = firstTurn.payload.executionPolicy;
 		// The digest is never parked as pending context; lazy injection re-arms instead.
-		const parkNextTurnMessages = (messages: CustomMessage[]) => {
-			const parked = messages.filter((message) => message.customType !== HARNESS_DIGEST_CUSTOM_TYPE);
-			if (parked.length !== messages.length) this._harnessDigestPending = true;
-			this._pendingNextTurnMessages.unshift(...parked);
-		};
 		const restoreNextTurnContext = () => {
-			parkNextTurnMessages(nextTurnMessages);
-			nextTurnMessages = [];
+			this._parkNextTurnContext(nextTurnMessages);
+			nextTurnMessages = { ordinary: [], recovered: [] };
 		};
 		try {
 			const preparedTurn = await this._prepareForCommit(executionPolicy.preparation, {
@@ -8230,15 +8259,19 @@ export class AgentSession {
 						const { digest, stateFingerprint } = this._harnessDigestWithFingerprint();
 						const latest = this._latestContextHarnessDigestDetails();
 						if (!latest || !this._harnessDigestIsFresh(latest, digest, stateFingerprint)) {
-							nextTurnMessages = [
+							nextTurnMessages.ordinary.unshift(
 								createHarnessDigestMessage(digest, Date.now(), stateFingerprint),
-								...nextTurnMessages,
-							];
+							);
 						}
 					}
-					const contextRecords = nextTurnMessages.map((message) =>
-						this._createDeliveryRecord(turns[0].id, "next_turn", message),
-					);
+					const contextRecords = [
+						...nextTurnMessages.ordinary.map((message) =>
+							this._createDeliveryRecord(turns[0].id, "next_turn", message),
+						),
+						...nextTurnMessages.recovered.map((message) =>
+							this._createDeliveryRecord(turns[0].id, "next_turn", message, true),
+						),
+					];
 					const firstPrimaryIndex = turns[0].payload.records.indexOf(primaryDeliveryRecord(turns[0]));
 					turns[0].payload.records.splice(firstPrimaryIndex, 0, ...contextRecords);
 					for (const action of turns) {
@@ -8294,7 +8327,10 @@ export class AgentSession {
 			this._forgetConsumedPostCompactionContinuations(turns.map((action) => primaryDeliveryRecord(action).message));
 		} catch (error) {
 			const delivered = new Set(this.agent.state.messages);
-			parkNextTurnMessages(nextTurnMessages.filter((message) => !delivered.has(message)));
+			this._parkNextTurnContext({
+				ordinary: nextTurnMessages.ordinary.filter((message) => !delivered.has(message)),
+				recovered: nextTurnMessages.recovered.filter((message) => !delivered.has(message)),
+			});
 			for (const action of actions) {
 				if (action.payload.kind === "turn") {
 					action.payload.records = action.payload.records.filter((record) => record.role !== "next_turn");
@@ -8883,6 +8919,7 @@ export class AgentSession {
 									role: record.role,
 									message: cloneQueuedAgentMessage(record.message),
 									ownerActionId: record.ownerActionId,
+									...(record.recovered ? { recovered: true } : {}),
 								})),
 								...(action.payload.images
 									? {
@@ -9225,15 +9262,20 @@ export class AgentSession {
 	}
 
 	get hasPendingNextTurnContext(): boolean {
-		return (
-			(this._nextTurnRecovery?.messages.length ?? 0) > 0 ||
-			this._pendingNextTurnMessages.some((message) => this._recoveredNextTurnMessages.has(message))
-		);
+		return (this._nextTurnRecovery?.context.recovered.length ?? 0) > 0 || this._recoveredNextTurnMessages.length > 0;
 	}
 
 	getPendingNextTurnMessageSnapshots(): readonly CustomMessage[] {
-		const messages = [...this._pendingNextTurnMessages, ...(this._nextTurnRecovery?.messages ?? [])].map((message) =>
-			cloneCustomMessage(message),
+		const { ordinary, recovered } = this.getNextTurnRecoverySnapshot();
+		return [...ordinary, ...recovered];
+	}
+
+	getNextTurnRecoverySnapshot(): NextTurnContext {
+		const ordinary = [...this._pendingNextTurnMessages, ...(this._nextTurnRecovery?.context.ordinary ?? [])].map(
+			cloneCustomMessage,
+		);
+		const recovered = [...this._recoveredNextTurnMessages, ...(this._nextTurnRecovery?.context.recovered ?? [])].map(
+			cloneCustomMessage,
 		);
 		for (const action of this._actionStore.unfinishedActions()) {
 			if (
@@ -9243,7 +9285,7 @@ export class AgentSession {
 			) {
 				continue;
 			}
-			messages.push(
+			recovered.push(
 				...action.payload.records
 					.filter(
 						(record): record is DeliveryRecord & { message: CustomMessage } =>
@@ -9254,36 +9296,37 @@ export class AgentSession {
 					.map((record) => cloneCustomMessage(record.message)),
 			);
 		}
-		return messages;
+		return { ordinary, recovered };
 	}
 
-	stagePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		const fingerprint = createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+	stagePendingNextTurnMessages(messages: readonly CustomMessage[], ordinary: readonly CustomMessage[] = []): void {
+		const fingerprint = createHash("sha256")
+			.update(JSON.stringify([messages, ordinary]))
+			.digest("hex");
 		if (this._nextTurnRecovery) {
 			if (this._nextTurnRecovery.fingerprint !== fingerprint)
 				throw new Error("Conflicting next-turn recovery context");
 			return;
 		}
-		this._nextTurnRecovery = { fingerprint, messages: messages.map((message) => cloneCustomMessage(message)) };
+		this._nextTurnRecovery = {
+			fingerprint,
+			context: { ordinary: ordinary.map(cloneCustomMessage), recovered: messages.map(cloneCustomMessage) },
+		};
 	}
 
 	releaseStagedNextTurnMessages(): boolean {
-		const staged = this._nextTurnRecovery?.messages;
-		if (!staged?.length) return false;
-		this._parkRecoveredNextTurnMessages(staged);
-		staged.length = 0;
+		const staged = this._nextTurnRecovery?.context;
+		if (!staged || (staged.ordinary.length === 0 && staged.recovered.length === 0)) return false;
+		this._pendingNextTurnMessages.push(...staged.ordinary);
+		this._recoveredNextTurnMessages.push(...staged.recovered);
+		staged.ordinary.length = 0;
+		staged.recovered.length = 0;
+		this._flushDeferredRlmTerminalNotices();
 		return true;
 	}
 
-	private _parkRecoveredNextTurnMessages(messages: readonly CustomMessage[]): void {
-		for (const message of messages) {
-			this._recoveredNextTurnMessages.add(message);
-			this._pendingNextTurnMessages.push(message);
-		}
-	}
-
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		this._parkRecoveredNextTurnMessages(messages.map((message) => cloneCustomMessage(message)));
+		this._recoveredNextTurnMessages.push(...messages.map(cloneCustomMessage));
 		this._flushDeferredRlmTerminalNotices();
 	}
 
