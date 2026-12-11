@@ -43,17 +43,19 @@ jobs:
           # the current head decides; comments do not. In latest mode, the
           # latest decisive review must itself be for the current head.
           approved() {
-            gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]' |
-              jq -rs --arg bot "$1" --arg head "$head" --arg scope "${2:-head}" '
-                [.[] | select(.user.login == $bot and ($scope == "latest" or .commit_id == $head)
-                  and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
-                       or .state == "DISMISSED"))]
-                | sort_by(.submitted_at) | last | select(.commit_id == $head) | .state // "NONE"' |
+            jq -rs --arg bot "$1" --arg head "$head" --arg scope "${2:-head}" '
+              [.[] | select(.user.login == $bot and ($scope == "latest" or .commit_id == $head)
+                and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
+                     or .state == "DISMISSED"))]
+              | sort_by(.submitted_at) | last | select(.commit_id == $head) | .state' <<<"$reviews" |
               grep -qx APPROVED
           }
 
           want=""
           if [ "$state" = "OPEN" ]; then
+            # Fetch the reviews once, outside any condition, so a failed fetch
+            # fails the run before any label edit.
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]')
             if ! approved 'orbit-axr[bot]'; then want=needs-axr
             elif ! approved 'orbit-agy[bot]'; then want=needs-agy
             elif [ "$draft" = false ] && approved 'orbit-axr[bot]' latest &&
