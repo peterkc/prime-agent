@@ -8039,7 +8039,8 @@ export class AgentSession {
 						if (blocked) return;
 						continue;
 					}
-					// Deferred actions retain their prefixes; terminal actions release them.
+					// Deferred actions keep their prefixes. On a terminal failure, undelivered recovered
+					// prefixes go back to the buffer; ordinary prefixes drop.
 					this._parkNextTurnContext({ ordinary: [], recovered: recoveredPrefixes });
 					const terminalError = this._asError(error);
 					for (const action of actions) {

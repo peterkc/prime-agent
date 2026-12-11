@@ -4824,7 +4824,7 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
-	it("#pi-vy4ft.30 idle eviction stays blocked after terminal failure of a recovered prefix", async () => {
+	it("#208 idle eviction stays blocked after terminal failure of a recovered prefix", async () => {
 		const { live, state } = await liveFixture();
 		Object.assign(state.runtime, { diagnostics: [] });
 		const { session } = live;

@@ -2394,7 +2394,7 @@ describe("AgentSession queue regressions", () => {
 	});
 
 	it.each([true, false])(
-		"#pi-vy4ft.30 terminal preflight failure preserves recovered context: %s",
+		"#208 terminal preflight failure preserves recovered context: %s",
 		async (recovered) => {
 			const harness = await createHarness();
 			harnesses.push(harness);
@@ -2436,7 +2436,7 @@ describe("AgentSession queue regressions", () => {
 		},
 	);
 
-	it("#pi-vy4ft.30 replays only undelivered recovered prefixes after terminal dispatch failure", async () => {
+	it("#208 replays only undelivered recovered prefixes after terminal dispatch failure", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const { session } = harness;
@@ -2470,7 +2470,7 @@ describe("AgentSession queue regressions", () => {
 		]);
 	});
 
-	it("#pi-vy4ft.30 user stop defers recovered prefixes without duplicating them", async () => {
+	it("#208 user stop defers recovered prefixes without duplicating them", async () => {
 		const gate = gatedHook({ prompt: "queued turn" });
 		const harness = await createHarness({ extensionFactories: [gate.factory] });
 		harnesses.push(harness);

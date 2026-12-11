@@ -981,7 +981,7 @@ describe("initial goal seeding from config", () => {
 		expect(goalContextMessages(harness)).toHaveLength(0);
 	});
 
-	it("#pi-vy4ft.30 goal clear removes goal context but keeps recovered context after a failed turn", async () => {
+	it("#208 goal clear removes goal context but keeps recovered context after a failed turn", async () => {
 		const harness = await createHarness({ initialGoal: { objective: "Write tests" } });
 		harnesses.push(harness);
 		const { session } = harness;
