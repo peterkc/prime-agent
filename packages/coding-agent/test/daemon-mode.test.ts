@@ -80,7 +80,11 @@ import {
 	type DaemonCommand,
 	type DaemonOutbound,
 } from "../src/modes/daemon/daemon-protocol.js";
-import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
+import {
+	isEvictableEmptySessionSummary,
+	type SessionSummary,
+	summaryForActiveSession,
+} from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
@@ -4819,6 +4823,40 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it("#pi-vy4ft.30 idle eviction stays blocked after terminal failure of a recovered prefix", async () => {
+		const { live, state } = await liveFixture();
+		Object.assign(state.runtime, { diagnostics: [] });
+		const { session } = live;
+		const notice = {
+			role: "custom" as const,
+			customType: "saved",
+			content: "saved context",
+			display: false,
+			timestamp: 1,
+		};
+		try {
+			session.restorePendingNextTurnMessages([notice]);
+			Object.assign(session.agent.state, { isStreaming: true });
+			try {
+				await session.prompt("failing turn", { streamingBehavior: "followUp", agentMessageId: "failing" });
+			} finally {
+				Object.assign(session.agent.state, { isStreaming: false });
+			}
+			const failure = new Error("dispatch failed");
+			vi.spyOn(session.agent, "prompt").mockRejectedValueOnce(failure);
+			const failed = expect(session.waitForAgentMessagePromptCompletion("failing")).rejects.toBe(failure);
+			session.resumeQueuedWork();
+			await failed;
+			await session.waitForIdle();
+			const summary = summaryForActiveSession(state);
+			expect(summary).toMatchObject({ hasRecoveredNextTurnContext: true, isSessionActive: false, messageCount: 0 });
+			expect(isEvictableEmptySessionSummary(summary)).toBe(false);
+			expect(isEvictableEmptySessionSummary({ ...summary, hasRecoveredNextTurnContext: false })).toBe(true);
+		} finally {
+			await live.cleanup();
+		}
+	});
 
 	it("#178 carries ordinary notices through two updates without pinning them", async () => {
 		const first = await liveFixture();
