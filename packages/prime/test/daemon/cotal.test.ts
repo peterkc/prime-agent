@@ -65,6 +65,10 @@ beforeEach(() => {
 	mkdirSync(meshRoot);
 	mkdirSync(bin);
 	cleanups = [() => rmSync(root, { recursive: true, force: true })];
+	vi.stubEnv(
+		`${ENV_PREFIX}_KERNEL_VENV`,
+		process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+	);
 	bodyAt = performance.now();
 });
 afterEach(async ({ task }) => {
@@ -1886,10 +1890,6 @@ describe("refused mesh in a real worker", () => {
 	beforeEach(async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
-		vi.stubEnv(
-			`${ENV_PREFIX}_KERNEL_VENV`,
-			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
-		);
 		configure(await createSpaceAuth("prime"), `nats://127.0.0.1:${await reserveLoopback()}`);
 		writeFileSync(join(meshRoot, "signer.json"), "{}", { mode: 0o600 });
 		await configureLocalModel(
