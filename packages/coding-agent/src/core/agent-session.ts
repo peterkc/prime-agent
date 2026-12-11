@@ -7997,11 +7997,17 @@ export class AgentSession {
 					const delivered = new Set(transcript);
 					const undelivered: QueuedSessionAction[] = [];
 					const durable: QueuedSessionAction[] = [];
+					const recoveredPrefixes: CustomMessage[] = [];
 					for (const action of actions) {
 						if (action.payload.kind !== "turn" || action.lifecycle.state === "cancelled") continue;
 						for (const record of action.payload.records) record.durable ||= delivered.has(record.message);
 						action.payload.records = action.payload.records.filter((record) => {
-							if (record.role === "prefix") return !record.durable;
+							if (record.role === "prefix") {
+								if (!record.durable && record.recovered && record.message.role === "custom") {
+									recoveredPrefixes.push(record.message);
+								}
+								return !record.durable;
+							}
 							if (record.role === "next_turn") return record.durable;
 							return true;
 						});
@@ -8033,6 +8039,9 @@ export class AgentSession {
 						if (blocked) return;
 						continue;
 					}
+					// Deferred actions keep their prefixes. On a terminal failure, undelivered recovered
+					// prefixes go back to the buffer; ordinary prefixes drop.
+					this._parkNextTurnContext({ ordinary: [], recovered: recoveredPrefixes });
 					const terminalError = this._asError(error);
 					for (const action of actions) {
 						if (action.lifecycle.state === "cancelled") continue;

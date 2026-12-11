@@ -1,0 +1,1 @@
+- Fixed loss of recovered next-turn context when a queued turn fails before delivering it.

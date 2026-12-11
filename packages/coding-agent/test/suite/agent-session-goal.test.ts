@@ -981,6 +981,41 @@ describe("initial goal seeding from config", () => {
 		expect(goalContextMessages(harness)).toHaveLength(0);
 	});
 
+	it("#208 goal clear removes goal context but keeps recovered context after a failed turn", async () => {
+		const harness = await createHarness({ initialGoal: { objective: "Write tests" } });
+		harnesses.push(harness);
+		const { session } = harness;
+		const notice = {
+			role: "custom" as const,
+			customType: "saved",
+			content: "saved context",
+			display: false,
+			timestamp: 1,
+		};
+		session.restorePendingNextTurnMessages([notice]);
+		Object.assign(session.agent.state, { isStreaming: true });
+		try {
+			await session.prompt("failing turn", { streamingBehavior: "followUp", agentMessageId: "failing" });
+		} finally {
+			Object.assign(session.agent.state, { isStreaming: false });
+		}
+		const failure = new Error("dispatch failed");
+		vi.spyOn(session.agent, "prompt").mockRejectedValueOnce(failure);
+		const failed = expect(session.waitForAgentMessagePromptCompletion("failing")).rejects.toBe(failure);
+		session.resumeQueuedWork();
+		await failed;
+		await session.waitForIdle();
+		const goal = createGoalContextMessage(session.goalState, "continuation");
+		session.restorePendingNextTurnMessages([goal]);
+		expect(session.getPendingNextTurnMessageSnapshots()).toContainEqual(goal);
+		await session.prompt("/goal clear");
+		expect(session.goalState.status).toBe("idle");
+		expect(session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+		harness.setResponses([fauxAssistantMessage("ack")]);
+		await session.prompt("hello");
+		expect(goalContextMessages(harness)).toHaveLength(0);
+	});
+
 	it("#178 clears staged goal context before releasing recovery", async () => {
 		const harness = await createHarness({ initialGoal: { objective: "Write tests" } });
 		harnesses.push(harness);
