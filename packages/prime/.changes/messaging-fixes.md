@@ -1,0 +1,2 @@
+- Fixed recipient agent-message capacity so unrelated and already delivered inputs do not consume the pending limit.
+- Fixed Cotal starting-message delivery settlement when a run ends before its message reaches the transcript.

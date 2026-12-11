@@ -17,6 +17,7 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	type SessionInput,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -340,6 +341,14 @@ worker = asyncio.create_task(send_later())`,
 	});
 });
 
+function agentNote(id: string): Extract<SessionInput, { type: "custom" }> {
+	return {
+		type: "custom",
+		behavior: "nextTurn",
+		message: { customType: AGENT_MESSAGE_CUSTOM_TYPE, content: id, display: true, details: { id, message: id } },
+	};
+}
+
 describe("native admission and scheduling", () => {
 	let session: Awaited<ReturnType<typeof open>>;
 	let fixture: Awaited<ReturnType<typeof models>>;
@@ -501,13 +510,159 @@ describe("native admission and scheduling", () => {
 		expect(received(session.session)).toHaveLength(1);
 	});
 
-	it("bounds pending inputs before admitting another message", async () => {
-		session.inputController.suspend("user-stop");
-		for (let i = 0; i < 20; i++)
-			session.inputController.admit({ type: "user", text: `held ${i}`, behavior: "steer" });
-		await expect(send(handlers, target)).rejects.toThrow("too many pending messages");
-		expect(session.inputController.queuedCount).toBe(20);
-		expect(received(session.session)).toEqual([]);
+	it.each(["selected", "injected", "written"] as const)(
+		"#174 counts unwritten agent inputs, not unrelated work (%s)",
+		async (state) => {
+			const input = new DaemonInput();
+			const entered = Promise.withResolvers<readonly SessionInput[]>();
+			const release = Promise.withResolvers<void>();
+			let held: SessionInput | undefined;
+			input.bind({
+				busy: () => false,
+				transcript: () => [],
+				append: vi.fn(),
+				async run(inputs) {
+					entered.resolve(inputs);
+					await release.promise;
+					return true;
+				},
+				async inject(inputs) {
+					held = inputs[0];
+				},
+			});
+			const note = agentNote("held");
+			const starting = input.admit(
+				state === "injected"
+					? { type: "user", text: "start", behavior: "prompt" }
+					: { ...note, triggerTurn: true, behavior: "steer" },
+			);
+			const lease = acquireSessionLease(join(dir, "capacity.jsonl"));
+			try {
+				const batch = await entered.promise;
+				if (state === "injected") {
+					await input.admitAgentMessage(note.message);
+					await input.drain("turn_end");
+				} else held = batch[0];
+				expect(held).toBeDefined();
+				if (state === "written") input.delivered(held!);
+				for (let i = 0; i < 20; i++) input.admit({ type: "user", text: `held ${i}`, behavior: "followUp" });
+				await input.admitHeartbeat("heartbeat:fixture", () => ({
+					...agentNote("tick"),
+					message: { customType: "heartbeat", content: "tick", display: true },
+					triggerTurn: true,
+					behavior: "followUp",
+				}));
+				input.admit({ ...agentNote("other"), message: { customType: "other", content: "parked", display: true } });
+				input.admit({
+					...agentNote("malformed"),
+					message: { ...agentNote("malformed").message, details: { id: "malformed" } },
+				});
+				const unrelated = input.queuedCount;
+				expect(unrelated).toBe(23);
+				const count = state === "written" ? 20 : 19;
+				for (let i = 0; i < count; i++) {
+					await expect(input.admitAgentMessage(agentNote(`msg-${i}`).message)).resolves.toBe("queued");
+					expect(input.queuedCount).toBe(unrelated + i + 1);
+				}
+				const snapshot = () => {
+					input.hold(lease);
+					return readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8");
+				};
+				const before = snapshot();
+				await expect(input.admitAgentMessage(agentNote("overflow").message)).rejects.toThrow(
+					"too many pending messages",
+				);
+				expect(snapshot()).toBe(before);
+				if (state !== "written") {
+					input.delivered(held!);
+					await expect(input.admitAgentMessage(agentNote("replacement").message)).resolves.toBe("queued");
+					const filled = snapshot();
+					await expect(input.admitAgentMessage(agentNote("overflow").message)).rejects.toThrow(
+						"too many pending messages",
+					);
+					expect(snapshot()).toBe(filled);
+				}
+			} finally {
+				input.suspend("dispose");
+				release.resolve();
+				await input.waitForIdle();
+				await starting.completed.catch(() => {});
+				lease.release();
+			}
+		},
+	);
+
+	it("#174 caps repeated triggers independently of a deferred note of the same ID", async () => {
+		const input = new DaemonInput();
+		input.bind({ busy: () => true, transcript: () => [], append: vi.fn(), run: vi.fn(), inject: vi.fn() });
+		const note = agentNote("same");
+		input.admit({ ...note, behavior: undefined });
+		try {
+			for (let i = 0; i < 20; i++) {
+				await expect(input.admitAgentMessage(note.message)).resolves.toBe("queued");
+				expect(input.queuedCount).toBe(i + 1);
+			}
+			await expect(input.admitAgentMessage(note.message)).rejects.toThrow("too many pending messages");
+			expect(input.queuedCount).toBe(20);
+		} finally {
+			input.suspend("dispose");
+		}
+	});
+
+	it("#174 counts parked and deferred IDs but admits an existing ID at capacity", async () => {
+		const input = new DaemonInput();
+		input.bind({ busy: () => true, transcript: () => [], append: vi.fn(), run: vi.fn(), inject: vi.fn() });
+		const lease = acquireSessionLease(join(dir, "parked.jsonl"));
+		try {
+			const notes = Array.from({ length: 20 }, (_, i) => ({
+				...agentNote(`note-${i}`),
+				...(i === 0 ? { behavior: undefined } : {}),
+			}));
+			for (const note of notes) input.admit(note);
+			const snapshot = () => {
+				input.hold(lease);
+				return JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
+					({ input }: { input: SessionInput }) => input,
+				);
+			};
+			await expect(input.admitAgentMessage(agentNote("new").message)).rejects.toThrow("too many pending messages");
+			expect(snapshot()).toEqual(notes);
+			await expect(input.admitAgentMessage(notes[0]!.message)).resolves.toBe("queued");
+			await expect(input.admitAgentMessage(agentNote("new").message)).rejects.toThrow("too many pending messages");
+			expect(snapshot()).toEqual([...notes, { ...notes[0], triggerTurn: true, behavior: "steer" }]);
+		} finally {
+			input.suspend("dispose");
+			lease.release();
+		}
+	});
+
+	it.each([20, 21])("#174 restores %i typed held inputs across restart and still refuses a new ID", async (count) => {
+		const first = new DaemonInput();
+		const reopened = new DaemonInput();
+		const port = { busy: () => true, transcript: () => [], append: vi.fn(), run: vi.fn(), inject: vi.fn() };
+		first.bind(port);
+		reopened.bind(port);
+		const lease = acquireSessionLease(join(dir, "recovery.jsonl"));
+		try {
+			for (let i = 0; i < count; i++)
+				first.admit({ ...agentNote(`recovered-${i}`), triggerTurn: true, behavior: "steer" });
+			first.suspend("restart");
+			first.hold(lease);
+			const path = `${lease.sessionPath}.held-inputs.json`;
+			const before = readFileSync(path, "utf8");
+			expect(reopened.recover(lease)).toHaveLength(count);
+			expect(readFileSync(path, "utf8")).toBe("[]");
+			await expect(reopened.admitAgentMessage(agentNote("new").message)).rejects.toThrow(
+				"too many pending messages",
+			);
+			expect(reopened.queuedCount).toBe(count);
+			reopened.hold(lease);
+			expect(readFileSync(path, "utf8")).toBe(before);
+		} finally {
+			first.suspend("dispose");
+			reopened.suspend("dispose");
+			lease.release();
+		}
 	});
 
 	it("limits a sender-target pair to three admissions per refill interval", async () => {
