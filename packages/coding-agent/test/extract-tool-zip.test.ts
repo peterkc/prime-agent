@@ -1,16 +1,6 @@
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as yauzl from "yauzl";
 import { extractToolZip } from "../src/utils/extract-tool-zip.js";
@@ -76,7 +66,20 @@ describe("helper ZIP extraction (#179)", () => {
 		["a parent component", { fileName: "../item" }, /invalid|relative/i],
 		["an absolute name", { fileName: "/item" }, /absolute/i],
 		["a backslash separator", { fileName: "folder\\item" }, /invalid|backslash/i],
+		["an alternate data stream", { fileName: "readme.txt:evil" }, /invalid path component/i],
+		["a mid-path drive", { fileName: "a/C:b" }, /invalid path component/i],
+		["an empty component", { fileName: "a//b" }, /invalid path component/i],
+		["a trailing space", { fileName: "folder " }, /invalid path component/i],
 		["a trailing period", { fileName: "folder." }, /invalid path component/i],
+		["a control character", { fileName: "a/\u0001b" }, /invalid path component/i],
+		["a CON device", { fileName: "bundle/CON/item" }, /invalid path component/i],
+		["a PRN device", { fileName: "PRN.txt" }, /invalid path component/i],
+		["an AUX device", { fileName: "AUX" }, /invalid path component/i],
+		["a NUL device", { fileName: "bundle/nul.txt" }, /invalid path component/i],
+		["a COM1 device", { fileName: "Com1.log" }, /invalid path component/i],
+		["a COM9 device", { fileName: "COM9" }, /invalid path component/i],
+		["an LPT1 device", { fileName: "LPT1" }, /invalid path component/i],
+		["an LPT9 device", { fileName: "lpt9.log" }, /invalid path component/i],
 		["oversized total", { uncompressedSize: 256 * 1024 * 1024 }, /size limit/i],
 	] satisfies [string, Partial<yauzl.Entry>, RegExp][])(
 		"refuses %s before any extraction",
@@ -86,7 +89,6 @@ describe("helper ZIP extraction (#179)", () => {
 			await expect(extractToolZip(archive, target)).rejects.toThrow(message);
 			expect(read).not.toHaveBeenCalled();
 			expect(zip.listenerCount("entry")).toBe(0);
-			expect(zip.listenerCount("error")).toBe(0);
 			expect(readdirSync(target)).toEqual([]);
 		},
 	);
@@ -98,16 +100,18 @@ describe("helper ZIP extraction (#179)", () => {
 		expect(readdirSync(target)).toEqual([]);
 	});
 
-	it("removes an incomplete file when the byte-counting stream rejects ordinary excess bytes", async () => {
-		const zip = await withMetadata({});
-		const original = zip.openReadStreamPromise.bind(zip);
-		vi.spyOn(zip, "openReadStreamPromise").mockImplementation(async (entry) =>
-			entry.fileName === "readme.txt" ? Readable.from([Buffer.from("notes"), Buffer.from("!")]) : original(entry),
+	it("removes an incomplete file when yauzl rejects a ZIP entry size mismatch", async () => {
+		// A single-file ZIP with deflated readme.txt containing "notes".
+		const zipBytes = Buffer.from(
+			"UEsDBBQAAAAIAAAAIVCMphsBBwAAAAUAAAAKAAAAcmVhZG1lLnR4dMvLL0ktBgBQSwECFAMUAAAACAAAACFQjKYbAQcAAAAFAAAACgAAAAAAAAAAAAAAgAEAAAAAcmVhZG1lLnR4dFBLBQYAAAAAAQABADgAAAAvAAAAAAA=",
+			"base64",
 		);
-		await expect(extractToolZip(archive, target)).rejects.toThrow(/declared uncompressed size/i);
-		expect(existsSync(join(target, "readme.txt"))).toBe(false);
-		expect(readdirSync(target)).toEqual(["bundle"]);
-		expect(zip.listenerCount("error")).toBe(0);
+		const centralDirectory = zipBytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		zipBytes.writeUInt32LE(4, 22); // Local file header: uncompressed size.
+		zipBytes.writeUInt32LE(4, centralDirectory + 24); // Central directory: uncompressed size.
+		writeFileSync(archive, zipBytes);
+		await expect(extractToolZip(archive, target)).rejects.toThrow(/too many bytes in the stream/i);
+		expect(readdirSync(target)).toEqual([]);
 	});
 
 	it("refuses to extract into an existing non-directory path", async () => {

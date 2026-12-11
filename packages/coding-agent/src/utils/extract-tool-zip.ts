@@ -2,7 +2,6 @@ import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type Entry, openPromise, validateFileName, type ZipFile } from "yauzl";
 
@@ -36,7 +35,15 @@ async function validatedEntries(zip: ZipFile): Promise<ValidatedEntry[]> {
 		const parts = entry.fileName.split("/");
 		if (directory && parts.at(-1) === "") parts.pop();
 		// Reject ambiguous or invalid Windows path components even on other hosts.
-		if (parts.some((part) => !part || /[<>:"|?*\u0000-\u001f]/.test(part) || /[. ]$/.test(part))) {
+		if (
+			parts.some(
+				(part) =>
+					!part ||
+					/[<>:"|?*\u0000-\u001f]/.test(part) ||
+					/[. ]$/.test(part) ||
+					/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+			)
+		) {
 			throw new Error("Invalid path component in helper ZIP");
 		}
 		entries.push({ entry, parts, directory });
@@ -54,20 +61,6 @@ async function ensureDirectory(directory: string): Promise<void> {
 	}
 }
 
-function byteLimit(expectedBytes: number): Transform {
-	let bytes = 0;
-	return new Transform({
-		transform(chunk: Buffer, _encoding, callback) {
-			bytes += chunk.length;
-			if (bytes > expectedBytes) {
-				callback(new Error("Helper ZIP entry exceeds declared uncompressed size"));
-				return;
-			}
-			callback(null, chunk);
-		},
-	});
-}
-
 /** Validate the entire central directory before extracting any files. */
 export async function extractToolZip(archivePath: string, targetDir: string): Promise<void> {
 	const archiveStat = await lstat(archivePath);
@@ -78,39 +71,23 @@ export async function extractToolZip(archivePath: string, targetDir: string): Pr
 	const zip = await openPromise(archivePath, { autoClose: false, strictFileNames: true, validateEntrySizes: true });
 	try {
 		const entries = await validatedEntries(zip);
-		const controller = new AbortController();
-		const onError = (error: Error) => controller.abort(error);
-		zip.on("error", onError);
+		const temporaryDir = await mkdtemp(join(targetDir, ".helper-zip-"));
 		try {
-			const temporaryDir = await mkdtemp(join(targetDir, ".helper-zip-"));
-			try {
-				const temporaryFile = join(temporaryDir, "entry");
-				for (const { entry, parts, directory } of entries) {
-					controller.signal.throwIfAborted();
-					let parent = targetDir;
-					for (const part of directory ? parts : parts.slice(0, -1)) {
-						parent = join(parent, part);
-						await ensureDirectory(parent);
-					}
-					if (directory) continue;
-					const destination = join(parent, parts.at(-1)!);
-					const stream = await zip.openReadStreamPromise(entry);
-					await pipeline(
-						stream,
-						byteLimit(entry.uncompressedSize),
-						createWriteStream(temporaryFile, { flags: "wx" }),
-						{
-							signal: controller.signal,
-						},
-					);
-					await rename(temporaryFile, destination);
+			const temporaryFile = join(temporaryDir, "entry");
+			for (const { entry, parts, directory } of entries) {
+				let parent = targetDir;
+				for (const part of directory ? parts : parts.slice(0, -1)) {
+					parent = join(parent, part);
+					await ensureDirectory(parent);
 				}
-				controller.signal.throwIfAborted();
-			} finally {
-				await rm(temporaryDir, { recursive: true, force: true });
+				if (directory) continue;
+				const destination = join(parent, parts.at(-1)!);
+				const stream = await zip.openReadStreamPromise(entry);
+				await pipeline(stream, createWriteStream(temporaryFile, { flags: "wx" }));
+				await rename(temporaryFile, destination);
 			}
 		} finally {
-			zip.off("error", onError);
+			await rm(temporaryDir, { recursive: true, force: true });
 		}
 	} finally {
 		const closed = once(zip, "close");
