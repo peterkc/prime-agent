@@ -41,7 +41,7 @@ async function validatedEntries(zip: ZipFile): Promise<ValidatedEntry[]> {
 					!part ||
 					/[<>:"|?*\u0000-\u001f]/.test(part) ||
 					/[. ]$/.test(part) ||
-					/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+					/^(?:con|prn|aux|nul|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(part),
 			)
 		) {
 			throw new Error("Invalid path component in helper ZIP");

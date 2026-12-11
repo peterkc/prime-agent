@@ -65,7 +65,6 @@ describe("helper ZIP extraction (#179)", () => {
 		["unsupported compression", { compressionMethod: 99 }, /compression/i],
 		["a parent component", { fileName: "../item" }, /invalid|relative/i],
 		["an absolute name", { fileName: "/item" }, /absolute/i],
-		["a backslash separator", { fileName: "folder\\item" }, /invalid|backslash/i],
 		["an alternate data stream", { fileName: "readme.txt:evil" }, /invalid path component/i],
 		["a mid-path drive", { fileName: "a/C:b" }, /invalid path component/i],
 		["an empty component", { fileName: "a//b" }, /invalid path component/i],
@@ -80,6 +79,16 @@ describe("helper ZIP extraction (#179)", () => {
 		["a COM9 device", { fileName: "COM9" }, /invalid path component/i],
 		["an LPT1 device", { fileName: "LPT1" }, /invalid path component/i],
 		["an LPT9 device", { fileName: "lpt9.log" }, /invalid path component/i],
+		["a CON device with a space before its extension", { fileName: "CON .txt" }, /invalid path component/i],
+		["a NUL device with spaces before its extension", { fileName: "nul  .log" }, /invalid path component/i],
+		["a COM0 device", { fileName: "Com0" }, /invalid path component/i],
+		["an LPT0 device", { fileName: "lpt0.log" }, /invalid path component/i],
+		["a COM¹ device", { fileName: "COM¹.txt" }, /invalid path component/i],
+		["a COM² device", { fileName: "com²" }, /invalid path component/i],
+		["a COM³ device", { fileName: "Com³.log" }, /invalid path component/i],
+		["an LPT¹ device", { fileName: "lpt¹" }, /invalid path component/i],
+		["an LPT² device", { fileName: "LPT².txt" }, /invalid path component/i],
+		["an LPT³ device", { fileName: "Lpt³" }, /invalid path component/i],
 		["oversized total", { uncompressedSize: 256 * 1024 * 1024 }, /size limit/i],
 	] satisfies [string, Partial<yauzl.Entry>, RegExp][])(
 		"refuses %s before any extraction",
@@ -92,6 +101,17 @@ describe("helper ZIP extraction (#179)", () => {
 			expect(readdirSync(target)).toEqual([]);
 		},
 	);
+
+	it("refuses a backslash separator in a real ZIP filename before any extraction", async () => {
+		const zipBytes = Buffer.from(fixture);
+		// Replace the same-length name in both the local header and central directory.
+		const name = Buffer.from("bundle\\rg.exe");
+		name.copy(zipBytes, zipBytes.indexOf("bundle/rg.exe"));
+		name.copy(zipBytes, zipBytes.lastIndexOf("bundle/rg.exe"));
+		writeFileSync(archive, zipBytes);
+		await expect(extractToolZip(archive, target)).rejects.toThrow(/invalid characters/i);
+		expect(readdirSync(target)).toEqual([]);
+	});
 
 	it("refuses an archive exceeding the entry-count cap without reading entries", async () => {
 		const zip = await withMetadata({}, 1025);
