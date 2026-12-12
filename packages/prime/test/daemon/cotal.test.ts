@@ -134,6 +134,13 @@ const receiveNothing = () => {
 	throw new Error("Unexpected mesh delivery");
 };
 
+async function flushDeliveryAck(endpoint: CotalEndpoint) {
+	// Flush on the connection that sent the ack. Cotal 0.202.8 keeps it in private state
+	// (core/dist/endpoint.js:63 and core/dist/endpoint-connection.js:245).
+	const state: { nc: Awaited<ReturnType<typeof connect>> } = Reflect.get(endpoint, "conn");
+	await state.nc.flush();
+}
+
 async function reserveLoopback() {
 	const server = createServer();
 	try {
@@ -387,10 +394,10 @@ describe("authenticated standalone broker", () => {
 								delivery.ack();
 								acks.push(msg.id);
 								// Round-trip on the same connection as the ack before reading the durable cursor.
-								const connection: Awaited<ReturnType<typeof connect>> = Reflect.get(this, "nc");
-								void connection
-									.flush()
-									.then(() => acked.resolve(delivery.redelivery?.deliveryCount ?? 0), acked.reject);
+								void flushDeliveryAck(this).then(
+									() => acked.resolve(delivery.redelivery?.deliveryCount ?? 0),
+									acked.reject,
+								);
 							},
 						},
 						meta,
@@ -1098,8 +1105,7 @@ process.disconnect();`,
 								expect(entriesFor(target.path, msg.id)).toHaveLength(1);
 								acks.push(msg.id);
 								delivery.ack();
-								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(endpoint, "nc");
-								void nc.flush().then(acked.resolve, acked.reject);
+								void flushDeliveryAck(endpoint).then(acked.resolve, acked.reject);
 							},
 						},
 						meta,
@@ -1256,8 +1262,7 @@ process.disconnect();`,
 							ack() {
 								acks.push({ id: msg.id, entries: entriesFor(path, msg.id) });
 								delivery.ack();
-								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(thisEndpoint, "nc");
-								void nc.flush().then(acked.resolve, acked.reject);
+								void flushDeliveryAck(thisEndpoint).then(acked.resolve, acked.reject);
 							},
 						},
 						meta,

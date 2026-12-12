@@ -1,0 +1,1 @@
+- Updated the Cotal client and test CLI to 0.202.8 for standalone broker messaging.

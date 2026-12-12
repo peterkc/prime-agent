@@ -488,7 +488,9 @@ New fork-only files are not changes to pi-owned files.
 
 ## Cotal message transport
 
-- **Files:** `package-lock.json` (2322 added + 9 deleted = 2331 from `next` at `71298115`).
+- **Files:** `package-lock.json` (2464 added + 9 deleted = 2473 from `next` at `71298115`).
 - **Reason:** Pin the Cotal client and the test-only Cotal CLI with bundled broker.
+- **0.202.8 upgrade:** 275 added + 133 deleted = 408 lock lines in this upgrade alone. Cotal 0.202.8 was published on 2026-12-10, so its packages were younger than the seven-day minimum release age that `next` applies to npm installs. For this one lock refresh only, the cooldown was skipped for 12 exact package names: `cotal-ai`, `@cotal-ai/auth`, `@cotal-ai/cli`, `@cotal-ai/connector-core`, `@cotal-ai/delivery`, `@cotal-ai/lang`, `@cotal-ai/manager`, `@cotal-ai/owner-session`, `@cotal-ai/registry`, `@cotal-ai/runtime`, `@cotal-ai/seat` and `@cotal-ai/workspace` (`@cotal-ai/core` was already exempt). The reason: move to the current Cotal release now, instead of waiting a week, because the gap from 0.79.0 kept growing. The names are not kept in `.npmrc`, and the other cooldown rules are unchanged. Both the lock refresh and the subsequent install ran with lifecycle scripts disabled.
+- **Dependency moves in this upgrade:** `@cotal-ai/core` pins its NATS client exactly, so the production NATS packages move down: `@nats-io/nats-core`, `@nats-io/jetstream`, `@nats-io/kv`, `@nats-io/obj` and `@nats-io/transport-node` from 3.5.0 to 3.4.0, `@nats-io/nkeys` from 2.1.0 to 2.0.3 and `@nats-io/nuid` from 3.1.0 to 3.0.0. The lock also adds a new `json-schema-library` dependency tree.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
