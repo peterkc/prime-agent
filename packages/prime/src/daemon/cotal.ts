@@ -681,7 +681,18 @@ export class CotalMesh {
 		if (signal.aborted || this.inFlight.has(id)) return;
 		this.inFlight.add(id);
 		const redelivery = delivery.redelivery;
-		const renew = redelivery && setInterval(() => redelivery.working(), Math.max(1, redelivery.ackWaitMs / 2));
+		const renew =
+			redelivery &&
+			setInterval(
+				() => {
+					try {
+						redelivery.working();
+					} catch (error) {
+						console.error(`Mesh delivery renewal failed: ${meshError(error)}`);
+					}
+				},
+				Math.max(1, redelivery.ackWaitMs / 2),
+			);
 		let cancel: (() => void) | undefined;
 		try {
 			let payload: ReturnType<typeof parseDelivery>;

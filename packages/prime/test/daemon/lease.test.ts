@@ -87,7 +87,7 @@ describe("session listing", () => {
 		const { dir, storage } = listing();
 		const file = join(dir, "good.jsonl");
 		const messages = [undefined, { role: "user" }, { role: "user", content: "hello" }];
-		writeFileSync(file, messages.map((message) => JSON.stringify({ type: "message", message })).join("\n") + "\n", {
+		writeFileSync(file, `${messages.map((message) => JSON.stringify({ type: "message", message })).join("\n")}\n`, {
 			flag: "a",
 		});
 		expect(storage.list(dir)).toMatchObject([{ id: "good", firstMessage: "hello", allMessagesText: "hello" }]);

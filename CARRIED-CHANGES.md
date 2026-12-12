@@ -494,3 +494,4 @@ New fork-only files are not changes to pi-owned files.
 - **Dependency moves in this upgrade:** `@cotal-ai/core` pins its NATS client exactly, so the production NATS packages move down: `@nats-io/nats-core`, `@nats-io/jetstream`, `@nats-io/kv`, `@nats-io/obj` and `@nats-io/transport-node` from 3.5.0 to 3.4.0, `@nats-io/nkeys` from 2.1.0 to 2.0.3 and `@nats-io/nuid` from 3.1.0 to 3.0.0. The lock also adds a new `json-schema-library` dependency tree.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
+- **Delivery renewal:** `packages/prime/src/daemon/cotal.ts` catches and reports renewal errors while Cotal reconnects. `packages/prime/test/daemon/cotal.test.ts` checks that only persistence confirmation triggers acknowledgment. Remove the catch when Cotal guarantees that `working()` cannot throw during a connection loss or consumer rebind.

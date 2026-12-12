@@ -343,6 +343,93 @@ describe("authenticated standalone broker", () => {
 		expect(duplicateAck).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ outcome: "confirmation after rebinding", failure: "the endpoint has no open connection" },
+		{ outcome: "recipient abort", failure: "the current connection has not finished binding the consumer" },
+		{ outcome: "confirmation without redelivery support", failure: undefined },
+	])("#215 keeps durable delivery settlement tied to $outcome", async ({ outcome, failure }) => {
+		const mesh = createMesh("renewal");
+		const owner = {};
+		const offered = Promise.withResolvers<void>();
+		const durable = Promise.withResolvers<void>();
+		const handoff = vi.fn(() => {
+			offered.resolve();
+			return durable.promise;
+		});
+		const ack = vi.fn();
+		const nak = vi.fn();
+		const working = vi.fn();
+		const duplicate = { ack: vi.fn(), nak: vi.fn(), working: vi.fn() };
+		const on = CotalEndpoint.prototype.on;
+		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
+			if (name !== "message") return on.call(this, name, listener);
+			return on.call(this, name, (msg, delivery, meta) => {
+				working.mockImplementation(() => delivery.redelivery?.working());
+				if (failure) {
+					working.mockImplementationOnce(() => {
+						throw new Error(`${failure}\n${"x".repeat(600)}`);
+					});
+				}
+				ack.mockImplementation(() => delivery.ack());
+				const redelivery = failure ? { deliveryCount: 1, ackWaitMs: 40, working } : undefined;
+				listener(msg, { ...delivery, ack, nak, redelivery }, meta);
+				listener(
+					msg,
+					{
+						...delivery,
+						ack: duplicate.ack,
+						nak: duplicate.nak,
+						redelivery: { deliveryCount: 2, ackWaitMs: 40, working: duplicate.working },
+					},
+					meta,
+				);
+			});
+		});
+		await mesh.register(session("source"), owner, receiveNothing);
+		await mesh.register(session("target"), owner, handoff);
+		const report = vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const text = "fixture payload must not appear in renewal diagnostics";
+			await mesh.send("source", owner, "target", text, {});
+			await offered.promise;
+			await vi.advanceTimersByTimeAsync(20);
+			expect(handoff).toHaveBeenCalledTimes(1);
+			expect(working).toHaveBeenCalledTimes(failure ? 1 : 0);
+			expect(report).toHaveBeenCalledTimes(failure ? 1 : 0);
+			if (failure) {
+				const [line] = report.mock.calls[0]!;
+				expect(line).toContain(failure);
+				expect(line).not.toContain(text);
+				expect(line).not.toContain("\n");
+				expect(line.length).toBeLessThan(600);
+			}
+			if (outcome === "confirmation after rebinding") {
+				await vi.advanceTimersByTimeAsync(20);
+				expect(working).toHaveBeenCalledTimes(2);
+			}
+			expect(ack).not.toHaveBeenCalled();
+			if (outcome === "recipient abort") {
+				await mesh.remove("target", owner);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(ack).not.toHaveBeenCalled();
+				expect(working).toHaveBeenCalledTimes(1);
+			}
+			durable.resolve();
+			await vi.advanceTimersByTimeAsync(40);
+			expect(working).toHaveBeenCalledTimes(outcome === "confirmation after rebinding" ? 2 : failure ? 1 : 0);
+			expect(ack).toHaveBeenCalledTimes(outcome === "recipient abort" ? 0 : 1);
+			expect(nak).not.toHaveBeenCalled();
+			expect(duplicate.ack).not.toHaveBeenCalled();
+			expect(duplicate.nak).not.toHaveBeenCalled();
+			expect(duplicate.working).not.toHaveBeenCalled();
+			expect(report).toHaveBeenCalledTimes(failure ? 1 : 0);
+		} finally {
+			durable.resolve();
+			vi.useRealTimers();
+		}
+	});
+
 	describe("recipient process recovery", () => {
 		let worker: ChildProcess;
 		let rootSession: { activeSessionId: string; sessionPath: string };
