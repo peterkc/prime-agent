@@ -2,7 +2,8 @@ name: Fork CI
 
 # Fork checks for next. Pi's workflow files stay unchanged.
 # Pi's own workflows are expected to be disabled in this fork's Actions settings by the user.
-# Node 24 matches fork/main and satisfies pi's node >=22.19.0 engines field.
+# Fork CI reads the shared Node pin from .node-version. It no longer runs a Node 22 job,
+# so it does not test pi's unchanged >=22.19.0 engines floor.
 on:
   pull_request:
     branches: [next]
@@ -31,7 +32,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
 
       - name: Install dependencies
@@ -116,7 +117,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: npm
 
       # fd and ripgrep are used by coding-agent tools tests and tui autocomplete tests.
@@ -187,7 +188,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: npm
 
       - name: Install dependencies

@@ -1,0 +1,1 @@
+- Changed Fork CI to use the same Node 26.15.0 pin as local development.
