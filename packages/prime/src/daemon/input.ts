@@ -79,20 +79,98 @@ function decodeHeldInputs(raw: string) {
 	return { paused: held.some((item) => item.paused), items: held };
 }
 
-function action(input: SessionInput, id: string, broker: boolean) {
+type HeldLocalInput = { readonly kind: "local"; readonly id: string; readonly input: SessionInput };
+
+type ActionCustody =
+	| { readonly kind: "local"; readonly held: HeldLocalInput }
+	| { readonly kind: "broker"; readonly id: string };
+
+type UnwrittenPhase =
+	| { readonly kind: "queued"; readonly missedNextTurn: boolean }
+	| { readonly kind: "started"; readonly missedNextTurn: boolean };
+
+type ActionPhase = UnwrittenPhase | { readonly kind: "written" };
+
+interface Action {
+	readonly custody: ActionCustody;
+	readonly input: SessionInput;
+	phase: ActionPhase;
+	readonly accepted: ReturnType<typeof deferred<Disposition>>;
+	readonly delivered: ReturnType<typeof deferred<void>>;
+	readonly completed: ReturnType<typeof deferred<void>>;
+}
+
+function createAction(input: SessionInput, custody: ActionCustody): Action {
 	return {
-		held: { kind: "local" as const, id, input },
-		broker,
+		custody,
 		input,
-		written: false,
-		missedNextTurn: false,
-		started: false,
+		phase: { kind: "queued", missedNextTurn: false },
 		accepted: deferred<Disposition>(),
 		delivered: deferred<void>(),
 		completed: deferred<void>(),
 	};
 }
-type Action = ReturnType<typeof action>;
+
+function actionId(a: Action): string {
+	switch (a.custody.kind) {
+		case "local":
+			return a.custody.held.id;
+		case "broker":
+			return a.custody.id;
+		default: {
+			const exhaustive: never = a.custody;
+			return exhaustive;
+		}
+	}
+}
+
+function isWritten(a: Action): boolean {
+	return a.phase.kind === "written";
+}
+
+function markStarted(phase: ActionPhase): ActionPhase {
+	switch (phase.kind) {
+		case "queued":
+			return { kind: "started", missedNextTurn: phase.missedNextTurn };
+		case "started":
+		case "written":
+			return phase;
+		default: {
+			const exhaustive: never = phase;
+			return exhaustive;
+		}
+	}
+}
+
+function requeueUnwritten(phase: UnwrittenPhase, chargeMiss: boolean): "exhausted" | ActionPhase {
+	if (!chargeMiss) return { kind: "queued", missedNextTurn: phase.missedNextTurn };
+	if (phase.missedNextTurn) return "exhausted";
+	return { kind: "queued", missedNextTurn: true };
+}
+
+function toHeldRow(a: Action, paused: boolean) {
+	if (a.phase.kind === "written") return undefined;
+	switch (a.custody.kind) {
+		case "broker":
+			return undefined;
+		case "local": {
+			const { held } = a.custody;
+			const { input } = held;
+			return {
+				...held,
+				input:
+					input.type === "custom"
+						? { ...input, message: { ...input.message, content: input.message.content ?? [] } }
+						: input,
+				paused,
+			};
+		}
+		default: {
+			const exhaustive: never = a.custody;
+			return exhaustive;
+		}
+	}
+}
 
 function agentMessageId(message: Extract<SessionInput, { type: "custom" }>["message"]): string | undefined {
 	const details = message.details;
@@ -131,12 +209,12 @@ export class DaemonInput implements SessionInputController {
 	private pendingAgentMessages(message: Extract<SessionInput, { type: "custom" }>["message"]) {
 		const ids = new Set<string>();
 		let triggers = 0;
-		for (const { input, written } of this.actions.values()) {
-			if (written || input.type !== "custom") continue;
-			const id = agentMessageId(input.message);
+		for (const a of this.actions.values()) {
+			if (isWritten(a) || a.input.type !== "custom") continue;
+			const id = agentMessageId(a.input.message);
 			if (id === undefined) continue;
 			ids.add(id);
-			if (input.triggerTurn && input.behavior !== "nextTurn") triggers++;
+			if (a.input.triggerTurn && a.input.behavior !== "nextTurn") triggers++;
 		}
 		const incoming = agentMessageId(message);
 		return Math.max(incoming !== undefined && ids.has(incoming) ? 0 : ids.size, triggers);
@@ -179,8 +257,8 @@ export class DaemonInput implements SessionInputController {
 			(!streaming && (this.port.busy() || this.running !== undefined));
 		const pending = [...this.actions.values()]
 			// A held nextTurn note needs a trigger; it does not block one.
-			.filter((a) => !a.started && !a.written && a.input.behavior !== "nextTurn")
-			.map((a) => a.held.id);
+			.filter((a) => a.phase.kind === "queued" && a.input.behavior !== "nextTurn")
+			.map(actionId);
 		return (key: string, behavior: Extract<SessionInput, { type: "custom" }>["behavior"]) =>
 			busyBesidesStreaming || pending.some((id) => id !== key) || (streaming && behavior === "followUp");
 	}
@@ -190,7 +268,7 @@ export class DaemonInput implements SessionInputController {
 		prepare: () => Extract<SessionInput, { type: "custom" }> | undefined,
 	): Promise<boolean> {
 		if (this.suspended) return false;
-		for (const a of this.actions.values()) if (a.held.id === key && !a.written) return false;
+		for (const a of this.actions.values()) if (actionId(a) === key && !isWritten(a)) return false;
 		const input = prepare();
 		if (!input) return false;
 		await this.admitLocal(input, key).accepted;
@@ -199,19 +277,22 @@ export class DaemonInput implements SessionInputController {
 	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
 	retractHeartbeats(key?: `heartbeat:${string}`) {
 		for (const a of this.actions.values()) {
+			const id = actionId(a);
 			if (
-				a.written ||
-				(key !== undefined && (a.started || this.injected.includes(a))) ||
-				!a.held.id.startsWith("heartbeat:")
+				isWritten(a) ||
+				(key !== undefined && (a.phase.kind === "started" || this.injected.includes(a))) ||
+				!id.startsWith("heartbeat:")
 			)
 				continue;
-			if (key === undefined || a.held.id === key)
-				this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
+			if (key === undefined || id === key) this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
 		}
 	}
 	private admitLocal(input: SessionInput, id: string, broker = false): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
-		const a = action(input, id, broker);
+		const custody: ActionCustody = broker
+			? { kind: "broker", id }
+			: { kind: "local", held: { kind: "local", id, input } };
+		const a = createAction(input, custody);
 		this.actions.set(input, a);
 		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
 			try {
@@ -232,14 +313,14 @@ export class DaemonInput implements SessionInputController {
 		for (const input of inputs) {
 			const a = this.actions.get(input);
 			if (!a) continue;
-			a.started = true;
+			a.phase = markStarted(a.phase);
 			a.accepted.resolve("started");
 		}
 	}
 	delivered(input: SessionInput) {
 		const a = this.actions.get(input);
 		if (!a) return;
-		a.written = true;
+		a.phase = { kind: "written" };
 		a.delivered.resolve();
 		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
 			a.completed.resolve();
@@ -267,7 +348,7 @@ export class DaemonInput implements SessionInputController {
 		else this.suspended = reason;
 		this.epoch++;
 		for (const a of this.actions.values())
-			if (reason === "dispose" || (reason === "restart" && a.broker && !a.written))
+			if (reason === "dispose" || (reason === "restart" && a.custody.kind === "broker" && !isWritten(a)))
 				this.notDelivered(a.input, { error: sessionDisposed });
 	}
 	async drain(point: "turn_end" | "settled") {
@@ -284,19 +365,10 @@ export class DaemonInput implements SessionInputController {
 	}
 	/** Snapshot only admitted local work whose transcript append has not completed. */
 	hold(lease: SessionLease) {
-		const pending = Array.from(this.actions.values())
-			.filter((a) => !a.written && !a.broker)
-			.map(({ held }) => {
-				const input = held.input;
-				return {
-					...held,
-					input:
-						input.type === "custom"
-							? { ...input, message: { ...input.message, content: input.message.content ?? [] } }
-							: input,
-					paused: this.paused,
-				};
-			});
+		const pending = Array.from(this.actions.values()).flatMap((a) => {
+			const row = toHeldRow(a, this.paused);
+			return row ? [row] : [];
+		});
 		lease.assertHeld();
 		// The broker holds its own messages, so a paused queue may have no local rows.
 		writeAtomic(
@@ -387,19 +459,24 @@ export class DaemonInput implements SessionInputController {
 					batch.map((a) => a.input),
 					() =>
 						epoch === this.epoch &&
-						batch.every((a) => !a.held.id.startsWith("heartbeat:") || this.actions.has(a.input)),
+						batch.every((a) => !actionId(a).startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
 				if (!chargeMiss) {
 					if (this.suspended === "restart") return;
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
 					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error });
-					else if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
+					else if (this.actions.has(trigger.input)) {
+						if (trigger.phase.kind === "started") {
+							trigger.phase = { kind: "queued", missedNextTurn: trigger.phase.missedNextTurn };
+						}
+						this.queue.unshift(trigger);
+					}
 					return;
 				}
 				for (const a of [trigger, ...this.injected]) {
-					if (this.suspended === "restart" && !a.written) continue;
-					if (a === trigger && a.broker && !a.written) {
+					if (this.suspended === "restart" && !isWritten(a)) continue;
+					if (a === trigger && a.custody.kind === "broker" && !isWritten(a)) {
 						this.notDelivered(a.input, {
 							error: new DaemonError("input_not_delivered", "Run ended before message delivery"),
 						});
@@ -410,28 +487,27 @@ export class DaemonInput implements SessionInputController {
 				}
 			} catch (error) {
 				// Pi writes the trigger before the notes. A throw before that write does not charge a miss.
-				chargeMiss ||= trigger.written;
+				chargeMiss ||= isWritten(trigger);
 				for (const a of [trigger, ...this.injected]) this.notDelivered(a.input, { error });
 			} finally {
 				// Restart snapshots still-owned notes from actions; only a live worker puts them back in the queue.
 				const unwritten: Action[] = [];
 				for (const note of notes) {
 					if (this.actions.get(note.input) !== note) continue;
-					if (note.written) {
+					if (note.phase.kind === "written") {
 						note.completed.resolve();
 						this.actions.delete(note.input);
 						continue;
 					}
 					if (this.suspended) continue;
-					if (chargeMiss && epoch === this.epoch) {
-						if (note.missedNextTurn) {
-							this.notDelivered(note.input, {
-								error: new DaemonError("input_not_delivered", "Next-turn note not delivered after one retry"),
-							});
-							continue;
-						}
-						note.missedNextTurn = true;
+					const outcome = requeueUnwritten(note.phase, chargeMiss && epoch === this.epoch);
+					if (outcome === "exhausted") {
+						this.notDelivered(note.input, {
+							error: new DaemonError("input_not_delivered", "Next-turn note not delivered after one retry"),
+						});
+						continue;
 					}
+					note.phase = outcome;
 					unwritten.push(note);
 				}
 				this.queue.unshift(...unwritten);

@@ -1,0 +1,1 @@
+- Added stateful reference-model property tests, boundary scenario tests, and discriminated-union action states for `DaemonInput`.
