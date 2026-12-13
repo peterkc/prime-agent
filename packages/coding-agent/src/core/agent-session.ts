@@ -12158,10 +12158,14 @@ export class AgentSession {
 				snapshotDir: this._ipythonKernelSnapshotDir,
 				readyGate: previousDispose,
 				onRestore: notifyRestore
-					? (result) =>
-							options.notifyRestore
-								? this._onReloadIpythonStateRestored(result)
-								: this._onIpythonStateRestored(result)
+					? (result) => {
+							// Replace stale notices before this restore queues its diagnostics and main notice.
+							this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
+								(message) => message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+							);
+							if (options.notifyRestore) this._onReloadIpythonStateRestored(result);
+							else this._onIpythonStateRestored(result);
+						}
 					: undefined,
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {

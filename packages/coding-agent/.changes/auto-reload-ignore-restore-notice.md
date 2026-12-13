@@ -1,1 +1,1 @@
-- Fixed idle auto reload after a daemon restart so a pending kernel restore notice no longer delays reload and still reaches the next turn.
+- Fixed idle auto reload after a daemon restart so a pending kernel restore notice no longer delays reload. Only the latest restore notices reach the next turn.
