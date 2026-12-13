@@ -123,7 +123,7 @@ describe("conversation event row hierarchy", () => {
 	const codemodeSource = "text(21 * 2);";
 	const nestedCall = { id: "script/1", name: "nested-echo", args: '{"value":42}', status: "ok", durationMs: 12 };
 
-	it("pi-fs4t hides completed Codemode output by default while keeping the script and status", () => {
+	it("hides completed Codemode output by default while keeping the script and status", () => {
 		const row = createScriptRow("codemode", codemodeSource);
 		row.updateResult({
 			content: [{ type: "text", text: "computed answer" }],
@@ -138,7 +138,7 @@ describe("conversation event row hierarchy", () => {
 		expect(collapsed).not.toContain(nestedCall.name);
 	});
 
-	it("pi-fs4t follows the expand toggle across partial and final Codemode results", () => {
+	it("follows the expand toggle across partial and final Codemode results", () => {
 		const row = createScriptRow("codemode", codemodeSource);
 		row.updateResult(
 			{ content: [], isError: false, details: { calls: [{ ...nestedCall, status: "running" }] } },
@@ -164,7 +164,7 @@ describe("conversation event row hierarchy", () => {
 		expect(collapsed).not.toContain(nestedCall.name);
 	});
 
-	it.each([true, false])("pi-fs4t collapses image-only Codemode output with showImages=%s", (showImages) => {
+	it.each([true, false])("collapses image-only Codemode output with showImages=%s", (showImages) => {
 		const row = createScriptRow("codemode", codemodeSource, showImages);
 		row.updateResult({
 			content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }],
@@ -179,7 +179,7 @@ describe("conversation event row hierarchy", () => {
 		expect(row.render(100).join("\n")).not.toContain("image/png");
 	});
 
-	it("pi-fs4t hides a headerless Codemode failure but preserves the error status", () => {
+	it("hides a headerless Codemode failure but preserves the error status", () => {
 		const row = createScriptRow("codemode", codemodeSource);
 		row.updateResult({ content: [{ type: "text", text: "Invalid script options" }], isError: true });
 
@@ -191,7 +191,7 @@ describe("conversation event row hierarchy", () => {
 		expect(row.render(100).join("\n")).toContain("Invalid script options");
 	});
 
-	it("pi-fs4t leaves the model-facing Codemode result intact when rendering either state", async () => {
+	it("leaves the model-facing Codemode result intact when rendering either state", async () => {
 		const tool = wrapToolDefinition(
 			createCodemodeToolDefinition("/tmp", {
 				callableTools: () => [],
@@ -220,7 +220,7 @@ describe("conversation event row hierarchy", () => {
 		["codemode", 'text("answer");', true],
 		["monty", 'print("answer")', true],
 		["monty", 'print("answer")', false],
-	])("pi-fs4t rebuilds the %s renderer from daemon metadata (code=%s, expanded=%s)", (name, code, expanded) => {
+	])("rebuilds the %s renderer from daemon metadata (code=%s, expanded=%s)", (name, code, expanded) => {
 		const row = createScriptRow(name, code);
 		row.markExecutionStarted();
 		row.setArgsComplete();
