@@ -8775,6 +8775,7 @@ export class DaemonSupervisor {
 
 	private handleSocketLeaseCompromised(error: Error): void {
 		if (this.socketLeaseCompromise) return;
+		const shutdownRunning = this.shuttingDown;
 		this.socketLeaseCompromise = error;
 		this.stopEnvironmentWatch();
 		this.shuttingDown = true;
@@ -8785,7 +8786,7 @@ export class DaemonSupervisor {
 		} catch {
 			console.error(message);
 		}
-		if (!this.startupComplete) return;
+		if (!this.startupComplete || shutdownRunning) return;
 		void this.cleanupSupervisorResources()
 			.catch((cleanupError) => this.reportCleanupFailure("compromised daemon socket lease", cleanupError))
 			.finally(() => process.exit(1));

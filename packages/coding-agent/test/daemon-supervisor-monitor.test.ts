@@ -1278,6 +1278,32 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
+	it("#226 fences lease loss without interrupting an in-progress shutdown", async () => {
+		const cleanupSupervisorResources = vi.fn(async () => {});
+		const fenceSupervisorSocket = vi.fn();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			shuttingDown: true,
+			startupComplete: true,
+			cleanupSupervisorResources,
+			fenceSupervisorSocket,
+			log: vi.fn(),
+		}) as { handleSocketLeaseCompromised(error: Error): void };
+		const lease = new DaemonSocketPathLease("/tmp/daemon.sock", async () => {});
+		lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+
+		try {
+			lease.recordCompromise(new Error("lock refresh failed"));
+			await new Promise<void>((resolve) => setImmediate(resolve));
+
+			expect(fenceSupervisorSocket).toHaveBeenCalledOnce();
+			expect(exit).not.toHaveBeenCalled();
+			expect(cleanupSupervisorResources).not.toHaveBeenCalled();
+		} finally {
+			exit.mockRestore();
+		}
+	});
+
 	it("rejects commands immediately after the supervisor is fenced", async () => {
 		const writes: string[] = [];
 		const client = {
