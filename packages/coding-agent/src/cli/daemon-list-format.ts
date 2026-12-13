@@ -6,7 +6,8 @@ import { formatSessionDisplayId } from "../modes/daemon/daemon-session-id.js";
 import type { SessionSummary } from "../modes/daemon/daemon-session-list.js";
 
 export function formatListDaemonHeader(name: string, socketPath: string): string {
-	return `Daemon: ${escapePathControls(name)} (${escapePathControls(socketPath)})`;
+	const label = name ? `${escapePathControls(name)} ` : "";
+	return `Daemon: ${label}(${escapePathControls(socketPath)})`;
 }
 
 function escapePathControls(value: string): string {
@@ -18,6 +19,7 @@ function escapePathControls(value: string): string {
 
 function formatSessionFile(value: string | undefined, home: string): string {
 	if (typeof value !== "string") return "";
+	if (!home || home === sep) return escapePathControls(value);
 	const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
 	return escapePathControls(value.startsWith(prefix) ? `~${sep}${value.slice(prefix.length)}` : value);
 }

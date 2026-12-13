@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import * as timers from "node:timers/promises";
 import stripAnsi from "strip-ansi";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -210,6 +210,7 @@ vi.mock("../src/cli/session-hosts.js", async (original) => ({
 
 import { getCommandSpec } from "../src/cli/command-registry.js";
 import { handleDaemonCommand } from "../src/cli/daemon-command.js";
+import { formatListDaemonHeader } from "../src/cli/daemon-list-format.js";
 import { findSessionHosts } from "../src/cli/session-hosts.js";
 
 describe("daemon command", () => {
@@ -1004,6 +1005,24 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		]);
 	});
 
+	it.each([
+		["empty", ""],
+		["separator-only", sep],
+	])("#243 keeps the absolute session file when home is %s", async (_kind, home) => {
+		const sessionFile = join(sep, "logs", "alpha.jsonl");
+		daemonClientMock.behavior.sessions = [{ ...makeSessionSummary("active-1", "session-1", "alpha"), sessionFile }];
+
+		const homedir = vi.mocked(os.homedir).mockReturnValue(home);
+		try {
+			await handleDaemonCommand(["daemon", "list", "--socket", "/tmp/explicit.sock"]);
+		} finally {
+			homedir.mockReset();
+		}
+
+		const lines = String(vi.mocked(console.log).mock.calls[0]?.[0]).split("\n");
+		expect(lines[2]).toContain(`  ${sessionFile}`);
+	});
+
 	it("renders a lookalike home path and control characters as one log cell", async () => {
 		const path = join(`${os.homedir()}-backup`, "log\n\u001b[2J.jsonl");
 		daemonClientMock.behavior.sessions = [
@@ -1052,6 +1071,21 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		await handleDaemonCommand(["daemon", "list", "--socket", socketPath]);
 		expect(console.log).toHaveBeenCalledExactlyOnceWith(
 			`Daemon: default (${normalizeSocketPath(socketPath)})\nNo active agents.`,
+		);
+	});
+
+	it("#243 lists a suffix-only daemon socket without a blank name", async () => {
+		const socketPath = join(tmpdir(), "-123.sock");
+		await handleDaemonCommand(["daemon", "list", "--socket", socketPath]);
+
+		expect(console.log).toHaveBeenCalledExactlyOnceWith(
+			`Daemon: (${normalizeSocketPath(socketPath)})\nNo active agents.`,
+		);
+	});
+
+	it("#243 escapes a socket path with newline and CSI into one header line", () => {
+		expect(formatListDaemonHeader("catalog", "/tmp/list\n\u001b[2J.sock")).toBe(
+			"Daemon: catalog (/tmp/list\\x0a\\x1b[2J.sock)",
 		);
 	});
 
