@@ -1241,7 +1241,6 @@ interface DaemonInputModel {
 interface DaemonInputSystem {
 	controller: DaemonInput;
 	port: ControlledPortHandle;
-	lease?: SessionLease;
 	deliveredTags: Set<string>;
 	replayedTags: string[];
 	brokerOutcomes: Map<string, BrokerOutcome>;
@@ -1365,8 +1364,12 @@ function modelTrackedItems(m: DaemonInputModel): ModelItem[] {
 	return items;
 }
 
+function isRetainedItem(it: ModelItem): boolean {
+	return it.kind !== "heartbeat" || it.heartbeatKey !== undefined;
+}
+
 function isDeliverableItem(it: ModelItem): boolean {
-	return !it.written && (it.kind !== "heartbeat" || it.heartbeatKey !== undefined);
+	return !it.written && isRetainedItem(it);
 }
 
 function tryStartRunInModel(m: DaemonInputModel): void {
@@ -1392,8 +1395,7 @@ function checkDaemonInputInvariants(m: DaemonInputModel, r: DaemonInputSystem): 
 		expect(activeRun.inputs.map(modelInputTag)).toEqual(expectedBatch);
 		expect(activeRun.injected.map(modelInputTag)).toEqual(m.active.injected.map((it) => it.tag));
 		const expectedContinue =
-			m.active.epoch === m.epoch &&
-			[m.active.trigger, ...m.active.notes].every((it) => it.kind !== "heartbeat" || it.heartbeatKey !== undefined);
+			m.active.epoch === m.epoch && [m.active.trigger, ...m.active.notes].every(isRetainedItem);
 		expect(activeRun.shouldContinue()).toBe(expectedContinue);
 	}
 
@@ -1463,8 +1465,8 @@ class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 	constructor(behavior: "steer" | "followUp") {
 		this.behavior = behavior;
 	}
-	check(m: Readonly<DaemonInputModel>): boolean {
-		return modelTrackedItems(m).filter((it) => it.kind === "broker" && !it.written).length < 20;
+	check(): boolean {
+		return true;
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
 		const wasActive = m.active !== null;
@@ -1699,7 +1701,7 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 			for (const inj of active.injected) rejectBroker(inj);
 			if (active.epoch !== m.epoch) {
 				rejectBroker(active.trigger);
-			} else if (active.trigger.kind !== "heartbeat" || active.trigger.heartbeatKey !== undefined) {
+			} else if (isRetainedItem(active.trigger)) {
 				m.queue.unshift(active.trigger);
 			}
 		} else {
@@ -1745,11 +1747,15 @@ class UserStopCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem
 }
 
 class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly lease: SessionLease;
+	constructor(lease: SessionLease) {
+		this.lease = lease;
+	}
 	check(): boolean {
 		return true;
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
-		const lease = r.lease!;
+		const { lease } = this;
 		const oldController = r.controller;
 		const oldRun = r.port.getActiveRun();
 
@@ -1758,7 +1764,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		m.epoch++;
 
 		const allTracked = modelTrackedItems(m)
-			.filter((it) => it.kind !== "heartbeat" || it.heartbeatKey !== undefined)
+			.filter(isRetainedItem)
 			.sort((a, b) => a.seq - b.seq);
 
 		const newlyRejectedBroker: string[] = [];
@@ -1840,7 +1846,7 @@ describe("DaemonInput stateful reference-model verification", () => {
 		fc.constant(new UserStopCmd()),
 	];
 
-	function initModelSystem(lease?: SessionLease): DaemonInputSystem {
+	function initModelSystem(): DaemonInputSystem {
 		const deliveredTags = new Set<string>();
 		const replayedTags: string[] = [];
 		const port = createControlledPort(deliveredTags, replayedTags);
@@ -1848,7 +1854,6 @@ describe("DaemonInput stateful reference-model verification", () => {
 		return {
 			controller,
 			port,
-			lease,
 			deliveredTags,
 			replayedTags,
 			brokerOutcomes: new Map(),
@@ -1865,26 +1870,27 @@ describe("DaemonInput stateful reference-model verification", () => {
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),
+			// 400 runs reaches steer-heartbeat injection + keyed retraction under the fixed seed.
 			{ numRuns: 400, seed: 20261213 },
 		);
 	});
 
 	it("preserves pause, broker-custody, and no-replay invariants across mid-run hold/recover restarts", async () => {
-		const commands = fc.commands(
-			[...memoryCommands, fc.constant(new RestartWorkerCmd()), fc.constant(new RestartWorkerCmd())],
-			{ maxCommands: 20, size: "max" },
-		);
 		const sessionPath = join(dir, "fc-restart.jsonl");
 		writeFileSync(sessionPath, "");
 		const lease = acquireSessionLease(sessionPath);
 		cleanups.push(() => lease.release());
 		const held = heldPath(lease);
+		const commands = fc.commands(
+			[...memoryCommands, fc.constant(new RestartWorkerCmd(lease)), fc.constant(new RestartWorkerCmd(lease))],
+			{ maxCommands: 20, size: "max" },
+		);
 
 		await fc.assert(
 			fc.asyncProperty(commands, async (cmds) => {
 				rmSync(held, { force: true });
 				rmSync(`${held}.rejected`, { force: true });
-				const sys = initModelSystem(lease);
+				const sys = initModelSystem();
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),
