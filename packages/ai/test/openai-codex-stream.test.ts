@@ -1688,7 +1688,7 @@ describe("openai-responses shared conversions", () => {
 			label: "keeps streamed arguments when arguments.done is whitespace",
 			tail: argumentsTail,
 			done: " \t\n",
-			final: "",
+			final: " \t\n",
 			args: streamedArguments,
 		},
 		{

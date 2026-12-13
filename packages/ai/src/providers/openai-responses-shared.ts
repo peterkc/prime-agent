@@ -471,7 +471,11 @@ export async function processResponsesStream<TApi extends Api>(
 				currentBlock = null;
 			} else if (item.type === "function_call") {
 				const args = parseToolCallArguments(
-					item.arguments || (currentBlock?.type === "toolCall" ? currentBlock.partialJson : undefined),
+					item.arguments?.trim()
+						? item.arguments
+						: currentBlock?.type === "toolCall"
+							? currentBlock.partialJson
+							: undefined,
 				);
 
 				let toolCall: ToolCall;
