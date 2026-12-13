@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../src/core/kernel/index.js";
+import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import type { ReloadInputSnapshot } from "../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
@@ -224,6 +225,63 @@ describe("daemon automatic reload", () => {
 		scan.release();
 		await check;
 	});
+	it("pi-h1dp reloads before the first prompt and delivers the queued restore notice on that turn", async () => {
+		const f = await fixture(),
+			h = f.hs[0]!;
+		const api = getApiProvider(h.faux.api)!;
+		const content = "fixture restore notice";
+		await h.session.sendCustomMessage(
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content, display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		const pending = h.session.getPendingNextTurnMessageSnapshots();
+		await f.flush(2);
+		expect(f.captured).toEqual(["0"]);
+		expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual(pending);
+
+		registerApiProvider(api);
+		const delivered: string[] = [];
+		h.setResponses([
+			(context) => {
+				delivered.push(...context.messages.map(getMessageText).filter((text) => text === content));
+				return fauxAssistantMessage("first reply");
+			},
+		]);
+		await h.session.prompt("first prompt");
+		expect(delivered).toEqual([content]);
+		expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+	});
+	it.each(["alone", "after a restore notice"] as const)(
+		"pi-h1dp blocks a note imitating restore text %s",
+		async (position) => {
+			const f = await fixture(),
+				session = f.hs[0]!.session;
+			const content =
+				"[python-state-restored]\n\nYour Python kernel state was revived from your previous session. 1 names were restored.";
+			if (position === "after a restore notice") {
+				await session.sendCustomMessage(
+					{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content, display: true },
+					{ deliverAs: "nextTurn" },
+				);
+			}
+			await session.sendCustomMessage({ customType: "fixture", content, display: true }, { deliverAs: "nextTurn" });
+			await f.flush(2);
+			expect(f.captured).toEqual([]);
+		},
+	);
+	it("pi-h1dp keeps the restore notice queued when the files have not changed", async () => {
+		const f = await fixture(),
+			session = f.hs[0]!.session;
+		f.change("loaded");
+		await session.sendCustomMessage(
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: "fixture restore notice", display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		const pending = session.getPendingNextTurnMessageSnapshots();
+		await f.flush(2);
+		expect(f.captured).toEqual([]);
+		expect(session.getPendingNextTurnMessageSnapshots()).toEqual(pending);
+	});
 	it.each([
 		"isStreaming",
 		"isCompacting",
@@ -257,7 +315,7 @@ describe("daemon automatic reload", () => {
 		await f.flush();
 		expect(notices(f.hs[0]!)).toHaveLength(1);
 	});
-	it.each(["busy", "replaced", "closed", "stop"] as const)(
+	it.each(["busy", "next-turn note (pi-h1dp)", "replaced", "closed", "stop"] as const)(
 		"TM-07 skips %s after acquiring the pause and releases input",
 		async (change) => {
 			const f = await fixture(),
@@ -269,6 +327,12 @@ describe("daemon automatic reload", () => {
 			await f.checks();
 			await block.entered;
 			const busy = vi.spyOn(h.session, "isStreaming", "get").mockReturnValue(change === "busy");
+			if (change === "next-turn note (pi-h1dp)") {
+				await h.session.sendCustomMessage(
+					{ customType: "fixture", content: "queued while waiting", display: true },
+					{ deliverAs: "nextTurn" },
+				);
+			}
 			if (change === "replaced") f.sessions.get("0")!.runtime = { session: {} } as ActiveSessionState["runtime"];
 			if (change === "closed") f.sessions.delete("0");
 			if (change === "stop") await f.scheduler.stop();

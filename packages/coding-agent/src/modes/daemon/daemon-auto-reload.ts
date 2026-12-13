@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { AgentSession } from "../../core/agent-session.js";
+import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../../core/messages.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
 import {
 	collectReloadInputs,
@@ -174,7 +175,9 @@ export class DaemonAutoReloadScheduler {
 			this.options.isAvailable(state) &&
 			!hasLiveSessionWork(state) &&
 			job.session.queuedActionCount === 0 &&
-			job.session.getPendingNextTurnMessageSnapshots().length === 0 &&
+			job.session
+				.getPendingNextTurnMessageSnapshots()
+				.every((message) => message.customType === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) &&
 			!job.session.hasAcceptedPromptInFlight &&
 			!job.session.isRetrying
 		);
