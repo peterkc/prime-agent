@@ -41,6 +41,7 @@ import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import ipython from "../../src/ipython.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+import { createController, createControllerFixture } from "./controller-fixture.ts";
 
 const kernelVenvVariable = `${ENV_PREFIX}_KERNEL_VENV`;
 let dir: string;
@@ -840,22 +841,9 @@ it("reports a missing transcript with the original reopen error", async () => {
 });
 
 function controllerFixture(port: Partial<SessionInputPort> = {}) {
-	const lease = acquireSessionLease(join(dir, "input.jsonl"));
-	cleanups.push(() => lease.release());
-	const controller = new DaemonInput();
-	controller.bind({
-		busy: () => false,
-		transcript: () => [],
-		run: async () => true,
-		inject: async () => {},
-		append: () => {},
-		...port,
-	});
-	const messages = () =>
-		JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
-			(item: { input: { text: string } }) => item.input.text,
-		);
-	return { lease, controller, messages };
+	const f = createControllerFixture(join(dir, "input.jsonl"), port);
+	cleanups.push(() => f.lease.release());
+	return f;
 }
 
 it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
@@ -1089,12 +1077,7 @@ it("holds a selected note once when the suspended run throws, then restores it o
 
 	// Restart replaces the controller and uses the same durable held-input file.
 	const written: SessionInput[] = [];
-	const recovered = new DaemonInput();
-	recovered.bind({
-		busy: () => false,
-		transcript: () => [],
-		inject: async () => {},
-		append: () => {},
+	const recovered = createController({
 		async run(inputs) {
 			for (const input of inputs) {
 				if (input.type === "custom") written.push(input);
