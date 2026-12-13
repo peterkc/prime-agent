@@ -618,6 +618,117 @@ describe("authenticated standalone broker", () => {
 		});
 	});
 
+	it.for(["before worker handoff", "while admitted", "before broker ack"] as const)(
+		"redelivers after recipient supervisor SIGKILL %s (AC-36)",
+		async (boundary, { signal }) => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			const model = await configureLocalModel("hold active turn");
+			cleanups.push(model.release);
+			const worker = join(root, "supervisor-stop-worker.mjs");
+			writeFileSync(worker, workerScript("stop"));
+			const plainWorker = new URL("../../dist/daemon/worker.js", import.meta.url);
+			const supervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
+			const reached = Promise.withResolvers<void>();
+			const acked = Promise.withResolvers<number>();
+			const acks: string[] = [];
+			const observe = (frame: SupervisorFixtureFrame & { reached?: true; deliveryCount?: number }) => {
+				if (frame.reached) reached.resolve();
+				if (frame.acked) {
+					acks.push(frame.acked);
+					if (frame.deliveryCount !== undefined) acked.resolve(frame.deliveryCount);
+				}
+			};
+			function writeSupervisor(stop: typeof boundary | "replacement") {
+				const script = join(root, `supervisor-${stop}.mjs`);
+				writeFileSync(
+					script,
+					`import { fork } from "node:child_process";
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { supervise } from ${JSON.stringify(supervisor.href)};
+const stop = ${JSON.stringify(stop)};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack: () => {
+      if (stop === "before broker ack") {
+        process.send({ reached: true });
+        return;
+      }
+      delivery.ack();
+      if (stop !== "replacement") process.send({ acked: message.id });
+      else void Reflect.get(this, "conn").nc.flush().then(() => {
+        process.send({ acked: message.id, deliveryCount: delivery.redelivery?.deliveryCount ?? 0 });
+      });
+    },
+  }, meta));
+};
+await supervise(() => {
+  const child = fork(stop === "while admitted" ? ${JSON.stringify(worker)} : new URL(${JSON.stringify(plainWorker.href)}), [],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  if (stop === "before worker handoff") {
+    const send = child.send;
+    child.send = function (frame, ...args) {
+      if (frame.command?.type !== "mesh_deliver") return send.call(this, frame, ...args);
+      process.send({ reached: true });
+      return true;
+    };
+  }
+  if (stop === "while admitted") child.on("message", frame => {
+    if (frame.testBoundary) process.send({ reached: true });
+  });
+  return child;
+});
+process.disconnect();`,
+				);
+				return script;
+			}
+			const original = await forkSupervisor(writeSupervisor(boundary), observe, { signal });
+			const { activeSessionId, sessionPath } = (await request({ type: "create", cwd: root, name: "target" })) as {
+				activeSessionId: string;
+				sessionPath: string;
+			};
+			await setBrokerAckWait(server, auth, activeSessionId);
+			const { identity, lifecycleUid } = JSON.parse(
+				readFileSync(join(meshRoot, "enrollments", `${activeSessionId}.json`), "utf8"),
+			);
+			const source = createMesh("supervisor-stop-sender");
+			const owner = {};
+			await source.register(session("sender"), owner, receiveNothing);
+			const admitted = boundary === "while admitted";
+			if (admitted) {
+				await request({ type: "prompt", activeSessionId, message: "hold active turn" });
+				await model.held;
+			}
+			const { cotalId } = await source.send("sender", owner, "target", "replay after supervisor stop", {
+				canWait: admitted,
+			});
+			await reached.promise;
+			signal.throwIfAborted();
+			const persisted = boundary === "before broker ack" ? 1 : 0;
+			expect(entriesFor(sessionPath, cotalId)).toHaveLength(persisted);
+			expect(acks).toEqual([]);
+			expect(await brokerInbox(server, auth, identity.id, lifecycleUid)).toMatchObject({ num_ack_pending: 1 });
+			original.crash();
+			expect(await original.exited).toEqual([null, "SIGKILL"]);
+			await original.closed;
+			if (!persisted) {
+				expect(entriesFor(sessionPath, cotalId)).toHaveLength(0);
+				expect(JSON.parse(readFileSync(`${sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
+			}
+			await forkSupervisor(writeSupervisor("replacement"), observe, { signal });
+			expect(await acked.promise).toBeGreaterThan(1);
+			expect(entriesFor(sessionPath, cotalId)).toHaveLength(1);
+			expect(acks).toEqual([cotalId]);
+			expect(await brokerInbox(server, auth, identity.id, lifecycleUid)).toMatchObject({
+				num_pending: 0,
+				num_ack_pending: 0,
+			});
+		},
+	);
+
 	it("keeps new workers native until the supervisor itself restarts", async () => {
 		const config = readFileSync(join(meshRoot, "mesh.json"), "utf8");
 		rmSync(join(meshRoot, "mesh.json"));
