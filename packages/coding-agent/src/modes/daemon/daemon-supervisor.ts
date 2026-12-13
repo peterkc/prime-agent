@@ -806,6 +806,7 @@ export class DaemonSupervisor {
 	private socketLeaseCompromise?: Error;
 	private ownership?: Awaited<ReturnType<typeof acquireDaemonSupervisorOwnership>>;
 	private cleanupPromise?: Promise<void>;
+	private failedShutdownExit?: Promise<never>;
 	private shuttingDown = false;
 	private startupComplete = false;
 	private updateRestartPhase?: "draining" | "fencing" | "prepared";
@@ -8787,9 +8788,15 @@ export class DaemonSupervisor {
 			console.error(message);
 		}
 		if (!this.startupComplete || shutdownRunning) return;
-		void this.cleanupSupervisorResources()
-			.catch((cleanupError) => this.reportCleanupFailure("compromised daemon socket lease", cleanupError))
-			.finally(() => process.exit(1));
+		this.failedShutdownExit = this.cleanupAndExit("compromised daemon socket lease");
+	}
+
+	private async cleanupAndExit(label: string): Promise<never> {
+		try {
+			await this.runCleanupStep(label, () => this.cleanupSupervisorResources());
+		} finally {
+			process.exit(1);
+		}
 	}
 
 	private cleanupSocket(): void {
@@ -8914,10 +8921,27 @@ export class DaemonSupervisor {
 		forceWorkers = false,
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
+		if (this.failedShutdownExit) return this.failedShutdownExit;
 		if (this.shuttingDown) {
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		try {
+			await this.finishShutdown(stopWorkers, relaunch, forceWorkers, closingReason);
+		} catch (error) {
+			this.reportCleanupFailure("daemon shutdown", error);
+			this.failedShutdownExit = this.cleanupAndExit("daemon shutdown resources");
+			return this.failedShutdownExit;
+		}
+		process.exit(exitCode);
+	}
+
+	private async finishShutdown(
+		stopWorkers: boolean,
+		relaunch: boolean,
+		forceWorkers: boolean,
+		closingReason?: DaemonClosingReason,
+	): Promise<void> {
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
@@ -9001,6 +9025,5 @@ export class DaemonSupervisor {
 			});
 			replacement.unref();
 		}
-		process.exit(exitCode);
 	}
 }
