@@ -134,6 +134,13 @@ const receiveNothing = () => {
 	throw new Error("Unexpected mesh delivery");
 };
 
+async function flushDeliveryAck(endpoint: CotalEndpoint) {
+	// Flush on the connection that sent the ack. Cotal 0.202.8 keeps it in private state
+	// (core/dist/endpoint.js:63 and core/dist/endpoint-connection.js:245).
+	const state: { nc: Awaited<ReturnType<typeof connect>> } = Reflect.get(endpoint, "conn");
+	await state.nc.flush();
+}
+
 async function reserveLoopback() {
 	const server = createServer();
 	try {
@@ -336,6 +343,93 @@ describe("authenticated standalone broker", () => {
 		expect(duplicateAck).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ outcome: "confirmation after rebinding", failure: "the endpoint has no open connection" },
+		{ outcome: "recipient abort", failure: "the current connection has not finished binding the consumer" },
+		{ outcome: "confirmation without redelivery support", failure: undefined },
+	])("#215 keeps durable delivery settlement tied to $outcome", async ({ outcome, failure }) => {
+		const mesh = createMesh("renewal");
+		const owner = {};
+		const offered = Promise.withResolvers<void>();
+		const durable = Promise.withResolvers<void>();
+		const handoff = vi.fn(() => {
+			offered.resolve();
+			return durable.promise;
+		});
+		const ack = vi.fn();
+		const nak = vi.fn();
+		const working = vi.fn();
+		const duplicate = { ack: vi.fn(), nak: vi.fn(), working: vi.fn() };
+		const on = CotalEndpoint.prototype.on;
+		vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
+			if (name !== "message") return on.call(this, name, listener);
+			return on.call(this, name, (msg, delivery, meta) => {
+				working.mockImplementation(() => delivery.redelivery?.working());
+				if (failure) {
+					working.mockImplementationOnce(() => {
+						throw new Error(`${failure}\n${"x".repeat(600)}`);
+					});
+				}
+				ack.mockImplementation(() => delivery.ack());
+				const redelivery = failure ? { deliveryCount: 1, ackWaitMs: 40, working } : undefined;
+				listener(msg, { ...delivery, ack, nak, redelivery }, meta);
+				listener(
+					msg,
+					{
+						...delivery,
+						ack: duplicate.ack,
+						nak: duplicate.nak,
+						redelivery: { deliveryCount: 2, ackWaitMs: 40, working: duplicate.working },
+					},
+					meta,
+				);
+			});
+		});
+		await mesh.register(session("source"), owner, receiveNothing);
+		await mesh.register(session("target"), owner, handoff);
+		const report = vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const text = "fixture payload must not appear in renewal diagnostics";
+			await mesh.send("source", owner, "target", text, {});
+			await offered.promise;
+			await vi.advanceTimersByTimeAsync(20);
+			expect(handoff).toHaveBeenCalledTimes(1);
+			expect(working).toHaveBeenCalledTimes(failure ? 1 : 0);
+			expect(report).toHaveBeenCalledTimes(failure ? 1 : 0);
+			if (failure) {
+				const [line] = report.mock.calls[0]!;
+				expect(line).toContain(failure);
+				expect(line).not.toContain(text);
+				expect(line).not.toContain("\n");
+				expect(line.length).toBeLessThan(600);
+			}
+			if (outcome === "confirmation after rebinding") {
+				await vi.advanceTimersByTimeAsync(20);
+				expect(working).toHaveBeenCalledTimes(2);
+			}
+			expect(ack).not.toHaveBeenCalled();
+			if (outcome === "recipient abort") {
+				await mesh.remove("target", owner);
+				await vi.advanceTimersByTimeAsync(20);
+				expect(ack).not.toHaveBeenCalled();
+				expect(working).toHaveBeenCalledTimes(1);
+			}
+			durable.resolve();
+			await vi.advanceTimersByTimeAsync(40);
+			expect(working).toHaveBeenCalledTimes(outcome === "confirmation after rebinding" ? 2 : failure ? 1 : 0);
+			expect(ack).toHaveBeenCalledTimes(outcome === "recipient abort" ? 0 : 1);
+			expect(nak).not.toHaveBeenCalled();
+			expect(duplicate.ack).not.toHaveBeenCalled();
+			expect(duplicate.nak).not.toHaveBeenCalled();
+			expect(duplicate.working).not.toHaveBeenCalled();
+			expect(report).toHaveBeenCalledTimes(failure ? 1 : 0);
+		} finally {
+			durable.resolve();
+			vi.useRealTimers();
+		}
+	});
+
 	describe("recipient process recovery", () => {
 		let worker: ChildProcess;
 		let rootSession: { activeSessionId: string; sessionPath: string };
@@ -387,10 +481,10 @@ describe("authenticated standalone broker", () => {
 								delivery.ack();
 								acks.push(msg.id);
 								// Round-trip on the same connection as the ack before reading the durable cursor.
-								const connection: Awaited<ReturnType<typeof connect>> = Reflect.get(this, "nc");
-								void connection
-									.flush()
-									.then(() => acked.resolve(delivery.redelivery?.deliveryCount ?? 0), acked.reject);
+								void flushDeliveryAck(this).then(
+									() => acked.resolve(delivery.redelivery?.deliveryCount ?? 0),
+									acked.reject,
+								);
 							},
 						},
 						meta,
@@ -654,6 +748,9 @@ process.disconnect();`,
 	});
 
 	describe("Cotal wake after the startup writer lease wait expires", () => {
+		const earlyCleanup = "releases the original writer before replacement startup (#219)";
+		let original: Awaited<ReturnType<typeof forkWakeSupervisor>>;
+		let abandonOriginal: () => void;
 		let target: { activeSessionId: string; sessionPath: string; workerPid: number };
 		let received: ReturnType<typeof Promise.withResolvers<string>>;
 		let mesh: CotalMesh;
@@ -661,7 +758,6 @@ process.disconnect();`,
 		let stored: Awaited<ReturnType<CotalMesh["send"]>>;
 		let closed: typeof target;
 		let closedStored: typeof stored;
-		let parked: ReturnType<typeof Promise.withResolvers<void>>;
 		let registered: ReturnType<typeof Promise.withResolvers<void>>;
 		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
@@ -676,29 +772,47 @@ process.disconnect();`,
 		};
 		const sendFromTarget = () =>
 			request({ type: "prompt", activeSessionId: target.activeSessionId, message: "send while refused" });
-		beforeEach(async ({ task }) => {
+		beforeEach(async ({ task, signal }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			await configureLocalModel(
 				undefined,
 				'await agent_message.send("from the recovered root", receiver_name="sender")',
 			);
+			signal.throwIfAborted();
 			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
-			const original = await forkSupervisor(plainSupervisor);
-			target = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			const abandoned = task.name === earlyCleanup ? new AbortController() : undefined;
+			const releaseOn = abandoned ? AbortSignal.any([signal, abandoned.signal]) : signal;
+			const sendsWhileHeld = task.name.includes("sends from a woken root");
+			const started = await forkWakeSupervisor(plainSupervisor, releaseOn);
+			signal.throwIfAborted();
+			const opened = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			signal.throwIfAborted();
+			target = opened;
+			if (abandoned) {
+				original = started;
+				abandonOriginal = () => abandoned.abort();
+				bodyAt = performance.now();
+				return;
+			}
 			enrollment = join(meshRoot, "enrollments", `${target.activeSessionId}.json`);
-			if (task.name.includes("sends from a woken root")) {
-				closed = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
+			if (sendsWhileHeld) {
+				const control = (await request({ type: "create", cwd: root, name: "closed" })) as typeof target;
+				signal.throwIfAborted();
+				closed = control;
 				await request({ type: "kill", activeSessionId: closed.activeSessionId });
+				signal.throwIfAborted();
 			}
 			await setBrokerAckWait(server, auth, target.activeSessionId);
+			signal.throwIfAborted();
 			mesh = createMesh("waiting-sender");
 			owner = {};
 			await mesh.register(session("sender"), owner, async () => {});
+			signal.throwIfAborted();
 			received = Promise.withResolvers<string>();
 			failedRecover = Promise.withResolvers<Reply>();
 			outbound = Promise.withResolvers<Reply>();
-			parked = Promise.withResolvers<void>();
+			const parked = Promise.withResolvers<NonNullable<SupervisorFixtureFrame["parked"]>>();
 			registered = Promise.withResolvers<void>();
 			const startupOpen = Promise.withResolvers<Reply>();
 			const failRecoverOnce = join(root, "fail-recover-once");
@@ -709,6 +823,7 @@ process.disconnect();`,
 				`import { existsSync, unlinkSync } from "node:fs";
 import { DaemonInput } from ${JSON.stringify(new URL("../../dist/daemon/input.js", import.meta.url).href)};
 import { serveWorker } from ${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)};
+if (!process.connected) process.exit(0);
 const recover = DaemonInput.prototype.recover;
 DaemonInput.prototype.recover = function (...args) {
   const flag = ${JSON.stringify(failRecoverOnce)};
@@ -724,6 +839,8 @@ process.exit(0);`,
 			const replacement = join(root, "replacement.mjs");
 			const killDuringRegister = task.name.includes("worker exits during parked registration");
 			const killDuringStop = task.name.includes("worker exits during parked teardown");
+			const refuseParked = task.name.includes("failed parked enrollment") || killDuringRegister;
+			const enrollmentFailure = "injected parked enrollment failure";
 			removed = Promise.withResolvers<void>();
 			workerClosed = Promise.withResolvers<void>();
 			writeFileSync(
@@ -733,26 +850,32 @@ import { once } from "node:events";
 import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
 import { CotalMesh } from ${JSON.stringify(new URL("../../dist/daemon/cotal.js", import.meta.url).href)};
 import { supervise } from ${JSON.stringify(plainSupervisor.href)};
-let latestWorker;
+const targetId = ${JSON.stringify(target.activeSessionId)};
+const enrollmentFailure = ${JSON.stringify(enrollmentFailure)};
+const hasEndpoint = CotalMesh.prototype.hasEndpoint;
+let parkedTarget;
+let targetWorker;
 let killDuringRegister = ${killDuringRegister};
 let killDuringStop = ${killDuringStop};
-let refuse = ${task.name.includes("failed parked enrollment") || killDuringRegister};
+let refuse = ${refuseParked};
 if (killDuringRegister) {
-  const hasEndpoint = CotalMesh.prototype.hasEndpoint;
   const remove = CotalMesh.prototype.remove;
-  CotalMesh.prototype.hasEndpoint = async function (...args) {
-    const reusable = await hasEndpoint.apply(this, args);
-    if (killDuringRegister && !reusable) {
+  CotalMesh.prototype.hasEndpoint = async function (id, owner) {
+    const worker = targetWorker;
+    const reusable = await hasEndpoint.call(this, id, owner);
+    if (killDuringRegister && !reusable && worker?.connected && worker === targetWorker &&
+        id === parkedTarget?.id && owner === parkedTarget?.owner &&
+        parkedTarget.outcome?.kind === "refused" && parkedTarget.outcome.reason === enrollmentFailure) {
       killDuringRegister = false;
-      const exited = once(latestWorker, "exit");
-      latestWorker.kill("SIGKILL");
+      const exited = once(worker, "exit");
+      worker.kill("SIGKILL");
       await exited;
     }
     return reusable;
   };
-  CotalMesh.prototype.remove = async function (...args) {
-    await remove.apply(this, args);
-    if (args[0] === ${JSON.stringify(target.activeSessionId)} && typeof args[1].send !== "function")
+  CotalMesh.prototype.remove = async function (id, owner) {
+    await remove.call(this, id, owner);
+    if (id === parkedTarget?.id && owner === parkedTarget?.owner)
       setImmediate(() => process.send({ removed: true }));
   };
 }
@@ -760,12 +883,13 @@ if (killDuringStop) {
   const stop = CotalEndpoint.prototype.stop;
   const close = CotalMesh.prototype.close;
   let stoppingWorker = false;
+  const released = once(process, "message");
   CotalEndpoint.prototype.stop = async function (...args) {
-    if (killDuringStop && this.card.name === "target") {
+    if (killDuringStop && parkedTarget?.outcome?.kind === "usable" &&
+        targetWorker?.connected && this.card.name === "target") {
       killDuringStop = false;
       stoppingWorker = true;
-      const released = once(process, "message");
-      latestWorker.kill("SIGKILL");
+      targetWorker.kill("SIGKILL");
       await released;
     }
     return stop.apply(this, args);
@@ -781,16 +905,34 @@ if (killDuringStop) {
 }
 const start = CotalEndpoint.prototype.start;
 CotalEndpoint.prototype.start = function (...args) {
-  if (refuse && this.card.name === "target") {
+  if (refuse && parkedTarget && !parkedTarget.outcome && this.card.name === "target") {
     refuse = false;
-    throw new Error("injected parked enrollment failure");
+    throw new Error(enrollmentFailure);
   }
   return start.apply(this, args);
 };
 const register = CotalMesh.prototype.register;
 CotalMesh.prototype.register = async function (session, owner, handoff) {
-  await register.call(this, session, owner, handoff);
-  process.send({ owner: typeof owner.send === "function" ? "worker" : "root" });
+  if (session.endpoint.activeSessionId !== targetId) return register.call(this, session, owner, handoff);
+  if (typeof owner.send === "function") {
+    await register.call(this, session, owner, handoff);
+    process.send({ owner: "worker" });
+    return;
+  }
+  if (parkedTarget) return register.call(this, session, owner, handoff);
+  const id = session.endpoint.sessionId;
+  parkedTarget = { id, owner };
+  try {
+    await register.call(this, session, owner, handoff);
+    // register can resolve without a usable endpoint. Only the target is enrolled at this point.
+    parkedTarget.outcome = await hasEndpoint.call(this, id, owner)
+      ? { kind: "usable" }
+      : { kind: "refused", reason: this.reason ?? "endpoint unavailable (no enrollment reason)" };
+  } catch (error) {
+    process.send({ parked: { kind: "error", reason: String(error) } });
+    throw error;
+  }
+  process.send({ parked: parkedTarget.outcome });
 };
 const on = CotalEndpoint.prototype.on;
 CotalEndpoint.prototype.on = function (event, receive) {
@@ -806,12 +948,14 @@ CotalEndpoint.prototype.on = function (event, receive) {
 await supervise(() => {
   const worker = fork(${JSON.stringify(workerScript)}, [],
     { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
-  latestWorker = worker;
   const send = worker.send.bind(worker);
   let openId;
   let sendId;
   worker.send = (frame, ...args) => {
-    if (frame.command?.type === "open") openId = frame.id;
+    if (frame.command?.type === "open" && frame.command.descriptor.activeSessionId === targetId) {
+      targetWorker = worker;
+      openId = frame.id;
+    }
     if (frame.type === "family_result" && frame.reply.id === sendId) process.send({ sendReply: frame.reply });
     return send(frame, ...args);
   };
@@ -826,15 +970,16 @@ await supervise(() => {
 });
 process.disconnect();`,
 			);
-			process.kill(target.workerPid, "SIGSTOP");
 			try {
-				original.child.kill("SIGKILL");
-				expect(await original.exited).toEqual([null, "SIGKILL"]);
-				const supervisor = await forkSupervisor(replacement, (frame) => {
+				started.crash();
+				expect(await started.exited).toEqual([null, "SIGKILL"]);
+				signal.throwIfAborted();
+				const observe = (frame: SupervisorFixtureFrame) => {
+					if (signal.aborted) return;
 					if (frame.removed) removed.resolve();
 					if (frame.workerClosed) workerClosed.resolve();
 					if (frame.acked) received.resolve(frame.acked);
-					if (frame.owner === "root") parked.resolve();
+					if (frame.parked) parked.resolve(frame.parked);
 					if (frame.owner === "worker") registered.resolve();
 					if (frame.openReply) {
 						startupOpen.resolve(frame.openReply);
@@ -842,25 +987,59 @@ process.disconnect();`,
 							failedRecover.resolve(frame.openReply);
 					}
 					if (frame.sendReply) outbound.resolve(frame.sendReply);
-				});
-				releaseStop = () => {
-					if (supervisor.child.connected) supervisor.child.send({ release: true });
 				};
-				if (killDuringStop) cleanups.push(releaseStop);
-				expect(await startupOpen.promise).toMatchObject({ success: false, code: "session_already_active" });
+				const supervisor = await forkSupervisor(replacement, observe, { signal });
+				signal.throwIfAborted();
+				if (killDuringStop) {
+					let released = false;
+					releaseStop = () => {
+						if (released || !supervisor.child.connected) return;
+						released = true;
+						supervisor.child.send({ release: true });
+					};
+					cleanups.push(releaseStop);
+				}
+				const replacementExited = supervisor.exited.then(() => {
+					throw new Error("Replacement supervisor exited before the root was parked");
+				});
+				expect(await Promise.race([startupOpen.promise, replacementExited])).toMatchObject({
+					success: false,
+					code: "session_already_active",
+				});
+				signal.throwIfAborted();
 				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
 					pid: target.workerPid,
 				});
-				if (task.name.includes("sends from a woken root")) {
-					stored = await mesh.send("sender", owner, "target", "wake the hosted root", {});
-					closedStored = await mesh.send("sender", owner, "closed", "remain closed", {});
+				expect(await Promise.race([parked.promise, replacementExited]), "Initial target enrollment").toEqual(
+					refuseParked ? { kind: "refused", reason: enrollmentFailure } : { kind: "usable" },
+				);
+				signal.throwIfAborted();
+				if (sendsWhileHeld) {
+					const wake = await mesh.send("sender", owner, "target", "wake the hosted root", {});
+					signal.throwIfAborted();
+					const control = await mesh.send("sender", owner, "closed", "remain closed", {});
+					signal.throwIfAborted();
+					stored = wake;
+					closedStored = control;
 					expect(entriesFor(target.sessionPath, stored.cotalId)).toEqual([]);
 				}
 			} finally {
-				process.kill(target.workerPid, "SIGCONT");
-				await original.closed;
+				await started.stop();
 			}
+			signal.throwIfAborted();
 			bodyAt = performance.now();
+		}, 30_000);
+
+		it(earlyCleanup, async () => {
+			const lock = `${target.sessionPath}.lock`;
+			original.crash();
+			expect(await original.exited).toEqual([null, "SIGKILL"]);
+			expect(JSON.parse(readFileSync(join(lock, "owner.json"), "utf8"))).toMatchObject({ pid: target.workerPid });
+			abandonOriginal();
+			await original.closed;
+			await original.stop();
+			await original.stop();
+			expect(existsSync(lock)).toBe(false);
 		});
 
 		it("sends from a woken root without an explicit open", async () => {
@@ -881,7 +1060,6 @@ process.disconnect();`,
 		});
 
 		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
-			await parked.promise;
 			const receipt = await mesh.send("sender", owner, "target", "deliver after failed open", {});
 			await failedRecover.promise;
 			const activeSessionId = target.activeSessionId;
@@ -893,13 +1071,11 @@ process.disconnect();`,
 		});
 
 		it("replaces a failed parked enrollment when a client opens the root", async () => {
-			await parked.promise;
 			await sendFromTarget();
 			expect(await outbound.promise).toMatchObject({ success: true, data: { deliveryStatus: "stored" } });
 		});
 
 		it("reopens when a worker exits during parked registration", async () => {
-			await parked.promise;
 			const activeSessionId = target.activeSessionId;
 			await expect(request({ type: "wait_for_idle", activeSessionId })).rejects.toMatchObject({
 				code: "command_result_uncertain",
@@ -912,7 +1088,6 @@ process.disconnect();`,
 		});
 
 		it("restarts when a worker exits during parked teardown", async () => {
-			await parked.promise;
 			const activeSessionId = target.activeSessionId;
 			await request({ type: "wait_for_idle", activeSessionId });
 			const restarted = request({ type: "restart", activeSessionId });
@@ -932,7 +1107,6 @@ process.disconnect();`,
 		});
 
 		it("kills a parked root before any offer and leaves its inbox pending", async () => {
-			await parked.promise;
 			expect(existsSync(`${enrollment}.lock`)).toBe(true);
 			await request({ type: "kill", activeSessionId: target.activeSessionId });
 			expect(existsSync(`${enrollment}.lock`)).toBe(false);
@@ -943,7 +1117,6 @@ process.disconnect();`,
 		});
 
 		it("restarts a parked root before any offer with a worker-owned endpoint", async () => {
-			await parked.promise;
 			await request({ type: "restart", activeSessionId: target.activeSessionId });
 			await registered.promise;
 			const result = await mesh.send("sender", owner, "target", "after restart", {});
@@ -1098,8 +1271,7 @@ process.disconnect();`,
 								expect(entriesFor(target.path, msg.id)).toHaveLength(1);
 								acks.push(msg.id);
 								delivery.ack();
-								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(endpoint, "nc");
-								void nc.flush().then(acked.resolve, acked.reject);
+								void flushDeliveryAck(endpoint).then(acked.resolve, acked.reject);
 							},
 						},
 						meta,
@@ -1256,8 +1428,7 @@ process.disconnect();`,
 							ack() {
 								acks.push({ id: msg.id, entries: entriesFor(path, msg.id) });
 								delivery.ack();
-								const nc: Awaited<ReturnType<typeof connect>> = Reflect.get(thisEndpoint, "nc");
-								void nc.flush().then(acked.resolve, acked.reject);
+								void flushDeliveryAck(thisEndpoint).then(acked.resolve, acked.reject);
 							},
 						},
 						meta,
@@ -2099,27 +2270,100 @@ interface SupervisorFixtureFrame {
 	readonly acked?: string;
 	readonly openReply?: Reply;
 	readonly sendReply?: Reply;
-	readonly owner?: "root" | "worker";
+	readonly owner?: "worker";
+	readonly parked?: { readonly kind: "usable" } | { readonly kind: "refused" | "error"; readonly reason: string };
 }
 
-async function forkSupervisor(script: string | URL, observe?: (message: SupervisorFixtureFrame) => void) {
-	const child = fork(script, [], { stdio: ["ignore", "ignore", "pipe", "ipc"], execArgv: [] });
+function forkWakeSupervisor(supervisor: URL, signal: AbortSignal) {
+	const script = join(root, "wake-original.mjs");
+	const worker = join(root, "wake-original-worker.mjs");
+	const plainWorker = new URL("../../dist/daemon/worker.js", import.meta.url);
+	writeFileSync(
+		worker,
+		`import { once } from "node:events";
+import { serveWorker } from ${JSON.stringify(plainWorker.href)};
+if (!process.connected) process.exit(0);
+const canClose = Promise.all([once(process, "disconnect"), once(process.stdin, "end")]);
+process.stdin.resume();
+await serveWorker({
+  get connected() { return process.connected; },
+  on: process.on.bind(process),
+  send: process.send.bind(process),
+  once(_event, close) { void canClose.then(close); },
+});
+process.exit(0);`,
+	);
+	writeFileSync(
+		script,
+		`import { fork } from "node:child_process";
+import { supervise } from ${JSON.stringify(supervisor.href)};
+let first = true;
+await supervise(() => {
+  // The first create is the target. Pass only its worker the runner's FD 4 gate.
+  const child = fork(first ? ${JSON.stringify(worker)} : new URL(${JSON.stringify(plainWorker.href)}), [],
+    { stdio: [first ? 4 : "ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  first = false;
+  return child;
+});
+process.disconnect();`,
+	);
+	return forkSupervisor(script, undefined, { signal, holdWorker: true });
+}
+
+async function forkSupervisor(
+	script: string | URL,
+	observe?: (message: SupervisorFixtureFrame) => void,
+	wake?: { readonly signal: AbortSignal; readonly holdWorker?: true },
+) {
+	wake?.signal.throwIfAborted();
+	const child = fork(script, [], {
+		stdio: wake?.holdWorker ? ["ignore", "ignore", "pipe", "ipc", "pipe"] : ["ignore", "ignore", "pipe", "ipc"],
+		execArgv: [],
+	});
 	if (observe) child.on("message", observe);
 	child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
 	const exited = once(child, "exit");
 	const closed = once(child, "close");
+	const gate = child.stdio[4];
+	const crash = () => {
+		if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	};
+	const release = () => {
+		if (gate && !gate.destroyed) gate.destroy();
+		crash();
+	};
+	// Vitest can enter teardown while the beforeEach promise is still blocked.
+	wake?.signal.addEventListener("abort", release, { once: true });
 	let ready = false;
-	cleanups.push(async () => {
-		if (child.exitCode === null && child.signalCode === null) {
-			if (ready) await request({ type: "shutdown" });
-			else child.kill("SIGTERM");
+	async function close() {
+		try {
+			if (wake && (wake.holdWorker || !ready || wake.signal.aborted)) release();
+			else if (child.exitCode === null && child.signalCode === null) {
+				if (ready) await request({ type: "shutdown" });
+				else child.kill("SIGTERM");
+			}
+			// The workers inherit stderr; close waits for them as well as the supervisor.
+			await closed;
+		} catch (error) {
+			if (wake) {
+				release();
+				await closed;
+			}
+			throw error;
+		} finally {
+			wake?.signal.removeEventListener("abort", release);
 		}
-		await closed;
-	});
+	}
+	let stopping: Promise<void> | undefined;
+	const stop = () => {
+		stopping ??= close();
+		return stopping;
+	};
+	cleanups.push(stop);
 	const [frame] = await Promise.race([once(child, "message"), exited]);
 	expect(frame).toMatchObject({ ready: true, pid: child.pid });
 	ready = true;
-	return { child, exited, closed };
+	return { child, exited, closed, crash, stop };
 }
 
 async function brokerDmSequence(server: string, auth: SpaceAuth) {

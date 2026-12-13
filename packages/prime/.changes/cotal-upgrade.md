@@ -1,0 +1,2 @@
+- Updated the Cotal client and test CLI to 0.202.8 for standalone broker messaging.
+- Fixed the daemon exiting when Cotal delivery renewal fails during a reconnect.
