@@ -1,0 +1,1 @@
+- Added regression coverage for Cotal redelivery after a recipient supervisor stops unexpectedly.
