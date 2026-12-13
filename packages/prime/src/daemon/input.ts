@@ -381,15 +381,15 @@ export class DaemonInput implements SessionInputController {
 			const batch = [trigger, ...notes];
 			this.queue = this.queue.filter((a) => a.input.behavior !== "nextTurn");
 			const epoch = this.epoch;
-			let committedOrThrew = true;
+			let chargeMiss = false;
 			try {
-				committedOrThrew = await this.port.run(
+				chargeMiss = await this.port.run(
 					batch.map((a) => a.input),
 					() =>
 						epoch === this.epoch &&
 						batch.every((a) => !a.held.id.startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
-				if (!committedOrThrew) {
+				if (!chargeMiss) {
 					if (this.suspended === "restart") return;
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
@@ -409,6 +409,8 @@ export class DaemonInput implements SessionInputController {
 					this.actions.delete(a.input);
 				}
 			} catch (error) {
+				// Pi writes the trigger before the notes. A throw before that write does not charge a miss.
+				chargeMiss ||= trigger.written;
 				for (const a of [trigger, ...this.injected]) this.notDelivered(a.input, { error });
 			} finally {
 				// Restart snapshots still-owned notes from actions; only a live worker puts them back in the queue.
@@ -421,7 +423,7 @@ export class DaemonInput implements SessionInputController {
 						continue;
 					}
 					if (this.suspended) continue;
-					if (committedOrThrew && epoch === this.epoch) {
+					if (chargeMiss && epoch === this.epoch) {
 						if (note.missedNextTurn) {
 							this.notDelivered(note.input, {
 								error: new DaemonError("input_not_delivered", "Next-turn note not delivered after one retry"),

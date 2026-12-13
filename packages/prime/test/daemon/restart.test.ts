@@ -903,6 +903,34 @@ it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
 	},
 );
 
+it("keeps a next-turn note queued after two throws before any write (#211)", async () => {
+	const note = nextTurnNote("pending note");
+	const error = new Error("fixture run failed before writing");
+	const written: SessionInput[] = [];
+	const run = vi
+		.fn<SessionInputPort["run"]>(async (inputs) => {
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				f.controller.delivered(input);
+			}
+			return true;
+		})
+		.mockRejectedValueOnce(error)
+		.mockRejectedValueOnce(error);
+	const f = controllerFixture({ run });
+	const ticket = f.controller.admit(note);
+	for (const text of ["first trigger", "second trigger"]) {
+		const trigger = f.controller.admit({ type: "user", behavior: "prompt", text });
+		await f.controller.waitForIdle();
+		await expect(trigger.completed).rejects.toBe(error);
+		expect(f.controller.queuedCount).toBe(1);
+	}
+	f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+	await f.controller.waitForIdle();
+	expect(written).toEqual([note]);
+	await expect(ticket.completed).resolves.toBeUndefined();
+});
+
 it("exhausts only the next-turn note that misses twice (#211)", async () => {
 	const writtenEarly = nextTurnNote("already written");
 	const exhausted = nextTurnNote("same content");
@@ -917,6 +945,7 @@ it("exhausts only the next-turn note that misses twice (#211)", async () => {
 		async run(inputs) {
 			seen.push(inputs);
 			if (seen.length === 1) {
+				f.controller.delivered(firstTrigger);
 				await f.controller.drain("turn_end");
 				if (inputs.includes(writtenEarly)) {
 					written.push(writtenEarly);
