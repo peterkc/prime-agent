@@ -488,6 +488,7 @@ const wait = Atomics.wait;
 Atomics.wait = (...args) => {
   // Release the old process only after the replacement has observed lease contention.
   Atomics.wait = wait;
+  process.send({ leaseContended: true });
   process.kill(${hosted.workerPid}, "SIGCONT");
   return wait(...args);
 };
@@ -501,7 +502,16 @@ process.exit(0);`,
 import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
 await supervise(() => {
   const worker = fork(${JSON.stringify(worker)}, [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
-  worker.once("message", (reply) => process.send({ openReply: reply }));
+  let leaseContended = false;
+  function onMessage(reply) {
+    if (reply.leaseContended) {
+      leaseContended = true;
+      return;
+    }
+    process.send({ openReply: reply, leaseContended });
+    worker.off("message", onMessage);
+  }
+  worker.on("message", onMessage);
   return worker;
 });
 process.disconnect();`,
@@ -520,7 +530,10 @@ process.disconnect();`,
 		});
 
 		it("automatically reopens the hosted root when the old worker releases its writer lease", async () => {
-			expect(opened).toMatchObject({ openReply: { success: true, data: { opened: true } } });
+			expect(opened).toMatchObject({
+				openReply: { success: true, data: { opened: true } },
+				leaseContended: true,
+			});
 			const roster = await request({ type: "list" });
 			expect(roster).toMatchObject({
 				pid: replacementPid,

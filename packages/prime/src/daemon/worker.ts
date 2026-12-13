@@ -13,7 +13,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
-import { type MeshSession, withMeshName } from "./cotal.ts";
+import type { MeshSession } from "./cotal.ts";
+import { withMeshName } from "./cotal-names.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease, waitForSessionLease } from "./lease.ts";

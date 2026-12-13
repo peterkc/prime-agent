@@ -2462,7 +2462,9 @@ describe.each(["recipient SIGKILL", "controlled restart"])("native family %s", (
 				.split("\n")
 				.filter((line) => line.includes('"customType":"agent_message"'));
 		if (recipientWorker) {
-			await reached.promise;
+			// If the worker uses an unpatched class, the real delivery finishes instead of stopping.
+			const fired = await Promise.race([reached.promise.then(() => true), result.promise.then(() => false)]);
+			expect(fired, "DaemonStorage.append fault did not fire before the family result").toBe(true);
 			expect(entries()).toEqual([]);
 			const exited = once(recipientWorker, "exit");
 			recipientWorker.kill("SIGKILL");
