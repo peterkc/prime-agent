@@ -190,6 +190,8 @@ If your command is slow, expensive, rate-limited, or should keep using a previou
 
 Set `discover: {}` on a provider to load `GET <baseUrl>/models` when available models refresh, including the model picker, CLI lists and RLM lookup. Both `baseUrl` and `api` are required. Discovered models, like custom models, are selectable in the picker, model list and RLM lookup only when the provider has a key from stored auth or `apiKey`; without one, the registry lists them but they are not available.
 
+Use `--model provider/id` or `--provider provider --model id` to refresh that provider's discovery before selecting a model. Providers with discovery require an exact ID from discovery or a configured model row. Providers without discovery still support fuzzy patterns and custom IDs. `PI_OFFLINE=1` skips discovery in the process that resolves the model; use an exact static ID when offline. `--offline` sets it for the CLI process only. For daemon-backed `-p`, RPC, JSON, and `create_session`, the daemon’s own environment determines whether discovery runs.
+
 ```json
 {
   "providers": {

@@ -56,6 +56,8 @@ describe("created-session private model request params", () => {
 	// rlm.create_session session resolves its provider/model strings against.
 	const freshWorkerRegistry = {
 		getAll: () => [...getModels("prime-inference"), ...getPrivatePrimeInferenceModels()],
+		findModelDiscoveryProvider: () => undefined,
+		hasModelDiscovery: () => false,
 	} as unknown as Parameters<typeof resolveCliModel>[0]["modelRegistry"];
 
 	it("omits enable_thinking for an internal model resolved like a created session", async () => {

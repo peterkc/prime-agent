@@ -170,7 +170,7 @@ describe("ModelRegistry", () => {
 			});
 		}
 		beforeEach(async () => {
-			vi.stubEnv("PI_OFFLINE", "1");
+			vi.stubEnv("PI_OFFLINE", "0");
 			requests = [];
 			respond = (response) => response.end(JSON.stringify(catalog));
 			server = createServer((request, response) => {
@@ -179,6 +179,10 @@ describe("ModelRegistry", () => {
 			});
 			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 			baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+			const localFetch = globalThis.fetch;
+			vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+				url === `${baseUrl}/models` ? localFetch(url, init) : Promise.resolve(new Response(null, { status: 404 })),
+			);
 		});
 		afterEach(async () => {
 			server.closeAllConnections();
@@ -335,8 +339,9 @@ describe("ModelRegistry", () => {
 				[`Provider discovery: model discovery failed (${_kind === "empty list" ? "no valid rows" : _kind})`],
 			]);
 		});
-		it("TM-44 sends no discovery request without discover", async () => {
-			configure({ discover: undefined, models: [{ id: "offline" }] });
+		it.each(["no discover config", "offline mode"])("TM-44 sends no discovery request with %s", async (mode) => {
+			if (mode === "offline mode") vi.stubEnv("PI_OFFLINE", "1");
+			configure({ discover: mode === "offline mode" ? {} : undefined, models: [{ id: "offline" }] });
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			await registry.refreshAvailableModels();
 			expect(requests).toHaveLength(0);

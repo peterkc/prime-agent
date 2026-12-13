@@ -1,0 +1,3 @@
+- Fixed CLI and worker startup to refresh `models.json` discovery before resolving an exact model ID. Discovery providers require an exact ID; fuzzy patterns and custom IDs still work elsewhere. `PI_OFFLINE` skips discovery in the process resolving the model.
+- Fixed session reopen, replacement, and agents-view attachment when the startup model can no longer be discovered. Restored subagents keep their own saved model.
+- Fixed startup discovery to use the CLI API key only when the provider is explicitly named with `--provider`.
