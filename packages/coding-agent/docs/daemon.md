@@ -618,7 +618,10 @@ Each worker checks every 15 seconds. It compares the loader's input snapshot wit
 current file paths, sizes and modification times. A change must stay the same across
 two enabled checks before an idle session enters the queue. Reloads run one at a time
 per worker. Busy sessions wait until their own work and running children end.
-Queued actions, next-turn messages and accepted prompts also defer reload.
+Queued actions, next-turn messages and accepted prompts also defer reload. Kernel
+restore notices are the exception: they do not defer reload. A new restore replaces
+any queued restore notices, but still reports names that earlier restores lost
+unless the current restore recovered them.
 The session checks again after holding input, so work or a runtime replacement that
 arrives while it waits prevents the reload.
 

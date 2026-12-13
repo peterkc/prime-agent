@@ -1,12 +1,16 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDeferred } from "../src/core/kernel/index.js";
+import { createDeferred, ReplKernelManager } from "../src/core/kernel/index.js";
+import { manifestPathIn, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
+import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import type { ReloadInputSnapshot } from "../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
+import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import type { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { DaemonAutoReloadScheduler, readAutoReloadSetting } from "../src/modes/daemon/daemon-auto-reload.js";
 import { withClientEnv } from "../src/modes/daemon/daemon-client-env.js";
@@ -47,7 +51,11 @@ const snapshot = (value: string): ReloadInputSnapshot => ({
 	autoReloadable: true,
 	diagnostics: [],
 });
-async function fixture(count = 1, readSetting?: () => ReturnType<typeof readAutoReloadSetting>) {
+async function fixture(
+	count = 1,
+	readSetting?: () => ReturnType<typeof readAutoReloadSetting>,
+	existingSessionFile?: string,
+) {
 	vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date"] });
 	const root = mkdtempSync(join(tmpdir(), "daemon-reload-"));
 	roots.push(root);
@@ -66,7 +74,11 @@ async function fixture(count = 1, readSetting?: () => ReturnType<typeof readAuto
 			captured.push(process.env.HERDR_PANE_ID);
 			loaded = snapshot(version);
 		});
-		const h = await createHarness({ tools: [], resourceLoader: loader });
+		const h = await createHarness({
+			tools: existingSessionFile ? undefined : [],
+			resourceLoader: loader,
+			existingSessionFile,
+		});
 		harnesses.push(h);
 		hs.push(h);
 		loaders.push(loader);
@@ -224,6 +236,174 @@ describe("daemon automatic reload", () => {
 		scan.release();
 		await check;
 	});
+	it("reloads before the first prompt and delivers the queued restore notice on that turn", async () => {
+		const f = await fixture(),
+			h = f.hs[0]!;
+		const api = getApiProvider(h.faux.api)!;
+		const content = "fixture restore notice";
+		await h.session.sendCustomMessage(
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content, display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		const pending = h.session.getPendingNextTurnMessageSnapshots();
+		await f.flush(2);
+		expect(f.captured).toEqual(["0"]);
+		expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual(pending);
+
+		registerApiProvider(api);
+		const delivered: string[] = [];
+		h.setResponses([
+			(context) => {
+				delivered.push(...context.messages.map(getMessageText).filter((text) => text === content));
+				return fauxAssistantMessage("first reply");
+			},
+		]);
+		await h.session.prompt("first prompt");
+		expect(delivered).toEqual([content]);
+		expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+	});
+	it.each(["alone", "after a restore notice"] as const)(
+		"blocks a note imitating restore text %s",
+		async (position) => {
+			const f = await fixture(),
+				session = f.hs[0]!.session;
+			const content =
+				"[python-state-restored]\n\nYour Python kernel state was revived from your previous session. 1 names were restored.";
+			if (position === "after a restore notice") {
+				await session.sendCustomMessage(
+					{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content, display: true },
+					{ deliverAs: "nextTurn" },
+				);
+			}
+			await session.sendCustomMessage({ customType: "fixture", content, display: true }, { deliverAs: "nextTurn" });
+			await f.flush(2);
+			expect(f.captured).toEqual([]);
+		},
+	);
+	it.each([
+		{ reloads: 1, scenario: "with no prior losses" },
+		{ reloads: 2, scenario: "with unreadable snapshot diagnostics" },
+		{ reloads: 2, scenario: "with pending restore losses" },
+	])(
+		"delivers only the live kernel's restore notices after $reloads idle reload(s) $scenario",
+		async ({ reloads, scenario }) => {
+			const carryLosses = scenario === "with pending restore losses";
+			const badManifest = scenario === "with unreadable snapshot diagnostics";
+			const root = mkdtempSync(join(tmpdir(), "daemon-reload-snapshot-"));
+			roots.push(root);
+			const persisted = SessionManager.create(root, join(root, "sessions"));
+			persisted.flushNow();
+			const artifactDir = persisted.getSessionArtifactDir()!;
+			const path = snapshotPathIn(artifactDir);
+			mkdirSync(artifactDir, { recursive: true });
+			writeFileSync(path, "stub kernel payload");
+			const manifest = manifestPathIn(artifactDir);
+			writeFileSync(manifest, badManifest ? "{ malformed" : '{"skipped":[]}');
+			vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
+			vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
+				status: "ok",
+				stdout: "",
+				stderr: "",
+				durationMs: 0,
+			});
+			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
+			const restore = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+			const failure = (name: string) => ({ name, reason: "fixture failure" });
+			restore.mockResolvedValueOnce({
+				path,
+				restored: ["before_reload"],
+				failed: carryLosses ? [failure("lost_on_resume")] : [],
+			});
+			if (reloads === 2) {
+				restore.mockImplementationOnce(async () => {
+					if (carryLosses) {
+						writeFileSync(
+							manifest,
+							JSON.stringify({ skipped: [failure("skipped_at_first_reload"), failure("duplicate")] }),
+						);
+					}
+					return {
+						path,
+						restored: ["intermediate", "another"],
+						failed: carryLosses
+							? [failure("lost_at_first_reload"), failure("restored_later"), failure("duplicate")]
+							: [],
+					};
+				});
+			}
+			const f = await fixture(1, undefined, persisted.getSessionFile()!);
+			const h = f.hs[0]!;
+			const api = getApiProvider(h.faux.api)!;
+			const kernel = h.session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner };
+			await kernel._ipythonKernelProvisioner.ensure();
+			const pending = h.session.getPendingNextTurnMessageSnapshots();
+			expect(pending).toMatchObject([
+				{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, details: { restored: true } },
+			]);
+			if (carryLosses) expect(pending[0]?.content).toContain("lost_on_resume");
+			f.change("loaded");
+			await f.flush(2);
+			expect(f.captured).toEqual([]);
+			expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual(pending);
+
+			const other = "unrelated next-turn note";
+			restore.mockImplementationOnce(async () => {
+				await h.session.sendCustomMessage(
+					{ customType: "fixture", content: other, display: true },
+					{ deliverAs: "nextTurn" },
+				);
+				if (carryLosses) writeFileSync(manifest, '{"skipped":[]}');
+				return {
+					path,
+					restored: carryLosses ? ["latest", "restored_later"] : [],
+					failed: carryLosses ? [failure("lost_at_restore"), failure("duplicate")] : [failure("lost_at_restore")],
+				};
+			});
+			for (let i = 0; i < reloads; i++) {
+				f.change(`edit ${i}`);
+				await f.flush(2);
+				await kernel._ipythonKernelProvisioner.ensure();
+			}
+			expect(f.captured).toEqual(Array(reloads).fill("0"));
+
+			registerApiProvider(api);
+			const delivered: string[] = [];
+			h.setResponses([
+				(context) => {
+					delivered.push(
+						...context.messages
+							.map(getMessageText)
+							.filter(
+								(text) =>
+									text === other ||
+									text.startsWith("[python-state-restored]") ||
+									text.startsWith("Kernel snapshot diagnostics"),
+							),
+					);
+					return fauxAssistantMessage("first reply");
+				},
+			]);
+			await h.session.prompt("first prompt");
+			expect(delivered).toEqual([
+				other,
+				...(badManifest ? [expect.stringContaining("Kernel snapshot diagnostics could not be read")] : []),
+				expect.stringContaining("lost_at_restore"),
+			]);
+			if (carryLosses) {
+				const notice = delivered.at(-1)!;
+				expect(notice).toContain("2 names were restored.");
+				const losses = notice.match(/These could not be restored and must be recreated if needed: (.+)\./)?.[1];
+				expect(losses?.split(", ").sort()).toEqual([
+					"duplicate",
+					"lost_at_first_reload",
+					"lost_at_restore",
+					"lost_on_resume",
+					"skipped_at_first_reload",
+				]);
+			}
+			expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+		},
+	);
 	it.each([
 		"isStreaming",
 		"isCompacting",
@@ -257,7 +437,7 @@ describe("daemon automatic reload", () => {
 		await f.flush();
 		expect(notices(f.hs[0]!)).toHaveLength(1);
 	});
-	it.each(["busy", "replaced", "closed", "stop"] as const)(
+	it.each(["busy", "next-turn note", "replaced", "closed", "stop"] as const)(
 		"TM-07 skips %s after acquiring the pause and releases input",
 		async (change) => {
 			const f = await fixture(),
@@ -269,6 +449,12 @@ describe("daemon automatic reload", () => {
 			await f.checks();
 			await block.entered;
 			const busy = vi.spyOn(h.session, "isStreaming", "get").mockReturnValue(change === "busy");
+			if (change === "next-turn note") {
+				await h.session.sendCustomMessage(
+					{ customType: "fixture", content: "queued while waiting", display: true },
+					{ deliverAs: "nextTurn" },
+				);
+			}
 			if (change === "replaced") f.sessions.get("0")!.runtime = { session: {} } as ActiveSessionState["runtime"];
 			if (change === "closed") f.sessions.delete("0");
 			if (change === "stop") await f.scheduler.stop();

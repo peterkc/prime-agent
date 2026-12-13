@@ -9915,9 +9915,21 @@ export class AgentSession {
 		this._emit({ type: "message_end", message });
 	}
 
-	private _onReloadIpythonStateRestored(result: RestoreResult): void {
+	private _onIpythonStateRestored(result: RestoreResult, includeSnapshotDiagnostics?: boolean): void {
+		const previouslyLost: string[] = [];
+		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter((message) => {
+			if (message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE) return true;
+			const details = message.details;
+			if (details && typeof details === "object" && "lostNames" in details && Array.isArray(details.lostNames)) {
+				for (const name of details.lostNames) {
+					if (typeof name === "string") previouslyLost.push(name);
+				}
+			}
+			return false;
+		});
+
 		let skipped: Array<{ name: string; reason: string }> = [];
-		if (this._ipythonKernelSnapshotDir) {
+		if (includeSnapshotDiagnostics && this._ipythonKernelSnapshotDir) {
 			try {
 				const manifest: unknown = JSON.parse(readFileSync(manifestPathIn(this._ipythonKernelSnapshotDir), "utf8"));
 				if (manifest && typeof manifest === "object" && "skipped" in manifest && Array.isArray(manifest.skipped)) {
@@ -9940,10 +9952,10 @@ export class AgentSession {
 				).catch(() => {});
 			}
 		}
-		this._onIpythonStateRestored({ ...result, failed: [...result.failed, ...skipped] });
-	}
-
-	private _onIpythonStateRestored(result: RestoreResult): void {
+		const restoredNames = new Set(result.restored);
+		const lostNames = [
+			...new Set([...result.failed, ...skipped].map(({ name }) => name).concat(previouslyLost)),
+		].filter((name) => !restoredNames.has(name));
 		const description = result.restored.length
 			? `Your Python kernel state was revived from your previous session. ${result.restored.length} names were restored.`
 			: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
@@ -9951,14 +9963,14 @@ export class AgentSession {
 			"[python-state-restored]",
 			description,
 			"These could not be restored and must be recreated if needed",
-			result.failed.map((failure) => failure.name),
+			lostNames,
 		);
 		void this.sendCustomMessage(
 			{
 				customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 				content,
 				display: true,
-				details: { restored: result.restored.length > 0 },
+				details: { restored: result.restored.length > 0, lostNames },
 			},
 			{ deliverAs: "nextTurn" },
 		).catch(() => {});
@@ -12158,10 +12170,7 @@ export class AgentSession {
 				snapshotDir: this._ipythonKernelSnapshotDir,
 				readyGate: previousDispose,
 				onRestore: notifyRestore
-					? (result) =>
-							options.notifyRestore
-								? this._onReloadIpythonStateRestored(result)
-								: this._onIpythonStateRestored(result)
+					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {
