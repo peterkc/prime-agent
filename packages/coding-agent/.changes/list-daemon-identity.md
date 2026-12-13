@@ -1,0 +1,1 @@
+- Added the routed daemon name, socket, and readable session log paths to `prime-agent list`, with saved sessions labeled separately and daemon identity included in text and JSON even when the repository daemon is not running.

@@ -367,11 +367,13 @@ describe("daemon restart", () => {
 		]);
 	});
 
-	it("pi-hpdal returns one JSON report per selected daemon without requiring force", async () => {
+	it("reports each selected daemon by name in JSON without requiring force", async () => {
 		const wire = readinessDaemon(true);
-		await runRestartReadiness(["--check", "work", "default", "--horizon", "30", "--json"]);
+		const suffixOnly = "/tmp/-123.sock";
+		discover.mockResolvedValue([daemon(defaultPath), daemon(workPath), daemon(suffixOnly)]);
+		await runRestartReadiness(["--check", "work", "default", suffixOnly, "--horizon", "30", "--json"]);
 		expect(wire.mock.calls.map(([input]) => input)).toEqual(
-			Array(2).fill({ type: "restart_readiness", horizonMinutes: 30 }),
+			Array(3).fill({ type: "restart_readiness", horizonMinutes: 30 }),
 		);
 		const output = vi.mocked(console.log).mock.calls;
 		expect(output).toHaveLength(1);
@@ -387,6 +389,14 @@ describe("daemon restart", () => {
 			{
 				name: "default",
 				socketPath: defaultPath,
+				sampledAt: "2026-01-01T00:00:00.000Z",
+				horizonMinutes: 30,
+				sessions: [],
+				unknown: [],
+			},
+			{
+				name: "",
+				socketPath: suffixOnly,
 				sampledAt: "2026-01-01T00:00:00.000Z",
 				horizonMinutes: 30,
 				sessions: [],

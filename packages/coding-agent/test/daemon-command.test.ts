@@ -4,8 +4,9 @@ import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, sep } from "node:path";
 import * as timers from "node:timers/promises";
+import stripAnsi from "strip-ansi";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { repositoryDaemon } from "../src/cli/repository-daemon.js";
 import type * as SessionHosts from "../src/cli/session-hosts.js";
@@ -13,7 +14,11 @@ import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
 import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
-import { ensureSharedDefaultDaemonSocketDir, normalizeSocketPath } from "../src/modes/daemon/daemon-socket.js";
+import {
+	defaultDaemonSocketPath,
+	ensureSharedDefaultDaemonSocketDir,
+	normalizeSocketPath,
+} from "../src/modes/daemon/daemon-socket.js";
 import { RlmSpawnLedger, withPassiveRlmDescendantInfos } from "../src/modes/daemon/rlm-ledger.js";
 
 const daemonClientMock = vi.hoisted(() => {
@@ -205,6 +210,7 @@ vi.mock("../src/cli/session-hosts.js", async (original) => ({
 
 import { getCommandSpec } from "../src/cli/command-registry.js";
 import { handleDaemonCommand } from "../src/cli/daemon-command.js";
+import { formatListDaemonHeader } from "../src/cli/daemon-list-format.js";
 import { findSessionHosts } from "../src/cli/session-hosts.js";
 
 describe("daemon command", () => {
@@ -467,11 +473,12 @@ describe("daemon command", () => {
 
 	it.each([
 		["list", ["--json"], true],
+		["list", [], true],
 		["sessions", [], true],
 		["list", ["--all"], false],
 		["list", ["--daemon-socket", "explicit.sock", "--json"], false],
 		["list", ["--json"], false],
-	])("TM-10/TM-18 %s %j missing=%s", async (command, flags, missing) => {
+	])("routes %s %j without starting a daemon (missing=%s)", async (command, flags, missing) => {
 		const temp = mkdtempSync(join(tmpdir(), "pa-list-"));
 		const env = { ...process.env };
 		vi.spyOn(process, "cwd").mockReturnValue(temp);
@@ -489,10 +496,22 @@ describe("daemon command", () => {
 			if (flags.includes("--daemon-socket")) expect(git).not.toHaveBeenCalled();
 			expect(daemonClientMock.instances[0]?.socketPath).toBe(socket);
 			expect(process.exitCode).toBe(!missing && daemonClientMock.behavior.connectFails ? 1 : undefined);
-			if (missing)
-				expect(console.log).toHaveBeenCalledWith(
-					flags.includes("--json") ? '{\n  "sessions": []\n}' : "No active agents.",
-				);
+			if (command === "list" && (missing || !daemonClientMock.behavior.connectFails)) {
+				expect(console.log).toHaveBeenCalledTimes(1);
+				const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
+				const name = basename(temp);
+				if (flags.includes("--json")) {
+					expect(JSON.parse(output)).toEqual({ sessions: [], daemon: { name, socketPath: socket } });
+				} else {
+					const [heading, roster] = stripAnsi(output).split("\n");
+					expect(heading).toMatch(/^Daemon:/);
+					expect(heading).toContain(name);
+					expect(heading).toContain(socket);
+					expect(roster).toMatch(/no active agents/i);
+				}
+			} else if (missing) {
+				expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/^no active agents[^\n]*$/i));
+			}
 		} finally {
 			process.env = env;
 			rmSync(temp, { recursive: true, force: true });
@@ -922,6 +941,152 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 			{ type: "list" },
 			{ type: "cron_list", activeSessionId: "active-1", includeInactive: false },
 		]);
+	});
+
+	it("lists the repository daemon and home-shortened session log", async () => {
+		const repo = mkdtempSync(join(tmpdir(), "prime-list-"));
+		const env = process.env.PRIME_AGENT_SESSION_DIR;
+		try {
+			cp.execFileSync("git", ["init"], { cwd: repo });
+			vi.spyOn(process, "cwd").mockReturnValue(repo);
+			const socket = repositoryDaemon(repo)!.socketPath;
+			const name = basename(repo);
+			const relativeLog = join(".prime", "agent", "sessions", "alpha.jsonl");
+			daemonClientMock.behavior.sessions = [
+				{ ...makeSessionSummary("active-1", "session-1", "alpha"), sessionFile: join(os.homedir(), relativeLog) },
+			];
+
+			await handleDaemonCommand(["daemon", "list"]);
+
+			const lines = stripAnsi(String(vi.mocked(console.log).mock.calls[0]?.[0])).split("\n");
+			expect(lines[0]).toBe(`Daemon: ${name} (${socket})`);
+			expect(lines[1]?.trimEnd()).toMatch(/\bsession file$/);
+			expect(lines[2]).toMatch(/^alpha\s+.*\bidle\b/);
+			expect(lines[2]).toContain(join("~", relativeLog));
+			expect(daemonClientMock.instances.map((client) => client.socketPath)).toEqual([socket, socket]);
+			expect(daemonClientMock.instances.flatMap((client) => client.requests)).toEqual([
+				{ type: "list", all: false },
+			]);
+		} finally {
+			if (env === undefined) delete process.env.PRIME_AGENT_SESSION_DIR;
+			else process.env.PRIME_AGENT_SESSION_DIR = env;
+			rmSync(repo, { recursive: true, force: true });
+		}
+	});
+
+	it("labels saved rows until the list reports them resident", async () => {
+		const resident = makeSessionSummary("active-1", "session-1", "alpha");
+		const log = join(tmpdir(), "beta.jsonl");
+		const saved = {
+			...makeSessionSummary("session-2", "session-2", "beta"),
+			activeSessionId: undefined,
+			lifecycle: "archived",
+			sessionFile: log,
+		};
+		const argv = ["daemon", "list", "--all", "--socket", "/tmp/catalog-123.sock"];
+		daemonClientMock.behavior.sessions = [resident, saved, { ...saved, sessionName: "gamma", lifecycle: "live" }];
+		await handleDaemonCommand(argv);
+		const first = stripAnsi(String(vi.mocked(console.log).mock.calls[0]?.[0])).split("\n");
+		expect(first.find((line) => line.startsWith("alpha"))).toMatch(/\bidle\b/);
+		expect(first.find((line) => line.startsWith("beta"))).toMatch(/archived \(saved\)/);
+		expect(first.find((line) => line.startsWith("gamma"))).toMatch(/\bsaved\b/);
+
+		daemonClientMock.behavior.sessions = [
+			{ ...makeSessionSummary("active-2", "session-2", "beta"), sessionFile: log },
+		];
+		await handleDaemonCommand(argv);
+		const second = stripAnsi(String(vi.mocked(console.log).mock.calls[1]?.[0]));
+		expect(second).toMatch(/^beta\s+.*\bidle\b/m);
+		expect(second).toContain(log);
+		expect(second).not.toContain("saved");
+		expect(daemonClientMock.instances.flatMap((client) => client.requests)).toEqual([
+			{ type: "list", all: true },
+			{ type: "list", all: true },
+		]);
+	});
+
+	it.each([
+		["empty", ""],
+		["separator-only", sep],
+	])("#243 keeps the absolute session file when home is %s", async (_kind, home) => {
+		const sessionFile = join(sep, "logs", "alpha.jsonl");
+		daemonClientMock.behavior.sessions = [{ ...makeSessionSummary("active-1", "session-1", "alpha"), sessionFile }];
+
+		const homedir = vi.mocked(os.homedir).mockReturnValue(home);
+		try {
+			await handleDaemonCommand(["daemon", "list", "--socket", "/tmp/explicit.sock"]);
+		} finally {
+			homedir.mockReset();
+		}
+
+		const lines = String(vi.mocked(console.log).mock.calls[0]?.[0]).split("\n");
+		expect(lines[2]).toContain(`  ${sessionFile}`);
+	});
+
+	it("renders a lookalike home path and control characters as one log cell", async () => {
+		const path = join(`${os.homedir()}-backup`, "log\n\u001b[2J.jsonl");
+		daemonClientMock.behavior.sessions = [
+			{ ...makeSessionSummary("active-1", "session-1", "alpha"), sessionFile: path },
+		];
+		await handleDaemonCommand(["daemon", "list", "--socket", "/tmp/explicit.sock"]);
+
+		const lines = String(vi.mocked(console.log).mock.calls[0]?.[0]).split("\n");
+		expect(lines).toHaveLength(3);
+		expect(lines[2]).toContain(join(`${os.homedir()}-backup`, "log\\x0a\\x1b[2J.jsonl"));
+	});
+
+	it.each([
+		["explicit", join(tmpdir(), "catalog-123.sock"), "catalog"],
+		["suffix-only", join(tmpdir(), "-123.sock"), ""],
+		["default", defaultDaemonSocketPath(), "default"],
+	])("adds the %s daemon identity without changing JSON sessions", async (_kind, socketPath, name) => {
+		const session = {
+			...makeSessionSummary("active-1", "session-1", "alpha"),
+			sessionFile: join(os.homedir(), "alpha.jsonl"),
+		};
+		const saved = {
+			...makeSessionSummary("session-2", "session-2", "beta"),
+			activeSessionId: undefined,
+			lifecycle: "live",
+			sessionFile: join(os.homedir(), "delayed\nreport.jsonl"),
+		};
+		const data = { sessions: [session, saved], busyClientOwnedSessionCount: 2 };
+		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "request").mockResolvedValueOnce({
+			type: "response",
+			command: "list",
+			success: true,
+			data,
+		});
+		await handleDaemonCommand(["daemon", "list", "--all", "--json", "--socket", socketPath]);
+
+		expect(console.log).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0]))).toEqual({
+			...data,
+			daemon: { name, socketPath: normalizeSocketPath(socketPath) },
+		});
+	});
+
+	it("identifies a reachable daemon with no active sessions", async () => {
+		const socketPath = defaultDaemonSocketPath();
+		await handleDaemonCommand(["daemon", "list", "--socket", socketPath]);
+		expect(console.log).toHaveBeenCalledExactlyOnceWith(
+			`Daemon: default (${normalizeSocketPath(socketPath)})\nNo active agents.`,
+		);
+	});
+
+	it("#243 lists a suffix-only daemon socket without a blank name", async () => {
+		const socketPath = join(tmpdir(), "-123.sock");
+		await handleDaemonCommand(["daemon", "list", "--socket", socketPath]);
+
+		expect(console.log).toHaveBeenCalledExactlyOnceWith(
+			`Daemon: (${normalizeSocketPath(socketPath)})\nNo active agents.`,
+		);
+	});
+
+	it("#243 escapes a socket path with newline and CSI into one header line", () => {
+		expect(formatListDaemonHeader("catalog", "/tmp/list\n\u001b[2J.sock")).toBe(
+			"Daemon: catalog (/tmp/list\\x0a\\x1b[2J.sock)",
+		);
 	});
 
 	const ALPHA_ROSTER = [makeSessionSummary("active-1", "session-1", "alpha")];

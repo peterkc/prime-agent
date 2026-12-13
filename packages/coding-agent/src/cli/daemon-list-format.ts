@@ -1,21 +1,44 @@
+import { homedir } from "node:os";
+import { sep } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { formatSessionDisplayId } from "../modes/daemon/daemon-session-id.js";
 import type { SessionSummary } from "../modes/daemon/daemon-session-list.js";
 
-// Display status derived from the lifecycle + activity axes.
-type ListStatus = "working" | "idle" | "archived";
+export function formatListDaemonHeader(name: string, socketPath: string): string {
+	const label = name ? `${escapePathControls(name)} ` : "";
+	return `Daemon: ${label}(${escapePathControls(socketPath)})`;
+}
+
+function escapePathControls(value: string): string {
+	return value.replace(
+		/[\u0000-\u001F\u007F-\u009F]/g,
+		(character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`,
+	);
+}
+
+function formatSessionFile(value: string | undefined, home: string): string {
+	if (typeof value !== "string") return "";
+	if (!home || home === sep) return escapePathControls(value);
+	const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
+	return escapePathControls(value.startsWith(prefix) ? `~${sep}${value.slice(prefix.length)}` : value);
+}
+
+type ListStatus = "working" | "idle" | "saved" | "archived" | "archived (saved)";
 
 const LIST_STATUS_ORDER: Record<ListStatus, number> = {
 	working: 0,
 	idle: 1,
+	saved: 1,
 	archived: 2,
+	"archived (saved)": 2,
 };
 
 function listStatusForSummary(summary: SessionSummary): ListStatus {
 	if (summary.lifecycle === "archived") {
-		return "archived";
+		return summary.activeSessionId ? "archived" : "archived (saved)";
 	}
+	if (!summary.activeSessionId) return "saved";
 	return summary.activity === "working" ? "working" : "idle";
 }
 
@@ -27,9 +50,11 @@ type ListRow = {
 	model: string;
 	messages: string;
 	clients: string;
+	"session file": string;
 };
 
 export function formatSessionListTable(sessions: readonly SessionSummary[], nowMs = Date.now()): string {
+	const home = homedir();
 	const rows = sortSessionsForList(sessions).map((session) => ({
 		name: session.sessionName ?? "",
 		id: formatSessionDisplayId(session.id),
@@ -38,8 +63,13 @@ export function formatSessionListTable(sessions: readonly SessionSummary[], nowM
 		model: formatModelSelector(session.model),
 		messages: String(session.messageCount),
 		clients: String(session.attachedClients),
+		"session file": formatSessionFile(session.sessionFile, home),
 	}));
-	return formatTable(["name", "id", "status", "age", "model", "messages", "clients"], rows, formatListCell);
+	return formatTable(
+		["name", "id", "status", "age", "model", "messages", "clients", "session file"],
+		rows,
+		formatListCell,
+	);
 }
 
 function sortSessionsForList(sessions: readonly SessionSummary[]): SessionSummary[] {
@@ -64,7 +94,9 @@ function formatListCell(row: ListRow, column: keyof ListRow, value: string): str
 			return chalk.red(value);
 		case "idle":
 			return chalk.blue(value);
+		case "saved":
 		case "archived":
+		case "archived (saved)":
 			return chalk.dim(value);
 	}
 }
