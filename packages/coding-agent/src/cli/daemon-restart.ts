@@ -12,7 +12,7 @@ import {
 	type RestartReadinessReport,
 	restartReadinessDeadline,
 } from "../modes/daemon/restart-readiness.js";
-import { normalizeSocketPath } from "../utils/daemon-socket-path.js";
+import { daemonDisplayName, normalizeSocketPath } from "../utils/daemon-socket-path.js";
 import { type DaemonInfo, discoverDaemons, planShutdownConfirmation } from "./daemon-ps.js";
 import { createRestartLog, type RestartOutcome, type RestartResultCode } from "./daemon-restart-log.js";
 import { pluralizeSessions, promptYesNo } from "./daemon-stop-confirm.js";
@@ -96,9 +96,8 @@ function parseRestartOptions(args: readonly string[]): RestartOptions | { readon
 
 function restartTarget(daemon: DaemonInfo): RestartTarget {
 	const socketPath = normalizeSocketPath(daemon.socketPath);
-	const stem = basename(socketPath).replace(/\.sock$/, "");
 	return {
-		name: daemon.isDefault ? "default" : stem.replace(/-\d+$/, ""),
+		name: daemonDisplayName(socketPath, daemon.isDefault),
 		socketPath,
 		root: daemon.root,
 		sessionCount: daemon.sessionCount,

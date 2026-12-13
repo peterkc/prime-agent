@@ -35,14 +35,16 @@ import {
 	canConnectToDaemon,
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
+	isDefaultDaemonSocketPath,
 	normalizeSocketPath,
 } from "../modes/daemon/daemon-socket.js";
 import { deleteDaemonSavedSession, listDaemonSavedSessions } from "../modes/daemon/saved-session-catalog.js";
 import { spawnHidden } from "../utils/child-process.js";
+import { daemonDisplayName } from "../utils/daemon-socket-path.js";
 import { isLocalPath } from "../utils/paths.js";
 import { isValidThinkingLevel } from "./args.js";
 import { DAEMON_STARTUP_TIMEOUT_MS } from "./daemon-launch.js";
-import { formatSessionListTable } from "./daemon-list-format.js";
+import { formatListDaemonHeader, formatSessionListTable } from "./daemon-list-format.js";
 import { runPs, runReap } from "./daemon-ps.js";
 import { sessionPendingForDelete } from "./mesh-cotal.js";
 import { repositoryDaemon } from "./repository-daemon.js";
@@ -359,7 +361,8 @@ async function runDaemonClientCommand(parsed: ParsedDaemonClientCommand): Promis
 		!(parsed.command === "list" ? parseListArgs : parseSessionsArgs)(parsed.positionals).all &&
 		!(await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250))
 	) {
-		if (parsed.json) printJson({ sessions: [] });
+		if (parsed.command === "list") printList({ sessions: [] }, parsed, false);
+		else if (parsed.json) printJson({ sessions: [] });
 		else console.log("No active agents.");
 		return;
 	}
@@ -369,7 +372,7 @@ async function runDaemonClientCommand(parsed: ParsedDaemonClientCommand): Promis
 	try {
 		switch (parsed.command) {
 			case "list":
-				await runList(client, parsed.positionals, parsed.json);
+				await runList(client, parsed);
 				return;
 			case "sessions":
 				await runSessions(client, parsed.positionals, parsed.json);
@@ -955,12 +958,20 @@ async function runPsCommand(parsed: ParsedDaemonClientCommand): Promise<void> {
 	await runPs(parsed.json);
 }
 
-async function runList(client: DaemonClient, args: string[], json: boolean): Promise<void> {
-	const { all } = parseListArgs(args);
+async function runList(client: DaemonClient, parsed: ParsedDaemonClientCommand): Promise<void> {
+	const { all } = parseListArgs(parsed.positionals);
 	const response = await client.request({ type: "list", all });
-	const data = requireSuccess(response);
+	printList(requireSuccess(response), parsed, all);
+}
+
+function printList(data: unknown, { socketPath, json }: ParsedDaemonClientCommand, all: boolean): void {
+	const name = daemonDisplayName(socketPath, isDefaultDaemonSocketPath(socketPath));
 	if (json) {
-		printJson(data);
+		printJson(
+			data && typeof data === "object" && "sessions" in data && Array.isArray(data.sessions)
+				? { ...data, daemon: { name, socketPath } }
+				: data,
+		);
 		return;
 	}
 
@@ -970,12 +981,8 @@ async function runList(client: DaemonClient, args: string[], json: boolean): Pro
 		return;
 	}
 
-	if (sessions.length === 0) {
-		console.log(all ? "No agents." : "No active agents.");
-		return;
-	}
-
-	console.log(formatSessionListTable(sessions));
+	const body = sessions.length > 0 ? formatSessionListTable(sessions) : all ? "No agents." : "No active agents.";
+	console.log(`${formatListDaemonHeader(name, socketPath)}\n${body}`);
 }
 
 function parseListArgs(args: string[]): { all: boolean } {
