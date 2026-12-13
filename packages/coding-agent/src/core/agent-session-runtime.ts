@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionRuntimeConfig } from "./agent-session-config.js";
 import type {
@@ -28,6 +29,12 @@ export { SessionImportFileNotFoundError } from "./session-import-errors.js";
 export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResult {
 	services: AgentSessionServices;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
+	readonly cliApiKeyProvider?: string;
+}
+
+export interface ModelOnReplacement {
+	readonly model?: Model<Api>;
+	readonly cliApiKeyProvider?: string;
 }
 
 export type CreateAgentSessionRuntimeFactory = (options: {
@@ -37,6 +44,8 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	sessionStartEvent?: SessionStartEvent;
 	sessionConfig?: AgentSessionRuntimeConfig;
 	sessionOptions?: AgentSessionCreationOptions;
+	runtimeMetadata?: AgentSessionRuntimeMetadata;
+	modelOnReplacement?: ModelOnReplacement;
 }) => Promise<CreateAgentSessionRuntimeResult>;
 
 export type AgentSessionRuntimeKind = "top-level" | "subagent";
@@ -141,6 +150,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			createdAt: Date.now(),
 		},
 		private _sessionLease?: SessionLease,
+		private cliApiKeyProvider?: string,
 	) {
 		this.startedWithoutModel = !hasResolvedModel(_session.model);
 		this.bindRuntimeHost();
@@ -280,6 +290,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		this._session = result.session;
 		this._services = result.services;
 		this._diagnostics = result.diagnostics;
+		this.cliApiKeyProvider = result.cliApiKeyProvider;
 		this._modelFallbackMessage = result.modelFallbackMessage;
 		this.startedWithoutModel = !hasResolvedModel(result.session.model);
 		this.bindRuntimeHost();
@@ -312,6 +323,17 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		bindSessionWriterLease(this._session.sessionManager, lease);
 		this._session.sessionManager.cleanupRotationTemps(this.services.agentDir);
 		previous?.release();
+	}
+
+	private createReplacementRuntime(options: Parameters<CreateAgentSessionRuntimeFactory>[0]) {
+		const model = this.session.model;
+		return this.createRuntime({
+			...options,
+			modelOnReplacement: {
+				model: hasResolvedModel(model) ? model : undefined,
+				cliApiKeyProvider: this.cliApiKeyProvider,
+			},
+		});
 	}
 
 	private async buildAndApplyReplacement(
@@ -480,7 +502,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		await this.buildAndApplyReplacement(
 			() =>
 				this.scopedBuild(() =>
-					this.createRuntime({
+					this.createReplacementRuntime({
 						cwd: sessionManager.getCwd(),
 						agentDir: this.services.agentDir,
 						sessionManager,
@@ -523,7 +545,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		await this.buildAndApplyReplacement(
 			() =>
 				this.scopedBuild(() =>
-					this.createRuntime({
+					this.createReplacementRuntime({
 						cwd: this.cwd,
 						agentDir: this.services.agentDir,
 						sessionManager,
@@ -601,7 +623,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 				await this.buildAndApplyReplacement(
 					() =>
 						this.scopedBuild(() =>
-							this.createRuntime({
+							this.createReplacementRuntime({
 								cwd: this.cwd,
 								agentDir: this.services.agentDir,
 								sessionManager,
@@ -631,7 +653,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			await this.buildAndApplyReplacement(
 				() =>
 					this.scopedBuild(() =>
-						this.createRuntime({
+						this.createReplacementRuntime({
 							cwd: sessionManager.getCwd(),
 							agentDir: this.services.agentDir,
 							sessionManager,
@@ -665,7 +687,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		await this.buildAndApplyReplacement(
 			() =>
 				this.scopedBuild(() =>
-					this.createRuntime({
+					this.createReplacementRuntime({
 						cwd: this.cwd,
 						agentDir: this.services.agentDir,
 						sessionManager,
@@ -744,7 +766,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		await this.buildAndApplyReplacement(
 			() =>
 				this.scopedBuild(() =>
-					this.createRuntime({
+					this.createReplacementRuntime({
 						cwd: sessionManager.getCwd(),
 						agentDir: this.services.agentDir,
 						sessionManager,
@@ -876,6 +898,7 @@ export async function createAgentSessionRuntime(
 			runtimeOptions.sessionConfig,
 			runtimeOptions.runtimeMetadata,
 			lease,
+			result.cliApiKeyProvider,
 		);
 	} catch (error) {
 		lease?.release();

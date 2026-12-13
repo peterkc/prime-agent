@@ -281,7 +281,7 @@ See [docs/settings.md](docs/settings.md) for all options.
 
 Prime Agent stable builds fetch `https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/latest.json` to check whether a newer version exists. Beta builds fetch `beta.json` and remain on the beta channel. Override the base URL with `PRIME_AGENT_DOWNLOAD_BASE_URL`. Disable version checks with `PI_SKIP_VERSION_CHECK=1`.
 
-Use `--offline` or `PI_OFFLINE=1` to disable startup network operations, including update checks and package update checks.
+Use `--offline` or `PI_OFFLINE=1` to skip startup update checks, package update checks, and `models.json` model discovery in the CLI process. The CLI passes `PI_OFFLINE` when it launches a daemon worker for its own session. Workers launched from the agents view, by `prime-agent daemon` commands, or by `rlm.create_session` use the daemon's setting. Already-running workers keep their own setting.
 
 ## Context Files
 
@@ -583,7 +583,7 @@ cat README.md | prime-agent -p "Summarize this text"
 | Option | Description |
 |--------|-------------|
 | `--provider <name>` | Provider (anthropic, openai, google, etc.) |
-| `--model <pattern>` | Model pattern or ID (supports `provider/id` and optional `:<thinking>`) |
+| `--model <pattern>` | Model ID or pattern (supports `provider/id` and optional `:<thinking>`). Discovery providers require an exact ID. |
 | `--api-key <key>` | API key (overrides env vars) |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `--models <patterns>` | Comma-separated patterns for Alt+M cycling |
@@ -704,7 +704,7 @@ prime-agent --thinking high "Solve this complex problem"
 | `PRIME_AGENT_SESSION_DIR` | Override session storage directory (overridden by `--session-dir`) |
 | `PRIME_AGENT_CODING_AGENT_SESSION_DIR` | Legacy alias for `PRIME_AGENT_SESSION_DIR` |
 | `PI_PACKAGE_DIR` | Override package directory (useful for Nix/Guix where store paths tokenize poorly) |
-| `PI_OFFLINE` | Disable startup network operations, including update checks and package update checks |
+| `PI_OFFLINE` | Disable startup network operations, including startup update checks, package update checks, and `models.json` model discovery. The CLI passes it when it launches a daemon worker for its own session. Workers launched from the agents view, by `prime-agent daemon` commands, or by `rlm.create_session` use the daemon's setting. Already-running workers keep their own setting. |
 | `PI_SKIP_VERSION_CHECK` | Skip the Prime Agent version update check at startup. This prevents the release manifest request |
 | `PRIME_AGENT_DIRENV` | Absolute path to the direnv binary for repository daemons on macOS and Linux. If unset or empty, the daemon checks [fixed install folders](docs/daemon.md#daemon-environment), not `PATH`. |
 | `PRIME_AGENT_TELEMETRY` | Override pseudonymous aggregate usage analytics with `1`/`true`/`yes` or `0`/`false`/`no` |

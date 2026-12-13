@@ -135,15 +135,20 @@ export function findExactModelReferenceMatch(
  * Try to match a pattern to a model from the available models list.
  * Returns the matched model or undefined if no match found.
  */
-function tryMatchModel(modelPattern: string, availableModels: Model<Api>[]): Model<Api> | undefined {
+function tryMatchModel(
+	modelPattern: string,
+	availableModels: Model<Api>[],
+	allowPartialMatch?: (model: Model<Api>) => boolean,
+): Model<Api> | undefined {
 	const exactMatch = findExactModelReferenceMatch(modelPattern, availableModels);
 	if (exactMatch) {
 		return exactMatch;
 	}
 	const matches = availableModels.filter(
 		(m) =>
-			m.id.toLowerCase().includes(modelPattern.toLowerCase()) ||
-			m.name?.toLowerCase().includes(modelPattern.toLowerCase()),
+			(allowPartialMatch?.(m) ?? true) &&
+			(m.id.toLowerCase().includes(modelPattern.toLowerCase()) ||
+				m.name?.toLowerCase().includes(modelPattern.toLowerCase())),
 	);
 
 	if (matches.length === 0) {
@@ -235,9 +240,9 @@ function findPreferredDefaultModel(availableModels: Model<Api>[], preferredId?: 
 function parseModelPattern(
 	pattern: string,
 	availableModels: Model<Api>[],
-	options?: { allowInvalidThinkingLevelFallback?: boolean },
+	options?: { allowInvalidThinkingLevelFallback?: boolean; allowPartialMatch?: (model: Model<Api>) => boolean },
 ): ParsedModelResult {
-	const exactMatch = tryMatchModel(pattern, availableModels);
+	const exactMatch = tryMatchModel(pattern, availableModels, options?.allowPartialMatch);
 	if (exactMatch) {
 		return { model: exactMatch, thinkingLevel: undefined, warning: undefined };
 	}
@@ -361,13 +366,19 @@ export interface ResolveCliModelResult {
 	error: string | undefined;
 }
 
+/** The explicitly named provider or a candidate prefix from provider/id. */
+export function cliModelProviderPrefix(cliProvider: string | undefined, cliModel: string): string | undefined {
+	const slash = cliModel.indexOf("/");
+	return cliProvider || (slash === -1 ? undefined : cliModel.slice(0, slash));
+}
+
 /**
  * Resolve a single model from CLI flags.
  *
  * Supports:
  * - --provider <provider> --model <pattern>
  * - --model <provider>/<pattern>
- * - Fuzzy matching (same rules as model scoping: exact id, then partial id/name)
+ * - Fuzzy matching (exact id, then partial id/name) for providers without models.json discovery
  *
  * Note: This does not apply the thinking level by itself, but it may *parse* and
  * return a thinking level from "<pattern>:<thinking>" so the caller can apply it.
@@ -386,7 +397,9 @@ export function resolveCliModel(options: {
 	// Important: use *all* models here, not just models with pre-configured auth.
 	// This allows "--api-key" to be used for first-time setup.
 	const availableModels = modelRegistry.getAll();
-	if (availableModels.length === 0) {
+	const providerPrefix = cliModelProviderPrefix(cliProvider, cliModel);
+	const discoveryProvider = providerPrefix ? modelRegistry.findModelDiscoveryProvider(providerPrefix) : undefined;
+	if (availableModels.length === 0 && !discoveryProvider) {
 		return {
 			model: undefined,
 			warning: undefined,
@@ -398,7 +411,7 @@ export function resolveCliModel(options: {
 		providerMap.set(m.provider.toLowerCase(), m.provider);
 	}
 
-	let provider = cliProvider ? providerMap.get(cliProvider.toLowerCase()) : undefined;
+	const provider = discoveryProvider ?? (providerPrefix ? providerMap.get(providerPrefix.toLowerCase()) : undefined);
 	if (cliProvider && !provider) {
 		return {
 			model: undefined,
@@ -412,21 +425,8 @@ export function resolveCliModel(options: {
 	// interpretation over matching models whose IDs literally contain slashes
 	// (e.g. "zai/glm-5" should resolve to provider=zai, model=glm-5, not to a
 	// vercel-ai-gateway model with id "zai/glm-5").
-	let pattern = cliModel;
-	let inferredProvider = false;
-
-	if (!provider) {
-		const slashIndex = cliModel.indexOf("/");
-		if (slashIndex !== -1) {
-			const maybeProvider = cliModel.substring(0, slashIndex);
-			const canonical = providerMap.get(maybeProvider.toLowerCase());
-			if (canonical) {
-				provider = canonical;
-				pattern = cliModel.substring(slashIndex + 1);
-				inferredProvider = true;
-			}
-		}
-	}
+	const inferredProvider = provider && !cliProvider;
+	let pattern = inferredProvider ? cliModel.slice(cliModel.indexOf("/") + 1) : cliModel;
 
 	// If no provider was inferred from the slash, try exact matches without provider inference.
 	// This handles models whose IDs naturally contain slashes (e.g. OpenRouter-style IDs).
@@ -449,9 +449,11 @@ export function resolveCliModel(options: {
 	}
 
 	const candidates = provider ? availableModels.filter((m) => m.provider === provider) : availableModels;
-	const { model, thinkingLevel, warning } = parseModelPattern(pattern, candidates, {
+	const parseOptions = {
 		allowInvalidThinkingLevelFallback: false,
-	});
+		allowPartialMatch: (model: Model<Api>) => !discoveryProvider && !modelRegistry.hasModelDiscovery(model.provider),
+	};
+	const { model, thinkingLevel, warning } = parseModelPattern(pattern, candidates, parseOptions);
 
 	if (model) {
 		return { model, thinkingLevel, warning, error: undefined };
@@ -469,9 +471,7 @@ export function resolveCliModel(options: {
 		if (exact) {
 			return { model: exact, warning: undefined, thinkingLevel: undefined, error: undefined };
 		}
-		const fallback = parseModelPattern(cliModel, availableModels, {
-			allowInvalidThinkingLevelFallback: false,
-		});
+		const fallback = parseModelPattern(cliModel, availableModels, parseOptions);
 		if (fallback.model) {
 			return {
 				model: fallback.model,
@@ -482,7 +482,7 @@ export function resolveCliModel(options: {
 		}
 	}
 
-	if (provider) {
+	if (provider && !discoveryProvider) {
 		const fallbackModel = buildFallbackModel(provider, pattern, availableModels);
 		if (fallbackModel) {
 			const fallbackWarning = warning
@@ -493,11 +493,12 @@ export function resolveCliModel(options: {
 	}
 
 	const display = provider ? `${provider}/${pattern}` : cliModel;
+	const discoveryHint = !provider && !cliModel.includes("/") ? " For a discovery provider, use provider/id." : "";
 	return {
 		model: undefined,
 		thinkingLevel: undefined,
 		warning,
-		error: `Model "${display}" not found. Use "${APP_NAME} model list" to see available models.`,
+		error: `Model "${display}" not found. Use "${APP_NAME} model list" to see available models.${discoveryHint}`,
 	};
 }
 

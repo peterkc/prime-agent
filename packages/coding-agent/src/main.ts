@@ -46,6 +46,7 @@ import {
 	type AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
+	type ModelOnReplacement,
 } from "./core/agent-session-runtime.js";
 import {
 	type AgentSessionRuntimeDiagnostic,
@@ -60,8 +61,16 @@ import type { ExtensionFactory } from "./core/extensions/types.js";
 import { KeybindingsManager } from "./core/keybindings.js";
 import { installFileLogSink, setLogContext } from "./core/logging.js";
 import type { ModelRegistry } from "./core/model-registry.js";
-import { findInitialModel, resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.js";
+import {
+	cliModelProviderPrefix,
+	findInitialModel,
+	resolveCliModel,
+	resolveModelScope,
+	type ScopedModel,
+	SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS,
+} from "./core/model-resolver.js";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.js";
+import { PRIME_INFERENCE_PROVIDER_ID } from "./core/prime-inference-auth.js";
 import type { CreateAgentSessionOptions } from "./core/sdk.js";
 import {
 	formatMissingSessionCwdPrompt,
@@ -506,37 +515,67 @@ export async function createSessionManager(
 	return readOnly ? SessionManager.inMemory(cwd, sessionDir) : SessionManager.create(cwd, sessionDir);
 }
 
-function buildSessionOptions(
+class StartupModelError extends Error {}
+
+function exitOnStartupModelError(error: unknown): never {
+	if (error instanceof StartupModelError) {
+		console.error(chalk.red(`Error: ${error.message}`));
+		process.exit(1);
+	}
+	throw error;
+}
+
+async function buildSessionOptions(
 	config: AgentSessionRuntimeConfig,
 	scopedModels: ScopedModel[],
 	hasExistingSession: boolean,
 	modelRegistry: ModelRegistry,
 	settingsManager: SettingsManager,
-): {
+	modelLookup: { savedModel: boolean; replacement?: ModelOnReplacement },
+): Promise<{
 	options: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
+	modelFallback: "saved" | "replacement" | undefined;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
-} {
+}> {
 	const options: CreateAgentSessionOptions = {};
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	let cliThinkingFromModel = false;
+	let modelFallback: "saved" | "replacement" | undefined;
 
-	// Model from CLI
-	// - supports --provider <name> --model <pattern>
-	// - supports --model <provider>/<pattern>
 	if (config.model) {
-		const resolved = resolveCliModel({
-			cliProvider: config.provider,
-			cliModel: config.model,
-			modelRegistry,
-		});
+		const selection = { cliProvider: config.provider, cliModel: config.model, modelRegistry };
+		const prefix = cliModelProviderPrefix(config.provider, config.model);
+		let discoveryProvider = prefix ? modelRegistry.findModelDiscoveryProvider(prefix) : undefined;
+		if (discoveryProvider) await modelRegistry.refreshModelDiscovery(discoveryProvider);
+		let resolved = resolveCliModel(selection);
+		if (!discoveryProvider && resolved.model && modelRegistry.hasModelDiscovery(resolved.model.provider)) {
+			discoveryProvider = resolved.model.provider;
+			await modelRegistry.refreshModelDiscovery(discoveryProvider);
+			resolved = resolveCliModel(selection);
+		}
+		if ((resolved.error || resolved.warning) && prefix?.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID) {
+			// A fresh worker may not have loaded this team's authorized models yet.
+			await modelRegistry.refreshAvailableModels({ skipDiscovery: true });
+			await modelRegistry.waitForPendingModelRefreshes(SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS);
+			resolved = resolveCliModel(selection);
+		}
 		if (resolved.warning) {
 			diagnostics.push({ type: "warning", message: resolved.warning });
 		}
 		if (resolved.error) {
-			diagnostics.push({ type: "error", message: resolved.error });
-		}
-		if (resolved.model) {
+			if (discoveryProvider) {
+				if (modelLookup.savedModel) {
+					modelFallback = "saved";
+				} else if (modelLookup.replacement) {
+					options.model = modelLookup.replacement.model;
+					modelFallback = "replacement";
+				} else {
+					throw new StartupModelError(resolved.error);
+				}
+			}
+			diagnostics.push({ type: modelFallback ? "warning" : "error", message: resolved.error });
+		} else if (resolved.model) {
 			options.model = resolved.model;
 			// Allow "--model <pattern>:<thinking>" as a shorthand.
 			// Explicit --thinking still takes precedence (applied later).
@@ -600,7 +639,7 @@ function buildSessionOptions(
 		options.autonomous = mergeAutonomousConfig(undefined, config.autonomous);
 	}
 
-	return { options, cliThinkingFromModel, diagnostics };
+	return { options, cliThinkingFromModel, modelFallback, diagnostics };
 }
 
 function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
@@ -689,6 +728,7 @@ interface PreparedRuntimeServices {
 	scopedModels: ScopedModel[];
 	sessionOptions: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
+	readonly cliApiKeyProvider?: string;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 }
 
@@ -742,6 +782,8 @@ export function createDefaultRuntimeFactory(
 		sessionStartEvent,
 		sessionConfig,
 		sessionOptions: runtimeSessionOptions,
+		runtimeMetadata,
+		modelOnReplacement,
 	}) => {
 		const config = mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
 		const prepared = await prepareRuntimeServices({
@@ -751,6 +793,8 @@ export function createDefaultRuntimeFactory(
 			sessionManager,
 			extensionFactories,
 			sessionOptionsOverride: runtimeSessionOptions,
+			rehydratedSubagent: runtimeMetadata?.rehydratedCompleted,
+			modelOnReplacement,
 		});
 		const { services, sessionOptions, diagnostics } = prepared;
 		const resolvedSessionOptions = resolveRuntimeSessionOptions(sessionOptions, runtimeSessionOptions);
@@ -789,6 +833,7 @@ export function createDefaultRuntimeFactory(
 			...created,
 			services,
 			diagnostics,
+			cliApiKeyProvider: prepared.cliApiKeyProvider,
 		};
 	};
 }
@@ -800,8 +845,11 @@ async function prepareRuntimeServices(options: {
 	sessionManager: SessionManager;
 	extensionFactories?: ExtensionFactory[];
 	sessionOptionsOverride?: CreateAgentSessionOptions;
+	rehydratedSubagent?: boolean;
+	modelOnReplacement?: ModelOnReplacement;
+	servicesOnly?: true;
 }): Promise<PreparedRuntimeServices> {
-	const { config, sessionManager } = options;
+	const { config, sessionManager, modelOnReplacement } = options;
 	const effectiveAgentDir = config.agentDir ?? options.agentDir;
 	const authStorage = AuthStorage.create(join(effectiveAgentDir, "auth.json"), {
 		usePrimeCliConfig: effectiveAgentDir === options.agentDir,
@@ -845,6 +893,20 @@ async function prepareRuntimeServices(options: {
 		})),
 	];
 
+	if (options.servicesOnly) {
+		return { services, diagnostics, scopedModels: [], sessionOptions: {}, cliThinkingFromModel: false };
+	}
+
+	// Rehydrated subagents restore from their own session, not the parent's CLI model.
+	const resolveModel = !options.sessionOptionsOverride?.model && !options.rehydratedSubagent;
+	// An ID prefix can belong to a different provider (for example, an OpenRouter ID).
+	const explicitProvider = resolveModel && config.model ? config.provider : undefined;
+	const earlyAuthProvider =
+		explicitProvider &&
+		(modelRegistry.findModelDiscoveryProvider(explicitProvider) ??
+			(explicitProvider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
+	if (config.apiKey && earlyAuthProvider) authStorage.setRuntimeApiKey(earlyAuthProvider, config.apiKey);
+
 	const modelPatterns = config.models ?? settingsManager.getEnabledModels();
 	const scopedModels =
 		modelPatterns && modelPatterns.length > 0 ? await resolveModelScope(modelPatterns, modelRegistry) : [];
@@ -853,19 +915,37 @@ async function prepareRuntimeServices(options: {
 	const {
 		options: sessionOptions,
 		cliThinkingFromModel,
+		modelFallback,
 		diagnostics: sessionOptionDiagnostics,
-	} = buildSessionOptions(config, scopedModels, hasExistingSession, modelRegistry, settingsManager);
+	} = await buildSessionOptions(
+		resolveModel ? config : { ...config, model: undefined },
+		scopedModels,
+		hasExistingSession,
+		modelRegistry,
+		settingsManager,
+		{ savedModel: existingSession.model !== null, replacement: modelOnReplacement },
+	);
 	diagnostics.push(...sessionOptionDiagnostics);
 
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
+	let cliApiKeyProvider = modelOnReplacement?.cliApiKeyProvider;
 	if (config.apiKey) {
-		if (!effectiveSessionModel) {
-			diagnostics.push({
-				type: "error",
-				message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
-			});
-		} else {
-			authStorage.setRuntimeApiKey(effectiveSessionModel.provider, config.apiKey);
+		cliApiKeyProvider = earlyAuthProvider ?? cliApiKeyProvider;
+		const effectiveProvider =
+			effectiveSessionModel?.provider ?? (modelFallback === "saved" ? existingSession.model?.provider : undefined);
+		if (effectiveProvider === undefined) {
+			if (!options.rehydratedSubagent && !modelFallback) {
+				diagnostics.push({
+					type: "error",
+					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+				});
+			}
+		} else if (
+			effectiveProvider !== earlyAuthProvider &&
+			(!modelFallback || effectiveProvider === cliApiKeyProvider)
+		) {
+			authStorage.setRuntimeApiKey(effectiveProvider, config.apiKey);
+			if (!options.sessionOptionsOverride?.model) cliApiKeyProvider = effectiveProvider;
 		}
 	}
 
@@ -874,6 +954,7 @@ async function prepareRuntimeServices(options: {
 		scopedModels,
 		sessionOptions,
 		cliThinkingFromModel,
+		cliApiKeyProvider,
 		diagnostics,
 	};
 }
@@ -1413,7 +1494,7 @@ export async function main(args: string[], options?: MainOptions) {
 			agentDir,
 			sessionManager,
 			extensionFactories: options?.extensionFactories,
-		});
+		}).catch(exitOnStartupModelError);
 		const { services, scopedModels } = prepared;
 		const { settingsManager } = services;
 
@@ -1475,6 +1556,7 @@ export async function main(args: string[], options?: MainOptions) {
 						agentDir,
 						sessionManager: attachedSessionManager,
 						extensionFactories: options?.extensionFactories,
+						servicesOnly: true,
 					});
 					return createInteractiveModeUiServicesFromServices({
 						services: attachedPrepared.services,
@@ -1674,7 +1756,7 @@ export async function main(args: string[], options?: MainOptions) {
 			console.error(chalk.red(`Error: ${error.message}`));
 			process.exit(1);
 		}
-		throw error;
+		return exitOnStartupModelError(error);
 	}
 	const { services, session } = runtime;
 	installOwnedSessionRecoveryTracking(runtime);

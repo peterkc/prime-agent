@@ -1069,14 +1069,14 @@ export class ModelRegistry {
 	 * Reload local state and private authorization. Public Prime Inference models
 	 * return from the disk/bundled fallback immediately and refresh in the background.
 	 */
-	async refreshAvailableModels(): Promise<Model<Api>[]> {
+	async refreshAvailableModels(options?: { skipDiscovery?: boolean }): Promise<Model<Api>[]> {
 		this.startCatalogRefreshTimer();
 		return this.runSerializedEntitlementRefresh(async () => {
 			const previousPrivateModelIds = new Set(this.authorizedPrivatePrimeInferenceModelIds);
 			const previousTeamId = this.authorizedPrivatePrimeInferenceTeamId;
 			const previousPrivateModels = this.authorizedPrivatePrimeInferenceModels;
 			this.refresh();
-			await this.refreshDiscoveredModels();
+			if (!options?.skipDiscovery) await this.refreshDiscoveredModels();
 			const cachePath = this.primeInferenceCatalogCachePath();
 			if (cachePath) {
 				const primeInferenceApiKey = await this.authStorage.getApiKey(PRIME_INFERENCE_PROVIDER_ID);
@@ -1133,8 +1133,26 @@ export class ModelRegistry {
 		return { settings, fingerprint, headers };
 	}
 
-	private async refreshDiscoveredModels(): Promise<void> {
+	hasModelDiscovery(provider: string): boolean {
+		return this.discoveryConfigs.has(provider);
+	}
+
+	findModelDiscoveryProvider(name: string): string | undefined {
+		const lower = name.toLowerCase();
+		return [...this.discoveryConfigs.keys()].find((provider) => provider.toLowerCase() === lower);
+	}
+
+	/** Refresh one provider's models.json discovery without starting the background catalog refreshes. */
+	async refreshModelDiscovery(provider: string): Promise<void> {
+		if (!isOfflineModeEnabled() && this.hasModelDiscovery(provider)) {
+			await this.runSerializedEntitlementRefresh(() => this.refreshDiscoveredModels(provider));
+		}
+	}
+
+	private async refreshDiscoveredModels(targetProvider?: string): Promise<void> {
+		if (isOfflineModeEnabled()) return;
 		for (const [provider, config] of [...this.discoveryConfigs]) {
+			if (targetProvider !== undefined && provider !== targetProvider) continue;
 			let failure = "auth resolution";
 			try {
 				const request = await this.discoveryFingerprint(provider, config);

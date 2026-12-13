@@ -40,7 +40,13 @@ const primeInference = (id: string) =>
 const zaiDirect = model({ id: "glm-5", provider: "zai", baseUrl: "https://open.bigmodel.cn/api/paas/v4" });
 const zaiGateway = model({ id: "zai/glm-5", provider: "vercel-ai-gateway", baseUrl: "https://ai-gateway.vercel.sh" });
 
-const cliRegistry = (models: AnyModel[]): CliRegistry => ({ getAll: () => models }) as unknown as CliRegistry;
+const cliRegistry = (models: AnyModel[], discovery?: string): CliRegistry =>
+	({
+		getAll: () => models,
+		findModelDiscoveryProvider: (name: string) =>
+			discovery?.toLowerCase() === name.toLowerCase() ? discovery : undefined,
+		hasModelDiscovery: (name: string) => name === discovery,
+	}) as unknown as CliRegistry;
 
 describe("resolveModelScopeFromModels", () => {
 	test("resolves scope patterns, thinking suffixes, and provider-qualified ids", () => {
@@ -100,9 +106,14 @@ describe("resolveCliModel", () => {
 			{ provider: "openrouter", id: "qwen/qwen3-coder:exacto" },
 		],
 		[
-			"a <pattern>:<thinking> suffix",
+			"a fuzzy model with a thinking suffix",
 			{ pattern: "sonnet:high" },
 			{ provider: "anthropic", id: "claude-sonnet-4-5", thinking: "high" },
+		],
+		[
+			"the first exact match for a shared bare ID",
+			{ pattern: "gpt-4o", models: [gpt4o, model({ provider: "openrouter", id: "gpt-4o" })] },
+			{ provider: "openai", id: "gpt-4o" },
 		],
 		// An exact id match beats provider inference, and an invalid :suffix stays part of the id.
 		[
@@ -137,6 +148,28 @@ describe("resolveCliModel", () => {
 		expect(result.model?.provider).toBe(expected.provider);
 		expect(result.model?.id).toBe(expected.id);
 		expect(result.thinkingLevel).toBe(expected.thinking);
+	});
+
+	test("keeps a Bedrock inference profile ARN as a custom model ID", () => {
+		const id = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/example";
+		const result = resolveCliModel({
+			cliProvider: "amazon-bedrock",
+			cliModel: id,
+			modelRegistry: cliRegistry(getModels("amazon-bedrock")),
+		});
+
+		expect(result.error).toBeUndefined();
+		expect(result.model).toMatchObject({ provider: "amazon-bedrock", api: "bedrock-converse-stream", id });
+	});
+
+	test("excludes discovery providers only from fuzzy matches", () => {
+		const discoveryModel = model({ provider: "discovery", id: "sonnet-new" });
+		const gatewayModel = model({ provider: "openrouter", id: "discovery/missing-latest" });
+		const modelRegistry = cliRegistry([discoveryModel, gatewayModel, ...allModels], "discovery");
+		expect(resolveCliModel({ cliModel: "discovery/missing", modelRegistry }).error).toContain("not found");
+		expect(resolveCliModel({ cliModel: "sonnet:high", modelRegistry }).model).toBe(sonnet);
+		expect(resolveCliModel({ cliModel: "sonnet-new:high", modelRegistry }).model).toBe(discoveryModel);
+		expect(resolveCliModel({ cliModel: "unknown", modelRegistry }).error).toContain("use provider/id");
 	});
 
 	test.each<[string, AnyModel[], string]>([
