@@ -181,7 +181,8 @@ Normal interactive sessions use resident workers:
 - Workers monitor the public supervisor socket. If it disappears, one worker acquires an atomic launch lease and starts a replacement supervisor.
 - A replacement supervisor adopts live workers and their active-session IDs.
 - A worker crash affects one root tree. Recovery retries after 250 ms, 1 second, and 5 seconds; three failures mark that root failed.
-- `prime-agent shutdown` stops the supervisor and all workers; `--force` also terminates unresponsive worker process groups and tracked children.
+- `prime-agent shutdown` stops all daemons and their workers. `--force` skips confirmation and kills unresponsive daemons, worker process groups, and tracked children.
+- `prime-agent shutdown --socket <path>` stops one reachable daemon without prompting. `--daemon-socket` is an alias. The command waits for the socket to stop accepting connections. It never kills processes or deletes socket files, and rejects `--force`. For a stale socket in the default socket directory, use `prime-agent doctor --fix`. Elsewhere, remove the socket file by hand only after confirming no daemon listens on it. If the daemon accepts connections but does not send a hello or is still listening after the wait, retry the same targeted command or run `prime-agent doctor`. `--json` prints `{stopped, failed}`, including targeted shutdown failures.
 
 There is no fixed session, worker, client, or workload cap in this layer.
 

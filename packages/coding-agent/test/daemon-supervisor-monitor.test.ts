@@ -210,6 +210,22 @@ interface DeferredRecoveryHarness {
 	deferWorkerRecovery(worker: DeferredRecoveryWorker, error: Error): void;
 }
 
+function writeScopedAdmission(registryDir: string, socketPath: string): void {
+	const now = new Date().toISOString();
+	writeFileSync(
+		join(registryDir, "shutdown-admission.json"),
+		JSON.stringify({
+			version: 1,
+			token: "target-shutdown",
+			pid: process.pid,
+			socketPath,
+			createdAt: now,
+			updatedAt: now,
+			expiresAt: new Date(Date.now() + 5000).toISOString(),
+		}),
+	);
+}
+
 function recoveryDeniedError(code: "supervisor_recovery_cancelled" | "supervisor_generation_stale"): Error {
 	return Object.assign(new Error(code), { code });
 }
@@ -791,12 +807,22 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(enoentFailure?.message).not.toContain("ulimit");
 	});
 
-	it("commits the startup marker after durable worker publication", async () => {
+	it("accepts a peer worker during targeted shutdown and publishes it before startup commit", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-committed-gate-test-"));
 		const descriptorDir = join(root, "descriptors");
 		const markerPath = join(root, "startup-marker");
 		mkdirSync(descriptorDir, { recursive: true });
 		supervisorRegistryDirs.add(root);
+		process.env[supervisorRegistryDirEnv] = join(root, "owners");
+		const registryDir = process.env[supervisorRegistryDirEnv];
+		const socketPath = join(root, "peer.sock");
+		const ownership = await acquireDaemonSupervisorOwnership({
+			socketPath,
+			descriptorDir,
+			generation: "peer",
+			appVersion: "test",
+			agentDir: root,
+		});
 		workerLaunchTestState.capture = true;
 		workerLaunchTestState.forceMissingProcessStartId = true;
 		workerLaunchTestState.fixtureMode = "successful-gate";
@@ -820,10 +846,10 @@ describe("daemon worker supervisor monitoring", () => {
 			...createSupervisorSnapshotState(),
 			defaultSessionConfig: { cwd: root, agentDir: root },
 			descriptorDir,
-			socketPath: join(root, "supervisor.sock"),
+			socketPath,
+			ownership,
 			workers,
 			shuttingDown: false,
-			assertRecoveryAllowed: vi.fn(async () => undefined),
 			connectWorker,
 			subscribeWorker: vi.fn(async () => undefined),
 			refreshWorkerSummaries: vi.fn(async () => undefined),
@@ -835,7 +861,13 @@ describe("daemon worker supervisor monitoring", () => {
 			}): Promise<{ descriptor: { lifecycle: string } }>;
 		};
 
-		const worker = await supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } });
+		let worker: { descriptor: { lifecycle: string } };
+		try {
+			writeScopedAdmission(registryDir, join(root, "target.sock"));
+			worker = await supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } });
+		} finally {
+			await ownership.release();
+		}
 
 		expect(readFileSync(markerPath, "utf8")).toBe("start\n");
 		expect(connectWorker).toHaveBeenCalledOnce();
@@ -1976,6 +2008,54 @@ describe("daemon worker supervisor monitoring", () => {
 		await recovery;
 
 		expect(worker.recovery).toBeUndefined();
+	});
+
+	it("relaunches a crashed peer worker while shutdown holds another socket", async () => {
+		vi.useFakeTimers();
+		const root = mkdtempSync(join(tmpdir(), "prime-scoped-recovery-"));
+		supervisorRegistryDirs.add(root);
+		process.env[supervisorRegistryDirEnv] = root;
+		const socketPath = join(root, "peer.sock");
+		const ownership = await acquireDaemonSupervisorOwnership({
+			socketPath,
+			descriptorDir: root,
+			generation: "peer",
+			appVersion: "test",
+			agentDir: root,
+		});
+		try {
+			writeScopedAdmission(root, join(root, "target.sock"));
+			const command = { type: "create", config: { cwd: root, agentDir: root } } as const;
+			const worker = {
+				descriptor: {
+					workerId: "crashed-worker",
+					pid: process.pid,
+					ownerClientId: "peer-client",
+					lifecycle: "recovering",
+				},
+				transientCreateCommand: command,
+				launchEnv: {},
+				intentionalStop: false,
+			};
+			const launchWorker = vi.fn(async () => worker);
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				socketPath,
+				ownership,
+				shuttingDown: false,
+				workers: new Map([[worker.descriptor.workerId, worker]]),
+				processIdentity: () => "gone",
+				recoverUncertainWorkerOperations: async () => {},
+				launchWorker,
+			}) as { recoverWorker(worker: object): Promise<void> };
+
+			const recovery = supervisor.recoverWorker(worker);
+			await vi.advanceTimersByTimeAsync(250);
+			await recovery;
+
+			expect(launchWorker).toHaveBeenCalledExactlyOnceWith(command, worker, "peer-client");
+		} finally {
+			await ownership.release();
+		}
 	});
 
 	it("fails closed after pid reuse without fresh runtime context", async () => {

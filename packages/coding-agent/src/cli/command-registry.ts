@@ -178,10 +178,15 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
 	},
 	{
 		path: ["shutdown"],
-		usage: "shutdown [--force] [--json]",
-		summary: "Stop every agent and background service",
-		description: "Without --force, an interactive confirmation is required. --force also kills unresponsive workers.",
-		options: ["--force  Skip confirmation and kill unresponsive processes", "--json   Print JSON"],
+		usage: "shutdown [--force | --socket <path>] [--json]",
+		summary: "Stop one reachable daemon or all daemons",
+		description:
+			"Without --force, all-daemon shutdown requires interactive confirmation. With --socket, stop one reachable daemon without prompting and wait for its socket to stop listening. --socket cannot be combined with --force.",
+		options: [
+			"--socket <path>  Stop one reachable daemon; never kill processes or delete socket files (alias: --daemon-socket)",
+			"--force  Skip all-daemon confirmation and kill unresponsive daemons and worker process groups",
+			"--json   Print {stopped, failed}, including targeted errors. All-daemon command errors still throw.",
+		],
 	},
 	{
 		path: ["mcp"],

@@ -4,6 +4,7 @@ import { AuthStorage } from "../core/auth-storage.js";
 import { runMcpManagementCommand } from "../core/mcp/mcp-command.js";
 import { SettingsManager } from "../core/settings-manager.js";
 import { handlePackageCommand, isSelfUpdateSource } from "../package-manager-cli.js";
+import { normalizeSocketPath } from "../utils/daemon-socket-path.js";
 import { INTERNAL_RUNTIME_COMMAND_MARKER, parseArgs } from "./args.js";
 import {
 	findCommandSuggestion,
@@ -15,7 +16,7 @@ import {
 	REMOVED_COMMAND_NAMES,
 } from "./command-registry.js";
 import { handleDaemonCommand } from "./daemon-command.js";
-import { runPs, runReap, runShutdownAll } from "./daemon-ps.js";
+import { printShutdownResult, runPs, runReap, runShutdownAll, runShutdownSocket } from "./daemon-ps.js";
 import { runRestart, runRestartReadiness } from "./daemon-restart.js";
 import { DAEMON_UPDATE_RESTART_COORDINATOR_FLAG } from "./daemon-update-restart.js";
 import { extractHelpCommandPath, rotateGlobalFlagsBeforeCommand } from "./global-flags.js";
@@ -307,9 +308,33 @@ async function runIncidentCommand(args: string[]): Promise<PublicCommandResult> 
 }
 
 async function runShutdown(args: string[]): Promise<PublicCommandResult> {
+	const isSocketOption = (arg: string) => arg === "--socket" || arg === "--daemon-socket";
+	const socketIndex = args.findIndex(isSocketOption);
+	let socketPath: string | undefined;
+	if (socketIndex !== -1) {
+		socketPath = args[socketIndex + 1];
+		if (!socketPath || socketPath.startsWith("-")) return fail(`${args[socketIndex]} requires a path`);
+		const duplicate = args.slice(socketIndex + 2).find(isSocketOption);
+		if (duplicate) return fail(`Duplicate shutdown option: ${duplicate}`);
+		args = [...args.slice(0, socketIndex), ...args.slice(socketIndex + 2)];
+	}
 	const options = parseBooleanOptions(args, new Set(["--force", "--json"]), "shutdown");
 	if (!options) return HANDLED;
-	await runShutdownAll(options.has("--json"), options.has("--force"));
+	const json = options.has("--json");
+	const force = options.has("--force");
+	if (socketPath !== undefined) {
+		if (force) {
+			printShutdownResult(
+				json,
+				[],
+				[{ socketPath: normalizeSocketPath(socketPath), reason: "--socket cannot be combined with --force." }],
+			);
+			return HANDLED;
+		}
+		await runShutdownSocket(socketPath, json);
+	} else {
+		await runShutdownAll(json, force);
+	}
 	return HANDLED;
 }
 

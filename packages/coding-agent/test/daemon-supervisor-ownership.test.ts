@@ -383,6 +383,30 @@ describe("daemon supervisor ownership registry", () => {
 		}
 	});
 
+	it("refuses ownership of both sockets under a version-one global shutdown record", async () => {
+		const paths = createPaths();
+		mkdirSync(paths.registryDir, { recursive: true, mode: 0o700 });
+		process.env[registryDirEnv] = paths.registryDir;
+		const now = new Date().toISOString();
+		writeFileSync(
+			join(paths.registryDir, "shutdown-admission.json"),
+			JSON.stringify({
+				version: 1,
+				token: "legacy-global",
+				pid: process.pid,
+				createdAt: now,
+				updatedAt: now,
+				expiresAt: new Date(Date.now() + 5000).toISOString(),
+			}),
+		);
+
+		for (const socketPath of [paths.socketPath, join(paths.root, "peer.sock")]) {
+			await expect(isDaemonShutdownAdmissionActive(socketPath)).resolves.toBe(true);
+			const claim = acquire({ ...paths, socketPath }).then((owner) => owner.release());
+			await expect(claim).rejects.toMatchObject({ code: "daemon_shutdown_in_progress" });
+		}
+	});
+
 	it("does not resurrect the shutdown admission when release overtakes an in-flight renew", async () => {
 		const paths = createPaths();
 		mkdirSync(paths.registryDir, { recursive: true, mode: 0o700 });

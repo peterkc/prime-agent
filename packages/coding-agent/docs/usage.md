@@ -186,7 +186,7 @@ prime-agent notify [--daemon-socket <path>] [--json] <session> -- <message>
 prime-agent schedule <list|add|cancel>
 prime-agent status
 prime-agent doctor [--fix]
-prime-agent shutdown [--force]
+prime-agent shutdown [--force | --socket <path>] [--json]
 
 prime-agent package install <source> [--local]
 prime-agent package remove <source> [--local]

@@ -35,6 +35,7 @@ import {
 	signalProcessGroupIfHeld,
 	spawnSyncHidden,
 } from "../utils/child-process.js";
+import { canonicalDaemonSocketPath } from "../utils/daemon-socket-path.js";
 import { canonicalizePath } from "../utils/paths.js";
 import { formatDaemonListTable } from "./daemon-ps-format.js";
 import { promptYesNo } from "./daemon-stop-confirm.js";
@@ -627,6 +628,74 @@ export async function runShutdownAll(json: boolean, force: boolean): Promise<voi
 	}
 }
 
+export async function runShutdownSocket(target: string, json: boolean): Promise<void> {
+	const socketPath = normalizeSocketPath(target);
+	let admission: Awaited<ReturnType<typeof acquireDaemonShutdownAdmission>> | undefined;
+	let reason: string | undefined;
+	try {
+		const identity = canonicalDaemonSocketPath(socketPath);
+		const defaultDir = defaultDaemonSocketDir();
+		const inDefaultDir =
+			process.platform !== "win32" &&
+			dirname(identity) === dirname(canonicalDaemonSocketPath(join(defaultDir, "daemon.sock")));
+		// Directory aliases still need the shared default directory's permission checks.
+		const checkDirectory = () => assertExistingSharedDefaultDaemonSocketDir(inDefaultDir ? undefined : socketPath);
+		checkDirectory();
+		if (isWorkerSocketPath(inDefaultDir ? join(defaultDir, basename(socketPath)) : socketPath)) {
+			throw new Error("not a daemon socket");
+		}
+		const isPipe = process.platform === "win32" && socketPath.startsWith("\\\\.\\pipe\\");
+		const staleHint = inDefaultDir
+			? `Use ${APP_NAME} doctor --fix for stale sockets.`
+			: "You can remove the socket file by hand once no daemon listens on it.";
+		const unreachable = `daemon is unreachable.${isPipe ? "" : ` ${staleHint}`}`;
+		if (!isPipe) {
+			const stat = lstatSync(socketPath, { throwIfNoEntry: false });
+			if (!stat) throw new Error(`no socket at ${socketPath}`);
+			if (!stat.isSocket()) throw new Error("not a daemon socket");
+		}
+		const retryHint = `Run the same ${APP_NAME} shutdown --socket command again or use ${APP_NAME} doctor.`;
+		admission = await acquireDaemonShutdownAdmission(identity);
+		checkDirectory();
+		const client = new DaemonClient(socketPath);
+		if (!(await connectDaemonIfListening(client, 1000))) throw new Error(unreachable);
+		try {
+			const hello = await client.waitForHello(1500).catch(() => undefined);
+			const reportedPath = hello?.supervisorSocketPath ?? hello?.socketPath;
+			if (typeof reportedPath !== "string" || reportedPath.length === 0) {
+				throw new Error(`daemon is listening but not ready (no usable hello). ${retryHint}`);
+			}
+			if (canonicalDaemonSocketPath(reportedPath) !== identity) {
+				throw new Error(`daemon hello identifies a different socket: ${reportedPath}`);
+			}
+			await admission.assertOrRenew();
+			checkDirectory();
+			await client.request({ type: "shutdown", force: false }, 1500).catch(() => {
+				// The daemon may close before replying. Check the socket below.
+			});
+		} finally {
+			client.close();
+		}
+		if (!(await waitForDaemonToStopListening(socketPath))) {
+			throw new Error(`daemon is still listening. ${retryHint}`);
+		}
+	} catch (error) {
+		reason = error instanceof Error ? error.message : String(error);
+	} finally {
+		try {
+			await admission?.release();
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			reason = `${reason ?? "daemon stopped"}; could not release shutdown admission: ${detail}`;
+		}
+	}
+	if (reason === undefined) {
+		printShutdownResult(json, [{ socketPath, action: "stopped background service" }], []);
+	} else {
+		printShutdownResult(json, [], [{ socketPath, reason }]);
+	}
+}
+
 async function runShutdownAllConverging(
 	json: boolean,
 	force: boolean,
@@ -725,7 +794,14 @@ async function runShutdownAllConverging(
 	if (force) {
 		await terminateVerifiedResiduals(stopped, failed, handledPids, reportedFailures, assertAdmission);
 	}
+	printShutdownResult(json, stopped, failed);
+}
 
+export function printShutdownResult(
+	json: boolean,
+	stopped: readonly { socketPath: string; action: string }[],
+	failed: readonly { socketPath: string; reason: string }[],
+): void {
 	if (json) {
 		if (failed.length > 0) {
 			process.exitCode = 1;
@@ -1344,7 +1420,10 @@ async function shutdownDaemon(socketPath: string, force: boolean): Promise<boole
 	} finally {
 		client.close();
 	}
+	return waitForDaemonToStopListening(socketPath);
+}
 
+async function waitForDaemonToStopListening(socketPath: string): Promise<boolean> {
 	const deadline = Date.now() + 5000;
 	while (Date.now() < deadline) {
 		if (!(await canConnectToDaemon(new DaemonClient(socketPath), 250))) {

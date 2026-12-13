@@ -1,0 +1,1 @@
+- Added `prime-agent shutdown --socket <path>` (alias `--daemon-socket`) to stop one reachable daemon without killing processes or deleting socket files. Targeted shutdown rejects `--force` and reports success or failure with `--json`.
