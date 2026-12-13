@@ -125,10 +125,10 @@ function markStarted(phase: ActionPhase): ActionPhase {
 	}
 }
 
-function requeueUnwritten(phase: UnwrittenPhase, chargeMiss: boolean): "exhausted" | ActionPhase {
-	if (!chargeMiss) return { kind: "queued", missedNextTurn: phase.missedNextTurn };
+function requeueUnwritten(phase: UnwrittenPhase, chargeMiss: boolean): "exhausted" | UnwrittenPhase {
+	if (!chargeMiss) return phase;
 	if (phase.missedNextTurn) return "exhausted";
-	return { kind: "queued", missedNextTurn: true };
+	return { ...phase, missedNextTurn: true };
 }
 
 function toHeldRow(a: Action, paused: boolean) {

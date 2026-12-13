@@ -1,0 +1,1 @@
+- Added stateful model tests for daemon input delivery and restart.
