@@ -1,1 +1,1 @@
-- Fixed the loss of unwritten next-turn notes after an interrupted or failed turn.
+- Fixed the loss of unwritten next-turn notes after an interrupted or failed turn. Notes get one retry after a failed attempt and no longer disrupt later turns if that retry fails.

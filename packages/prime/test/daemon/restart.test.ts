@@ -784,7 +784,8 @@ it("recovers one saved note and one model-context copy after a committed append 
 			.flatMap((entry) =>
 				entry.type === "custom_message" && entry.customType === note.message.customType ? [entry.content] : [],
 			);
-	await inputController.admit(note).accepted;
+	const ticket = inputController.admit(note);
+	await ticket.accepted;
 	await prompt("first trigger");
 	expect(injected).toHaveBeenCalledTimes(1);
 	expect(committed).toEqual([true, true]);
@@ -810,6 +811,7 @@ it("recovers one saved note and one model-context copy after a committed append 
 		durable: [note.message.content],
 		requestNoteCounts: [1],
 	});
+	await expect(ticket.completed).resolves.toBeUndefined();
 });
 
 it("logs recovered input preparation failure without replay", async () => {
@@ -901,18 +903,145 @@ it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
 	},
 );
 
+it("exhausts only the next-turn note that misses twice (#211)", async () => {
+	const writtenEarly = nextTurnNote("already written");
+	const exhausted = nextTurnNote("same content");
+	const between = nextTurnNote("between");
+	const sameContent = nextTurnNote("same content");
+	const thrown = new Error("fixture run failed");
+	const seen: (readonly SessionInput[])[] = [];
+	const written: SessionInput[] = [];
+	const inject = vi.fn<SessionInputPort["inject"]>(async () => {});
+	const f = controllerFixture({
+		inject,
+		async run(inputs) {
+			seen.push(inputs);
+			if (seen.length === 1) {
+				await f.controller.drain("turn_end");
+				if (inputs.includes(writtenEarly)) {
+					written.push(writtenEarly);
+					f.controller.delivered(writtenEarly);
+				}
+				throw thrown;
+			}
+			if (seen.length === 2) return true;
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				f.controller.delivered(input);
+			}
+			return true;
+		},
+	});
+	const firstTrigger = { type: "user", behavior: "prompt", text: "throwing trigger" } as const;
+	const steer = { type: "user", behavior: "steer", text: "injected" } as const;
+	const earlyTicket = f.controller.admit(writtenEarly);
+	const exhaustedTicket = f.controller.admit(exhausted);
+	const completion = vi.fn();
+	void exhaustedTicket.completed.then(() => completion("completed"), completion);
+	const firstTicket = f.controller.admit(firstTrigger);
+	const injectedTicket = f.controller.admit(steer);
+	await f.controller.waitForIdle();
+	expect(inject.mock.calls).toEqual([[[steer]]]);
+	await expect(firstTicket.completed).rejects.toBe(thrown);
+	await expect(injectedTicket.completed).rejects.toBe(thrown);
+	await expect(earlyTicket.completed).resolves.toBeUndefined();
+	expect(completion).not.toHaveBeenCalled();
+
+	const betweenTicket = f.controller.admit(between);
+	const sameTicket = f.controller.admit(sameContent);
+	const brokerMessage = { customType: "agent_message", content: "unsaved broker trigger", display: true };
+	const broker = f.controller.admitCotal(brokerMessage, "followUp");
+	const brokerRejected = expect(broker).rejects.toMatchObject({ code: "input_not_delivered" });
+	await f.controller.waitForIdle();
+	await brokerRejected;
+	const afterSecond = completion.mock.calls.slice();
+
+	const thirdTrigger = { type: "user", behavior: "prompt", text: "third trigger" } as const;
+	const thirdTicket = f.controller.admit(thirdTrigger);
+	await f.controller.waitForIdle();
+	expect({ afterSecond, seen, written }).toEqual({
+		afterSecond: [[expect.objectContaining({ code: "input_not_delivered" })]],
+		seen: [
+			[firstTrigger, writtenEarly, exhausted],
+			[
+				{ type: "custom", message: brokerMessage, triggerTurn: true, behavior: "followUp" },
+				exhausted,
+				between,
+				sameContent,
+			],
+			[thirdTrigger, between, sameContent],
+		],
+		written: [writtenEarly, between, sameContent],
+	});
+	expect(written.at(-1)).toBe(sameContent);
+	await expect(exhaustedTicket.delivered).rejects.toMatchObject({ code: "input_not_delivered" });
+	await Promise.all([betweenTicket.completed, sameTicket.completed, thirdTicket.completed]);
+});
+
+it.each(["stopped commit", "stopped throw", "live handled trigger"] as const)(
+	"preserves a missed next-turn note after a %s (#211)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const note = nextTurnNote("pending note");
+		const written: SessionInput[] = [];
+		const run = vi
+			.fn<SessionInputPort["run"]>(async (inputs) => {
+				for (const input of inputs) {
+					if (input.type === "custom") written.push(input);
+					f.controller.delivered(input);
+				}
+				return true;
+			})
+			.mockResolvedValueOnce(true)
+			.mockImplementationOnce(async ([trigger]) => {
+				selected.resolve();
+				await finish.promise;
+				if (ending === "stopped throw") throw new Error("fixture run failed after stop");
+				if (ending === "stopped commit") return true;
+				f.controller.notDelivered(trigger, { handled: true });
+				return false;
+			});
+		const f = controllerFixture({ run });
+		const ticket = f.controller.admit(note);
+		const completion = vi.fn();
+		void ticket.completed.then(completion, completion);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "first miss" });
+		await f.controller.waitForIdle();
+		expect(f.controller.queuedCount).toBe(1);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+		await selected.promise;
+		if (ending !== "live handled trigger") f.controller.suspend("user-stop");
+		finish.resolve();
+		await f.controller.waitForIdle();
+		expect(run).toHaveBeenCalledTimes(2);
+		expect(run.mock.calls[1][0]).toContain(note);
+		expect(f.controller.queuedCount).toBe(1);
+		expect(completion).not.toHaveBeenCalled();
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		await f.controller.waitForIdle();
+		expect(written).toEqual([note]);
+		await expect(ticket.completed).resolves.toBeUndefined();
+		expect(run).toHaveBeenCalledTimes(3);
+	},
+);
+
 it("holds a selected note once when the suspended run throws, then restores it on a new trigger (#211)", async () => {
 	const selected = Promise.withResolvers<void>();
 	const finish = Promise.withResolvers<void>();
 	const note = nextTurnNote("selected note");
-	const oldRun = vi.fn<SessionInputPort["run"]>(async (inputs) => {
-		for (const input of inputs) if (input.type === "user") old.controller.delivered(input);
-		selected.resolve();
-		await finish.promise;
-		throw new Error("fixture run failed during restart");
-	});
+	const oldRun = vi
+		.fn<SessionInputPort["run"]>(async (inputs) => {
+			for (const input of inputs) if (input.type === "user") old.controller.delivered(input);
+			selected.resolve();
+			await finish.promise;
+			throw new Error("fixture run failed during restart");
+		})
+		.mockResolvedValueOnce(true);
 	const old = controllerFixture({ run: oldRun });
 	old.controller.admit(note);
+	old.controller.admit({ type: "user", behavior: "prompt", text: "first miss" });
+	await old.controller.waitForIdle();
 	old.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
 	await selected.promise;
 	old.controller.suspend("restart");
@@ -921,7 +1050,8 @@ it("holds a selected note once when the suspended run throws, then restores it o
 	old.controller.hold(old.lease);
 	const path = `${old.lease.sessionPath}.held-inputs.json`;
 	expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ input: note }]);
-	expect(oldRun).toHaveBeenCalledTimes(1);
+	expect(oldRun).toHaveBeenCalledTimes(2);
+	expect(oldRun.mock.calls[1][0]).toContain(note);
 	expect(old.controller.queuedCount).toBe(0);
 
 	// Restart replaces the controller and uses the same durable held-input file.
