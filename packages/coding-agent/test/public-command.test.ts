@@ -134,10 +134,10 @@ describe("public command routing", () => {
 				explicitAgentsView: false,
 			},
 		],
-		[
-			["help", "me", "fix", "this"],
-			{ handled: false, args: ["help", "me", "fix", "this"], explicitAgentsView: false },
-		],
+		[["ps"], { handled: false, args: ["ps"], explicitAgentsView: false }],
+		[["help me fix this"], { handled: false, args: ["help me fix this"], explicitAgentsView: false }],
+		[["-p", "help", "create"], { handled: false, args: ["-p", "help", "create"], explicitAgentsView: false }],
+		[["--", "help", "create"], { handled: false, args: ["--", "help", "create"], explicitAgentsView: false }],
 		[["--help"], { handled: false, args: ["--help"], explicitAgentsView: false }],
 		[["-h"], { handled: false, args: ["-h"], explicitAgentsView: false }],
 	])("passes %j back to the interactive startup path", async (argv, expected) => {
@@ -388,11 +388,6 @@ describe("public command routing", () => {
 		expect(console.error).toHaveBeenCalledWith(expect.stringContaining("Unknown command: install"));
 	});
 
-	it("shows sessions usage in command help", async () => {
-		await expect(handlePublicCommand(["help", "sessions"])).resolves.toMatchObject({ handled: true });
-		expect(console.log).toHaveBeenCalledWith(expect.stringContaining("prime-agent sessions [--all] [--json]"));
-	});
-
 	it("separates Prime Agent updates from package updates", async () => {
 		await handlePublicCommand(["update", "--force"]);
 		await handlePublicCommand(["package", "update"]);
@@ -580,6 +575,36 @@ describe("public command routing", () => {
 			args: ["help", "--offline", "--", "status"],
 			explicitAgentsView: false,
 		});
+	});
+
+	it.each([
+		[["help", "create"], "create", undefined],
+		[["help", "me", "fix", "this"], "me fix this", undefined],
+		[["help", "creatx", "list"], "creatx list", undefined],
+		[["--offline", "help", "create", "--help"], "create", undefined],
+		[["help", "sesions"], "sesions", "sessions"],
+	])("rejects unknown help topic in %j instead of starting a prompt", async (argv, topic, suggestion) => {
+		await expect(handlePublicCommand(argv)).resolves.toMatchObject({ handled: true, args: [] });
+		expect(process.exitCode).toBe(1);
+		expect(console.log).not.toHaveBeenCalled();
+		expect(vi.mocked(console.error).mock.calls).toEqual([
+			[expect.stringContaining(`Unknown command: ${topic}`)],
+			[
+				suggestion
+					? expect.stringContaining(`Did you mean "prime-agent help ${suggestion}"?`)
+					: expect.stringMatching(/quote the prompt or put it after -- to send it to the model/i),
+			],
+		]);
+	});
+
+	it("still renders valid help after a rejected topic", async () => {
+		await handlePublicCommand(["help", "create"]);
+		expect(process.exitCode).toBe(1);
+		process.exitCode = undefined;
+
+		await expect(handlePublicCommand(["help", "sessions"])).resolves.toMatchObject({ handled: true });
+		expect(console.log).toHaveBeenCalledWith(expect.stringContaining("prime-agent sessions [--all] [--json]"));
+		expect(process.exitCode).toBeUndefined();
 	});
 
 	it("rejects invalid paths below a known help command", async () => {

@@ -11,7 +11,6 @@ import {
 	formatTopLevelHelp,
 	getChildCommandSpecs,
 	getCommandSpec,
-	isHelpCommandRequest,
 	PUBLIC_COMMAND_NAMES,
 	REMOVED_COMMAND_NAMES,
 } from "./command-registry.js";
@@ -53,7 +52,7 @@ async function runPublicCommand(args: string[]): Promise<PublicCommandResult> {
 	// arguments: `prime-agent --offline help` must print help, not chat the
 	// rotated argv to the model.
 	const helpPath = args[0] === "help" ? extractHelpCommandPath(args, 1) : undefined;
-	if (helpPath !== undefined && isHelpCommandRequest(helpPath)) {
+	if (helpPath !== undefined) {
 		return printRequestedHelp(helpPath);
 	}
 
@@ -212,7 +211,9 @@ function printRequestedHelp(path: string[]): PublicCommandResult {
 	const suggestion = findCommandSuggestion(path.at(-1)!, candidates);
 	return fail(
 		`Unknown command: ${path.join(" ")}`,
-		suggestion ? `Did you mean "${APP_NAME} help ${[...parent, suggestion].join(" ")}"?` : undefined,
+		suggestion
+			? `Did you mean "${APP_NAME} help ${[...parent, suggestion].join(" ")}"?`
+			: "Quote the prompt or put it after -- to send it to the model.",
 	);
 }
 

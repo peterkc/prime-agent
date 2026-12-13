@@ -1,0 +1,2 @@
+- Fixed `prime-agent help` sending unknown topics to the model instead of reporting an error.
+- Added a hint to quote the prompt or put it after `--` when `prime-agent help` cannot suggest a command.
