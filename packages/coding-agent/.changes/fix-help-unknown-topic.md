@@ -1,0 +1,1 @@
+- Fixed `prime-agent help` sending unknown topics to the model instead of reporting an error.

@@ -29,7 +29,6 @@ import {
 	DAEMON_WORKER_TOKEN_ENV,
 } from "../modes/daemon/daemon-worker-protocol.js";
 import { spawnHidden } from "../utils/child-process.js";
-import { isHelpCommandRequest, REMOVED_COMMAND_NAMES } from "./command-registry.js";
 import {
 	extractHelpCommandPath,
 	findFirstPositionalArgument,
@@ -525,9 +524,6 @@ export function shouldStartDaemonEarly(args: readonly string[], startupBenchmark
 	if (args.some((arg) => EARLY_LAUNCH_EXCLUDED_FLAGS.has(arg))) {
 		return false;
 	}
-	if (args.includes("--print") || args.includes("-p")) {
-		return true;
-	}
 	const firstPositional = findFirstPositionalArgument(args);
 	if (!firstPositional || !isCommandPositional(firstPositional)) {
 		return true;
@@ -537,16 +533,10 @@ export function shouldStartDaemonEarly(args: readonly string[], startupBenchmark
 	if (args.slice(0, firstPositional.index).some((arg) => PROMPT_RUN_FLAGS.has(arg))) {
 		return true;
 	}
-	const helpPath =
-		firstPositional.value === "help" ? extractHelpCommandPath(args, firstPositional.index + 1) : undefined;
-	const isHelpCommand = helpPath !== undefined && isHelpCommandRequest(helpPath);
-	if (
-		REMOVED_COMMAND_NAMES.has(firstPositional.value) ||
-		(firstPositional.value !== "agents" && (firstPositional.value !== "help" || isHelpCommand))
-	) {
-		return false;
+	if (firstPositional.value === "help") {
+		return extractHelpCommandPath(args, firstPositional.index + 1) === undefined;
 	}
-	return true;
+	return firstPositional.value === "agents" || args.includes("--print") || args.includes("-p");
 }
 
 export function maybeStartDaemonEarly(args: readonly string[]): void {

@@ -16,11 +16,20 @@ describe("owned session worker CLI routing", () => {
 		expect(classifyOwnedSessionWorkerInvocation(["--list-models"], false, {})).toBeUndefined();
 		expect(classifyOwnedSessionWorkerInvocation(["--export", "session.jsonl"], false, {})).toBeUndefined();
 		expect(classifyOwnedSessionWorkerInvocation(["help"], false, {})).toBeUndefined();
-		expect(classifyOwnedSessionWorkerInvocation(["help", "me", "fix", "this"], false, {})).toBe("print");
 		expect(classifyOwnedSessionWorkerInvocation(["daemon", "list"], false, {})).toBeUndefined();
 		for (const command of PUBLIC_COMMAND_NAMES) {
 			expect(classifyOwnedSessionWorkerInvocation([command], false, {})).toBeUndefined();
 		}
+	});
+
+	it.each([
+		[["help", "create"], undefined],
+		[["--offline", "help", "create"], undefined],
+		[["help", "--", "create"], "print"],
+		[["-p", "help", "create"], "print"],
+		[["ps"], "print"],
+	])("pi-88q1 classifies %j for the owned-worker frontend", (args, profile) => {
+		expect(classifyOwnedSessionWorkerInvocation(args, false, {})).toBe(profile);
 	});
 
 	it("does not recursively route an owned worker", () => {
