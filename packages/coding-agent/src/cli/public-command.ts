@@ -211,7 +211,9 @@ function printRequestedHelp(path: string[]): PublicCommandResult {
 	const suggestion = findCommandSuggestion(path.at(-1)!, candidates);
 	return fail(
 		`Unknown command: ${path.join(" ")}`,
-		suggestion ? `Did you mean "${APP_NAME} help ${[...parent, suggestion].join(" ")}"?` : undefined,
+		suggestion
+			? `Did you mean "${APP_NAME} help ${[...parent, suggestion].join(" ")}"?`
+			: "Quote the prompt or put it after -- to send it to the model.",
 	);
 }
 

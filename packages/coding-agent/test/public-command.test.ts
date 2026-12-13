@@ -589,7 +589,11 @@ describe("public command routing", () => {
 		expect(console.log).not.toHaveBeenCalled();
 		expect(vi.mocked(console.error).mock.calls).toEqual([
 			[expect.stringContaining(`Unknown command: ${topic}`)],
-			...(suggestion ? [[expect.stringContaining(`Did you mean "prime-agent help ${suggestion}"?`)]] : []),
+			[
+				suggestion
+					? expect.stringContaining(`Did you mean "prime-agent help ${suggestion}"?`)
+					: expect.stringMatching(/quote the prompt or put it after -- to send it to the model/i),
+			],
 		]);
 	});
 
