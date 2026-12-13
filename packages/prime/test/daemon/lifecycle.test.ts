@@ -503,10 +503,15 @@ import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor
 await supervise(() => {
   const worker = fork(${JSON.stringify(worker)}, [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
   let leaseContended = false;
-  worker.on("message", (reply) => {
-    if (reply.leaseContended) leaseContended = true;
-    else process.send({ openReply: reply, leaseContended });
-  });
+  function onMessage(reply) {
+    if (reply.leaseContended) {
+      leaseContended = true;
+      return;
+    }
+    process.send({ openReply: reply, leaseContended });
+    worker.off("message", onMessage);
+  }
+  worker.on("message", onMessage);
   return worker;
 });
 process.disconnect();`,

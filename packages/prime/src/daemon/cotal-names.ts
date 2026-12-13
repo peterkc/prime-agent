@@ -69,6 +69,7 @@ export function readEnrollment(root: string, id: string): Enrollment | undefined
 		value.sessionId !== id ||
 		typeof value.sessionFile !== "string" ||
 		typeof identity?.id !== "string" ||
+		// Copy isUserNkey to avoid loading the @cotal-ai/core root.
 		!/^U[A-Z2-7]{55}$/.test(identity.id) ||
 		typeof identity?.seed !== "string" ||
 		typeof value.lifecycleUid !== "string" ||

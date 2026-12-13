@@ -77,6 +77,20 @@ const { metafile } = await build({
 	],
 });
 
+const outputs = Object.entries(metafile.outputs);
+function findContainingOutput(source) {
+	return outputs.find(([, output]) => Object.keys(output.inputs).some((input) => resolve(dist, input) === source))?.[0];
+}
+
+// These modules resolve paths relative to import.meta.url, so keep their tsc directories.
+for (const entry of [...executables, "kernel-setup"]) {
+	const source = join(dist, `${entry}.js`);
+	const output = findContainingOutput(source);
+	if (!output || dirname(resolve(dist, output)) !== dirname(source)) {
+		throw new Error(`Expected ${entry}.js to bundle in ${dirname(source)}; found ${output ?? "no output"}`);
+	}
+}
+
 // These self-contained files are already built (and checked) by the coding-agent
 // build. Put them beside the chunks whose variable import or worker URL needs them.
 for (const [source, names] of [
@@ -90,21 +104,17 @@ for (const [source, names] of [
 	[join(codingAgentDist, "utils/image-resize.js"), ["image-resize-worker"]],
 	[join(codingAgentDist, "config.js"), ["codemode-worker"]],
 ]) {
-	const containing = Object.entries(metafile.outputs).find(([, output]) =>
-		Object.keys(output.inputs).some((input) => resolve(dist, input) === source),
-	);
+	const containing = findContainingOutput(source);
 	if (!containing || !names.length) throw new Error(`Missing lazy bundle entries for ${source}`);
 	for (const name of names) {
-		copyFileSync(join(codingAgentDist, "bundle/chunks", `${name}.js`), join(dist, dirname(containing[0]), `${name}.js`));
+		copyFileSync(join(codingAgentDist, "bundle/chunks", `${name}.js`), join(dist, dirname(containing), `${name}.js`));
 	}
 }
 
 writeFileSync(join(dist, "bundle-setup.js"), `import { existsSync } from "node:fs";
-import { enableCompileCache } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-enableCompileCache();
 if (!process.env.PI_PACKAGE_DIR) {
 	let dir = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
 	while (dirname(dir) !== dir && !existsSync(join(dir, "package.json"))) dir = dirname(dir);
@@ -118,7 +128,9 @@ for (const entry of entries) {
 	const runtime = `./${name}-runtime.js`;
 	const prelude = `${entry === "cli" ? "#!/usr/bin/env node\n" : ""}import "${setup}";\n`;
 	const body = executables.includes(entry)
-		? `const runtime = await import("${runtime}");
+		? `import { enableCompileCache } from "node:module";
+enableCompileCache();
+const runtime = await import("${runtime}");
 export const { ${metafile.outputs[`${entry}-runtime.js`].exports.filter((name) => name !== "runAsMain").join(", ")} } = runtime;
 if (import.meta.main) await runtime.runAsMain();
 `
