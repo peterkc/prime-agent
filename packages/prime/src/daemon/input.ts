@@ -85,6 +85,7 @@ function action(input: SessionInput, id: string, broker: boolean) {
 		broker,
 		input,
 		written: false,
+		missedNextTurn: false,
 		started: false,
 		accepted: deferred<Disposition>(),
 		delivered: deferred<void>(),
@@ -375,28 +376,30 @@ export class DaemonInput implements SessionInputController {
 		while (!this.suspended && !this.paused && !this.port.busy()) {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
 			if (i < 0) return;
-			const batch = this.queue.splice(i, 1).concat(this.queue.filter((a) => a.input.behavior === "nextTurn"));
+			const [trigger] = this.queue.splice(i, 1);
+			const notes = this.queue.filter((a) => a.input.behavior === "nextTurn");
+			const batch = [trigger, ...notes];
 			this.queue = this.queue.filter((a) => a.input.behavior !== "nextTurn");
 			const epoch = this.epoch;
+			let chargeMiss = false;
 			try {
-				const committed = await this.port.run(
+				chargeMiss = await this.port.run(
 					batch.map((a) => a.input),
 					() =>
 						epoch === this.epoch &&
 						batch.every((a) => !a.held.id.startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
-				if (!committed) {
+				if (!chargeMiss) {
 					if (this.suspended === "restart") return;
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
-					if (epoch !== this.epoch) {
-						for (const a of batch) if (this.actions.has(a.input)) this.notDelivered(a.input, { error });
-					} else this.queue.unshift(...batch.filter((a) => this.actions.has(a.input)));
+					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error });
+					else if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
 					return;
 				}
-				for (const a of [...batch, ...this.injected]) {
+				for (const a of [trigger, ...this.injected]) {
 					if (this.suspended === "restart" && !a.written) continue;
-					if (a === batch[0] && a.broker && !a.written) {
+					if (a === trigger && a.broker && !a.written) {
 						this.notDelivered(a.input, {
 							error: new DaemonError("input_not_delivered", "Run ended before message delivery"),
 						});
@@ -406,8 +409,32 @@ export class DaemonInput implements SessionInputController {
 					this.actions.delete(a.input);
 				}
 			} catch (error) {
-				for (const a of [...batch, ...this.injected]) this.notDelivered(a.input, { error });
+				// Pi writes the trigger before the notes. A throw before that write does not charge a miss.
+				chargeMiss ||= trigger.written;
+				for (const a of [trigger, ...this.injected]) this.notDelivered(a.input, { error });
 			} finally {
+				// Restart snapshots still-owned notes from actions; only a live worker puts them back in the queue.
+				const unwritten: Action[] = [];
+				for (const note of notes) {
+					if (this.actions.get(note.input) !== note) continue;
+					if (note.written) {
+						note.completed.resolve();
+						this.actions.delete(note.input);
+						continue;
+					}
+					if (this.suspended) continue;
+					if (chargeMiss && epoch === this.epoch) {
+						if (note.missedNextTurn) {
+							this.notDelivered(note.input, {
+								error: new DaemonError("input_not_delivered", "Next-turn note not delivered after one retry"),
+							});
+							continue;
+						}
+						note.missedNextTurn = true;
+					}
+					unwritten.push(note);
+				}
+				this.queue.unshift(...unwritten);
 				this.injected = [];
 			}
 		}

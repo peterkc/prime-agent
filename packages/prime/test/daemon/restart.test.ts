@@ -27,6 +27,7 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	type SessionInput,
 	type SessionInputPort,
 	SessionManager,
 	SettingsManager,
@@ -37,7 +38,7 @@ import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { type Descriptor, type Reply, request, type WorkerCommand } from "../../src/daemon/protocol.ts";
 import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { serveWorker } from "../../src/daemon/worker.ts";
+import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import ipython from "../../src/ipython.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 
@@ -249,14 +250,18 @@ describe("daemon recovery", () => {
 			await timed("start", f.start);
 		} else writeFileSync(join(dir, "arm"), "");
 		const waiting = when === "admission" ? f.prompt("crash") : f.wait();
-		const uncertain = expect(waiting).rejects.toMatchObject({ code: "command_result_uncertain" });
+		// Settle now and assert after the kill, so a timed-out body leaves no dangling assertion.
+		const outcome = waiting.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
 		await f.preflight;
 		const list = (await request({ type: "list" })) as { sessions: Root[] };
 		try {
 			if (when === "recovery") expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual([]);
 		} finally {
 			process.kill(list.sessions[0].workerPid, "SIGKILL");
-			await uncertain;
+			expect(await outcome).toMatchObject({ code: "command_result_uncertain" });
 		}
 		rmSync(join(dir, "arm"));
 		await f.wait();
@@ -717,6 +722,102 @@ it("replays a queued custom message without display on the next prompt", async (
 	]);
 });
 
+function nextTurnNote(content: string) {
+	return {
+		type: "custom",
+		behavior: "nextTurn",
+		message: { customType: "queued-note", content, display: false },
+	} as const;
+}
+
+it("recovers one saved note and one model-context copy after a committed append failure (#211)", async () => {
+	const faux = fauxProvider();
+	const agentDir = join(dir, "a");
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(agentDir, "auth.json"),
+		modelsPath: join(agentDir, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+	const sessionPath = join(dir, "note-append.jsonl");
+	const committed: boolean[] = [];
+	const bind = DaemonInput.prototype.bind;
+	vi.spyOn(DaemonInput.prototype, "bind").mockImplementationOnce(function (this: DaemonInput, port) {
+		bind.call(this, {
+			...port,
+			async run(inputs, valid) {
+				const result = await port.run(inputs, valid);
+				committed.push(result);
+				return result;
+			},
+		});
+	});
+	const { inputController, close } = await openHostedSession({
+		descriptor: { activeSessionId: "note-append", cwd: dir, sessionPath },
+		agentDir,
+		modelRuntime,
+		selection: { model: faux.getModel() },
+		create: { depth: 0 },
+	});
+	cleanups.push(() => close("restart"));
+	async function prompt(text: string) {
+		await inputController.admit({ type: "user", behavior: "prompt", text }).accepted;
+		await inputController.waitForIdle();
+	}
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await prompt("warm up the transcript");
+
+	const note = nextTurnNote("a unique next-turn note");
+	const append = DaemonStorage.prototype.append;
+	const injected = vi.fn(() => {
+		throw new Error("one-shot note append failure");
+	});
+	vi.spyOn(DaemonStorage.prototype, "append").mockImplementation(function (this: DaemonStorage, path, entry) {
+		if (
+			path === sessionPath &&
+			entry.type === "custom_message" &&
+			entry.customType === note.message.customType &&
+			!injected.mock.calls.length
+		)
+			injected();
+		append.call(this, path, entry);
+	});
+	const savedNotes = () =>
+		SessionManager.open(sessionPath)
+			.getEntries()
+			.flatMap((entry) =>
+				entry.type === "custom_message" && entry.customType === note.message.customType ? [entry.content] : [],
+			);
+	const ticket = inputController.admit(note);
+	await ticket.accepted;
+	await prompt("first trigger");
+	expect(injected).toHaveBeenCalledTimes(1);
+	expect(committed).toEqual([true, true]);
+	expect(savedNotes()).toEqual([]);
+
+	const requestNoteCounts: number[] = [];
+	faux.setResponses([
+		(context) => {
+			requestNoteCounts.push(
+				context.messages
+					.flatMap((message) => {
+						if (message.role !== "user") return [];
+						if (typeof message.content === "string") return [message.content];
+						return message.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+					})
+					.filter((text) => text === note.message.content).length,
+			);
+			return fauxAssistantMessage("continued");
+		},
+	]);
+	await prompt("next trigger");
+	expect({ durable: savedNotes(), requestNoteCounts }).toEqual({
+		durable: [note.message.content],
+		requestNoteCounts: [1],
+	});
+	await expect(ticket.completed).resolves.toBeUndefined();
+});
+
 it("logs recovered input preparation failure without replay", async () => {
 	const worker = workerFixture();
 	const path = makeTranscript(worker);
@@ -756,6 +857,260 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 		);
 	return { lease, controller, messages };
 }
+
+it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
+	"keeps only unwritten next-turn notes in order after %s (#211)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const first = nextTurnNote("first");
+		const second = nextTurnNote("second");
+		const later = nextTurnNote("later");
+		const written: string[] = [];
+		let runs = 0;
+		const f = controllerFixture({
+			async run(inputs, valid) {
+				if (++runs === 1) {
+					selected.resolve();
+					await finish.promise;
+					if (ending === "user stop") return valid();
+					if (ending === "committed return") return true;
+					if (ending === "partial throw") {
+						const writtenNote = inputs.find((input) => input === first);
+						if (!writtenNote) throw new Error("first note was not selected");
+						deliver(writtenNote);
+					}
+					throw new Error("fixture run failed");
+				}
+				for (const input of inputs) if (input.type === "custom") deliver(input);
+				return true;
+			},
+		});
+		function deliver(input: SessionInput) {
+			f.controller.delivered(input);
+			if (input.type === "custom") written.push(String(input.message.content));
+		}
+		const firstTicket = f.controller.admit(first);
+		f.controller.admit(second);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+		await selected.promise;
+		f.controller.admit(later);
+		if (ending === "user stop") f.controller.suspend("user-stop");
+		finish.resolve();
+		await f.controller.waitForIdle();
+		expect(runs).toBe(1);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		await f.controller.waitForIdle();
+		expect(written).toEqual(["first", "second", "later"]);
+		await firstTicket.completed;
+		expect(runs).toBe(2);
+	},
+);
+
+it("keeps a next-turn note queued after two throws before any write (#211)", async () => {
+	const note = nextTurnNote("pending note");
+	const error = new Error("fixture run failed before writing");
+	const written: SessionInput[] = [];
+	const run = vi
+		.fn<SessionInputPort["run"]>(async (inputs) => {
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				f.controller.delivered(input);
+			}
+			return true;
+		})
+		.mockRejectedValueOnce(error)
+		.mockRejectedValueOnce(error);
+	const f = controllerFixture({ run });
+	const ticket = f.controller.admit(note);
+	for (const text of ["first trigger", "second trigger"]) {
+		const trigger = f.controller.admit({ type: "user", behavior: "prompt", text });
+		await f.controller.waitForIdle();
+		await expect(trigger.completed).rejects.toBe(error);
+		expect(f.controller.queuedCount).toBe(1);
+	}
+	f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+	await f.controller.waitForIdle();
+	expect(written).toEqual([note]);
+	await expect(ticket.completed).resolves.toBeUndefined();
+});
+
+it("exhausts only the next-turn note that misses twice (#211)", async () => {
+	const writtenEarly = nextTurnNote("already written");
+	const exhausted = nextTurnNote("same content");
+	const between = nextTurnNote("between");
+	const sameContent = nextTurnNote("same content");
+	const thrown = new Error("fixture run failed");
+	const seen: (readonly SessionInput[])[] = [];
+	const written: SessionInput[] = [];
+	const inject = vi.fn<SessionInputPort["inject"]>(async () => {});
+	const f = controllerFixture({
+		inject,
+		async run(inputs) {
+			seen.push(inputs);
+			if (seen.length === 1) {
+				f.controller.delivered(firstTrigger);
+				await f.controller.drain("turn_end");
+				if (inputs.includes(writtenEarly)) {
+					written.push(writtenEarly);
+					f.controller.delivered(writtenEarly);
+				}
+				throw thrown;
+			}
+			if (seen.length === 2) return true;
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				f.controller.delivered(input);
+			}
+			return true;
+		},
+	});
+	const firstTrigger = { type: "user", behavior: "prompt", text: "throwing trigger" } as const;
+	const steer = { type: "user", behavior: "steer", text: "injected" } as const;
+	const earlyTicket = f.controller.admit(writtenEarly);
+	const exhaustedTicket = f.controller.admit(exhausted);
+	const completion = vi.fn();
+	void exhaustedTicket.completed.then(() => completion("completed"), completion);
+	const firstTicket = f.controller.admit(firstTrigger);
+	const injectedTicket = f.controller.admit(steer);
+	await f.controller.waitForIdle();
+	expect(inject.mock.calls).toEqual([[[steer]]]);
+	await expect(firstTicket.completed).rejects.toBe(thrown);
+	await expect(injectedTicket.completed).rejects.toBe(thrown);
+	await expect(earlyTicket.completed).resolves.toBeUndefined();
+	expect(completion).not.toHaveBeenCalled();
+
+	const betweenTicket = f.controller.admit(between);
+	const sameTicket = f.controller.admit(sameContent);
+	const brokerMessage = { customType: "agent_message", content: "unsaved broker trigger", display: true };
+	const broker = f.controller.admitCotal(brokerMessage, "followUp");
+	const brokerRejected = expect(broker).rejects.toMatchObject({ code: "input_not_delivered" });
+	await f.controller.waitForIdle();
+	await brokerRejected;
+	const afterSecond = completion.mock.calls.slice();
+
+	const thirdTrigger = { type: "user", behavior: "prompt", text: "third trigger" } as const;
+	const thirdTicket = f.controller.admit(thirdTrigger);
+	await f.controller.waitForIdle();
+	expect({ afterSecond, seen, written }).toEqual({
+		afterSecond: [[expect.objectContaining({ code: "input_not_delivered" })]],
+		seen: [
+			[firstTrigger, writtenEarly, exhausted],
+			[
+				{ type: "custom", message: brokerMessage, triggerTurn: true, behavior: "followUp" },
+				exhausted,
+				between,
+				sameContent,
+			],
+			[thirdTrigger, between, sameContent],
+		],
+		written: [writtenEarly, between, sameContent],
+	});
+	expect(written.at(-1)).toBe(sameContent);
+	await expect(exhaustedTicket.delivered).rejects.toMatchObject({ code: "input_not_delivered" });
+	await Promise.all([betweenTicket.completed, sameTicket.completed, thirdTicket.completed]);
+});
+
+it.each(["stopped commit", "stopped throw", "live handled trigger"] as const)(
+	"preserves a missed next-turn note after a %s (#211)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const note = nextTurnNote("pending note");
+		const written: SessionInput[] = [];
+		const run = vi
+			.fn<SessionInputPort["run"]>(async (inputs) => {
+				for (const input of inputs) {
+					if (input.type === "custom") written.push(input);
+					f.controller.delivered(input);
+				}
+				return true;
+			})
+			.mockResolvedValueOnce(true)
+			.mockImplementationOnce(async ([trigger]) => {
+				selected.resolve();
+				await finish.promise;
+				if (ending === "stopped throw") throw new Error("fixture run failed after stop");
+				if (ending === "stopped commit") return true;
+				f.controller.notDelivered(trigger, { handled: true });
+				return false;
+			});
+		const f = controllerFixture({ run });
+		const ticket = f.controller.admit(note);
+		const completion = vi.fn();
+		void ticket.completed.then(completion, completion);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "first miss" });
+		await f.controller.waitForIdle();
+		expect(f.controller.queuedCount).toBe(1);
+		f.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+		await selected.promise;
+		if (ending !== "live handled trigger") f.controller.suspend("user-stop");
+		finish.resolve();
+		await f.controller.waitForIdle();
+		expect(run).toHaveBeenCalledTimes(2);
+		expect(run.mock.calls[1][0]).toContain(note);
+		expect(f.controller.queuedCount).toBe(1);
+		expect(completion).not.toHaveBeenCalled();
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		await f.controller.waitForIdle();
+		expect(written).toEqual([note]);
+		await expect(ticket.completed).resolves.toBeUndefined();
+		expect(run).toHaveBeenCalledTimes(3);
+	},
+);
+
+it("holds a selected note once when the suspended run throws, then restores it on a new trigger (#211)", async () => {
+	const selected = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const note = nextTurnNote("selected note");
+	const oldRun = vi
+		.fn<SessionInputPort["run"]>(async (inputs) => {
+			for (const input of inputs) if (input.type === "user") old.controller.delivered(input);
+			selected.resolve();
+			await finish.promise;
+			throw new Error("fixture run failed during restart");
+		})
+		.mockResolvedValueOnce(true);
+	const old = controllerFixture({ run: oldRun });
+	old.controller.admit(note);
+	old.controller.admit({ type: "user", behavior: "prompt", text: "first miss" });
+	await old.controller.waitForIdle();
+	old.controller.admit({ type: "user", behavior: "prompt", text: "interrupted" });
+	await selected.promise;
+	old.controller.suspend("restart");
+	finish.resolve();
+	await old.controller.waitForIdle();
+	old.controller.hold(old.lease);
+	const path = `${old.lease.sessionPath}.held-inputs.json`;
+	expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ input: note }]);
+	expect(oldRun).toHaveBeenCalledTimes(2);
+	expect(oldRun.mock.calls[1][0]).toContain(note);
+	expect(old.controller.queuedCount).toBe(0);
+
+	// Restart replaces the controller and uses the same durable held-input file.
+	const written: SessionInput[] = [];
+	const recovered = new DaemonInput();
+	recovered.bind({
+		busy: () => false,
+		transcript: () => [],
+		inject: async () => {},
+		append: () => {},
+		async run(inputs) {
+			for (const input of inputs) {
+				if (input.type === "custom") written.push(input);
+				recovered.delivered(input);
+			}
+			return true;
+		},
+	});
+	recovered.recover(old.lease);
+	await recovered.waitForIdle();
+	expect(written).toEqual([]);
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+	recovered.admit({ type: "user", behavior: "prompt", text: "resume" });
+	await recovered.waitForIdle();
+	expect(written).toEqual([note]);
+});
 
 it("holds the in-flight prompt that is interrupted during preparation", async () => {
 	const preparing = Promise.withResolvers<void>();
