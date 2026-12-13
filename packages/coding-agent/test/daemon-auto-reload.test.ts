@@ -236,7 +236,7 @@ describe("daemon automatic reload", () => {
 		scan.release();
 		await check;
 	});
-	it("pi-h1dp reloads before the first prompt and delivers the queued restore notice on that turn", async () => {
+	it("reloads before the first prompt and delivers the queued restore notice on that turn", async () => {
 		const f = await fixture(),
 			h = f.hs[0]!;
 		const api = getApiProvider(h.faux.api)!;
@@ -263,7 +263,7 @@ describe("daemon automatic reload", () => {
 		expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
 	});
 	it.each(["alone", "after a restore notice"] as const)(
-		"pi-h1dp blocks a note imitating restore text %s",
+		"blocks a note imitating restore text %s",
 		async (position) => {
 			const f = await fixture(),
 				session = f.hs[0]!.session;
@@ -280,9 +280,15 @@ describe("daemon automatic reload", () => {
 			expect(f.captured).toEqual([]);
 		},
 	);
-	it.each([1, 2])(
-		"pi-h1dp delivers only the live kernel's restore notices after %i idle reload(s)",
-		async (reloads) => {
+	it.each([
+		{ reloads: 1, scenario: "with no prior losses" },
+		{ reloads: 2, scenario: "with unreadable snapshot diagnostics" },
+		{ reloads: 2, scenario: "with pending restore losses" },
+	])(
+		"delivers only the live kernel's restore notices after $reloads idle reload(s) $scenario",
+		async ({ reloads, scenario }) => {
+			const carryLosses = scenario === "with pending restore losses";
+			const badManifest = scenario === "with unreadable snapshot diagnostics";
 			const root = mkdtempSync(join(tmpdir(), "daemon-reload-snapshot-"));
 			roots.push(root);
 			const persisted = SessionManager.create(root, join(root, "sessions"));
@@ -291,7 +297,8 @@ describe("daemon automatic reload", () => {
 			const path = snapshotPathIn(artifactDir);
 			mkdirSync(artifactDir, { recursive: true });
 			writeFileSync(path, "stub kernel payload");
-			writeFileSync(manifestPathIn(artifactDir), reloads === 2 ? "{ malformed" : '{"skipped":[]}');
+			const manifest = manifestPathIn(artifactDir);
+			writeFileSync(manifest, badManifest ? "{ malformed" : '{"skipped":[]}');
 			vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
 			vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
 				status: "ok",
@@ -301,8 +308,29 @@ describe("daemon automatic reload", () => {
 			});
 			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
 			const restore = vi.spyOn(ReplKernelManager.prototype, "restoreState");
-			restore.mockResolvedValueOnce({ path, restored: ["before_reload"], failed: [] });
-			if (reloads === 2) restore.mockResolvedValueOnce({ path, restored: ["intermediate", "another"], failed: [] });
+			const failure = (name: string) => ({ name, reason: "fixture failure" });
+			restore.mockResolvedValueOnce({
+				path,
+				restored: ["before_reload"],
+				failed: carryLosses ? [failure("lost_on_resume")] : [],
+			});
+			if (reloads === 2) {
+				restore.mockImplementationOnce(async () => {
+					if (carryLosses) {
+						writeFileSync(
+							manifest,
+							JSON.stringify({ skipped: [failure("skipped_at_first_reload"), failure("duplicate")] }),
+						);
+					}
+					return {
+						path,
+						restored: ["intermediate", "another"],
+						failed: carryLosses
+							? [failure("lost_at_first_reload"), failure("restored_later"), failure("duplicate")]
+							: [],
+					};
+				});
+			}
 			const f = await fixture(1, undefined, persisted.getSessionFile()!);
 			const h = f.hs[0]!;
 			const api = getApiProvider(h.faux.api)!;
@@ -312,6 +340,7 @@ describe("daemon automatic reload", () => {
 			expect(pending).toMatchObject([
 				{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, details: { restored: true } },
 			]);
+			if (carryLosses) expect(pending[0]?.content).toContain("lost_on_resume");
 			f.change("loaded");
 			await f.flush(2);
 			expect(f.captured).toEqual([]);
@@ -323,7 +352,12 @@ describe("daemon automatic reload", () => {
 					{ customType: "fixture", content: other, display: true },
 					{ deliverAs: "nextTurn" },
 				);
-				return { path, restored: [], failed: [{ name: "lost_at_restore", reason: "fixture failure" }] };
+				if (carryLosses) writeFileSync(manifest, '{"skipped":[]}');
+				return {
+					path,
+					restored: carryLosses ? ["latest", "restored_later"] : [],
+					failed: carryLosses ? [failure("lost_at_restore"), failure("duplicate")] : [failure("lost_at_restore")],
+				};
 			});
 			for (let i = 0; i < reloads; i++) {
 				f.change(`edit ${i}`);
@@ -352,9 +386,21 @@ describe("daemon automatic reload", () => {
 			await h.session.prompt("first prompt");
 			expect(delivered).toEqual([
 				other,
-				...(reloads === 2 ? [expect.stringContaining("Kernel snapshot diagnostics could not be read")] : []),
+				...(badManifest ? [expect.stringContaining("Kernel snapshot diagnostics could not be read")] : []),
 				expect.stringContaining("lost_at_restore"),
 			]);
+			if (carryLosses) {
+				const notice = delivered.at(-1)!;
+				expect(notice).toContain("2 names were restored.");
+				const losses = notice.match(/These could not be restored and must be recreated if needed: (.+)\./)?.[1];
+				expect(losses?.split(", ").sort()).toEqual([
+					"duplicate",
+					"lost_at_first_reload",
+					"lost_at_restore",
+					"lost_on_resume",
+					"skipped_at_first_reload",
+				]);
+			}
 			expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
 		},
 	);
@@ -391,7 +437,7 @@ describe("daemon automatic reload", () => {
 		await f.flush();
 		expect(notices(f.hs[0]!)).toHaveLength(1);
 	});
-	it.each(["busy", "next-turn note (pi-h1dp)", "replaced", "closed", "stop"] as const)(
+	it.each(["busy", "next-turn note", "replaced", "closed", "stop"] as const)(
 		"TM-07 skips %s after acquiring the pause and releases input",
 		async (change) => {
 			const f = await fixture(),
@@ -403,7 +449,7 @@ describe("daemon automatic reload", () => {
 			await f.checks();
 			await block.entered;
 			const busy = vi.spyOn(h.session, "isStreaming", "get").mockReturnValue(change === "busy");
-			if (change === "next-turn note (pi-h1dp)") {
+			if (change === "next-turn note") {
 				await h.session.sendCustomMessage(
 					{ customType: "fixture", content: "queued while waiting", display: true },
 					{ deliverAs: "nextTurn" },
