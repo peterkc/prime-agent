@@ -1,0 +1,1 @@
+- Reduced daemon worker startup time without changing how sessions are opened or recovered ([#218](https://github.com/peterkc/prime-agent/issues/218)).

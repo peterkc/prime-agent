@@ -9,7 +9,7 @@
 	},
 	"scripts": {
 		"clean": "node ../../scripts/package-files.mjs clean dist",
-		"build": "tsc -p tsconfig.build.json && node ../../scripts/package-files.mjs executable dist/cli.js",
+		"build": "tsc -p tsconfig.build.json && node scripts/build-bundle.mjs",
 		"test": "vitest --run"
 	},
 	"dependencies": {
