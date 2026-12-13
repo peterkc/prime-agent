@@ -32,9 +32,11 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DaemonInput } from "../../src/daemon/input.ts";
-import { acquireSessionLease } from "../../src/daemon/lease.ts";
+import { DaemonInput, type HeartbeatActivity } from "../../src/daemon/input.ts";
+import { acquireSessionLease, type SessionLease } from "../../src/daemon/lease.ts";
+import { AGENT_MESSAGE_CUSTOM_TYPE } from "../../src/daemon/messages.ts";
 import { type Descriptor, type Reply, request, type WorkerCommand } from "../../src/daemon/protocol.ts";
 import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
@@ -839,9 +841,7 @@ it("reports a missing transcript with the original reopen error", async () => {
 	});
 });
 
-function controllerFixture(port: Partial<SessionInputPort> = {}) {
-	const lease = acquireSessionLease(join(dir, "input.jsonl"));
-	cleanups.push(() => lease.release());
+function createController(port: Partial<SessionInputPort> = {}) {
 	const controller = new DaemonInput();
 	controller.bind({
 		busy: () => false,
@@ -851,6 +851,13 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 		append: () => {},
 		...port,
 	});
+	return controller;
+}
+
+function controllerFixture(port: Partial<SessionInputPort> = {}) {
+	const lease = acquireSessionLease(join(dir, "input.jsonl"));
+	cleanups.push(() => lease.release());
+	const controller = createController(port);
 	const messages = () =>
 		JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
 			(item: { input: { text: string } }) => item.input.text,
@@ -1089,12 +1096,7 @@ it("holds a selected note once when the suspended run throws, then restores it o
 
 	// Restart replaces the controller and uses the same durable held-input file.
 	const written: SessionInput[] = [];
-	const recovered = new DaemonInput();
-	recovered.bind({
-		busy: () => false,
-		transcript: () => [],
-		inject: async () => {},
-		append: () => {},
+	const recovered = createController({
 		async run(inputs) {
 			for (const input of inputs) {
 				if (input.type === "custom") written.push(input);
@@ -1188,4 +1190,711 @@ it("durably removes an input before its synchronous submission", () => {
 	writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
 	f.controller.recover(f.lease);
 	expect(f.messages()).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// Stateful reference-model verification for DaemonInput (fast-check)
+// ---------------------------------------------------------------------------
+
+interface ModelActiveRun {
+	readonly inputs: readonly SessionInput[];
+	readonly shouldContinue: () => boolean;
+	readonly injected: SessionInput[];
+	readonly resolve: (chargeMiss: boolean) => void;
+	readonly reject: (error: Error) => void;
+}
+
+interface ControlledPortHandle {
+	readonly portOverrides: Partial<SessionInputPort>;
+	readonly getActiveRun: () => ModelActiveRun | undefined;
+	readonly waitForRun: () => Promise<ModelActiveRun>;
+}
+
+type BrokerOutcome = "pending" | "resolved" | "rejected";
+
+interface ModelItem {
+	readonly seq: number;
+	readonly tag: string;
+	readonly kind: "local" | "broker" | "heartbeat";
+	heartbeatKey?: `heartbeat:${string}`;
+	readonly behavior: "prompt" | "steer" | "followUp" | "nextTurn";
+	started: boolean;
+	written: boolean;
+	missedNextTurn: boolean;
+}
+
+interface DaemonInputModel {
+	paused: boolean;
+	epoch: number;
+	queue: ModelItem[];
+	active: {
+		trigger: ModelItem;
+		notes: ModelItem[];
+		injected: ModelItem[];
+		epoch: number;
+	} | null;
+	writtenTags: Set<string>;
+	brokerOutcomes: Map<string, BrokerOutcome>;
+	nextSeq: number;
+}
+
+interface DaemonInputSystem {
+	controller: DaemonInput;
+	port: ControlledPortHandle;
+	deliveredTags: Set<string>;
+	replayedTags: string[];
+	brokerOutcomes: Map<string, BrokerOutcome>;
+	brokerSettled: Map<string, Promise<void>>;
+}
+
+function modelInputTag(input: SessionInput): string {
+	if (input.type === "user") return input.text;
+	const details = input.message.details as { id?: string } | undefined;
+	if (details?.id) return `agent:${details.id}`;
+	return typeof input.message.content === "string" ? input.message.content : JSON.stringify(input.message.content);
+}
+
+function createControlledPort(deliveredTags: ReadonlySet<string>, replayedTags: string[]): ControlledPortHandle {
+	let activeRun: ModelActiveRun | undefined;
+	let nextRun = Promise.withResolvers<ModelActiveRun>();
+
+	const checkReplay = (inputs: readonly SessionInput[]) => {
+		for (const input of inputs) {
+			const tag = modelInputTag(input);
+			if (deliveredTags.has(tag)) replayedTags.push(tag);
+		}
+	};
+
+	const portOverrides: Partial<SessionInputPort> = {
+		busy: () => activeRun !== undefined,
+		inject: async (inputs) => {
+			checkReplay(inputs);
+			if (!activeRun) throw new Error("Injected with no active run");
+			activeRun.injected.push(...inputs);
+		},
+		run: (inputs, shouldContinue) => {
+			checkReplay(inputs);
+			if (activeRun) throw new Error("Overlapping port.run invocations");
+			const { promise, resolve, reject } = Promise.withResolvers<boolean>();
+			const run: ModelActiveRun = {
+				inputs,
+				shouldContinue,
+				injected: [],
+				resolve: (chargeMiss) => {
+					if (activeRun === run) {
+						activeRun = undefined;
+						nextRun = Promise.withResolvers<ModelActiveRun>();
+					}
+					resolve(chargeMiss);
+				},
+				reject: (error) => {
+					if (activeRun === run) {
+						activeRun = undefined;
+						nextRun = Promise.withResolvers<ModelActiveRun>();
+					}
+					reject(error);
+				},
+			};
+			activeRun = run;
+			nextRun.resolve(run);
+			return promise;
+		},
+	};
+
+	return {
+		portOverrides,
+		getActiveRun: () => activeRun,
+		waitForRun: () => nextRun.promise,
+	};
+}
+
+async function waitForPortOrIdle(r: DaemonInputSystem): Promise<void> {
+	await Promise.race([r.port.waitForRun(), r.controller.waitForIdle()]);
+}
+
+function idleHeartbeatActivity(): HeartbeatActivity {
+	return {
+		isCompacting: false,
+		isRetrying: false,
+		isBashRunning: false,
+		hasPendingBashMessages: false,
+		pendingMessageCount: 0,
+		isStreaming: false,
+	};
+}
+
+function modelAgentMessage(id: string): Extract<SessionInput, { type: "custom" }>["message"] {
+	const body = `msg:${id}`;
+	return {
+		customType: AGENT_MESSAGE_CUSTOM_TYPE,
+		content: body,
+		display: true,
+		details: { id, message: body },
+	};
+}
+
+function modelHeartbeatInput(
+	key: `heartbeat:${string}`,
+	seq: number,
+	behavior: "followUp" | "steer",
+): Extract<SessionInput, { type: "custom" }> {
+	return {
+		type: "custom",
+		message: { customType: "heartbeat_prompt", content: `${key}#${seq}`, display: false },
+		triggerTurn: true,
+		behavior,
+	};
+}
+
+function createDaemonInputModel(): DaemonInputModel {
+	return {
+		paused: false,
+		epoch: 0,
+		queue: [],
+		active: null,
+		writtenTags: new Set(),
+		brokerOutcomes: new Map(),
+		nextSeq: 1,
+	};
+}
+
+function modelTrackedItems(m: DaemonInputModel): ModelItem[] {
+	const items = [...m.queue];
+	if (m.active) items.push(m.active.trigger, ...m.active.notes, ...m.active.injected);
+	return items;
+}
+
+function isRetainedItem(it: ModelItem): boolean {
+	return it.kind !== "heartbeat" || it.heartbeatKey !== undefined;
+}
+
+function isDeliverableItem(it: ModelItem): boolean {
+	return !it.written && isRetainedItem(it);
+}
+
+function tryStartRunInModel(m: DaemonInputModel): void {
+	if (m.active || m.paused) return;
+	const idx = m.queue.findIndex((item) => item.behavior !== "nextTurn");
+	if (idx < 0) return;
+	const [trigger] = m.queue.splice(idx, 1);
+	const notes = m.queue.filter((item) => item.behavior === "nextTurn");
+	m.queue = m.queue.filter((item) => item.behavior !== "nextTurn");
+	m.active = { trigger, notes, injected: [], epoch: m.epoch };
+}
+
+function checkDaemonInputInvariants(m: DaemonInputModel, r: DaemonInputSystem): void {
+	const activeRun = r.port.getActiveRun();
+
+	// 1. Exact queue length equivalence with reference model
+	expect(r.controller.queuedCount).toBe(m.queue.length);
+
+	// 2. Active run presence, batch/injected order, and shouldContinue() match reference model
+	expect(activeRun !== undefined).toBe(m.active !== null);
+	if (m.active && activeRun) {
+		const expectedBatch = [m.active.trigger, ...m.active.notes].map((it) => it.tag);
+		expect(activeRun.inputs.map(modelInputTag)).toEqual(expectedBatch);
+		expect(activeRun.injected.map(modelInputTag)).toEqual(m.active.injected.map((it) => it.tag));
+		const expectedContinue =
+			m.active.epoch === m.epoch && [m.active.trigger, ...m.active.notes].every(isRetainedItem);
+		expect(activeRun.shouldContinue()).toBe(expectedContinue);
+	}
+
+	// 3. No-replay invariant observed at the SessionInputPort boundary
+	expect(r.replayedTags).toEqual([]);
+
+	// 4. Broker custody invariant: admitCotal resolves iff written; never resolves unwritten
+	for (const [tag, outcome] of r.brokerOutcomes.entries()) {
+		expect(outcome).toBe(m.brokerOutcomes.get(tag));
+		if (outcome === "resolved") expect(m.writtenTags.has(tag)).toBe(true);
+	}
+
+	// 5. Heartbeat deferral invariant: idle and streaming/steer (exercises phase.kind === "queued" and self-key exclusion)
+	const queuedPending = modelTrackedItems(m).filter(
+		(it) => !it.started && isDeliverableItem(it) && it.behavior !== "nextTurn",
+	);
+	const idleDefer = r.controller.heartbeatDeferral(idleHeartbeatActivity());
+	const streamingDefer = r.controller.heartbeatDeferral({ ...idleHeartbeatActivity(), isStreaming: true });
+	for (const key of ["heartbeat:a", "heartbeat:b", "heartbeat:probe"] as const) {
+		const hasOtherQueued = queuedPending.some((it) => it.heartbeatKey !== key);
+		expect(idleDefer(key, "followUp")).toBe(m.active !== null || hasOtherQueued);
+		expect(streamingDefer(key, "steer")).toBe(hasOtherQueued);
+	}
+}
+
+class AdmitLocalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly behavior: "prompt" | "steer" | "followUp" | "nextTurn";
+	constructor(behavior: "prompt" | "steer" | "followUp" | "nextTurn") {
+		this.behavior = behavior;
+	}
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const wasActive = m.active !== null;
+		const seq = m.nextSeq++;
+		const tag = `local-${this.behavior}-${seq}`;
+		const input: SessionInput =
+			this.behavior === "nextTurn" ? nextTurnNote(tag) : { type: "user", text: tag, behavior: this.behavior };
+		const item: ModelItem = {
+			seq,
+			tag,
+			kind: "local",
+			behavior: this.behavior,
+			started: false,
+			written: false,
+			missedNextTurn: false,
+		};
+
+		if (this.behavior === "prompt") m.paused = false;
+		m.queue.push(item);
+		tryStartRunInModel(m);
+
+		const ticket = r.controller.admit(input);
+		void ticket.completed.catch(() => {});
+		void ticket.delivered.catch(() => {});
+		if (!wasActive) await waitForPortOrIdle(r);
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `AdmitLocal(${this.behavior})`;
+	}
+}
+
+class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly behavior: "steer" | "followUp";
+	constructor(behavior: "steer" | "followUp") {
+		this.behavior = behavior;
+	}
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const wasActive = m.active !== null;
+		const seq = m.nextSeq++;
+		const id = `cotal-${seq}`;
+		const tag = `agent:${id}`;
+		const msg = modelAgentMessage(id);
+
+		r.brokerOutcomes.set(tag, "pending");
+		m.brokerOutcomes.set(tag, "pending");
+
+		const settled = r.controller.admitCotal(msg, this.behavior).then(
+			() => {
+				r.brokerOutcomes.set(tag, "resolved");
+			},
+			() => {
+				r.brokerOutcomes.set(tag, "rejected");
+			},
+		);
+		r.brokerSettled.set(tag, settled);
+
+		const item: ModelItem = {
+			seq,
+			tag,
+			kind: "broker",
+			behavior: this.behavior,
+			started: false,
+			written: false,
+			missedNextTurn: false,
+		};
+		m.queue.push(item);
+		tryStartRunInModel(m);
+
+		if (!wasActive) await waitForPortOrIdle(r);
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `AdmitCotal(${this.behavior})`;
+	}
+}
+
+class AdmitHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly slot: "a" | "b";
+	readonly behavior: "followUp" | "steer";
+	constructor(slot: "a" | "b", behavior: "followUp" | "steer") {
+		this.slot = slot;
+		this.behavior = behavior;
+	}
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const wasActive = m.active !== null;
+		const key: `heartbeat:${string}` = `heartbeat:${this.slot}`;
+		const duplicate = modelTrackedItems(m).some((it) => it.heartbeatKey === key && !it.written);
+		const seq = m.nextSeq++;
+		const input = modelHeartbeatInput(key, seq, this.behavior);
+		const accepted = await r.controller.admitHeartbeat(key, () => input);
+		expect(accepted).toBe(!duplicate);
+		if (!duplicate) {
+			const item: ModelItem = {
+				seq,
+				tag: `${key}#${seq}`,
+				kind: "heartbeat",
+				heartbeatKey: key,
+				behavior: this.behavior,
+				started: false,
+				written: false,
+				missedNextTurn: false,
+			};
+			m.queue.push(item);
+			tryStartRunInModel(m);
+			if (!wasActive) await waitForPortOrIdle(r);
+		}
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `AdmitHeartbeat(${this.slot},${this.behavior})`;
+	}
+}
+
+class RetractHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly slot?: "a" | "b";
+	constructor(slot?: "a" | "b") {
+		this.slot = slot;
+	}
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const key: `heartbeat:${string}` | undefined = this.slot ? `heartbeat:${this.slot}` : undefined;
+		r.controller.retractHeartbeats(key);
+		const matches = (it: ModelItem, inInjected: boolean) => {
+			if (it.kind !== "heartbeat" || it.written) return false;
+			if (key !== undefined && (it.started || inInjected)) return false;
+			return key === undefined || it.heartbeatKey === key;
+		};
+		m.queue = m.queue.filter((it) => !matches(it, false));
+		if (m.active) {
+			if (matches(m.active.trigger, false)) m.active.trigger.heartbeatKey = undefined;
+			for (const inj of m.active.injected) {
+				if (matches(inj, true)) inj.heartbeatKey = undefined;
+			}
+		}
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `RetractHeartbeat(${this.slot ?? "all"})`;
+	}
+}
+
+class StartRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	check(m: Readonly<DaemonInputModel>): boolean {
+		return m.active !== null && !m.active.trigger.started;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const active = m.active!;
+		const run = r.port.getActiveRun()!;
+		r.controller.started(run.inputs);
+		active.trigger.started = true;
+		for (const note of active.notes) note.started = true;
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return "StartRun";
+	}
+}
+
+class DeliverItemCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly target: "trigger" | "firstNote" | "firstInjected";
+	constructor(target: "trigger" | "firstNote" | "firstInjected") {
+		this.target = target;
+	}
+	check(m: Readonly<DaemonInputModel>): boolean {
+		if (!m.active) return false;
+		if (this.target === "trigger") return isDeliverableItem(m.active.trigger);
+		if (this.target === "firstNote") return m.active.notes.some((n) => !n.written);
+		return m.active.injected.some(isDeliverableItem);
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const active = m.active!;
+		const run = r.port.getActiveRun()!;
+		let modelItem: ModelItem | undefined;
+		let realInput: SessionInput | undefined;
+		if (this.target === "trigger") {
+			modelItem = active.trigger;
+			realInput = run.inputs[0];
+		} else if (this.target === "firstNote") {
+			const idx = active.notes.findIndex((n) => !n.written);
+			modelItem = active.notes[idx];
+			realInput = run.inputs[idx + 1];
+		} else {
+			const idx = active.injected.findIndex(isDeliverableItem);
+			modelItem = active.injected[idx];
+			realInput = run.injected[idx];
+		}
+		expect(modelItem).toBeDefined();
+		expect(realInput).toBeDefined();
+		const realTag = modelInputTag(realInput!);
+		expect(realTag).toBe(modelItem!.tag);
+
+		r.deliveredTags.add(realTag);
+		r.controller.delivered(realInput!);
+		modelItem!.written = true;
+		m.writtenTags.add(modelItem!.tag);
+		if (modelItem!.kind === "broker") {
+			m.brokerOutcomes.set(modelItem!.tag, "resolved");
+			await r.brokerSettled.get(modelItem!.tag)!;
+		}
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `Deliver(${this.target})`;
+	}
+}
+
+class DrainTurnEndCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	check(m: Readonly<DaemonInputModel>): boolean {
+		return m.active !== null;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		await r.controller.drain("turn_end");
+		if (!m.paused) {
+			const idx = m.queue.findIndex((it) => it.behavior === "steer");
+			if (idx >= 0) {
+				const [steered] = m.queue.splice(idx, 1);
+				m.active!.injected.push(steered);
+			}
+		}
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return "DrainTurnEnd";
+	}
+}
+
+class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly outcome: "complete" | "interrupted" | "throw";
+	constructor(outcome: "complete" | "interrupted" | "throw") {
+		this.outcome = outcome;
+	}
+	check(m: Readonly<DaemonInputModel>): boolean {
+		if (!m.active) return false;
+		// Pi's _runControlledInputs/_startRun never returns false after calling started() or delivered() on the trigger.
+		if (this.outcome === "interrupted") {
+			return !m.active.trigger.started && !m.active.trigger.written;
+		}
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const active = m.active!;
+		const run = r.port.getActiveRun()!;
+		m.active = null;
+		const newlyRejectedBroker: string[] = [];
+		const rejectBroker = (item: ModelItem) => {
+			if (item.kind === "broker" && !item.written) {
+				m.brokerOutcomes.set(item.tag, "rejected");
+				newlyRejectedBroker.push(item.tag);
+			}
+		};
+
+		let chargeMiss = false;
+		if (this.outcome === "complete") {
+			chargeMiss = true;
+			run.resolve(true);
+			// Pre-existing bug tracked in peterkc/prime-agent#249: input.ts checks `a === trigger`,
+			// so unwritten injected broker steers are deleted without rejecting delivered().
+			rejectBroker(active.trigger);
+		} else if (this.outcome === "interrupted") {
+			chargeMiss = false;
+			run.resolve(false);
+			for (const inj of active.injected) rejectBroker(inj);
+			if (active.epoch !== m.epoch) {
+				rejectBroker(active.trigger);
+			} else if (isRetainedItem(active.trigger)) {
+				m.queue.unshift(active.trigger);
+			}
+		} else {
+			chargeMiss = active.trigger.written;
+			run.reject(new Error("simulated run failure"));
+			for (const it of [active.trigger, ...active.injected]) rejectBroker(it);
+		}
+
+		const requeuedNotes: ModelItem[] = [];
+		for (const note of active.notes) {
+			if (note.written) continue;
+			if (chargeMiss && active.epoch === m.epoch) {
+				if (note.missedNextTurn) continue;
+				note.missedNextTurn = true;
+			}
+			requeuedNotes.push(note);
+		}
+		m.queue.unshift(...requeuedNotes);
+		tryStartRunInModel(m);
+
+		await waitForPortOrIdle(r);
+		await Promise.all(newlyRejectedBroker.map((tag) => r.brokerSettled.get(tag)!));
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return `FinishRun(${this.outcome})`;
+	}
+}
+
+class UserStopCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		r.controller.suspend("user-stop");
+		m.paused = true;
+		m.epoch++;
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return "UserStop";
+	}
+}
+
+class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
+	readonly lease: SessionLease;
+	constructor(lease: SessionLease) {
+		this.lease = lease;
+	}
+	check(): boolean {
+		return true;
+	}
+	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const { lease } = this;
+		const oldController = r.controller;
+		const oldRun = r.port.getActiveRun();
+
+		// Match production worker restart order: suspend, settle active run, waitForIdle, then hold.
+		oldController.suspend("restart");
+		m.epoch++;
+
+		const allTracked = modelTrackedItems(m)
+			.filter(isRetainedItem)
+			.sort((a, b) => a.seq - b.seq);
+
+		const newlyRejectedBroker: string[] = [];
+		for (const it of allTracked) {
+			if (it.kind === "broker" && !it.written) {
+				m.brokerOutcomes.set(it.tag, "rejected");
+				newlyRejectedBroker.push(it.tag);
+			}
+		}
+
+		if (oldRun) {
+			oldRun.resolve(m.active!.trigger.started || m.active!.trigger.written);
+			await oldController.waitForIdle();
+		}
+		m.active = null;
+		await Promise.all(newlyRejectedBroker.map((tag) => r.brokerSettled.get(tag)!));
+
+		oldController.hold(lease);
+
+		// Verify .held-inputs.json invariants directly on disk: exact local unwritten rows/order and pause state.
+		const raw = JSON.parse(readFileSync(heldPath(lease), "utf8")) as
+			| { paused: true }
+			| Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
+		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written);
+		if (m.paused && expectedLocal.length === 0) {
+			expect(raw).toEqual({ paused: true });
+		} else {
+			expect(Array.isArray(raw)).toBe(true);
+			const rows = raw as Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
+			expect(rows.map((row) => modelInputTag(row.input))).toEqual(expectedLocal.map((it) => it.tag));
+			for (const [index, row] of rows.entries()) {
+				expect(row.kind).toBe("local");
+				expect(row.paused).toBe(m.paused);
+				expect(m.writtenTags.has(modelInputTag(row.input))).toBe(false);
+				const expectedKey = expectedLocal[index]?.heartbeatKey;
+				if (expectedKey !== undefined) expect(row.id).toBe(expectedKey);
+			}
+		}
+
+		// Boot a fresh DaemonInput worker and recover from disk.
+		const nextPort = createControlledPort(r.deliveredTags, r.replayedTags);
+		const nextController = createController(nextPort.portOverrides);
+		r.controller = nextController;
+		r.port = nextPort;
+		r.controller.recover(lease);
+
+		m.queue = expectedLocal.map((it) => ({
+			...it,
+			seq: m.nextSeq++,
+			started: false,
+			missedNextTurn: false,
+		}));
+		tryStartRunInModel(m);
+
+		await waitForPortOrIdle(r);
+		checkDaemonInputInvariants(m, r);
+	}
+	toString(): string {
+		return "RestartWorker";
+	}
+}
+
+describe("DaemonInput stateful reference-model verification", () => {
+	const memoryCommands = [
+		fc.constantFrom<"prompt" | "steer" | "followUp">("prompt", "steer", "followUp").map((b) => new AdmitLocalCmd(b)),
+		fc.constant(new AdmitLocalCmd("nextTurn")),
+		fc.constantFrom<"steer" | "followUp">("steer", "followUp").map((b) => new AdmitCotalCmd(b)),
+		fc.constantFrom<"a" | "b">("a", "b").map((slot) => new AdmitHeartbeatCmd(slot, "followUp")),
+		fc.constantFrom<"a" | "b">("a", "b").map((slot) => new AdmitHeartbeatCmd(slot, "steer")),
+		fc.constantFrom<"a" | "b" | undefined>("a", "b", undefined).map((slot) => new RetractHeartbeatCmd(slot)),
+		fc.constant(new StartRunCmd()),
+		fc.constant(new DeliverItemCmd("trigger")),
+		fc.constant(new DeliverItemCmd("firstNote")),
+		fc.constant(new DeliverItemCmd("firstInjected")),
+		fc.constant(new DrainTurnEndCmd()),
+		fc
+			.constantFrom<"complete" | "interrupted" | "throw">("complete", "interrupted", "throw")
+			.map((o) => new FinishRunCmd(o)),
+		fc.constant(new UserStopCmd()),
+	];
+
+	function initModelSystem(): DaemonInputSystem {
+		const deliveredTags = new Set<string>();
+		const replayedTags: string[] = [];
+		const port = createControlledPort(deliveredTags, replayedTags);
+		const controller = createController(port.portOverrides);
+		return {
+			controller,
+			port,
+			deliveredTags,
+			replayedTags,
+			brokerOutcomes: new Map(),
+			brokerSettled: new Map(),
+		};
+	}
+
+	it("preserves queue, custody, pause, retry, and heartbeat invariants across in-memory interleavings", async () => {
+		const commands = fc.commands(memoryCommands, { maxCommands: 30, size: "max" });
+
+		await fc.assert(
+			fc.asyncProperty(commands, async (cmds) => {
+				const sys = initModelSystem();
+				const model = createDaemonInputModel();
+				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
+			}),
+			// 400 runs reaches steer-heartbeat injection + keyed retraction under the fixed seed.
+			{ numRuns: 400, seed: 20261213 },
+		);
+	});
+
+	it("preserves pause, broker-custody, and no-replay invariants across mid-run hold/recover restarts", async () => {
+		const sessionPath = join(dir, "fc-restart.jsonl");
+		writeFileSync(sessionPath, "");
+		const lease = acquireSessionLease(sessionPath);
+		cleanups.push(() => lease.release());
+		const held = heldPath(lease);
+		const commands = fc.commands(
+			[...memoryCommands, fc.constant(new RestartWorkerCmd(lease)), fc.constant(new RestartWorkerCmd(lease))],
+			{ maxCommands: 20, size: "max" },
+		);
+
+		await fc.assert(
+			fc.asyncProperty(commands, async (cmds) => {
+				rmSync(held, { force: true });
+				rmSync(`${held}.rejected`, { force: true });
+				const sys = initModelSystem();
+				const model = createDaemonInputModel();
+				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
+			}),
+			{ numRuns: 25, seed: 20261214 },
+		);
+	});
 });
