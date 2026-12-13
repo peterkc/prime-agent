@@ -13,7 +13,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import { type AddressInfo, createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -110,6 +110,10 @@ function shutdownSocketFixture(
 		if (acknowledged) events.emit("post-ack-connection");
 		connections.add(socket);
 		socket.once("close", () => connections.delete(socket));
+		// A connect-only probe can disconnect while the fixture's hello is still unread.
+		socket.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code !== "ECONNRESET") throw error;
+		});
 		if (hello) {
 			socket.write(
 				`${JSON.stringify({
@@ -146,6 +150,25 @@ function shutdownSocketFixture(
 		},
 	};
 }
+
+it("#247 shutdown socket fixture survives a peer resetting with hello unread", async () => {
+	const target = shutdownSocketFixture("fixture.sock");
+	const peer = new Socket();
+	try {
+		// resetAndDestroy requires TCP; use the same fixture handler as the Unix socket tests.
+		await once(target.server.listen(0, "127.0.0.1"), "listening");
+		const { port } = target.server.address() as AddressInfo;
+		const accepted = new Promise<Socket>((resolve) => target.server.once("connection", resolve));
+		await once(peer.connect(port, "127.0.0.1"), "connect");
+		const socket = await accepted;
+		const closed = new Promise<boolean>((resolve) => socket.once("close", resolve));
+		peer.resetAndDestroy();
+		await expect(closed).resolves.toBe(true);
+	} finally {
+		peer.destroy();
+		await target.close();
+	}
+});
 
 // test-policy: allow conditional-or-disabled-test -- Directory aliases of Unix sockets do not apply to Windows pipes.
 it.skipIf(process.platform === "win32").each([false, true])(
