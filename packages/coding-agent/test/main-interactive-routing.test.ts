@@ -8,6 +8,7 @@ import { describe, expect, test, vi } from "vitest";
 import * as daemonLaunch from "../src/cli/daemon-launch.js";
 import { mergeAgentSessionRuntimeConfig } from "../src/core/agent-session-config.js";
 import { createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
+import { hasResolvedModel } from "../src/core/auth-guidance.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { restoreStdout } from "../src/core/output-guard.js";
 import { PRIME_INFERENCE_BASE_URL } from "../src/core/prime-inference-models.js";
@@ -326,7 +327,14 @@ describe("startup model discovery", () => {
 		thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null },
 	};
 
-	function setup(fixture: { discovery?: boolean; catalog?: unknown; apiKey?: string; otherProvider?: boolean }) {
+	function setup(fixture: {
+		discovery?: boolean;
+		catalog?: unknown;
+		apiKey?: string;
+		otherProvider?: boolean;
+		otherModel?: Model<Api>;
+		noStaticModel?: boolean;
+	}) {
 		const directory = mkdtempSync(join(tmpdir(), "prime-agent-startup-model-"));
 		const cwd = process.cwd();
 		const originalExitCode = process.exitCode;
@@ -372,12 +380,22 @@ describe("startup model discovery", () => {
 							...(fixture.otherProvider && {
 								other: { baseUrl: "https://other.invalid/v1", api: "openai-completions", discover: {} },
 							}),
+							...(fixture.otherModel && {
+								[fixture.otherModel.provider]: {
+									api: fixture.otherModel.api,
+									baseUrl: fixture.otherModel.baseUrl,
+									apiKey: "configured-other-key",
+									models: [{ id: fixture.otherModel.id }],
+								},
+							}),
 							[provider]: {
 								api: faux.api,
 								baseUrl,
 								apiKey: "PRIME_TEST_CONFIGURED_KEY",
 								...(fixture.discovery === false ? {} : { discover: {} }),
-								models: [{ id: "static-latest", contextWindow: 100_000, maxTokens: 10_000 }],
+								models: fixture.noStaticModel
+									? []
+									: [{ id: "static-latest", contextWindow: 100_000, maxTokens: 10_000 }],
 							},
 						},
 					}),
@@ -613,15 +631,14 @@ describe("startup model discovery", () => {
 	] as const)("replaces a running session: %s, target has model=%s", async (operation, savedModel) => {
 		const emptyFork = operation === "empty fork";
 		const fixture = setup({
-			discovery: !emptyFork,
 			catalog: { data: [{ id: "remote", metadata }] },
 			apiKey: "inherited-key",
 		});
 		try {
 			fixture.start();
 			const sessionConfig = {
-				provider: emptyFork ? undefined : provider,
-				model: emptyFork ? "static-latest" : "remote",
+				provider,
+				model: "remote",
 				apiKey: "inherited-key",
 				noTools: true,
 				noExtensions: true,
@@ -634,7 +651,7 @@ describe("startup model discovery", () => {
 			});
 			try {
 				const original = runtime.session;
-				expect(original.model?.id).toBe(emptyFork ? "static-latest" : "remote");
+				expect(original.model?.id).toBe("remote");
 				fixture.setCatalog(undefined);
 				if (operation === "new") {
 					await runtime.newSession();
@@ -651,9 +668,11 @@ describe("startup model discovery", () => {
 				}
 				expect(runtime.session).not.toBe(original);
 				expect(runtime.session.model).toMatchObject(
-					savedModel || emptyFork ? { provider, id: "static-latest" } : { id: "remote", ...discoveredModel },
+					savedModel ? { provider, id: "static-latest" } : { id: "remote", ...discoveredModel },
 				);
-				if (!emptyFork) {
+				if (emptyFork) {
+					expect(runtime.diagnostics).toEqual([]);
+				} else {
 					expect(runtime.diagnostics).toContainEqual({
 						type: "warning",
 						message: expect.stringContaining(`Model "${provider}/remote" not found`),
@@ -666,6 +685,136 @@ describe("startup model discovery", () => {
 				await runtime.dispose({ kernelSnapshot: false });
 			}
 		} finally {
+			fixture.cleanup();
+		}
+	});
+
+	test("replaces a model-less session after a stale CLI model lookup", async () => {
+		const fixture = setup({ noStaticModel: true });
+		try {
+			fixture.start();
+			const sessionManager = SessionManager.inMemory(fixture.directory);
+			sessionManager.appendModelChange(provider, "retired");
+			const runtime = await createAgentSessionRuntime(
+				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+				{
+					cwd: fixture.directory,
+					agentDir: fixture.directory,
+					sessionManager,
+					sessionConfig: { model: `${provider}/remote`, apiKey: "cli-key" },
+				},
+			);
+			try {
+				const original = runtime.session;
+				expect(hasResolvedModel(original.model)).toBe(false);
+				await runtime.newSession();
+				expect(runtime.session).not.toBe(original);
+				expect(hasResolvedModel(runtime.session.model)).toBe(false);
+				expect(runtime.diagnostics).toContainEqual({
+					type: "warning",
+					message: expect.stringContaining(`Model "${provider}/remote" not found`),
+				});
+				expect(runtime.diagnostics.filter(({ type }) => type === "error")).toEqual([]);
+				fixture.setCatalog({ data: [{ id: "remote", metadata }] });
+				await runtime.newSession();
+				expect(runtime.session.model).toMatchObject({ id: "remote", ...discoveredModel });
+				// The model-less fallback refresh resets registered stream adapters.
+				const recovered = registerFauxProvider({ provider, api: fixture.faux.api });
+				try {
+					recovered.setResponses([fauxAssistantMessage("recovered")]);
+					await runtime.session.prompt("hello after model recovery");
+					expect(runtime.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+				} finally {
+					recovered.unregister();
+				}
+			} finally {
+				await runtime.dispose({ kernelSnapshot: false });
+			}
+		} finally {
+			fixture.cleanup();
+		}
+	});
+
+	test.each([
+		{ operation: "new after an empty fork", finalModelId: "remote" },
+		{ operation: "resume", finalModelId: "static-latest" },
+		{ operation: "import", finalModelId: "static-latest" },
+	] as const)("scopes the implicit CLI key on stale $operation", async ({ operation, finalModelId }) => {
+		const other = registerFauxProvider({ provider: "other" });
+		const otherModel = other.getModel();
+		const fixture = setup({ catalog: { data: [{ id: "remote", metadata }] }, otherModel });
+		try {
+			fixture.start();
+			AuthStorage.create(join(fixture.directory, "auth.json")).set(otherModel.provider, {
+				type: "api_key",
+				key: "other-key",
+			});
+			const runtime = await createAgentSessionRuntime(
+				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+				{
+					cwd: fixture.directory,
+					agentDir: fixture.directory,
+					sessionManager: SessionManager.inMemory(fixture.directory, join(fixture.directory, "sessions")),
+					sessionConfig: { model: `${provider}/remote`, apiKey: "cli-key" },
+				},
+			);
+			try {
+				const startupModel = runtime.session.model!;
+				expect(startupModel).toMatchObject({ id: "remote", ...discoveredModel });
+				const request = vi.fn();
+				const respond = (
+					_context: unknown,
+					options: { apiKey?: string } | undefined,
+					_state: unknown,
+					model: Model<Api>,
+				) => {
+					request(model.provider, model.id, options?.apiKey);
+					return fauxAssistantMessage("replacement response");
+				};
+				fixture.faux.setResponses([respond, respond]);
+				other.setResponses([respond]);
+				fixture.setCatalog(undefined);
+				await runtime.newSession();
+				await runtime.session.prompt("hello after replacement");
+				if (operation === "new after an empty fork") {
+					await runtime.session.setModel(otherModel);
+					runtime.session.sessionManager.resetLeaf();
+					const id = runtime.session.sessionManager.appendMessage({
+						role: "user",
+						content: "fork me",
+						timestamp: 0,
+					});
+					await runtime.fork(id, { position: "before" });
+					expect(runtime.session.messages).toEqual([]);
+					expect(runtime.session.model?.provider).toBe(otherModel.provider);
+					await runtime.newSession();
+					await runtime.session.prompt("hello after the empty fork and replacement");
+					await runtime.session.setModel(startupModel);
+					await runtime.newSession();
+					await runtime.session.prompt("hello after switching back");
+				} else {
+					for (const [savedProvider, savedId] of [
+						[otherModel.provider, otherModel.id],
+						[provider, "static-latest"],
+					]) {
+						const target = SessionManager.create(fixture.directory, join(fixture.directory, "source"));
+						target.appendModelChange(savedProvider, savedId);
+						target.appendSessionInfo("Replacement target");
+						if (operation === "resume") await runtime.switchSession(target.getSessionFile()!);
+						else await runtime.importFromJsonl(target.getSessionFile()!);
+						await runtime.session.prompt("hello after restoring the saved model");
+					}
+				}
+				expect(request.mock.calls).toEqual([
+					[provider, "remote", "cli-key"],
+					[otherModel.provider, otherModel.id, "other-key"],
+					[provider, finalModelId, "cli-key"],
+				]);
+			} finally {
+				await runtime.dispose({ kernelSnapshot: false });
+			}
+		} finally {
+			other.unregister();
 			fixture.cleanup();
 		}
 	});

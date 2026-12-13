@@ -29,6 +29,12 @@ export { SessionImportFileNotFoundError } from "./session-import-errors.js";
 export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResult {
 	services: AgentSessionServices;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
+	readonly cliApiKeyProvider?: string;
+}
+
+export interface ModelOnReplacement {
+	readonly model?: Model<Api>;
+	readonly cliApiKeyProvider?: string;
 }
 
 export type CreateAgentSessionRuntimeFactory = (options: {
@@ -39,7 +45,7 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	sessionConfig?: AgentSessionRuntimeConfig;
 	sessionOptions?: AgentSessionCreationOptions;
 	runtimeMetadata?: AgentSessionRuntimeMetadata;
-	modelOnReplacement?: { model?: Model<Api> };
+	modelOnReplacement?: ModelOnReplacement;
 }) => Promise<CreateAgentSessionRuntimeResult>;
 
 export type AgentSessionRuntimeKind = "top-level" | "subagent";
@@ -144,6 +150,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			createdAt: Date.now(),
 		},
 		private _sessionLease?: SessionLease,
+		private cliApiKeyProvider?: string,
 	) {
 		this.startedWithoutModel = !hasResolvedModel(_session.model);
 		this.bindRuntimeHost();
@@ -283,6 +290,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		this._session = result.session;
 		this._services = result.services;
 		this._diagnostics = result.diagnostics;
+		this.cliApiKeyProvider = result.cliApiKeyProvider;
 		this._modelFallbackMessage = result.modelFallbackMessage;
 		this.startedWithoutModel = !hasResolvedModel(result.session.model);
 		this.bindRuntimeHost();
@@ -321,7 +329,10 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		const model = this.session.model;
 		return this.createRuntime({
 			...options,
-			modelOnReplacement: { model: hasResolvedModel(model) ? model : undefined },
+			modelOnReplacement: {
+				model: hasResolvedModel(model) ? model : undefined,
+				cliApiKeyProvider: this.cliApiKeyProvider,
+			},
 		});
 	}
 
@@ -887,6 +898,7 @@ export async function createAgentSessionRuntime(
 			runtimeOptions.sessionConfig,
 			runtimeOptions.runtimeMetadata,
 			lease,
+			result.cliApiKeyProvider,
 		);
 	} catch (error) {
 		lease?.release();

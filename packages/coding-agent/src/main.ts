@@ -46,6 +46,7 @@ import {
 	type AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
+	type ModelOnReplacement,
 } from "./core/agent-session-runtime.js";
 import {
 	type AgentSessionRuntimeDiagnostic,
@@ -530,7 +531,7 @@ async function buildSessionOptions(
 	hasExistingSession: boolean,
 	modelRegistry: ModelRegistry,
 	settingsManager: SettingsManager,
-	modelLookup: { savedModel: boolean; replacement?: Model<Api> },
+	modelLookup: { savedModel: boolean; replacement?: ModelOnReplacement },
 ): Promise<{
 	options: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
@@ -567,7 +568,7 @@ async function buildSessionOptions(
 				if (modelLookup.savedModel) {
 					modelFallback = "saved";
 				} else if (modelLookup.replacement) {
-					options.model = modelLookup.replacement;
+					options.model = modelLookup.replacement.model;
 					modelFallback = "replacement";
 				} else {
 					throw new StartupModelError(resolved.error);
@@ -727,6 +728,7 @@ interface PreparedRuntimeServices {
 	scopedModels: ScopedModel[];
 	sessionOptions: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
+	readonly cliApiKeyProvider?: string;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 }
 
@@ -831,6 +833,7 @@ export function createDefaultRuntimeFactory(
 			...created,
 			services,
 			diagnostics,
+			cliApiKeyProvider: prepared.cliApiKeyProvider,
 		};
 	};
 }
@@ -843,7 +846,7 @@ async function prepareRuntimeServices(options: {
 	extensionFactories?: ExtensionFactory[];
 	sessionOptionsOverride?: CreateAgentSessionOptions;
 	rehydratedSubagent?: boolean;
-	modelOnReplacement?: { model?: Model<Api> };
+	modelOnReplacement?: ModelOnReplacement;
 	servicesOnly?: true;
 }): Promise<PreparedRuntimeServices> {
 	const { config, sessionManager, modelOnReplacement } = options;
@@ -920,21 +923,29 @@ async function prepareRuntimeServices(options: {
 		hasExistingSession,
 		modelRegistry,
 		settingsManager,
-		{ savedModel: existingSession.model !== null, replacement: modelOnReplacement?.model },
+		{ savedModel: existingSession.model !== null, replacement: modelOnReplacement },
 	);
 	diagnostics.push(...sessionOptionDiagnostics);
 
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
+	let cliApiKeyProvider = modelOnReplacement?.cliApiKeyProvider;
 	if (config.apiKey) {
-		if (!effectiveSessionModel) {
-			if (!options.rehydratedSubagent && modelFallback !== "saved") {
+		cliApiKeyProvider = earlyAuthProvider ?? cliApiKeyProvider;
+		const effectiveProvider =
+			effectiveSessionModel?.provider ?? (modelFallback === "saved" ? existingSession.model?.provider : undefined);
+		if (effectiveProvider === undefined) {
+			if (!options.rehydratedSubagent && !modelFallback) {
 				diagnostics.push({
 					type: "error",
 					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
 				});
 			}
-		} else if (effectiveSessionModel.provider !== earlyAuthProvider && modelFallback !== "replacement") {
-			authStorage.setRuntimeApiKey(effectiveSessionModel.provider, config.apiKey);
+		} else if (
+			effectiveProvider !== earlyAuthProvider &&
+			(!modelFallback || effectiveProvider === cliApiKeyProvider)
+		) {
+			authStorage.setRuntimeApiKey(effectiveProvider, config.apiKey);
+			if (!options.sessionOptionsOverride?.model) cliApiKeyProvider = effectiveProvider;
 		}
 	}
 
@@ -943,6 +954,7 @@ async function prepareRuntimeServices(options: {
 		scopedModels,
 		sessionOptions,
 		cliThinkingFromModel,
+		cliApiKeyProvider,
 		diagnostics,
 	};
 }
