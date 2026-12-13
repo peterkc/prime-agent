@@ -1210,7 +1210,7 @@ interface ControlledPortHandle {
 	readonly waitForRun: () => Promise<ModelActiveRun>;
 }
 
-type BrokerOutcome = { state: "pending" } | { state: "resolved" } | { state: "rejected"; error: unknown };
+type BrokerOutcome = "pending" | "resolved" | "rejected";
 
 interface ModelItem {
 	readonly seq: number;
@@ -1218,7 +1218,6 @@ interface ModelItem {
 	readonly kind: "local" | "broker" | "heartbeat";
 	heartbeatKey?: `heartbeat:${string}`;
 	readonly behavior: "prompt" | "steer" | "followUp" | "nextTurn";
-	readonly input: SessionInput;
 	started: boolean;
 	written: boolean;
 	missedNextTurn: boolean;
@@ -1242,8 +1241,7 @@ interface DaemonInputModel {
 interface DaemonInputSystem {
 	controller: DaemonInput;
 	port: ControlledPortHandle;
-	lease: SessionLease;
-	heldPath: string;
+	lease?: SessionLease;
 	deliveredTags: Set<string>;
 	replayedTags: string[];
 	brokerOutcomes: Map<string, BrokerOutcome>;
@@ -1270,9 +1268,6 @@ function createControlledPort(deliveredTags: ReadonlySet<string>, replayedTags: 
 
 	const portOverrides: Partial<SessionInputPort> = {
 		busy: () => activeRun !== undefined,
-		append: (input) => {
-			checkReplay([input]);
-		},
 		inject: async (inputs) => {
 			checkReplay(inputs);
 			if (!activeRun) throw new Error("Injected with no active run");
@@ -1339,12 +1334,16 @@ function modelAgentMessage(id: string): Extract<SessionInput, { type: "custom" }
 	};
 }
 
-function modelHeartbeatInput(key: `heartbeat:${string}`, seq: number): Extract<SessionInput, { type: "custom" }> {
+function modelHeartbeatInput(
+	key: `heartbeat:${string}`,
+	seq: number,
+	behavior: "followUp" | "steer",
+): Extract<SessionInput, { type: "custom" }> {
 	return {
 		type: "custom",
 		message: { customType: "heartbeat_prompt", content: `${key}#${seq}`, display: false },
 		triggerTurn: true,
-		behavior: "followUp",
+		behavior,
 	};
 }
 
@@ -1366,6 +1365,10 @@ function modelTrackedItems(m: DaemonInputModel): ModelItem[] {
 	return items;
 }
 
+function isDeliverableItem(it: ModelItem): boolean {
+	return !it.written && (it.kind !== "heartbeat" || it.heartbeatKey !== undefined);
+}
+
 function tryStartRunInModel(m: DaemonInputModel): void {
 	if (m.active || m.paused) return;
 	const idx = m.queue.findIndex((item) => item.behavior !== "nextTurn");
@@ -1382,11 +1385,12 @@ function checkDaemonInputInvariants(m: DaemonInputModel, r: DaemonInputSystem): 
 	// 1. Exact queue length equivalence with reference model
 	expect(r.controller.queuedCount).toBe(m.queue.length);
 
-	// 2. Active run presence, batch order, and shouldContinue() match reference model
+	// 2. Active run presence, batch/injected order, and shouldContinue() match reference model
 	expect(activeRun !== undefined).toBe(m.active !== null);
 	if (m.active && activeRun) {
 		const expectedBatch = [m.active.trigger, ...m.active.notes].map((it) => it.tag);
 		expect(activeRun.inputs.map(modelInputTag)).toEqual(expectedBatch);
+		expect(activeRun.injected.map(modelInputTag)).toEqual(m.active.injected.map((it) => it.tag));
 		const expectedContinue =
 			m.active.epoch === m.epoch &&
 			[m.active.trigger, ...m.active.notes].every((it) => it.kind !== "heartbeat" || it.heartbeatKey !== undefined);
@@ -1398,17 +1402,21 @@ function checkDaemonInputInvariants(m: DaemonInputModel, r: DaemonInputSystem): 
 
 	// 4. Broker custody invariant: admitCotal resolves iff written; never resolves unwritten
 	for (const [tag, outcome] of r.brokerOutcomes.entries()) {
-		const expected = m.brokerOutcomes.get(tag);
-		expect(outcome.state).toBe(expected?.state);
-		if (outcome.state === "resolved") expect(m.writtenTags.has(tag)).toBe(true);
+		expect(outcome).toBe(m.brokerOutcomes.get(tag));
+		if (outcome === "resolved") expect(m.writtenTags.has(tag)).toBe(true);
 	}
 
-	// 5. Heartbeat deferral invariant: nextTurn notes alone must never defer a heartbeat
-	const defer = r.controller.heartbeatDeferral(idleHeartbeatActivity());
-	const hasOtherQueuedTrigger = m.queue.some(
-		(it) => !it.started && !it.written && it.behavior !== "nextTurn" && it.heartbeatKey !== "heartbeat:probe",
+	// 5. Heartbeat deferral invariant: idle and streaming/steer (exercises phase.kind === "queued" and self-key exclusion)
+	const queuedPending = modelTrackedItems(m).filter(
+		(it) => !it.started && isDeliverableItem(it) && it.behavior !== "nextTurn",
 	);
-	expect(defer("heartbeat:probe", "followUp")).toBe(m.active !== null || hasOtherQueuedTrigger);
+	const idleDefer = r.controller.heartbeatDeferral(idleHeartbeatActivity());
+	const streamingDefer = r.controller.heartbeatDeferral({ ...idleHeartbeatActivity(), isStreaming: true });
+	for (const key of ["heartbeat:a", "heartbeat:b", "heartbeat:probe"] as const) {
+		const hasOtherQueued = queuedPending.some((it) => it.heartbeatKey !== key);
+		expect(idleDefer(key, "followUp")).toBe(m.active !== null || hasOtherQueued);
+		expect(streamingDefer(key, "steer")).toBe(hasOtherQueued);
+	}
 }
 
 class AdmitLocalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
@@ -1430,7 +1438,6 @@ class AdmitLocalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 			tag,
 			kind: "local",
 			behavior: this.behavior,
-			input,
 			started: false,
 			written: false,
 			missedNextTurn: false,
@@ -1456,8 +1463,8 @@ class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 	constructor(behavior: "steer" | "followUp") {
 		this.behavior = behavior;
 	}
-	check(): boolean {
-		return true;
+	check(m: Readonly<DaemonInputModel>): boolean {
+		return modelTrackedItems(m).filter((it) => it.kind === "broker" && !it.written).length < 20;
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
 		const wasActive = m.active !== null;
@@ -1466,15 +1473,15 @@ class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 		const tag = `agent:${id}`;
 		const msg = modelAgentMessage(id);
 
-		r.brokerOutcomes.set(tag, { state: "pending" });
-		m.brokerOutcomes.set(tag, { state: "pending" });
+		r.brokerOutcomes.set(tag, "pending");
+		m.brokerOutcomes.set(tag, "pending");
 
 		const settled = r.controller.admitCotal(msg, this.behavior).then(
 			() => {
-				r.brokerOutcomes.set(tag, { state: "resolved" });
+				r.brokerOutcomes.set(tag, "resolved");
 			},
-			(error) => {
-				r.brokerOutcomes.set(tag, { state: "rejected", error });
+			() => {
+				r.brokerOutcomes.set(tag, "rejected");
 			},
 		);
 		r.brokerSettled.set(tag, settled);
@@ -1484,7 +1491,6 @@ class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 			tag,
 			kind: "broker",
 			behavior: this.behavior,
-			input: { type: "custom", message: msg, triggerTurn: true, behavior: this.behavior },
 			started: false,
 			written: false,
 			missedNextTurn: false,
@@ -1502,8 +1508,10 @@ class AdmitCotalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 
 class AdmitHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
 	readonly slot: "a" | "b";
-	constructor(slot: "a" | "b") {
+	readonly behavior: "followUp" | "steer";
+	constructor(slot: "a" | "b", behavior: "followUp" | "steer") {
 		this.slot = slot;
+		this.behavior = behavior;
 	}
 	check(): boolean {
 		return true;
@@ -1513,7 +1521,7 @@ class AdmitHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInput
 		const key: `heartbeat:${string}` = `heartbeat:${this.slot}`;
 		const duplicate = modelTrackedItems(m).some((it) => it.heartbeatKey === key && !it.written);
 		const seq = m.nextSeq++;
-		const input = modelHeartbeatInput(key, seq);
+		const input = modelHeartbeatInput(key, seq, this.behavior);
 		const accepted = await r.controller.admitHeartbeat(key, () => input);
 		expect(accepted).toBe(!duplicate);
 		if (!duplicate) {
@@ -1522,8 +1530,7 @@ class AdmitHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInput
 				tag: `${key}#${seq}`,
 				kind: "heartbeat",
 				heartbeatKey: key,
-				behavior: "followUp",
-				input,
+				behavior: this.behavior,
 				started: false,
 				written: false,
 				missedNextTurn: false,
@@ -1535,7 +1542,7 @@ class AdmitHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInput
 		checkDaemonInputInvariants(m, r);
 	}
 	toString(): string {
-		return `AdmitHeartbeat(${this.slot})`;
+		return `AdmitHeartbeat(${this.slot},${this.behavior})`;
 	}
 }
 
@@ -1558,7 +1565,9 @@ class RetractHeartbeatCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInp
 		m.queue = m.queue.filter((it) => !matches(it, false));
 		if (m.active) {
 			if (matches(m.active.trigger, false)) m.active.trigger.heartbeatKey = undefined;
-			m.active.notes = m.active.notes.filter((it) => !matches(it, false));
+			for (const inj of m.active.injected) {
+				if (matches(inj, true)) inj.heartbeatKey = undefined;
+			}
 		}
 		checkDaemonInputInvariants(m, r);
 	}
@@ -1591,14 +1600,9 @@ class DeliverItemCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSys
 	}
 	check(m: Readonly<DaemonInputModel>): boolean {
 		if (!m.active) return false;
-		if (this.target === "trigger") {
-			return (
-				!m.active.trigger.written &&
-				(m.active.trigger.kind !== "heartbeat" || m.active.trigger.heartbeatKey !== undefined)
-			);
-		}
+		if (this.target === "trigger") return isDeliverableItem(m.active.trigger);
 		if (this.target === "firstNote") return m.active.notes.some((n) => !n.written);
-		return m.active.injected.some((inj) => !inj.written);
+		return m.active.injected.some(isDeliverableItem);
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
 		const active = m.active!;
@@ -1613,19 +1617,22 @@ class DeliverItemCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSys
 			modelItem = active.notes[idx];
 			realInput = run.inputs[idx + 1];
 		} else {
-			const idx = active.injected.findIndex((inj) => !inj.written);
+			const idx = active.injected.findIndex(isDeliverableItem);
 			modelItem = active.injected[idx];
 			realInput = run.injected[idx];
 		}
-		if (!modelItem || !realInput) return;
+		expect(modelItem).toBeDefined();
+		expect(realInput).toBeDefined();
+		const realTag = modelInputTag(realInput!);
+		expect(realTag).toBe(modelItem!.tag);
 
-		r.deliveredTags.add(modelItem.tag);
-		r.controller.delivered(realInput);
-		modelItem.written = true;
-		m.writtenTags.add(modelItem.tag);
-		if (modelItem.kind === "broker") {
-			m.brokerOutcomes.set(modelItem.tag, { state: "resolved" });
-			await r.brokerSettled.get(modelItem.tag)!;
+		r.deliveredTags.add(realTag);
+		r.controller.delivered(realInput!);
+		modelItem!.written = true;
+		m.writtenTags.add(modelItem!.tag);
+		if (modelItem!.kind === "broker") {
+			m.brokerOutcomes.set(modelItem!.tag, "resolved");
+			await r.brokerSettled.get(modelItem!.tag)!;
 		}
 		checkDaemonInputInvariants(m, r);
 	}
@@ -1636,14 +1643,16 @@ class DeliverItemCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSys
 
 class DrainTurnEndCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSystem> {
 	check(m: Readonly<DaemonInputModel>): boolean {
-		return m.active !== null && !m.paused;
+		return m.active !== null;
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
 		await r.controller.drain("turn_end");
-		const idx = m.queue.findIndex((it) => it.behavior === "steer");
-		if (idx >= 0) {
-			const [steered] = m.queue.splice(idx, 1);
-			m.active!.injected.push(steered);
+		if (!m.paused) {
+			const idx = m.queue.findIndex((it) => it.behavior === "steer");
+			if (idx >= 0) {
+				const [steered] = m.queue.splice(idx, 1);
+				m.active!.injected.push(steered);
+			}
 		}
 		checkDaemonInputInvariants(m, r);
 	}
@@ -1670,9 +1679,9 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 		const run = r.port.getActiveRun()!;
 		m.active = null;
 		const newlyRejectedBroker: string[] = [];
-		const rejectBroker = (item: ModelItem, reason: string) => {
+		const rejectBroker = (item: ModelItem) => {
 			if (item.kind === "broker" && !item.written) {
-				m.brokerOutcomes.set(item.tag, { state: "rejected", error: reason });
+				m.brokerOutcomes.set(item.tag, "rejected");
 				newlyRejectedBroker.push(item.tag);
 			}
 		};
@@ -1681,20 +1690,22 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 		if (this.outcome === "complete") {
 			chargeMiss = true;
 			run.resolve(true);
-			rejectBroker(active.trigger, "unwritten");
+			// Pre-existing bug tracked in peterkc/prime-agent#249: input.ts checks `a === trigger`,
+			// so unwritten injected broker steers are deleted without rejecting delivered().
+			rejectBroker(active.trigger);
 		} else if (this.outcome === "interrupted") {
 			chargeMiss = false;
 			run.resolve(false);
-			for (const inj of active.injected) rejectBroker(inj, "interrupted");
+			for (const inj of active.injected) rejectBroker(inj);
 			if (active.epoch !== m.epoch) {
-				rejectBroker(active.trigger, "epoch");
+				rejectBroker(active.trigger);
 			} else if (active.trigger.kind !== "heartbeat" || active.trigger.heartbeatKey !== undefined) {
 				m.queue.unshift(active.trigger);
 			}
 		} else {
 			chargeMiss = active.trigger.written;
 			run.reject(new Error("simulated run failure"));
-			for (const it of [active.trigger, ...active.injected]) rejectBroker(it, "throw");
+			for (const it of [active.trigger, ...active.injected]) rejectBroker(it);
 		}
 
 		const requeuedNotes: ModelItem[] = [];
@@ -1738,6 +1749,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		return true;
 	}
 	async run(m: DaemonInputModel, r: DaemonInputSystem): Promise<void> {
+		const lease = r.lease!;
 		const oldController = r.controller;
 		const oldRun = r.port.getActiveRun();
 
@@ -1752,7 +1764,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const newlyRejectedBroker: string[] = [];
 		for (const it of allTracked) {
 			if (it.kind === "broker" && !it.written) {
-				m.brokerOutcomes.set(it.tag, { state: "rejected", error: "restart" });
+				m.brokerOutcomes.set(it.tag, "rejected");
 				newlyRejectedBroker.push(it.tag);
 			}
 		}
@@ -1764,10 +1776,10 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		m.active = null;
 		await Promise.all(newlyRejectedBroker.map((tag) => r.brokerSettled.get(tag)!));
 
-		oldController.hold(r.lease);
+		oldController.hold(lease);
 
-		// Verify .held-inputs.json invariants directly on disk: never contains broker or written items.
-		const raw = JSON.parse(readFileSync(r.heldPath, "utf8")) as
+		// Verify .held-inputs.json invariants directly on disk: exact local unwritten rows/order and pause state.
+		const raw = JSON.parse(readFileSync(heldPath(lease), "utf8")) as
 			| { paused: true }
 			| Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
 		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written);
@@ -1776,11 +1788,13 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		} else {
 			expect(Array.isArray(raw)).toBe(true);
 			const rows = raw as Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
-			expect(rows.length).toBe(expectedLocal.length);
-			for (const row of rows) {
+			expect(rows.map((row) => modelInputTag(row.input))).toEqual(expectedLocal.map((it) => it.tag));
+			for (const [index, row] of rows.entries()) {
 				expect(row.kind).toBe("local");
 				expect(row.paused).toBe(m.paused);
 				expect(m.writtenTags.has(modelInputTag(row.input))).toBe(false);
+				const expectedKey = expectedLocal[index]?.heartbeatKey;
+				if (expectedKey !== undefined) expect(row.id).toBe(expectedKey);
 			}
 		}
 
@@ -1789,7 +1803,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const nextController = createController(nextPort.portOverrides);
 		r.controller = nextController;
 		r.port = nextPort;
-		r.controller.recover(r.lease);
+		r.controller.recover(lease);
 
 		m.queue = expectedLocal.map((it) => ({
 			...it,
@@ -1812,7 +1826,8 @@ describe("DaemonInput stateful reference-model verification", () => {
 		fc.constantFrom<"prompt" | "steer" | "followUp">("prompt", "steer", "followUp").map((b) => new AdmitLocalCmd(b)),
 		fc.constant(new AdmitLocalCmd("nextTurn")),
 		fc.constantFrom<"steer" | "followUp">("steer", "followUp").map((b) => new AdmitCotalCmd(b)),
-		fc.constantFrom<"a" | "b">("a", "b").map((slot) => new AdmitHeartbeatCmd(slot)),
+		fc.constantFrom<"a" | "b">("a", "b").map((slot) => new AdmitHeartbeatCmd(slot, "followUp")),
+		fc.constantFrom<"a" | "b">("a", "b").map((slot) => new AdmitHeartbeatCmd(slot, "steer")),
 		fc.constantFrom<"a" | "b" | undefined>("a", "b", undefined).map((slot) => new RetractHeartbeatCmd(slot)),
 		fc.constant(new StartRunCmd()),
 		fc.constant(new DeliverItemCmd("trigger")),
@@ -1825,7 +1840,7 @@ describe("DaemonInput stateful reference-model verification", () => {
 		fc.constant(new UserStopCmd()),
 	];
 
-	function initModelSystem(lease: SessionLease): DaemonInputSystem {
+	function initModelSystem(lease?: SessionLease): DaemonInputSystem {
 		const deliveredTags = new Set<string>();
 		const replayedTags: string[] = [];
 		const port = createControlledPort(deliveredTags, replayedTags);
@@ -1834,7 +1849,6 @@ describe("DaemonInput stateful reference-model verification", () => {
 			controller,
 			port,
 			lease,
-			heldPath: `${lease.sessionPath}.held-inputs.json`,
 			deliveredTags,
 			replayedTags,
 			brokerOutcomes: new Map(),
@@ -1844,18 +1858,14 @@ describe("DaemonInput stateful reference-model verification", () => {
 
 	it("preserves queue, custody, pause, retry, and heartbeat invariants across in-memory interleavings", async () => {
 		const commands = fc.commands(memoryCommands, { maxCommands: 30, size: "max" });
-		const sessionPath = join(dir, "fc-mem.jsonl");
-		writeFileSync(sessionPath, "");
-		const lease = acquireSessionLease(sessionPath);
-		cleanups.push(() => lease.release());
 
 		await fc.assert(
 			fc.asyncProperty(commands, async (cmds) => {
-				const sys = initModelSystem(lease);
+				const sys = initModelSystem();
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),
-			{ numRuns: 200, seed: 20261213 },
+			{ numRuns: 400, seed: 20261213 },
 		);
 	});
 
@@ -1868,7 +1878,7 @@ describe("DaemonInput stateful reference-model verification", () => {
 		writeFileSync(sessionPath, "");
 		const lease = acquireSessionLease(sessionPath);
 		cleanups.push(() => lease.release());
-		const held = `${sessionPath}.held-inputs.json`;
+		const held = heldPath(lease);
 
 		await fc.assert(
 			fc.asyncProperty(commands, async (cmds) => {
