@@ -2,6 +2,10 @@
 
 Management network requests are off by default. See [Prime Agent privacy](docs/privacy.md) for what still connects and how to turn it off.
 
+## Local development
+
+From the repository root, run `node --version` and compare it with `.node-version`, ignoring only the leading `v`. Fork CI uses that file. Homebrew follows its `node` formula, not the file, so check that the formula matches the pin before upgrading. Homebrew cleanup can remove an old keg and break restarts that still use its Cellar path.
+
 ## Local daemon
 
 Start a supervisor with `prime-agent daemon start`. It listens on `daemon/sdk-v1.sock` inside the agent folder (mode `0600`), not on a TCP port.
