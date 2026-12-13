@@ -1144,6 +1144,74 @@ export default function(pi) {
 		await waitForSocketGone(socketPath);
 	});
 
+	// test-policy: allow conditional-or-disabled-test -- Windows does not acquire a filesystem socket lease; Ubuntu CI runs this test.
+	it.skipIf(process.platform === "win32")(
+		"#226 exits after lease loss, preserving the worker and replacement socket",
+		async () => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const registryDir = join(root, "owners");
+			const socketPath = join(root, "d.sock");
+			const env = { HOME: root, PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: registryDir };
+			const supervisor = spawnSupervisor(
+				agentDir,
+				socketPath,
+				root,
+				[],
+				env,
+				resolve(__dirname, "fixtures/supervisor-lease-loss.ts"),
+			);
+			const client = new DaemonClient(socketPath);
+			const replacement = createServer((socket) => socket.destroy());
+			let workerPid: number | undefined;
+			try {
+				await waitForSupervisorReady(supervisor, socketPath);
+				await client.connect();
+				await client.waitForHello();
+				const created = await client.request({
+					type: "create",
+					config: { cwd: root, agentDir, sessionDir: join(root, "sessions"), noTools: true, noExtensions: true },
+				});
+				if (!created.success) throw new Error(created.error);
+				workerPid = requireSummary(created.data).workerPid;
+				if (!workerPid) throw new Error("Resident worker did not expose its pid");
+				workerPids.add(workerPid);
+				const ownerClaims = () => readdirSync(registryDir).filter((name) => name.endsWith(".owner"));
+				expect(ownerClaims()).toHaveLength(1);
+
+				const listening = once(replacement, "listening");
+				replacement.listen(`${socketPath}.next`);
+				await listening;
+				const fenced = new Promise<Error>((resolveClose) => client.onClose(resolveClose));
+				rmSync(`${socketPath}.lock`, { recursive: true });
+
+				await fenced;
+				await waitForExit(supervisor);
+				const logs = readDaemonLogs(agentDir);
+				expect(logs).toContain("Daemon socket lease was compromised");
+				expect(supervisor.exitCode, logs).toBe(1);
+				expect(ownerClaims()).toEqual([]);
+				expect(existsSync(socketPath)).toBe(true);
+			} finally {
+				client.close();
+				await new Promise<void>((close) => replacement.close(() => close()));
+			}
+			rmSync(socketPath);
+
+			const successor = spawnSupervisor(agentDir, socketPath, root, [], env);
+			const adopted = new DaemonClient(socketPath);
+			try {
+				await waitForSupervisorReady(successor, socketPath);
+				await adopted.connect();
+				await adopted.waitForHello();
+				const listed = await adopted.request({ type: "list" });
+				expect(listed).toMatchObject({ success: true, data: { sessions: [{ workerPid }] } });
+			} finally {
+				adopted.close();
+			}
+		},
+	);
+
 	it("exits and frees its socket when a client never ends its side", async () => {
 		const agentDir = join(tempDir(), "agent");
 		const socketPath = join(tmpdir(), `prime-supervisor-half-open-${process.pid}-${randomUUID().slice(0, 8)}.sock`);

@@ -1,0 +1,2 @@
+- Fixed daemon supervisors staying alive after losing their socket lease ([#226](https://github.com/peterkc/prime-agent/issues/226)).
+- Fixed daemon shutdown requests exiting before ownership cleanup finishes after socket lease loss ([#232](https://github.com/peterkc/prime-agent/issues/232)).

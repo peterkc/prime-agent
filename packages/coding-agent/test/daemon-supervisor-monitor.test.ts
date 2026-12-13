@@ -42,6 +42,7 @@ import {
 	handshakeBudgetMs,
 	workerCheckpointBudgetMs,
 } from "../src/modes/daemon/daemon-supervisor.js";
+import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import {
 	DaemonWorkerAuthenticationError,
 	DaemonWorkerClient,
@@ -335,6 +336,50 @@ async function settleSupervisorAvailabilityCheck(daemon: SupervisorMonitorHarnes
 	expect(settled).toBeDefined();
 	await vi.advanceTimersByTimeAsync(advanceMs);
 	await settled;
+}
+
+async function createLeaseLossShutdownHarness() {
+	const root = mkdtempSync(join(tmpdir(), "prime-supervisor-shutdown-lease-loss-"));
+	supervisorRegistryDirs.add(root);
+	const socketPath = join(root, "daemon.sock");
+	const descriptorDir = join(root, "descriptors");
+	const registryDir = join(root, "owners");
+	const generation = "test-generation";
+	mkdirSync(descriptorDir);
+	const ownership = await acquireDaemonSupervisorOwnership({
+		socketPath,
+		descriptorDir,
+		agentDir: root,
+		generation,
+		appVersion: "0.0.0",
+		registryDir,
+	});
+	const sweep = createDeferred();
+	const log = vi.fn();
+	const catalogStop = vi.fn(async () => {});
+	const lease = new DaemonSocketPathLease(socketPath, async () => {});
+	const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+		startupComplete: true,
+		descriptorDir,
+		supervisorConfigPath: join(descriptorDir, "config.json"),
+		snapshotCacheRoot: join(root, "cache"),
+		idleEvictionSweep: sweep.promise,
+		signalCleanupHandlers: [],
+		workers: new Map(),
+		openingWorkers: new Map(),
+		catalogOpeningWorkers: new Map(),
+		clients: new Set(),
+		catalog: { stop: catalogStop },
+		ownership,
+		socketLease: lease,
+		log,
+	}) as {
+		shutdown(exitCode: number, stopWorkers: boolean): Promise<never>;
+		handleSocketLeaseCompromised(error: Error): void;
+	};
+	lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
+	const ownerPath = join(registryDir, `${generation}.owner`);
+	return { supervisor, lease, sweep, ownerPath, descriptorDir, catalogStop, log };
 }
 
 describe("daemon worker supervisor monitoring", () => {
@@ -1238,9 +1283,17 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(() => supervisor.assertSocketLeaseHeld()).toThrow(/lease was compromised/);
 	});
 
-	it("relinquishes supervisor resources after socket lease compromise even when logging fails", async () => {
-		const cleanupSupervisorResources = vi.fn(async () => {});
+	it("#226 reports rejected lease-loss cleanup before exiting nonzero even when logging fails", async () => {
+		const cleanupError = new Error("cleanup failed");
+		const cleanupSupervisorResources = vi.fn(async () => {
+			throw cleanupError;
+		});
 		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const exited = createDeferred<number>();
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			exited.resolve(Number(code));
+			return undefined as never;
+		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
 			startupComplete: true,
@@ -1249,7 +1302,6 @@ describe("daemon worker supervisor monitoring", () => {
 			log: vi.fn(() => {
 				throw new Error("log failed");
 			}),
-			reportCleanupFailure: vi.fn(),
 		}) as {
 			shuttingDown: boolean;
 			handleSocketLeaseCompromised(error: Error): void;
@@ -1259,12 +1311,98 @@ describe("daemon worker supervisor monitoring", () => {
 
 		try {
 			lease.recordCompromise(new Error("lock refresh failed"));
-			await Promise.resolve();
 
+			await expect(exited.promise).resolves.toBe(1);
 			expect(supervisor.shuttingDown).toBe(true);
 			expect(cleanupSupervisorResources).toHaveBeenCalledOnce();
+			expect(consoleError).toHaveBeenCalledWith(expect.stringContaining(cleanupError.message));
+			expect(consoleError.mock.invocationCallOrder.at(-1)).toBeLessThan(exit.mock.invocationCallOrder[0]);
 		} finally {
+			exit.mockRestore();
 			consoleError.mockRestore();
+		}
+	});
+
+	it("#226 fences lease loss without interrupting an in-progress shutdown", async () => {
+		const cleanupSupervisorResources = vi.fn(async () => {});
+		const fenceSupervisorSocket = vi.fn();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			shuttingDown: true,
+			startupComplete: true,
+			cleanupSupervisorResources,
+			fenceSupervisorSocket,
+			log: vi.fn(),
+		}) as { handleSocketLeaseCompromised(error: Error): void };
+		const lease = new DaemonSocketPathLease("/tmp/daemon.sock", async () => {});
+		lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+
+		try {
+			lease.recordCompromise(new Error("lock refresh failed"));
+			await new Promise<void>((resolve) => setImmediate(resolve));
+
+			expect(fenceSupervisorSocket).toHaveBeenCalledOnce();
+			expect(exit).not.toHaveBeenCalled();
+			expect(cleanupSupervisorResources).not.toHaveBeenCalled();
+		} finally {
+			exit.mockRestore();
+		}
+	});
+
+	it.each([
+		{ condition: "the descriptor scan fails", scanFails: true, expectedExit: 1 },
+		{ condition: "shutdown succeeds", scanFails: false, expectedExit: 42 },
+	])(
+		"#226 completes an in-progress shutdown after lease loss when $condition",
+		async ({ scanFails, expectedExit }) => {
+			const { supervisor, lease, sweep, ownerPath, descriptorDir, catalogStop, log } =
+				await createLeaseLossShutdownHarness();
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			try {
+				// Given a shutdown waiting for the idle eviction sweep, lose the lease before scanning descriptors.
+				expect(existsSync(ownerPath)).toBe(true);
+				const shutdown = supervisor.shutdown(scanFails ? 0 : 42, true);
+				lease.recordCompromise(new Error("lock refresh failed"));
+				if (scanFails) rmSync(descriptorDir, { recursive: true });
+				sweep.resolve();
+
+				// Then shutdown releases ownership and exits once, reporting a failed scan before exit.
+				await shutdown;
+				expect(existsSync(ownerPath)).toBe(false);
+				expect(catalogStop).toHaveBeenCalledOnce();
+				expect(exit.mock.calls).toEqual([[expectedExit]]);
+				if (scanFails) {
+					expect(log).toHaveBeenCalledWith(expect.stringMatching(/daemon shutdown.*ENOENT.*scandir/));
+					expect(log.mock.invocationCallOrder.at(-1)).toBeLessThan(exit.mock.invocationCallOrder[0]);
+				}
+			} finally {
+				exit.mockRestore();
+			}
+		},
+	);
+
+	it("#232 releases ownership before exiting when shutdown arrives during lease-loss cleanup", async () => {
+		const { supervisor, lease, sweep, ownerPath } = await createLeaseLossShutdownHarness();
+		const exits: Array<{ code: number; claimExists: boolean }> = [];
+		const exitedAfterLeaseLoss = createDeferred();
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			exits.push({ code: Number(code), claimExists: existsSync(ownerPath) });
+			if (code === 1) exitedAfterLeaseLoss.resolve();
+			return undefined as never;
+		});
+		try {
+			// Given a lease loss whose cleanup is waiting for the sweep, request shutdown before it completes.
+			expect(existsSync(ownerPath)).toBe(true);
+			lease.recordCompromise(new Error("lock refresh failed"));
+			const shutdown = supervisor.shutdown(0, true).then(() => existsSync(ownerPath));
+			sweep.resolve();
+			const [claimExistsAfterShutdown] = await Promise.all([shutdown, exitedAfterLeaseLoss.promise]);
+
+			// Then the lease-loss exit is the only exit, and the claim is already gone.
+			expect(exits).toEqual([{ code: 1, claimExists: false }]);
+			expect(claimExistsAfterShutdown).toBe(false);
+		} finally {
+			exit.mockRestore();
 		}
 	});
 

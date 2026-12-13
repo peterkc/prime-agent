@@ -806,6 +806,7 @@ export class DaemonSupervisor {
 	private socketLeaseCompromise?: Error;
 	private ownership?: Awaited<ReturnType<typeof acquireDaemonSupervisorOwnership>>;
 	private cleanupPromise?: Promise<void>;
+	private failedShutdownExit?: Promise<never>;
 	private shuttingDown = false;
 	private startupComplete = false;
 	private updateRestartPhase?: "draining" | "fencing" | "prepared";
@@ -8775,6 +8776,7 @@ export class DaemonSupervisor {
 
 	private handleSocketLeaseCompromised(error: Error): void {
 		if (this.socketLeaseCompromise) return;
+		const shutdownRunning = this.shuttingDown;
 		this.socketLeaseCompromise = error;
 		this.stopEnvironmentWatch();
 		this.shuttingDown = true;
@@ -8785,10 +8787,16 @@ export class DaemonSupervisor {
 		} catch {
 			console.error(message);
 		}
-		if (!this.startupComplete) return;
-		void this.cleanupSupervisorResources().catch((cleanupError) =>
-			this.reportCleanupFailure("compromised daemon socket lease", cleanupError),
-		);
+		if (!this.startupComplete || shutdownRunning) return;
+		this.failedShutdownExit = this.cleanupAndExit("compromised daemon socket lease");
+	}
+
+	private async cleanupAndExit(label: string): Promise<never> {
+		try {
+			await this.runCleanupStep(label, () => this.cleanupSupervisorResources());
+		} finally {
+			process.exit(1);
+		}
 	}
 
 	private cleanupSocket(): void {
@@ -8913,10 +8921,27 @@ export class DaemonSupervisor {
 		forceWorkers = false,
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
+		if (this.failedShutdownExit) return this.failedShutdownExit;
 		if (this.shuttingDown) {
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		try {
+			await this.finishShutdown(stopWorkers, relaunch, forceWorkers, closingReason);
+		} catch (error) {
+			this.reportCleanupFailure("daemon shutdown", error);
+			this.failedShutdownExit = this.cleanupAndExit("daemon shutdown resources");
+			return this.failedShutdownExit;
+		}
+		process.exit(exitCode);
+	}
+
+	private async finishShutdown(
+		stopWorkers: boolean,
+		relaunch: boolean,
+		forceWorkers: boolean,
+		closingReason?: DaemonClosingReason,
+	): Promise<void> {
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
@@ -9000,6 +9025,5 @@ export class DaemonSupervisor {
 			});
 			replacement.unref();
 		}
-		process.exit(exitCode);
 	}
 }
