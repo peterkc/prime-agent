@@ -275,11 +275,12 @@ path/to/changed.ts
 
 ### Message Serialization
 
-Before summarization, messages are serialized to text via [`serializeConversation()`](../src/core/compaction/utils.ts):
+Native compaction omits assistant thinking blocks before serializing messages to text. This applies to `generateSummary()`, the split-turn prefix summary, and the request-size estimates for both. A decision recorded only in a thinking block is not available to the summary model.
+
+The exported [`serializeConversation()`](../src/core/compaction/utils.ts) still includes thinking blocks when callers pass them in. Native compaction sends text like this:
 
 ```
 [User]: What they said
-[Assistant thinking]: Internal reasoning
 [Assistant]: Response text
 [Assistant tool calls]: #1 ipython(code="open('foo.ts').read()"); #2 bash(command="npm test")
 [Tool result (ipython) #1]: Output from tool
@@ -332,7 +333,7 @@ pi.on("session_before_compact", async (event, ctx) => {
 
 #### Converting Messages to Text
 
-To generate a summary with your own model, convert messages to text using `serializeConversation`:
+To generate a summary with your own model, convert messages to text using `serializeConversation`. It keeps thinking blocks by default. Filter them out before serialization to match native compaction:
 
 ```typescript
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
@@ -340,13 +341,15 @@ import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-a
 pi.on("session_before_compact", async (event, ctx) => {
   const { preparation } = event;
   
-  // Convert AgentMessage[] to Message[], then serialize to text
-  const conversationText = serializeConversation(
-    convertToLlm(preparation.messagesToSummarize)
+  // Filter thinking without changing the original messages
+  const messages = convertToLlm(preparation.messagesToSummarize).map((message) =>
+    message.role === "assistant"
+      ? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+      : message
   );
+  const conversationText = serializeConversation(messages);
   // Returns:
   // [User]: message text
-  // [Assistant thinking]: thinking content
   // [Assistant]: response text
   // [Assistant tool calls]: #1 ipython(code="open('...').read()"); #2 bash(command="...")
   // [Tool result (ipython) #1]: output text

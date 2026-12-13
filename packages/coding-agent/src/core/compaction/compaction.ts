@@ -528,6 +528,17 @@ export function buildSummarizationPrompt(customInstructions?: string, previousSu
 	return `${basePrompt}\n\n${KERNEL_PERSIST_SUMMARY_NOTE}`;
 }
 
+// Omit thinking from summary requests without changing the session messages.
+function serializeCompactionConversation(messages: AgentMessage[]): string {
+	return serializeConversation(
+		convertToLlm(messages).map((message) =>
+			message.role === "assistant"
+				? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+				: message,
+		),
+	);
+}
+
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
@@ -552,7 +563,7 @@ export async function generateSummary(
 	const maxTokens = historySummaryCompletionBudget(reserveTokens);
 
 	// Serialize before the LLM call so it summarizes rather than continues this conversation.
-	const conversationText = serializeConversation(convertToLlm(currentMessages));
+	const conversationText = serializeCompactionConversation(currentMessages);
 	const promptText = buildHistorySummaryPrompt(
 		conversationText,
 		previousSummary,
@@ -933,8 +944,7 @@ async function generateTurnPrefixSummary(
 	sessionId?: string,
 ): Promise<SummarySlice> {
 	const maxTokens = turnPrefixSummaryCompletionBudget(reserveTokens);
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
+	const conversationText = serializeCompactionConversation(messages);
 	const promptText = buildTurnPrefixSummaryPrompt(conversationText);
 	const summarizationMessages = [
 		{
@@ -993,7 +1003,7 @@ export function estimateSummaryRequestTokens(preparation: CompactionPreparation,
 	const issuesHistoryCall = messagesToSummarize.length > 0 || !(isSplitTurn && turnPrefixMessages.length > 0);
 	if (issuesHistoryCall) {
 		const promptText = buildHistorySummaryPrompt(
-			serializeConversation(convertToLlm(messagesToSummarize)),
+			serializeCompactionConversation(messagesToSummarize),
 			previousSummary,
 			recentStateAnchor,
 			customInstructions,
@@ -1006,7 +1016,7 @@ export function estimateSummaryRequestTokens(preparation: CompactionPreparation,
 	// A split turn's prefix summary is a separate request with its own body and
 	// a smaller completion budget, so it can exceed the history slice.
 	if (turnPrefixMessages.length > 0) {
-		const promptText = buildTurnPrefixSummaryPrompt(serializeConversation(convertToLlm(turnPrefixMessages)));
+		const promptText = buildTurnPrefixSummaryPrompt(serializeCompactionConversation(turnPrefixMessages));
 		required = Math.max(
 			required,
 			systemPromptTokens +
