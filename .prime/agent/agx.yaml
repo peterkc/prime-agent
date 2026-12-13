@@ -1,5 +1,1 @@
 version: 1
-commit:
-  attribution:
-    commit: [session]
-    pr: [session]
