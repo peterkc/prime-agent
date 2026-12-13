@@ -1,0 +1,1 @@
+- Fixed the Codemode window to hide nested calls and output until expanded.

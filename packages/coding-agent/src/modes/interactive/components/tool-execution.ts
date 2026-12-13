@@ -407,6 +407,10 @@ export class ToolExecutionComponent extends Container {
 		return this.hasRendererDefinition() && this.getRenderShell() === "self";
 	}
 
+	private shouldShowResult(): boolean {
+		return this.toolName !== "codemode" || this.expanded;
+	}
+
 	private updateDisplay(): void {
 		let hasContent = false;
 		this.hideComponent = false;
@@ -462,7 +466,7 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.imageComponents = [];
 
-		if (this.result) {
+		if (this.result && this.shouldShowResult()) {
 			const imageBlocks = this.result.content.filter((c) => c.type === "image");
 			for (let i = 0; i < imageBlocks.length; i++) {
 				const img = imageBlocks[i];
@@ -516,7 +520,7 @@ export class ToolExecutionComponent extends Container {
 			}
 		}
 
-		if (this.result) {
+		if (this.result && this.shouldShowResult()) {
 			const resultRenderer = this.getResultRenderer();
 			if (!resultRenderer) {
 				const component = this.createResultFallback();
