@@ -38,6 +38,7 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	sessionStartEvent?: SessionStartEvent;
 	sessionConfig?: AgentSessionRuntimeConfig;
 	sessionOptions?: AgentSessionCreationOptions;
+	runtimeMetadata?: AgentSessionRuntimeMetadata;
 	modelOnReplacement?: { model?: Model<Api> };
 }) => Promise<CreateAgentSessionRuntimeResult>;
 

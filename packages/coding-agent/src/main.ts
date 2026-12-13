@@ -780,6 +780,7 @@ export function createDefaultRuntimeFactory(
 		sessionStartEvent,
 		sessionConfig,
 		sessionOptions: runtimeSessionOptions,
+		runtimeMetadata,
 		modelOnReplacement,
 	}) => {
 		const config = mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
@@ -790,6 +791,7 @@ export function createDefaultRuntimeFactory(
 			sessionManager,
 			extensionFactories,
 			sessionOptionsOverride: runtimeSessionOptions,
+			rehydratedSubagent: runtimeMetadata?.rehydratedCompleted,
 			modelOnReplacement,
 		});
 		const { services, sessionOptions, diagnostics } = prepared;
@@ -840,6 +842,7 @@ async function prepareRuntimeServices(options: {
 	sessionManager: SessionManager;
 	extensionFactories?: ExtensionFactory[];
 	sessionOptionsOverride?: CreateAgentSessionOptions;
+	rehydratedSubagent?: boolean;
 	modelOnReplacement?: { model?: Model<Api> };
 	servicesOnly?: true;
 }): Promise<PreparedRuntimeServices> {
@@ -892,7 +895,7 @@ async function prepareRuntimeServices(options: {
 	}
 
 	// Rehydrated subagents restore from their own session, not the parent's CLI model.
-	const resolveModel = !options.sessionOptionsOverride?.model && !options.sessionOptionsOverride?.rlmDepth;
+	const resolveModel = !options.sessionOptionsOverride?.model && !options.rehydratedSubagent;
 	// An ID prefix can belong to a different provider (for example, an OpenRouter ID).
 	const explicitProvider = resolveModel && config.model ? config.provider : undefined;
 	const earlyAuthProvider =
@@ -924,7 +927,7 @@ async function prepareRuntimeServices(options: {
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
 	if (config.apiKey) {
 		if (!effectiveSessionModel) {
-			if (!options.sessionOptionsOverride?.rlmDepth && modelFallback !== "saved") {
+			if (!options.rehydratedSubagent && modelFallback !== "saved") {
 				diagnostics.push({
 					type: "error",
 					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",

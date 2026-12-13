@@ -756,6 +756,7 @@ describe("startup model discovery", () => {
 				sessionManager,
 				sessionConfig: { model: `${provider}/remote`, apiKey: "test-key" },
 				sessionOptions: { rlmDepth: 1 },
+				runtimeMetadata: { kind: "subagent", createdAt: Date.now(), rehydratedCompleted: true },
 			});
 			try {
 				expect(created.session.model).toMatchObject({ provider, id: "static-latest" });
