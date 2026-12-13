@@ -1,0 +1,1 @@
+- Fixed compaction failures caused by sending assistant thinking text to the summary model.

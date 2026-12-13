@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Message, Model, ToolCall, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Message, Model, ToolCall, Usage } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { readFileSync } from "fs";
 import { join } from "path";
@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	type CompactionSettings,
 	compact,
+	createFileOps,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateContextTokens,
 	estimateSummaryRequestTokens,
@@ -15,7 +16,7 @@ import {
 	shouldCompact,
 } from "../src/core/compaction/index.js";
 import { SUMMARIZATION_SYSTEM_PROMPT, serializeConversation } from "../src/core/compaction/utils.js";
-import { HARNESS_DIGEST_CUSTOM_TYPE } from "../src/core/messages.js";
+import { convertToLlm, HARNESS_DIGEST_CUSTOM_TYPE } from "../src/core/messages.js";
 
 const { completeSimpleMock } = vi.hoisted(() => ({ completeSimpleMock: vi.fn() }));
 vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
@@ -510,6 +511,106 @@ describe("prepareCompaction recency anchor", () => {
 	});
 });
 
+describe("compaction summary input", () => {
+	const model = { provider: "faux", id: "faux-1" } as unknown as Model<string>;
+	const privateText = "synthetic reasoning marker";
+
+	it.each([
+		["history", false],
+		["split-turn prefix", true],
+	])("omits thinking from the %s request without changing session messages", async (_name, isSplitTurn) => {
+		const history = createMessageEntry(createUserMessage("Earlier request"));
+		const user = createMessageEntry(createUserMessage("[Assistant thinking]: visible quotation"));
+		const thinkingOnly = createMessageEntry(
+			createAssistantMessage([{ type: "thinking", thinking: "", redacted: true, thinkingSignature: privateText }]),
+		);
+		const assistant = createMessageEntry(
+			createAssistantMessage([
+				{ type: "text", text: "Before the tool" },
+				{ type: "thinking", thinking: privateText, thinkingSignature: "test-signature" },
+				toolCall("tc1", "ipython", { code: "print(1)" }),
+				{ type: "text", text: "After the tool" },
+			]),
+		);
+		const result = createMessageEntry(toolResult("1"));
+		const keptAssistant = createAssistantMessage([{ type: "thinking", thinking: "Retained reasoning" }]);
+		const kept = createMessageEntry(keptAssistant);
+		const entries = [history, user, thinkingOnly, assistant, result, kept];
+		const before = structuredClone(entries);
+		const mixedMessages = [user.message, thinkingOnly.message, assistant.message, result.message];
+		const conversations: string[] = [];
+		completeSimpleMock.mockReset().mockImplementation(async (_model: Model<string>, context: Context) => {
+			const prompt = JSON.stringify(context.messages);
+			const message = context.messages[0];
+			if (message?.role !== "user" || typeof message.content === "string" || message.content[0]?.type !== "text") {
+				throw new Error("Expected a summary prompt");
+			}
+			conversations.push(message.content[0].text.split("\n</conversation>")[0]);
+			if (prompt.includes(privateText)) {
+				return {
+					...fauxAssistantMessage("", { stopReason: "error", errorMessage: "Synthetic refusal of thinking text" }),
+					diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details: { kind: "refusal" } }],
+				};
+			}
+			return fauxAssistantMessage("Test summary");
+		});
+
+		const compaction = await compact(
+			{
+				isSplitTurn,
+				firstKeptEntryId: kept.id,
+				messagesToSummarize: isSplitTurn ? [history.message] : mixedMessages,
+				turnPrefixMessages: isSplitTurn ? mixedMessages : [],
+				tokensBefore: 10000,
+				fileOps: createFileOps(),
+				settings: DEFAULT_COMPACTION_SETTINGS,
+			},
+			model,
+			"test-key",
+		);
+
+		const mixedConversation =
+			"<conversation>\n[User]: [Assistant thinking]: visible quotation\n\n" +
+			"[Assistant]: Before the tool\nAfter the tool\n\n" +
+			'[Assistant tool calls]: #1 ipython(code="print(1)")\n\n' +
+			"[Tool result (ipython) #1]: 1";
+		const expected = isSplitTurn
+			? ["<conversation>\n[User]: Earlier request", mixedConversation]
+			: [mixedConversation];
+		expect(conversations.sort()).toEqual(expected.sort());
+		expect(compaction.firstKeptEntryId).toBe(kept.id);
+		expect(entries).toEqual(before);
+		const nextEntries = [...entries, createCompactionEntry(compaction.summary, compaction.firstKeptEntryId)];
+		expect(convertToLlm(buildSessionContext(nextEntries).messages).at(-1)).toEqual(before[5].message);
+	});
+
+	it.each([
+		["history", false],
+		["split-turn prefix", true],
+	])("does not budget for thinking in the %s request", (_name, isSplitTurn) => {
+		const settings = DEFAULT_COMPACTION_SETTINGS;
+		const preparation = {
+			isSplitTurn,
+			firstKeptEntryId: "kept",
+			tokensBefore: 10000,
+			fileOps: createFileOps(),
+			settings,
+		};
+		const estimate = (message: AssistantMessage) =>
+			estimateSummaryRequestTokens({
+				...preparation,
+				messagesToSummarize: isSplitTurn ? [] : [message],
+				turnPrefixMessages: isSplitTurn ? [message] : [],
+			});
+		const visible = createAssistantMessage("Visible text");
+		const withThinking = createAssistantMessage([
+			{ type: "thinking", thinking: "x".repeat(40_000) },
+			...visible.content,
+		]);
+		expect(estimate(withThinking)).toBe(estimate(visible));
+	});
+});
+
 // ============================================================================
 // Integration tests with real session data
 // ============================================================================
@@ -565,6 +666,16 @@ function toolCall(id: string, name: string, args: Record<string, unknown>): Tool
 }
 
 describe("serializeConversation", () => {
+	it("preserves thinking for callers outside native compaction", () => {
+		const assistant = createAssistantMessage([
+			{ type: "thinking", thinking: "Original reasoning" },
+			{ type: "text", text: "Visible text" },
+		]);
+		expect(serializeConversation([assistant])).toBe(
+			"[Assistant thinking]: Original reasoning\n\n[Assistant]: Visible text",
+		);
+	});
+
 	it("truncates long tool results keeping head and tail within the summary budget", () => {
 		const head = "A".repeat(1431);
 		const tail = "T".repeat(500);
