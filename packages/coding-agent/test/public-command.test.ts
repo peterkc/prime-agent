@@ -583,7 +583,7 @@ describe("public command routing", () => {
 		[["help", "creatx", "list"], "creatx list", undefined],
 		[["--offline", "help", "create", "--help"], "create", undefined],
 		[["help", "sesions"], "sesions", "sessions"],
-	])("pi-88q1 rejects unknown help topic in %j instead of starting a prompt", async (argv, topic, suggestion) => {
+	])("rejects unknown help topic in %j instead of starting a prompt", async (argv, topic, suggestion) => {
 		await expect(handlePublicCommand(argv)).resolves.toMatchObject({ handled: true, args: [] });
 		expect(process.exitCode).toBe(1);
 		expect(console.log).not.toHaveBeenCalled();
@@ -597,7 +597,7 @@ describe("public command routing", () => {
 		]);
 	});
 
-	it("pi-88q1 still renders valid help after a rejected topic", async () => {
+	it("still renders valid help after a rejected topic", async () => {
 		await handlePublicCommand(["help", "create"]);
 		expect(process.exitCode).toBe(1);
 		process.exitCode = undefined;

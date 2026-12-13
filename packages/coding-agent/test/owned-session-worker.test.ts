@@ -28,7 +28,7 @@ describe("owned session worker CLI routing", () => {
 		[["help", "--", "create"], "print"],
 		[["-p", "help", "create"], "print"],
 		[["ps"], "print"],
-	])("pi-88q1 classifies %j for the owned-worker frontend", (args, profile) => {
+	])("classifies %j for the owned-worker frontend", (args, profile) => {
 		expect(classifyOwnedSessionWorkerInvocation(args, false, {})).toBe(profile);
 	});
 
