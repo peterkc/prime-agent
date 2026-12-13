@@ -26,7 +26,7 @@ const { metafile } = await build({
 	format: "esm",
 	target: "node22.19",
 	tsconfigRaw: { compilerOptions: {} },
-	define: { PI_BUNDLED_NODE: "true" },
+	define: { PI_BUNDLED_NODE: "true", "process.env.PI_PACKAGE_DIR": "globalThis.__primePiPackageDir" },
 	// Fixture patches and the runtime must use the same installed prototypes.
 	external: ["@cotal-ai/*", "@nats-io/*", "@silvia-odwyer/photon-node", "jiti"],
 	banner: {
@@ -111,15 +111,17 @@ for (const [source, names] of [
 	}
 }
 
+// Keep setup outside the bundle so define cannot rewrite its read of the caller override.
 writeFileSync(join(dist, "bundle-setup.js"), `import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-if (!process.env.PI_PACKAGE_DIR) {
+globalThis.__primePiPackageDir = process.env.PI_PACKAGE_DIR;
+if (!globalThis.__primePiPackageDir) {
 	let dir = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
 	while (dirname(dir) !== dir && !existsSync(join(dir, "package.json"))) dir = dirname(dir);
 	const parent = dirname(dir);
-	process.env.PI_PACKAGE_DIR = basename(dir) === "dist" && existsSync(join(parent, "package.json")) ? parent : dir;
+	globalThis.__primePiPackageDir = basename(dir) === "dist" && existsSync(join(parent, "package.json")) ? parent : dir;
 }
 `);
 for (const entry of entries) {
