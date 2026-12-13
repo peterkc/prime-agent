@@ -250,14 +250,18 @@ describe("daemon recovery", () => {
 			await timed("start", f.start);
 		} else writeFileSync(join(dir, "arm"), "");
 		const waiting = when === "admission" ? f.prompt("crash") : f.wait();
-		const uncertain = expect(waiting).rejects.toMatchObject({ code: "command_result_uncertain" });
+		// Settle now and assert after the kill, so a timed-out body leaves no dangling assertion.
+		const outcome = waiting.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
 		await f.preflight;
 		const list = (await request({ type: "list" })) as { sessions: Root[] };
 		try {
 			if (when === "recovery") expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual([]);
 		} finally {
 			process.kill(list.sessions[0].workerPid, "SIGKILL");
-			await uncertain;
+			expect(await outcome).toMatchObject({ code: "command_result_uncertain" });
 		}
 		rmSync(join(dir, "arm"));
 		await f.wait();
