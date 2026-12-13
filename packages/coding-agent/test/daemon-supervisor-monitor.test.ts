@@ -1238,9 +1238,17 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(() => supervisor.assertSocketLeaseHeld()).toThrow(/lease was compromised/);
 	});
 
-	it("relinquishes supervisor resources after socket lease compromise even when logging fails", async () => {
-		const cleanupSupervisorResources = vi.fn(async () => {});
+	it("#226 reports rejected lease-loss cleanup before exiting nonzero even when logging fails", async () => {
+		const cleanupError = new Error("cleanup failed");
+		const cleanupSupervisorResources = vi.fn(async () => {
+			throw cleanupError;
+		});
 		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const exited = createDeferred<number>();
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			exited.resolve(Number(code));
+			return undefined as never;
+		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
 			startupComplete: true,
@@ -1249,7 +1257,6 @@ describe("daemon worker supervisor monitoring", () => {
 			log: vi.fn(() => {
 				throw new Error("log failed");
 			}),
-			reportCleanupFailure: vi.fn(),
 		}) as {
 			shuttingDown: boolean;
 			handleSocketLeaseCompromised(error: Error): void;
@@ -1259,11 +1266,14 @@ describe("daemon worker supervisor monitoring", () => {
 
 		try {
 			lease.recordCompromise(new Error("lock refresh failed"));
-			await Promise.resolve();
 
+			await expect(exited.promise).resolves.toBe(1);
 			expect(supervisor.shuttingDown).toBe(true);
 			expect(cleanupSupervisorResources).toHaveBeenCalledOnce();
+			expect(consoleError).toHaveBeenCalledWith(expect.stringContaining(cleanupError.message));
+			expect(consoleError.mock.invocationCallOrder.at(-1)).toBeLessThan(exit.mock.invocationCallOrder[0]);
 		} finally {
+			exit.mockRestore();
 			consoleError.mockRestore();
 		}
 	});

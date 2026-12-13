@@ -1,0 +1,1 @@
+- Fixed daemon supervisors staying alive after losing their socket lease ([#226](https://github.com/peterkc/prime-agent/issues/226)).

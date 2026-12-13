@@ -880,6 +880,7 @@ it.each(["shutdown", "lease loss"] as const)("cancels an in-flight environment c
 			});
 			await expect(f.internals.shutdown(0, false)).rejects.toThrow("test exit");
 		} else {
+			vi.spyOn(process, "exit").mockReturnValue(undefined as never);
 			f.internals.socketLease.recordCompromise(new Error("test lease lost"));
 			await f.internals.cleanupSupervisorResources();
 		}

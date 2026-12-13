@@ -8786,9 +8786,9 @@ export class DaemonSupervisor {
 			console.error(message);
 		}
 		if (!this.startupComplete) return;
-		void this.cleanupSupervisorResources().catch((cleanupError) =>
-			this.reportCleanupFailure("compromised daemon socket lease", cleanupError),
-		);
+		void this.cleanupSupervisorResources()
+			.catch((cleanupError) => this.reportCleanupFailure("compromised daemon socket lease", cleanupError))
+			.finally(() => process.exit(1));
 	}
 
 	private cleanupSocket(): void {
