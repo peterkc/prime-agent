@@ -426,7 +426,7 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 			}
 		} else if (event.type === "response.function_call_arguments.done") {
-			if (currentItem?.type === "function_call" && currentBlock?.type === "toolCall") {
+			if (currentItem?.type === "function_call" && currentBlock?.type === "toolCall" && event.arguments.trim()) {
 				const previousPartialJson = currentBlock.partialJson;
 				currentBlock.partialJson = event.arguments;
 				currentBlock.arguments = parseStreamingJson(currentBlock.partialJson);
@@ -471,7 +471,11 @@ export async function processResponsesStream<TApi extends Api>(
 				currentBlock = null;
 			} else if (item.type === "function_call") {
 				const args = parseToolCallArguments(
-					item.arguments || (currentBlock?.type === "toolCall" ? currentBlock.partialJson : undefined),
+					item.arguments?.trim()
+						? item.arguments
+						: currentBlock?.type === "toolCall"
+							? currentBlock.partialJson
+							: undefined,
 				);
 
 				let toolCall: ToolCall;

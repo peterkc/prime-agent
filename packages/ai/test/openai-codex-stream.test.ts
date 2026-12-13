@@ -5,12 +5,14 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses.j
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clampServiceTier, supportsFastMode } from "../src/models.js";
+import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses.js";
 import {
 	getOpenAICodexWebSocketDebugStats,
 	resetOpenAICodexWebSocketDebugStats,
 	streamOpenAICodexResponses,
 	streamSimpleOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.js";
+import { streamOpenAIResponses } from "../src/providers/openai-responses.js";
 import { convertResponsesMessages, processResponsesStream } from "../src/providers/openai-responses-shared.js";
 import { buildBaseOptions } from "../src/providers/simple-options.js";
 import type {
@@ -1286,6 +1288,67 @@ describe("openai-codex streaming", () => {
 		expect(global.fetch).not.toHaveBeenCalled();
 	});
 
+	describe.each(["codex-sse", "codex-websocket", "openai", "azure"])("%s tool argument completion", (caller) => {
+		it.each([
+			{ label: "keeps deltas with empty completion payloads", done: "", path: "README.md" },
+			{ label: "uses nonblank arguments.done", done: '{"path":"other.md"}', path: "other.md" },
+		])("$label (omp f33fa1e176)", async ({ done, path }) => {
+			const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "read", arguments: "" };
+			const events = [
+				{ type: "response.output_item.added", output_index: 0, item },
+				{ type: "response.function_call_arguments.delta", output_index: 0, delta: '{"path":' },
+				{ type: "response.function_call_arguments.delta", output_index: 0, delta: '"README.md"}' },
+				{ type: "response.function_call_arguments.done", output_index: 0, arguments: done },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { status: "completed" } },
+			];
+			if (caller === "codex-websocket") {
+				installScriptedCodexWebSocket([(socket) => socket.emit(events)]);
+			} else {
+				const sse = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+				vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+					return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+				});
+			}
+
+			const context: Context = { messages: [{ role: "user", content: "Read README.md", timestamp: 1 }] };
+			const model = codexTestModel();
+			let stream: AssistantMessageEventStream;
+			if (caller === "openai") {
+				stream = streamOpenAIResponses(
+					{ ...model, provider: "openai", api: "openai-responses", baseUrl: "https://api.openai.com/v1" },
+					context,
+					{ apiKey: "test-key" },
+				);
+			} else if (caller === "azure") {
+				stream = streamAzureOpenAIResponses(
+					{ ...model, provider: "azure-openai-responses", api: "azure-openai-responses" },
+					context,
+					{
+						apiKey: "test-key",
+						azureBaseUrl: "https://test.openai.azure.com/openai/v1",
+						azureDeploymentName: model.id,
+					},
+				);
+			} else {
+				stream = streamOpenAICodexResponses(model, context, {
+					apiKey: mockToken(),
+					transport: caller === "codex-sse" ? "sse" : "websocket",
+				});
+			}
+
+			const endCalls = [];
+			for await (const event of stream) {
+				if (event.type === "toolcall_end") endCalls.push(event.toolCall);
+			}
+			const result = await stream.result();
+			const expected = { type: "toolCall", id: "call_test|fc_test", name: "read", arguments: { path } };
+			expect(result.stopReason, result.errorMessage).toBe("toolUse");
+			expect(endCalls).toEqual([expected]);
+			expect(result.content).toEqual([expected]);
+		});
+	});
+
 	function codexTestModel(): Model<"openai-codex-responses"> {
 		return {
 			id: "gpt-5.1-codex",
@@ -1615,20 +1678,85 @@ describe("openai-responses shared conversions", () => {
 		});
 	});
 
-	it("removes partialJson from persisted tool-call blocks at output_item.done", async () => {
-		const argumentsJson = '{"path":"README.md","content":"updated"}';
+	const argumentsPrefix = '{"path":"README.md"';
+	const argumentsTail = ',"content":"updated"}';
+	const argumentsJson = argumentsPrefix + argumentsTail;
+	const streamedArguments = { path: "README.md", content: "updated" };
+
+	it.each([
+		{
+			label: "keeps streamed arguments when arguments.done is whitespace",
+			tail: argumentsTail,
+			done: " \t\n",
+			final: " \t\n",
+			args: streamedArguments,
+		},
+		{
+			label: "uses the final item's arguments after empty arguments.done",
+			tail: argumentsTail,
+			done: "",
+			final: '{"path":"other.md"}',
+			args: { path: "other.md" },
+		},
+		{
+			label: "treats a literal empty object in arguments.done as authoritative",
+			tail: argumentsTail,
+			done: "{}",
+			final: "",
+			args: {},
+		},
+		{
+			label: "emits only the missing suffix when arguments.done extends the deltas",
+			tail: "",
+			done: argumentsJson,
+			final: "",
+			args: streamedArguments,
+			doneDelta: argumentsTail,
+		},
+		{
+			label: "reports malformed streamed arguments when completion payloads are empty",
+			tail: ',"content":}',
+			done: "",
+			final: "",
+			args: {},
+			error: 'Received arguments:\n{"path":"README.md","content":}',
+		},
+		{
+			label: "preserves matching arguments and strips partialJson",
+			tail: argumentsTail,
+			done: argumentsJson,
+			final: argumentsJson,
+			args: streamedArguments,
+		},
+	])("$label (omp f33fa1e176)", async ({ tail, done, final, args, doneDelta, error }) => {
 		async function* events(): AsyncIterable<ResponseStreamEvent> {
 			const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "edit" };
-			yield { type: "response.output_item.added", item: { ...item, arguments: "" } } as ResponseStreamEvent;
-			yield { type: "response.function_call_arguments.delta", delta: '{"path":"README.md"' } as ResponseStreamEvent;
+			yield {
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...item, arguments: "" },
+			} as ResponseStreamEvent;
 			yield {
 				type: "response.function_call_arguments.delta",
-				delta: ',"content":"updated"}',
+				output_index: 0,
+				delta: argumentsPrefix,
 			} as ResponseStreamEvent;
-			yield { type: "response.function_call_arguments.done", arguments: argumentsJson } as ResponseStreamEvent;
+			if (tail) {
+				yield {
+					type: "response.function_call_arguments.delta",
+					output_index: 0,
+					delta: tail,
+				} as ResponseStreamEvent;
+			}
+			yield {
+				type: "response.function_call_arguments.done",
+				output_index: 0,
+				arguments: done,
+			} as ResponseStreamEvent;
 			yield {
 				type: "response.output_item.done",
-				item: { ...item, arguments: argumentsJson },
+				output_index: 0,
+				item: { ...item, arguments: final },
 			} as ResponseStreamEvent;
 		}
 
@@ -1645,12 +1773,19 @@ describe("openai-responses shared conversions", () => {
 		const stream = new AssistantMessageEventStream();
 
 		await processResponsesStream(events(), output, stream, responsesModel);
+		stream.end();
 
+		const deltas = [];
+		for await (const event of stream) {
+			if (event.type === "toolcall_delta") deltas.push(event.delta);
+		}
+		expect(deltas).toEqual([argumentsPrefix, tail, doneDelta].filter(Boolean));
 		expect(output.content).toHaveLength(1);
 		const persisted = output.content[0];
 		if (persisted?.type !== "toolCall") throw new Error("Expected toolCall block");
-		expect(persisted.arguments).toEqual({ path: "README.md", content: "updated" });
-		expect("partialJson" in persisted).toBe(false);
+		expect(persisted.arguments).toEqual(args);
+		expect(persisted.argumentsError).toEqual(error ? expect.stringContaining(error) : undefined);
+		expect(persisted).not.toHaveProperty("partialJson");
 	});
 
 	it("does not emit the image placeholder for empty-text tool results with no image", () => {
