@@ -1,4 +1,3 @@
-import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -12,13 +11,10 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer as createModelServer } from "node:http";
-import { createRequire } from "node:module";
-import { type AddressInfo, createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
 	accountCensusInboxPrefix,
 	connzRequestSubject,
@@ -28,10 +24,8 @@ import {
 	mintAccountCensusCreds,
 	mintCreds,
 	newIdentity,
-	serverConfig,
 	setupSpaceStreams,
 	standaloneConnectOpts,
-	stripSpaceAuth,
 } from "@cotal-ai/core";
 import { ENV_AGENT_DIR, SessionManager } from "@earendil-works/pi-coding-agent";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -41,8 +35,15 @@ import { scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
 import { request } from "../../src/daemon/protocol.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
 
-const execute = promisify(execFile);
-const cliEntry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
+import {
+	observeCotalAdmission,
+	reserveLoopback,
+	runCli,
+	startBroker,
+	writeLocalModel,
+	writeMeshConfig,
+} from "./fixtures.ts";
+
 const bin = fileURLToPath(new URL("../../../../node_modules/.bin", import.meta.url));
 const inputEntry = new URL("../../dist/daemon/input.js", import.meta.url).href;
 const childReply = "retained child reply";
@@ -425,11 +426,10 @@ async function fixture() {
 	const port = await reserveLoopback();
 	const server = `nats://127.0.0.1:${port}`;
 	const auth = await createSpaceAuth("exittrace");
-	await startBroker(root, auth, port);
+	await startBroker(root, auth, port, cleanups);
 	const provisioner = () => mintCreds(auth, newIdentity(), "provisioner");
 	await setupSpaceStreams({ servers: server, space: auth.space, creds: await provisioner() });
-	writeFileSync(join(mesh, "mesh.json"), JSON.stringify({ space: auth.space, server }));
-	writeFileSync(join(mesh, "signer.json"), JSON.stringify(stripSpaceAuth(auth)), { mode: 0o600 });
+	writeMeshConfig(mesh, auth, server);
 
 	const model = await startModel();
 	const observe = join(root, "observe.mjs");
@@ -439,12 +439,7 @@ async function fixture() {
 		observe,
 		`if (process.argv[1]?.endsWith("/daemon/worker.js")) {
   const { DaemonInput } = await import(${JSON.stringify(inputEntry)});
-  const admit = DaemonInput.prototype.admitCotal;
-  DaemonInput.prototype.admitCotal = function (...args) {
-    const pending = admit.apply(this, args);
-    void fetch(${JSON.stringify(`${model.url}/admitted/`)} + args[0].details.cotalId).catch(console.error);
-    return pending;
-  };
+  ${observeCotalAdmission(`void fetch(${JSON.stringify(`${model.url}/admitted/`)} + args[0].details.cotalId).catch(console.error);`)}
 }`,
 	);
 	const a = daemon(join(root, "a"), mesh, model.url, observe);
@@ -495,23 +490,7 @@ async function fixture() {
 function daemon(agent: string, mesh: string, url: string, observe: string) {
 	mkdirSync(agent);
 	symlinkSync(mesh, join(agent, "mesh"), "dir");
-	writeFileSync(
-		join(agent, "models.json"),
-		JSON.stringify({
-			providers: {
-				local: { baseUrl: `${url}/v1`, api: "openai-completions", apiKey: "faux-key", models: [{ id: "echo" }] },
-			},
-		}),
-	);
-	writeFileSync(
-		join(agent, "settings.json"),
-		JSON.stringify({
-			defaultProvider: "local",
-			defaultModel: "echo",
-			retry: { enabled: false, provider: { maxRetries: 0 } },
-			cacheWarming: "off",
-		}),
-	);
+	writeLocalModel(agent, `${url}/v1`, [{ id: "echo" }], { cacheWarming: "off" });
 	const env = {
 		...process.env,
 		HOME: dirname(agent),
@@ -520,9 +499,7 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 		NODE_OPTIONS: `--import=${observe}`,
 	};
 	async function cli(...args: string[]) {
-		const call = execute(process.execPath, [cliEntry, "daemon", ...args], { cwd: agent, env, timeout: 30000 });
-		call.child.stdin?.end();
-		return JSON.parse((await call).stdout);
+		return JSON.parse(await runCli(["daemon", ...args], { cwd: agent, env, timeout: 30000 }));
 	}
 	const start = () => cli("start");
 	const stop = () => cli("stop");
@@ -609,58 +586,4 @@ async function startModel() {
 		held: held.promise,
 		admitted: (id: string) => admission(id).promise,
 	};
-}
-
-async function reserveLoopback() {
-	const socket = createServer();
-	try {
-		socket.listen(0, "127.0.0.1");
-		await once(socket, "listening");
-		const { port } = socket.address() as AddressInfo;
-		if (!port || port === 4222) throw new Error("Exit trace needs a non-default loopback port");
-		return port;
-	} finally {
-		if (socket.listening)
-			await new Promise<void>((resolve, reject) => socket.close((error) => (error ? reject(error) : resolve())));
-	}
-}
-
-async function startBroker(root: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, port: number) {
-	const cliPackage = createRequire(import.meta.resolve("@cotal-ai/cli"));
-	const binary = join(
-		dirname(cliPackage.resolve(`@eplightning/nats-server-${process.platform}-${process.arch}`)),
-		"bin",
-		process.platform === "win32" ? "nats-server.exe" : "nats-server",
-	);
-	const config = join(root, "nats.conf");
-	writeFileSync(
-		config,
-		serverConfig(auth, [auth], {
-			host: "127.0.0.1",
-			port,
-			storeDir: join(root, "store"),
-			transport: { kind: "plaintext" },
-		}),
-		{ mode: 0o600 },
-	);
-	const broker = spawn(binary, ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
-	const exited = once(broker, "close");
-	cleanups.push(async () => {
-		if (broker.exitCode === null && broker.signalCode === null) broker.kill();
-		await exited;
-	});
-	const lines = createInterface({ input: broker.stderr });
-	try {
-		for await (const line of lines) {
-			if (line.includes("Server is ready")) {
-				console.info("disposable exit-trace broker ready", { port });
-				return;
-			}
-			if (line.includes("[FTL]")) throw new Error(line);
-		}
-		throw new Error("Exit-trace broker closed before readiness");
-	} finally {
-		lines.close();
-		broker.stderr.resume();
-	}
 }

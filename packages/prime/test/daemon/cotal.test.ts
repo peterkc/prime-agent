@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type ChildProcess, fork, spawn } from "node:child_process";
+import { type ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs, {
 	chmodSync,
@@ -13,11 +13,10 @@ import fs, {
 	writeFileSync,
 } from "node:fs";
 import { createServer as createModelServer } from "node:http";
-import { createRequire, syncBuiltinESMExports } from "node:module";
-import { type AddressInfo, createServer } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CotalEndpoint,
@@ -30,10 +29,8 @@ import {
 	mintCreds,
 	newIdentity,
 	type SpaceAuth,
-	serverConfig,
 	setupSpaceStreams,
 	standaloneConnectOpts,
-	stripSpaceAuth,
 } from "@cotal-ai/core";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
@@ -54,6 +51,7 @@ import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daem
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+import { observeCotalAdmission, reserveLoopback, startBroker, writeMeshConfig } from "./fixtures.ts";
 
 let root: string;
 let meshRoot: string;
@@ -104,8 +102,7 @@ function installCliFixture() {
 }
 
 function configure(auth: SpaceAuth, server: string) {
-	writeFileSync(join(meshRoot, "mesh.json"), JSON.stringify({ space: auth.space, server }));
-	writeFileSync(join(meshRoot, "signer.json"), JSON.stringify(stripSpaceAuth(auth)), { mode: 0o600 });
+	writeMeshConfig(meshRoot, auth, server);
 	installCliFixture();
 }
 
@@ -139,76 +136,6 @@ async function flushDeliveryAck(endpoint: CotalEndpoint) {
 	// (core/dist/endpoint.js:63 and core/dist/endpoint-connection.js:245).
 	const state: { nc: Awaited<ReturnType<typeof connect>> } = Reflect.get(endpoint, "conn");
 	await state.nc.flush();
-}
-
-async function reserveLoopback() {
-	const server = createServer();
-	try {
-		server.listen(0, "127.0.0.1");
-		await once(server, "listening");
-		const address = server.address();
-		if (!address || typeof address === "string" || address.port === 0 || address.port === 4222)
-			throw new Error("Test must use an isolated non-default loopback port");
-		return address.port;
-	} finally {
-		if (server.listening)
-			await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-	}
-}
-
-async function waitForBroker(process: ChildProcess) {
-	if (!process.stderr) throw new Error("Broker log is required for readiness");
-	const lines = createInterface({ input: process.stderr });
-	try {
-		for await (const line of lines) {
-			if (line.includes("Server is ready")) return;
-			if (line.includes("[FTL]")) throw new Error(line);
-		}
-		throw new Error("Broker exited before readiness");
-	} finally {
-		lines.close();
-		process.stderr.resume();
-	}
-}
-
-async function startBroker(auth: SpaceAuth, port: number) {
-	// Resolve from the CLI that declares the optional platform broker.
-	const cliPackage = createRequire(import.meta.resolve("@cotal-ai/cli"));
-	const pkg = `@eplightning/nats-server-${process.platform}-${process.arch}`;
-	const binary = join(
-		dirname(cliPackage.resolve(pkg)),
-		"bin",
-		process.platform === "win32" ? "nats-server.exe" : "nats-server",
-	);
-	const config = join(root, "nats.conf");
-	writeFileSync(
-		config,
-		serverConfig(auth, [auth], {
-			host: "127.0.0.1",
-			port,
-			storeDir: join(root, "store"),
-			transport: { kind: "plaintext" },
-		}),
-		{ mode: 0o600 },
-	);
-	const broker = spawn(binary, ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
-	const exited = once(broker, "close");
-	async function stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
-		if (broker.exitCode === null && broker.signalCode === null) broker.kill(signal);
-		return exited;
-	}
-	cleanups.splice(1, 0, async () => {
-		await stop();
-	});
-	const ready = performance.now();
-	await Promise.race([
-		waitForBroker(broker),
-		exited.then(() => {
-			throw new Error("Broker exited before readiness");
-		}),
-	]);
-	console.info("disposable broker ready", { port, ms: Math.round(performance.now() - ready) });
-	return stop;
 }
 
 it("reports native startup without a cotal executable", () => {
@@ -276,7 +203,7 @@ describe("authenticated standalone broker", () => {
 		port = await reserveLoopback();
 		server = `nats://127.0.0.1:${port}`;
 		auth = await createSpaceAuth("prime");
-		stopBroker = await startBroker(auth, port);
+		stopBroker = await startBroker(root, auth, port, cleanups);
 		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();
@@ -570,7 +497,7 @@ describe("authenticated standalone broker", () => {
 					worker.kill("SIGKILL");
 					expect(await exited).toEqual([null, "SIGKILL"]);
 				}
-				await startBroker(auth, port);
+				await startBroker(root, auth, port, cleanups);
 				// The broker keeps DM state, but Cotal's memory-only presence bucket needs bootstrapping.
 				await bootstrapBroker(server, auth);
 				await request({ type: "kill", activeSessionId });
@@ -2311,12 +2238,7 @@ function stopAtBoundary() {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
 if (mode === "stop") {
-  const admit = DaemonInput.prototype.admitCotal;
-  DaemonInput.prototype.admitCotal = function (...args) {
-    const pending = admit.apply(this, args);
-    process.send({ testBoundary: args[0].details.cotalId });
-    return pending;
-  };
+  ${observeCotalAdmission("process.send({ testBoundary: args[0].details.cotalId });")}
 } else if (mode === "torn") {
   const write = fs.writeFileSync;
   fs.writeFileSync = function (fd, data, ...args) {

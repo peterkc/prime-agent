@@ -1,4 +1,4 @@
-import { type ChildProcess, execFile, fork, type SpawnSyncReturns, spawnSync } from "node:child_process";
+import { type ChildProcess, fork, type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -15,18 +15,15 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { CONFIG_DIR_NAME, DefaultPackageManager, ENV_AGENT_DIR, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Command, type Descriptor, request, socketPath } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources } from "../../src/daemon/worker.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
+import { runCli, writeLocalModel } from "./fixtures.ts";
 import { wire } from "./wire.ts";
 
-const execute = promisify(execFile),
-	entry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 type Root = Descriptor & { workerPid: number };
 
 async function localModel(agent: string) {
@@ -60,27 +57,11 @@ async function localModel(agent: string) {
 	});
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
-	writeFileSync(
-		join(agent, "models.json"),
-		JSON.stringify({
-			providers: {
-				local: {
-					baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
-					api: "openai-completions",
-					apiKey: "faux-key",
-					models: [{ id: "echo" }, { id: "other", reasoning: true }],
-				},
-			},
-		}),
-	);
-	writeFileSync(
-		join(agent, "settings.json"),
-		JSON.stringify({
-			defaultProvider: "local",
-			defaultModel: "echo",
-			agentMessageTransport: "native",
-			retry: { enabled: false, provider: { maxRetries: 0 } },
-		}),
+	writeLocalModel(
+		agent,
+		`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+		[{ id: "echo" }, { id: "other", reasoning: true }],
+		{ agentMessageTransport: "native" },
 	);
 	return {
 		calls,
@@ -134,14 +115,8 @@ function fixture() {
 		};
 		trace.push(callTrace);
 		const start = performance.now();
-		const call = execute(process.execPath, [entry, ...args], {
-			cwd: dir,
-			env,
-			timeout: 30000,
-		});
-		call.child.stdin?.end();
 		try {
-			return (await call).stdout.trim();
+			return (await runCli(args, { cwd: dir, env, timeout: 30000 })).trim();
 		} finally {
 			callTrace.ms = Math.round(performance.now() - start);
 		}
