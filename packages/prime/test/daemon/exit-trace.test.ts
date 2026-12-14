@@ -33,7 +33,7 @@ import {
 } from "@cotal-ai/core";
 import { ENV_AGENT_DIR, ENV_PREFIX, SessionManager } from "@earendil-works/pi-coding-agent";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { connect } from "@nats-io/transport-node";
+import { connect, createInbox } from "@nats-io/transport-node";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
 import { type Command, request } from "../../src/daemon/protocol.ts";
@@ -41,6 +41,7 @@ import { readChildLedger } from "../../src/daemon/storage.ts";
 import { isProcessAlive, signalProcessGroupIfHeld } from "../../src/utils/child-process.ts";
 
 import {
+	cliEntry,
 	observeCotalAdmission,
 	reserveLoopback,
 	runCli,
@@ -50,13 +51,12 @@ import {
 } from "./fixtures.ts";
 
 const bin = fileURLToPath(new URL("../../../../node_modules/.bin", import.meta.url));
-const cliEntry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const inputEntry = new URL("../../dist/daemon/input.js", import.meta.url).href;
 const childReply = "retained child reply";
 const wakeMessage = "wake the idle peer";
 const heldMessage = "hold for the stopped peer";
 
-// test-policy: allow explicit-test-timeout -- Disable Vitest limits so speed cannot decide a row; CI bounds hangs.
+// test-policy: allow explicit-test-timeout -- The user exempted this file from Vitest time limits so speed cannot decide a row. The CI job limit bounds hangs.
 vi.setConfig({ testTimeout: 0, hookTimeout: 0 });
 
 const cells = new Map([
@@ -115,10 +115,12 @@ interface Receipt {
 
 const cleanups: (() => void | Promise<void>)[] = [];
 let f: Awaited<ReturnType<typeof fixture>>;
-beforeEach(async () => {
+beforeEach(async ({ task }) => {
+	console.info(`exit-trace: starting ${task.name}`);
 	f = await fixture();
 });
-afterEach(async () => {
+afterEach(async ({ task }) => {
+	console.info(`exit-trace: cleaning up ${task.name}`);
 	const errors: unknown[] = [];
 	for (const cleanup of cleanups.splice(0).reverse()) {
 		try {
@@ -303,7 +305,7 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 	await f.a.start();
 	const root = await f.a.create("kill-target", "schedule check");
 	await f.a.wait(root);
-	const jobs = activeCheck(root);
+	const checkId = activeCheck(root);
 	const enrollment = f.enrollment(root.activeSessionId);
 	const record = readFileSync(enrollment);
 	expect(await f.a.whileRunning(f.connections()), "the root is connected to the broker before kill").toContain(
@@ -343,10 +345,7 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 	expect(statSync(heldPath(root.sessionPath)).mode & 0o777, "the killed root's held inputs remain private").toBe(
 		0o600,
 	);
-	expect(
-		readFileSync(scheduledJobsPath(root.sessionPath)),
-		"kill preserves the stopped root's check definitions",
-	).toEqual(jobs);
+	expect(activeCheck(root), "kill preserves the same check definition after restart").toBe(checkId);
 	expect(readFileSync(enrollment), "kill preserves the stopped root's enrollment record").toEqual(record);
 	expect(
 		await f.a.whileRunning(f.connections()),
@@ -423,12 +422,12 @@ async function waitForWake(lead: SessionRow, peer: SessionRow) {
 }
 
 function activeCheck({ sessionPath, name }: SessionRow | ChildRow) {
-	const data = readFileSync(scheduledJobsPath(sessionPath));
-	expect(JSON.parse(data.toString("utf8")), `${name} has a real active five-minute check before close`).toMatchObject({
-		jobs: [{ status: "active", schedule: { intervalMs: 300_000 } }],
-		dispatches: [],
+	const state = JSON.parse(readFileSync(scheduledJobsPath(sessionPath), "utf8"));
+	// Run history and the next due time may change; the active definition must not.
+	expect(state, `${name} has a real active five-minute check`).toMatchObject({
+		jobs: [{ id: expect.any(String), prompt: "check progress", status: "active", schedule: { intervalMs: 300_000 } }],
 	});
-	return data;
+	return state.jobs[0].id as string;
 }
 
 function heldPath(path: string) {
@@ -519,7 +518,10 @@ if (startsDaemon || isSupervisor) {
 }
 if (process.argv[1]?.endsWith("/daemon/worker.js")) {
   const { DaemonInput } = await import(${JSON.stringify(inputEntry)});
-  ${observeCotalAdmission(`void fetch(${JSON.stringify(`${model.url}/admitted/`)} + args[0].details.cotalId).catch(console.error);`)}
+  ${observeCotalAdmission(`void fetch(${JSON.stringify(`${model.url}/admitted/`)} + args[0].details.cotalId).catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });`)}
 }`,
 	);
 	const a = daemon(join(root, "a"), mesh, model.url, observe);
@@ -544,12 +546,17 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
 			const nc = await connect({
 				servers: server,
 				...standaloneConnectOpts({ creds, tls: false }),
-				inboxPrefix: accountCensusInboxPrefix(account),
+				reconnect: false,
 			});
 			try {
-				const reply = await nc.request(connzRequestSubject(account), JSON.stringify({ limit: 20 }));
-				const { data } = reply.json<{ data: { connections: { name: string }[] } }>();
-				return data.connections.map(({ name }) => name);
+				const inbox = createInbox(accountCensusInboxPrefix(account));
+				const replies = nc.subscribe(inbox, { max: 1 });
+				nc.publish(connzRequestSubject(account), JSON.stringify({ limit: 20 }), { reply: inbox });
+				for await (const reply of replies) {
+					const { data } = reply.json<{ data: { connections: { name: string }[] } }>();
+					return data.connections.map(({ name }) => name);
+				}
+				throw new Error("Broker disconnected before the connection census reply");
 			} finally {
 				await nc.close();
 			}
@@ -561,6 +568,7 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
 				...standaloneConnectOpts({ creds: await provisioner(), tls: false }),
 			});
 			try {
+				// JetStream uses the broker client's own request timeout, which cannot be disabled.
 				return await (await jetstreamManager(nc)).consumers.info(
 					dmStream(auth.space),
 					dmDurable("local", identity.id, lifecycleUid),
@@ -617,14 +625,16 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 			expect(JSON.parse(reply), "the supervisor stopped").toEqual({ stopped: true });
 			const exit = await supervisor.exited;
 			if (exit.code !== 0) throw processFailure(exit);
-			await supervisor.closed;
+			// The exit event is already relayed; descendants can still hold the event pipe open.
+			await supervisor.launcherExit;
 		} catch (error) {
 			// The CLI detached the supervisor. Its workers and Python kernels are in its process group.
 			const pid = supervisor.pid();
 			if (pid !== undefined) signalProcessGroupIfHeld(pid, "SIGKILL");
-			await Promise.allSettled([supervisor.exited, supervisor.closed]);
+			await Promise.allSettled([supervisor.exited, supervisor.launcherExit]);
 			throw error;
 		} finally {
+			supervisor.closeEvents();
 			supervisor = undefined;
 		}
 	}
@@ -702,7 +712,8 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 	});
 	// spawn() does not type the extra pipe; the stdio layout above fixes its direction.
 	const reply = createInterface({ input: launcher.stdout! });
-	const events = createInterface({ input: launcher.stdio[3] as Readable });
+	const eventPipe = launcher.stdio[3] as Readable;
+	const events = createInterface({ input: eventPipe });
 	const ready = Promise.withResolvers<void>();
 	const exited = Promise.withResolvers<ProcessExit>();
 	const failed = Promise.withResolvers<never>();
@@ -721,12 +732,14 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 	launcher.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
 		stderr += chunk;
 	});
-	const closed = once(launcher, "close").then(([code, signal]) => {
+	const launcherExit = once(launcher, "exit").then(([code, signal]) => {
 		if (code !== 0) throw new Error(`daemon start failed (${signal ?? `code ${code}`}): ${stderr}`);
 	});
-	void closed.then(() => {
-		exited.reject(new Error("daemon start closed without a supervisor exit event"));
-	}, exited.reject);
+	void launcherExit.catch(() => {});
+	// Only diagnose a missing relay after the pipe has drained.
+	void once(launcher, "close")
+		.then(() => launcherExit)
+		.then(() => exited.reject(new Error("daemon start closed without a supervisor exit event")), exited.reject);
 	reply.once("line", (line) => {
 		try {
 			const started: { pid: number } = JSON.parse(line);
@@ -751,7 +764,8 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 		ready: Promise.race([failed.promise, ready.promise]),
 		exited: exited.promise,
 		failed: failed.promise,
-		closed,
+		launcherExit,
+		closeEvents: () => eventPipe.destroy(),
 		pid: () => pid,
 		workerFailed: (workerPid: number) => worker(workerPid).promise,
 	};
