@@ -506,7 +506,7 @@ export type ReapAction =
  * one discovered daemon (e.g. macOS lsof reports every unix socket a process
  * holds, so killing a shared pid could take down a reachable daemon with live
  * sessions). runReap additionally re-probes a kill candidate immediately before
- * the SIGTERM and backs off to the session-aware paths if it has since become
+ * signalling the daemon and backs off to the session-aware paths if it has since become
  * reachable, so a daemon that recovered with live sessions is never killed.
  */
 export function planReap(daemons: readonly DaemonInfo[], force: boolean): ReapAction[] {
@@ -1297,11 +1297,12 @@ export async function runReap(json: boolean, force: boolean): Promise<void> {
 			case "kill": {
 				// Re-probe right before killing: discovery and this kill happen at
 				// different moments, so a daemon classified "unreachable" may have
-				// since started answering. Never SIGTERM one that now responds;
+				// since started answering. Never signal one that now responds;
 				// defer to the session-aware shutdown path instead.
 				const recheck = await probeDaemon(socketPath);
 				if (!recheck.reachable) {
-					signalDaemon(socketPath, pid!, "SIGTERM");
+					// Unlike SIGTERM, SIGINT stops only the supervisor, not its uncounted workers.
+					signalDaemon(socketPath, pid!, "SIGINT");
 					removeSocketFile(socketPath);
 					reaped.push({ socketPath, action: `killed unreachable daemon (pid ${pid})` });
 				} else {
@@ -1377,7 +1378,7 @@ function removeSocketFile(socketPath: string): boolean {
 	});
 }
 
-function signalDaemon(socketPath: string, pid: number, signal: "SIGTERM" | "SIGKILL"): void {
+function signalDaemon(socketPath: string, pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): void {
 	withCheckedDaemonSocketDir(socketPath, () => {
 		try {
 			process.kill(pid, signal);

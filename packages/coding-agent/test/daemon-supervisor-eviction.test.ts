@@ -1,6 +1,6 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -16,6 +16,7 @@ import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js"
 import { DaemonSupervisor, idleEvictionSweepIntervalMs } from "../src/modes/daemon/daemon-supervisor.js";
 import * as childProcess from "../src/utils/child-process.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 interface WorkerFixture {
 	descriptor: {
@@ -25,6 +26,7 @@ interface WorkerFixture {
 		rootSessionId: string;
 		sessionFile?: string;
 		pid: number;
+		processStartId?: string;
 		ownerClientId?: string;
 		stopRequestedAt?: string;
 		createCommand: { type: "create"; config?: { sessionDir?: string } };
@@ -1157,6 +1159,31 @@ describe("daemon supervisor scheduled-session wake", () => {
 		});
 	});
 
+	it("does not wake a crash-failed root after three recovery failures", async () => {
+		const supervisor = makeSupervisor();
+		supervisor.createOrReuseWorker = vi.fn();
+		const { sessionFile, store } = makeScheduledSessionFile("crash-failed-root");
+		await armHeartbeat(store, "crash-failed-root", sessionFile, now - 10 * 60_000);
+		supervisor.rlmSpawnLedgerInstance = {
+			family: vi.fn(async () => [makeSavedInfo(sessionFile, "crash-failed-root")]),
+			liveEdges: vi.fn(async () => []),
+		};
+		const failed = makeWorker("crash-failed", []);
+		Object.assign(failed.descriptor, {
+			lifecycle: "failed",
+			sessionFile,
+			pid: process.pid,
+			processStartId: "previous-incarnation",
+			consecutiveFailures: 3,
+		});
+		failed.client = undefined;
+		supervisor.workers.set(failed.descriptor.workerId, failed);
+
+		await supervisor.wakeDueScheduledSessions(now);
+
+		expect(supervisor.createOrReuseWorker).not.toHaveBeenCalled();
+	});
+
 	it("does not wake the passive root over a mid-tree session that has its own resident worker", async () => {
 		const supervisor = makeSupervisor();
 		supervisor.createOrReuseWorker = vi.fn();
@@ -1318,6 +1345,58 @@ describe("daemon supervisor scheduled-session wake", () => {
 
 		expect(root.store.list().map((job) => job.status)).toEqual(["cancelled"]);
 		expect(child.store.list().map((job) => job.status)).toEqual(["cancelled"]);
+	});
+
+	it("archives when a stronger stop joins during client-owned schedule cleanup", async () => {
+		const supervisor = makeSupervisor();
+		const stopWorker = (
+			DaemonSupervisor.prototype as unknown as {
+				stopWorker(worker: WorkerFixture, remove: boolean, force?: boolean, archive?: boolean): Promise<void>;
+			}
+		).stopWorker.bind(supervisor);
+		const { sessionFile } = makeScheduledSessionFile("archived-root");
+		mkdirSync(supervisor.descriptorDir, { recursive: true });
+		const owned = makeWorker("owned", []);
+		Object.assign(owned.descriptor, {
+			ownerClientId: "owner",
+			rootSessionId: "archived-root",
+			sessionFile,
+			pid: process.pid,
+			processStartId: "previous-incarnation",
+			recoveryJournalPath: join(supervisor.descriptorDir, "owned.recovery.jsonl"),
+		});
+		owned.descriptorPath = join(supervisor.descriptorDir, "owned.json");
+		owned.transcriptCaches = new Map();
+		owned.snapshotCache = new Map();
+		supervisor.workers.set(owned.descriptor.workerId, owned);
+		const cancelling = createDeferred();
+		const release = createDeferred();
+		supervisor.rlmSpawnLedgerInstance = {
+			family: vi.fn(async () => {
+				cancelling.resolve();
+				await release.promise;
+				return [];
+			}),
+			liveEdges: vi.fn(async () => []),
+		};
+		const archive = vi
+			.spyOn(supervisor.catalog as unknown as { archive(file: string, id: string): Promise<void> }, "archive")
+			.mockImplementation(async () => {
+				expect(JSON.parse(readFileSync(owned.descriptorPath!, "utf8"))).toMatchObject({ archiveOnStop: true });
+			});
+		const stop = stopWorker(owned, true);
+		try {
+			await Promise.race([cancelling.promise, stop]);
+			const joined = stopWorker(owned, true, false, true);
+			release.resolve();
+			await joined;
+			expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, "archived-root");
+			expect(existsSync(owned.descriptorPath)).toBe(false);
+		} finally {
+			release.resolve();
+			await stop;
+			archive.mockRestore();
+		}
 	});
 
 	it("keeps schedules that were promoted public while the ephemeral cancel was in flight", async () => {

@@ -1,0 +1,1 @@
+- Fixed SIGTERM to stop the daemon and its workers without archiving sessions or cancelling their schedules.

@@ -118,6 +118,9 @@ In every other case the daemon applies nothing, starts normally, and logs one of
 | `cancelled` | A stop signal arrived, or the socket lease was lost, during the load. |
 
 A stop signal (SIGINT, SIGTERM, or SIGHUP on POSIX) during the load cancels the command, and the daemon exits without listening.
+SIGTERM also stops any workers loaded from saved descriptors without archiving their sessions or cancelling their schedules. This includes saved client-owned sessions.
+After the next daemon start, heartbeats and scheduled jobs can resume when you open the session or when a due job wakes it. A due job can wake a session only if its file is directly in the sessions root. For sessions stored elsewhere, heartbeats and scheduled jobs wait until you open the session.
+SIGINT and SIGHUP leave workers running for handoff.
 If the supervisor loses its socket lease during the load, it ignores the result and does not listen.
 
 ### Changes after start
@@ -181,8 +184,13 @@ Normal interactive sessions use resident workers:
 - Workers monitor the public supervisor socket. If it disappears, one worker acquires an atomic launch lease and starts a replacement supervisor.
 - A replacement supervisor adopts live workers and their active-session IDs.
 - A worker crash affects one root tree. Recovery retries after 250 ms, 1 second, and 5 seconds; three failures mark that root failed.
-- `prime-agent shutdown` stops all daemons and their workers. `--force` skips confirmation and kills unresponsive daemons, worker process groups, and tracked children.
-- `prime-agent shutdown --socket <path>` stops one reachable daemon without prompting. `--daemon-socket` is an alias. The command waits for the socket to stop accepting connections. It never kills processes or deletes socket files, and rejects `--force`. For a stale socket in the default socket directory, use `prime-agent doctor --fix`. Elsewhere, remove the socket file by hand only after confirming no daemon listens on it. If the daemon accepts connections but does not send a hello or is still listening after the wait, retry the same targeted command or run `prime-agent doctor`. `--json` prints `{stopped, failed}`, including targeted shutdown failures.
+- SIGTERM stops the supervisor and its workers without archiving sessions or cancelling their schedules. This includes saved client-owned sessions.
+  After the next daemon start, heartbeats and scheduled jobs can resume when you open the session or when a due job wakes it. A due job can wake a session only if its file is directly in the sessions root. For sessions stored elsewhere, heartbeats and scheduled jobs wait until you open the session.
+- SIGINT and SIGHUP stop only the supervisor. The replacement supervisor adopts the running workers.
+  During a daemon restart or a SIGINT/SIGHUP shutdown, SIGTERM stops workers if it arrives before handoff. After handoff, the workers can still start a replacement supervisor.
+- During shutdown, another SIGINT or SIGHUP exits immediately. Further SIGTERM signals do not interrupt cleanup.
+- `prime-agent shutdown` stops all daemons and their workers and archives their sessions. `--force` skips confirmation and kills unresponsive daemons, worker process groups, and tracked children.
+- `prime-agent shutdown --socket <path>` stops one reachable daemon and its workers and archives its sessions without prompting. `--daemon-socket` is an alias. The command waits for the socket to stop accepting connections. It never kills processes or deletes socket files, and rejects `--force`. For a stale socket in the default socket directory, use `prime-agent doctor --fix`. Elsewhere, remove the socket file by hand only after confirming no daemon listens on it. If the daemon accepts connections but does not send a hello or is still listening after the wait, retry the same targeted command or run `prime-agent doctor`. `--json` prints `{stopped, failed}`, including targeted shutdown failures.
 
 There is no fixed session, worker, client, or workload cap in this layer.
 

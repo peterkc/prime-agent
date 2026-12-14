@@ -15,7 +15,7 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -27,6 +27,7 @@ import {
 	stripSpaceAuth,
 } from "@cotal-ai/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import { readActiveOrphanProcesses } from "../src/core/orphan-process-journal.js";
@@ -46,6 +47,10 @@ import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/da
 import type { DaemonCommand, DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import {
+	acquireDaemonShutdownAdmission,
+	isDaemonShutdownAdmissionActive,
+} from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import {
 	type DaemonWorkerDescriptor,
 	type DaemonWorkerFrameHeader,
@@ -294,6 +299,13 @@ function requireSessionList(responseData: unknown): SessionSummary[] {
 	return sessions as SessionSummary[];
 }
 
+function signalSupervisor(client: DaemonClient, signal: NodeJS.Signals): void {
+	// The CLI child is a tsx wrapper; signal the supervisor itself.
+	const pid = client.hello?.supervisorPid;
+	if (!pid) throw new Error("Daemon did not report its process id");
+	process.kill(pid, signal);
+}
+
 async function waitForExit(child: ChildProcess): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) {
 		return;
@@ -347,22 +359,35 @@ async function startBlockingBash(client: DaemonClient, activeSessionId: string, 
 }
 
 function waitForSupervisorReady(child: ChildProcess, socketPath: string): Promise<void> {
-	return new Promise((resolveReady, reject) => {
+	return waitForSupervisorLog(child, `listening on ${socketPath}`);
+}
+
+function waitForSupervisorLog(child: ChildProcess, marker: string): Promise<void> {
+	return new Promise((resolveLog, reject) => {
+		const deadline = AbortSignal.timeout(15_000);
+		function timedOut(): void {
+			missing("Timed out");
+		}
 		function finish(error?: Error): void {
-			child.stderr?.off("data", ready);
+			deadline.removeEventListener("abort", timedOut);
+			child.stderr?.off("data", inspect);
 			child.off("exit", exited);
 			if (error) reject(error);
-			else resolveReady();
+			else resolveLog();
 		}
-		function ready(): void {
-			if (childDiagnostics.get(child)?.stderr.includes(`listening on ${socketPath}`)) finish();
+		function missing(reason: string): void {
+			finish(new Error(`${reason} waiting for ${marker}: ${childDiagnostics.get(child)?.stderr}`));
+		}
+		function inspect(): void {
+			if (childDiagnostics.get(child)?.stderr.includes(marker)) finish();
 		}
 		function exited(): void {
-			finish(new Error(`Supervisor exited before readiness: ${childDiagnostics.get(child)?.stderr}`));
+			missing("Supervisor exited");
 		}
-		child.stderr?.on("data", ready);
+		deadline.addEventListener("abort", timedOut, { once: true });
+		child.stderr?.on("data", inspect);
 		child.once("exit", exited);
-		ready();
+		inspect();
 	});
 }
 
@@ -877,53 +902,60 @@ export default function(pi) {
 		await waitForSocketGone(socketPath);
 	}, 60_000);
 
-	it("releases an adopted client-owned worker when disposal races supervisor replacement", async () => {
-		const root = tempDir();
-		const agentDir = join(root, "agent");
-		const projectDir = join(root, "project");
-		const socketPath = join(tmpdir(), `prime-supervisor-owned-adopt-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
-		mkdirSync(projectDir, { recursive: true });
+	it.each(["SIGINT", "SIGHUP"] as const)(
+		"releases an adopted client-owned worker when disposal races supervisor replacement after %s",
+		{ timeout: 60_000 },
+		async (signal) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const projectDir = join(root, "project");
+			const socketPath = join(
+				tmpdir(),
+				`prime-supervisor-owned-adopt-${process.pid}-${randomUUID().slice(0, 8)}.sock`,
+			);
+			mkdirSync(projectDir, { recursive: true });
 
-		const supervisor = spawnSupervisor(agentDir, socketPath, projectDir);
-		const client = await connectEventually(socketPath, supervisor);
-		const created = await client.request({
-			type: "create",
-			lifecycle: "client_owned",
-			noSession: true,
-			launchEnv: { TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json") },
-			config: { cwd: projectDir, agentDir, noTools: true, noExtensions: true },
-		});
-		if (!created.success) {
-			throw new Error(created.error);
-		}
-		const summary = requireSummary(created.data);
-		if (!summary.workerPid || !summary.activeSessionId) {
-			throw new Error("Client-owned worker did not expose its process identity");
-		}
-		workerPids.add(summary.workerPid);
-		const connection = await DaemonAgentConnection.attach(client, summary.activeSessionId, {
-			closeClientOnDispose: true,
-			ownedSession: true,
-			recoverDaemon: async () => {},
-			supportsExtensionUi: false,
-		});
+			const supervisor = spawnSupervisor(agentDir, socketPath, projectDir);
+			const client = await connectEventually(socketPath, supervisor);
+			const created = await client.request({
+				type: "create",
+				lifecycle: "client_owned",
+				noSession: true,
+				launchEnv: { TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json") },
+				config: { cwd: projectDir, agentDir, noTools: true, noExtensions: true },
+			});
+			if (!created.success) {
+				throw new Error(created.error);
+			}
+			const summary = requireSummary(created.data);
+			if (!summary.workerPid || !summary.activeSessionId) {
+				throw new Error("Client-owned worker did not expose its process identity");
+			}
+			workerPids.add(summary.workerPid);
+			const connection = await DaemonAgentConnection.attach(client, summary.activeSessionId, {
+				closeClientOnDispose: true,
+				ownedSession: true,
+				recoverDaemon: async () => {},
+				supportsExtensionUi: false,
+			});
 
-		supervisor.kill("SIGTERM");
-		await waitForExit(supervisor);
-		children.delete(supervisor);
-		await connection.dispose();
+			signalSupervisor(client, signal);
+			await waitForExit(supervisor);
+			children.delete(supervisor);
+			await connection.dispose();
 
-		await waitForProcessGone(summary.workerPid);
-		workerPids.delete(summary.workerPid);
-		await waitForCondition(
-			() => countWorkerDescriptors(agentDir) === 0,
-			"Adopted client-owned worker descriptor was not removed",
-		);
-		const replacementClient = await connectEventually(socketPath);
-		await replacementClient.request({ type: "shutdown" });
-		replacementClient.close();
-		await waitForSocketGone(socketPath);
-	}, 60_000);
+			await waitForProcessGone(summary.workerPid);
+			workerPids.delete(summary.workerPid);
+			await waitForCondition(
+				() => countWorkerDescriptors(agentDir) === 0,
+				"Adopted client-owned worker descriptor was not removed",
+			);
+			const replacementClient = await connectEventually(socketPath);
+			await replacementClient.request({ type: "shutdown" });
+			replacementClient.close();
+			await waitForSocketGone(socketPath);
+		},
+	);
 
 	it("delivers native sibling messages but refuses a copy held by another live owner", async () => {
 		const root = tempDir();
@@ -1255,75 +1287,427 @@ export default function(pi) {
 		await waitForSocketGone(socketPath);
 	});
 
-	it("archives resident roots and cancels their heartbeats on explicit daemon shutdown", async () => {
+	it.each([
+		"single SIGTERM",
+		"descriptor named by recovery journal",
+		"held shutdown admission",
+		"other socket admission",
+		"repeated SIGTERM",
+		"concurrent create",
+	] as const)("stops resident workers on SIGTERM: %s", async (scenario) => {
 		const root = tempDir();
 		const agentDir = join(root, "agent");
-		const projectDir = join(root, "project");
+		const socketPath = join(tmpdir(), `prime-term-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const stopGate = scenario === "concurrent create" ? createServer() : undefined;
+		const entrypoint = stopGate ? resolve(__dirname, "fixtures/supervisor-stop-gate.ts") : cliPath;
+		const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {}, entrypoint);
+		const client = new DaemonClient(socketPath);
+		let admission: Awaited<ReturnType<typeof acquireDaemonShutdownAdmission>> | undefined;
+		let otherClient: DaemonClient | undefined;
+		let heldStop: Socket | undefined;
+		try {
+			if (stopGate) await once(stopGate.listen(`${socketPath}.stop`), "listening");
+			await waitForSupervisorReady(supervisor, socketPath);
+			await client.connect();
+			await client.waitForHello();
+			const created = await client.request({
+				type: "create",
+				noSession: true,
+				config: { cwd: root, agentDir, noTools: true, noExtensions: true },
+			});
+			if (!created.success) throw new Error(created.error);
+			const workerPid = requireSummary(created.data).workerPid;
+			if (!workerPid) throw new Error("Resident worker did not expose its pid");
+			workerPids.add(workerPid);
+			if (scenario === "descriptor named by recovery journal") {
+				const descriptor = readWorkerDescriptor(agentDir);
+				expect(descriptor.recoveryJournalPath).toMatch(/\.recovery\.jsonl$/);
+				const descriptorPath = descriptor.recoveryJournalPath.replace(/\.recovery\.jsonl$/, ".json");
+				expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toEqual(descriptor);
+			}
+			const otherSocket = `${socketPath}.other`;
+			if (scenario === "held shutdown admission") admission = await acquireDaemonShutdownAdmission();
+			if (scenario === "other socket admission") admission = await acquireDaemonShutdownAdmission(otherSocket);
+			const otherAgentDir = join(root, "other-agent");
+			if (stopGate) {
+				const other = spawnSupervisor(otherAgentDir, otherSocket, root);
+				await waitForSupervisorReady(other, otherSocket);
+				otherClient = new DaemonClient(otherSocket);
+				await otherClient.connect();
+				await otherClient.waitForHello();
+			}
+			let closing = false;
+			if (scenario === "repeated SIGTERM") process.kill(workerPid, "SIGSTOP");
+			client.onMessage((message) => {
+				if (message.type !== "daemon_closing") return;
+				closing = true;
+				if (scenario === "repeated SIGTERM") signalSupervisor(client, "SIGTERM");
+			});
+			const closed = new Promise<Error>((resolveClose) => client.onClose(resolveClose));
+			signalSupervisor(client, "SIGTERM");
+			if (stopGate && otherClient) {
+				[heldStop] = await once(stopGate, "connection", { signal: AbortSignal.timeout(10_000) });
+				expect(readWorkerDescriptor(agentDir)).toMatchObject({
+					stopRequestedAt: expect.any(String),
+					pid: workerPid,
+				});
+				expect(readWorkerDescriptor(agentDir).archiveOnStop).not.toBe(true);
+				const otherCreated = await otherClient.request({
+					type: "create",
+					noSession: true,
+					config: { cwd: root, agentDir: otherAgentDir, noTools: true, noExtensions: true },
+				});
+				if (!otherCreated.success) throw new Error(`Other daemon could not create a worker: ${otherCreated.error}`);
+				const otherWorkerPid = requireSummary(otherCreated.data).workerPid;
+				if (!otherWorkerPid) throw new Error("Other daemon did not report its worker pid");
+				workerPids.add(otherWorkerPid);
+				expect(supervisor.exitCode).toBeNull();
+				heldStop?.end();
+			}
+			await waitForExit(supervisor);
+			expect(countWorkerDescriptors(agentDir)).toBe(0);
+			expect(() => process.kill(workerPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+			workerPids.delete(workerPid);
+			expect(existsSync(socketPath)).toBe(false);
+			expect(supervisor.exitCode).toBe(143);
+			expect(getDaemonSocketCloseReason(await closed)).toBe("shutdown");
+			expect(closing).toBe(true);
+			expect(await isDaemonShutdownAdmissionActive(socketPath)).toBe(scenario === "held shutdown admission");
+			expect(await isDaemonShutdownAdmissionActive(otherSocket)).toBe(admission !== undefined);
+		} finally {
+			client.close();
+			otherClient?.close();
+			heldStop?.destroy();
+			if (stopGate?.listening) await new Promise<void>((resolveClose) => stopGate.close(() => resolveClose()));
+			await admission?.release();
+		}
+	});
+
+	it.each(["launch", "eviction"] as const)("joins SIGTERM with an in-flight worker %s", async (race) => {
+		const root = tempDir();
+		const agentDir = join(root, "agent");
+		const socketPath = join(tmpdir(), `prime-term-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const gate = createServer();
+		const supervisor = spawnSupervisor(
+			agentDir,
+			socketPath,
+			root,
+			[],
+			{
+				PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: race,
+				PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			},
+			resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
+		);
+		const client = new DaemonClient(socketPath);
+		let held: Socket | undefined;
+		try {
+			await once(gate.listen(`${socketPath}.stop`), "listening");
+			await waitForSupervisorReady(supervisor, socketPath);
+			await client.connect();
+			await client.waitForHello();
+			const create = client.request({
+				type: "create",
+				noSession: true,
+				config: { cwd: root, agentDir, noTools: true, noExtensions: true },
+			});
+			void create.catch(() => undefined); // SIGTERM may disconnect the in-flight create.
+			if (race === "eviction") {
+				const created = await create;
+				if (!created.success) throw new Error(created.error);
+				workerPids.add(readWorkerDescriptor(agentDir).pid);
+				signalSupervisor(client, "SIGUSR1");
+			}
+			[held] = await once(gate, "connection", { signal: AbortSignal.timeout(10_000) });
+			if (race === "launch") {
+				const launched = readFileSync(join(agentDir, "worker-pids.jsonl"), "utf8").trim().split("\n");
+				expect(launched).toHaveLength(1);
+				workerPids.add((JSON.parse(launched[0]!) as { pid: number }).pid);
+				expect(countWorkerDescriptors(agentDir)).toBe(0);
+			}
+			const closing = new Promise<void>((resolveClosing, reject) => {
+				client.onMessage((message) => {
+					if (message.type === "daemon_closing") resolveClosing();
+				});
+				client.onClose(reject);
+			});
+			signalSupervisor(client, "SIGTERM");
+			await closing;
+			held!.end();
+			await waitForExit(supervisor);
+			expect(supervisor.exitCode, readDaemonLogs(agentDir)).toBe(143);
+			if (race === "eviction") {
+				expect(childDiagnostics.get(supervisor)?.stderr.match(/worker shutdown request/g)).toHaveLength(1);
+			}
+			for (const pid of workerPids) {
+				expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+				workerPids.delete(pid);
+			}
+			expect(countWorkerDescriptors(agentDir)).toBe(0);
+			expect(existsSync(socketPath)).toBe(false);
+		} finally {
+			client.close();
+			held?.destroy();
+			if (gate.listening) await new Promise<void>((resolveClose) => gate.close(() => resolveClose()));
+		}
+	});
+
+	it.each(["explicit shutdown", "SIGTERM", "client-owned SIGTERM"] as const)(
+		"stops resident sessions and applies the schedule policy for %s",
+		{ timeout: 30_000 },
+		async (stop) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const projectDir = join(root, "project");
+			const sessionDir = join(agentDir, "sessions");
+			const socketPath = join(tmpdir(), `prime-supervisor-shutdown-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+			mkdirSync(projectDir, { recursive: true });
+			const sessionManager = SessionManager.create(projectDir, sessionDir);
+			sessionManager.appendMessage({ role: "user", content: "stop with daemon", timestamp: 1 });
+			sessionManager.appendSessionState({ status: "active" });
+			const sessionFile = sessionManager.getSessionFile();
+			if (!sessionFile) {
+				throw new Error("Fixture session did not persist");
+			}
+
+			const supervisor = spawnSupervisor(agentDir, socketPath, projectDir);
+			const client = await connectEventually(socketPath, supervisor);
+			const created = await client.request({
+				type: "create",
+				sessionPath: sessionFile,
+				lifecycle: stop === "client-owned SIGTERM" ? "client_owned" : undefined,
+				config: { cwd: projectDir, agentDir, sessionDir, noTools: true, noExtensions: true },
+			});
+			if (!created.success) {
+				throw new Error(created.error);
+			}
+			const summary = requireSummary(created.data);
+			if (!summary.workerPid) {
+				throw new Error("Resident worker did not expose its pid");
+			}
+			workerPids.add(summary.workerPid);
+			const heartbeatResponse = await client.request({
+				type: "heartbeat_set",
+				activeSessionId: summary.activeSessionId ?? summary.id,
+				schedule: "every 1h",
+				prompt: "continue old work",
+			});
+			if (!heartbeatResponse.success || !heartbeatResponse.data || typeof heartbeatResponse.data !== "object") {
+				throw new Error(
+					heartbeatResponse.success ? "Heartbeat response was missing data" : heartbeatResponse.error,
+				);
+			}
+			const heartbeat = (heartbeatResponse.data as { heartbeat: { id: string } }).heartbeat;
+			const cronStore = AgentCronJobStore.forSessionArtifacts();
+			cronStore.registerSessionArtifact(summary.sessionId, sessionManager.getSessionArtifactDir()!);
+			const jobsBeforeStop = cronStore.list();
+			expect(jobsBeforeStop).toContainEqual(expect.objectContaining({ id: heartbeat.id, status: "active" }));
+			const observer = await connectEventually(socketPath, supervisor);
+			const observerClosed = new Promise<Error>((resolveClose) => observer.onClose(resolveClose));
+
+			if (stop !== "explicit shutdown") signalSupervisor(client, "SIGTERM");
+			else expect((await client.request({ type: "shutdown" })).success).toBe(true);
+			client.close();
+			expect(getDaemonSocketCloseReason(await observerClosed)).toBe("shutdown");
+			observer.close();
+			await waitForExit(supervisor);
+			await waitForProcessGone(summary.workerPid);
+			workerPids.delete(summary.workerPid);
+			const sessionState = (await readSessionInfo(sessionFile))?.state;
+			if (stop !== "explicit shutdown") {
+				expect(sessionState).toEqual({ status: "active" });
+				expect(cronStore.list()).toEqual(jobsBeforeStop);
+			} else {
+				expect(countWorkerDescriptors(agentDir)).toBe(0);
+				expect(sessionState).toEqual({ status: "archived" });
+				expect(cronStore.list().find((job) => job.id === heartbeat.id)).toMatchObject({ status: "cancelled" });
+			}
+
+			const replacement = spawnSupervisor(agentDir, socketPath, projectDir, ["--session-dir", sessionDir]);
+			const replacementClient = new DaemonClient(socketPath);
+			try {
+				await waitForSupervisorReady(replacement, socketPath);
+				await replacementClient.connect();
+				await replacementClient.waitForHello();
+				const schedules = await replacementClient.request({ type: "cron_list" });
+				expect(schedules).toMatchObject({
+					success: true,
+					data: { jobs: stop !== "explicit shutdown" ? jobsBeforeStop : [] },
+				});
+				if (stop !== "explicit shutdown") {
+					const reopened = await replacementClient.request({
+						type: "create",
+						sessionPath: sessionFile,
+						config: { cwd: projectDir, agentDir, sessionDir, noTools: true, noExtensions: true },
+					});
+					if (!reopened.success) throw new Error(reopened.error);
+					const resumed = requireSummary(reopened.data);
+					if (!resumed.workerPid || !resumed.activeSessionId)
+						throw new Error("Reopened worker did not report its identity");
+					workerPids.add(resumed.workerPid);
+					expect(resumed.sessionId).toBe(summary.sessionId);
+					expect(resumed.workerPid).not.toBe(summary.workerPid);
+					expect(cronStore.list()).toEqual(
+						jobsBeforeStop.map((job) => ({ ...job, activeSessionId: resumed.activeSessionId })),
+					);
+				} else {
+					const listed = await replacementClient.request({ type: "list" });
+					if (!listed.success) throw new Error(listed.error);
+					expect(
+						requireSessionList(listed.data).filter((session) => session.activeSessionId || session.workerPid),
+					).toEqual([]);
+				}
+				await replacementClient.request({ type: "shutdown" });
+				await waitForExit(replacement);
+			} finally {
+				replacementClient.close();
+			}
+		},
+	);
+
+	it("idles after SIGTERM and wakes the saved session when a schedule is due", async () => {
+		const root = tempDir();
+		const agentDir = join(root, "agent");
 		const sessionDir = join(agentDir, "sessions");
-		const socketPath = join(tmpdir(), `prime-supervisor-shutdown-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
-		mkdirSync(projectDir, { recursive: true });
-		const sessionManager = SessionManager.create(projectDir, sessionDir);
-		sessionManager.appendMessage({ role: "user", content: "stop with daemon", timestamp: 1 });
-		sessionManager.appendSessionState({ status: "active" });
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) {
-			throw new Error("Fixture session did not persist");
-		}
-
-		const supervisor = spawnSupervisor(agentDir, socketPath, projectDir);
+		const socketPath = join(tmpdir(), `prime-idle-term-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const session = SessionManager.create(root, sessionDir);
+		session.appendMessage({ role: "user", content: "saved across SIGTERM", timestamp: 1 });
+		session.appendSessionState({ status: "active" });
+		const sessionPath = session.getSessionFile();
+		const artifactDir = session.getSessionArtifactDir();
+		if (!sessionPath || !artifactDir) throw new Error("Fixture session did not persist");
+		const args = ["--session-dir", sessionDir, "--no-tools", "--no-extensions"];
+		const supervisor = spawnSupervisor(agentDir, socketPath, root, args);
 		const client = await connectEventually(socketPath, supervisor);
-		const created = await client.request({
-			type: "create",
-			sessionPath: sessionFile,
-			config: { cwd: projectDir, agentDir, sessionDir, noTools: true, noExtensions: true },
-		});
-		if (!created.success) {
-			throw new Error(created.error);
+		try {
+			const created = await client.request({ type: "create", sessionPath });
+			if (!created.success) throw new Error(created.error);
+			const workerPid = requireSummary(created.data).workerPid;
+			if (!workerPid) throw new Error("Resident worker did not expose its pid");
+			workerPids.add(workerPid);
+			signalSupervisor(client, "SIGTERM");
+			await waitForExit(supervisor);
+			expect(supervisor.exitCode).toBe(143);
+			await waitForProcessGone(workerPid);
+			workerPids.delete(workerPid);
+		} finally {
+			client.close();
 		}
-		const summary = requireSummary(created.data);
-		if (!summary.workerPid) {
-			throw new Error("Resident worker did not expose its pid");
-		}
-		workerPids.add(summary.workerPid);
-		const heartbeatResponse = await client.request({
-			type: "heartbeat_set",
-			activeSessionId: summary.activeSessionId ?? summary.id,
-			schedule: "every 1h",
-			prompt: "continue old work",
-		});
-		if (!heartbeatResponse.success || !heartbeatResponse.data || typeof heartbeatResponse.data !== "object") {
-			throw new Error(heartbeatResponse.success ? "Heartbeat response was missing data" : heartbeatResponse.error);
-		}
-		const heartbeat = (heartbeatResponse.data as { heartbeat: { id: string } }).heartbeat;
-		const cronStore = AgentCronJobStore.forSessionArtifacts();
-		cronStore.registerSessionArtifact(summary.sessionId, sessionManager.getSessionArtifactDir()!);
-		const observer = await connectEventually(socketPath, supervisor);
-		const observerClosed = new Promise<Error>((resolveClose) => observer.onClose(resolveClose));
 
-		expect((await client.request({ type: "shutdown" })).success).toBe(true);
-		client.close();
-		expect(getDaemonSocketCloseReason(await observerClosed)).toBe("shutdown");
-		observer.close();
-		await waitForSocketGone(socketPath);
-		await waitForProcessGone(summary.workerPid);
-		workerPids.delete(summary.workerPid);
+		const idleEnv = { [DAEMON_EXIT_WHEN_IDLE_ENV]: "1", PRIME_AGENT_INTERNAL_DAEMON_IDLE_EXIT_MS: "1" };
+		const idle = spawnSupervisor(agentDir, socketPath, root, args, idleEnv);
+		await waitForSupervisorReady(idle, socketPath);
+		await waitForExit(idle);
+		expect(idle.exitCode).toBe(0);
 		expect(countWorkerDescriptors(agentDir)).toBe(0);
-		expect((await readSessionInfo(sessionFile))?.state).toEqual({ status: "archived" });
-		expect(cronStore.list().find((job) => job.id === heartbeat.id)).toMatchObject({ status: "cancelled" });
+		expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
 
-		const replacement = spawnSupervisor(agentDir, socketPath, projectDir);
-		const replacementClient = await connectEventually(socketPath, replacement);
-		const listed = await replacementClient.request({ type: "list" });
-		expect(listed.success).toBe(true);
-		expect(
-			requireSessionList(listed.success ? listed.data : undefined).filter(
-				(session) => session.activeSessionId || session.workerPid,
-			),
-		).toEqual([]);
-		await replacementClient.request({ type: "shutdown" });
-		replacementClient.close();
-		await waitForSocketGone(socketPath);
-	}, 30_000);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(session.getSessionId(), artifactDir);
+		await store.createHeartbeat({
+			activeSessionId: "stopped-worker",
+			sessionId: session.getSessionId(),
+			sessionFile: sessionPath,
+			cwd: root,
+			scheduleText: "every 1h",
+			prompt: "resume saved work",
+			now: new Date(Date.now() - 2 * 60 * 60_000),
+		});
+		const successor = spawnSupervisor(agentDir, socketPath, root, args, idleEnv);
+		await waitForSupervisorLog(successor, "Woke session worker for a due scheduled job:");
+		const observer = await connectEventually(socketPath, successor);
+		try {
+			const listed = await observer.request({ type: "list" });
+			if (!listed.success) throw new Error(listed.error);
+			const resumed = requireSessionList(listed.data).find((row) => row.sessionId === session.getSessionId());
+			if (!resumed?.workerPid) throw new Error("Scheduled wake did not make the saved session resident");
+			workerPids.add(resumed.workerPid);
+		} finally {
+			observer.close();
+		}
+	});
+
+	it.each(["SIGTERM", "archive shutdown"] as const)(
+		"handles an orphaned worker after a timed-out %s stop",
+		async (stop) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const session = SessionManager.create(root, join(agentDir, "sessions"));
+			session.appendMessage({ role: "user", content: "timed-out stop", timestamp: 1 });
+			session.appendSessionState({ status: "active" });
+			const sessionPath = session.getSessionFile();
+			if (!sessionPath) throw new Error("Fixture session did not persist");
+			const socketPath = join(tmpdir(), `prime-stop-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+			const supervisor = spawnSupervisor(
+				agentDir,
+				socketPath,
+				root,
+				[],
+				{
+					PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: "timeout",
+					PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+				},
+				resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
+			);
+			const client = new DaemonClient(socketPath);
+			const wait = new AbortController();
+			const gate = createServer();
+			let held: Socket | undefined;
+			try {
+				await once(gate.listen(`${socketPath}.stop`), "listening");
+				const checking = once(gate, "connection", {
+					signal: AbortSignal.any([wait.signal, AbortSignal.timeout(10_000)]),
+				});
+				gate.on("connection", (socket) => {
+					held = socket;
+				});
+				void checking.catch(() => undefined);
+				await waitForSupervisorReady(supervisor, socketPath);
+				await client.connect();
+				await client.waitForHello();
+				const created = await client.request({
+					type: "create",
+					sessionPath,
+					config: { noTools: true, noExtensions: true },
+				});
+				if (!created.success) throw new Error(created.error);
+				const { pid } = readWorkerDescriptor(agentDir);
+				workerPids.add(pid);
+				if (stop === "SIGTERM") signalSupervisor(client, "SIGTERM");
+				else expect(await client.request({ type: "shutdown" })).toMatchObject({ success: true });
+				await waitForExit(supervisor);
+				expect(readDaemonLogs(agentDir)).toContain("did not stop");
+				[held] = await checking;
+				held!.end();
+				const outcome = join(agentDir, "stop-outcome");
+				const result = await Promise.race([
+					meshPath(
+						`${outcome}.${stop === "SIGTERM" ? "exit" : "adopted"}`,
+						AbortSignal.any([wait.signal, AbortSignal.timeout(15_000)]),
+					).then(
+						() => "finished",
+						() => "no outcome",
+					),
+					meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
+				]);
+				expect(result, readDaemonLogs(agentDir)).toBe("finished");
+				if (stop === "SIGTERM") {
+					expect(countWorkerDescriptors(agentDir)).toBe(1);
+					expect(existsSync(socketPath)).toBe(false);
+					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
+				} else {
+					expect(countWorkerDescriptors(agentDir)).toBe(0);
+					expect(existsSync(socketPath)).toBe(true);
+					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "archived" });
+				}
+			} finally {
+				wait.abort();
+				client.close();
+				held?.destroy();
+				if (gate.listening) await new Promise<void>((resolveClose) => gate.close(() => resolveClose()));
+			}
+		},
+	);
 
 	it("finalizes a timed-out worker stop by force-stopping the process and removing its registration", {
 		tags: ["process-stress"],
@@ -1600,7 +1984,7 @@ export default function(pi) {
 		const listed = await client.request({ type: "list" });
 		expect(listed.success).toBe(true);
 		expect(requireSessionList(listed.success ? listed.data : undefined)).toHaveLength(2);
-		supervisor.kill("SIGTERM");
+		signalSupervisor(client, "SIGKILL");
 		await waitForExit(supervisor);
 		children.delete(supervisor);
 		client.close();
@@ -1738,7 +2122,7 @@ export default function(pi) {
 		const listed = await client.request({ type: "list" });
 		expect(listed.success).toBe(true);
 		expect(requireSessionList(listed.success ? listed.data : undefined)).toHaveLength(PROCESS_STRESS_WORKERS);
-		supervisor.kill("SIGTERM");
+		signalSupervisor(client, "SIGINT");
 		await waitForExit(supervisor);
 		children.delete(supervisor);
 		client.close();
@@ -1873,7 +2257,7 @@ export default function(pi) {
 		}
 		expect(replacementMessageCounts.at(-1)).toBe(2);
 
-		firstSupervisor.kill("SIGTERM");
+		signalSupervisor(client, "SIGINT");
 		await waitForExit(firstSupervisor);
 		children.delete(firstSupervisor);
 
@@ -3994,7 +4378,7 @@ describe("mesh supervisor compatibility", () => {
 			cleanupSupervisorResources(): Promise<void>;
 			shutdown(
 				code: number,
-				stopWorkers: boolean,
+				stopWorkers: "archive",
 				relaunch: boolean,
 				force: boolean,
 				reason: "shutdown",
@@ -4043,7 +4427,7 @@ describe("mesh supervisor compatibility", () => {
 		const stopped =
 			mode === "cleanup"
 				? internals.cleanupSupervisorResources()
-				: internals.shutdown(0, true, false, false, "shutdown");
+				: internals.shutdown(0, "archive", false, false, "shutdown");
 		try {
 			expect(internals.shuttingDown).toBe(true);
 			expect(events).toEqual(["mesh-start"]);

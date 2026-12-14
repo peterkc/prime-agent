@@ -709,6 +709,26 @@ it.skipIf(process.platform === "win32").each(["shutdown unreachable", "shutdown 
 		}),
 );
 
+// test-policy: allow conditional-or-disabled-test -- Unix listener discovery and signal delivery do not apply to Windows named pipes.
+it.skipIf(process.platform === "win32")("force-reaps an unreachable supervisor without signalling its workers", () =>
+	withPrivateSocketDir(async (dir) => {
+		const socketPath = join(dir, "repo.sock");
+		const pid = 23456;
+		vi.spyOn(cp, "spawnSync").mockImplementation((command) =>
+			scanFixture(
+				command === "ss" ? `u_str LISTEN 0 4096 ${socketPath} 123 * 0 users:(("${APP_NAME}",pid=${pid},fd=3))` : "",
+			),
+		);
+		const probe = vi.spyOn(DaemonClient.prototype, "connect").mockRejectedValue(new Error("ECONNREFUSED"));
+		vi.spyOn(childProcess, "isProcessAlive").mockImplementation((target) => target === process.pid || target === pid);
+		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		await runReap(true, true);
+		expect(probe).toHaveBeenCalledTimes(2);
+		expect(signal.mock.calls.filter(([target]) => target === pid)).toEqual([[pid, "SIGINT"]]);
+	}),
+);
+
 // test-policy: allow conditional-or-disabled-test -- Unix socket directories and process groups are not used on Windows.
 it.skipIf(process.platform === "win32").each(["SIGTERM", "SIGKILL"] as const)(
 	"#175 forced shutdown preserves workers when %s is refused in a newly unsafe shared directory",
