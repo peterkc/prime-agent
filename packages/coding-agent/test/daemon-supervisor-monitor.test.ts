@@ -1,4 +1,4 @@
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { ChildProcess, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -1186,6 +1186,71 @@ describe("daemon worker supervisor monitoring", () => {
 		} finally {
 			stop.resolve();
 			await shutdown;
+		}
+	});
+
+	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-rollback-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		Object.assign(worker.descriptor, { ownerClientId: "saved-session-owner" });
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const child = new ChildProcess();
+		const closed = createDeferred();
+		const release = createDeferred();
+		const client = { requestWorker: () => release.promise, close() {} };
+		Object.assign(worker, { client });
+		const recoverWorker = vi.fn();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			shuttingDown: false,
+			assertRecoveryAllowed: vi.fn(async () => undefined),
+			recoverWorker,
+			log(message: string) {
+				if (message.includes("worker rollback state")) {
+					rmSync(blocker);
+					mkdirSync(blocker);
+					return;
+				}
+				if (!message.includes("stop tombstone")) return;
+				expect.soft(worker.descriptor).toMatchObject({ ownerClientId: "saved-session-owner" });
+				expect.soft(worker.descriptor.stopRequestedAt).toBeUndefined();
+				expect.soft(worker.descriptor).not.toHaveProperty("stopRequestedBySigterm", true);
+				expect.soft(worker.descriptor).not.toHaveProperty("archiveOnStop", true);
+				rmSync(blocker);
+				mkdirSync(blocker);
+			},
+		}) as DeferredRecoveryHarness & {
+			stopWorker(
+				worker: object,
+				remove: boolean,
+				force: boolean,
+				archive: boolean,
+				recovery: boolean,
+				directChild: { child: ChildProcess; closed: Promise<void> },
+			): Promise<void>;
+			stopWorkersForSigterm(): Promise<void>;
+		};
+		const rollback = supervisor.stopWorker(worker, true, false, true, false, { child, closed: closed.promise });
+		let shutdown: Promise<void> | undefined;
+		try {
+			await supervisor.handleWorkerClose(worker, client, new Error("worker closed during rollback"));
+			expect.soft(recoverWorker).not.toHaveBeenCalled();
+			rmSync(blocker, { recursive: true });
+			writeFileSync(blocker, "");
+			shutdown = supervisor.stopWorkersForSigterm();
+			void shutdown.catch(() => undefined);
+			const tombstone = JSON.parse(readFileSync(worker.descriptorPath, "utf8"));
+			expect(tombstone).toMatchObject({ stopRequestedAt: expect.any(String), stopRequestedBySigterm: true });
+			expect(tombstone).not.toHaveProperty("ownerClientId");
+		} finally {
+			Object.assign(child, { exitCode: 0 });
+			closed.resolve();
+			release.resolve();
+			await Promise.all([rollback, shutdown]);
 		}
 	});
 

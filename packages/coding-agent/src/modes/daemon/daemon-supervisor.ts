@@ -982,7 +982,7 @@ export class DaemonSupervisor {
 			} finally {
 				removeStartHandlers();
 			}
-			if (stopSignal !== undefined) return await this.shutdownForSignal(stopSignal);
+			if (stopSignal !== undefined) return this.shutdownForSignal(stopSignal);
 
 			this.registerSignalHandlers();
 			const ownedSessionFiles = new Set(
@@ -1078,11 +1078,24 @@ export class DaemonSupervisor {
 					.catch((error: unknown) => this.log(`Mesh home enrollment failed: ${redactMeshError(error)}`));
 			});
 		} catch (error) {
-			if (this.shutdownPromise) return this.shutdownPromise;
 			const startupError = error instanceof Error ? error : new Error(String(error));
 			this.log(`Daemon supervisor startup failed: ${startupError.stack ?? startupError.message}`);
-			await this.cleanupSupervisorResources();
 			this.rejectReady(startupError);
+			if (this.shutdownPromise) return this.shutdownPromise;
+
+			const removeSigtermHandler = this.trackShutdownSigterm();
+			let stopForSigterm = false;
+			try {
+				await this.cleanupSupervisorResources(async () => {
+					if (!this.sigtermDuringShutdown) return;
+					stopForSigterm = true;
+					await this.stopWorkersForSigterm();
+					if (!this.hasPersistedWorkerDescriptors()) rmSync(this.supervisorConfigPath, { force: true });
+				});
+				if (stopForSigterm) return process.exit(143);
+			} finally {
+				removeSigtermHandler();
+			}
 			throw startupError;
 		}
 	}
@@ -8729,18 +8742,31 @@ export class DaemonSupervisor {
 		};
 	}
 
-	private persistWorkerStopTombstone(worker: ResidentWorker, archiveSession = false): void {
-		const { stopRequestedAt, archiveOnStop } = worker.descriptor;
-		worker.descriptor.stopRequestedAt ??= new Date().toISOString();
-		worker.descriptor.archiveOnStop ||= archiveSession;
+	private persistWorkerStopTombstone(worker: ResidentWorker, archiveSession = false, sigterm = false): void {
+		worker.intentionalStop = true;
+		const { descriptor } = worker;
+		const { stopRequestedAt, archiveOnStop, stopRequestedBySigterm, ownerClientId, updatedAt } = descriptor;
+		if (sigterm) {
+			descriptor.stopRequestedBySigterm = true;
+			if (stopRequestedAt === undefined && descriptor.createCommand.noSession !== true) {
+				// A saved client-owned session keeps its schedules after this stop.
+				descriptor.ownerClientId = undefined;
+			}
+		}
+		descriptor.stopRequestedAt ??= new Date().toISOString();
+		descriptor.archiveOnStop ||= archiveSession;
 		try {
 			this.persistWorker(worker);
 		} catch (error) {
-			worker.descriptor.stopRequestedAt = stopRequestedAt;
-			worker.descriptor.archiveOnStop = archiveOnStop;
+			Object.assign(descriptor, {
+				stopRequestedAt,
+				archiveOnStop,
+				stopRequestedBySigterm,
+				ownerClientId,
+				updatedAt,
+			});
 			throw error;
 		}
-		worker.intentionalStop = true;
 	}
 
 	private write(client: DaemonSocketClient, message: DaemonOutbound): boolean {
@@ -8892,15 +8918,15 @@ export class DaemonSupervisor {
 		cleanupDaemonSocketPath(this.socketPath, identity, this.socketLease);
 	}
 
-	private async cleanupSupervisorResources(): Promise<void> {
+	private async cleanupSupervisorResources(beforeWorkerHandoff?: () => Promise<void>): Promise<void> {
 		if (this.cleanupPromise) {
 			return this.cleanupPromise;
 		}
-		this.cleanupPromise = this.cleanupSupervisorResourcesOnce();
+		this.cleanupPromise = this.cleanupSupervisorResourcesOnce(beforeWorkerHandoff);
 		return this.cleanupPromise;
 	}
 
-	private async cleanupSupervisorResourcesOnce(): Promise<void> {
+	private async cleanupSupervisorResourcesOnce(beforeWorkerHandoff?: () => Promise<void>): Promise<void> {
 		this.shuttingDown = true;
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
@@ -8912,6 +8938,10 @@ export class DaemonSupervisor {
 		await this.idleEvictionSweep?.catch(() => undefined);
 		for (const cleanup of this.signalCleanupHandlers.splice(0)) {
 			await this.runCleanupStep("signal handler", cleanup);
+		}
+		if (beforeWorkerHandoff) {
+			await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
+			await this.runCleanupStep("workers before startup handoff", beforeWorkerHandoff);
 		}
 		const server = this.server;
 		this.server = undefined;
@@ -8966,7 +8996,7 @@ export class DaemonSupervisor {
 		this.workers.clear();
 		this.openingWorkers.clear();
 		this.catalogOpeningWorkers.clear();
-		await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
+		if (!beforeWorkerHandoff) await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
 		await this.runCleanupStep("daemon server", () => serverClosed);
 		await this.runCleanupStep("daemon socket", () => this.cleanupSocket());
 		await this.runCleanupStep("supervisor cache", () => {
@@ -9014,6 +9044,15 @@ export class DaemonSupervisor {
 		return this.shutdownPromise;
 	}
 
+	private trackShutdownSigterm(): () => void {
+		// Keep SIGTERM handled even after the usual signal listeners are removed.
+		const recordSigterm = () => {
+			this.sigtermDuringShutdown = true;
+		};
+		process.on("SIGTERM", recordSigterm);
+		return () => process.off("SIGTERM", recordSigterm);
+	}
+
 	private async runShutdown(
 		exitCode: number,
 		stopWorkers: false | "archive" | "preserve",
@@ -9021,9 +9060,7 @@ export class DaemonSupervisor {
 		forceWorkers: boolean,
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
-		// Keep SIGTERM handled through both normal and failed shutdown, including the call to exit.
-		const ignoreRepeatedSigterm = () => {};
-		process.on("SIGTERM", ignoreRepeatedSigterm);
+		const removeSigtermHandler = this.trackShutdownSigterm();
 		try {
 			try {
 				await this.finishShutdown(stopWorkers, relaunch, forceWorkers, closingReason);
@@ -9034,7 +9071,7 @@ export class DaemonSupervisor {
 			}
 			return process.exit(!stopWorkers && this.sigtermDuringShutdown ? 143 : exitCode);
 		} finally {
-			process.off("SIGTERM", ignoreRepeatedSigterm);
+			removeSigtermHandler();
 		}
 	}
 
@@ -9046,6 +9083,7 @@ export class DaemonSupervisor {
 
 	private async stopWorkerForSigterm(worker: ResidentWorker): Promise<void> {
 		const archiveSession = worker.descriptor.archiveOnStop === true;
+		if (!worker.descriptor.stopRequestedBySigterm) this.persistWorkerStopTombstone(worker, archiveSession, true);
 		try {
 			await this.stopWorker(worker, true, false, archiveSession);
 		} catch (error) {
@@ -9063,14 +9101,8 @@ export class DaemonSupervisor {
 		const workers = [...this.workers.values()];
 		// Fence worker relaunch before notifying clients or awaiting any stop.
 		for (const worker of workers) {
-			const { stopRequestedAt, createCommand } = worker.descriptor;
-			if (stopRequestedAt === undefined && createCommand.noSession !== true) {
-				// A saved client-owned session keeps its schedules after this stop.
-				worker.descriptor.ownerClientId = undefined;
-			}
 			try {
-				worker.descriptor.stopRequestedBySigterm = true;
-				this.persistWorkerStopTombstone(worker);
+				this.persistWorkerStopTombstone(worker, false, true);
 			} catch (error) {
 				this.reportCleanupFailure(`worker stop tombstone ${worker.descriptor.workerId}`, error);
 			}

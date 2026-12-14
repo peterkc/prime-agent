@@ -79,6 +79,8 @@ interface Fixture {
 	create(launchEnv?: Record<string, string>): Promise<NodeJS.ProcessEnv>;
 	internals: {
 		socketLease: DaemonSocketPathLease;
+		ready: Promise<void>;
+		mesh?: { stop(): Promise<void>; disconnect(worker: object): void };
 		listen(): Promise<void>;
 		catalog: { stop(): Promise<void> };
 		idleEvictionSweep?: Promise<void>;
@@ -726,146 +728,193 @@ function writeWorkerDescriptor(f: Fixture, pid: number, processStartId: string |
 }
 
 it.each([
-	["verified", ["SIGTERM"]],
-	["unverifiable", ["SIGTERM"]],
-	["verified", ["SIGINT", "SIGTERM"]],
-] as const)("handles a %s no-session worker on startup signals %j", (identity, stopSignals) =>
-	fixture(async (f) => {
-		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-			detached: true,
-			stdio: "ignore",
-		});
-		const spawned = once(worker, "spawn");
-		const closed = once(worker, "close");
-		try {
-			await spawned;
-			const pid = worker.pid!;
-			const processStartId = getProcessStartId(pid);
-			if (!processStartId) throw new Error("Fixture worker process identity missing");
-			const descriptorPath = writeWorkerDescriptor(f, pid, identity === "verified" ? processStartId : undefined);
-			const gate = holdCatalogStop(f);
-			vi.spyOn(process, "exit").mockImplementation((code) => {
-				throw new Error(`exit ${code}`);
+	["verified", ["SIGTERM"], undefined],
+	["unverifiable", ["SIGTERM"], undefined],
+	["verified", ["SIGINT", "SIGTERM"], undefined],
+	...signals.filter((signal) => signal !== "SIGTERM").map((signal) => ["verified", [signal], "SIGTERM"] as const),
+	["verified", ["SIGINT"], "no signal"],
+] as const)(
+	"handles a %s no-session worker on startup signals %j then %s at handoff",
+	(identity, stopSignals, atHandoff) =>
+		fixture(async (f) => {
+			const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				detached: true,
+				stdio: "ignore",
 			});
-			const { child, startup, exportStarted } = mockExport(f);
-			const requested = createDeferred<number>();
-			const reply = createDeferred();
+			const spawned = once(worker, "spawn");
+			const closed = once(worker, "close");
 			try {
-				await exportStarted;
-				if (identity === "verified") {
-					f.internals.workers.get("worker")!.client = {
-						request: async (_command, timeout) => {
-							requested.resolve(timeout);
-							await reply.promise;
+				await spawned;
+				const pid = worker.pid!;
+				const processStartId = getProcessStartId(pid);
+				if (!processStartId) throw new Error("Fixture worker process identity missing");
+				const descriptorPath = writeWorkerDescriptor(f, pid, identity === "verified" ? processStartId : undefined);
+				const gate = holdCatalogStop(f);
+				const handoff = createDeferred();
+				const resumeHandoff = createDeferred();
+				if (atHandoff) {
+					f.internals.mesh = {
+						async stop() {
+							handoff.resolve();
+							await resumeHandoff.promise;
 						},
-						close() {},
+						disconnect() {},
 					};
 				}
-				for (const signal of stopSignals) process.emit(signal, signal);
-				child.emit("close", 0);
-				vi.useRealTimers();
-				if (identity === "verified") {
-					expect(await Promise.race([requested.promise, gate.reached, startup])).toBe(5_000);
-					expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
-						pid,
-						stopRequestedAt: expect.any(String),
-						archiveOnStop: false,
-					});
-					expect(process.kill(pid, 0)).toBe(true);
-					worker.kill("SIGTERM");
-					await closed;
+				vi.spyOn(process, "exit").mockImplementation((code) => {
+					throw new Error(`exit ${code}`);
+				});
+				const { child, startup, exportStarted } = mockExport(f);
+				const requested = createDeferred<number>();
+				const reply = createDeferred();
+				try {
+					await exportStarted;
+					if (identity === "verified") {
+						f.internals.workers.get("worker")!.client = {
+							request: async (_command, timeout) => {
+								requested.resolve(timeout);
+								await reply.promise;
+							},
+							close() {},
+						};
+					}
+					for (const signal of stopSignals) process.emit(signal, signal);
+					child.emit("close", 0);
+					vi.useRealTimers();
+					if (atHandoff) {
+						await Promise.race([handoff.promise, startup]);
+						if (atHandoff === "SIGTERM") process.emit("SIGTERM", "SIGTERM");
+						resumeHandoff.resolve();
+					}
+					if (identity === "verified" && atHandoff !== "no signal") {
+						const timeout = await Promise.race([requested.promise, gate.reached, startup]);
+						expect(timeout, "worker must be asked to stop before handoff").toBe(5_000);
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							pid,
+							stopRequestedAt: expect.any(String),
+							archiveOnStop: false,
+						});
+						expect(process.kill(pid, 0)).toBe(true);
+						worker.kill("SIGTERM");
+						await closed;
+						reply.resolve();
+					}
+					await Promise.race([gate.reached, startup]);
+					if (atHandoff === "no signal") {
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).not.toHaveProperty("stopRequestedAt");
+						expect(process.kill(pid, 0)).toBe(true);
+					} else if (identity === "unverifiable") {
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							pid,
+							stopRequestedAt: expect.any(String),
+							archiveOnStop: false,
+						});
+						expect(process.kill(pid, 0)).toBe(true);
+					} else {
+						expect(existsSync(descriptorPath)).toBe(false);
+						expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+						expect(await closed).toEqual([null, "SIGTERM"]);
+					}
+					expect(existsSync(f.socket)).toBe(false);
+				} finally {
+					resumeHandoff.resolve();
 					reply.resolve();
+					gate.release.resolve();
+					await expect.soft(startup).rejects.toThrow(atHandoff === "no signal" ? "exit 130" : "exit 143");
 				}
-				await Promise.race([gate.reached, startup]);
-				if (identity === "unverifiable") {
-					expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
-						pid,
-						stopRequestedAt: expect.any(String),
-						archiveOnStop: false,
-					});
-					expect(process.kill(pid, 0)).toBe(true);
-				} else {
-					expect(existsSync(descriptorPath)).toBe(false);
-					expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-					expect(await closed).toEqual([null, "SIGTERM"]);
-				}
-				expect(existsSync(f.socket)).toBe(false);
 			} finally {
-				reply.resolve();
-				gate.release.resolve();
-				await expect(startup).rejects.toThrow("exit 143");
+				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				await closed;
 			}
-		} finally {
-			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
-			await closed;
-		}
-	}),
+		}),
 );
 
-it.each(["SIGTERM", "no signal"] as const)("handles a worker adoption failure during startup with %s", (scenario) =>
-	fixture(async (f) => {
-		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-			detached: true,
-			stdio: "ignore",
-		});
-		const closed = once(worker, "close");
-		const adoption = createDeferred();
-		const resumeAdoption = createDeferred();
-		const workerStop = createDeferred();
-		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
-			throw new Error(`exit ${code}`);
-		});
-		const cleanup = vi.spyOn(f.internals, "cleanupSupervisorResources");
-		const catalogStop = vi.spyOn(f.internals.catalog, "stop");
-		const adopt = f.internals.adoptOrRecoverWorker.bind(f.internals);
-		const adoptionFinished = createDeferred();
-		vi.spyOn(f.internals, "adoptOrRecoverWorker").mockImplementation(async (resident) => {
-			f.internals.workers.get("worker")!.client = {
-				async request() {
-					await workerStop.promise;
-					worker.kill("SIGTERM");
-					await closed;
-				},
-				close() {},
-			};
-			adoption.resolve();
-			await resumeAdoption.promise;
+it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as const)(
+	"handles a worker adoption failure during startup with %s",
+	(scenario) =>
+		fixture(async (f) => {
+			const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				detached: true,
+				stdio: "ignore",
+			});
+			const closed = once(worker, "close");
+			const adoption = createDeferred();
+			const resumeAdoption = createDeferred();
+			const workerStop = createDeferred();
+			const stopping = createDeferred();
+			const gate = holdCatalogStop(f);
+			const baseline = process.listenerCount("SIGTERM");
+			const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+			const cleanup = vi.spyOn(f.internals, "cleanupSupervisorResources");
+			const failure = new Error("adoption failed");
+			vi.spyOn(f.internals, "adoptOrRecoverWorker").mockImplementation(async () => {
+				f.internals.workers.get("worker")!.client = {
+					async request() {
+						stopping.resolve();
+						await workerStop.promise;
+						worker.kill("SIGTERM");
+						await closed;
+					},
+					close() {},
+				};
+				adoption.resolve();
+				await resumeAdoption.promise;
+				throw failure;
+			});
 			try {
-				if (scenario === "no signal") throw new Error("adoption failed");
-				await adopt(resident);
+				await once(worker, "spawn");
+				const pid = worker.pid!;
+				const processStartId = getProcessStartId(pid);
+				if (!processStartId) throw new Error("Fixture worker process identity missing");
+				const descriptorPath = writeWorkerDescriptor(f, pid, processStartId);
+				const startup = f.start();
+				void startup.catch(() => undefined);
+				try {
+					await Promise.race([adoption.promise, startup]);
+					if (scenario === "SIGTERM before failure") process.emit("SIGTERM", "SIGTERM");
+					resumeAdoption.resolve();
+					if (scenario === "SIGTERM during cleanup") {
+						await Promise.race([gate.reached, startup]);
+						expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
+						process.emit("SIGTERM", "SIGTERM");
+						gate.release.resolve();
+						await Promise.race([stopping.promise, startup]);
+						expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
+						process.emit("SIGTERM", "SIGTERM");
+						expect.soft(exit).not.toHaveBeenCalled();
+					}
+					if (scenario !== "no signal") {
+						expect.soft(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							stopRequestedAt: expect.any(String),
+							stopRequestedBySigterm: true,
+						});
+					}
+				} finally {
+					resumeAdoption.resolve();
+					workerStop.resolve();
+					gate.release.resolve();
+					await expect.soft(startup).rejects.toThrow(scenario === "no signal" ? "adoption failed" : "exit 143");
+					await f.internals.shutdownPromise?.catch(() => undefined);
+				}
+				expect.soft(f.log()).toContain("Daemon supervisor startup failed: Error: adoption failed");
+				expect
+					.soft(
+						await Promise.race([f.internals.ready.catch((error: unknown) => error), startup.catch(() => null)]),
+					)
+					.toBe(failure);
+				expect(cleanup).toHaveBeenCalledTimes(scenario === "SIGTERM before failure" ? 0 : 1);
+				expect(gate.catalogStop).toHaveBeenCalledTimes(1);
+				expect.soft(exit.mock.calls).toEqual(scenario === "no signal" ? [] : [[143]]);
+				expect.soft(existsSync(descriptorPath)).toBe(scenario === "no signal");
+				expect.soft(worker.signalCode).toBe(scenario === "no signal" ? null : "SIGTERM");
+				expect(process.listenerCount("SIGTERM")).toBe(baseline);
 			} finally {
-				adoptionFinished.resolve();
+				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				await closed;
 			}
-		});
-		try {
-			await once(worker, "spawn");
-			const pid = worker.pid!;
-			const processStartId = getProcessStartId(pid);
-			if (!processStartId) throw new Error("Fixture worker process identity missing");
-			const descriptorPath = writeWorkerDescriptor(f, pid, processStartId);
-			const startup = f.start();
-			void startup.catch(() => undefined);
-			try {
-				await Promise.race([adoption.promise, startup]);
-				if (scenario === "SIGTERM") process.emit("SIGTERM", "SIGTERM");
-				resumeAdoption.resolve();
-				await adoptionFinished.promise;
-			} finally {
-				resumeAdoption.resolve();
-				workerStop.resolve();
-			}
-			await expect.soft(startup).rejects.toThrow(scenario === "SIGTERM" ? "exit 143" : "adoption failed");
-			await f.internals.shutdownPromise?.catch(() => undefined);
-			expect(cleanup).toHaveBeenCalledTimes(scenario === "SIGTERM" ? 0 : 1);
-			expect(catalogStop).toHaveBeenCalledTimes(1);
-			expect(exit.mock.calls).toEqual(scenario === "SIGTERM" ? [[143]] : []);
-			expect(existsSync(descriptorPath)).toBe(scenario === "no signal");
-			expect(worker.signalCode).toBe(scenario === "SIGTERM" ? "SIGTERM" : null);
-		} finally {
-			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
-			await closed;
-		}
-	}),
+		}),
 );
 
 it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after %s", (signal) =>
