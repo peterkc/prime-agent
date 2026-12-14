@@ -136,7 +136,7 @@ Ipython:
 - There is no heap cap. The interpreter runs in the host OS process and is not an OS security boundary. Output limits do not bound host memory, tool results, host call records or synchronous regex steps.
 - Script output is at most 16,777,216 characters (text plus base64 image data) and 100,000 output items. Store values are at most 262,144 JSON characters each. Store keys plus serialized values total at most 1,048,576 characters. Exceeding a producer limit fails before appending that item and prevents a store commit.
 
-Node requires version 24.0.0 or later. The compiled binary uses Bun 1.4.0. Neither runtime needs a codemode WASM asset or worker. The host retains the fork's checked hooks, branch store, text budgeting, image output, call records and 5000 ms aborted-result grace period.
+Node requires version 24.0.0 or later. The compiled binary uses Bun 1.4.5. Neither runtime needs a codemode WASM asset or worker. The host retains the fork's checked hooks, branch store, text budgeting, image output, call records and 5000 ms aborted-result grace period.
 
 ## OpenAPI operations
 

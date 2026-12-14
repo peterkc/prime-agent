@@ -18,11 +18,12 @@ export function verifyMacosBinary(binary, platform) {
 
 export function signMacosBinary(binary, platform) {
 	if (!requiresMacosSigning(platform)) return;
-	// Bun 1.4.0 emits invalid page hashes. Apple must replace its signature, not preserve it.
+	// Bun 1.4.5's ad-hoc signature verifies on arm64; its Intel output is unverified.
+	// Re-sign both macOS targets for consistent release signing.
 	// Preserve Intel hardened runtime and Bun's JSC grants; do not add permissions on arm64.
 	// These are Bun's compatibility grants, not a claim of minimum required permissions.
-	// https://github.com/oven-sh/bun/blob/bun-v1.4.0/entitlements.plist
-	// https://github.com/oven-sh/bun/blob/bun-v1.4.0/docs/guides/runtime/codesign-macos-executable.mdx
+	// https://github.com/oven-sh/bun/blob/bun-v1.4.5/entitlements.plist
+	// https://github.com/oven-sh/bun/blob/bun-v1.4.5/docs/guides/runtime/codesign-macos-executable.mdx
 	execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--preserve-metadata=entitlements,flags", resolve(binary)], { stdio: "inherit" });
 	verifyMacosBinary(binary, platform);
 }
