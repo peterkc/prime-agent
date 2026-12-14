@@ -29,7 +29,6 @@ import {
 	mintCreds,
 	newIdentity,
 	type SpaceAuth,
-	setupSpaceStreams,
 	standaloneConnectOpts,
 } from "@cotal-ai/core";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
@@ -51,7 +50,15 @@ import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daem
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
-import { observeCotalAdmission, reserveLoopback, startBroker, writeMeshConfig } from "./fixtures.ts";
+import {
+	bootstrapBroker,
+	brokerInbox,
+	observeCotalAdmission,
+	reserveLoopback,
+	startBroker,
+	writeLocalModel,
+	writeMeshConfig,
+} from "./fixtures.ts";
 
 let root: string;
 let meshRoot: string;
@@ -2199,28 +2206,7 @@ async function configureLocalModel(hold?: string, cell?: string) {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	});
 	const { port } = server.address() as AddressInfo;
-	writeFileSync(
-		join(root, "models.json"),
-		JSON.stringify({
-			providers: {
-				local: {
-					baseUrl: `http://127.0.0.1:${port}/v1`,
-					api: "openai-completions",
-					apiKey: "faux",
-					models: [{ id: "echo" }],
-				},
-			},
-		}),
-	);
-	writeFileSync(
-		join(root, "settings.json"),
-		JSON.stringify({
-			defaultProvider: "local",
-			defaultModel: "echo",
-			retry: { enabled: false, provider: { maxRetries: 0 } },
-			cacheWarming: "off",
-		}),
-	);
+	writeLocalModel(root, `http://127.0.0.1:${port}/v1`, [{ id: "echo" }], { cacheWarming: "off", apiKey: "faux" });
 	return { held: held.promise, release: release.resolve, requests };
 }
 
@@ -2518,25 +2504,6 @@ async function brokerDmSequence(server: string, auth: SpaceAuth) {
 	try {
 		const manager = await jetstreamManager(nc);
 		return (await manager.streams.info(dmStream(auth.space))).state.last_seq;
-	} finally {
-		await nc.close();
-	}
-}
-
-async function bootstrapBroker(server: string, auth: SpaceAuth) {
-	await setupSpaceStreams({
-		servers: server,
-		space: auth.space,
-		creds: await mintCreds(auth, newIdentity(), "provisioner"),
-	});
-}
-
-async function brokerInbox(server: string, auth: SpaceAuth, identity: string, lifecycleUid: string) {
-	const creds = await mintCreds(auth, newIdentity(), "provisioner");
-	const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
-	try {
-		const manager = await jetstreamManager(nc);
-		return await manager.consumers.info(dmStream(auth.space), dmDurable("local", identity, lifecycleUid));
 	} finally {
 		await nc.close();
 	}

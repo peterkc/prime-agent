@@ -7,7 +7,19 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { type SpaceAuth, serverConfig, stripSpaceAuth } from "@cotal-ai/core";
+import {
+	dmDurable,
+	dmStream,
+	mintCreds,
+	newIdentity,
+	type SpaceAuth,
+	serverConfig,
+	setupSpaceStreams,
+	standaloneConnectOpts,
+	stripSpaceAuth,
+} from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { connect } from "@nats-io/transport-node";
 
 const execute = promisify(execFile);
 export const cliEntry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
@@ -22,12 +34,12 @@ export function writeLocalModel(
 	agent: string,
 	baseUrl: string,
 	models: readonly { readonly id: string; readonly reasoning?: boolean }[],
-	settings: { readonly agentMessageTransport?: "native"; readonly cacheWarming?: "off" },
+	settings: { readonly agentMessageTransport?: "native"; readonly cacheWarming?: "off"; readonly apiKey?: string },
 ) {
 	writeFileSync(
 		join(agent, "models.json"),
 		JSON.stringify({
-			providers: { local: { baseUrl, api: "openai-completions", apiKey: "faux-key", models } },
+			providers: { local: { baseUrl, api: "openai-completions", apiKey: settings.apiKey ?? "faux-key", models } },
 		}),
 	);
 	writeFileSync(
@@ -130,4 +142,23 @@ export async function startBroker(
 	]);
 	console.info("disposable broker ready", { port, ms: Math.round(performance.now() - ready) });
 	return stop;
+}
+
+export async function bootstrapBroker(server: string, auth: SpaceAuth) {
+	await setupSpaceStreams({
+		servers: server,
+		space: auth.space,
+		creds: await mintCreds(auth, newIdentity(), "provisioner"),
+	});
+}
+
+export async function brokerInbox(server: string, auth: SpaceAuth, identity: string, lifecycleUid: string) {
+	const creds = await mintCreds(auth, newIdentity(), "provisioner");
+	const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
+	try {
+		const manager = await jetstreamManager(nc);
+		return await manager.consumers.info(dmStream(auth.space), dmDurable("local", identity, lifecycleUid));
+	} finally {
+		await nc.close();
+	}
 }

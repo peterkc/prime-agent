@@ -23,16 +23,11 @@ import {
 	accountCensusInboxPrefix,
 	connzRequestSubject,
 	createSpaceAuth,
-	dmDurable,
-	dmStream,
 	mintAccountCensusCreds,
-	mintCreds,
 	newIdentity,
-	setupSpaceStreams,
 	standaloneConnectOpts,
 } from "@cotal-ai/core";
 import { ENV_AGENT_DIR, ENV_PREFIX, SessionManager } from "@earendil-works/pi-coding-agent";
-import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, createInbox } from "@nats-io/transport-node";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
@@ -41,6 +36,8 @@ import { readChildLedger } from "../../src/daemon/storage.ts";
 import { isProcessAlive, signalProcessGroupIfHeld } from "../../src/utils/child-process.ts";
 
 import {
+	bootstrapBroker,
+	brokerInbox,
 	cliEntry,
 	observeCotalAdmission,
 	reserveLoopback,
@@ -481,8 +478,7 @@ async function fixture() {
 	const server = `nats://127.0.0.1:${port}`;
 	const auth = await createSpaceAuth("exittrace");
 	await startBroker(root, auth, port, cleanups);
-	const provisioner = () => mintCreds(auth, newIdentity(), "provisioner");
-	await setupSpaceStreams({ servers: server, space: auth.space, creds: await provisioner() });
+	await bootstrapBroker(server, auth);
 	writeMeshConfig(mesh, auth, server);
 
 	const model = await startModel();
@@ -563,19 +559,8 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
 		},
 		async inbox(id: string) {
 			const { identity, lifecycleUid } = JSON.parse(readFileSync(enrollment(id), "utf8"));
-			const nc = await connect({
-				servers: server,
-				...standaloneConnectOpts({ creds: await provisioner(), tls: false }),
-			});
-			try {
-				// JetStream uses the broker client's own request timeout, which cannot be disabled.
-				return await (await jetstreamManager(nc)).consumers.info(
-					dmStream(auth.space),
-					dmDurable("local", identity.id, lifecycleUid),
-				);
-			} finally {
-				await nc.close();
-			}
+			// JetStream uses the broker client's own request timeout, which cannot be disabled.
+			return brokerInbox(server, auth, identity.id, lifecycleUid);
 		},
 	};
 }
