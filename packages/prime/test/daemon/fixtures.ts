@@ -12,7 +12,7 @@ import { type SpaceAuth, serverConfig, stripSpaceAuth } from "@cotal-ai/core";
 const execute = promisify(execFile);
 const cliEntry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 
-export async function runCli(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }) {
+export async function runCli(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout?: number }) {
 	const call = execute(process.execPath, [cliEntry, ...args], options);
 	call.child.stdin?.end();
 	return (await call).stdout;

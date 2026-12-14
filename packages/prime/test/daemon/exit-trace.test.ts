@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -8,12 +9,15 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { createServer as createModelServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
 	accountCensusInboxPrefix,
@@ -33,6 +37,7 @@ import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
 import { type Command, request } from "../../src/daemon/protocol.ts";
+import { readChildLedger } from "../../src/daemon/storage.ts";
 import { isProcessAlive, signalProcessGroupIfHeld } from "../../src/utils/child-process.ts";
 
 import {
@@ -45,16 +50,20 @@ import {
 } from "./fixtures.ts";
 
 const bin = fileURLToPath(new URL("../../../../node_modules/.bin", import.meta.url));
+const cliEntry = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const inputEntry = new URL("../../dist/daemon/input.js", import.meta.url).href;
 const childReply = "retained child reply";
 const wakeMessage = "wake the idle peer";
 const heldMessage = "hold for the stopped peer";
 
+// test-policy: allow explicit-test-timeout -- Disable Vitest limits so speed cannot decide a row; CI bounds hangs.
+vi.setConfig({ testTimeout: 0, hookTimeout: 0 });
+
 const cells = new Map([
 	[
 		"spawn retained",
 		`child = await rlm.spawn('send reply', name='retained')
-print(json.dumps(await retained(), default=str))`,
+print(json.dumps(asdict(child), default=str))`,
 	],
 	["read retained", "print(json.dumps(await retained(), default=str))"],
 	["send reply", `print(json.dumps(await agent_message.send(${JSON.stringify(childReply)}, receiver_role='parent')))`],
@@ -72,14 +81,14 @@ print(json.dumps(wake))`,
 	[
 		"spawn disposable",
 		`child = await rlm.spawn('schedule check', name='disposable')
-print(json.dumps(await retained(), default=str))`,
+print(json.dumps(asdict(child), default=str))`,
 	],
 	["delete disposable", "print(json.dumps(asdict(await rlm.delete_subagent(child)), default=str))"],
 ]);
 const cellPrelude = `import json
 from dataclasses import asdict
 async def retained():
-    return asdict((await rlm.collect(child, timeout_ms=4500))[0])
+    return asdict((await rlm.collect(child))[0])
 `;
 
 interface SessionRow {
@@ -125,6 +134,8 @@ it("reopens the persisted lead and retained child with the same reply (AC-31)", 
 	await f.a.start();
 	const lead = await f.a.create("lead", "spawn retained");
 	await f.a.wait(lead);
+	await f.a.childSettled(lead, cellResult(lead.sessionPath).rlm_child_id);
+	await f.a.turn(lead, "read retained");
 	const retained = cellResult(lead.sessionPath);
 	expect(retained, "the retained child settled successfully").toMatchObject({
 		session_name: "retained",
@@ -139,7 +150,7 @@ it("reopens the persisted lead and retained child with the same reply (AC-31)", 
 		rlmChildId: retained.rlm_child_id,
 	});
 	const reply = storedReceipt(child.sessionPath, "retained", "lead");
-	await f.admitted(reply);
+	await f.a.whileRunning(f.admitted(reply), lead.workerPid);
 	await f.a.wait(lead);
 	expect(deliveries(lead.sessionPath, reply), "the lead received the child's reply once").toEqual([childReply]);
 
@@ -192,7 +203,7 @@ it("wakes an idle peer in a second daemon and delivers its message once (AC-31)"
 
 it("reopens the cross-daemon sessions with the same receipt and no duplicate delivery (AC-31)", async () => {
 	await f.startPair();
-	// The wake row covers the CLI client. Use the same socket commands here to leave time for both restarts.
+	// The wake row covers the CLI client. Here, both sessions use the socket protocol.
 	const [lead, peer] = await Promise.all([
 		f.a.send({ type: "create", cwd: f.a.agent, name: "lead" }) as Promise<SessionRow>,
 		f.b.send({ type: "create", cwd: f.b.agent, name: "peer" }) as Promise<SessionRow>,
@@ -257,7 +268,7 @@ it("holds the broker offer without resuming the user-stopped recipient (AC-31)",
 	const lead = await f.a.create("lead");
 	await f.b.start();
 	const peer = await f.b.create("peer", "hold model");
-	await f.held;
+	await f.b.whileRunning(f.held, peer.workerPid);
 	// The CLI does not expose user abort. Use the same daemon command as an attached client.
 	expect(
 		await f.b.send({ type: "abort", activeSessionId: peer.activeSessionId }),
@@ -265,7 +276,7 @@ it("holds the broker offer without resuming the user-stopped recipient (AC-31)",
 	).toEqual({ aborted: true });
 	await f.a.turn(lead, "send to stopped");
 	const receipt = storedReceipt(lead.sessionPath, "lead", "peer");
-	await f.admitted(receipt);
+	await f.b.whileRunning(f.admitted(receipt), peer.workerPid);
 	await f.b.wait(peer);
 	expect(
 		deliveries(peer.sessionPath, receipt),
@@ -275,7 +286,10 @@ it("holds the broker offer without resuming the user-stopped recipient (AC-31)",
 		f.calls.filter((text) => text.includes(heldMessage)),
 		"the stopped peer makes no model call for the held offer",
 	).toEqual([]);
-	expect(await f.inbox(peer.activeSessionId), "the broker still owns the unacknowledged offer").toMatchObject({
+	expect(
+		await f.b.whileRunning(f.inbox(peer.activeSessionId), peer.workerPid),
+		"the broker still owns the unacknowledged offer",
+	).toMatchObject({
 		num_ack_pending: 1,
 	});
 	await f.b.turn(peer, "explicit resume");
@@ -292,16 +306,18 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 	const jobs = activeCheck(root);
 	const enrollment = f.enrollment(root.activeSessionId);
 	const record = readFileSync(enrollment);
-	expect(await f.connections(), "the root is connected to the broker before kill").toContain("cotal:kill-target");
+	expect(await f.a.whileRunning(f.connections()), "the root is connected to the broker before kill").toContain(
+		"cotal:kill-target",
+	);
 	await f.a.cli("prompt", root.activeSessionId, "hold model");
-	await f.held;
+	await f.a.whileRunning(f.held, root.workerPid);
 	expect(
 		await f.a.cli("prompt", root.activeSessionId, "keep this local input"),
 		"the root accepted input behind its blocked turn",
 	).toEqual({ disposition: "queued" });
 	expect(await f.a.cli("kill", root.activeSessionId), "the CLI kill closed the worker").toEqual({ closed: true });
 	expect(
-		await f.connections(),
+		await f.a.whileRunning(f.connections()),
 		"kill closed the root's broker connection while the daemon was still up",
 	).not.toContain("cotal:kill-target");
 
@@ -332,15 +348,18 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 		"kill preserves the stopped root's check definitions",
 	).toEqual(jobs);
 	expect(readFileSync(enrollment), "kill preserves the stopped root's enrollment record").toEqual(record);
-	expect(await f.connections(), "startup did not reconnect the killed root to the broker").not.toContain(
-		"cotal:kill-target",
-	);
+	expect(
+		await f.a.whileRunning(f.connections()),
+		"startup did not reconnect the killed root to the broker",
+	).not.toContain("cotal:kill-target");
 });
 
 it("deletes a child's held inputs, checks and enrollment without reopening it (AC-38)", async () => {
 	await f.a.start();
 	const lead = await f.a.create("lead", "spawn disposable");
 	await f.a.wait(lead);
+	await f.a.childSettled(lead, cellResult(lead.sessionPath).rlm_child_id);
+	await f.a.turn(lead, "read retained");
 	const result = cellResult(lead.sessionPath);
 	expect(result, "the disposable child completed its job-creation cell").toMatchObject({
 		status: "done",
@@ -354,7 +373,9 @@ it("deletes a child's held inputs, checks and enrollment without reopening it (A
 	activeCheck(child);
 	const enrollment = f.enrollment(child.sessionId);
 	expect(existsSync(enrollment), "the disposable child has a durable enrollment before deletion").toBe(true);
-	expect(await f.connections(), "the disposable child is connected before deletion").toContain("cotal:disposable");
+	expect(await f.a.whileRunning(f.connections()), "the disposable child is connected before deletion").toContain(
+		"cotal:disposable",
+	);
 	// The CLI cannot prompt a child. Seed a held input for the delete to remove.
 	const held = heldPath(child.sessionPath);
 	writeFileSync(
@@ -373,9 +394,10 @@ it("deletes a child's held inputs, checks and enrollment without reopening it (A
 		rlm_child_id: child.rlmChildId,
 		session_name: child.name,
 	});
-	expect(await f.connections(), "deletion closed the child's connection while the daemon was still up").toEqual([
-		"cotal:lead",
-	]);
+	expect(
+		await f.a.whileRunning(f.connections()),
+		"deletion closed the child's connection while the daemon was still up",
+	).toEqual(["cotal:lead"]);
 
 	await f.a.restart();
 	await f.a.wait(lead);
@@ -387,14 +409,15 @@ it("deletes a child's held inputs, checks and enrollment without reopening it (A
 		false,
 	);
 	expect(existsSync(enrollment), "the deleted child's enrollment is gone and not recreated on restart").toBe(false);
-	expect(await f.connections(), "startup reconnected only the retained lead, not the deleted child").toEqual([
-		"cotal:lead",
-	]);
+	expect(
+		await f.a.whileRunning(f.connections()),
+		"startup reconnected only the retained lead, not the deleted child",
+	).toEqual(["cotal:lead"]);
 });
 
 async function waitForWake(lead: SessionRow, peer: SessionRow) {
 	const wake = storedReceipt(lead.sessionPath, "lead", "peer");
-	await f.admitted(wake);
+	await f.b.whileRunning(f.admitted(wake), peer.workerPid);
 	await f.b.wait(peer);
 	return wake;
 }
@@ -469,7 +492,32 @@ async function fixture() {
 	// the real CLI can start the supervisor and its workers without a test-only command.
 	writeFileSync(
 		observe,
-		`if (process.argv[1]?.endsWith("/daemon/worker.js")) {
+		`import childProcess from "node:child_process";
+import { writeSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+
+const startsDaemon = process.argv[2] === "daemon" && process.argv[3] === "start";
+const isSupervisor = process.argv[1]?.endsWith("/daemon/supervisor.js");
+if (startsDaemon || isSupervisor) {
+  const fork = childProcess.fork;
+  childProcess.fork = (entry, args, options) => {
+    // Keep the CLI as the supervisor's exit observer after it prints the start reply.
+    // The supervisor inherits that event pipe at fd 4 so it can report worker exits.
+    const child = fork(entry, args, startsDaemon ? { ...options, stdio: [...options.stdio, 3] } : options);
+    const report = (status) => writeSync(startsDaemon ? 3 : 4, JSON.stringify({
+      role: startsDaemon ? "Supervisor" : "Worker", pid: child.pid, ...status,
+    }) + "\\n");
+    if (startsDaemon) {
+      child.unref = () => {};
+      report({ kind: "launched" });
+    }
+    child.once("exit", (code, signal) => report({ kind: "exit", code, signal }));
+    child.once("error", (error) => report({ kind: "error", error: error.message }));
+    return child;
+  };
+  syncBuiltinESMExports();
+}
+if (process.argv[1]?.endsWith("/daemon/worker.js")) {
   const { DaemonInput } = await import(${JSON.stringify(inputEntry)});
   ${observeCotalAdmission(`void fetch(${JSON.stringify(`${model.url}/admitted/`)} + args[0].details.cotalId).catch(console.error);`)}
 }`,
@@ -537,25 +585,47 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
 		NODE_OPTIONS: `--import=${observe}`,
 	};
-	async function cli(...args: string[]) {
-		// Two stops can run in afterEach, whose default budget is 10 seconds.
-		return JSON.parse(await runCli(["daemon", ...args], { cwd: agent, env, timeout: 4000 }));
+	let supervisor: ReturnType<typeof startSupervisor> | undefined;
+	function whileRunning<T>(work: Promise<T>, workerPid?: number): Promise<T> {
+		if (!supervisor) throw new Error("Supervisor has not started");
+		return Promise.race([
+			supervisor.failed,
+			...(workerPid === undefined ? [] : [supervisor.workerFailed(workerPid)]),
+			work,
+		]);
 	}
-	let pid: number | undefined;
+	async function cli(...args: string[]) {
+		return JSON.parse(await whileRunning(runCli(["daemon", ...args], { cwd: agent, env })));
+	}
 	async function start() {
-		const started: { pid: number } = await cli("start");
-		pid = started.pid;
+		supervisor = startSupervisor(agent, env);
+		await supervisor.ready;
 	}
 	async function stop() {
-		if (pid === undefined) return;
+		if (!supervisor) return;
 		try {
-			expect(await cli("stop"), "the supervisor stopped").toEqual({ stopped: true });
+			await supervisor.ready;
+			const cliStop = runCli(["daemon", "stop"], { cwd: agent, env });
+			// A clean exit is expected during stop, even if it precedes the CLI's reply.
+			const reply = await Promise.race([
+				supervisor.exited.then((exit) => {
+					if (exit.code !== 0) throw processFailure(exit);
+					return cliStop;
+				}),
+				cliStop,
+			]);
+			expect(JSON.parse(reply), "the supervisor stopped").toEqual({ stopped: true });
+			const exit = await supervisor.exited;
+			if (exit.code !== 0) throw processFailure(exit);
+			await supervisor.closed;
 		} catch (error) {
 			// The CLI detached the supervisor. Its workers and Python kernels are in its process group.
-			signalProcessGroupIfHeld(pid, "SIGKILL");
+			const pid = supervisor.pid();
+			if (pid !== undefined) signalProcessGroupIfHeld(pid, "SIGKILL");
+			await Promise.allSettled([supervisor.exited, supervisor.closed]);
 			throw error;
 		} finally {
-			pid = undefined;
+			supervisor = undefined;
 		}
 	}
 	cleanups.push(stop);
@@ -564,7 +634,7 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 		vi.stubEnv(ENV_AGENT_DIR, agent);
 		try {
 			// request() selects and connects to the socket before its first await.
-			return request(command);
+			return whileRunning(request(command));
 		} finally {
 			vi.stubEnv(ENV_AGENT_DIR, previous);
 		}
@@ -574,6 +644,28 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 		agent,
 		cli,
 		wait,
+		whileRunning,
+		async childSettled(lead: SessionRow, id: string) {
+			const settled = Promise.withResolvers<void>();
+			function read() {
+				try {
+					const child = readChildLedger(lead.sessionPath).find((row) => row.id === id);
+					if (!child) throw new Error(`Spawned child ${id} is missing from the ledger`);
+					if (child.status !== "queued" && child.status !== "running") settled.resolve();
+				} catch (error) {
+					settled.reject(error);
+				}
+			}
+			// Watch the directory before reading; the ledger is replaced atomically.
+			const watcher = watch(dirname(lead.sessionPath), read);
+			watcher.once("error", settled.reject);
+			try {
+				read();
+				await whileRunning(settled.promise, lead.workerPid);
+			} finally {
+				watcher.close();
+			}
+		},
 		start,
 		send,
 		async restart() {
@@ -587,6 +679,81 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 			await cli("prompt", row.activeSessionId, prompt);
 			await wait(row);
 		},
+	};
+}
+
+type ProcessEvent = { role: "Supervisor" | "Worker"; pid?: number } & (
+	| { kind: "launched" }
+	| { kind: "exit"; code: number | null; signal: string | null }
+	| { kind: "error"; error: string }
+);
+type ProcessExit = Extract<ProcessEvent, { kind: "exit" }>;
+
+function processFailure(event: Exclude<ProcessEvent, { kind: "launched" }>) {
+	const reason = event.kind === "error" ? event.error : (event.signal ?? `code ${event.code}`);
+	return new Error(`${event.role} ${event.pid ?? "(no PID)"} exited or failed: ${reason}`);
+}
+
+function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
+	const launcher = spawn(process.execPath, [cliEntry, "daemon", "start"], {
+		cwd,
+		env,
+		stdio: ["ignore", "pipe", "pipe", "pipe"],
+	});
+	// spawn() does not type the extra pipe; the stdio layout above fixes its direction.
+	const reply = createInterface({ input: launcher.stdout! });
+	const events = createInterface({ input: launcher.stdio[3] as Readable });
+	const ready = Promise.withResolvers<void>();
+	const exited = Promise.withResolvers<ProcessExit>();
+	const failed = Promise.withResolvers<never>();
+	const workers = new Map<number, ReturnType<typeof Promise.withResolvers<never>>>();
+	function worker(pid: number) {
+		let event = workers.get(pid);
+		if (!event) {
+			event = Promise.withResolvers<never>();
+			void event.promise.catch(() => {});
+			workers.set(pid, event);
+		}
+		return event;
+	}
+	let pid: number | undefined;
+	let stderr = "";
+	launcher.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	const closed = once(launcher, "close").then(([code, signal]) => {
+		if (code !== 0) throw new Error(`daemon start failed (${signal ?? `code ${code}`}): ${stderr}`);
+	});
+	void closed.then(() => {
+		exited.reject(new Error("daemon start closed without a supervisor exit event"));
+	}, exited.reject);
+	reply.once("line", (line) => {
+		try {
+			const started: { pid: number } = JSON.parse(line);
+			pid = started.pid;
+			ready.resolve();
+		} catch (error) {
+			ready.reject(error);
+		}
+	});
+	events.on("line", (line) => {
+		// Both writers are the fixture preload above.
+		const event: ProcessEvent = JSON.parse(line);
+		if (event.kind === "launched") pid = event.pid;
+		else if (event.role === "Supervisor") {
+			if (event.kind === "exit") exited.resolve(event);
+			else failed.reject(processFailure(event));
+		} else if (event.pid !== undefined) worker(event.pid).reject(processFailure(event));
+	});
+	void exited.promise.then((event) => failed.reject(processFailure(event)), failed.reject);
+	void failed.promise.catch(() => {});
+	return {
+		ready: Promise.race([failed.promise, ready.promise]),
+		exited: exited.promise,
+		failed: failed.promise,
+		closed,
+		pid: () => pid,
+		workerFailed: (workerPid: number) => worker(workerPid).promise,
 	};
 }
 
