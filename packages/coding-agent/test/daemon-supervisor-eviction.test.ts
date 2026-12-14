@@ -82,6 +82,7 @@ interface SupervisorInternals {
 	broadcastHeartbeatsChanged(): void;
 	scheduleIdleEvictionSweep(): void;
 	runIdleEvictionSweep(now?: number): Promise<void>;
+	collectPassiveScheduledJobs(): Promise<unknown[]>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
 	shutdown(exitCode: number, stopWorkers: boolean, relaunch?: boolean): Promise<never>;
@@ -1168,6 +1169,8 @@ describe("daemon supervisor scheduled-session wake", () => {
 			family: vi.fn(async () => [makeSavedInfo(sessionFile, "crash-failed-root")]),
 			liveEdges: vi.fn(async () => []),
 		};
+		// Cache the due job before the failed worker claims coverage.
+		expect(await supervisor.collectPassiveScheduledJobs()).toHaveLength(1);
 		const failed = makeWorker("crash-failed", []);
 		Object.assign(failed.descriptor, {
 			lifecycle: "failed",

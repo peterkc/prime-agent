@@ -1078,6 +1078,7 @@ export class DaemonSupervisor {
 					.catch((error: unknown) => this.log(`Mesh home enrollment failed: ${redactMeshError(error)}`));
 			});
 		} catch (error) {
+			if (this.shutdownPromise) return this.shutdownPromise;
 			const startupError = error instanceof Error ? error : new Error(String(error));
 			this.log(`Daemon supervisor startup failed: ${startupError.stack ?? startupError.message}`);
 			await this.cleanupSupervisorResources();
@@ -8729,10 +8730,17 @@ export class DaemonSupervisor {
 	}
 
 	private persistWorkerStopTombstone(worker: ResidentWorker, archiveSession = false): void {
-		worker.intentionalStop = true;
+		const { stopRequestedAt, archiveOnStop } = worker.descriptor;
 		worker.descriptor.stopRequestedAt ??= new Date().toISOString();
 		worker.descriptor.archiveOnStop ||= archiveSession;
-		this.persistWorker(worker);
+		try {
+			this.persistWorker(worker);
+		} catch (error) {
+			worker.descriptor.stopRequestedAt = stopRequestedAt;
+			worker.descriptor.archiveOnStop = archiveOnStop;
+			throw error;
+		}
+		worker.intentionalStop = true;
 	}
 
 	private write(client: DaemonSocketClient, message: DaemonOutbound): boolean {
@@ -9013,10 +9021,9 @@ export class DaemonSupervisor {
 		forceWorkers: boolean,
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
-		const preserve = stopWorkers === "preserve";
 		// Keep SIGTERM handled through both normal and failed shutdown, including the call to exit.
 		const ignoreRepeatedSigterm = () => {};
-		if (preserve) process.on("SIGTERM", ignoreRepeatedSigterm);
+		process.on("SIGTERM", ignoreRepeatedSigterm);
 		try {
 			try {
 				await this.finishShutdown(stopWorkers, relaunch, forceWorkers, closingReason);
@@ -9027,7 +9034,7 @@ export class DaemonSupervisor {
 			}
 			return process.exit(!stopWorkers && this.sigtermDuringShutdown ? 143 : exitCode);
 		} finally {
-			if (preserve) process.off("SIGTERM", ignoreRepeatedSigterm);
+			process.off("SIGTERM", ignoreRepeatedSigterm);
 		}
 	}
 
@@ -9107,9 +9114,6 @@ export class DaemonSupervisor {
 					}
 				}),
 			);
-			if (!this.hasPersistedWorkerDescriptors()) {
-				rmSync(this.supervisorConfigPath, { force: true });
-			}
 		} else if (sigtermBeforeHandoff) {
 			await this.stopWorkersForSigterm("shutdown");
 		} else if (!stopWorkers) {
@@ -9118,6 +9122,9 @@ export class DaemonSupervisor {
 				worker.client?.close();
 				worker.client = undefined;
 			}
+		}
+		if ((stopWorkers || sigtermBeforeHandoff) && !this.hasPersistedWorkerDescriptors()) {
+			rmSync(this.supervisorConfigPath, { force: true });
 		}
 		await this.catalog.stop();
 		for (const client of this.clients) {

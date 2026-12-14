@@ -86,6 +86,7 @@ interface Fixture {
 		shutdown(exitCode: number, stopWorkers: false | "archive" | "preserve", relaunch?: boolean): Promise<never>;
 		shutdownPromise?: Promise<never>;
 		loadWorkerDescriptors(): void;
+		adoptOrRecoverWorker(worker: object): Promise<void>;
 		workers: Map<
 			string,
 			{
@@ -801,7 +802,73 @@ it.each([
 	}),
 );
 
-it("ignores repeated SIGTERM during cleanup after shutdown fails", () =>
+it.each(["SIGTERM", "no signal"] as const)("handles a worker adoption failure during startup with %s", (scenario) =>
+	fixture(async (f) => {
+		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+			detached: true,
+			stdio: "ignore",
+		});
+		const closed = once(worker, "close");
+		const adoption = createDeferred();
+		const resumeAdoption = createDeferred();
+		const workerStop = createDeferred();
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+		const cleanup = vi.spyOn(f.internals, "cleanupSupervisorResources");
+		const catalogStop = vi.spyOn(f.internals.catalog, "stop");
+		const adopt = f.internals.adoptOrRecoverWorker.bind(f.internals);
+		const adoptionFinished = createDeferred();
+		vi.spyOn(f.internals, "adoptOrRecoverWorker").mockImplementation(async (resident) => {
+			f.internals.workers.get("worker")!.client = {
+				async request() {
+					await workerStop.promise;
+					worker.kill("SIGTERM");
+					await closed;
+				},
+				close() {},
+			};
+			adoption.resolve();
+			await resumeAdoption.promise;
+			try {
+				if (scenario === "no signal") throw new Error("adoption failed");
+				await adopt(resident);
+			} finally {
+				adoptionFinished.resolve();
+			}
+		});
+		try {
+			await once(worker, "spawn");
+			const pid = worker.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			const descriptorPath = writeWorkerDescriptor(f, pid, processStartId);
+			const startup = f.start();
+			void startup.catch(() => undefined);
+			try {
+				await Promise.race([adoption.promise, startup]);
+				if (scenario === "SIGTERM") process.emit("SIGTERM", "SIGTERM");
+				resumeAdoption.resolve();
+				await adoptionFinished.promise;
+			} finally {
+				resumeAdoption.resolve();
+				workerStop.resolve();
+			}
+			await expect.soft(startup).rejects.toThrow(scenario === "SIGTERM" ? "exit 143" : "adoption failed");
+			await f.internals.shutdownPromise?.catch(() => undefined);
+			expect(cleanup).toHaveBeenCalledTimes(scenario === "SIGTERM" ? 0 : 1);
+			expect(catalogStop).toHaveBeenCalledTimes(1);
+			expect(exit.mock.calls).toEqual(scenario === "SIGTERM" ? [[143]] : []);
+			expect(existsSync(descriptorPath)).toBe(scenario === "no signal");
+			expect(worker.signalCode).toBe(scenario === "SIGTERM" ? "SIGTERM" : null);
+		} finally {
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+			await closed;
+		}
+	}),
+);
+
+it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after %s", (signal) =>
 	fixture(async (f) => {
 		const baseline = process.listenerCount("SIGTERM");
 		const gate = holdCatalogStop(f);
@@ -812,19 +879,22 @@ it("ignores repeated SIGTERM during cleanup after shutdown fails", () =>
 		const { child, startup, exportStarted } = mockExport(f);
 		try {
 			await exportStarted;
-			process.emit("SIGTERM", "SIGTERM");
+			process.emit(signal, signal);
 			child.emit("close", 0);
 			vi.useRealTimers();
 			await Promise.race([gate.reached, startup]);
 			expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 			process.emit("SIGTERM", "SIGTERM");
+			process.emit("SIGTERM", "SIGTERM");
+			expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 			expect(exit).not.toHaveBeenCalled();
 		} finally {
 			gate.release.resolve();
 			await expect(startup).rejects.toThrow("exit 1");
 		}
 		expect(process.listenerCount("SIGTERM")).toBe(baseline);
-	}));
+	}),
+);
 
 it.each(["restart", "SIGINT"] as const)("stops a resident worker when SIGTERM interrupts %s before handoff", (why) =>
 	fixture(async (f) => {

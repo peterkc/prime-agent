@@ -1158,6 +1158,37 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
+	it("persists a SIGTERM tombstone when joining a stop after a failed write", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-stop-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const stop = createDeferred();
+		const stoppingWorker = Object.assign(worker, { stop: { promise: stop.promise, force: false } });
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			workers: new Map([[worker.descriptor.workerId, stoppingWorker]]),
+			log() {
+				// Remove the write fault before SIGTERM joins the in-flight stop.
+				expect.soft(worker.descriptor.stopRequestedAt).toBeUndefined();
+				rmSync(blocker);
+				mkdirSync(blocker);
+			},
+		}) as { stopWorkersForSigterm(): Promise<void> };
+		const shutdown = supervisor.stopWorkersForSigterm();
+		try {
+			expect(existsSync(worker.descriptorPath)).toBe(true);
+			expect(JSON.parse(readFileSync(worker.descriptorPath, "utf8"))).toMatchObject({
+				stopRequestedAt: expect.any(String),
+				stopRequestedBySigterm: true,
+			});
+		} finally {
+			stop.resolve();
+			await shutdown;
+		}
+	});
+
 	it("attempts every shutdown cleanup step before exiting", async () => {
 		const cleanupSocket = vi.fn(() => {
 			throw new Error("daemon socket cleanup failed");
@@ -1851,6 +1882,7 @@ describe("daemon worker supervisor monitoring", () => {
 				lifecycle: "ready" | "recovering";
 				consecutiveFailures: number;
 				stopRequestedAt?: string;
+				stopRequestedBySigterm?: boolean;
 				archiveOnStop?: boolean;
 			};
 			intentionalStop: boolean;
@@ -1873,6 +1905,7 @@ describe("daemon worker supervisor monitoring", () => {
 				lifecycle: "ready",
 				consecutiveFailures: 2,
 				stopRequestedAt: new Date().toISOString(),
+				stopRequestedBySigterm: true,
 				archiveOnStop: true,
 			},
 			intentionalStop: true,
@@ -1881,6 +1914,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const persistWorker = vi.fn(() => {
 			expect(worker.intentionalStop).toBe(false);
 			expect(worker.descriptor.stopRequestedAt).toBeUndefined();
+			expect(worker.descriptor.stopRequestedBySigterm).toBeUndefined();
 			expect(worker.descriptor.archiveOnStop).toBeUndefined();
 			expect(worker.descriptor.lifecycle).toBe("recovering");
 			expect(worker.descriptor.consecutiveFailures).toBe(0);

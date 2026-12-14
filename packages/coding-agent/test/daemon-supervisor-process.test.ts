@@ -1149,6 +1149,52 @@ export default function(pi) {
 		await waitForSocketGone(socketPath);
 	});
 
+	it("exits with status 1 after a startup failure without a signal", async () => {
+		const root = tempDir();
+		const socketPath = join(root, "blocked", "daemon.sock");
+		writeFileSync(dirname(socketPath), "not a directory");
+		const supervisor = spawnSupervisor(join(root, "agent"), socketPath, root, [], {
+			PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+		});
+		await waitForExit(supervisor);
+		expect(supervisor.signalCode).toBeNull();
+		expect(supervisor.exitCode).toBe(1);
+	});
+
+	it.each(["SIGTERM", "SIGINT", "archive"] as const)(
+		"selects the next daemon's startup config after %s",
+		async (stop) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const sessionDir = join(root, "original-sessions");
+			const nextSessionDir = join(root, "next-sessions");
+			const socketPath = join(root, "daemon.sock");
+			const env = { PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners") };
+			const supervisor = spawnSupervisor(agentDir, socketPath, root, ["--session-dir", sessionDir], env);
+			await waitForSupervisorReady(supervisor, socketPath);
+			const client = new DaemonClient(socketPath);
+			try {
+				await client.connect();
+				await client.waitForHello();
+				if (stop === "archive") expect(await client.request({ type: "shutdown" })).toMatchObject({ success: true });
+				else signalSupervisor(client, stop);
+			} finally {
+				client.close();
+			}
+			await waitForExit(supervisor);
+			expect(supervisor.exitCode).toBe(stop === "SIGTERM" ? 143 : stop === "SIGINT" ? 130 : 0);
+			if (stop === "SIGINT")
+				expect(readSupervisorConfig(agentDir).defaultSessionConfig?.sessionDir).toBe(sessionDir);
+			else expect.soft(() => readSupervisorConfig(agentDir)).toThrow("Supervisor config was not persisted");
+
+			const next = spawnSupervisor(agentDir, socketPath, root, ["--session-dir", nextSessionDir], env);
+			await waitForSupervisorReady(next, socketPath);
+			expect(readSupervisorConfig(agentDir).defaultSessionConfig?.sessionDir).toBe(
+				stop === "SIGINT" ? sessionDir : nextSessionDir,
+			);
+		},
+	);
+
 	it("restarts an empty supervisor without requiring a resident worker", async () => {
 		const root = tempDir();
 		const agentDir = join(root, "agent");
@@ -1644,7 +1690,7 @@ export default function(pi) {
 				root,
 				[],
 				{
-					PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: "timeout",
+					PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: stop === "SIGTERM" ? "timeout" : "archive-timeout",
 					PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
 				},
 				resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
@@ -1680,22 +1726,19 @@ export default function(pi) {
 				[held] = await checking;
 				held!.end();
 				const outcome = join(agentDir, "stop-outcome");
-				const result = await Promise.race([
-					meshPath(
-						`${outcome}.${stop === "SIGTERM" ? "exit" : "adopted"}`,
-						AbortSignal.any([wait.signal, AbortSignal.timeout(15_000)]),
-					).then(
-						() => "finished",
-						() => "no outcome",
-					),
-					meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
-				]);
-				expect(result, readDaemonLogs(agentDir)).toBe("finished");
+				const deadline = AbortSignal.any([wait.signal, AbortSignal.timeout(15_000)]);
 				if (stop === "SIGTERM") {
+					const result = await Promise.race([
+						meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
+						meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
+					]);
+					expect(result, readDaemonLogs(agentDir)).toBe("exited");
 					expect(countWorkerDescriptors(agentDir)).toBe(1);
+					expect(readSupervisorConfig(agentDir).defaultSessionConfig).toBeDefined();
 					expect(existsSync(socketPath)).toBe(false);
 					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
 				} else {
+					await meshPath(`${outcome}.adopted`, deadline);
 					expect(countWorkerDescriptors(agentDir)).toBe(0);
 					expect(existsSync(socketPath)).toBe(true);
 					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "archived" });

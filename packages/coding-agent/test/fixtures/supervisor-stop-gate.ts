@@ -17,7 +17,7 @@ const race = process.env.PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE;
 const args = process.argv.slice(2);
 const daemonSocketIndex = args.indexOf("--daemon-socket");
 const socketPath = args[daemonSocketIndex === -1 ? 0 : daemonSocketIndex + 1]!;
-const timeoutStop = race === "timeout";
+const timeoutStop = race === "timeout" || race === "archive-timeout";
 const stopOutcome = join(process.env[ENV_AGENT_DIR]!, "stop-outcome");
 const prototype = DaemonSupervisor.prototype as unknown as {
 	start(): Promise<void>;
@@ -50,17 +50,23 @@ if (isDaemonWorkerProcess()) {
 			await waitForRelease(path);
 			await check.call(this, path);
 		};
-		const launch = worker.launchReplacementSupervisor;
-		worker.launchReplacementSupervisor = async function (path) {
-			await launch.call(this, path);
-			// The original worker reports if the first launch attempt left it running.
-			writeFileSync(`${stopOutcome}.refused`, "");
-		};
-		process.once("exit", () => writeFileSync(`${stopOutcome}.exit`, ""));
+		if (race === "timeout") {
+			const launch = worker.launchReplacementSupervisor;
+			worker.launchReplacementSupervisor = async function (path) {
+				await launch.call(this, path);
+				writeFileSync(`${stopOutcome}.refused`, "");
+			};
+			process.once("exit", () => writeFileSync(`${stopOutcome}.exit`, ""));
+		}
 	}
 	await main([...args, "--offline"]);
 } else {
 	if (timeoutStop && daemonSocketIndex !== -1) {
+		// Register the detached replacement for teardown even if adoption fails.
+		appendFileSync(
+			join(process.env[ENV_AGENT_DIR]!, "worker-pids.jsonl"),
+			`${JSON.stringify({ pid: process.pid })}\n`,
+		);
 		const adopt = prototype.adoptOrRecoverWorker;
 		prototype.adoptOrRecoverWorker = async function (worker) {
 			await adopt.call(this, worker);
