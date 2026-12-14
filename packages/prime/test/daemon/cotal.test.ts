@@ -627,65 +627,13 @@ describe("authenticated standalone broker", () => {
 			cleanups.push(model.release);
 			const worker = join(root, "supervisor-stop-worker.mjs");
 			writeFileSync(worker, workerScript("stop"));
-			const plainWorker = new URL("../../dist/daemon/worker.js", import.meta.url);
-			const supervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
-			const reached = Promise.withResolvers<void>();
-			const acked = Promise.withResolvers<number>();
-			const acks: string[] = [];
-			const observe = (frame: SupervisorFixtureFrame & { reached?: true; deliveryCount?: number }) => {
-				if (frame.reached) reached.resolve();
-				if (frame.acked) {
-					acks.push(frame.acked);
-					if (frame.deliveryCount !== undefined) acked.resolve(frame.deliveryCount);
-				}
-			};
-			function writeSupervisor(stop: typeof boundary | "replacement") {
-				const script = join(root, `supervisor-${stop}.mjs`);
-				writeFileSync(
-					script,
-					`import { fork } from "node:child_process";
-import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
-import { supervise } from ${JSON.stringify(supervisor.href)};
-const stop = ${JSON.stringify(stop)};
-const on = CotalEndpoint.prototype.on;
-CotalEndpoint.prototype.on = function (event, receive) {
-  if (event !== "message") return on.call(this, event, receive);
-  return on.call(this, event, (message, delivery, meta) => receive(message, {
-    ...delivery,
-    ack: () => {
-      if (stop === "before broker ack") {
-        process.send({ reached: true });
-        return;
-      }
-      delivery.ack();
-      if (stop !== "replacement") process.send({ acked: message.id });
-      else void Reflect.get(this, "conn").nc.flush().then(() => {
-        process.send({ acked: message.id, deliveryCount: delivery.redelivery?.deliveryCount ?? 0 });
-      });
-    },
-  }, meta));
-};
-await supervise(() => {
-  const child = fork(stop === "while admitted" ? ${JSON.stringify(worker)} : new URL(${JSON.stringify(plainWorker.href)}), [],
-    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
-  if (stop === "before worker handoff") {
-    const send = child.send;
-    child.send = function (frame, ...args) {
-      if (frame.command?.type !== "mesh_deliver") return send.call(this, frame, ...args);
-      process.send({ reached: true });
-      return true;
-    };
-  }
-  if (stop === "while admitted") child.on("message", frame => {
-    if (frame.testBoundary) process.send({ reached: true });
-  });
-  return child;
-});
-process.disconnect();`,
-				);
-				return script;
-			}
-			const original = await forkSupervisor(writeSupervisor(boundary), observe, { signal });
+			const { reached, acked, acks, observe } = observeSupervisorStop();
+			const script = writeStopSupervisor(join(root, `supervisor-${boundary}.mjs`), {
+				stop:
+					boundary === "before worker handoff" ? "handoff" : boundary === "before broker ack" ? "ack" : undefined,
+				worker: boundary === "while admitted" ? worker : undefined,
+			});
+			const original = await forkSupervisor(script, observe, { signal });
 			const { activeSessionId, sessionPath } = (await request({ type: "create", cwd: root, name: "target" })) as {
 				activeSessionId: string;
 				sessionPath: string;
@@ -718,7 +666,8 @@ process.disconnect();`,
 				expect(entriesFor(sessionPath, cotalId)).toHaveLength(0);
 				expect(JSON.parse(readFileSync(`${sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
 			}
-			await forkSupervisor(writeSupervisor("replacement"), observe, { signal });
+			const replacement = writeStopSupervisor(join(root, "supervisor-replacement.mjs"), { flushAck: true });
+			await forkSupervisor(replacement, observe, { signal });
 			expect(await acked.promise).toBeGreaterThan(1);
 			expect(entriesFor(sessionPath, cotalId)).toHaveLength(1);
 			expect(acks).toEqual([cotalId]);
@@ -738,75 +687,13 @@ process.disconnect();`,
 			const source = createMesh("root-create-sender");
 			const owner = {};
 			await source.register(session("sender"), owner, receiveNothing);
-			const opened = Promise.withResolvers<string>();
-			const reached = Promise.withResolvers<string>();
-			const acked = Promise.withResolvers<number>();
-			const acks: string[] = [];
-			const observe = (
-				frame: SupervisorFixtureFrame & { opened?: string; reached?: string; deliveryCount?: number },
-			) => {
-				if (frame.opened) opened.resolve(frame.opened);
-				if (frame.reached) reached.resolve(frame.reached);
-				if (frame.acked) {
-					acks.push(frame.acked);
-					if (frame.deliveryCount !== undefined) acked.resolve(frame.deliveryCount);
-				}
-			};
-			function writeSupervisor(stop: typeof boundary | "replacement") {
-				const script = join(root, `root-create-supervisor-${stop}.mjs`);
-				writeFileSync(
-					script,
-					`import { fork } from "node:child_process";
-import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
-import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
-const stop = ${JSON.stringify(stop)};
-const on = CotalEndpoint.prototype.on;
-CotalEndpoint.prototype.on = function (event, receive) {
-  if (event !== "message") return on.call(this, event, receive);
-  return on.call(this, event, (message, delivery, meta) => receive(message, {
-    ...delivery,
-    ack: () => {
-      if (stop === "after write") {
-        process.send({ reached: message.id });
-        return;
-      }
-      delivery.ack();
-      if (stop !== "replacement") process.send({ acked: message.id });
-      else void Reflect.get(this, "conn").nc.flush().then(() => {
-        process.send({ acked: message.id, deliveryCount: delivery.redelivery?.deliveryCount ?? 0 });
-      });
-    },
-  }, meta));
-};
-await supervise(() => {
-  const child = fork(new URL(${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)}), [],
-    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
-  if (stop === "replacement") return child;
-  // Registration and worker readiness must finish; only the open reply would release the roster write.
-  const emit = child.emit;
-  child.emit = function (event, frame, ...args) {
-    if (event === "message" && frame.type === undefined && frame.success && frame.data?.opened === true) {
-      process.send({ opened: frame.data.endpoint.sessionId });
-      return true;
-    }
-    return emit.call(this, event, frame, ...args);
-  };
-  if (stop === "before write") {
-    const send = child.send;
-    child.send = function (frame, ...args) {
-      if (frame.command?.type !== "mesh_deliver") return send.call(this, frame, ...args);
-      process.send({ reached: frame.command.cotalId });
-      return true;
-    };
-  }
-  return child;
-});
-process.disconnect();`,
-				);
-				return script;
-			}
-			const original = await forkSupervisor(writeSupervisor(boundary), observe, { signal });
-			const create = request({ type: "create", cwd: root, name: "target" }).catch((error: unknown) => error);
+			const { opened, reached, acked, acks, observe } = observeSupervisorStop();
+			const script = writeStopSupervisor(join(root, `root-create-supervisor-${boundary}.mjs`), {
+				stop: boundary === "before write" ? "handoff" : "ack",
+				dropOpenReply: true,
+			});
+			const original = await forkSupervisor(script, observe, { signal });
+			const create = request({ type: "create", cwd: root, name: "target" });
 			let cotalId: string;
 			let sequence: number;
 			let sessionPath: string;
@@ -814,7 +701,12 @@ process.disconnect();`,
 			const roster = join(root, "daemon", "roster.json");
 			const persisted = boundary === "after write" ? 1 : 0;
 			try {
-				const sessionId = await opened.promise;
+				const sessionId = await Promise.race([
+					opened.promise,
+					create.then(() => {
+						throw new Error("Root create completed before the open reply was held");
+					}),
+				]);
 				const directory = JSON.parse(readFileSync(join(meshRoot, "directory", `${sessionId}.json`), "utf8"));
 				const { identity, lifecycleUid, sessionFile } = JSON.parse(
 					readFileSync(join(meshRoot, "enrollments", `${sessionId}.json`), "utf8"),
@@ -845,9 +737,12 @@ process.disconnect();`,
 				await original.closed;
 			}
 			expect(await original.exited).toEqual([null, "SIGKILL"]);
-			expect(await create).toMatchObject({ code: "command_result_uncertain" });
+			await expect(create).rejects.toMatchObject({ code: "command_result_uncertain" });
 			expect(existsSync(roster)).toBe(false);
-			await forkSupervisor(writeSupervisor("replacement"), observe, { signal });
+			const replacement = writeStopSupervisor(join(root, "root-create-supervisor-replacement.mjs"), {
+				flushAck: true,
+			});
+			await forkSupervisor(replacement, observe, { signal });
 			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 			expect(await inbox()).toMatchObject({ delivered: { stream_seq: sequence }, num_ack_pending: 1 });
 			expect(acks).toEqual([]);
@@ -2419,7 +2314,7 @@ if (mode === "stop") {
   const admit = DaemonInput.prototype.admitCotal;
   DaemonInput.prototype.admitCotal = function (...args) {
     const pending = admit.apply(this, args);
-    process.send({ testBoundary: true });
+    process.send({ testBoundary: args[0].details.cotalId });
     return pending;
   };
 } else if (mode === "torn") {
@@ -2520,6 +2415,87 @@ interface SupervisorFixtureFrame {
 	readonly sendReply?: Reply;
 	readonly owner?: "worker";
 	readonly parked?: { readonly kind: "usable" } | { readonly kind: "refused" | "error"; readonly reason: string };
+}
+
+function writeStopSupervisor(
+	script: string,
+	options: {
+		readonly stop?: "handoff" | "ack";
+		readonly worker?: string;
+		readonly dropOpenReply?: true;
+		readonly flushAck?: true;
+	},
+) {
+	writeFileSync(
+		script,
+		`import { fork } from "node:child_process";
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
+const { stop, worker, dropOpenReply, flushAck } = ${JSON.stringify(options)};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack: () => {
+      if (stop === "ack") {
+        process.send({ reached: message.id });
+        return;
+      }
+      delivery.ack();
+      if (!flushAck) process.send({ acked: message.id });
+      else void Reflect.get(this, "conn").nc.flush().then(() => {
+        process.send({ acked: message.id, deliveryCount: delivery.redelivery?.deliveryCount ?? 0 });
+      });
+    },
+  }, meta));
+};
+await supervise(() => {
+  const child = fork(worker ?? new URL(${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)}), [],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  if (dropOpenReply) {
+    // Registration and worker readiness must finish; only the open reply would release the roster write.
+    const emit = child.emit;
+    child.emit = function (event, frame, ...args) {
+      if (event === "message" && frame.type === undefined && frame.success && frame.data?.opened === true) {
+        process.send({ opened: frame.data.endpoint.sessionId });
+        return true;
+      }
+      return emit.call(this, event, frame, ...args);
+    };
+  }
+  if (stop === "handoff") {
+    const send = child.send;
+    child.send = function (frame, ...args) {
+      if (frame.command?.type !== "mesh_deliver") return send.call(this, frame, ...args);
+      process.send({ reached: frame.command.cotalId });
+      return true;
+    };
+  }
+  if (worker) child.on("message", frame => {
+    if (frame.testBoundary) process.send({ reached: frame.testBoundary });
+  });
+  return child;
+});
+process.disconnect();`,
+	);
+	return script;
+}
+
+function observeSupervisorStop() {
+	const opened = Promise.withResolvers<string>();
+	const reached = Promise.withResolvers<string>();
+	const acked = Promise.withResolvers<number>();
+	const acks: string[] = [];
+	const observe = (frame: SupervisorFixtureFrame & { opened?: string; reached?: string; deliveryCount?: number }) => {
+		if (frame.opened) opened.resolve(frame.opened);
+		if (frame.reached) reached.resolve(frame.reached);
+		if (frame.acked) {
+			acks.push(frame.acked);
+			if (frame.deliveryCount !== undefined) acked.resolve(frame.deliveryCount);
+		}
+	};
+	return { opened, reached, acked, acks, observe };
 }
 
 function forkWakeSupervisor(supervisor: URL, signal: AbortSignal) {

@@ -1,1 +1,1 @@
-- Added regression coverage for Cotal redelivery when the supervisor stops during a new root’s first create.
+- Added regression coverage for Cotal redelivery when the supervisor stops during a new root's first create.
