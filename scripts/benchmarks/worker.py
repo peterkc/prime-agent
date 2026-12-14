@@ -41,7 +41,7 @@ SOURCE = HOMES / "builder/source"
 RESULTS = ROOT / "results"
 VERSION = "0.0.0-benchmark"
 ORIGIN = "http://127.0.0.1:18741"
-BUN_VERSION = "1.4.0"
+BUN_VERSION = "1.4.5"
 # Node transport benches: harness script, recorded metric, and the run timeout.
 TRANSPORT_BENCHES: tuple[tuple[str, Metric, int], ...] = (
     ("switch-fetch-bench.mjs", "switch_fetch", 180),

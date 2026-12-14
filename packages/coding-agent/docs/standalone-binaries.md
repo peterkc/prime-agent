@@ -31,7 +31,7 @@ On Intel macOS, the current `cryptography` dependency has no compatible wheel an
 
 ## Build
 
-Development continues to use Node, npm, `package-lock.json`, TypeScript declarations/checks, and Vitest. Install locked dependencies with `npm ci`. Install Bun **1.4.0** separately as the binary compiler, or point `BUN_BINARY` at that version's executable.
+Development continues to use Node, npm, `package-lock.json`, TypeScript declarations/checks, and Vitest. Install locked dependencies with `npm ci`. Install Bun **1.4.5** separately as the binary compiler, or point `BUN_BINARY` at that version's executable.
 
 From `packages/coding-agent`:
 
