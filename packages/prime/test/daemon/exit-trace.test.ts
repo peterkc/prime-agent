@@ -122,6 +122,7 @@ afterEach(async () => {
 });
 
 it("reopens the persisted lead and retained child with the same reply (AC-31)", async () => {
+	await f.a.start();
 	const lead = await f.a.create("lead", "spawn retained");
 	await f.a.wait(lead);
 	const retained = cellResult(lead.sessionPath);
@@ -174,14 +175,12 @@ it("reopens the persisted lead and retained child with the same reply (AC-31)", 
 	).toEqual(["send reply"]);
 });
 
-it("wakes an idle peer in a second daemon and preserves its one delivery on restart (AC-31)", async () => {
-	await f.b.start();
+it("wakes an idle peer in a second daemon and delivers its message once (AC-31)", async () => {
+	await f.startPair();
 	const [lead, peer] = await Promise.all([f.a.create("lead"), f.b.create("peer", "initial peer turn")]);
 	expect(await f.b.wait(peer), "the peer has finished its initial turn and is idle").toEqual({ text: "faux answer" });
 	await f.a.turn(lead, "wake peer");
-	const wake = storedReceipt(lead.sessionPath, "lead", "peer");
-	await f.admitted(wake);
-	await f.b.wait(peer);
+	const wake = await waitForWake(lead, peer);
 	expect(deliveries(peer.sessionPath, wake), "the other daemon persisted the cross-context message once").toEqual([
 		wakeMessage,
 	]);
@@ -189,9 +188,31 @@ it("wakes an idle peer in a second daemon and preserves its one delivery on rest
 		f.calls.filter((text) => text.includes(wakeMessage)),
 		"the broker message itself started one turn in the idle peer",
 	).toHaveLength(1);
+});
+
+it("reopens the cross-daemon sessions with the same receipt and no duplicate delivery (AC-31)", async () => {
+	await f.startPair();
+	// The wake row covers the CLI client. Use the same socket commands here to leave time for both restarts.
+	const [lead, peer] = await Promise.all([
+		f.a.send({ type: "create", cwd: f.a.agent, name: "lead" }) as Promise<SessionRow>,
+		f.b.send({ type: "create", cwd: f.b.agent, name: "peer" }) as Promise<SessionRow>,
+	]);
+	await f.a.send({ type: "prompt", activeSessionId: lead.activeSessionId, message: "wake peer" });
+	await f.a.wait(lead);
+	const wake = await waitForWake(lead, peer);
+	expect(deliveries(peer.sessionPath, wake), "the peer received the message before restart").toEqual([wakeMessage]);
 
 	await Promise.all([f.a.restart(), f.b.restart()]);
-	await Promise.all([f.a.turn(lead, "read wake receipt"), f.b.wait(peer)]);
+	await f.a.send({ type: "prompt", activeSessionId: lead.activeSessionId, message: "read wake receipt" });
+	await Promise.all([f.a.wait(lead), f.b.wait(peer)]);
+	expect((await f.a.list()).sessions, "the first daemon reopens the same lead under its original name").toEqual([
+		expect.objectContaining({
+			name: lead.name,
+			activeSessionId: lead.activeSessionId,
+			sessionPath: lead.sessionPath,
+			state: "running",
+		}),
+	]);
 	expect((await f.b.list()).sessions, "the second daemon reopens the same peer under its original name").toEqual([
 		expect.objectContaining({
 			name: peer.name,
@@ -208,6 +229,7 @@ it("wakes an idle peer in a second daemon and preserves its one delivery on rest
 });
 
 it("refuses a second daemon owner without writing to the live owner's session (AC-31)", async () => {
+	await f.a.start();
 	// Use native transport for the contender so only the session's writer lease can refuse it.
 	writeFileSync(join(f.b.agent, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
 	await f.b.start();
@@ -231,6 +253,7 @@ it("refuses a second daemon owner without writing to the live owner's session (A
 });
 
 it("holds the broker offer without resuming the user-stopped recipient (AC-31)", async () => {
+	await f.a.start();
 	const lead = await f.a.create("lead");
 	await f.b.start();
 	const peer = await f.b.create("peer", "hold model");
@@ -263,6 +286,7 @@ it("holds the broker offer without resuming the user-stopped recipient (AC-31)",
 });
 
 it("keeps a killed root's held inputs, checks and enrollment without reopening it (AC-38)", async () => {
+	await f.a.start();
 	const root = await f.a.create("kill-target", "schedule check");
 	await f.a.wait(root);
 	const jobs = activeCheck(root);
@@ -314,6 +338,7 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 });
 
 it("deletes a child's held inputs, checks and enrollment without reopening it (AC-38)", async () => {
+	await f.a.start();
 	const lead = await f.a.create("lead", "spawn disposable");
 	await f.a.wait(lead);
 	const result = cellResult(lead.sessionPath);
@@ -366,6 +391,13 @@ it("deletes a child's held inputs, checks and enrollment without reopening it (A
 		"cotal:lead",
 	]);
 });
+
+async function waitForWake(lead: SessionRow, peer: SessionRow) {
+	const wake = storedReceipt(lead.sessionPath, "lead", "peer");
+	await f.admitted(wake);
+	await f.b.wait(peer);
+	return wake;
+}
 
 function activeCheck({ sessionPath, name }: SessionRow | ChildRow) {
 	const data = readFileSync(scheduledJobsPath(sessionPath));
@@ -444,11 +476,16 @@ async function fixture() {
 	);
 	const a = daemon(join(root, "a"), mesh, model.url, observe);
 	const b = daemon(join(root, "b"), mesh, model.url, observe);
-	await a.start();
 	const enrollment = (id: string) => join(mesh, "enrollments", `${id}.json`);
 	return {
 		a,
 		b,
+		async startPair() {
+			const results = await Promise.allSettled([a.start(), b.start()]);
+			for (const result of results) {
+				if (result.status === "rejected") throw result.reason;
+			}
+		},
 		enrollment,
 		calls: model.calls,
 		held: model.held,
