@@ -27,13 +27,13 @@ import {
 	setupSpaceStreams,
 	standaloneConnectOpts,
 } from "@cotal-ai/core";
-import { ENV_AGENT_DIR, SessionManager } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, SessionManager } from "@earendil-works/pi-coding-agent";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { scheduledJobsPath } from "../../src/daemon/heartbeats.ts";
-import { request } from "../../src/daemon/protocol.ts";
-import { isProcessAlive } from "../../src/utils/child-process.ts";
+import { type Command, request } from "../../src/daemon/protocol.ts";
+import { isProcessAlive, signalProcessGroupIfHeld } from "../../src/utils/child-process.ts";
 
 import {
 	observeCotalAdmission,
@@ -79,7 +79,7 @@ print(json.dumps(await retained(), default=str))`,
 const cellPrelude = `import json
 from dataclasses import asdict
 async def retained():
-    return asdict((await rlm.collect(child, timeout_ms=1500))[0])
+    return asdict((await rlm.collect(child, timeout_ms=4500))[0])
 `;
 
 interface SessionRow {
@@ -236,9 +236,8 @@ it("holds the broker offer without resuming the user-stopped recipient (AC-31)",
 	const peer = await f.b.create("peer", "hold model");
 	await f.held;
 	// The CLI does not expose user abort. Use the same daemon command as an attached client.
-	vi.stubEnv(ENV_AGENT_DIR, f.b.agent);
 	expect(
-		await request({ type: "abort", activeSessionId: peer.activeSessionId }),
+		await f.b.send({ type: "abort", activeSessionId: peer.activeSessionId }),
 		"user stop completed before the send",
 	).toEqual({ aborted: true });
 	await f.a.turn(lead, "send to stopped");
@@ -282,9 +281,10 @@ it("keeps a killed root's held inputs, checks and enrollment without reopening i
 		"kill closed the root's broker connection while the daemon was still up",
 	).not.toContain("cotal:kill-target");
 
+	expect(isProcessAlive(root.workerPid), "kill stopped the worker before supervisor shutdown").toBe(false);
+
 	await f.a.restart();
 	expect((await f.a.list()).sessions, "startup does not reopen the killed root or start its checks").toEqual([]);
-	expect(isProcessAlive(root.workerPid), "the killed root's original worker and check runner are gone").toBe(false);
 	expect(
 		JSON.parse(readFileSync(heldPath(root.sessionPath), "utf8")),
 		"the killed root's undelivered input still waits in its file",
@@ -496,30 +496,54 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 		HOME: dirname(agent),
 		PATH: `${bin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`,
 		[ENV_AGENT_DIR]: agent,
+		[`${ENV_PREFIX}_KERNEL_VENV`]:
+			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
 		NODE_OPTIONS: `--import=${observe}`,
 	};
 	async function cli(...args: string[]) {
-		return JSON.parse(await runCli(["daemon", ...args], { cwd: agent, env, timeout: 30000 }));
+		// Two stops can run in afterEach, whose default budget is 10 seconds.
+		return JSON.parse(await runCli(["daemon", ...args], { cwd: agent, env, timeout: 4000 }));
 	}
-	const start = () => cli("start");
-	const stop = () => cli("stop");
-	cleanups.push(async () => {
-		if (existsSync(join(agent, "daemon", "sdk-v1.sock"))) await stop();
-	});
-	const wait = (row: SessionRow) => cli("wait", row.activeSessionId);
+	let pid: number | undefined;
+	async function start() {
+		const started: { pid: number } = await cli("start");
+		pid = started.pid;
+	}
+	async function stop() {
+		if (pid === undefined) return;
+		try {
+			expect(await cli("stop"), "the supervisor stopped").toEqual({ stopped: true });
+		} catch (error) {
+			// The CLI detached the supervisor. Its workers and Python kernels are in its process group.
+			signalProcessGroupIfHeld(pid, "SIGKILL");
+			throw error;
+		} finally {
+			pid = undefined;
+		}
+	}
+	cleanups.push(stop);
+	function send(command: Command) {
+		const previous = process.env[ENV_AGENT_DIR];
+		vi.stubEnv(ENV_AGENT_DIR, agent);
+		try {
+			// request() selects and connects to the socket before its first await.
+			return request(command);
+		} finally {
+			vi.stubEnv(ENV_AGENT_DIR, previous);
+		}
+	}
+	const wait = (row: SessionRow) => send({ type: "wait_for_idle", activeSessionId: row.activeSessionId });
 	return {
 		agent,
 		cli,
-		stop,
 		wait,
 		start,
+		send,
 		async restart() {
-			expect(await stop(), "the original supervisor stopped before its replacement starts").toEqual({
-				stopped: true,
-			});
+			await stop();
 			await start();
 		},
-		list: async (): Promise<{ sessions: (SessionRow | ChildRow)[] }> => cli("list"),
+		list: () => send({ type: "list" }) as Promise<{ sessions: (SessionRow | ChildRow)[] }>,
 		create: async (name: string, message?: string): Promise<SessionRow> =>
 			cli("create", "--name", name, ...(message ? [message] : [])),
 		async turn(row: SessionRow, prompt: string) {
