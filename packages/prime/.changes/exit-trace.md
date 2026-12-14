@@ -1,0 +1,1 @@
+- Added an end-to-end daemon trace for retained children, cross-daemon messages, restart, and session cleanup.
