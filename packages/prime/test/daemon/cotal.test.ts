@@ -729,6 +729,143 @@ process.disconnect();`,
 		},
 	);
 
+	it.for(["before write", "after write"] as const)(
+		"redelivers after first root create is interrupted %s (C13 / AC-36)",
+		async (boundary, { signal }) => {
+			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			await configureLocalModel();
+			const source = createMesh("root-create-sender");
+			const owner = {};
+			await source.register(session("sender"), owner, receiveNothing);
+			const opened = Promise.withResolvers<string>();
+			const reached = Promise.withResolvers<string>();
+			const acked = Promise.withResolvers<number>();
+			const acks: string[] = [];
+			const observe = (
+				frame: SupervisorFixtureFrame & { opened?: string; reached?: string; deliveryCount?: number },
+			) => {
+				if (frame.opened) opened.resolve(frame.opened);
+				if (frame.reached) reached.resolve(frame.reached);
+				if (frame.acked) {
+					acks.push(frame.acked);
+					if (frame.deliveryCount !== undefined) acked.resolve(frame.deliveryCount);
+				}
+			};
+			function writeSupervisor(stop: typeof boundary | "replacement") {
+				const script = join(root, `root-create-supervisor-${stop}.mjs`);
+				writeFileSync(
+					script,
+					`import { fork } from "node:child_process";
+import { CotalEndpoint } from ${JSON.stringify(import.meta.resolve("@cotal-ai/core"))};
+import { supervise } from ${JSON.stringify(new URL("../../dist/daemon/supervisor.js", import.meta.url).href)};
+const stop = ${JSON.stringify(stop)};
+const on = CotalEndpoint.prototype.on;
+CotalEndpoint.prototype.on = function (event, receive) {
+  if (event !== "message") return on.call(this, event, receive);
+  return on.call(this, event, (message, delivery, meta) => receive(message, {
+    ...delivery,
+    ack: () => {
+      if (stop === "after write") {
+        process.send({ reached: message.id });
+        return;
+      }
+      delivery.ack();
+      if (stop !== "replacement") process.send({ acked: message.id });
+      else void Reflect.get(this, "conn").nc.flush().then(() => {
+        process.send({ acked: message.id, deliveryCount: delivery.redelivery?.deliveryCount ?? 0 });
+      });
+    },
+  }, meta));
+};
+await supervise(() => {
+  const child = fork(new URL(${JSON.stringify(new URL("../../dist/daemon/worker.js", import.meta.url).href)}), [],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+  if (stop === "replacement") return child;
+  // Registration and worker readiness must finish; only the open reply would release the roster write.
+  const emit = child.emit;
+  child.emit = function (event, frame, ...args) {
+    if (event === "message" && frame.type === undefined && frame.success && frame.data?.opened === true) {
+      process.send({ opened: frame.data.endpoint.sessionId });
+      return true;
+    }
+    return emit.call(this, event, frame, ...args);
+  };
+  if (stop === "before write") {
+    const send = child.send;
+    child.send = function (frame, ...args) {
+      if (frame.command?.type !== "mesh_deliver") return send.call(this, frame, ...args);
+      process.send({ reached: frame.command.cotalId });
+      return true;
+    };
+  }
+  return child;
+});
+process.disconnect();`,
+				);
+				return script;
+			}
+			const original = await forkSupervisor(writeSupervisor(boundary), observe, { signal });
+			const create = request({ type: "create", cwd: root, name: "target" }).catch((error: unknown) => error);
+			let cotalId: string;
+			let sequence: number;
+			let sessionPath: string;
+			let inbox: () => ReturnType<typeof brokerInbox>;
+			const roster = join(root, "daemon", "roster.json");
+			const persisted = boundary === "after write" ? 1 : 0;
+			try {
+				const sessionId = await opened.promise;
+				const directory = JSON.parse(readFileSync(join(meshRoot, "directory", `${sessionId}.json`), "utf8"));
+				const { identity, lifecycleUid, sessionFile } = JSON.parse(
+					readFileSync(join(meshRoot, "enrollments", `${sessionId}.json`), "utf8"),
+				);
+				sessionPath = sessionFile;
+				expect(directory).toMatchObject({
+					sessionId,
+					name: "target",
+					principal: `local.${identity.id}`,
+					idOnly: false,
+				});
+				await setBrokerAckWait(server, auth, sessionId);
+				inbox = () => brokerInbox(server, auth, identity.id, lifecycleUid);
+				const receipt = await source.send("sender", owner, "target", "replay after interrupted root create", {});
+				if (receipt.cotalId === undefined || receipt.sequence === undefined)
+					throw new Error("Missing broker receipt");
+				({ cotalId, sequence } = receipt);
+				expect(receipt).toMatchObject({ deliveryStatus: "stored", target: { sessionId } });
+				expect(await reached.promise).toBe(cotalId);
+				signal.throwIfAborted();
+				console.info("C13 reached", boundary, { cotalId, sequence, sessionId });
+				expect(existsSync(roster)).toBe(false);
+				expect(entriesFor(sessionPath, cotalId)).toHaveLength(persisted);
+				expect(acks).toEqual([]);
+				expect(await inbox()).toMatchObject({ delivered: { stream_seq: sequence }, num_ack_pending: 1 });
+			} finally {
+				original.crash();
+				await original.closed;
+			}
+			expect(await original.exited).toEqual([null, "SIGKILL"]);
+			expect(await create).toMatchObject({ code: "command_result_uncertain" });
+			expect(existsSync(roster)).toBe(false);
+			await forkSupervisor(writeSupervisor("replacement"), observe, { signal });
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+			expect(await inbox()).toMatchObject({ delivered: { stream_seq: sequence }, num_ack_pending: 1 });
+			expect(acks).toEqual([]);
+			expect(JSON.parse(readFileSync(`${sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
+			await request({ type: "create", cwd: root, sessionPath });
+			const deliveryCount = await acked.promise;
+			expect(deliveryCount).toBeGreaterThan(1);
+			expect(entriesFor(sessionPath, cotalId)).toHaveLength(1);
+			expect(acks).toEqual([cotalId]);
+			expect(await inbox()).toMatchObject({
+				ack_floor: { stream_seq: sequence },
+				num_pending: 0,
+				num_ack_pending: 0,
+			});
+			console.info("C13 recovered after explicit open", boundary, { cotalId, sequence, deliveryCount });
+		},
+	);
+
 	it("keeps new workers native until the supervisor itself restarts", async () => {
 		const config = readFileSync(join(meshRoot, "mesh.json"), "utf8");
 		rmSync(join(meshRoot, "mesh.json"));
