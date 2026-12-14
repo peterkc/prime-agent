@@ -205,12 +205,12 @@ describe("authenticated standalone broker", () => {
 	let server: string;
 	let port: number;
 	let auth: SpaceAuth;
-	let stopBroker: Awaited<ReturnType<typeof startBroker>>;
+	let stopBroker: Awaited<ReturnType<typeof startBroker>>["stop"];
 	beforeEach(async () => {
 		port = await reserveLoopback();
 		server = `nats://127.0.0.1:${port}`;
 		auth = await createSpaceAuth("prime");
-		stopBroker = await startBroker(root, auth, port, cleanups);
+		({ stop: stopBroker } = await startBroker(root, auth, port, cleanups));
 		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();

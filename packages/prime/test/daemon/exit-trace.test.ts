@@ -50,6 +50,7 @@ import {
 const bin = fileURLToPath(new URL("../../../../node_modules/.bin", import.meta.url));
 const inputEntry = new URL("../../dist/daemon/input.js", import.meta.url).href;
 const childReply = "retained child reply";
+const childProbe = "wake the reopened child";
 const wakeMessage = "wake the idle peer";
 const heldMessage = "hold for the stopped peer";
 
@@ -63,6 +64,10 @@ const cells = new Map([
 print(json.dumps(asdict(child), default=str))`,
 	],
 	["read retained", "print(json.dumps(await retained(), default=str))"],
+	[
+		"probe retained",
+		`print(json.dumps(await agent_message.send(${JSON.stringify(childProbe)}, receiver_role='child', receiver_name='retained')))`,
+	],
 	["send reply", `print(json.dumps(await agent_message.send(${JSON.stringify(childReply)}, receiver_role='parent')))`],
 	[
 		"wake peer",
@@ -155,10 +160,8 @@ it("reopens the persisted lead and retained child with the same reply (AC-31)", 
 
 	await f.a.restart();
 	await f.a.turn(lead, "read retained");
-	expect(
-		(await f.a.list()).sessions,
-		"startup reopens the same lead and retained child with their original names",
-	).toEqual([
+	const reopenedSessions = (await f.a.list()).sessions;
+	expect(reopenedSessions, "startup reopens the same lead and retained child with their original names").toEqual([
 		expect.objectContaining({
 			name: lead.name,
 			activeSessionId: lead.activeSessionId,
@@ -179,6 +182,11 @@ it("reopens the persisted lead and retained child with the same reply (AC-31)", 
 		"the retained child's transcript kept the same reply receipt",
 	).toEqual(reply);
 	expect(deliveries(lead.sessionPath, reply), "restart did not duplicate the child reply").toEqual([childReply]);
+	const reopened = reopenedSessions[0] as SessionRow;
+	await f.a.turn(reopened, "probe retained");
+	const probe = storedReceipt(lead.sessionPath, "lead", "retained");
+	await f.a.whileRunning(f.childWoken, reopened.workerPid);
+	expect(deliveries(child.sessionPath, probe), "the reopened child handled the new message").toEqual([childProbe]);
 	expect(
 		f.calls.filter((text) => text === "send reply"),
 		"restart did not rerun the retained child's task",
@@ -212,7 +220,9 @@ it("reopens the cross-daemon sessions with the same receipt and no duplicate del
 	const wake = await waitForWake(lead, peer);
 	expect(deliveries(peer.sessionPath, wake), "the peer received the message before restart").toEqual([wakeMessage]);
 
-	await Promise.all([f.a.restart(), f.b.restart()]);
+	for (const result of await Promise.allSettled([f.a.restart(), f.b.restart()])) {
+		if (result.status === "rejected") throw result.reason;
+	}
 	await f.a.send({ type: "prompt", activeSessionId: lead.activeSessionId, message: "read wake receipt" });
 	await Promise.all([f.a.wait(lead), f.b.wait(peer)]);
 	expect((await f.a.list()).sessions, "the first daemon reopens the same lead under its original name").toEqual([
@@ -477,11 +487,13 @@ async function fixture() {
 	const port = await reserveLoopback();
 	const server = `nats://127.0.0.1:${port}`;
 	const auth = await createSpaceAuth("exittrace");
-	await startBroker(root, auth, port, cleanups);
-	await bootstrapBroker(server, auth);
+	const broker = await startBroker(root, auth, port, cleanups);
+	await Promise.race([broker.failed, bootstrapBroker(server, auth)]);
 	writeMeshConfig(mesh, auth, server);
 
 	const model = await startModel();
+	const fixtureFailed = Promise.race([broker.failed, model.failed]);
+	void fixtureFailed.catch(() => {});
 	const observe = join(root, "observe.mjs");
 	// The same worker admission seam as cotal.test.ts, with a loopback notification so
 	// the real CLI can start the supervisor and its workers without a test-only command.
@@ -496,9 +508,9 @@ const isSupervisor = process.argv[1]?.endsWith("/daemon/supervisor.js");
 if (startsDaemon || isSupervisor) {
   const fork = childProcess.fork;
   childProcess.fork = (entry, args, options) => {
-    // Keep the CLI as the supervisor's exit observer after it prints the start reply.
-    // The supervisor inherits that event pipe at fd 4 so it can report worker exits.
-    const child = fork(entry, args, startsDaemon ? { ...options, stdio: [...options.stdio, 3] } : options);
+    // Keep the launcher as the sole writer on its supervisor event pipe.
+    // Worker events use a separate pipe inherited by the supervisor at fd 4.
+    const child = fork(entry, args, startsDaemon ? { ...options, stdio: [...options.stdio, 4] } : options);
     const report = (status) => writeSync(startsDaemon ? 3 : 4, JSON.stringify({
       role: startsDaemon ? "Supervisor" : "Worker", pid: child.pid, ...status,
     }) + "\\n");
@@ -520,8 +532,8 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
     });`)}
 }`,
 	);
-	const a = daemon(join(root, "a"), mesh, model.url, observe);
-	const b = daemon(join(root, "b"), mesh, model.url, observe);
+	const a = daemon(join(root, "a"), mesh, model.url, observe, fixtureFailed);
+	const b = daemon(join(root, "b"), mesh, model.url, observe, fixtureFailed);
 	const enrollment = (id: string) => join(mesh, "enrollments", `${id}.json`);
 	return {
 		a,
@@ -535,7 +547,8 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
 		enrollment,
 		calls: model.calls,
 		held: model.held,
-		admitted: (receipt: Receipt) => model.admitted(receipt.cotalId),
+		childWoken: model.childWoken,
+		admitted: (receipt: Receipt) => Promise.race([fixtureFailed, model.admitted(receipt.cotalId)]),
 		async connections() {
 			const account = auth.account.pub;
 			const creds = await mintAccountCensusCreds(auth, newIdentity());
@@ -565,7 +578,7 @@ if (process.argv[1]?.endsWith("/daemon/worker.js")) {
 	};
 }
 
-function daemon(agent: string, mesh: string, url: string, observe: string) {
+function daemon(agent: string, mesh: string, url: string, observe: string, fixtureFailed: Promise<never>) {
 	mkdirSync(agent);
 	symlinkSync(mesh, join(agent, "mesh"), "dir");
 	writeLocalModel(agent, `${url}/v1`, [{ id: "echo" }], { cacheWarming: "off" });
@@ -583,6 +596,7 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 		if (!supervisor) throw new Error("Supervisor has not started");
 		return Promise.race([
 			supervisor.failed,
+			fixtureFailed,
 			...(workerPid === undefined ? [] : [supervisor.workerFailed(workerPid)]),
 			work,
 		]);
@@ -592,31 +606,36 @@ function daemon(agent: string, mesh: string, url: string, observe: string) {
 	}
 	async function start() {
 		supervisor = startSupervisor(agent, env);
-		await supervisor.ready;
+		await whileRunning(supervisor.ready);
 	}
 	async function stop() {
 		if (!supervisor) return;
+		let cliStop: Promise<string> | undefined;
 		try {
 			await supervisor.ready;
-			const cliStop = runCli(["daemon", "stop"], { cwd: agent, env });
+			if (supervisor.hasExited()) await supervisor.failed;
+			const stopping = runCli(["daemon", "stop"], { cwd: agent, env });
+			cliStop = stopping;
 			// A clean exit is expected during stop, even if it precedes the CLI's reply.
 			const reply = await Promise.race([
 				supervisor.exited.then((exit) => {
 					if (exit.code !== 0) throw processFailure(exit);
-					return cliStop;
+					return stopping;
 				}),
-				cliStop,
+				stopping,
 			]);
 			expect(JSON.parse(reply), "the supervisor stopped").toEqual({ stopped: true });
 			const exit = await supervisor.exited;
 			if (exit.code !== 0) throw processFailure(exit);
-			// The exit event is already relayed; descendants can still hold the event pipe open.
 			await supervisor.launcherExit;
 		} catch (error) {
-			// The CLI detached the supervisor. Its workers and Python kernels are in its process group.
+			// End the launcher and drain its supervisor pipe before reading the last reported PID.
+			supervisor.killLauncher();
+			await Promise.allSettled([supervisor.exited, supervisor.launcherExit]);
 			const pid = supervisor.pid();
 			if (pid !== undefined) signalProcessGroupIfHeld(pid, "SIGKILL");
-			await Promise.allSettled([supervisor.exited, supervisor.launcherExit]);
+			// A stop that raced the crash may already have a CLI waiting on the daemon socket.
+			await cliStop?.catch(() => {});
 			throw error;
 		} finally {
 			supervisor.closeEvents();
@@ -693,12 +712,14 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 	const launcher = spawn(process.execPath, [cliEntry, "daemon", "start"], {
 		cwd,
 		env,
-		stdio: ["ignore", "pipe", "pipe", "pipe"],
+		stdio: ["ignore", "pipe", "pipe", "pipe", "pipe"],
 	});
 	// spawn() does not type the extra pipe; the stdio layout above fixes its direction.
 	const reply = createInterface({ input: launcher.stdout! });
-	const eventPipe = launcher.stdio[3] as Readable;
-	const events = createInterface({ input: eventPipe });
+	const supervisorPipe = launcher.stdio[3] as Readable;
+	const workerPipe = launcher.stdio[4] as Readable;
+	const supervisorEvents = createInterface({ input: supervisorPipe });
+	const workerEvents = createInterface({ input: workerPipe });
 	const ready = Promise.withResolvers<void>();
 	const exited = Promise.withResolvers<ProcessExit>();
 	const failed = Promise.withResolvers<never>();
@@ -713,6 +734,7 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 		return event;
 	}
 	let pid: number | undefined;
+	let supervisorEnded = false;
 	let stderr = "";
 	launcher.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
 		stderr += chunk;
@@ -720,11 +742,17 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 	const launcherExit = once(launcher, "exit").then(([code, signal]) => {
 		if (code !== 0) throw new Error(`daemon start failed (${signal ?? `code ${code}`}): ${stderr}`);
 	});
-	void launcherExit.catch(() => {});
-	// Only diagnose a missing relay after the pipe has drained.
-	void once(launcher, "close")
-		.then(() => launcherExit)
-		.then(() => exited.reject(new Error("daemon start closed without a supervisor exit event")), exited.reject);
+	void launcherExit.then(() => failed.reject(new Error("Daemon launcher exited")), failed.reject);
+	// Only the launcher owns this pipe. Drain any buffered supervisor events before declaring a missing relay.
+	supervisorEvents.once("error", exited.reject);
+	supervisorEvents.once("close", () => {
+		supervisorEnded = true;
+		void launcherExit.then(
+			() => exited.reject(new Error("Daemon launcher closed its pipe without a supervisor exit event")),
+			exited.reject,
+		);
+	});
+	reply.once("error", ready.reject);
 	reply.once("line", (line) => {
 		try {
 			const started: { pid: number } = JSON.parse(line);
@@ -734,14 +762,19 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 			ready.reject(error);
 		}
 	});
-	events.on("line", (line) => {
-		// Both writers are the fixture preload above.
+	supervisorEvents.on("line", (line) => {
 		const event: ProcessEvent = JSON.parse(line);
 		if (event.kind === "launched") pid = event.pid;
-		else if (event.role === "Supervisor") {
+		else {
+			supervisorEnded = true;
 			if (event.kind === "exit") exited.resolve(event);
-			else failed.reject(processFailure(event));
-		} else if (event.pid !== undefined) worker(event.pid).reject(processFailure(event));
+			else exited.reject(processFailure(event));
+		}
+	});
+	workerEvents.once("error", failed.reject);
+	workerEvents.on("line", (line) => {
+		const event: ProcessEvent = JSON.parse(line);
+		if (event.kind !== "launched" && event.pid !== undefined) worker(event.pid).reject(processFailure(event));
 	});
 	void exited.promise.then((event) => failed.reject(processFailure(event)), failed.reject);
 	void failed.promise.catch(() => {});
@@ -750,7 +783,12 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 		exited: exited.promise,
 		failed: failed.promise,
 		launcherExit,
-		closeEvents: () => eventPipe.destroy(),
+		hasExited: () => supervisorEnded,
+		killLauncher: () => launcher.kill("SIGKILL"),
+		closeEvents: () => {
+			supervisorPipe.destroy();
+			workerPipe.destroy();
+		},
 		pid: () => pid,
 		workerFailed: (workerPid: number) => worker(workerPid).promise,
 	};
@@ -759,6 +797,9 @@ function startSupervisor(cwd: string, env: NodeJS.ProcessEnv) {
 async function startModel() {
 	const calls: string[] = [];
 	const held = Promise.withResolvers<void>();
+	const childWoken = Promise.withResolvers<void>();
+	const failed = Promise.withResolvers<never>();
+	void failed.promise.catch(() => {});
 	const admissions = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
 	function admission(id: string) {
 		let event = admissions.get(id);
@@ -774,43 +815,54 @@ async function startModel() {
 			res.end();
 			return;
 		}
-		let raw = "";
-		for await (const chunk of req) raw += chunk;
-		const last = JSON.parse(raw).messages.at(-1);
-		const text = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
-		if (last.role === "user" && typeof text === "string") calls.push(text);
-		if (text === "hold model") {
-			held.resolve();
-			return;
+		try {
+			let raw = "";
+			for await (const chunk of req) raw += chunk;
+			const last = JSON.parse(raw).messages.at(-1);
+			const text = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
+			if (last.role === "user" && typeof text === "string") {
+				calls.push(text);
+				if (text.includes(childProbe)) childWoken.resolve();
+			}
+			if (text === "hold model") {
+				held.resolve();
+				return;
+			}
+			const code = last.role === "user" ? cells.get(text) : undefined;
+			const delta = code
+				? {
+						tool_calls: [
+							{
+								index: 0,
+								id: "call_kernel",
+								type: "function",
+								function: { name: "ipython", arguments: JSON.stringify({ code: cellPrelude + code }) },
+							},
+						],
+					}
+				: { content: "faux answer" };
+			res.setHeader("content-type", "text/event-stream");
+			res.end(
+				`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk", model: "echo", choices: [{ index: 0, delta, finish_reason: code ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+			);
+		} catch (error) {
+			failed.reject(new Error("Faux model request failed", { cause: error }));
+			res.destroy();
 		}
-		const code = last.role === "user" ? cells.get(text) : undefined;
-		const delta = code
-			? {
-					tool_calls: [
-						{
-							index: 0,
-							id: "call_kernel",
-							type: "function",
-							function: { name: "ipython", arguments: JSON.stringify({ code: cellPrelude + code }) },
-						},
-					],
-				}
-			: { content: "faux answer" };
-		res.setHeader("content-type", "text/event-stream");
-		res.end(
-			`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk", model: "echo", choices: [{ index: 0, delta, finish_reason: code ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
-		);
 	});
+	model.on("error", failed.reject);
 	model.listen(0, "127.0.0.1");
 	cleanups.push(async () => {
 		model.closeAllConnections();
 		await new Promise<void>((resolve) => model.close(() => resolve()));
 	});
-	await once(model, "listening");
+	await Promise.race([failed.promise, once(model, "listening")]);
 	return {
 		calls,
 		url: `http://127.0.0.1:${(model.address() as AddressInfo).port}`,
 		held: held.promise,
+		childWoken: childWoken.promise,
+		failed: failed.promise,
 		admitted: (id: string) => admission(id).promise,
 	};
 }

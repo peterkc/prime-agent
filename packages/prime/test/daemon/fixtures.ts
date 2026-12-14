@@ -126,7 +126,14 @@ export async function startBroker(
 	);
 	const broker = spawn(binary, ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
 	const exited = once(broker, "close");
+	let stopping = false;
+	const failed = Promise.withResolvers<never>();
+	void once(broker, "exit").then(([code, signal]) => {
+		if (!stopping) failed.reject(new Error(`Disposable broker exited: ${signal ?? `code ${code}`}`));
+	}, failed.reject);
+	void failed.promise.catch(() => {});
 	async function stop(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
+		stopping = true;
 		if (broker.exitCode === null && broker.signalCode === null) broker.kill(signal);
 		return exited;
 	}
@@ -134,14 +141,10 @@ export async function startBroker(
 		await stop();
 	});
 	const ready = performance.now();
-	await Promise.race([
-		waitForBroker(broker),
-		exited.then(() => {
-			throw new Error("Broker exited before readiness");
-		}),
-	]);
+	void exited.catch(() => {});
+	await Promise.race([waitForBroker(broker), failed.promise]);
 	console.info("disposable broker ready", { port, ms: Math.round(performance.now() - ready) });
-	return stop;
+	return { stop, failed: failed.promise };
 }
 
 export async function bootstrapBroker(server: string, auth: SpaceAuth) {
