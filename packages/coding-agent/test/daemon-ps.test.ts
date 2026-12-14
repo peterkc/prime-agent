@@ -1,18 +1,21 @@
 import * as cp from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { type AddressInfo, createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
 import { describe, expect, it, vi } from "vitest";
@@ -29,6 +32,7 @@ import {
 	runPs,
 	runReap,
 	runShutdownAll,
+	runShutdownSocket,
 	verifyHelloSupervisorPid,
 } from "../src/cli/daemon-ps.js";
 import { formatDaemonListTable } from "../src/cli/daemon-ps-format.js";
@@ -36,23 +40,36 @@ import { APP_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR, VERSION } from "../src/config
 import * as sessionLease from "../src/core/session-lease.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
-import { DAEMON_PROTOCOL_INFO, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
+import {
+	DAEMON_PROTOCOL_INFO,
+	DAEMON_SCHEMA_ID,
+	isDaemonCommandEnvelope,
+} from "../src/modes/daemon/daemon-protocol.js";
 
-import { defaultDaemonSocketDir, ensureSharedDefaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
+import {
+	canConnectToDaemon,
+	defaultDaemonSocketDir,
+	ensureSharedDefaultDaemonSocketDir,
+} from "../src/modes/daemon/daemon-socket.js";
+import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import { attachJsonlLineReader } from "../src/modes/rpc/jsonl.js";
 import * as childProcess from "../src/utils/child-process.js";
+import { normalizeSocketPath } from "../src/utils/daemon-socket-path.js";
 
 vi.mock("node:child_process", { spy: true });
 vi.mock("../src/core/session-lease.js", { spy: true });
 vi.mock("../src/utils/child-process.js", { spy: true });
 
 async function withPrivateSocketDir(run: (dir: string, root: string) => Promise<void>): Promise<void> {
-	const root = mkdtempSync("/tmp/pa175-effects-");
+	const root = mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pa-effects-"));
 	vi.stubEnv("TMPDIR", join(root, "é".repeat(60)));
 	vi.stubEnv(ENV_AGENT_DIR, root);
+	vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR", join(root, "owners"));
 	const dir = defaultDaemonSocketDir();
 	const exitCode = process.exitCode;
 	try {
-		mkdirSync(dir, { mode: 0o700 });
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		vi.spyOn(cp, "spawnSync").mockReturnValue(scanFixture());
 		await run(dir, root);
 	} finally {
 		vi.mocked(sessionLease.getProcessStartId).mockReset();
@@ -71,6 +88,483 @@ async function withPrivateSocketDir(run: (dir: string, root: string) => Promise<
 function scanFixture(stdout = ""): ReturnType<typeof cp.spawnSync> {
 	return { pid: 123, status: 0, signal: null, output: [], stderr: "", stdout };
 }
+
+function fixtureSocketPath(root: string, name: string): string {
+	return process.platform === "win32"
+		? `\\\\.\\pipe\\${basename(root).toLowerCase()}-${name}`
+		: join(root, `${name}.sock`);
+}
+
+function shutdownSocketFixture(
+	socketPath: string,
+	hello: { socketPath: string; supervisorSocketPath?: string } | null = {
+		socketPath,
+		supervisorSocketPath: socketPath,
+	},
+) {
+	const events = new EventEmitter();
+	const postAckConnection = once(events, "post-ack-connection");
+	let acknowledged = false;
+	const requests: unknown[] = [];
+	const connections = new Set<Socket>();
+	const server = createServer((socket) => {
+		if (acknowledged) events.emit("post-ack-connection");
+		connections.add(socket);
+		socket.once("close", () => connections.delete(socket));
+		// A connect-only probe can disconnect while the fixture's hello is still unread.
+		socket.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code !== "ECONNRESET") throw error;
+		});
+		if (hello) {
+			socket.write(
+				`${JSON.stringify({
+					type: "daemon_hello",
+					...hello,
+					protocol: DAEMON_PROTOCOL_INFO,
+					appVersion: VERSION,
+					clientId: "fixture",
+				})}\n`,
+			);
+		}
+		attachJsonlLineReader(socket, (line) => {
+			const wire: unknown = JSON.parse(line);
+			if (!isDaemonCommandEnvelope(wire) || wire.command.type === "ack_result") return;
+			requests.push(wire.command);
+			if (wire.command.type !== "shutdown") return;
+			acknowledged = true;
+			socket.end(`${JSON.stringify({ type: "response", command: "shutdown", id: wire.id, success: true })}\n`);
+		});
+	});
+	return {
+		requests,
+		postAckConnection,
+		server,
+		async close() {
+			for (const connection of connections) connection.destroy();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		},
+	};
+}
+
+it("#247 shutdown socket fixture survives a peer resetting with hello unread", async () => {
+	const target = shutdownSocketFixture("fixture.sock");
+	const peer = new Socket();
+	try {
+		// resetAndDestroy requires TCP; use the same fixture handler as the Unix socket tests.
+		await once(target.server.listen(0, "127.0.0.1"), "listening");
+		const { port } = target.server.address() as AddressInfo;
+		const accepted = new Promise<Socket>((resolve) => target.server.once("connection", resolve));
+		await once(peer.connect(port, "127.0.0.1"), "connect");
+		const socket = await accepted;
+		const closed = new Promise<boolean>((resolve) => socket.once("close", resolve));
+		peer.resetAndDestroy();
+		await expect(closed).resolves.toBe(true);
+	} finally {
+		peer.destroy();
+		await target.close();
+	}
+});
+
+// test-policy: allow conditional-or-disabled-test -- Directory aliases of Unix sockets do not apply to Windows pipes.
+it.skipIf(process.platform === "win32").each([false, true])(
+	"stops the alias, blocks target relaunch and leaves the peer listening (long canonical path: %s)",
+	async (longCanonicalPath) => {
+		await withPrivateSocketDir(async (_dir, root) => {
+			const output = vi.spyOn(console, "log").mockImplementation(() => {});
+			const real = join(root, longCanonicalPath ? "d".repeat(100) : "real");
+			const alias = join(root, "alias");
+			mkdirSync(real);
+			symlinkSync(real, alias);
+			const targetPath = fixtureSocketPath(real, "target");
+			const aliasPath = fixtureSocketPath(alias, "target");
+			const peerPath = fixtureSocketPath(root, "peer");
+			const target = longCanonicalPath
+				? shutdownSocketFixture(aliasPath, { socketPath: targetPath })
+				: shutdownSocketFixture(targetPath);
+			const peer = shutdownSocketFixture(peerPath);
+			let shutdown: Promise<unknown> | undefined;
+			try {
+				await once(target.server.listen(longCanonicalPath ? aliasPath : targetPath), "listening");
+				await once(peer.server.listen(peerPath), "listening");
+				shutdown = runShutdownSocket(aliasPath, true);
+
+				const first = await Promise.race([
+					target.postAckConnection.then(() => "probe"),
+					shutdown.then(() => "shutdown returned while the socket was still listening"),
+				]);
+				expect.soft(first).toBe("probe");
+				expect.soft(console.log).not.toHaveBeenCalled();
+				const claim = (socketPath: string, generation: string) =>
+					acquireDaemonSupervisorOwnership({
+						socketPath,
+						descriptorDir: join(root, generation),
+						agentDir: root,
+						generation,
+						appVersion: "fixture",
+					}).then((owner) => owner.release());
+				await expect(claim(targetPath, "relaunch")).rejects.toMatchObject({ code: "daemon_shutdown_in_progress" });
+				await expect(claim(peerPath, "peer")).resolves.toBeUndefined();
+				await target.close();
+				await shutdown;
+
+				await expect(claim(targetPath, "relaunch")).resolves.toBeUndefined();
+				expect(process.exitCode).toBeUndefined();
+				expect(await canConnectToDaemon(new DaemonClient(aliasPath), 250)).toBe(false);
+				expect(await canConnectToDaemon(new DaemonClient(peerPath), 250)).toBe(true);
+				expect(target.requests).toEqual([expect.objectContaining({ type: "shutdown", force: false })]);
+				expect(peer.requests).toEqual([]);
+				expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+					stopped: [{ socketPath: aliasPath, action: "stopped background service" }],
+					failed: [],
+				});
+				await runShutdownSocket(aliasPath, true);
+				expect(process.exitCode).toBe(1);
+				expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+					stopped: [],
+					failed: [{ socketPath: aliasPath, reason: `no socket at ${aliasPath}` }],
+				});
+			} finally {
+				await Promise.all([target.close(), peer.close()]);
+				await shutdown;
+			}
+		});
+	},
+);
+
+it.each(["supervisorSocketPath", "socketPath"] as const)("rejects a hello with a different %s", (field) =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const targetPath = fixtureSocketPath(root, "target");
+		const peerPath = fixtureSocketPath(root, "peer");
+		const target = shutdownSocketFixture(targetPath, { socketPath: targetPath, [field]: peerPath });
+		const peer = shutdownSocketFixture(peerPath);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			await once(target.server.listen(targetPath), "listening");
+			await once(peer.server.listen(peerPath), "listening");
+			await runShutdownSocket(targetPath, true);
+			expect(existsSync(join(root, "owners", "shutdown-admission.json"))).toBe(false);
+			expect(target.requests).toEqual([]);
+			expect(peer.requests).toEqual([]);
+			expect(process.exitCode).toBe(1);
+			expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [{ socketPath: targetPath, reason: expect.stringContaining(peerPath) }],
+			});
+		} finally {
+			await Promise.all([target.close(), peer.close()]);
+		}
+	}),
+);
+
+// test-policy: allow conditional-or-disabled-test -- Windows named pipes do not use Unix directory aliases or permissions.
+it.skipIf(process.platform === "win32").each(["default path", "directory alias", "during hello"] as const)(
+	"refuses an unsafe shared socket directory: %s",
+	(scenario) =>
+		withPrivateSocketDir(async (dir, root) => {
+			const targetPath = join(dir, "target.sock");
+			const alias = join(root, "alias");
+			if (scenario === "directory alias") symlinkSync(dir, alias);
+			const socketPath = scenario === "directory alias" ? join(alias, "target.sock") : targetPath;
+			const target = shutdownSocketFixture(targetPath);
+			const output = vi.spyOn(console, "log").mockImplementation(() => {});
+			try {
+				await once(target.server.listen(targetPath), "listening");
+				if (scenario === "during hello") {
+					target.server.once("connection", () => chmodSync(dir, 0o755));
+				} else {
+					chmodSync(dir, 0o755);
+				}
+
+				await runShutdownSocket(socketPath, true);
+
+				expect(target.requests).toEqual([]);
+				expect(existsSync(join(root, "owners"))).toBe(scenario === "during hello");
+				expect(process.exitCode).toBe(1);
+				expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+					stopped: [],
+					failed: [{ socketPath, reason: expect.stringContaining("0700 permissions") }],
+				});
+			} finally {
+				await target.close();
+			}
+		}),
+);
+
+it("rejects a targeted worker socket before connecting", () =>
+	withPrivateSocketDir(async (dir, root) => {
+		const key = createHash("sha256").update(root).digest("hex");
+		const targetPath =
+			process.platform === "win32"
+				? `\\\\.\\pipe\\prime-agent-worker-${key.slice(0, 12)}-${key.slice(12, 24)}`
+				: join(dir, "worker-fixture.sock");
+		const alias = join(root, "alias");
+		if (process.platform !== "win32") symlinkSync(dir, alias);
+		const socketPath = process.platform === "win32" ? targetPath : join(alias, basename(targetPath));
+		const target = shutdownSocketFixture(targetPath);
+		const connect = vi.spyOn(DaemonClient.prototype, "connect");
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			await once(target.server.listen(targetPath), "listening");
+
+			await runShutdownSocket(socketPath, true);
+
+			expect(connect).not.toHaveBeenCalled();
+			expect(process.exitCode).toBe(1);
+			expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [{ socketPath, reason: "not a daemon socket" }],
+			});
+		} finally {
+			await target.close();
+		}
+	}));
+
+it("refuses targeted shutdown when admission is lost after hello", () =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const socketPath = fixtureSocketPath(root, "target");
+		const target = shutdownSocketFixture(socketPath);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		try {
+			const admissionPath = join(root, "owners", "shutdown-admission.json");
+			const waitForHello = DaemonClient.prototype.waitForHello;
+			vi.spyOn(DaemonClient.prototype, "waitForHello").mockImplementationOnce(async function (
+				this: DaemonClient,
+				timeoutMs,
+			) {
+				const hello = await waitForHello.call(this, timeoutMs);
+				writeFileSync(admissionPath, "{}");
+				return hello;
+			});
+			await once(target.server.listen(socketPath), "listening");
+
+			await runShutdownSocket(socketPath, true);
+
+			expect(target.requests).toEqual([]);
+			expect(process.exitCode).toBe(1);
+			expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [{ socketPath, reason: expect.stringMatching(/^Invalid daemon shutdown admission/) }],
+			});
+		} finally {
+			await target.close();
+		}
+	}));
+
+it.each([false, true])("reports a missing shutdown socket without connecting (json=%s)", (json) =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const socketPath = normalizeSocketPath(join(root, "missing.sock"));
+		const connect = vi.spyOn(DaemonClient.prototype, "connect");
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await runShutdownSocket(socketPath, json);
+
+		expect(connect).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+		const message = String(output.mock.lastCall?.[0]);
+		const reason = `no socket at ${socketPath}`;
+		if (json) {
+			expect(JSON.parse(message)).toEqual({ stopped: [], failed: [{ socketPath, reason }] });
+		} else {
+			expect(message).toContain(reason);
+			expect(message).not.toMatch(/doctor --fix|remove.*by hand/);
+		}
+	}),
+);
+
+// test-policy: allow conditional-or-disabled-test -- A stale Unix socket is a filesystem entry, unlike a Windows pipe.
+it.skipIf(process.platform === "win32").each(["default", "custom"] as const)(
+	"reports a stale socket in the %s directory without unlinking it, scanning or killing",
+	(location) =>
+		withPrivateSocketDir(async (dir, root) => {
+			const socketDir = location === "default" ? dir : root;
+			const livePath = join(socketDir, "live.sock");
+			const socketPath = join(socketDir, "stale.sock");
+			const listener = createServer();
+			try {
+				await once(listener.listen(livePath), "listening");
+				renameSync(livePath, socketPath);
+			} finally {
+				await new Promise<void>((resolve) => listener.close(() => resolve()));
+			}
+			const signals = vi.spyOn(process, "kill").mockReturnValue(true);
+			const output = vi.spyOn(console, "log").mockImplementation(() => {});
+			const scan = vi.mocked(cp.spawnSync).mockClear();
+
+			await runShutdownSocket(socketPath, true);
+
+			const hint = location === "default" ? /unreachable.*prime-agent doctor --fix/ : /unreachable.*remove.*by hand/;
+			expect.soft(existsSync(socketPath)).toBe(true);
+			expect.soft(process.exitCode).toBe(1);
+			expect.soft(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [{ socketPath, reason: expect.stringMatching(hint) }],
+			});
+			const message = String(output.mock.lastCall?.[0]);
+			expect.soft(message).not.toContain("shutdown --force");
+			if (location === "custom") expect.soft(message).not.toContain("doctor --fix");
+			expect(scan.mock.calls.filter(([tool]) => tool === "ss" || tool === "lsof")).toEqual([]);
+			expect(signals.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+		}),
+);
+
+it.each(["no hello", "still listening"] as const)("gives retry guidance for targeted shutdown: %s", (scenario) =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const socketPath = fixtureSocketPath(root, "target");
+		const noHello = scenario === "no hello";
+		const target = shutdownSocketFixture(socketPath, noHello ? null : undefined);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		if (noHello) {
+			const waitForHello = DaemonClient.prototype.waitForHello;
+			vi.spyOn(DaemonClient.prototype, "waitForHello").mockImplementationOnce(function (
+				this: DaemonClient,
+				timeoutMs,
+			) {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+				try {
+					const hello = waitForHello.call(this, timeoutMs);
+					vi.runOnlyPendingTimers();
+					return hello;
+				} finally {
+					vi.useRealTimers();
+				}
+			});
+		} else {
+			void target.postAckConnection.then(() => {
+				// The first probe reached the listener after shutdown was acknowledged. Expire the wait.
+				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+			});
+		}
+		try {
+			await once(target.server.listen(socketPath), "listening");
+			await runShutdownSocket(socketPath, true);
+			expect(target.requests).toEqual(noHello ? [] : [expect.objectContaining({ type: "shutdown", force: false })]);
+			expect(process.exitCode).toBe(1);
+			expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [
+					{
+						socketPath,
+						reason: expect.stringMatching(
+							noHello
+								? /not ready.*shutdown --socket.*prime-agent doctor/
+								: /still listening.*shutdown --socket.*prime-agent doctor/,
+						),
+					},
+				],
+			});
+			expect(output.mock.lastCall?.[0]).not.toMatch(/doctor --fix|shutdown --force/);
+		} finally {
+			await target.close();
+		}
+	}),
+);
+
+it.each(["successful stop", "hello mismatch"] as const)("reports an admission release failure after %s", (outcome) =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const socketPath = fixtureSocketPath(root, "target");
+		const peerPath = fixtureSocketPath(root, "peer");
+		const stopped = outcome === "successful stop";
+		const target = shutdownSocketFixture(socketPath, stopped ? undefined : { socketPath: peerPath });
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		const damageAdmission = () => writeFileSync(join(root, "owners", "shutdown-admission.json"), "{}");
+		let shutdown: Promise<void> | undefined;
+		try {
+			if (!stopped) target.server.once("connection", damageAdmission);
+			await once(target.server.listen(socketPath), "listening");
+			shutdown = runShutdownSocket(socketPath, true);
+			if (stopped) {
+				const reachedProbe = await Promise.race([
+					target.postAckConnection.then(() => true),
+					shutdown.then(() => false),
+				]);
+				expect(reachedProbe).toBe(true);
+				damageAdmission();
+				await target.close();
+			}
+			await shutdown;
+
+			const reason = stopped
+				? /daemon stopped.*could not release/
+				: /identifies a different socket.*could not release/;
+			expect(process.exitCode).toBe(1);
+			expect(output).toHaveBeenCalledTimes(1);
+			expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+				stopped: [],
+				failed: [{ socketPath, reason: expect.stringMatching(reason) }],
+			});
+			expect(String(output.mock.lastCall?.[0]).match(/Invalid daemon shutdown admission/g)).toHaveLength(1);
+		} finally {
+			await target.close();
+			await shutdown;
+		}
+	}),
+);
+
+it.each([false, true])("reports no background services in plain shutdown (json=%s)", (json) =>
+	withPrivateSocketDir(async () => {
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await runShutdownAll(json, false);
+
+		expect(process.exitCode).toBeUndefined();
+		expect(output.mock.calls).toEqual([
+			[json ? JSON.stringify({ stopped: [], failed: [] }, null, 2) : "No background services found."],
+		]);
+	}),
+);
+
+// test-policy: allow conditional-or-disabled-test -- This case injects a failure during the Unix listener scan.
+it.skipIf(process.platform === "win32")("prints full-shutdown JSON before a failure releasing the admission", () =>
+	withPrivateSocketDir(async (_dir, root) => {
+		const admissionPath = join(root, "owners", "shutdown-admission.json");
+		const scan = vi.mocked(cp.spawnSync);
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		// Corrupt the held record during rediscovery, so the actual release fails reading it.
+		scan.mockImplementation((command) => {
+			if (command === "ss" && existsSync(admissionPath)) writeFileSync(admissionPath, "{}");
+			return scanFixture();
+		});
+
+		await expect(runShutdownAll(true, false)).rejects.toThrow("Invalid daemon shutdown admission");
+
+		expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({ stopped: [], failed: [] });
+		expect(process.exitCode).toBeUndefined();
+	}),
+);
+
+// test-policy: allow conditional-or-disabled-test -- This case uses a Unix socket and a symlink to it.
+it.skipIf(process.platform === "win32").each(["regular file", "symlink"] as const)(
+	"rejects a targeted %s without unlinking it",
+	(kind) =>
+		withPrivateSocketDir(async (_dir, root) => {
+			const socketPath = fixtureSocketPath(root, "not-a-socket");
+			const targetPath = fixtureSocketPath(root, "target");
+			const listener = createServer((socket) => socket.destroy());
+			try {
+				if (kind === "symlink") {
+					await once(listener.listen(targetPath), "listening");
+					symlinkSync(targetPath, socketPath);
+				} else {
+					writeFileSync(socketPath, "untouched");
+				}
+				const output = vi.spyOn(console, "log").mockImplementation(() => {});
+
+				const connect = vi.spyOn(DaemonClient.prototype, "connect");
+				await runShutdownSocket(socketPath, true);
+
+				expect(connect).not.toHaveBeenCalled();
+				expect(process.exitCode).toBe(1);
+				expect(existsSync(socketPath)).toBe(true);
+				if (kind === "regular file") expect(readFileSync(socketPath, "utf8")).toBe("untouched");
+				expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({
+					stopped: [],
+					failed: [{ socketPath, reason: "not a daemon socket" }],
+				});
+			} finally {
+				await new Promise<void>((resolve) => listener.close(() => resolve()));
+			}
+		}),
+);
 
 // test-policy: allow conditional-or-disabled-test -- Unix socket files and modes are not used by Windows named pipes.
 it.skipIf(process.platform === "win32").each(["unlink", "shutdown RPC"] as const)(

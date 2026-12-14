@@ -84,7 +84,7 @@ prime-agent --resume [path|id]       # Browse sessions or resume one directly
 prime-agent status                   # Inspect background service state
 prime-agent doctor [--fix]           # Inspect or repair background services
 prime-agent update [--force]         # Update Prime Agent
-prime-agent shutdown [--force]       # Stop every agent, worker, and background service
+prime-agent shutdown [--force | --socket <path>] [--json]  # Stop all background services or one reachable daemon
 ```
 
 ## Built for Long-Running Work

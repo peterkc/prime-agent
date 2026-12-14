@@ -871,7 +871,7 @@ export class AgentDaemon {
 			this.supervisorAbsentSince = undefined;
 			return;
 		}
-		if (await isDaemonShutdownAdmissionActive()) {
+		if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 			this.supervisorAbsentSince = undefined;
 			this.scheduleSupervisorAvailabilityCheck(supervisorSocketPath, 5000);
 			return;
@@ -1060,7 +1060,7 @@ export class AgentDaemon {
 			if (await this.canConnectToSupervisor(supervisorSocketPath)) {
 				return;
 			}
-			if (await isDaemonShutdownAdmissionActive()) {
+			if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 				return;
 			}
 			const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", supervisorSocketPath]);

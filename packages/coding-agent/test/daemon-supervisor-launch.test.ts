@@ -1,12 +1,13 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { ChildProcess, spawn } from "node:child_process";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
+import { acquireDaemonShutdownAdmission } from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import * as childProcesses from "../src/utils/child-process.js";
 import * as dirLocks from "../src/utils/dir-lock.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -29,7 +30,10 @@ interface BoundClaim {
 }
 interface Launcher {
 	canConnectToSupervisor(socketPath: string): Promise<boolean>;
+	checkSupervisorAvailability(socketPath: string): Promise<void>;
+	scheduleSupervisorAvailabilityCheck(socketPath: string, delayMs: number): void;
 	supervisorLaunchInProgress: boolean;
+	supervisorAbsentSince?: number;
 	launchReplacementSupervisor(socketPath: string): Promise<void>;
 	assertSupervisorClaimCurrent(claim: Claim, fingerprint?: string): Promise<string>;
 	supervisorClaims: Map<Client, BoundClaim>;
@@ -56,6 +60,7 @@ function setup() {
 	launcher = Object.assign(Object.create(AgentDaemon.prototype), {
 		options: { defaultSessionConfig: { cwd: directory } },
 		supervisorClaims: new Map<Client, BoundClaim>(),
+		clients: new Set<Client>(),
 		shuttingDown: false,
 		supervisorLaunchInProgress: false,
 		canConnectToSupervisor: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
@@ -134,12 +139,47 @@ afterEach(async () => {
 });
 
 describe("supervisor replacement launch ownership", () => {
+	// test-policy: allow conditional-or-disabled-test -- Directory aliases of Unix sockets do not apply to Windows pipes.
+	it
+		.skipIf(process.platform === "win32")
+		.each(["checkSupervisorAvailability", "launchReplacementSupervisor"] as const)(
+		"keeps %s quiet for a targeted supervisor and launches for a peer",
+		async (attempt) => {
+			const { daemon, socketPath, spawnHidden } = setup();
+			const root = dirname(socketPath);
+			const alias = join(root, "alias");
+			symlinkSync(root, alias);
+			const peerPath = join(root, "peer.sock");
+			Object.assign(daemon, { scheduleSupervisorAvailabilityCheck: vi.fn() });
+			vi.mocked(daemon.canConnectToSupervisor).mockReset().mockResolvedValue(false);
+			spawnHidden.mockImplementation(() => Object.assign(new ChildProcess(), { exitCode: 0 }));
+			const admission = await acquireDaemonShutdownAdmission(join(alias, "supervisor.sock"));
+			try {
+				await daemon[attempt](peerPath);
+				expect(spawnHidden).toHaveBeenCalledExactlyOnceWith(
+					expect.any(String),
+					expect.arrayContaining(["--daemon-socket", peerPath]),
+					expect.any(Object),
+				);
+				spawnHidden.mockClear();
+				// The peer check may have set the absence marker before it launched a replacement.
+				daemon.supervisorAbsentSince = undefined;
+				await daemon[attempt](socketPath);
+				expect(spawnHidden).not.toHaveBeenCalled();
+				expect(daemon.supervisorAbsentSince).toBeUndefined();
+			} finally {
+				await admission.release();
+			}
+		},
+	);
+
 	// test-policy: allow conditional-or-disabled-test -- Unix socket directory permissions do not apply to Windows.
 	it.skipIf(process.platform === "win32").each([0o700, 0o755])(
 		"#175 probes the supervisor only in a private shared directory (mode %i)",
 		async (mode) => {
 			const { daemon, dir, socketPath } = setupSharedDirectory();
-			mkdirSync(dir, { mode });
+			mkdirSync(dir);
+			chmodSync(dir, mode);
 			const realProbe = Reflect.get(
 				AgentDaemon.prototype,
 				"canConnectToSupervisor",
@@ -155,7 +195,8 @@ describe("supervisor replacement launch ownership", () => {
 		"#175 refuses replacement startup before locking an unsafe shared directory",
 		async () => {
 			const { daemon, dir, socketPath, spawnHidden } = setupSharedDirectory();
-			mkdirSync(dir, { mode: 0o755 });
+			mkdirSync(dir);
+			chmodSync(dir, 0o755);
 			const acquire = vi
 				.spyOn(dirLocks, "tryAcquireDirLock")
 				.mockRejectedValue(new Error("unexpected lock attempt"));

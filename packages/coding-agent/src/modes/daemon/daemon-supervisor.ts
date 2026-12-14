@@ -1995,7 +1995,7 @@ export class DaemonSupervisor {
 
 	private async assertRecoveryAllowed(): Promise<void> {
 		await this.assertServingCurrentOwnership();
-		if (await isDaemonShutdownAdmissionActive()) {
+		if (await isDaemonShutdownAdmissionActive(this.socketPath)) {
 			throw new SupervisorRecoveryCancelledError("Daemon shutdown admission cancelled worker recovery");
 		}
 	}

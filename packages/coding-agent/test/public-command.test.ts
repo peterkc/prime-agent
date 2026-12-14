@@ -1,4 +1,6 @@
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as DaemonPs from "../src/cli/daemon-ps.js";
 import { SELF_UPDATE_INTERACTIVE_CHILD_ENV } from "../src/config.js";
 
 const mocks = vi.hoisted(() => ({
@@ -7,6 +9,7 @@ const mocks = vi.hoisted(() => ({
 	psCalls: [] as boolean[],
 	reapCalls: [] as Array<[boolean, boolean]>,
 	shutdownCalls: [] as Array<[boolean, boolean]>,
+	shutdownSocketCalls: [] as Array<[string, boolean]>,
 	restartCalls: [] as string[][],
 	readinessCalls: [] as string[][],
 	moveCalls: [] as string[][],
@@ -51,16 +54,13 @@ vi.mock("../src/cli/incident.js", async (importOriginal) => ({
 	},
 }));
 
-vi.mock("../src/cli/daemon-ps.js", () => ({
-	runPs: async (json: boolean) => {
-		mocks.psCalls.push(json);
-	},
-	runReap: async (json: boolean, force: boolean) => {
-		mocks.reapCalls.push([json, force]);
-	},
-	runShutdownAll: async (json: boolean, force: boolean) => {
-		mocks.shutdownCalls.push([json, force]);
-	},
+vi.mock("../src/cli/daemon-ps.js", async (importOriginal) => ({
+	...(await importOriginal<typeof DaemonPs>()),
+	runPs: async (json: boolean) => void mocks.psCalls.push(json),
+	runReap: async (json: boolean, force: boolean) => void mocks.reapCalls.push([json, force]),
+	runShutdownAll: async (json: boolean, force: boolean) => void mocks.shutdownCalls.push([json, force]),
+	runShutdownSocket: async (socketPath: string, json: boolean) =>
+		void mocks.shutdownSocketCalls.push([socketPath, json]),
 }));
 
 vi.mock("../src/cli/daemon-restart.js", () => ({
@@ -84,6 +84,7 @@ describe("public command routing", () => {
 		mocks.psCalls.length = 0;
 		mocks.reapCalls.length = 0;
 		mocks.shutdownCalls.length = 0;
+		mocks.shutdownSocketCalls.length = 0;
 		mocks.restartCalls.length = 0;
 		mocks.readinessCalls.length = 0;
 		mocks.moveCalls.length = 0;
@@ -492,14 +493,79 @@ describe("public command routing", () => {
 		expect(console.log).toHaveBeenLastCalledWith(expect.stringMatching(/--json.*--force.*non-interactive restarts/));
 	});
 
+	it.each([
+		["shutdown", "--socket", "target.sock", "--json"],
+		["--daemon-socket", "target.sock", "shutdown", "--json"],
+	])("forwards the targeted shutdown socket for %j", async (...argv) => {
+		await handlePublicCommand(argv);
+
+		expect(process.exitCode).toBeUndefined();
+		expect(mocks.shutdownCalls).toEqual([]);
+		expect(mocks.shutdownSocketCalls).toEqual([["target.sock", true]]);
+		expect(mocks.daemonCommands).toEqual([]);
+	});
+
+	it.each<[string[], string]>([
+		[["--socket"], "--socket requires a path"],
+		[["--socket", ""], "--socket requires a path"],
+		[["--socket", "--force"], "--socket requires a path"],
+		[["--socket", "target.sock", "--socket", "peer.sock"], "Duplicate shutdown option: --socket"],
+		[["--socket", "target.sock", "--daemon-socket", "peer.sock"], "Duplicate shutdown option: --daemon-socket"],
+		[["--socket", "target.sock", "--bogus"], "Unknown option for shutdown: --bogus"],
+	])("rejects shutdown arguments %j before contacting a daemon", async (argv, message) => {
+		await handlePublicCommand(["shutdown", ...argv]);
+
+		expect(process.exitCode).toBe(1);
+		expect(console.error).toHaveBeenCalledWith(expect.stringContaining(message));
+		expect(mocks.daemonCommands).toEqual([]);
+		expect(mocks.shutdownCalls).toEqual([]);
+		expect(mocks.shutdownSocketCalls).toEqual([]);
+	});
+
+	it.each([false, true])("rejects targeted --force without running either shutdown (json=%s)", async (json) => {
+		const socketPath = process.platform === "win32" ? resolve("target.sock").toLowerCase() : resolve("target.sock");
+		await handlePublicCommand(["shutdown", "--socket", socketPath, "--force", ...(json ? ["--json"] : [])]);
+
+		expect(process.exitCode).toBe(1);
+		expect(mocks.shutdownCalls).toEqual([]);
+		expect(mocks.shutdownSocketCalls).toEqual([]);
+		const calls = vi.mocked(console.log).mock.calls;
+		expect(calls).toHaveLength(1);
+		const message = String(calls[0]?.[0]);
+		const reason = expect.stringMatching(/--socket cannot be combined with --force/);
+		if (json) {
+			expect(JSON.parse(message)).toEqual({ stopped: [], failed: [{ socketPath, reason }] });
+		} else {
+			expect(message).toEqual(reason);
+		}
+		expect(message).not.toMatch(/doctor --fix|shutdown --force/);
+	});
+
+	it("shows targeted shutdown usage without stopping daemons", async () => {
+		await handlePublicCommand(["shutdown", "--help"]);
+
+		expect(console.log).toHaveBeenCalledWith(
+			expect.stringContaining("shutdown [--force | --socket <path>] [--json]"),
+		);
+		expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/--force.*kill unresponsive daemons/));
+		expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/--socket.*never.*kill.*delete/));
+		expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/--socket.*cannot.*--force/));
+		expect(mocks.daemonCommands).toEqual([]);
+		expect(mocks.shutdownCalls).toEqual([]);
+	});
+
 	it("uses force only when explicitly requested for full shutdown", async () => {
+		await handlePublicCommand(["shutdown"]);
 		await handlePublicCommand(["shutdown", "--json"]);
 		await handlePublicCommand(["shutdown", "--force"]);
 
 		expect(mocks.shutdownCalls).toEqual([
+			[false, false],
 			[true, false],
 			[false, true],
 		]);
+		expect(mocks.shutdownSocketCalls).toEqual([]);
+		expect(mocks.daemonCommands).toEqual([]);
 	});
 
 	it("routes doctor fixes through the safe cleanup path", async () => {

@@ -6,6 +6,7 @@ import lockfile from "proper-lockfile";
 import { getProcessStartId } from "../../core/session-lease.js";
 import { writeFileAtomicSync } from "../../utils/atomic-file.js";
 import { isProcessAlive, isZombieProcess, processIdExists } from "../../utils/child-process.js";
+import { canonicalDaemonSocketPath } from "../../utils/daemon-socket-path.js";
 import {
 	assertExistingSharedDefaultDaemonSocketDir,
 	defaultDaemonSocketDir,
@@ -48,6 +49,7 @@ interface DaemonSupervisorOwnerRecord extends ProcessIdentity {
 
 interface DaemonShutdownAdmissionRecord extends ProcessIdentity {
 	version: 1;
+	readonly socketPath?: string;
 	token: string;
 	createdAt: string;
 	updatedAt: string;
@@ -480,7 +482,8 @@ export async function acquireDaemonSupervisorOwnership(
 		writeOwnerScope(candidateDirectory, record);
 		writeOwnerRecord(candidateDirectory, record);
 		await withDaemonSupervisorRegistryGuard(registryDir, () => {
-			if (readActiveShutdownAdmission(registryDir)) {
+			const admission = readActiveShutdownAdmission(registryDir);
+			if (admission && shutdownAdmissionCovers(admission, record.socketPath)) {
 				throw new DaemonShutdownAdmissionError();
 			}
 			for (const directory of listOwnerDirectories(registryDir)) {
@@ -633,7 +636,7 @@ export async function assertDaemonSupervisorOwnerCurrent(
 	return fingerprint;
 }
 
-export async function acquireDaemonShutdownAdmission(): Promise<DaemonShutdownAdmission> {
+export async function acquireDaemonShutdownAdmission(socketPath?: string): Promise<DaemonShutdownAdmission> {
 	const registryDir = defaultDaemonSupervisorRegistryDir();
 	const processStartId = getProcessStartId(process.pid);
 	while (true) {
@@ -648,6 +651,7 @@ export async function acquireDaemonShutdownAdmission(): Promise<DaemonShutdownAd
 				token: randomUUID(),
 				pid: process.pid,
 				...(processStartId ? { processStartId } : {}),
+				...(socketPath === undefined ? {} : { socketPath: canonicalDaemonSocketPath(socketPath) }),
 				createdAt: new Date(now).toISOString(),
 				updatedAt: new Date(now).toISOString(),
 				expiresAt: new Date(now + SHUTDOWN_ADMISSION_LEASE_MS).toISOString(),
@@ -665,11 +669,16 @@ export async function acquireDaemonShutdownAdmission(): Promise<DaemonShutdownAd
  * Read-only probe: reclaiming here would let a bystander delete the record of a live holder whose
  * lease merely elapsed, so only acquireDaemonShutdownAdmission removes an abandoned admission.
  */
-export async function isDaemonShutdownAdmissionActive(): Promise<boolean> {
+export async function isDaemonShutdownAdmissionActive(socketPath?: string): Promise<boolean> {
 	const registryDir = defaultDaemonSupervisorRegistryDir();
-	return withDaemonSupervisorRegistryGuard(registryDir, () =>
-		shutdownAdmissionIsActive(readShutdownAdmission(shutdownAdmissionPath(registryDir))),
-	);
+	return withDaemonSupervisorRegistryGuard(registryDir, () => {
+		const admission = readShutdownAdmission(shutdownAdmissionPath(registryDir));
+		return (
+			admission !== undefined &&
+			shutdownAdmissionCovers(admission, socketPath) &&
+			shutdownAdmissionIsActive(admission)
+		);
+	});
 }
 
 export async function persistDaemonStartupFenceFromOwner(
@@ -985,6 +994,15 @@ function readStartupFence(path: string): DaemonStartupFenceRecord | undefined {
 	}
 }
 
+function shutdownAdmissionCovers(admission: DaemonShutdownAdmissionRecord, socketPath: string | undefined): boolean {
+	// Version-one records without a socket are global. Older readers safely treat the optional field as global too.
+	return (
+		socketPath === undefined ||
+		admission.socketPath === undefined ||
+		canonicalDaemonSocketPath(admission.socketPath) === canonicalDaemonSocketPath(socketPath)
+	);
+}
+
 function shutdownAdmissionIsActive(admission: DaemonShutdownAdmissionRecord | undefined): boolean {
 	return admission !== undefined && Date.parse(admission.expiresAt) > Date.now() && isProcessIdentityAlive(admission);
 }
@@ -1015,6 +1033,8 @@ function readShutdownAdmission(path: string): DaemonShutdownAdmissionRecord | un
 			!Number.isInteger(admission.pid) ||
 			(admission.pid ?? 0) <= 0 ||
 			(admission.processStartId !== undefined && typeof admission.processStartId !== "string") ||
+			(admission.socketPath !== undefined &&
+				(typeof admission.socketPath !== "string" || admission.socketPath.length === 0)) ||
 			typeof admission.createdAt !== "string" ||
 			typeof admission.updatedAt !== "string" ||
 			typeof admission.expiresAt !== "string" ||
