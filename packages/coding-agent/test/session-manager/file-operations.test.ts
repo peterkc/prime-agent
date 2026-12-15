@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
@@ -25,13 +26,29 @@ import {
 	bindSessionWriterLease,
 	SESSION_LEASES_ENABLED_ENV,
 } from "../../src/core/session-lease.js";
-import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
+import { canonicalStoragePath, sessionArchivePath } from "../../src/core/session-storage-paths.js";
+import * as atomicFile from "../../src/utils/atomic-file.js";
 import { assistantMsg, userMsg } from "../utilities.js";
+
+const streaming = vi.hoisted(() => ({ threshold: undefined as number | undefined }));
+vi.mock("../../src/core/session-rotation-state.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../src/core/session-rotation-state.js")>();
+	return {
+		...actual,
+		get SESSION_ROTATION_THRESHOLD_BYTES() {
+			return streaming.threshold ?? actual.SESSION_ROTATION_THRESHOLD_BYTES;
+		},
+		get SESSION_STREAMING_LOAD_THRESHOLD_BYTES() {
+			return streaming.threshold ?? actual.SESSION_STREAMING_LOAD_THRESHOLD_BYTES;
+		},
+	};
+});
 
 const fullReadCounter = vi.hoisted(() => ({
 	suffix: undefined as string | undefined,
 	count: 0,
 	archiveReads: 0,
+	archiveFullReads: 0,
 	archiveStats: 0,
 }));
 vi.mock("node:fs", async (importOriginal) => {
@@ -42,8 +59,15 @@ vi.mock("node:fs", async (importOriginal) => {
 			if (String(path).includes("/archive/")) fullReadCounter.archiveStats++;
 			return actual.statSync(path, options);
 		}) as typeof actual.statSync,
-		readFileSync: ((path: Parameters<typeof actual.readFileSync>[0], options?: never) => {
+		openSync: ((path: Parameters<typeof actual.openSync>[0], flags: string | number, mode?: number) => {
 			if (String(path).includes("/archive/")) fullReadCounter.archiveReads++;
+			return actual.openSync(path, flags, mode);
+		}) as typeof actual.openSync,
+		readFileSync: ((path: Parameters<typeof actual.readFileSync>[0], options?: never) => {
+			if (String(path).includes("/archive/")) {
+				fullReadCounter.archiveReads++;
+				fullReadCounter.archiveFullReads++;
+			}
 			// Suffix match: repair resolves the realpath (/private/var vs /var on macOS).
 			if (fullReadCounter.suffix !== undefined && String(path).endsWith(fullReadCounter.suffix)) {
 				fullReadCounter.count++;
@@ -966,6 +990,157 @@ function lookupFixture(directory: string, count: number) {
 	}
 	return { path: manager.getSessionFile()!, id: manager.getSessionId(), first: ids[0], last: ids.at(-1)!, keep };
 }
+describe("streamed session rotation", () => {
+	function fixture() {
+		const directory = mkdtempSync(join(tmpdir(), "streamed-rotation-"));
+		onTestFinished(() => {
+			streaming.threshold = undefined;
+			rmSync(directory, { recursive: true, force: true });
+		});
+		streaming.threshold = 4096;
+		const manager = SessionManager.create(directory, join(directory, "sessions"));
+		manager.appendMessage(userMsg("start"));
+		manager.appendMessage(assistantMsg("answer"));
+		const padding = manager.appendMessage(userMsg("x".repeat(70 * 1024)));
+		const kept = manager.appendMessage(userMsg("keep"));
+		manager.appendMessage(assistantMsg("last answer"));
+		const compaction = manager.appendCompaction("summary", kept, 100);
+		const path = manager.getSessionFile()!;
+		const archive = sessionArchivePath(path, manager.getSessionId(), 0);
+		const agentDir = join(directory, "agent");
+		const lease = acquireSessionLease(path, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+		onTestFinished(() => lease?.release());
+		function rotate(opened: SessionManager) {
+			bindSessionWriterLease(opened, lease);
+			return opened.rotateAfterCompaction(compaction, agentDir);
+		}
+		return { manager, path, padding, archive, rotate };
+	}
+
+	it("rotates without a whole-file read and records the exact archive digest", () => {
+		const f = fixture();
+		const original = readFileSync(f.path);
+		expect(original.length).toBeGreaterThan(SESSION_ROTATION_THRESHOLD_BYTES);
+		fullReadCounter.suffix = f.path;
+		fullReadCounter.count = 0;
+		onTestFinished(() => {
+			fullReadCounter.suffix = undefined;
+		});
+		expect(f.rotate(f.manager)).toEqual({ status: "rotated", segment: 1 });
+		expect(fullReadCounter.count).toBe(0);
+		expect(f.manager.getHeader()?.rotation?.archives).toEqual([
+			{ segment: 0, bytes: original.length, sha256: createHash("sha256").update(original).digest("hex") },
+		]);
+		expect(readFileSync(f.archive).equals(original)).toBe(true);
+		expect(statSync(f.path).size).toBeLessThan(original.length);
+	});
+
+	it.each([
+		["invalid UTF-8", "Stored session segment is not valid UTF-8"],
+		["different in-memory entry", "Active session entries changed; reopen before rotation"],
+	])("refuses an oversized segment with %s without publishing an archive", (kind, reason) => {
+		const f = fixture();
+		const bytes = readFileSync(f.path);
+		let opened = f.manager;
+		if (kind === "invalid UTF-8") {
+			bytes[bytes.indexOf("xxxxxxxx")] = 0xff;
+			writeFileSync(f.path, bytes);
+			opened = SessionManager.open(f.path);
+		} else {
+			const entry = opened.getEntry(f.padding);
+			if (entry?.type !== "message") throw new Error("missing fixture message");
+			entry.message = userMsg("different");
+		}
+		expect(f.rotate(opened)).toEqual({ status: "failed", step: "snapshot", reason });
+		expect(existsSync(f.archive)).toBe(false);
+		expect(readFileSync(f.path).equals(bytes)).toBe(true);
+	});
+
+	function withChangedMessage(original: Buffer): Buffer {
+		const changed = Buffer.from(original);
+		const offset = changed.indexOf("xxxxxxxx");
+		if (offset < 0) throw new Error("missing fixture message text");
+		changed[offset] = "y".charCodeAt(0);
+		return changed;
+	}
+
+	it.each([
+		["archive", "Archive bytes differ before publication"],
+		["active", "Active generation changed before publication"],
+	] as const)("refuses %s publication when its input bytes change", (target, reason) => {
+		const f = fixture();
+		const original = readFileSync(f.path);
+		const changed = withChangedMessage(original);
+		const activePath = canonicalStoragePath(f.path);
+		const destination = target === "archive" ? f.archive : activePath;
+		const write = atomicFile.writeFileAtomicSync;
+		const writer = vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, data, options) => {
+			if (path !== destination) return write(path, data, options);
+			return write(path, data, {
+				...options,
+				beforeRename: (temp) => {
+					writeFileSync(target === "archive" ? temp : activePath, changed);
+					options?.beforeRename?.(temp);
+				},
+			});
+		});
+		onTestFinished(() => writer.mockRestore());
+
+		expect(f.rotate(f.manager)).toEqual({ status: "failed", step: `${target} publication`, reason });
+		if (target === "archive") {
+			expect(existsSync(f.archive)).toBe(false);
+			expect(readFileSync(f.path).equals(original)).toBe(true);
+		} else {
+			expect(readFileSync(f.archive).equals(original)).toBe(true);
+			expect(readFileSync(f.path).equals(changed)).toBe(true);
+		}
+	});
+
+	it("refuses a cold lookup after a same-length edit to valid archive JSONL", () => {
+		const f = fixture();
+		expect(f.rotate(f.manager)).toEqual({ status: "rotated", segment: 1 });
+		writeFileSync(f.archive, withChangedMessage(readFileSync(f.archive)));
+		const reopened = SessionManager.open(f.path);
+		expect(() => reopened.getEntry(f.padding)).toThrow(/Committed session archive digest differs/);
+	});
+
+	it("decodes a four-byte UTF-8 character split across chunks", () => {
+		const f = fixture();
+		const bytes = readFileSync(f.path);
+		const point = "💡";
+		const offset = 64 * 1024 - 2;
+		expect(bytes.subarray(offset, offset + 4).toString()).toBe("xxxx");
+		bytes.write(point, offset);
+		writeFileSync(f.path, bytes);
+		const opened = SessionManager.open(f.path);
+		const entry = opened.getEntry(f.padding);
+		if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("missing fixture user message");
+		const split = offset - bytes.indexOf("xxxxxxxx");
+		expect(entry.message.content).toBe(`${"x".repeat(split)}${point}${"x".repeat(70 * 1024 - split - 4)}`);
+		expect(f.rotate(opened)).toEqual({ status: "rotated", segment: 1 });
+		expect(readFileSync(f.archive).equals(bytes)).toBe(true);
+	});
+
+	it("streams large active loads and cold archive lookups after rotation", () => {
+		const f = fixture();
+		fullReadCounter.suffix = f.path;
+		fullReadCounter.count = 0;
+		onTestFinished(() => {
+			fullReadCounter.suffix = undefined;
+		});
+		const opened = SessionManager.open(f.path);
+		expect(fullReadCounter.count).toBe(0);
+		const archived = opened.getEntry(f.padding);
+		expect(archived?.type).toBe("message");
+		expect(f.rotate(opened)).toEqual({ status: "rotated", segment: 1 });
+		fullReadCounter.archiveFullReads = 0;
+		const reopened = SessionManager.open(f.path);
+		expect(reopened.getEntries().some((entry) => entry.id === f.padding)).toBe(false);
+		expect(reopened.getEntry(f.padding)).toEqual(archived);
+		expect(fullReadCounter.archiveFullReads).toBe(0);
+	});
+});
+
 describe("bounded lookup work", () => {
 	it.each([2000, 4000])(
 		"visits relevant ancestry linearly through two segments and fork-of-fork (%i entries)",

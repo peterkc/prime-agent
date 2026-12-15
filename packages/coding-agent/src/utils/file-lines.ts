@@ -52,43 +52,76 @@ export function readBytesSync(filePath: string, start: number, endExclusive: num
 	}
 }
 
+export function* readFileChunksSync(filePath: string, limit = Infinity): Generator<Buffer> {
+	const fd = openSync(filePath, "r");
+	try {
+		while (limit > 0) {
+			const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, limit));
+			const count = readSync(fd, buffer);
+			if (!count) break;
+			limit -= count;
+			yield buffer.subarray(0, count);
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export interface ReadLinesRange {
 	start?: number;
 	/** Inclusive, as in createReadStream: bounds the read to a stat() snapshot so a growing file cannot extend the scan. */
 	end?: number;
 }
 
-export async function* readLinesAsBuffers(filePath: string, range?: ReadLinesRange): AsyncGenerator<Buffer> {
-	const pendingParts: Buffer[] = [];
-	let pendingBytes = 0;
-	for await (const chunk of createReadStream(filePath, range)) {
-		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+class BufferLineSplitter {
+	private readonly pending: Buffer[] = [];
+	private pendingBytes = 0;
+
+	*add(buffer: Buffer): Generator<Buffer> {
 		let start = 0;
 		while (start < buffer.length) {
 			const end = buffer.indexOf(0x0a, start);
 			if (end === -1) {
 				const part = buffer.subarray(start);
-				pendingParts.push(part);
-				pendingBytes += part.length;
+				this.pending.push(part);
+				this.pendingBytes += part.length;
 				break;
 			}
-			if (pendingParts.length > 0) {
-				const part = buffer.subarray(start, end);
-				pendingParts.push(part);
-				const line = Buffer.concat(pendingParts, pendingBytes + part.length);
-				pendingParts.length = 0;
-				pendingBytes = 0;
-				yield line;
+			const part = buffer.subarray(start, end);
+			if (this.pending.length) {
+				this.pending.push(part);
+				this.pendingBytes += part.length;
+				yield this.finish()!;
 			} else {
-				yield buffer.subarray(start, end);
+				yield part;
 			}
 			start = end + 1;
 		}
 	}
-	if (pendingParts.length > 0) {
-		const line = Buffer.concat(pendingParts, pendingBytes);
-		pendingParts.length = 0;
-		pendingBytes = 0;
-		yield line;
+
+	finish(): Buffer | undefined {
+		if (!this.pending.length) return undefined;
+		const line = Buffer.concat(this.pending, this.pendingBytes);
+		this.pending.length = 0;
+		this.pendingBytes = 0;
+		return line;
 	}
+}
+
+export function* splitBufferLines(chunks: Iterable<Buffer>): Generator<{ line: Buffer; terminated: boolean }> {
+	const splitter = new BufferLineSplitter();
+	for (const chunk of chunks) {
+		for (const line of splitter.add(chunk)) yield { line, terminated: true };
+	}
+	const tail = splitter.finish();
+	if (tail) yield { line: tail, terminated: false };
+}
+
+export async function* readLinesAsBuffers(filePath: string, range?: ReadLinesRange): AsyncGenerator<Buffer> {
+	const splitter = new BufferLineSplitter();
+	for await (const chunk of createReadStream(filePath, range)) {
+		yield* splitter.add(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+	}
+	const tail = splitter.finish();
+	if (tail) yield tail;
 }

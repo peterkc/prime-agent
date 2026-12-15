@@ -51,18 +51,23 @@ export interface WriteFileAtomicOptions {
 }
 
 /** Durable-write owner: temp file beside the destination, then an atomic rename. */
-export function writeFileAtomicSync(path: string, data: string, options: WriteFileAtomicOptions = {}): void {
+export function writeFileAtomicSync(
+	path: string,
+	data: string | Iterable<Buffer>,
+	options: WriteFileAtomicOptions = {},
+): void {
 	const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		const descriptor = options.mode === undefined ? openSync(tempPath, "wx") : openSync(tempPath, "wx", options.mode);
 		try {
 			// writeSync may return a short count without throwing; a partial temp must never be renamed in.
-			const bytes = Buffer.from(data, "utf8");
-			let offset = 0;
-			while (offset < bytes.length) {
-				const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
-				if (written <= 0) throw new Error(`Short write persisting ${path}`);
-				offset += written;
+			for (const bytes of typeof data === "string" ? [Buffer.from(data, "utf8")] : data) {
+				let offset = 0;
+				while (offset < bytes.length) {
+					const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
+					if (written <= 0) throw new Error(`Short write persisting ${path}`);
+					offset += written;
+				}
 			}
 			if (options.fsync) fsyncSync(descriptor);
 			// openSync's mode is masked by the umask; enforce the requested bits exactly.

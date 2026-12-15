@@ -1,0 +1,1 @@
+- Fixed rotation and historical lookups for oversized session logs without loading an entire segment into one string.

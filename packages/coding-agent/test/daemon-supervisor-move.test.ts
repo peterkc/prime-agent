@@ -663,7 +663,7 @@ describe("supervisor session move", () => {
 			if (step === "journal") {
 				const write = atomic.writeFileAtomicSync;
 				vi.spyOn(atomic, "writeFileAtomicSync").mockImplementation((path, data, options) => {
-					if (path === f.paths.journalPath && JSON.parse(data).phase === "committed")
+					if (path === f.paths.journalPath && typeof data === "string" && JSON.parse(data).phase === "committed")
 						throw new Error("record refused");
 					return write(path, data, options);
 				});

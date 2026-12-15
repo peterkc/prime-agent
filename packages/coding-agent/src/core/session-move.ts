@@ -54,6 +54,7 @@ import {
 	SessionManager,
 } from "./session-manager.js";
 import {
+	isDroppedOnMove,
 	originalParent,
 	parentWithoutDroppedGit,
 	projectAccounting,
@@ -734,7 +735,7 @@ export function transformSessionMoveEntries(
 ): FileEntry[] {
 	const droppedParents = new Map<string, string | null>();
 	for (const entry of entries) {
-		if (entry.type === "git_state") droppedParents.set(entry.id, entry.parentId);
+		if (isDroppedOnMove(entry)) droppedParents.set(entry.id, entry.parentId);
 	}
 	const transformed: FileEntry[] = [];
 	for (const entry of entries) {
@@ -742,7 +743,7 @@ export function transformSessionMoveEntries(
 			transformed.push({ ...entry, cwd: targetCwd, git });
 			continue;
 		}
-		if (entry.type === "git_state") continue;
+		if (isDroppedOnMove(entry)) continue;
 		const parentId = parentWithoutDroppedGit(entry.parentId, droppedParents);
 		transformed.push(parentId === entry.parentId ? entry : { ...entry, parentId });
 	}
@@ -755,7 +756,7 @@ export function transformSessionMoveEntries(
 		const originalParents: Record<string, string | null> = Object.create(null);
 		const logicalGitParents = new Map<string, string | null>();
 		for (const entry of before)
-			if (entry.type === "git_state") logicalGitParents.set(entry.id, originalParent(entry, state));
+			if (isDroppedOnMove(entry)) logicalGitParents.set(entry.id, originalParent(entry, state));
 		for (const entry of after) {
 			const parent = parentWithoutDroppedGit(originalParent(byId.get(entry.id)!, state), logicalGitParents);
 			if (parent !== entry.parentId) originalParents[entry.id] = parent;
