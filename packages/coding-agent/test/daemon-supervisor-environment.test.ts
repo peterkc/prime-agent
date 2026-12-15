@@ -1141,6 +1141,18 @@ it.each(signals.filter((signal) => signal !== "SIGTERM"))(
 		}),
 );
 
+it.each(signals.filter((signal) => signal !== "SIGTERM"))("exits nonzero when %s handoff cleanup fails", (signal) =>
+	fixture(async (f) => {
+		await f.start();
+		vi.spyOn(f.internals.catalog, "stop").mockRejectedValueOnce(new Error("catalog stop failed"));
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		process.emit(signal, signal);
+		await f.internals.shutdownPromise;
+		expect(existsSync(f.socket)).toBe(false);
+		expect(exit.mock.calls).toEqual([[1]]);
+	}),
+);
+
 it("does not treat a plain exit code 143 as SIGTERM", () =>
 	fixture(async (f) => {
 		await f.start();

@@ -393,6 +393,8 @@ async function createLeaseLossShutdownHarness() {
 	}) as {
 		shutdown(exitCode: number, fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean }): Promise<never>;
 		handleSocketLeaseCompromised(error: Error): void;
+		registerSignalHandlers(): void;
+		removeSignalHandlers?: () => void;
 	};
 	lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
 	const ownerPath = join(registryDir, `${generation}.owner`);
@@ -1716,24 +1718,27 @@ describe("daemon worker supervisor monitoring", () => {
 	it("#232 releases ownership before exiting when shutdown arrives during lease-loss cleanup", async () => {
 		const { supervisor, lease, sweep, ownerPath } = await createLeaseLossShutdownHarness();
 		const exits: Array<{ code: number; claimExists: boolean }> = [];
-		const exitedAfterLeaseLoss = createDeferred();
 		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
 			exits.push({ code: Number(code), claimExists: existsSync(ownerPath) });
-			if (code === 1) exitedAfterLeaseLoss.resolve();
 			return undefined as never;
 		});
+		supervisor.registerSignalHandlers();
 		try {
-			// Given a lease loss whose cleanup is waiting for the sweep, request shutdown before it completes.
+			// Given a lease loss whose cleanup is waiting for the sweep, send shutdown and stop signals.
 			expect(existsSync(ownerPath)).toBe(true);
 			lease.recordCompromise(new Error("lock refresh failed"));
 			const shutdown = supervisor.shutdown(0, { kind: "archive" }).then(() => existsSync(ownerPath));
+			process.emit("SIGINT", "SIGINT");
+			if (process.platform !== "win32") process.emit("SIGHUP", "SIGHUP");
+			process.emit("SIGTERM", "SIGTERM");
 			sweep.resolve();
-			const [claimExistsAfterShutdown] = await Promise.all([shutdown, exitedAfterLeaseLoss.promise]);
+			const claimExistsAfterShutdown = await shutdown;
 
 			// Then the lease-loss exit is the only exit, and the claim is already gone.
 			expect(exits).toEqual([{ code: 1, claimExists: false }]);
 			expect(claimExistsAfterShutdown).toBe(false);
 		} finally {
+			supervisor.removeSignalHandlers?.();
 			exit.mockRestore();
 		}
 	});
