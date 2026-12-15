@@ -30,6 +30,7 @@ import {
 } from "../../src/core/session-file-actions.js";
 import {
 	acquireSessionLease,
+	bindSessionWriterLease,
 	SESSION_LEASES_ENABLED_ENV,
 	SessionAlreadyActiveError,
 } from "../../src/core/session-lease.js";
@@ -41,6 +42,7 @@ import {
 	getSessionArtifactPathForFile,
 	loadEntriesFromFile,
 	parseStoredSegment,
+	SESSION_ROTATION_THRESHOLD_BYTES,
 	type SessionHeader,
 	SessionManager,
 } from "../../src/core/session-manager.js";
@@ -657,7 +659,7 @@ describe("session relocation", () => {
 		},
 	);
 });
-function segmentedFixture() {
+function segmentedFixture(gitEdge?: "direct" | "cut") {
 	const f = fixture();
 	const id = "11111111-1111-4111-8111-111111111111";
 	const built = sessionMovePaths({
@@ -682,7 +684,27 @@ function segmentedFixture() {
 		firstKeptEntryId: "kept",
 		tokensBefore: 100,
 	} as const;
-	const original = [header, old, answer, kept, leaf, compact];
+	const git = {
+		type: "git_state",
+		id: "git-first",
+		parentId: gitEdge === "cut" ? "answer" : "kept",
+		timestamp: "t3",
+		git: { branch: "old" },
+	} as const;
+	const chain = [git, { ...git, id: "git-last", parentId: git.id }];
+	const keptRow = gitEdge === "cut" ? { ...kept, parentId: "git-last" } : kept;
+	const leafRow = gitEdge === "direct" ? { ...leaf, parentId: "git-last" } : leaf;
+	const sibling = { ...old, id: "sibling", parentId: "git-last", message: userMsg("archived branch") };
+	const original = [
+		header,
+		old,
+		answer,
+		...(gitEdge === "cut" ? chain : []),
+		keptRow,
+		...(gitEdge === "direct" ? [...chain, sibling] : []),
+		leafRow,
+		compact,
+	];
 	const archive = sessionArchivePath(f.paths.sourceFile, id, 0);
 	mkdirSync(dirname(archive), { recursive: true });
 	const archiveBytes = Buffer.from(jsonl(original));
@@ -698,16 +720,25 @@ function segmentedFixture() {
 				archives: [reference],
 				restart: { version: 1, count: 0, sha256: hash(Buffer.alloc(0)) },
 				compactionId: "compact",
-				accounting: { messageCount: 2 },
+				accounting: { messageCount: gitEdge === "direct" ? 3 : 2 },
 			},
 		},
 		{
-			originalParents: { kept: "answer" },
+			originalParents: gitEdge === "cut" ? { "git-first": "answer" } : { kept: "answer" },
 			firstMessage: "original",
 			accounting: [{ kind: "assistant", entry: accounted, accountingParentId: null }],
 		},
 	);
-	writeFileSync(f.paths.sourceFile, jsonl([segmentedHeader, { ...kept, parentId: null }, leaf, compact]));
+	writeFileSync(
+		f.paths.sourceFile,
+		jsonl([
+			segmentedHeader,
+			...(gitEdge === "cut" ? [{ ...git, parentId: null }, chain[1], keptRow] : [{ ...kept, parentId: null }]),
+			...(gitEdge === "direct" ? chain : []),
+			leafRow,
+			compact,
+		]),
+	);
 	return { ...f, archive, old };
 }
 async function moveCrash(f: ReturnType<typeof segmentedFixture>, point: string) {
@@ -867,6 +898,31 @@ function assertMovedHistory(f: Awaited<ReturnType<typeof historyFixture>>) {
 }
 
 describe("moving retained child history", () => {
+	it("keeps the source when an enrolled child's archive evidence conflicts", async () => {
+		const f = await historyFixture();
+		noTrash();
+		const enrollments = join(f.paths.agentDir, "mesh", "enrollments");
+		mkdirSync(enrollments, { recursive: true });
+		writeFileSync(
+			join(enrollments, `${basename(f.nested, ".jsonl")}.json`),
+			JSON.stringify({ sessionFile: f.nested }),
+		);
+		const rows = parseStoredSegment(readFileSync(f.nested));
+		const leaf = rows.find((entry) => entry.id === "leaf");
+		if (leaf?.type !== "message") throw new Error("missing fixture leaf");
+		leaf.message = assistantMsg("changed child reply");
+		const source = jsonl(rows);
+		writeFileSync(f.nested, source);
+
+		expect(await move(f)).toMatchObject({
+			status: "rolled_back",
+			messages: expect.arrayContaining(["Conflicting active/archive session entry: leaf"]),
+		});
+		expect(existsSync(f.paths.targetFile)).toBe(false);
+		expect(existsSync(f.paths.targetArtifacts)).toBe(false);
+		expect(readFileSync(f.nested, "utf8")).toBe(source);
+		expect(readFileSync(f.childArchive)).toEqual(f.archiveBytes);
+	});
 	it("fork move F8 explains old stubs and supports preserving them aside before moving back", async () => {
 		const f = await historyFixture();
 		const outside = join(home, "outside");
@@ -1692,6 +1748,167 @@ describe("archive lifecycle", () => {
 		for (const path of [f.paths.sourceFile, f.archive, artifacts]) expect(existsSync(path)).toBe(false);
 	});
 });
+function rotateMovedSession(f: Fixture, segment: number, gitBranch?: string): string {
+	const manager = SessionManager.open(f.paths.targetFile);
+	const lease = acquireSessionLease(f.paths.targetFile, f.paths.agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+	try {
+		bindSessionWriterLease(manager, lease);
+		manager.appendMessage(userMsg("x".repeat(SESSION_ROTATION_THRESHOLD_BYTES)));
+		const kept = manager.appendMessage(userMsg("new kept"));
+		if (gitBranch) manager.appendGitState({ branch: gitBranch });
+		const reply = manager.appendMessage(assistantMsg("next reply"));
+		const compact = manager.appendCompaction("next summary", kept, 100);
+		expect(manager.rotateAfterCompaction(compact, f.paths.agentDir)).toEqual({ status: "rotated", segment });
+		return reply;
+	} finally {
+		lease?.release();
+	}
+}
+
+describe("moved archive ancestry", () => {
+	it.each(["direct", "cut"] as const)("rotates and reopens after a move across a %s git_state edge", async (edge) => {
+		const f = segmentedFixture(edge);
+		noTrash();
+		const before = readFileSync(f.archive);
+		expect((await move(f)).status).toBe("moved");
+		const moved = SessionManager.open(f.paths.targetFile);
+		if (edge === "cut") expect(restartOf(moved.getHeader())?.originalParents.kept).toBe("answer");
+		else expect(moved.getEntry("leaf")?.parentId).toBe("kept");
+		rotateMovedSession(f, 2);
+		const reopened = SessionManager.open(f.paths.targetFile);
+		expect(reopened.getEntry("old")).toEqual(f.old);
+		expect(readFileSync(sessionArchivePath(f.paths.targetFile, f.paths.sessionId, 0)).equals(before)).toBe(true);
+	});
+
+	it("resolves projected historical parents after two post-move rotations and reopen", async () => {
+		const f = segmentedFixture("direct");
+		noTrash();
+		const before = readFileSync(f.archive);
+		expect((await move(f)).status).toBe("moved");
+		rotateMovedSession(f, 2);
+		const secondArchive = sessionArchivePath(f.paths.targetFile, f.paths.sessionId, 1);
+		const afterFirst = readFileSync(secondArchive);
+		rotateMovedSession(f, 3);
+		const reopened = SessionManager.open(f.paths.targetFile);
+		for (const [id, parentId] of Object.entries({
+			old: null,
+			answer: "old",
+			kept: "answer",
+			"git-first": "kept",
+			"git-last": "kept",
+			sibling: "kept",
+			leaf: "kept",
+		}))
+			expect(reopened.getEntry(id)).toMatchObject({ id, parentId });
+		expect(reopened.isEntryOnBranch("old")).toBe(true);
+		expect(reopened.isEntryOnBranch("git-last")).toBe(false);
+		expect(reopened.isEntryOnBranch("sibling")).toBe(false);
+		expect(readFileSync(sessionArchivePath(f.paths.targetFile, f.paths.sessionId, 0)).equals(before)).toBe(true);
+		expect(readFileSync(secondArchive).equals(afterFirst)).toBe(true);
+	});
+
+	it("retains Git state through rotation and resolves archived ancestry after a second move and rotation", async () => {
+		const f = segmentedFixture("direct");
+		noTrash();
+		expect((await move(f)).status).toBe("moved");
+		const reply = rotateMovedSession(f, 2, "between-moves");
+		const firstTarget = SessionManager.open(f.paths.targetFile);
+		const git = firstTarget.getEntries().find((entry) => entry.type === "git_state");
+		expect(git).toMatchObject({ git: { branch: "between-moves" } });
+		expect(firstTarget.getEntry(reply)?.parentId).toBe(git!.id);
+
+		const targetSessionDir = join(home, "final", "sessions");
+		mkdirSync(targetSessionDir, { recursive: true });
+		const again = sessionMovePaths({
+			...f.paths,
+			sourceFile: f.paths.targetFile,
+			sourceSessionDir: f.paths.targetSessionDir,
+			targetSessionDir,
+		});
+		if (!again.ok) throw new Error(again.reason);
+		const second = { ...f, paths: again.value };
+		expect((await move(second)).status).toBe("moved");
+		rotateMovedSession(second, 3);
+		const reopened = SessionManager.open(second.paths.targetFile);
+		expect(reopened.getEntry("old")).toEqual(f.old);
+		expect(reopened.getEntry(reply)).toMatchObject({ id: reply, parentId: git!.parentId });
+	});
+
+	it("rejects a non-prefix archive move history", async () => {
+		const f = segmentedFixture("direct");
+		noTrash();
+		expect((await move(f)).status).toBe("moved");
+		rotateMovedSession(f, 2);
+		const rows = parseStoredSegment(readFileSync(f.paths.targetFile));
+		(rows[0] as SessionHeader).previousSessionPaths = [join(home, "unrelated", basename(f.paths.sourceFile))];
+		writeFileSync(f.paths.targetFile, jsonl(rows));
+		expect(() => SessionManager.open(f.paths.targetFile).getEntry("old")).toThrow(
+			"Conflicting archived session ancestry or entry: leaf",
+		);
+	});
+
+	it.each([
+		"unrelated parent",
+		"retained git_state",
+		"changed payload",
+		"missing move history",
+		"same-folder move history",
+		"foreign-owner move history",
+	])("still rejects a conflict with %s", async (kind) => {
+		const f = segmentedFixture("direct");
+		noTrash();
+		const archived = parseStoredSegment(readFileSync(f.archive));
+		expect((await move(f)).status).toBe("moved");
+		const rows = parseStoredSegment(readFileSync(f.paths.targetFile));
+		const leaf = rows.find((entry) => entry.id === "leaf");
+		if (leaf?.type !== "message") throw new Error("missing fixture leaf");
+		if (kind === "unrelated parent") leaf.parentId = null;
+		else if (kind === "changed payload") leaf.message = assistantMsg("changed");
+		else if (kind === "missing move history") Reflect.deleteProperty(rows[0], "previousSessionPaths");
+		else if (kind === "same-folder move history")
+			(rows[0] as SessionHeader).previousSessionPaths = [
+				join(f.paths.targetSessionDir, `old_${basename(f.paths.targetFile)}`),
+			];
+		else if (kind === "foreign-owner move history")
+			(rows[0] as SessionHeader).previousSessionPaths = [
+				join(f.paths.sourceSessionDir, "22222222-2222-4222-8222-222222222222.jsonl"),
+			];
+		else rows.splice(rows.indexOf(leaf), 0, ...archived.filter((entry) => entry.type === "git_state"));
+		writeFileSync(f.paths.targetFile, jsonl(rows));
+		expect(() => SessionManager.open(f.paths.targetFile).getEntry("old")).toThrow(
+			"Conflicting active/archive session entry: leaf",
+		);
+	});
+
+	it("keeps the source when archive evidence conflicts before move publication", async () => {
+		const f = segmentedFixture("direct");
+		noTrash();
+		const archived = readFileSync(f.archive);
+		const rows = parseStoredSegment(readFileSync(f.paths.sourceFile));
+		const leaf = rows.find((entry) => entry.id === "leaf");
+		if (leaf?.type !== "message") throw new Error("missing fixture leaf");
+		leaf.message = assistantMsg("changed");
+		const source = jsonl(rows);
+		writeFileSync(f.paths.sourceFile, source);
+		expect(await move(f)).toMatchObject({
+			status: "rolled_back",
+			messages: expect.arrayContaining(["Conflicting active/archive session entry: leaf"]),
+		});
+		expect(existsSync(f.paths.targetFile)).toBe(false);
+		expect(existsSync(sessionArchivePath(f.paths.targetFile, f.paths.sessionId, 0))).toBe(false);
+		expect(readFileSync(f.paths.sourceFile, "utf8")).toBe(source);
+		expect(readFileSync(f.archive)).toEqual(archived);
+	});
+
+	it("rejects a cycle through dropped git_state parents", () => {
+		const f = fixture();
+		const entries = f.entries.map((entry) => (entry.id === "git-one" ? { ...entry, parentId: "git-two" } : entry));
+		expect(() => transformSessionMoveEntries(entries, f.targetCwd, undefined)).toThrow(
+			"Cyclic git_state parent: git-two",
+		);
+	});
+});
+
 describe("lifecycle and segmented header bounds", () => {
 	it.each(["own", "inherited"])("import checks %s evidence before writing its destination", async (kind) => {
 		const f = segmentedFixture();

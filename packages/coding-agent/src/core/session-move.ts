@@ -55,6 +55,7 @@ import {
 } from "./session-manager.js";
 import {
 	originalParent,
+	parentWithoutDroppedGit,
 	projectAccounting,
 	readSessionHeaderLineSync as readFirstLineSync,
 	restartOf,
@@ -742,13 +743,7 @@ export function transformSessionMoveEntries(
 			continue;
 		}
 		if (entry.type === "git_state") continue;
-		let parentId = entry.parentId;
-		const visited = new Set<string>();
-		while (parentId !== null && droppedParents.has(parentId)) {
-			if (visited.has(parentId)) throw new Error(`Cyclic git_state parent: ${parentId}`);
-			visited.add(parentId);
-			parentId = droppedParents.get(parentId) ?? null;
-		}
+		const parentId = parentWithoutDroppedGit(entry.parentId, droppedParents);
 		transformed.push(parentId === entry.parentId ? entry : { ...entry, parentId });
 	}
 	const header = entries[0] as SessionHeader;
@@ -758,14 +753,11 @@ export function transformSessionMoveEntries(
 		const byId = new Map(before.map((entry) => [entry.id, entry]));
 		const after = transformed.slice(1) as SessionEntry[];
 		const originalParents: Record<string, string | null> = Object.create(null);
+		const logicalGitParents = new Map<string, string | null>();
+		for (const entry of before)
+			if (entry.type === "git_state") logicalGitParents.set(entry.id, originalParent(entry, state));
 		for (const entry of after) {
-			let parent = originalParent(byId.get(entry.id)!, state);
-			const visited = new Set<string>();
-			while (parent !== null && droppedParents.has(parent)) {
-				if (visited.has(parent)) throw new Error(`Cyclic git_state parent: ${parent}`);
-				visited.add(parent);
-				parent = originalParent(byId.get(parent)!, state);
-			}
+			const parent = parentWithoutDroppedGit(originalParent(byId.get(entry.id)!, state), logicalGitParents);
 			if (parent !== entry.parentId) originalParents[entry.id] = parent;
 		}
 		const accounting = projectAccounting(
@@ -1086,6 +1078,15 @@ export function verifySessionMoveCopy(
 			for (const path of new Set([...source.keys(), ...target.keys()])) {
 				if (source.get(path) !== target.get(path)) return failure(`Artifact differs: ${path}`);
 			}
+			for (const child of journal.children ?? []) {
+				if (!child.archives?.length) continue;
+				const temporary = join(journal.artifactTemporary, child.relative);
+				SessionManager.assertMoveArchiveEvidence(
+					join(journal.targetArtifacts, child.relative),
+					readMoveEntries(temporary),
+					dirname(sessionArchivePath(temporary, child.sessionId, 0)),
+				);
+			}
 		}
 		if (journal.archiveMove) {
 			verifyMoveArchives(journal, false);
@@ -1097,6 +1098,7 @@ export function verifySessionMoveCopy(
 				)
 			)
 				return failure("Copied session archives differ");
+			SessionManager.assertMoveArchiveEvidence(journal.targetFile, actual, journal.archiveMove.temporary);
 		}
 		return { ok: true, value: null };
 	} catch (error) {
