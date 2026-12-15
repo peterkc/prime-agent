@@ -982,7 +982,7 @@ export class DaemonSupervisor {
 			} finally {
 				removeStartHandlers();
 			}
-			if (stopSignal !== undefined) return this.shutdownForSignal(stopSignal);
+			if (stopSignal !== undefined) return await this.shutdownForSignal(stopSignal);
 
 			this.registerSignalHandlers();
 			const ownedSessionFiles = new Set(
@@ -8332,7 +8332,7 @@ export class DaemonSupervisor {
 
 	private async stopWorker(
 		worker: ResidentWorker,
-		removeDescriptor: boolean,
+		removeDescriptor: boolean | "sigterm",
 		force = false,
 		archiveSession = false,
 		recoveryCleanup = false,
@@ -8342,7 +8342,7 @@ export class DaemonSupervisor {
 		if (activeStop) {
 			// Join the process stop without dropping a stronger cleanup request.
 			if (
-				removeDescriptor &&
+				removeDescriptor === true &&
 				(worker.descriptor.stopRequestedAt === undefined || (archiveSession && !worker.descriptor.archiveOnStop))
 			) {
 				this.persistWorkerStopTombstone(worker, archiveSession);
@@ -8372,7 +8372,7 @@ export class DaemonSupervisor {
 
 	private async stopWorkerUntracked(
 		worker: ResidentWorker,
-		removeDescriptor: boolean,
+		removeDescriptor: boolean | "sigterm",
 		force = false,
 		archiveSession = false,
 		recoveryCleanup = false,
@@ -8389,7 +8389,8 @@ export class DaemonSupervisor {
 		// below. Bind every liveness check and signal to the process this stop
 		// entered with, and abort cleanup once the stop no longer applies: the
 		// pid changed (relaunched) or a removeDescriptor stop lost its tombstone
-		// (rescinded, even before the successor pid lands).
+		// (rescinded, even before the successor pid lands). SIGTERM can fall back to the in-memory fence.
+		const sigterm = removeDescriptor === "sigterm";
 		const entryPid = worker.descriptor.pid;
 		const entryStartId = worker.descriptor.processStartId;
 		const assertStopStillApplies = () => {
@@ -8398,15 +8399,17 @@ export class DaemonSupervisor {
 			}
 			if (
 				worker.descriptor.pid !== entryPid ||
-				(removeDescriptor && worker.descriptor.stopRequestedAt === undefined)
+				(removeDescriptor &&
+					worker.descriptor.stopRequestedAt === undefined &&
+					!(sigterm && worker.intentionalStop))
 			) {
 				throw new Error(`Session worker ${worker.descriptor.workerId} was relaunched during stop`);
 			}
 		};
 		try {
-			if (removeDescriptor) {
+			if (removeDescriptor === true) {
 				this.persistWorkerStopTombstone(worker, archiveSession);
-			} else {
+			} else if (!removeDescriptor) {
 				worker.intentionalStop = true;
 				worker.descriptor.lifecycle = "recovering";
 				this.persistWorker(worker);
@@ -8495,7 +8498,7 @@ export class DaemonSupervisor {
 			}
 		}
 		if (isWorkerProcessAlive()) {
-			worker.intentionalStop = worker.descriptor.stopRequestedAt !== undefined;
+			if (!sigterm) worker.intentionalStop = worker.descriptor.stopRequestedAt !== undefined;
 			if (removeDescriptor || worker.intentionalStop) {
 				this.scheduleWorkerStopFinalization(worker);
 			}
@@ -8507,7 +8510,7 @@ export class DaemonSupervisor {
 			await directChild.closed;
 		}
 		assertStopStillApplies();
-		const deleteDescriptor = removeDescriptor || worker.descriptor.stopRequestedAt !== undefined;
+		const deleteDescriptor = removeDescriptor !== false || worker.descriptor.stopRequestedAt !== undefined;
 		const archiveRequested = () => deleteDescriptor && worker.descriptor.archiveOnStop === true;
 		const archive = async () => {
 			if (force) {
@@ -8940,6 +8943,7 @@ export class DaemonSupervisor {
 			await this.runCleanupStep("signal handler", cleanup);
 		}
 		if (beforeWorkerHandoff) {
+			// A SIGTERM during catalog teardown must still stop the workers before handoff.
 			await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
 			await this.runCleanupStep("workers before startup handoff", beforeWorkerHandoff);
 		}
@@ -9081,18 +9085,32 @@ export class DaemonSupervisor {
 		}
 	}
 
-	private async stopWorkerForSigterm(worker: ResidentWorker): Promise<void> {
-		const archiveSession = worker.descriptor.archiveOnStop === true;
-		if (!worker.descriptor.stopRequestedBySigterm) this.persistWorkerStopTombstone(worker, archiveSession, true);
+	private tryPersistSigtermStopTombstone(worker: ResidentWorker): void {
 		try {
-			await this.stopWorker(worker, true, false, archiveSession);
+			this.persistWorkerStopTombstone(worker, false, true);
+		} catch (error) {
+			this.reportCleanupFailure(`worker stop tombstone ${worker.descriptor.workerId}`, error);
+		}
+	}
+
+	private async stopWorkerForSigterm(worker: ResidentWorker): Promise<void> {
+		const { descriptor } = worker;
+		const archiveSession = descriptor.archiveOnStop === true;
+		if (!descriptor.stopRequestedBySigterm) this.tryPersistSigtermStopTombstone(worker);
+		if (descriptor.stopRequestedAt === undefined && descriptor.createCommand.noSession !== true) {
+			// Even if both writes failed, don't cancel a saved session's schedules during shutdown.
+			descriptor.ownerClientId = undefined;
+		}
+		try {
+			await this.stopWorker(worker, "sigterm", false, archiveSession);
 		} catch (error) {
 			if (!(error instanceof WorkerStopTimeoutError)) throw error;
 			try {
-				await this.stopWorker(worker, true, true, archiveSession);
+				await this.stopWorker(worker, "sigterm", true, archiveSession);
 			} catch (forceError) {
 				if (!(forceError instanceof WorkerStopTimeoutError)) throw forceError;
-				this.log(`Worker ${worker.descriptor.workerId} remains tombstoned after SIGTERM: ${forceError.message}`);
+				const status = descriptor.stopRequestedAt === undefined ? "could not be stopped" : "remains tombstoned";
+				this.log(`Worker ${descriptor.workerId} ${status} after SIGTERM: ${forceError.message}`);
 			}
 		}
 	}
@@ -9100,13 +9118,7 @@ export class DaemonSupervisor {
 	private async stopWorkersForSigterm(closingReason?: DaemonClosingReason): Promise<void> {
 		const workers = [...this.workers.values()];
 		// Fence worker relaunch before notifying clients or awaiting any stop.
-		for (const worker of workers) {
-			try {
-				this.persistWorkerStopTombstone(worker, false, true);
-			} catch (error) {
-				this.reportCleanupFailure(`worker stop tombstone ${worker.descriptor.workerId}`, error);
-			}
-		}
+		for (const worker of workers) this.tryPersistSigtermStopTombstone(worker);
 		if (closingReason) this.notifyDaemonClosing(closingReason);
 		const stopped = await Promise.allSettled(workers.map((worker) => this.stopWorkerForSigterm(worker)));
 		for (const result of stopped) {

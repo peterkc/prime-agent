@@ -1,5 +1,5 @@
-import { ChildProcess, type SpawnOptions } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
 	existsSync,
@@ -1186,6 +1186,50 @@ describe("daemon worker supervisor monitoring", () => {
 		} finally {
 			stop.resolve();
 			await shutdown;
+		}
+	});
+
+	it("#261 stops the worker even when both SIGTERM tombstone writes fail", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-sigterm-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const log = vi.fn();
+		const supervisor = Object.assign(
+			new DaemonSupervisor(worker.descriptor.supervisorSocketPath, {
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				descriptorDir: root,
+			}),
+			{ workers: new Map([[worker.descriptor.workerId, worker]]), log },
+		) as unknown as { shutdown(exitCode: number, stopWorkers: "preserve"): Promise<never> };
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+		const closed = once(child, "close");
+		try {
+			await once(child, "spawn");
+			const pid = child.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			Object.assign(worker.descriptor, { pid, processStartId });
+			Object.assign(worker, {
+				client: {
+					async request() {
+						if (child.kill("SIGTERM")) await closed;
+					},
+					close() {},
+				},
+			});
+			await expect.soft(supervisor.shutdown(143, "preserve")).rejects.toThrow("exit 143");
+			expect.soft(child.signalCode).toBe("SIGTERM");
+			expect(log.mock.calls.filter(([message]) => message.includes("worker stop tombstone"))).toHaveLength(2);
+		} finally {
+			exit.mockRestore();
+			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			await closed;
 		}
 	});
 
