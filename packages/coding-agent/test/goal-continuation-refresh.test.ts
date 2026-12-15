@@ -1,6 +1,9 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { createGoalContextMessage } from "../src/core/goals.js";
+import { AgentSession } from "../src/core/agent-session.js";
+import { createGoalContextMessage, type GoalContextKind, type GoalState } from "../src/core/goals.js";
+import { createCompactionSummaryMessage } from "../src/core/messages.js";
 import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 
 const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
@@ -11,6 +14,43 @@ async function goalSession() {
 	h.session.handleGoalHostRequest("goal.create", { objective: "ship the artifact" });
 	return h;
 }
+
+describe("goal continuation queued-delivery guards", () => {
+	const refresh = Reflect.get(AgentSession.prototype, "_refreshGoalContextMessageAtDelivery") as (
+		this: { _goalState: GoalState },
+		message: AgentMessage,
+	) => void;
+	const active: GoalState = {
+		active: true,
+		status: "active",
+		goalId: "goal-1",
+		objective: "ship the artifact",
+		tokensUsed: 800,
+		timeUsedSeconds: 0,
+		continuationsUsed: 1,
+	};
+
+	it.each<{
+		readonly name: string;
+		readonly state?: GoalState;
+		readonly kind?: GoalContextKind;
+		readonly customType?: string;
+	}>([
+		{ name: "another goal id", state: { ...active, goalId: "goal-2" } },
+		{ name: "inactive goal", state: { ...active, active: false, status: "paused" } },
+		{ name: "budget_limit kind", kind: "budget_limit" },
+		{ name: "objective_updated kind", kind: "objective_updated" },
+		{ name: "non-goal custom message", customType: "unrelated_type" },
+	])("leaves $name unchanged", ({ state = active, kind = "continuation", customType }) => {
+		const reminder = createGoalContextMessage({ ...active, tokensUsed: 100 }, kind);
+		const message = { ...reminder, customType: customType ?? reminder.customType };
+		const before = structuredClone(message);
+
+		refresh.call({ _goalState: state }, message);
+
+		expect(message).toEqual(before);
+	});
+});
 
 describe("goal continuation delivery-time refresh", () => {
 	it("#268: refreshes queued accounting once at delivery and preserves the image", async () => {
@@ -63,14 +103,26 @@ describe("goal continuation delivery-time refresh", () => {
 				]);
 				await h.session.prompt("start");
 				await h.session.waitForIdle();
-				expect(h.session.goalState.status).toBe("paused");
 			},
 		},
-		{ action: "clear", change: (h: Harness) => h.session.prompt("/goal clear") },
-	])("#268: does not deliver an old reminder after $action", async ({ change }) => {
+	])("#268: does not project new goal context after $action", async ({ change }) => {
 		const h = await goalSession();
 		const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
 		await change(h);
+
+		expect(h.session.goalState.status).toBe("paused");
+		const summary = createCompactionSummaryMessage("fixture summary", 100, "2026-01-01T00:00:00.000Z");
+		const withoutReminder = await h.session.agent.convertToLlm([summary]);
+		const withHistory = await h.session.agent.convertToLlm([summary, reminder]);
+		expect(withoutReminder).toHaveLength(1);
+		expect(withHistory.map(getMessageText)).toEqual([getMessageText(withoutReminder[0]), getMessageText(reminder)]);
+		expect(withHistory[1].content).toContainEqual(image);
+	});
+
+	it("#268: replaces a cleared goal reminder with an image-preserving placeholder", async () => {
+		const h = await goalSession();
+		const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
+		await h.session.prompt("/goal clear");
 
 		const request = await h.session.agent.convertToLlm([reminder, fauxAssistantMessage("reply")]);
 		expect(request.map(getMessageText)).toEqual(["[earlier goal turn]", "reply"]);

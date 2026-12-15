@@ -573,15 +573,8 @@ function goalContextDetails(details: unknown): GoalContextDetails | undefined {
 		: undefined;
 }
 
-function isCurrentGoalReminder(details: GoalContextDetails, goal: GoalState): boolean {
-	return (
-		goal.goalId === details.goalId &&
-		goal.objective === details.objective &&
-		goal.status === (details.kind === "budget_limit" ? "budget_limited" : "active")
-	);
-}
-
-function goalPlaceholderContent(content: CustomMessage["content"], text: string): CustomMessage["content"] {
+function goalPlaceholderContent(content: CustomMessage["content"]): CustomMessage["content"] {
+	const text = "[earlier goal turn]";
 	const images = Array.isArray(content) ? content.filter((block) => block.type === "image") : [];
 	return images.length ? [{ type: "text", text }, ...images] : text;
 }
@@ -599,7 +592,7 @@ export function projectGoalContext(
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
 		const details = goalContextDetails(message.details);
 		if (!details) continue;
-		if (isCurrentGoalReminder(details, goal)) {
+		if (goal.goalId === details.goalId && goal.objective === details.objective) {
 			found = true;
 			continue;
 		}
@@ -607,7 +600,7 @@ export function projectGoalContext(
 		projected[i] = {
 			role: "custom",
 			customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
-			content: goalPlaceholderContent(message.content, "[earlier goal turn]"),
+			content: goalPlaceholderContent(message.content),
 			display: false,
 			timestamp: message.timestamp,
 		};
@@ -733,10 +726,7 @@ export function buildSessionContext(
 				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
 					const stub =
 						type === GOAL_CONTEXT_CUSTOM_TYPE
-							? goalPlaceholderContent(
-									entry.content,
-									goalContextDetails(entry.details) ? "[earlier goal turn]" : "[goal: continuation]",
-								)
+							? "[goal: continuation]"
 							: type === BEADS_CONTEXT_CUSTOM_TYPE
 								? "[beads-context: superseded]"
 								: "[python-state: superseded]";
