@@ -1,12 +1,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, type LogEntry, setLogSink } from "@earendil-works/pi-ai";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
 import { createGoalContextMessage, type GoalContextKind, type GoalState } from "../src/core/goals.js";
 import { createCompactionSummaryMessage } from "../src/core/messages.js";
-import { createAgentSession } from "../src/core/sdk.js";
-import { SessionManager } from "../src/core/session-manager.js";
-import { SettingsManager } from "../src/core/settings-manager.js";
 import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 
 const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
@@ -169,44 +166,6 @@ describe("goal continuation delivery-time refresh", () => {
 			]);
 		},
 	);
-
-	it("#268: keeps dispatch timing for unchanged and goal-projected context", async () => {
-		const h = await goalSession();
-		const { session } = await createAgentSession({
-			cwd: h.tempDir,
-			agentDir: h.tempDir,
-			model: h.getModel(),
-			authStorage: h.authStorage,
-			modelRegistry: h.session.modelRegistry,
-			resourceLoader: h.session.resourceLoader,
-			sessionManager: SessionManager.inMemory(h.tempDir),
-			settingsManager: SettingsManager.inMemory({ requestTiming: true }),
-		});
-		onTestFinished(() => session.dispose());
-		const entries: LogEntry[] = [];
-		setLogSink((entry) => entries.push(entry));
-		vi.useFakeTimers({ toFake: ["performance"] });
-		try {
-			for (const message of [
-				fauxAssistantMessage("unchanged"),
-				createGoalContextMessage(h.session.goalState, "continuation"),
-			]) {
-				const transformed = await session.agent.transformContext!([message]);
-				vi.advanceTimersByTime(12);
-				const projected = await session.agent.convertToLlm(transformed);
-				expect(projected.map(getMessageText)).toEqual([
-					message.role === "assistant" ? "unchanged" : "[earlier goal turn]",
-				]);
-			}
-		} finally {
-			vi.useRealTimers();
-			setLogSink(undefined);
-		}
-		expect(entries.filter((entry) => entry.component === "coding-agent.request-timing")).toMatchObject([
-			{ phase: "prompt-built", phaseMs: 12 },
-			{ phase: "prompt-built", phaseMs: 12 },
-		]);
-	});
 
 	it("keeps the budget-limit alert unchanged while the goal remains budget-limited", async () => {
 		const h = await createHarness({ initialGoal: { objective: "ship the artifact", tokenBudget: 1 } });

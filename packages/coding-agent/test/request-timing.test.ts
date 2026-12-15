@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
@@ -17,6 +17,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { createGoalContextMessage, emptyGoalState } from "../src/core/goals.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { instrumentConvertToLlm, instrumentStreamFn, instrumentTransformContext } from "../src/core/request-timing.js";
 import { createAgentSession } from "../src/core/sdk.js";
@@ -230,15 +231,9 @@ describe("request timing", () => {
 	});
 
 	it("pins the sdk wiring: faux sessions emit the timeline only when the flag is on", async () => {
-		// Isolate the ambient agent dir so the harness digest renders empty state.
-		const dir = join(tmpdir(), `pi-request-timing-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		mkdirSync(dir, { recursive: true });
-		const ambientAgentDir = process.env.PRIME_AGENT_CODING_AGENT_DIR;
-		process.env.PRIME_AGENT_CODING_AGENT_DIR = dir;
-		const created: AgentSession[] = [];
-		try {
-			// Flag on: faux never calls onPayload, so request-sent is absent and unmeasured phases are omitted.
-			await promptOnFauxSession(dir, true, created);
+		await withFauxSession(true, async (session) => {
+			// Faux never calls onPayload, so request-sent is absent and unmeasured phases are omitted.
+			await session.prompt("hello");
 			expect(
 				timingEntries()
 					.map((entry) => entry.phase)
@@ -246,31 +241,68 @@ describe("request timing", () => {
 			).toBe("prompt-built,first-byte,first-token,stream-done");
 			expect(timingEntries().at(-1)).toMatchObject({
 				outcome: "done",
-				sessionId: created[0].sessionManager.getSessionId(),
+				sessionId: session.sessionManager.getSessionId(),
 			});
-		} finally {
-			for (const session of created) session.dispose();
-			rmSync(dir, { recursive: true, force: true });
-			process.env.PRIME_AGENT_CODING_AGENT_DIR = ambientAgentDir;
-		}
+		});
+	});
+
+	it("#268: keeps dispatch timing for unchanged and goal-projected context", async () => {
+		await withFauxSession(true, async ({ agent }) => {
+			const oldReminder = createGoalContextMessage(
+				{ ...emptyGoalState(), status: "active", active: true, goalId: "old-goal", objective: "old objective" },
+				"continuation",
+			);
+			vi.useFakeTimers({ toFake: ["performance"] });
+			try {
+				for (const message of [fauxAssistantMessage("unchanged"), oldReminder]) {
+					const transformed = await agent.transformContext!([message]);
+					vi.advanceTimersByTime(12);
+					const projected = await agent.convertToLlm(transformed);
+					expect(projected).toMatchObject([
+						{
+							content: [
+								{ type: "text", text: message.role === "assistant" ? "unchanged" : "[earlier goal turn]" },
+							],
+						},
+					]);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(timingEntries()).toMatchObject([
+				{ phase: "prompt-built", phaseMs: 12 },
+				{ phase: "prompt-built", phaseMs: 12 },
+			]);
+		});
 	});
 });
 
-async function promptOnFauxSession(dir: string, requestTiming: boolean, created: AgentSession[]) {
+async function withFauxSession(requestTiming: boolean, run: (session: AgentSession) => Promise<void>): Promise<void> {
+	// Isolate the ambient agent dir so the harness digest renders empty state.
+	const dir = mkdtempSync(join(tmpdir(), "pi-request-timing-"));
+	const ambientAgentDir = process.env.PRIME_AGENT_CODING_AGENT_DIR;
 	const faux = registerFauxProvider();
-	faux.setResponses([fauxAssistantMessage("ok")]);
-	const authStorage = AuthStorage.inMemory();
-	authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
-	const { session } = await createAgentSession({
-		cwd: dir,
-		agentDir: dir,
-		model: faux.getModel(),
-		authStorage,
-		modelRegistry: ModelRegistry.create(authStorage, join(dir, "models.json")),
-		sessionManager: SessionManager.inMemory(dir),
-		settingsManager: SettingsManager.inMemory({ requestTiming }),
-	});
-	created.push(session);
-	await session.prompt("hello");
-	faux.unregister();
+	let session: AgentSession | undefined;
+	try {
+		process.env.PRIME_AGENT_CODING_AGENT_DIR = dir;
+		faux.setResponses([fauxAssistantMessage("ok")]);
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
+		({ session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			model: faux.getModel(),
+			authStorage,
+			modelRegistry: ModelRegistry.create(authStorage, join(dir, "models.json")),
+			sessionManager: SessionManager.inMemory(dir),
+			settingsManager: SettingsManager.inMemory({ requestTiming }),
+		}));
+		await run(session);
+	} finally {
+		session?.dispose();
+		faux.unregister();
+		rmSync(dir, { recursive: true, force: true });
+		if (ambientAgentDir === undefined) delete process.env.PRIME_AGENT_CODING_AGENT_DIR;
+		else process.env.PRIME_AGENT_CODING_AGENT_DIR = ambientAgentDir;
+	}
 }
