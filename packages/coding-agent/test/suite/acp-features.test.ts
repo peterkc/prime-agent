@@ -801,7 +801,10 @@ function acpMcpHttpServer(name: string) {
 
 function acpMcpProvisioner(result: ExecuteResult): IpythonKernelProvisioner {
 	return {
-		ensure: vi.fn(async () => ({ execute: vi.fn(async (_code: string) => result) })),
+		ensure: vi.fn(async () => ({
+			execute: vi.fn(async (_code: string) => result),
+			takeIdleRestoreNotice: () => undefined,
+		})),
 	} as unknown as IpythonKernelProvisioner;
 }
 
@@ -886,6 +889,40 @@ describe("ACP mode regressions", () => {
 		await expect(
 			requireAcpMcpTool(listTool).execute("call-1", {}, undefined, undefined, {} as ExtensionToolContext),
 		).rejects.toThrow(expected);
+	});
+
+	it("prepends the idle restore notice to the first ACP MCP result only", async () => {
+		const notice = "[python-state-restored] Idle kernel restarted.";
+		const manager = {
+			execute: vi.fn(async () => ({ stdout: "[]\n", stderr: "", status: "ok", durationMs: 2 })),
+			takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(notice),
+		};
+		const provisioner = { ensure: async () => manager } as unknown as IpythonKernelProvisioner;
+		const [listTool] = createAcpMcpToolDefinitions([acpMcpHttpServer("task")], provisioner);
+		const list = () =>
+			requireAcpMcpTool(listTool).execute("call", {}, undefined, undefined, {} as ExtensionToolContext);
+
+		await expect(list()).resolves.toMatchObject({
+			content: [{ type: "text", text: `${notice}\n\n[]\n` }],
+			details: { stdout: "[]\n", status: "ok" },
+		});
+		await expect(list()).resolves.toMatchObject({ content: [{ type: "text", text: "[]\n" }] });
+	});
+
+	it("includes the idle restore notice once when ACP MCP execution rejects", async () => {
+		const notice = "[python-state-restored] Idle kernel restarted.";
+		const error = new Error("kernel execution rejected");
+		const manager = {
+			execute: vi.fn().mockRejectedValue(error),
+			takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(notice),
+		};
+		const provisioner = { ensure: async () => manager } as unknown as IpythonKernelProvisioner;
+		const [listTool] = createAcpMcpToolDefinitions([acpMcpHttpServer("task")], provisioner);
+		const list = () =>
+			requireAcpMcpTool(listTool).execute("call", {}, undefined, undefined, {} as ExtensionToolContext);
+
+		await expect(list()).rejects.toMatchObject({ message: `${notice}\n\n${error.message}` });
+		await expect(list()).rejects.toBe(error);
 	});
 
 	it("PR 2002: registers ACP MCP proxies per owner and releases them again", async () => {

@@ -309,6 +309,27 @@ describe("SettingsManager", () => {
 				{ shared: { type: "http", url: "https://global.shared/mcp" } },
 			],
 			[
+				"kernel idle shutdown stays global-only",
+				{ kernelIdleShutdownMinutes: 30 },
+				{ kernelIdleShutdownMinutes: 10 },
+				(manager) => manager.getKernelIdleShutdownMinutes(),
+				30,
+			],
+			[
+				"invalid kernel idle shutdown stays off",
+				{ kernelIdleShutdownMinutes: -1 },
+				{ kernelIdleShutdownMinutes: 10 },
+				(manager) => manager.getKernelIdleShutdownMinutes(),
+				"off",
+			],
+			[
+				"zero kernel idle shutdown stays off",
+				{ kernelIdleShutdownMinutes: 0 },
+				{ kernelIdleShutdownMinutes: 10 },
+				(manager) => manager.getKernelIdleShutdownMinutes(),
+				"off",
+			],
+			[
 				"idle eviction stays global-only",
 				{ idleEvictionMinutes: 60 },
 				{ idleEvictionMinutes: 30 },

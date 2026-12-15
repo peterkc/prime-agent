@@ -22,7 +22,7 @@ _EOF = object()
 class ReplProcess:
     """Drives one `python -m rlm.repl` subprocess over the JSON-lines protocol."""
 
-    def __init__(self, env: dict[str, str] | None = None) -> None:
+    def __init__(self, env: dict[str, str] | None = None, *, script: str | None = None) -> None:
         env = {
             **os.environ,
             "PYTHONPATH": SRC + os.pathsep + os.environ.get("PYTHONPATH", ""),
@@ -30,7 +30,7 @@ class ReplProcess:
         }
         self.spawned_at = time.monotonic()
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "rlm.repl"],
+            [sys.executable, "-m", "rlm.repl"] if script is None else [sys.executable, "-c", script],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -121,6 +121,19 @@ def wait_for_host_request(repl: ReplProcess, events: list[dict]) -> dict:
 
 def reply_ok(repl: ReplProcess, request: dict) -> None:
     repl.send({"type": "host_reply", "id": request["id"], "data": {"status": "ok", "result": {}}})
+
+
+class IdleQueueTest(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_shutdown_declines_a_queued_request(self):
+        from rlm import repl
+
+        queue = asyncio.Queue()
+        request = {"type": "list_names", "id": "next"}
+        queue.put_nowait(request)
+        with mock.patch.object(repl, "_runtime_threads", set(threading.enumerate())):
+            reason = repl._idle_decline_reason(queue)
+        self.assertEqual(reason, "a request is in flight")
+        self.assertEqual(queue.get_nowait(), request)
 
 
 class ReplTest(unittest.TestCase):
@@ -1483,6 +1496,329 @@ class ReplTest(unittest.TestCase):
             display = self.repl.read_event()
         self.assertEqual(display["id"], "det")
         self.assertEqual(display["data"], {"text/plain": "late"})
+
+    def idle_shutdown_reply(self, *, prune_oversized: bool = False) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.repl.send(
+                {
+                    "type": "idle_shutdown",
+                    "id": "idle",
+                    "path": os.path.join(tmp, "state.dill"),
+                    "manifest_path": os.path.join(tmp, "state.json"),
+                    "prune_oversized": prune_oversized,
+                }
+            )
+            return self.repl.until_done("idle")[-1]
+
+    def test_ready_omits_idle_shutdown_on_an_unsupported_platform(self):
+        runtime = ReplProcess(
+            script=(
+                "import sys\n"
+                "from rlm import repl\n"
+                "platform = sys.platform\n"
+                "send = repl._send\n"
+                "def restored_send(frame):\n"
+                "    sys.platform = platform\n"
+                "    send(frame)\n"
+                "repl._send = restored_send\n"
+                "sys.platform = 'unsupported'\n"
+                "repl.main()\n"
+            )
+        )
+        self.addCleanup(runtime.close)
+        ready, _ = runtime.ready()
+        self.assertEqual(ready["event"], "ready")
+        self.assertNotIn("idle_shutdown", ready)
+        self.assertEqual(runtime.shutdown(), 0)
+
+    def test_ready_does_not_load_concurrent_futures(self):
+        runtime = ReplProcess(
+            script=(
+                "import sys\n"
+                "from rlm import repl\n"
+                "send = repl._send\n"
+                "def inspect_ready(frame):\n"
+                "    if frame['event'] == 'ready':\n"
+                "        frame['imported_futures'] = "
+                "'concurrent.futures' in sys.modules\n"
+                "    send(frame)\n"
+                "repl._send = inspect_ready\n"
+                "repl.main()\n"
+            )
+        )
+        self.addCleanup(runtime.close)
+        ready, _ = runtime.ready()
+        self.assertFalse(ready["imported_futures"])
+        self.assertEqual(runtime.shutdown(), 0)
+
+    def test_idle_shutdown_requires_and_uses_pgrep_from_startup_path(self):
+        for available in (False, True):
+            with self.subTest(available=available), tempfile.TemporaryDirectory() as tmp:
+                probe = Path(tmp, "pgrep")
+                called = Path(tmp, "called")
+                if available:
+                    probe.write_text(f'#!/bin/sh\nprintf used > "{called}"\nexit 1\n')
+                    probe.chmod(0o700)
+                runtime = ReplProcess(env={"PATH": tmp})
+                try:
+                    ready, _ = runtime.ready()
+                    if not available:
+                        self.assertNotIn("idle_shutdown", ready)
+                        self.assertEqual(runtime.shutdown(), 0)
+                        continue
+                    self.assertIs(ready.get("idle_shutdown"), True)
+                    cell = "import os as _os\n_os.environ['PATH'] = ''"
+                    self.assertEqual(runtime.execute("env", cell)[-1]["status"], "ok")
+                    runtime.send(
+                        {
+                            "type": "idle_shutdown",
+                            "id": "idle",
+                            "path": os.path.join(tmp, "state.dill"),
+                            "manifest_path": os.path.join(tmp, "state.json"),
+                        }
+                    )
+                    reply = runtime.until_done("idle")[-1]
+                    self.assertEqual(reply["status"], "ok", reply)
+                    self.assertEqual(called.read_text(), "used")
+                    self.assertEqual(runtime.proc.wait(timeout=10), 0)
+                finally:
+                    runtime.close()
+
+    def test_idle_shutdown_parks_after_default_executor_work_finishes(self):
+        events = self.repl.execute(
+            "work",
+            "import asyncio\nawait asyncio.to_thread(int, '42')",
+        )
+        self.assertEqual(one(events, "result")["text"], "42")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "ok", reply)
+        self.assertEqual(self.repl.proc.wait(timeout=10), 0)
+
+    def test_idle_shutdown_declines_while_default_executor_job_runs(self):
+        self.assert_idle_declines(
+            "import asyncio, threading\n"
+            "_gate = threading.Event()\n"
+            "_job = asyncio.get_running_loop().run_in_executor("
+            "None, _gate.wait)",
+            "a background thread is still running",
+            "_gate.set(); await _job; 42",
+        )
+
+    def assert_idle_declines(self, setup, reason, cleanup):
+        self.assertEqual(self.repl.execute("setup", setup)[-1]["status"], "ok")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "error", reply)
+        self.assertEqual(reply["reason"], reason)
+        result = self.repl.execute("resume", cleanup)
+        self.assertEqual(one(result, "result")["text"], "42")
+
+    def test_idle_shutdown_declines_while_a_user_thread_runs(self):
+        self.assert_idle_declines(
+            "import threading\n"
+            "_gate = threading.Event()\n"
+            "_thread = threading.Thread(target=_gate.wait, daemon=True, "
+            "name='asyncio_0')\n"
+            "_thread.start()",
+            "a background thread is still running",
+            "_gate.set(); _thread.join(); 42",
+        )
+
+    def test_idle_shutdown_declines_while_a_callback_is_scheduled(self):
+        self.assert_idle_declines(
+            "import asyncio\n_handle = asyncio.get_running_loop().call_later(3600, print)",
+            "an asyncio callback is still scheduled",
+            "_handle.cancel(); 42",
+        )
+
+    def test_idle_shutdown_declines_a_pruning_request(self):
+        reply = self.idle_shutdown_reply(prune_oversized=True)
+        self.assertEqual(reply["status"], "error", reply)
+        self.assertEqual(reply["reason"], "idle shutdown does not prune variables")
+        self.assertEqual(one(self.repl.execute("use", "42"), "result")["text"], "42")
+
+    def test_idle_shutdown_ignores_a_timer_cancelled_during_snapshot(self):
+        events = self.repl.execute(
+            "setup",
+            "import asyncio as _asyncio\n"
+            "class _CancelsTimer:\n"
+            "    def __reduce__(self):\n"
+            "        loop = _asyncio.get_running_loop()\n"
+            "        loop.call_later(3600, print).cancel()\n"
+            "        return int, (42,)\n"
+            "kept = _CancelsTimer()",
+        )
+        self.assertEqual(events[-1]["status"], "ok")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "ok", reply)
+        self.assertEqual(self.repl.proc.wait(timeout=10), 0)
+
+    def test_idle_shutdown_declines_while_asyncio_server_is_listening(self):
+        self.assert_idle_declines(
+            "import asyncio\n"
+            "_server = await asyncio.start_server(\n"
+            "    client_connected_cb=print, host='127.0.0.1', port=0,\n)",
+            "asyncio I/O is still registered",
+            "_server.close(); await _server.wait_closed(); 42",
+        )
+
+    def test_idle_shutdown_declines_while_a_signal_handler_is_registered(self):
+        self.assert_idle_declines(
+            "import asyncio, signal\nasyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, print)",
+            "an asyncio signal handler is still registered",
+            "asyncio.get_running_loop().remove_signal_handler(signal.SIGUSR1); 42",
+        )
+
+    def test_idle_shutdown_declines_while_an_interval_timer_is_armed(self):
+        for timer in ("ITIMER_REAL", "ITIMER_VIRTUAL", "ITIMER_PROF"):
+            with self.subTest(timer=timer):
+                self.assert_idle_declines(
+                    f"import signal\nsignal.setitimer(signal.{timer}, 3600, 3600)",
+                    "a signal timer is still armed",
+                    f"signal.setitimer(signal.{timer}, 0); 42",
+                )
+
+    def test_idle_shutdown_fails_closed_when_signal_checks_are_unreadable(self):
+        for target, reason in (
+            ("asyncio.get_running_loop(), '_signal_handlers', None", "asyncio signal registrations unavailable"),
+            ("signal, 'getitimer', side_effect=OSError('timer unavailable')", "timer unavailable"),
+        ):
+            with self.subTest(target=target):
+                self.assert_idle_declines(
+                    "import asyncio, signal\n"
+                    "from unittest.mock import patch\n"
+                    f"_patch = patch.object({target})\n"
+                    "_patch.start()",
+                    f"idle check failed: {reason}",
+                    "_patch.stop(); 42",
+                )
+
+    def test_idle_shutdown_fails_closed_when_selector_is_unreadable(self):
+        self.assert_idle_declines(
+            "import asyncio\n"
+            "from unittest.mock import patch\n"
+            "_selector = asyncio.get_running_loop()._selector\n"
+            "_patch = patch.object(_selector, 'get_map', return_value=None)\n"
+            "_patch.start()",
+            "idle check failed: asyncio selector registrations unavailable",
+            "_patch.stop(); 42",
+        )
+
+    def test_idle_shutdown_declines_while_a_host_reply_is_pending(self):
+        self.assert_idle_declines(
+            "import asyncio\n"
+            "from rlm import repl as _repl\n"
+            "_repl._pending_host['test'] = "
+            "asyncio.get_running_loop().create_future()",
+            "host requests are pending or the connection is closing",
+            "_repl._pending_host.pop('test').cancel(); 42",
+        )
+
+    def test_idle_shutdown_rechecks_work_started_by_a_pickle_hook(self):
+        self.assert_idle_declines(
+            "import asyncio\n"
+            "class _StartsWork:\n"
+            "    def __reduce__(self):\n"
+            "        self.handle = asyncio.get_running_loop().call_later("
+            "3600, print)\n"
+            "        return int, (42,)\n"
+            "work = _StartsWork()",
+            "an asyncio callback is still scheduled",
+            "work.handle.cancel(); 42",
+        )
+
+    def test_idle_shutdown_leaves_untracked_child_untouched(self):
+        events = self.repl.execute(
+            "spawn",
+            "import subprocess, sys\n"
+            "_child = subprocess.Popen([sys.executable, '-c', "
+            "'import sys; sys.stdin.read()'], stdin=subprocess.PIPE)",
+        )
+        self.assertEqual(events[-1]["status"], "ok")
+        try:
+            reply = self.idle_shutdown_reply()
+            self.assertEqual(reply["status"], "error")
+            reason = (
+                "a child process is still running"
+                if sys.platform in ("darwin", "linux")
+                else "child process probe is unsupported on this platform"
+            )
+            self.assertEqual(reply["reason"], reason)
+            events = self.repl.execute("inspect", "_child.poll() is None")
+            self.assertEqual(one(events, "result")["text"], "True")
+        finally:
+            self.repl.execute("release", "_child.stdin.close(); _child.wait()")
+
+    def test_idle_shutdown_declines_while_asyncio_task_exists(self):
+        events = self.repl.execute(
+            "start", "import asyncio\n_gate = asyncio.Event()\n_task = asyncio.create_task(_gate.wait())"
+        )
+        self.assertEqual(events[-1]["status"], "ok")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "error")
+        self.assertEqual(reply["reason"], "an asyncio task is still running")
+        events = self.repl.execute("join", "_gate.set(); await _task; 42")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def test_idle_shutdown_fails_closed_when_child_probe_fails(self):
+        events = self.repl.execute(
+            "break_probe",
+            "import subprocess\n"
+            "from unittest.mock import patch\n"
+            "_patch = patch.object(subprocess, 'run', "
+            "side_effect=OSError('probe unavailable'))\n"
+            "_patch.start()",
+        )
+        self.assertEqual(events[-1]["status"], "ok")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "error")
+        expected = (
+            "idle check failed: probe unavailable"
+            if sys.platform in ("darwin", "linux")
+            else "child process probe is unsupported on this platform"
+        )
+        self.assertEqual(reply["reason"], expected)
+        events = self.repl.execute("use", "_patch.stop(); 42")
+        self.assertEqual(one(events, "result")["text"], "42")
+
+    def assert_idle_declines_child_probe(self, status: int, stderr: bytes):
+        self.assert_idle_declines(
+            "import subprocess\n"
+            "from unittest.mock import patch\n"
+            "_probe = subprocess.CompletedProcess(\n"
+            f"    ['pgrep'], {status}, stdout=b'', stderr={stderr!r}\n"
+            ")\n"
+            "_patch = patch.object(subprocess, 'run', return_value=_probe)\n"
+            "_patch.start()",
+            f"child process probe failed (status {status})",
+            "_patch.stop(); 42",
+        )
+
+    def test_idle_shutdown_declines_pgrep_no_match_with_stderr(self):
+        self.assert_idle_declines_child_probe(1, b"pgrep warning")
+
+    def test_idle_shutdown_declines_pgrep_exit_two(self):
+        self.assert_idle_declines_child_probe(2, b"")
+
+    def test_idle_shutdown_declines_on_snapshot_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.repl.send(
+                {
+                    "type": "idle_shutdown",
+                    "id": "idle",
+                    "path": tmp,
+                    "manifest_path": os.path.join(tmp, "state.json"),
+                }
+            )
+            reply = self.repl.until_done("idle")[-1]
+            self.assertEqual(reply["status"], "error")
+            expected = (
+                "state snapshot failed: write failed:"
+                if sys.platform in ("darwin", "linux")
+                else "child process probe is unsupported on this platform"
+            )
+            self.assertTrue(reply["reason"].startswith(expected), reply)
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+        self.assertEqual(one(self.repl.execute("use", "42"), "result")["text"], "42")
 
     def test_shutdown_after_mcp_import_exits_cleanly(self):
         events = self.repl.execute("mcp-import", "import rlm.mcp")

@@ -22,16 +22,17 @@ export function acpMcpToolNames(servers: readonly AcpMcpServerConfig[]): string[
 	return names;
 }
 
-function executionResult(result: ExecuteResult) {
+function executionResult(result: ExecuteResult, notice: string | undefined) {
 	let text = result.stdout;
 	if (result.stderr) text += `${text ? "\n" : ""}${result.stderr}`;
 	if (result.result) text += `${text ? "\n" : ""}${result.result}`;
 	if (result.error) text += `${text ? "\n" : ""}${result.error.traceback.join("\n")}`;
+	const prefix = notice ? `${notice}\n\n` : "";
 	if (result.status !== "ok") {
-		throw new Error(text || `MCP kernel execution ${result.status}`);
+		throw new Error(prefix + (text || `MCP kernel execution ${result.status}`));
 	}
 	return {
-		content: [{ type: "text" as const, text: text || "(empty)" }],
+		content: [{ type: "text" as const, text: prefix + (text || "(empty)") }],
 		details: {
 			durationMs: result.durationMs,
 			status: result.status,
@@ -44,7 +45,12 @@ function executionResult(result: ExecuteResult) {
 
 async function executeMcpCode(provisioner: IpythonKernelProvisioner, code: string, signal: AbortSignal | undefined) {
 	const manager = await provisioner.ensure(() => {}, signal);
-	return executionResult(await manager.execute(code, { signal }));
+	const result = await manager.execute(code, { signal }).catch((error: unknown) => {
+		const notice = manager.takeIdleRestoreNotice();
+		if (!notice) throw error;
+		throw new Error(`${notice}\n\n${error instanceof Error ? error.message : String(error)}`, { cause: error });
+	});
+	return executionResult(result, manager.takeIdleRestoreNotice());
 }
 
 export function createAcpMcpToolDefinitions(

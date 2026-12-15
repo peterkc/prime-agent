@@ -19,7 +19,13 @@ import {
 	ReplKernelManager,
 	type ScratchIndex,
 } from "../kernel/index.js";
-import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
+import {
+	kernelNotice,
+	manifestPathIn,
+	type RestoreResult,
+	readSnapshotManifest,
+	snapshotPathIn,
+} from "../kernel/state-snapshot.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 import type { CodemodeNestedCall } from "./codemode.js";
@@ -333,6 +339,7 @@ export interface IpythonToolOptions {
 	pythonSkills?: readonly PythonSkillRuntimeInfo[];
 	/** Per-session artifact dir where the kernel namespace snapshot is stored. Omit to disable snapshots. */
 	snapshotDir?: string;
+	kernelIdleShutdownMinutes?: number | "off";
 	/** Resolves before this kernel starts — e.g. the previous provisioner's dispose, so a
 	 * /reload's old-kernel snapshot flush can't race the new kernel's restore. */
 	readyGate?: Promise<unknown>;
@@ -542,6 +549,13 @@ export class IpythonKernelProvisioner {
 				snapshot: snapshotDir
 					? { path: snapshotPathIn(snapshotDir), manifestPath: manifestPathIn(snapshotDir) }
 					: undefined,
+				kernelIdleShutdownMinutes: this.options?.kernelIdleShutdownMinutes,
+				onIdleRestore: snapshotDir
+					? (result, idleSaveCrashed) => {
+							this._lastRestore = result ?? undefined;
+							return formatIdleRestoreNotice(snapshotDir, result, idleSaveCrashed);
+						}
+					: undefined,
 				stderrLogPath: snapshotDir ? join(snapshotDir, "kernel-stderr.log") : undefined,
 				bootstrapCode,
 			});
@@ -677,6 +691,33 @@ async function executeWithBusyKernelChoice(
 	}
 }
 
+function formatIdleRestoreNotice(snapshotDir: string, result: RestoreResult | null, idleSaveCrashed: boolean): string {
+	const lost = new Set(result?.failed.map(({ name }) => name));
+	let diagnostics = "";
+	try {
+		const manifest = readSnapshotManifest(snapshotDir);
+		if (!result && manifest.savedNames) {
+			for (const name of manifest.savedNames) lost.add(name);
+		}
+		for (const { name } of manifest.skipped) lost.add(name);
+	} catch {
+		diagnostics = " The snapshot manifest could not be read; some lost names may not be listed.";
+	}
+	for (const name of result?.restored ?? []) lost.delete(name);
+	const outcome = result
+		? `Saved values were restored for ${result.restored.length} names.`
+		: "The saved state could not be restored. Re-create any variables, imports, or loaded data you need.";
+	const restart = idleSaveCrashed
+		? "Your Python kernel stopped unexpectedly while idle. Changes since the last save may be lost."
+		: "Your Python kernel restarted in this session after being idle.";
+	return kernelNotice(
+		"[python-state-restored]",
+		`${restart} ${outcome} Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.${diagnostics}`,
+		"These could not be restored and must be recreated if needed",
+		[...lost],
+	);
+}
+
 /** Turn kernel image attachments into `ImageContent` blocks; non-image types are dropped. */
 export function imageBlocksFromAttachments(attachments: readonly KernelAttachment[] | undefined): ImageContent[] {
 	if (!attachments) return [];
@@ -765,6 +806,9 @@ export function createIpythonToolDefinition(
 					text = text ? `${KERNEL_RESTART_NOTICE}\n\n${text}` : KERNEL_RESTART_NOTICE;
 				}
 
+				const notice = provisioner.manager?.takeIdleRestoreNotice();
+				if (notice) text = text ? `${notice}\n\n${text}` : notice;
+
 				const imageBlocks = imageBlocksFromAttachments(r.attachments);
 				const content: (TextContent | ImageContent)[] = [{ type: "text", text: text || "" }, ...imageBlocks];
 
@@ -787,6 +831,15 @@ export function createIpythonToolDefinition(
 					},
 					isError: r.status === "error" || r.status === "aborted",
 					...(r.terminate ? { terminate: true } : {}),
+				};
+			} catch (error) {
+				const notice = provisioner.manager?.takeIdleRestoreNotice();
+				if (!notice) throw error;
+				const message = error instanceof Error ? error.message : String(error);
+				return {
+					content: [{ type: "text", text: `${notice}\n\n${message}` }],
+					details: { status: "error" },
+					isError: true,
 				};
 			} finally {
 				if (hasWorkingMessage) {

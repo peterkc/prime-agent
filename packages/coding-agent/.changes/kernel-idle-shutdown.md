@@ -1,0 +1,1 @@
+- Added an opt-in setting to stop idle Python kernels and restore their saved state on the next cell.

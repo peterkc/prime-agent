@@ -201,13 +201,8 @@ import {
 } from "./goals.js";
 import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ, guardedOrigins, isGuardedResponse } from "./guarded-turn.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type {
-	HostRequestHandlers,
-	KernelSentAgentMessage,
-	PythonToolCallContext,
-	ScratchIndex,
-} from "./kernel/index.js";
-import { manifestPathIn, type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
+import type { HostRequestHandlers, KernelSentAgentMessage, PythonToolCallContext } from "./kernel/index.js";
+import { kernelNotice, type RestoreResult, readSnapshotManifest, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
 import {
@@ -1277,41 +1272,6 @@ async function readKernelNoticeField<T>(read: (signal: AbortSignal) => Promise<T
 	}
 }
 
-function kernelNotice(
-	header: string,
-	description: string,
-	listLabel: string,
-	names: readonly string[],
-	index?: ScratchIndex | null,
-): string {
-	const shown = names.slice(0, 20).map((name) => name.slice(0, 3001));
-	const entries =
-		index?.entries
-			.slice(0, 20)
-			.map(([name, purpose]) =>
-				`${name.slice(0, 118)}: ${purpose}`.slice(0, 120).replace(/[\r\n\u2028\u2029]/g, " "),
-			) ?? [];
-	for (;;) {
-		const lines = [header, "", description];
-		if (names.length) {
-			const omitted = names.length - shown.length;
-			lines.push(`${listLabel}: ${[...shown, ...(omitted ? [`and ${omitted} more`] : [])].join(", ")}.`);
-		}
-		if (index === null) lines.push("The scratch_index is unavailable.");
-		else if (index?.status === "ignored")
-			lines.push("scratch_index was ignored: it must be a plain dict of str to str.");
-		else if (index?.total) {
-			lines.push("scratch_index:", ...entries);
-			if (index.total > entries.length) lines.push(`and ${index.total - entries.length} more`);
-		}
-		lines.push("Run dir() in ipython for the full list of names.");
-		const content = lines.join("\n");
-		if (content.length <= 3000) return content;
-		if (entries.length) entries.pop();
-		else shown.pop();
-	}
-}
-
 /**
  * No-model sentinel for a tombstoned run-less deletion: mirrors the agent core's
  * unknown/unknown placeholder. Only the snapshot's `provider/id` string reads it.
@@ -2215,6 +2175,8 @@ export class AgentSession {
 			await this.agent.waitForIdle();
 			await this._agentEventQueue;
 			const manager = this._ipythonKernelProvisioner?.manager;
+			const parking = manager?.waitForIdleShutdown();
+			if (parking) await parking;
 			if (!manager?.isRunning) return;
 			const code = [
 				"import importlib as _prime_importlib",
@@ -9905,25 +9867,47 @@ export class AgentSession {
 
 	private async _syncKernelStateAfterCompaction(): Promise<void> {
 		const provisioner = this._ipythonKernelProvisioner;
-		if (!provisioner?.hasRunningKernel) return;
-		const pruned = await provisioner.pruneOversizedVariables().catch(() => null);
-		const names = await readKernelNoticeField((signal) => provisioner.listNamespaceNames(signal));
-		const index =
-			names === null ? undefined : await readKernelNoticeField((signal) => provisioner.readScratchIndex(signal));
-		if (!provisioner.hasRunningKernel) return;
-		const detail =
-			names === null
-				? "The name listing is unavailable."
-				: names.length
-					? `${names.length} names are defined.`
-					: "You have not defined any names yet.";
-		const content = kernelNotice(
-			"[python-state]",
-			`Your Python kernel persisted through compaction. ${detail}`,
-			"Variables above the per-variable snapshot limit were removed",
-			pruned ?? [],
-			index,
-		);
+		if (!provisioner) return;
+		const parking = provisioner.manager?.waitForIdleShutdown();
+		if (parking) await parking;
+		let content: string;
+		if (provisioner.hasRunningKernel) {
+			const pruned = await provisioner.pruneOversizedVariables().catch(() => null);
+			const names = await readKernelNoticeField((signal) => provisioner.listNamespaceNames(signal));
+			const index =
+				names === null ? undefined : await readKernelNoticeField((signal) => provisioner.readScratchIndex(signal));
+			if (!provisioner.hasRunningKernel) return;
+			const detail =
+				names === null
+					? "The name listing is unavailable."
+					: names.length
+						? `${names.length} names are defined.`
+						: "You have not defined any names yet.";
+			content = kernelNotice(
+				"[python-state]",
+				`Your Python kernel persisted through compaction. ${detail}`,
+				"Variables above the per-variable snapshot limit were removed",
+				pruned ?? [],
+				index,
+			);
+		} else if (provisioner.manager?.isParkedForIdle && this._ipythonKernelSnapshotDir) {
+			let names: readonly string[] | null = null;
+			try {
+				names = readSnapshotManifest(this._ipythonKernelSnapshotDir).savedNames;
+			} catch {
+				// The kernel can still try to restore the payload even if the manifest is unavailable.
+			}
+			const detail =
+				names === null ? "The list of saved names is unavailable." : `${names.length} names were saved.`;
+			content = kernelNotice(
+				"[python-state]",
+				`Your Python kernel stopped while idle. The next cell will try to restore its saved values. ${detail}`,
+				"Saved names",
+				names ?? [],
+			);
+		} else {
+			return;
+		}
 		const message = {
 			role: "custom" as const,
 			customType: IPYTHON_STATE_CUSTOM_TYPE,
@@ -9957,19 +9941,12 @@ export class AgentSession {
 			return false;
 		});
 
-		let skipped: Array<{ name: string; reason: string }> = [];
+		let skippedNames: string[] = [];
 		if (includeSnapshotDiagnostics && this._ipythonKernelSnapshotDir) {
 			try {
-				const manifest: unknown = JSON.parse(readFileSync(manifestPathIn(this._ipythonKernelSnapshotDir), "utf8"));
-				if (manifest && typeof manifest === "object" && "skipped" in manifest && Array.isArray(manifest.skipped)) {
-					skipped = manifest.skipped.filter(
-						(entry): entry is { name: string; reason: string } =>
-							entry !== null &&
-							typeof entry === "object" &&
-							typeof entry.name === "string" &&
-							typeof entry.reason === "string",
-					);
-				}
+				skippedNames = readSnapshotManifest(this._ipythonKernelSnapshotDir)
+					.skipped.filter(({ reason }) => reason !== undefined)
+					.map(({ name }) => name);
 			} catch (error) {
 				void this.sendCustomMessage(
 					{
@@ -9983,7 +9960,7 @@ export class AgentSession {
 		}
 		const restoredNames = new Set(result.restored);
 		const lostNames = [
-			...new Set([...result.failed, ...skipped].map(({ name }) => name).concat(previouslyLost)),
+			...new Set([...result.failed.map(({ name }) => name), ...skippedNames, ...previouslyLost]),
 		].filter((name) => !restoredNames.has(name));
 		const description = result.restored.length
 			? `Your Python kernel state was revived from your previous session. ${result.restored.length} names were restored.`
@@ -12198,6 +12175,7 @@ export class AgentSession {
 				pythonSkills,
 				snapshotDir: this._ipythonKernelSnapshotDir,
 				readyGate: previousDispose,
+				kernelIdleShutdownMinutes: this.settingsManager.getKernelIdleShutdownMinutes(),
 				onRestore: notifyRestore
 					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,

@@ -194,3 +194,15 @@ Both `absent` and `ignored` return `entries: []` and `total: 0`.
 
 `shutdown` (or stdin EOF) kills live `rlm.bash` child process groups, replies
 `done` (when the request carried an id), stops the loop, and exits 0.
+
+A `ready` frame with `idle_shutdown: true` also supports `idle_shutdown`
+with the same `id`, paths, and optional byte caps as `snapshot` (without
+pruning). The runtime checks for live work, saves a snapshot, then checks
+again before stopping. Any failed or unsupported check returns a `done`
+frame with `status: "error"` and a `reason`, without closing the runtime.
+Success returns `status: "ok"` followed by process exit. At the snapshot
+deadline, the host sends an `interrupt` with the idle request's id and stops
+waiting. An interrupted save returns `status: "error"` without closing the
+runtime. As with a normal snapshot, a hook that ignores SIGINT is not forcibly
+stopped. The host must honor a late success and tell any cell sent to that
+process to retry.

@@ -226,6 +226,7 @@ export interface Settings {
 	defaultServiceTier?: ServiceTier;
 	rlmMaxDepth?: number; // default for new sessions; unset falls through to RLM_MAX_DEPTH, then 2
 	idleEvictionMinutes?: number | "off"; // global daemon policy; default: 90
+	kernelIdleShutdownMinutes?: number | "off"; // global; default: off
 	autoReload?: "off" | "idle"; // global daemon policy; default: off
 	agentMessageTransport?: "native" | "cotal"; // global daemon policy; default: native
 	agentMessageCanWait?: boolean; // global daemon policy for new marked messages; default: true
@@ -970,6 +971,11 @@ export class SettingsManager {
 		this.globalSettings.rlmMaxDepth = maxDepth;
 		this.markModified("rlmMaxDepth");
 		this.save();
+	}
+
+	getKernelIdleShutdownMinutes(): number | "off" {
+		const value: unknown = this.globalSettings.kernelIdleShutdownMinutes;
+		return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : "off";
 	}
 
 	getIdleEvictionMinutes(): number | "off" {
