@@ -288,6 +288,7 @@ import {
 	saveHarnessState,
 } from "./refinement/index.js";
 import { digestReloadInputs, type ReloadArea, type ReloadLoadRecord } from "./reload-inputs.js";
+import { carryRequestTimingDispatch } from "./request-timing.js";
 import { resolveConfigValue } from "./resolve-config-value.js";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.js";
 import {
@@ -357,6 +358,7 @@ import type {
 import {
 	CURRENT_SESSION_VERSION,
 	getLatestCompactionEntry,
+	projectGoalContext,
 	type SessionHeader,
 	SessionManager,
 } from "./session-manager.js";
@@ -1716,6 +1718,11 @@ export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
+	private readonly _convertToLlm: Agent["convertToLlm"];
+	private _compactionGoalReminder?: {
+		readonly compactionId: string | undefined;
+		readonly message: CustomMessage<GoalContextDetails>;
+	};
 	private _serviceTierPreference: ServiceTier;
 	/** Runtime-only override; resume restores the effective level recorded in history. */
 	private _thinkingLevelPreference?: { readonly level: ThinkingLevel; readonly persist?: false };
@@ -2050,6 +2057,12 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this._convertToLlm = this.agent.convertToLlm;
+		this.agent.convertToLlm = (messages) => {
+			const projected = projectGoalContext(messages, this._goalState, (goal) => this._fallbackGoalReminder(goal));
+			if (projected !== messages) carryRequestTimingDispatch(messages, projected);
+			return this._convertToLlm(projected);
+		};
 		this._guardedFixture = config.guardedTurnFixture;
 		if (this._guardedFixture) this.agent.localResponseSource = this._selectGuardedTurn;
 		this.sessionManager = config.sessionManager;
@@ -3467,6 +3480,22 @@ export class AgentSession {
 			// Admission raced a pause; retry after another window.
 			this._armAutonomousSubagentKeepAlive();
 		}
+	}
+
+	private _fallbackGoalReminder(goal: GoalState): CustomMessage<GoalContextDetails> {
+		const compactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+		const previous = this._compactionGoalReminder;
+		if (
+			previous &&
+			previous.compactionId === compactionId &&
+			previous.message.details?.goalId === goal.goalId &&
+			previous.message.details?.objective === goal.objective
+		) {
+			return previous.message;
+		}
+		const message = createGoalContextMessage(goal, "continuation");
+		this._compactionGoalReminder = { compactionId, message };
+		return message;
 	}
 
 	/**
@@ -12859,7 +12888,7 @@ export class AgentSession {
 				serviceTier: clampServiceTier(options.model, options.serviceTier),
 				tools: [],
 			},
-			convertToLlm: this.agent.convertToLlm,
+			convertToLlm: this._convertToLlm,
 			transformContext: this.agent.transformContext,
 			streamFn: this.agent.streamFn,
 			getApiKey: this.agent.getApiKey,

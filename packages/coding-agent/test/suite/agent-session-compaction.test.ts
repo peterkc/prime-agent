@@ -26,6 +26,7 @@ import {
 } from "../../src/core/compaction/compaction.js";
 import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
+import { createGoalContextMessage } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
 import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { convertToLlm } from "../../src/core/messages.js";
@@ -63,6 +64,10 @@ type SessionCompactionInternals = {
 
 function internalsOf(harness: Harness): SessionCompactionInternals {
 	return harness.session as unknown as SessionCompactionInternals;
+}
+
+function continuationReminders(context: Context): string[] {
+	return context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: "));
 }
 
 function createUsage(totalTokens: number): Usage {
@@ -1651,6 +1656,246 @@ describe("AgentSession compaction", () => {
 
 		expect(harness.eventsOfType("compaction_end").find((event) => event.result)?.result).toBeDefined();
 		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("#268: shows one current goal in each continuation after the last reminder is compacted away", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const compactTool = {
+			...bigTool,
+			execute: async () => {
+				expect(sessionRef.current!.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+				return { content: [{ type: "text" as const, text: "checkpoint" }], details: {} };
+			},
+		};
+		const h = await createHarness({
+			initialGoal: { objective: "finish the artifact" },
+			tools: [compactTool, createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction("checkpoint summary")],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const requests: string[][] = [];
+		const rebuiltHasReminders: boolean[] = [];
+		const tokensAtCompaction: number[] = [];
+		const capture = (context: Context) => {
+			tokensAtCompaction.push(h.session.goalState.tokensUsed);
+			requests.push(continuationReminders(context));
+			rebuiltHasReminders.push(
+				h.session.messages.some((message) => message.role === "custom" && message.customType === "goal_context"),
+			);
+		};
+		const checkpoint = () => fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+		h.setResponses([
+			checkpoint(),
+			(context) => {
+				capture(context);
+				return checkpoint();
+			},
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("complete"),
+		]);
+
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+
+		const branch = h.sessionManager.getBranch();
+		const reminder = branch.findIndex(
+			(entry) => entry.type === "custom_message" && entry.customType === "goal_context",
+		);
+		const compactions = h.eventsOfType("compaction_end");
+		expect(reminder).toBeGreaterThanOrEqual(0);
+		expect(compactions.map(({ reason, result }) => [reason, result !== undefined])).toEqual([
+			["requested", true],
+			["requested", true],
+		]);
+		for (const { result } of compactions) {
+			expect(branch.findIndex((entry) => entry.id === result!.firstKeptEntryId)).toBeGreaterThan(reminder);
+		}
+		expect(requests).toEqual([
+			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
+			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
+		]);
+		expect(rebuiltHasReminders).toEqual([false, false]);
+		expect(tokensAtCompaction[1]).toBeGreaterThan(tokensAtCompaction[0]);
+		expect(requests.map(([text]) => text.match(/tokens used: (\d+)/)?.[1])).toEqual(tokensAtCompaction.map(String));
+	});
+
+	it("#268: a new goal continuation leaves the previous reminder byte-identical", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const h = await createHarness({
+			initialGoal: { objective: "ship the artifact" },
+			tools: [createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false } },
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const requests: string[][] = [];
+		h.setResponses([
+			(context) => {
+				requests.push(continuationReminders(context));
+				return fauxAssistantMessage("more work remains");
+			},
+			(context) => {
+				requests.push(continuationReminders(context));
+				return fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("complete"),
+		]);
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+		expect(requests).toHaveLength(2);
+		expect(requests[0]).toEqual([expect.stringContaining("tokens used: 0\n")]);
+		expect(requests[1]).toEqual([
+			requests[0][0],
+			expect.stringContaining("<objective>\nship the artifact\n</objective>"),
+		]);
+		expect(requests[1][1]).not.toBe(requests[0][0]);
+	});
+
+	it("#268: keeps the host-created goal reminder stable across a tool loop and history array replacement", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const objective = "ship the artifact";
+		const h = await createHarness({
+			tools: [bigTool, createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [
+				extensionCompaction(),
+				(pi) =>
+					pi.on("context", ({ messages }) => ({
+						messages: [userMessage("extension prefix", 1), ...messages],
+					})),
+			],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		h.setResponses([fauxAssistantMessage("seed reply")]);
+		await h.session.prompt("before the goal");
+		await h.session.compact();
+		h.session.handleGoalHostRequest("goal.create", { objective });
+		const reminders: string[][] = [];
+		const prefixes: string[][] = [];
+		const usage: number[] = [];
+		const capture = (context: Context, response: AssistantMessage) => {
+			usage.push(h.session.goalState.tokensUsed);
+			reminders.push(continuationReminders(context));
+			prefixes.push(context.messages.slice(0, 3).map(getMessageText));
+			return response;
+		};
+		h.setResponses([
+			(context) => {
+				h.session.agent.state.messages = structuredClone(h.session.messages);
+				return capture(context, fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }));
+			},
+			(context) =>
+				capture(
+					context,
+					fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" }),
+				),
+			fauxAssistantMessage("complete"),
+		]);
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+		expect(usage).toHaveLength(2);
+		expect(usage[1]).toBeGreaterThan(usage[0]);
+		expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
+		expect(reminders[1]).toEqual(reminders[0]);
+		expect(prefixes).toEqual(
+			reminders.map(([reminder]) => ["extension prefix", expect.stringContaining("auto compacted"), reminder]),
+		);
+	});
+
+	it.each(["uncompacted", "compacted"])(
+		"#268: resumes a stop-paused goal from a %s session with its reminder",
+		async (mode) => {
+			const goal = { objective: "ship the artifact" };
+			const original = await createHarness({
+				initialGoal: goal,
+				persistSession: true,
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [extensionCompaction()],
+			});
+			harnesses.push(original);
+			original.setResponses([
+				() => {
+					original.session.requestAbort({ userStop: true });
+					return fauxAssistantMessage("interrupted");
+				},
+			]);
+			await original.session.prompt("start working");
+			await original.session.waitForIdle();
+			expect(original.session.goalState.status).toBe("paused");
+			if (mode === "compacted") {
+				const { firstKeptEntryId } = await original.session.compact();
+				const branch = original.sessionManager.getBranch();
+				const reminder = branch.findIndex(
+					(entry) => entry.type === "custom_message" && entry.customType === "goal_context",
+				);
+				expect(reminder).toBeGreaterThanOrEqual(0);
+				expect(branch.findIndex((entry) => entry.id === firstKeptEntryId)).toBeGreaterThan(reminder);
+			}
+			const copy = join(original.tempDir, "goal-reopen.jsonl");
+			fs.copyFileSync(original.sessionManager.getSessionFile()!, copy);
+			const restored = await createHarness({ existingSessionFile: copy });
+			harnesses.push(restored);
+			expect(restored.session.goalState.status).toBe("paused");
+			const visibleGoalReminder = restored.session.messages.find(
+				(message) => message.role === "custom" && message.customType === "goal_context",
+			);
+
+			const reminders: string[][] = [];
+			restored.setResponses([
+				(context) => {
+					reminders.push(continuationReminders(context));
+					return fauxAssistantMessage("stop the fixture", { stopReason: "aborted" });
+				},
+			]);
+			await restored.session.prompt("resume work");
+			await restored.session.waitForHeadlessIdle();
+			expect(reminders).toEqual([[expect.stringContaining("<objective>\nship the artifact\n</objective>")]]);
+			if (mode === "compacted") expect(visibleGoalReminder).toBeUndefined();
+			else expect(visibleGoalReminder).toMatchObject({ display: true });
+		},
+	);
+
+	it("#268: continues without the other branch's goal after navigating to a compacted branch", async () => {
+		const h = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction()],
+		});
+		harnesses.push(h);
+		h.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("second reply")]);
+		await h.session.prompt("first prompt");
+		const forkPoint = h.sessionManager.getLeafId()!;
+		await h.session.prompt("second prompt");
+		await h.session.compact();
+		const compacted = h.sessionManager.getLeafId()!;
+
+		await h.session.navigateTree(forkPoint);
+		h.session.handleGoalHostRequest("goal.create", { objective: "different branch objective" });
+		await h.session.sendCustomMessage(createGoalContextMessage(h.session.goalState, "continuation"));
+		expect(h.session.messages.map(getMessageText)).toContainEqual(
+			expect.stringContaining("different branch objective"),
+		);
+
+		await h.session.navigateTree(compacted);
+		const requests: string[][] = [];
+		h.setResponses([
+			(context) => {
+				requests.push(context.messages.map(getMessageText));
+				return fauxAssistantMessage("ordinary reply");
+			},
+		]);
+		await h.session.prompt("continue on this branch");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toEqual(expect.arrayContaining(["second reply", "continue on this branch"]));
+		expect(
+			requests[0].some((text) => text.startsWith("[goal: ") || text.includes("different branch objective")),
+		).toBe(false);
+		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant" });
 	});
 
 	// Regression (BUG B): an assistant-text threshold stop reads as "task finished",

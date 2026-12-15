@@ -26,7 +26,7 @@ import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file
 import { isProcessAlive } from "../utils/child-process.js";
 import { readBytesSync, readLinesAsBuffers } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
-import { GOAL_CONTEXT_CUSTOM_TYPE } from "./goals.js";
+import { GOAL_CONTEXT_CUSTOM_TYPE, type GoalContextDetails, type GoalState } from "./goals.js";
 import {
 	type BashExecutionMessage,
 	BEADS_CONTEXT_CUSTOM_TYPE,
@@ -563,6 +563,55 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 		}
 	}
 	return null;
+}
+
+function goalContextDetails(details: unknown): GoalContextDetails | undefined {
+	const goal = details as GoalContextDetails | undefined;
+	return typeof goal?.goalId === "string" &&
+		(goal.kind === "continuation" || goal.kind === "objective_updated" || goal.kind === "budget_limit")
+		? goal
+		: undefined;
+}
+
+function goalPlaceholderContent(content: CustomMessage["content"]): CustomMessage["content"] {
+	const text = "[earlier goal turn]";
+	const images = Array.isArray(content) ? content.filter((block) => block.type === "image") : [];
+	return images.length ? [{ type: "text", text }, ...images] : text;
+}
+
+/** Project goal reminders for the model without changing saved or displayed messages. */
+export function projectGoalContext(
+	messages: AgentMessage[],
+	goal: GoalState,
+	fallback: (goal: GoalState) => CustomMessage,
+): AgentMessage[] {
+	let projected: AgentMessage[] | undefined;
+	let found = false;
+	for (const [i, message] of messages.entries()) {
+		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
+		const details = goalContextDetails(message.details);
+		if (!details) continue;
+		if (goal.goalId === details.goalId && goal.objective === details.objective) {
+			found = true;
+			continue;
+		}
+		projected ??= messages.slice();
+		projected[i] = {
+			role: "custom",
+			customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
+			content: goalPlaceholderContent(message.content),
+			display: false,
+			timestamp: message.timestamp,
+		};
+	}
+	if (!found && goal.status === "active" && goal.objective) {
+		const summaryIndex = messages.findIndex((message) => message.role === "compactionSummary");
+		if (summaryIndex !== -1) {
+			projected ??= messages.slice();
+			projected.splice(summaryIndex + 1, 0, fallback(goal));
+		}
+	}
+	return projected ?? messages;
 }
 
 export function buildSessionContext(
