@@ -194,6 +194,52 @@ Normal interactive sessions use resident workers:
 
 There is no fixed session, worker, client, or workload cap in this layer.
 
+### How SIGTERM stops the workers
+
+Workers run detached and watch the supervisor socket, so a supervisor that only exits is
+restarted by its own workers. On SIGTERM the supervisor first marks each worker as stopped
+on purpose, then stops it:
+
+```text
+kill -TERM <supervisor>
+      |
+      v
+1  choose the workers' fate once: handoff | preserve | archive
+      |    SIGTERM before handoff turns handoff into preserve
+      v
+2  for each worker: set its stop record in memory, then write it to the descriptor
+      v
+3  tell clients the daemon is shutting down
+      v
+4  stop each worker: ask it to shut down, force on timeout (known PIDs only);
+   delete its descriptor once it has exited
+      v
+5  disconnect clients, release the socket, exit 143
+```
+
+A worker that loses its supervisor connection checks its own stop record before it acts:
+
+```text
+supervisor connection lost
+      |
+      v
+matching stop record? (same PID, same token, stopped by SIGTERM)
+   yes --> exit without starting a supervisor
+   no  --> socket still accepts connections --> keep waiting
+           socket gone --> take the launch lock --> check the record again
+                                                --> start a replacement
+```
+
+| Signal or command      | Workers                          | Sessions             | Exit code |
+| ---------------------- | -------------------------------- | -------------------- | --------- |
+| SIGTERM                | stopped, with a stop record      | saved; reopen later  | 143       |
+| SIGINT or SIGHUP       | handed to the next supervisor    | stay live            | 130 / 129 |
+| `prime-agent shutdown` | stopped                          | archived             | 0         |
+
+Before the socket is prepared, no worker is loaded yet and a signal ends the process at once.
+If both writes of a stop record fail and the worker cannot be stopped either, that worker
+can outlive the supervisor.
+
 ## Client-Owned Workers
 
 Headless and ephemeral clients use the same worker runtime as interactive clients but give the worker a client-owned lifecycle:
