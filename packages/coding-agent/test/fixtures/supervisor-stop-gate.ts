@@ -100,6 +100,13 @@ if (isDaemonWorkerProcess()) {
 		prototype.processIdentity = function (...args) {
 			return this.shuttingDown ? "unknown" : processIdentity.apply(this, args);
 		};
+	} else if (race === "socket-lease") {
+		const lock = lockfile.lock;
+		lockfile.lock = (...args) => {
+			const acquired = lock(...args);
+			if (args[0] === socketPath) console.error("waiting for socket lease");
+			return acquired;
+		};
 	} else if (race === "launch") {
 		const launch = new AsyncLocalStorage<{ checks: number }>();
 		childProcess.spawn = new Proxy(childProcess.spawn, {

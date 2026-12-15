@@ -1064,7 +1064,8 @@ export class AgentDaemon {
 			);
 		} catch (error) {
 			if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
-			throw error;
+			this.log(`Could not read SIGTERM stop record ${descriptorPath}: ${String(error)}`);
+			return false;
 		}
 	}
 

@@ -942,7 +942,6 @@ export class DaemonSupervisor {
 	}
 
 	async start(): Promise<void> {
-		this.registerSignalHandlers();
 		try {
 			const agentDir = this.defaultSessionConfig.agentDir;
 			if (!agentDir) {
@@ -950,9 +949,9 @@ export class DaemonSupervisor {
 			}
 			this.socketLease = await acquireDaemonSocketPathLease(this.socketPath);
 			this.socketLease?.onCompromised((error) => this.handleSocketLeaseCompromised(error));
-			this.assertSupervisorServing();
+			this.assertSocketLeaseHeld();
 			await waitForDaemonStartupFence(this.socketPath);
-			this.assertSupervisorServing();
+			this.assertSocketLeaseHeld();
 			this.ownership = await acquireDaemonSupervisorOwnership({
 				socketPath: this.socketPath,
 				descriptorDir: this.descriptorDir,
@@ -963,7 +962,8 @@ export class DaemonSupervisor {
 			this.assertSocketLeaseHeld();
 			await prepareDaemonSocketPath(this.socketPath, this.socketLease);
 			this.preparedSocket = true;
-			this.assertSupervisorServing();
+			this.registerSignalHandlers();
+			this.assertSocketLeaseHeld();
 
 			mkdirSync(this.descriptorDir, { recursive: true, mode: 0o700 });
 			chmodSync(this.descriptorDir, 0o700);
@@ -972,6 +972,7 @@ export class DaemonSupervisor {
 			mkdirSync(this.snapshotCacheRoot, { recursive: true, mode: 0o700 });
 			this.commandJournal = new CommandRecoveryJournal(join(this.descriptorDir, "command-journal.jsonl"));
 			this.loadWorkerDescriptors();
+			this.assertSupervisorServing();
 			const workersToAdopt = [...this.workers.values()];
 
 			const direnvCommand = await this.loadStartEnvironment();
@@ -3010,7 +3011,9 @@ export class DaemonSupervisor {
 				// attached windows need the "update" reason to recover instead of dying.
 				// Capture the reason now: a later phase change must not rewrite it.
 				const closingReason: DaemonClosingReason = this.updateRestartPhase === "prepared" ? "update" : "shutdown";
-				setImmediate(() => void this.shutdown(0, { kind: "archive", force: command.force, reason: closingReason }));
+				setImmediate(
+					() => void this.shutdown(0, { kind: "archive", force: command.force === true, reason: closingReason }),
+				);
 				return success(command.id, "shutdown");
 			}
 			case "restart_readiness":

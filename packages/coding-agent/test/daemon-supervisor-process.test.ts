@@ -46,6 +46,7 @@ import { claimEnrollment } from "../src/modes/daemon/cotal/enrollment.js";
 import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/daemon-client.js";
 import type { DaemonCommand, DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
+import { acquireDaemonSocketPathLease } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import {
 	acquireDaemonShutdownAdmission,
@@ -1148,6 +1149,34 @@ export default function(pi) {
 		client.close();
 		await waitForSocketGone(socketPath);
 	});
+
+	// test-policy: allow conditional-or-disabled-test -- Windows does not use the Unix socket lease or deliver Unix signals.
+	it.skipIf(process.platform === "win32").each(["SIGINT", "SIGHUP", "SIGTERM"] as const)(
+		"exits by default on %s while waiting on a held startup socket lease",
+		async (signal) => {
+			const root = tempDir();
+			const socketPath = join(root, "daemon.sock");
+			const lease = await acquireDaemonSocketPathLease(socketPath);
+			const supervisor = spawnSupervisor(
+				join(root, "agent"),
+				socketPath,
+				root,
+				[],
+				{ PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: "socket-lease" },
+				resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
+			);
+			try {
+				await waitForSupervisorLog(supervisor, "waiting for socket lease");
+				const exited = once(supervisor, "exit", { signal: AbortSignal.timeout(5_000) });
+				supervisor.kill(signal);
+				await expect(exited).resolves.toEqual([null, signal]);
+			} finally {
+				if (supervisor.exitCode === null && supervisor.signalCode === null) supervisor.kill("SIGKILL");
+				await waitForExit(supervisor);
+				await lease?.release();
+			}
+		},
+	);
 
 	it("exits with status 1 after a startup failure without a signal", async () => {
 		const root = tempDir();

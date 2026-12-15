@@ -86,6 +86,8 @@ interface Fixture {
 		markReady(): void;
 		seedRosterLedger(): Promise<void>;
 		connectWorker(worker: object): Promise<void>;
+		preparedSocket: boolean;
+		assertSocketLeaseHeld(): void;
 		assertSupervisorServing(): void;
 		mesh?: { stop(): Promise<void>; disconnect(worker: object): void };
 		listen(): Promise<void>;
@@ -101,7 +103,11 @@ interface Fixture {
 			{
 				descriptor: { pid: number; lifecycle: string };
 				launchEnv: NodeJS.ProcessEnv;
-				client?: { request(command: { type: "shutdown" }, timeout: number): Promise<void>; close(): void };
+				client?: {
+					request(command: { type: "shutdown" }, timeout: number): Promise<void>;
+					requestWorker?(command: { type: "worker_archive_and_shutdown" }, timeout: number): Promise<void>;
+					close(): void;
+				};
 			}
 		>;
 	};
@@ -734,6 +740,76 @@ function writeWorkerDescriptor(f: Fixture, pid: number, processStartId: string |
 	return descriptorPath;
 }
 
+it("stops the previous generation on SIGTERM after socket preparation but before descriptor load", () =>
+	fixture(async (f) => {
+		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+			detached: true,
+			stdio: "ignore",
+		});
+		const closed = once(worker, "close");
+		try {
+			await once(worker, "spawn");
+			const pid = worker.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			const path = writeWorkerDescriptor(f, pid, processStartId);
+			const checkLease = f.internals.assertSocketLeaseHeld.bind(f.internals);
+			const assertLease = vi.spyOn(f.internals, "assertSocketLeaseHeld").mockImplementation(() => {
+				checkLease();
+				if (!f.internals.preparedSocket) return;
+				assertLease.mockRestore();
+				process.emit("SIGTERM", "SIGTERM");
+			});
+			const signals = childProcesses.signalProcessGroupOrProcess;
+			const records: unknown[] = [];
+			vi.spyOn(childProcesses, "signalProcessGroupOrProcess").mockImplementation((target, signal) => {
+				if (target === pid) records.push(JSON.parse(readFileSync(path, "utf8")));
+				return signals(target, signal);
+			});
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			await f.start();
+			expect(exit.mock.calls).toEqual([[143]]);
+			expect(records).toEqual([expect.objectContaining({ pid, stopRequestedBySigterm: true })]);
+			expect(await closed).toEqual([null, "SIGTERM"]);
+			expect(existsSync(path)).toBe(false);
+			expect(f.spawn.mock.calls).toEqual([]);
+		} finally {
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+			await closed;
+		}
+	}));
+
+it.each([
+	["false", 5000],
+	[true, 1000],
+] as const)("uses the expected archive shutdown grace for force=%j", (force, timeout) =>
+	fixture(async (f) => {
+		await f.start();
+		writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+		f.internals.loadWorkerDescriptors();
+		const requestWorker = vi.fn(async (_command: { type: "worker_archive_and_shutdown" }, _timeout: number) => {});
+		f.internals.workers.get("worker")!.client = { requestWorker, request: async () => {}, close() {} };
+		const exited = createDeferred<number | undefined>();
+		vi.spyOn(process, "exit").mockImplementation((code) => {
+			exited.resolve(code as number | undefined);
+			return undefined as never;
+		});
+		const client = new DaemonClient(f.socket);
+		try {
+			await client.connect();
+			await client.waitForHello();
+			expect(await client.request({ type: "shutdown", force: force as unknown as boolean })).toMatchObject({
+				success: true,
+			});
+			expect(await exited.promise).toBe(0);
+			expect(requestWorker.mock.calls).toEqual([[{ type: "worker_archive_and_shutdown" }, timeout]]);
+		} finally {
+			client.close();
+			await f.internals.shutdownPromise;
+		}
+	}),
+);
+
 it.each([
 	["verified", ["SIGTERM"], undefined],
 	["unverifiable", ["SIGTERM"], undefined],
@@ -960,7 +1036,7 @@ it.each(["cancelled adoption", "empty roster"] as const)("does not finish startu
 	}),
 );
 
-it("does not stop a rival owner's workers or remove its config on SIGTERM after startup fails", () =>
+it("does not intercept SIGTERM or touch a rival owner's workers if startup fails before socket preparation", () =>
 	fixture(async (f) => {
 		const rival = createServer();
 		try {
@@ -982,20 +1058,19 @@ it("does not stop a rival owner's workers or remove its config on SIGTERM after 
 					f.internals as unknown as { stopWorkersForSigterm(): Promise<void> },
 					"stopWorkersForSigterm",
 				);
-				const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+				const listeners = process.listeners("SIGTERM");
 				const startup = f.start();
 				void startup.catch(() => undefined);
 				try {
 					await Promise.race([catalog.reached, startup]);
-					process.emit("SIGTERM", "SIGTERM");
+					expect.soft(process.listeners("SIGTERM")).toEqual(listeners);
 				} finally {
 					catalog.release.resolve();
-					await startup;
+					await expect(startup).rejects.toThrow();
 				}
 				expect.soft(stopWorkers).not.toHaveBeenCalled();
 				expect(existsSync(configPath)).toBe(true);
 				expect(rival.listening).toBe(true);
-				expect(exit.mock.calls).toEqual([[143]]);
 			} finally {
 				await ownership.release();
 			}

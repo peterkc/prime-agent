@@ -49,6 +49,7 @@ import {
 	DaemonWorkerProbeTimeoutError,
 } from "../src/modes/daemon/daemon-worker-client.js";
 import {
+	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
 	DAEMON_WORKER_STARTUP_GATE_COMMIT,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 	type DaemonWorkerFrameHeader,
@@ -1826,6 +1827,40 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(daemon.canConnectToSupervisor).toHaveBeenCalledTimes(4);
 		expect(daemon.supervisorMonitorTimer).toBeDefined();
 	});
+
+	it.each(["invalid JSON", "read error"])(
+		"relaunches and applies the orphan exit window after a SIGTERM record %s",
+		async (kind) => {
+			vi.useFakeTimers();
+			const daemon = Object.assign(
+				createHarness(async () => false),
+				{
+					sessions: new Map(),
+					log: vi.fn(),
+					shutdown: vi.fn(async () => {
+						daemon.shuttingDown = true;
+					}),
+				},
+			);
+			const root = mkdtempSync(join(tmpdir(), "pa-stop-record-"));
+			supervisorRegistryDirs.add(root);
+			const socket = join(root, "daemon.sock");
+			const descriptor = join(root, "worker.json");
+			if (kind === "invalid JSON") writeFileSync(descriptor, "{");
+			else mkdirSync(descriptor);
+			vi.stubEnv(DAEMON_WORKER_RECOVERY_JOURNAL_ENV, join(root, "worker.recovery.jsonl"));
+			vi.stubEnv("PRIME_AGENT_INTERNAL_WORKER_SUPERVISOR_LOST_EXIT_MS", "0");
+			try {
+				daemon.scheduleSupervisorAvailabilityCheck(socket, 1500);
+				await settleSupervisorAvailabilityCheck(daemon, 1500);
+				expect(daemon.launchReplacementSupervisor).toHaveBeenCalledExactlyOnceWith(socket);
+				expect(daemon.shutdown).toHaveBeenCalledExactlyOnceWith(0);
+				expect(daemon.log).toHaveBeenCalledWith(expect.stringContaining(descriptor));
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
 
 	it("retries when shutdown admission lookup fails", async () => {
 		vi.useFakeTimers();
