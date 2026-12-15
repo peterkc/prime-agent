@@ -965,12 +965,9 @@ describe("daemon supervisor prompt admission ownership", () => {
 		const supervisor = createHarness({ updateRestartPhase: "prepared" });
 		(supervisor as unknown as Record<string, unknown>).shutdown = (
 			_exitCode: number,
-			_stopWorkers: boolean,
-			_relaunch: boolean,
-			forceWorkers: boolean,
-			closingReason?: string,
+			fate: { reason?: string; force?: boolean },
 		) => {
-			shutdownCalls.push({ closingReason, force: forceWorkers });
+			shutdownCalls.push({ closingReason: fate.reason, force: fate.force === true });
 			// The real method never returns (process.exit); match that without exiting.
 			return new Promise<never>(() => undefined);
 		};

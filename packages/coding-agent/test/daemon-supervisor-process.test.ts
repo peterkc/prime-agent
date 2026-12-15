@@ -1728,7 +1728,7 @@ export default function(pi) {
 		["SIGTERM while still listening: different PID", "still-listening", { pid: 1 }],
 		["SIGTERM while still listening: different token", "still-listening", { authenticationToken: "other" }],
 		["SIGTERM while still listening: ordinary stop", "still-listening", { stopRequestedBySigterm: false }],
-	] as const)("handles a disconnected worker on #261 %s", async (_name, race, recordOverride) => {
+	] as const)("handles a disconnected worker during shutdown: %s", async (_name, race, recordOverride) => {
 		const stillListening = race === "still-listening";
 		const archive = race === "archive-timeout";
 		const root = tempDir();
@@ -1761,7 +1761,7 @@ export default function(pi) {
 			else holds.add(socket);
 		});
 		try {
-			if (stillListening) await once(hold.listen(`${socketPath}.hold`), "listening");
+			if (stillListening || archive) await once(hold.listen(`${socketPath}.hold`), "listening");
 			await once(gate.listen(`${socketPath}.stop`), "listening");
 			const checking = once(gate, "connection", {
 				signal: AbortSignal.any([wait.signal, AbortSignal.timeout(10_000)]),
@@ -1796,18 +1796,18 @@ export default function(pi) {
 				expect(JSON.parse(record)).toMatchObject({ pid, stopRequestedBySigterm: true });
 				const override = Object.keys(recordOverride).length !== 0;
 				if (override) writeFileSync(descriptorPath, JSON.stringify({ ...JSON.parse(record), ...recordOverride }));
+				// The worker closes the gate after recording the check result (or exiting).
+				const checked = once(held!, "end", { signal: deadline });
 				held!.end();
-				const result = await Promise.race([
-					meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
-					meshPath(`${outcome}.checked`, deadline).then(() => "still running"),
-				]);
+				await checked;
 				const probe = createConnection(socketPath);
 				try {
 					await once(probe, "connect", { signal: deadline });
 				} finally {
 					probe.destroy();
 				}
-				expect(result, readDaemonLogs(agentDir)).toBe(override ? "still running" : "exited");
+				expect(existsSync(`${outcome}.exit`), readDaemonLogs(agentDir)).toBe(!override);
+				expect(existsSync(`${outcome}.checked`), readDaemonLogs(agentDir)).toBe(override);
 				expect(existsSync(`${outcome}.refused`)).toBe(false);
 				if (override) {
 					expect(process.kill(pid, 0)).toBe(true);
@@ -1821,18 +1821,17 @@ export default function(pi) {
 				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
 				return;
 			}
-			held!.end();
 			if (!archive) {
-				const result = await Promise.race([
-					meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
-					meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
-				]);
-				expect(result, readDaemonLogs(agentDir)).toBe("exited");
+				// The worker closes the gate only after its check; here it exits, after writing .exit.
+				const exited = once(held!, "end", { signal: deadline });
+				held!.end();
+				await exited;
+				expect(existsSync(`${outcome}.exit`), readDaemonLogs(agentDir)).toBe(true);
+				expect(existsSync(`${outcome}.refused`), readDaemonLogs(agentDir)).toBe(false);
 				expect(countWorkerDescriptors(agentDir)).toBe(1);
 				expect(readSupervisorConfig(agentDir).defaultSessionConfig).toBeDefined();
 				expect(existsSync(socketPath)).toBe(false);
 				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
-				await waitForProcessGone(pid);
 				workerPids.delete(pid);
 				const successor = spawnSupervisor(agentDir, socketPath, root, [], {
 					PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
@@ -1841,7 +1840,11 @@ export default function(pi) {
 				expect(countWorkerDescriptors(agentDir)).toBe(0);
 				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
 			} else {
-				await meshPath(`${outcome}.adopted`, deadline);
+				const adopted = once(hold, "connection", { signal: deadline });
+				held!.end();
+				const [replacementGate] = await adopted;
+				replacementGate.end();
+				expect(existsSync(`${outcome}.adopted`), readDaemonLogs(agentDir)).toBe(true);
 				expect(countWorkerDescriptors(agentDir)).toBe(0);
 				expect(existsSync(socketPath)).toBe(true);
 				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "archived" });

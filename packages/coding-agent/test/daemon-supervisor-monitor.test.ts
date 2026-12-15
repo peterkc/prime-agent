@@ -1191,7 +1191,7 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
-	it("#261 stops the worker even when both SIGTERM tombstone writes fail", async () => {
+	it("stops the worker even when both SIGTERM tombstone writes fail", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-sigterm-write-"));
 		supervisorRegistryDirs.add(root);
 		const worker = createExistingLaunchWorker(root, root);
@@ -1241,7 +1241,7 @@ describe("daemon worker supervisor monitoring", () => {
 	});
 
 	it.each(["clean exit", "force timeout"] as const)(
-		"#261 keeps a SIGTERM stop joined to a recovery stop after both tombstone writes fail: %s",
+		"keeps a SIGTERM stop joined to a recovery stop after both tombstone writes fail: %s",
 		async (outcome) => {
 			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-joined-write-"));
 			supervisorRegistryDirs.add(root);
@@ -1308,27 +1308,24 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
-	it.each([true, false])(
-		"#261 restores a worker when its stop write fails (remove descriptor: %s)",
-		async (remove) => {
-			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-aborted-stop-"));
-			supervisorRegistryDirs.add(root);
-			const worker = createExistingLaunchWorker(root, root);
-			const blocker = join(root, "blocked");
-			writeFileSync(blocker, "");
-			worker.descriptorPath = join(blocker, "worker.json");
-			Object.assign(worker.descriptor, { lifecycle: "ready" });
-			const supervisor = Object.create(DaemonSupervisor.prototype) as {
-				stopWorker(worker: object, remove: boolean): Promise<void>;
-				isWorkerStopping(worker: object): boolean;
-			};
-			const before = { ...worker.descriptor };
-			await expect(supervisor.stopWorker(worker, remove)).rejects.toThrow();
-			expect.soft(worker.descriptor).toEqual(before);
-			expect.soft(worker.intentionalStop).toBe(false);
-			expect(supervisor.isWorkerStopping(worker)).toBe(false);
-		},
-	);
+	it.each([true, false])("restores a worker when its stop write fails (remove descriptor: %s)", async (remove) => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-aborted-stop-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		Object.assign(worker.descriptor, { lifecycle: "ready" });
+		const supervisor = Object.create(DaemonSupervisor.prototype) as {
+			stopWorker(worker: object, remove: boolean): Promise<void>;
+			isWorkerStopping(worker: object): boolean;
+		};
+		const before = { ...worker.descriptor };
+		await expect(supervisor.stopWorker(worker, remove)).rejects.toThrow();
+		expect.soft(worker.descriptor).toEqual(before);
+		expect.soft(worker.intentionalStop).toBe(false);
+		expect(supervisor.isWorkerStopping(worker)).toBe(false);
+	});
 
 	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-rollback-write-"));

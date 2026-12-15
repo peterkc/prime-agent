@@ -31,10 +31,11 @@ const prototype = DaemonSupervisor.prototype as unknown as {
 	shuttingDown: boolean;
 };
 
-async function waitForRelease(path = socketPath, suffix = ".stop"): Promise<void> {
-	const gate = createConnection(`${path}${suffix}`);
+async function waitForRelease(path = socketPath, suffix = ".stop", afterRelease?: () => Promise<void>): Promise<void> {
+	const gate = createConnection({ path: `${path}${suffix}`, allowHalfOpen: afterRelease !== undefined });
 	try {
 		await once(gate, "end", { signal: AbortSignal.timeout(15_000) });
+		if (afterRelease) await afterRelease();
 	} finally {
 		gate.destroy();
 	}
@@ -48,9 +49,15 @@ if (isDaemonWorkerProcess()) {
 		};
 		const check = worker.checkSupervisorAvailability;
 		worker.checkSupervisorAvailability = async function (path) {
-			await waitForRelease(path);
-			await check.call(this, path);
-			if (stillListening) writeFileSync(`${stopOutcome}.checked`, "");
+			if (!stillListening) {
+				// Keep the gate open through the check, so the test sees it close only after the check ran or the worker exited.
+				await waitForRelease(path, ".stop", () => check.call(this, path));
+				return;
+			}
+			await waitForRelease(path, ".stop", async () => {
+				await check.call(this, path);
+				writeFileSync(`${stopOutcome}.checked`, "");
+			});
 		};
 		if (race === "timeout" || stillListening) {
 			const launch = worker.launchReplacementSupervisor;
@@ -73,6 +80,7 @@ if (isDaemonWorkerProcess()) {
 		prototype.adoptOrRecoverWorker = async function (worker) {
 			await adopt.call(this, worker);
 			writeFileSync(`${stopOutcome}.adopted`, "");
+			if (race === "archive-timeout") await waitForRelease(socketPath, ".hold");
 		};
 	} else if (timeoutStop) {
 		// Only the original supervisor fails to stop the worker, on both IPC and signals.
