@@ -1611,12 +1611,12 @@ export default function(pi) {
 		},
 	);
 
-	it("idles after SIGTERM and wakes the saved session when a schedule is due", async () => {
+	it.each(["root", "non-root"] as const)("idles after SIGTERM and resumes a %s saved session", async (location) => {
 		const root = tempDir();
 		const agentDir = join(root, "agent");
 		const sessionDir = join(agentDir, "sessions");
 		const socketPath = join(tmpdir(), `prime-idle-term-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
-		const session = SessionManager.create(root, sessionDir);
+		const session = SessionManager.create(root, location === "root" ? sessionDir : join(root, "other-sessions"));
 		session.appendMessage({ role: "user", content: "saved across SIGTERM", timestamp: 1 });
 		session.appendSessionState({ status: "active" });
 		const sessionPath = session.getSessionFile();
@@ -1660,97 +1660,172 @@ export default function(pi) {
 			now: new Date(Date.now() - 2 * 60 * 60_000),
 		});
 		const successor = spawnSupervisor(agentDir, socketPath, root, args, idleEnv);
-		await waitForSupervisorLog(successor, "Woke session worker for a due scheduled job:");
-		const observer = await connectEventually(socketPath, successor);
-		try {
-			const listed = await observer.request({ type: "list" });
-			if (!listed.success) throw new Error(listed.error);
-			const resumed = requireSessionList(listed.data).find((row) => row.sessionId === session.getSessionId());
-			if (!resumed?.workerPid) throw new Error("Scheduled wake did not make the saved session resident");
-			workerPids.add(resumed.workerPid);
-		} finally {
-			observer.close();
+		if (location === "non-root") {
+			await waitForSupervisorReady(successor, socketPath);
+			await waitForExit(successor);
+			expect(successor.exitCode).toBe(0);
+			expect(countWorkerDescriptors(agentDir)).toBe(0);
+			const reopened = spawnSupervisor(agentDir, socketPath, root, args);
+			const observer = await connectEventually(socketPath, reopened);
+			try {
+				const created = await observer.request({ type: "create", sessionPath });
+				if (!created.success) throw new Error(created.error);
+				const resumed = requireSummary(created.data);
+				if (!resumed.workerPid) throw new Error("Open did not make the saved session resident");
+				workerPids.add(resumed.workerPid);
+				expect(resumed.sessionId).toBe(session.getSessionId());
+			} finally {
+				observer.close();
+			}
+		} else {
+			await waitForSupervisorLog(successor, "Woke session worker for a due scheduled job:");
+			const observer = await connectEventually(socketPath, successor);
+			try {
+				const listed = await observer.request({ type: "list" });
+				if (!listed.success) throw new Error(listed.error);
+				const resumed = requireSessionList(listed.data).find((row) => row.sessionId === session.getSessionId());
+				if (!resumed?.workerPid) throw new Error("Scheduled wake did not make the saved session resident");
+				workerPids.add(resumed.workerPid);
+			} finally {
+				observer.close();
+			}
 		}
 	});
 
-	it.each(["SIGTERM", "archive shutdown"] as const)(
-		"handles an orphaned worker after a timed-out %s stop",
-		async (stop) => {
-			const root = tempDir();
-			const agentDir = join(root, "agent");
-			const session = SessionManager.create(root, join(agentDir, "sessions"));
-			session.appendMessage({ role: "user", content: "timed-out stop", timestamp: 1 });
-			session.appendSessionState({ status: "active" });
-			const sessionPath = session.getSessionFile();
-			if (!sessionPath) throw new Error("Fixture session did not persist");
-			const socketPath = join(tmpdir(), `prime-stop-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
-			const supervisor = spawnSupervisor(
-				agentDir,
-				socketPath,
-				root,
-				[],
-				{
-					PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: stop === "SIGTERM" ? "timeout" : "archive-timeout",
-					PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
-				},
-				resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
-			);
-			const client = new DaemonClient(socketPath);
-			const wait = new AbortController();
-			const gate = createServer();
-			let held: Socket | undefined;
-			try {
-				await once(gate.listen(`${socketPath}.stop`), "listening");
-				const checking = once(gate, "connection", {
-					signal: AbortSignal.any([wait.signal, AbortSignal.timeout(10_000)]),
-				});
-				gate.on("connection", (socket) => {
-					held = socket;
-				});
-				void checking.catch(() => undefined);
-				await waitForSupervisorReady(supervisor, socketPath);
-				await client.connect();
-				await client.waitForHello();
-				const created = await client.request({
-					type: "create",
-					sessionPath,
-					config: { noTools: true, noExtensions: true },
-				});
-				if (!created.success) throw new Error(created.error);
-				const { pid } = readWorkerDescriptor(agentDir);
-				workerPids.add(pid);
-				if (stop === "SIGTERM") signalSupervisor(client, "SIGTERM");
-				else expect(await client.request({ type: "shutdown" })).toMatchObject({ success: true });
+	it.each([
+		["SIGTERM after supervisor exit", "timeout", {}],
+		["archive shutdown after supervisor exit", "archive-timeout", {}],
+		["SIGTERM while still listening: matching record", "still-listening", {}],
+		["SIGTERM while still listening: different PID", "still-listening", { pid: 1 }],
+		["SIGTERM while still listening: different token", "still-listening", { authenticationToken: "other" }],
+		["SIGTERM while still listening: ordinary stop", "still-listening", { stopRequestedBySigterm: false }],
+	] as const)("handles a disconnected worker on #261 %s", async (_name, race, recordOverride) => {
+		const stillListening = race === "still-listening";
+		const archive = race === "archive-timeout";
+		const root = tempDir();
+		const agentDir = join(root, "agent");
+		const session = SessionManager.create(root, join(agentDir, "sessions"));
+		session.appendMessage({ role: "user", content: "timed-out stop", timestamp: 1 });
+		session.appendSessionState({ status: "active" });
+		const sessionPath = session.getSessionFile();
+		if (!sessionPath) throw new Error("Fixture session did not persist");
+		const socketPath = join(tmpdir(), `prime-stop-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const supervisor = spawnSupervisor(
+			agentDir,
+			socketPath,
+			root,
+			[],
+			{
+				PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE: race,
+				PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			},
+			resolve(__dirname, "fixtures/supervisor-stop-gate.ts"),
+		);
+		const client = new DaemonClient(socketPath);
+		const wait = new AbortController();
+		const gate = createServer();
+		let held: Socket | undefined;
+		const holds = new Set<Socket>();
+		let releaseSupervisor = false;
+		const hold = createServer((socket) => {
+			if (releaseSupervisor) socket.end();
+			else holds.add(socket);
+		});
+		try {
+			if (stillListening) await once(hold.listen(`${socketPath}.hold`), "listening");
+			await once(gate.listen(`${socketPath}.stop`), "listening");
+			const checking = once(gate, "connection", {
+				signal: AbortSignal.any([wait.signal, AbortSignal.timeout(10_000)]),
+			});
+			gate.on("connection", (socket) => {
+				held = socket;
+			});
+			void checking.catch(() => undefined);
+			await waitForSupervisorReady(supervisor, socketPath);
+			await client.connect();
+			await client.waitForHello();
+			const created = await client.request({
+				type: "create",
+				sessionPath,
+				config: { noTools: true, noExtensions: true },
+			});
+			if (!created.success) throw new Error(created.error);
+			const { pid, recoveryJournalPath } = readWorkerDescriptor(agentDir);
+			workerPids.add(pid);
+			if (!archive) signalSupervisor(client, "SIGTERM");
+			else expect(await client.request({ type: "shutdown" })).toMatchObject({ success: true });
+			if (!stillListening) {
 				await waitForExit(supervisor);
 				expect(readDaemonLogs(agentDir)).toContain("did not stop");
-				[held] = await checking;
-				held!.end();
-				const outcome = join(agentDir, "stop-outcome");
-				const deadline = AbortSignal.any([wait.signal, AbortSignal.timeout(15_000)]);
-				if (stop === "SIGTERM") {
-					const result = await Promise.race([
-						meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
-						meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
-					]);
-					expect(result, readDaemonLogs(agentDir)).toBe("exited");
-					expect(countWorkerDescriptors(agentDir)).toBe(1);
-					expect(readSupervisorConfig(agentDir).defaultSessionConfig).toBeDefined();
-					expect(existsSync(socketPath)).toBe(false);
-					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
-				} else {
-					await meshPath(`${outcome}.adopted`, deadline);
-					expect(countWorkerDescriptors(agentDir)).toBe(0);
-					expect(existsSync(socketPath)).toBe(true);
-					expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "archived" });
-				}
-			} finally {
-				wait.abort();
-				client.close();
-				held?.destroy();
-				if (gate.listening) await new Promise<void>((resolveClose) => gate.close(() => resolveClose()));
 			}
-		},
-	);
+			[held] = await checking;
+			const outcome = join(agentDir, "stop-outcome");
+			const deadline = AbortSignal.any([wait.signal, AbortSignal.timeout(15_000)]);
+			if (stillListening) {
+				const descriptorPath = recoveryJournalPath.replace(/\.recovery\.jsonl$/, ".json");
+				const record = readFileSync(descriptorPath, "utf8");
+				expect(JSON.parse(record)).toMatchObject({ pid, stopRequestedBySigterm: true });
+				const override = Object.keys(recordOverride).length !== 0;
+				if (override) writeFileSync(descriptorPath, JSON.stringify({ ...JSON.parse(record), ...recordOverride }));
+				held!.end();
+				const result = await Promise.race([
+					meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
+					meshPath(`${outcome}.checked`, deadline).then(() => "still running"),
+				]);
+				const probe = createConnection(socketPath);
+				try {
+					await once(probe, "connect", { signal: deadline });
+				} finally {
+					probe.destroy();
+				}
+				expect(result, readDaemonLogs(agentDir)).toBe(override ? "still running" : "exited");
+				expect(existsSync(`${outcome}.refused`)).toBe(false);
+				if (override) {
+					expect(process.kill(pid, 0)).toBe(true);
+					writeFileSync(descriptorPath, record);
+				}
+				releaseSupervisor = true;
+				for (const socket of holds) socket.end();
+				await waitForExit(supervisor);
+				expect(supervisor.exitCode).toBe(143);
+				expect(countWorkerDescriptors(agentDir)).toBe(override ? 1 : 0);
+				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
+				return;
+			}
+			held!.end();
+			if (!archive) {
+				const result = await Promise.race([
+					meshPath(`${outcome}.exit`, deadline).then(() => "exited"),
+					meshPath(`${outcome}.refused`, wait.signal).then(() => "refused without exiting"),
+				]);
+				expect(result, readDaemonLogs(agentDir)).toBe("exited");
+				expect(countWorkerDescriptors(agentDir)).toBe(1);
+				expect(readSupervisorConfig(agentDir).defaultSessionConfig).toBeDefined();
+				expect(existsSync(socketPath)).toBe(false);
+				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
+				await waitForProcessGone(pid);
+				workerPids.delete(pid);
+				const successor = spawnSupervisor(agentDir, socketPath, root, [], {
+					PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+				});
+				await waitForSupervisorReady(successor, socketPath);
+				expect(countWorkerDescriptors(agentDir)).toBe(0);
+				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "active" });
+			} else {
+				await meshPath(`${outcome}.adopted`, deadline);
+				expect(countWorkerDescriptors(agentDir)).toBe(0);
+				expect(existsSync(socketPath)).toBe(true);
+				expect((await readSessionInfo(sessionPath))?.state).toEqual({ status: "archived" });
+			}
+		} finally {
+			wait.abort();
+			client.close();
+			held?.destroy();
+			if (gate.listening) await new Promise<void>((resolveClose) => gate.close(() => resolveClose()));
+			for (const socket of holds) socket.destroy();
+			if (hold.listening) await new Promise<void>((resolveClose) => hold.close(() => resolveClose()));
+		}
+	});
 
 	it("finalizes a timed-out worker stop by force-stopping the process and removing its registration", {
 		tags: ["process-stress"],
@@ -4419,13 +4494,7 @@ describe("mesh supervisor compatibility", () => {
 			stopWorker(): Promise<void>;
 			log(message: string): void;
 			cleanupSupervisorResources(): Promise<void>;
-			shutdown(
-				code: number,
-				stopWorkers: "archive",
-				relaunch: boolean,
-				force: boolean,
-				reason: "shutdown",
-			): Promise<never>;
+			shutdown(code: number, fate: { kind: "archive"; reason: "shutdown" }): Promise<never>;
 		};
 		const events: string[] = [];
 		let finish: () => void = () => undefined;
@@ -4470,7 +4539,7 @@ describe("mesh supervisor compatibility", () => {
 		const stopped =
 			mode === "cleanup"
 				? internals.cleanupSupervisorResources()
-				: internals.shutdown(0, "archive", false, false, "shutdown");
+				: internals.shutdown(0, { kind: "archive", reason: "shutdown" });
 		try {
 			expect(internals.shuttingDown).toBe(true);
 			expect(events).toEqual(["mesh-start"]);

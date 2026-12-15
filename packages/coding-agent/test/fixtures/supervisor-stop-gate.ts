@@ -17,7 +17,8 @@ const race = process.env.PRIME_TEST_SUPERVISOR_SHUTDOWN_RACE;
 const args = process.argv.slice(2);
 const daemonSocketIndex = args.indexOf("--daemon-socket");
 const socketPath = args[daemonSocketIndex === -1 ? 0 : daemonSocketIndex + 1]!;
-const timeoutStop = race === "timeout" || race === "archive-timeout";
+const stillListening = race === "still-listening";
+const timeoutStop = stillListening || race === "timeout" || race === "archive-timeout";
 const stopOutcome = join(process.env[ENV_AGENT_DIR]!, "stop-outcome");
 const prototype = DaemonSupervisor.prototype as unknown as {
 	start(): Promise<void>;
@@ -30,8 +31,8 @@ const prototype = DaemonSupervisor.prototype as unknown as {
 	shuttingDown: boolean;
 };
 
-async function waitForRelease(path = socketPath): Promise<void> {
-	const gate = createConnection(`${path}.stop`);
+async function waitForRelease(path = socketPath, suffix = ".stop"): Promise<void> {
+	const gate = createConnection(`${path}${suffix}`);
 	try {
 		await once(gate, "end", { signal: AbortSignal.timeout(15_000) });
 	} finally {
@@ -49,8 +50,9 @@ if (isDaemonWorkerProcess()) {
 		worker.checkSupervisorAvailability = async function (path) {
 			await waitForRelease(path);
 			await check.call(this, path);
+			if (stillListening) writeFileSync(`${stopOutcome}.checked`, "");
 		};
-		if (race === "timeout") {
+		if (race === "timeout" || stillListening) {
 			const launch = worker.launchReplacementSupervisor;
 			worker.launchReplacementSupervisor = async function (path) {
 				await launch.call(this, path);
@@ -84,6 +86,16 @@ if (isDaemonWorkerProcess()) {
 			if (args[0].type === "worker_archive_and_shutdown") throw new Error("archive request lost");
 			return requestWorker.apply(this, args);
 		};
+		if (stillListening) {
+			const stopWorker = prototype.stopWorker;
+			prototype.stopWorker = async function (...args) {
+				try {
+					await stopWorker.apply(this, args);
+				} finally {
+					await waitForRelease(socketPath, ".hold");
+				}
+			};
+		}
 		const processIdentity = prototype.processIdentity;
 		prototype.processIdentity = function (...args) {
 			return this.shuttingDown ? "unknown" : processIdentity.apply(this, args);

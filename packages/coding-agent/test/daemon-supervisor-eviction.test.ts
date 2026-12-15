@@ -85,7 +85,7 @@ interface SupervisorInternals {
 	collectPassiveScheduledJobs(): Promise<unknown[]>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
-	shutdown(exitCode: number, stopWorkers: boolean, relaunch?: boolean): Promise<never>;
+	shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true }): Promise<never>;
 	handleCommand(client: object, command: object): Promise<unknown>;
 	writeRosterEntry(entry: object, worker?: object): unknown;
 	cancelEphemeralWorkerScheduledJobs(worker: WorkerFixture): Promise<boolean>;
@@ -368,7 +368,7 @@ describe("daemon supervisor custom-socket idle exit", () => {
 		vi.spyOn(process, "exit").mockImplementation(() => {
 			throw new Error("test exit");
 		});
-		await expect(supervisor.shutdown(0, false, true)).rejects.toThrow("test exit");
+		await expect(supervisor.shutdown(0, { kind: "handoff", relaunch: true })).rejects.toThrow("test exit");
 		expect(spawn.mock.calls[0]![2]?.env?.[DAEMON_EXIT_WHEN_IDLE_ENV]).toBe(marked ? "1" : undefined);
 	});
 });
@@ -652,7 +652,7 @@ describe("daemon supervisor whole-tree eviction", () => {
 			await vi.advanceTimersByTimeAsync(5 * 60_000);
 			expect(idle.client?.request).toHaveBeenCalledOnce();
 
-			const shutdown = supervisor.shutdown(42, false).then(
+			const shutdown = supervisor.shutdown(42, { kind: "handoff" }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);

@@ -871,6 +871,8 @@ export class AgentDaemon {
 			this.supervisorAbsentSince = undefined;
 			return;
 		}
+		const stopped = this.stopForSigtermTombstone();
+		if (stopped) return stopped;
 		if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 			this.supervisorAbsentSince = undefined;
 			this.scheduleSupervisorAvailabilityCheck(supervisorSocketPath, 5000);
@@ -1035,6 +1037,12 @@ export class AgentDaemon {
 		});
 	}
 
+	private stopForSigtermTombstone(): Promise<never> | undefined {
+		if (!this.hasSigtermStopTombstone()) return;
+		this.log("supervisor stopped this worker via SIGTERM; exiting without launching a replacement");
+		return this.shutdown(0);
+	}
+
 	private hasSigtermStopTombstone(): boolean {
 		// Workers and their recovery journals have the same basename in the descriptor directory.
 		const journalPath = process.env[DAEMON_WORKER_RECOVERY_JOURNAL_ENV];
@@ -1088,10 +1096,8 @@ export class AgentDaemon {
 			if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 				return;
 			}
-			if (this.hasSigtermStopTombstone()) {
-				this.log("supervisor stopped this worker via SIGTERM; exiting without launching a replacement");
-				return this.shutdown(0); // Release the launch lock in finally before shutdown exits the process.
-			}
+			const stopped = this.stopForSigtermTombstone();
+			if (stopped) return stopped; // Release the launch lock in finally before shutdown exits the process.
 			const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", supervisorSocketPath]);
 			const environment = createCliSubprocessEnv();
 			delete environment[DAEMON_WORKER_ROLE_ENV];

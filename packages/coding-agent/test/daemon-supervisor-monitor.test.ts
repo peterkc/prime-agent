@@ -382,7 +382,6 @@ async function createLeaseLossShutdownHarness() {
 		supervisorConfigPath,
 		snapshotCacheRoot: join(root, "cache"),
 		idleEvictionSweep: sweep.promise,
-		signalCleanupHandlers: [],
 		workers: new Map(),
 		openingWorkers: new Map(),
 		catalogOpeningWorkers: new Map(),
@@ -392,7 +391,7 @@ async function createLeaseLossShutdownHarness() {
 		socketLease: lease,
 		log,
 	}) as {
-		shutdown(exitCode: number, stopWorkers: false | "archive" | "preserve"): Promise<never>;
+		shutdown(exitCode: number, fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean }): Promise<never>;
 		handleSocketLeaseCompromised(error: Error): void;
 	};
 	lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
@@ -1171,7 +1170,7 @@ describe("daemon worker supervisor monitoring", () => {
 			workers: new Map([[worker.descriptor.workerId, stoppingWorker]]),
 			log() {
 				// Remove the write fault before SIGTERM joins the in-flight stop.
-				expect.soft(worker.descriptor.stopRequestedAt).toBeUndefined();
+				expect.soft(worker.descriptor.stopRequestedAt).toEqual(expect.any(String));
 				rmSync(blocker);
 				mkdirSync(blocker);
 			},
@@ -1203,7 +1202,12 @@ describe("daemon worker supervisor monitoring", () => {
 				descriptorDir: root,
 			}),
 			{ workers: new Map([[worker.descriptor.workerId, worker]]), log },
-		) as unknown as { shutdown(exitCode: number, stopWorkers: "preserve"): Promise<never> };
+		) as unknown as {
+			shutdown(
+				exitCode: number,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+			): Promise<never>;
+		};
 		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
 			throw new Error(`exit ${code}`);
 		});
@@ -1223,9 +1227,9 @@ describe("daemon worker supervisor monitoring", () => {
 					close() {},
 				},
 			});
-			await expect.soft(supervisor.shutdown(143, "preserve")).rejects.toThrow("exit 143");
+			await expect.soft(supervisor.shutdown(143, { kind: "preserve" })).rejects.toThrow("exit 143");
 			expect.soft(child.signalCode).toBe("SIGTERM");
-			expect(log.mock.calls.filter(([message]) => message.includes("worker stop tombstone"))).toHaveLength(2);
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("worker stop tombstone"));
 		} finally {
 			exit.mockRestore();
 			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -1240,6 +1244,7 @@ describe("daemon worker supervisor monitoring", () => {
 			supervisorRegistryDirs.add(root);
 			const worker = createExistingLaunchWorker(root, root);
 			const release = createDeferred();
+			const publishing = createDeferred();
 			// Use this test process only for the liveness probe. Never let the supervisor signal it.
 			worker.descriptor.pid = process.pid;
 			const supervisor = Object.assign(
@@ -1252,12 +1257,18 @@ describe("daemon worker supervisor monitoring", () => {
 				stopWorker(worker: object, remove: boolean): Promise<void>;
 				persistWorker(worker: { descriptor: { stopRequestedBySigterm?: true } }): void;
 				processIdentity(): string;
-				shutdown(exitCode: number, stopWorkers: "preserve"): Promise<never>;
+				shutdown(
+					exitCode: number,
+					fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+				): Promise<never>;
 			};
 			Object.assign(worker, { client: { request: () => release.promise, close() {} } });
 			const persist = supervisor.persistWorker.bind(supervisor);
-			const write = vi.spyOn(supervisor, "persistWorker").mockImplementation((resident) => {
-				if (resident.descriptor.stopRequestedBySigterm) throw new Error("tombstone write failed");
+			vi.spyOn(supervisor, "persistWorker").mockImplementation((resident) => {
+				if (resident.descriptor.stopRequestedBySigterm) {
+					publishing.resolve();
+					throw new Error("tombstone write failed");
+				}
 				persist(resident);
 			});
 			const identity = vi
@@ -1268,14 +1279,18 @@ describe("daemon worker supervisor monitoring", () => {
 			try {
 				const existing = supervisor.stopWorker(worker, false).catch((error: Error) => error);
 				expect(existsSync(worker.descriptorPath)).toBe(true);
-				const shutdown = supervisor.shutdown(143, "preserve");
+				const shutdown = supervisor.shutdown(143, { kind: "preserve" });
 				void shutdown.catch(() => undefined);
+				await Promise.race([publishing.promise, shutdown]);
 				release.resolve();
 				await vi.advanceTimersByTimeAsync(4_000);
 				await shutdown;
 				const originalResult = await existing;
 				expect(exit.mock.calls).toEqual([[143]]);
-				expect(write).toHaveBeenCalledTimes(3);
+				expect(worker.descriptor).toMatchObject({
+					stopRequestedAt: expect.any(String),
+					stopRequestedBySigterm: true,
+				});
 				if (outcome === "clean exit") {
 					expect(originalResult).toBeUndefined();
 					expect(existsSync(worker.descriptorPath)).toBe(false);
@@ -1339,9 +1354,10 @@ describe("daemon worker supervisor monitoring", () => {
 					return;
 				}
 				if (!message.includes("stop tombstone")) return;
-				expect.soft(worker.descriptor).toMatchObject({ ownerClientId: "saved-session-owner" });
-				expect.soft(worker.descriptor.stopRequestedAt).toBeUndefined();
-				expect.soft(worker.descriptor).not.toHaveProperty("stopRequestedBySigterm", true);
+				expect.soft(worker.descriptor).toHaveProperty("ownerClientId", undefined);
+				expect
+					.soft(worker.descriptor)
+					.toMatchObject({ stopRequestedAt: expect.any(String), stopRequestedBySigterm: true });
 				expect.soft(worker.descriptor).not.toHaveProperty("archiveOnStop", true);
 				rmSync(blocker);
 				mkdirSync(blocker);
@@ -1394,14 +1410,11 @@ describe("daemon worker supervisor monitoring", () => {
 			ownership?: { release(): Promise<void> };
 			shutdown(
 				exitCode: number,
-				stopWorkers: false | "archive" | "preserve",
-				relaunch?: boolean,
-				forceWorkers?: boolean,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
 			): Promise<never>;
 		};
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
-			signalCleanupHandlers: [],
 			workers: new Map(),
 			clients: new Set(),
 			catalog: { stop: vi.fn(async () => undefined) },
@@ -1413,7 +1426,7 @@ describe("daemon worker supervisor monitoring", () => {
 		}) as ShutdownHarness;
 
 		try {
-			await expect(supervisor.shutdown(42, false)).rejects.toThrow("exit 42");
+			await expect(supervisor.shutdown(42, { kind: "handoff" })).rejects.toThrow("exit 42");
 			expect(cleanupSocket).toHaveBeenCalledOnce();
 			expect(leaseRelease).toHaveBeenCalledOnce();
 			expect(ownershipRelease).toHaveBeenCalledOnce();
@@ -1461,7 +1474,6 @@ describe("daemon worker supervisor monitoring", () => {
 		const log = vi.fn();
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
-			signalCleanupHandlers: [],
 			workers,
 			clients: new Set(),
 			persistWorkerStopTombstone: vi.fn(),
@@ -1473,14 +1485,12 @@ describe("daemon worker supervisor monitoring", () => {
 		}) as {
 			shutdown(
 				exitCode: number,
-				stopWorkers: false | "archive" | "preserve",
-				relaunch?: boolean,
-				forceWorkers?: boolean,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
 			): Promise<never>;
 		};
 
 		try {
-			const shutdown = supervisor.shutdown(0, "archive", false, true).then(
+			const shutdown = supervisor.shutdown(0, { kind: "archive", force: true }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
@@ -1530,7 +1540,6 @@ describe("daemon worker supervisor monitoring", () => {
 			});
 			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 				shuttingDown: false,
-				signalCleanupHandlers: [],
 				workers,
 				clients: new Set(),
 				persistWorker: vi.fn(),
@@ -1548,14 +1557,12 @@ describe("daemon worker supervisor monitoring", () => {
 			}) as {
 				shutdown(
 					exitCode: number,
-					stopWorkers: false | "archive" | "preserve",
-					relaunch: boolean,
-					forceWorkers: boolean,
+					fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
 				): Promise<never>;
 			};
 			try {
 				if (phase === "TERM") chmodSync(dir, 0o755);
-				const shutdown = supervisor.shutdown(0, "archive", false, true).then(
+				const shutdown = supervisor.shutdown(0, { kind: "archive", force: true }).then(
 					() => undefined,
 					(error: unknown) => error,
 				);
@@ -1685,7 +1692,7 @@ describe("daemon worker supervisor monitoring", () => {
 			try {
 				// Given a shutdown waiting for the idle eviction sweep, lose the lease before scanning descriptors.
 				expect(existsSync(ownerPath)).toBe(true);
-				const shutdown = supervisor.shutdown(scanFails ? 0 : 42, "archive");
+				const shutdown = supervisor.shutdown(scanFails ? 0 : 42, { kind: "archive" });
 				lease.recordCompromise(new Error("lock refresh failed"));
 				if (scanFails) rmSync(descriptorDir, { recursive: true });
 				sweep.resolve();
@@ -1719,7 +1726,7 @@ describe("daemon worker supervisor monitoring", () => {
 			// Given a lease loss whose cleanup is waiting for the sweep, request shutdown before it completes.
 			expect(existsSync(ownerPath)).toBe(true);
 			lease.recordCompromise(new Error("lock refresh failed"));
-			const shutdown = supervisor.shutdown(0, "archive").then(() => existsSync(ownerPath));
+			const shutdown = supervisor.shutdown(0, { kind: "archive" }).then(() => existsSync(ownerPath));
 			sweep.resolve();
 			const [claimExistsAfterShutdown] = await Promise.all([shutdown, exitedAfterLeaseLoss.promise]);
 

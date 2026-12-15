@@ -92,7 +92,7 @@ interface Fixture {
 		catalog: { stop(): Promise<void> };
 		idleEvictionSweep?: Promise<void>;
 		cleanupSupervisorResources(): Promise<void>;
-		shutdown(exitCode: number, stopWorkers: false | "archive" | "preserve", relaunch?: boolean): Promise<never>;
+		shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true } | { kind: "archive" }): Promise<never>;
 		shutdownPromise?: Promise<never>;
 		loadWorkerDescriptors(): void;
 		adoptOrRecoverWorker(worker: object): Promise<void>;
@@ -854,7 +854,6 @@ it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as con
 			const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
 				throw new Error(`exit ${code}`);
 			});
-			const cleanup = vi.spyOn(f.internals, "cleanupSupervisorResources");
 			const failure = new Error("adoption failed");
 			vi.spyOn(f.internals, "adoptOrRecoverWorker").mockImplementation(async () => {
 				f.internals.workers.get("worker")!.client = {
@@ -884,15 +883,13 @@ it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as con
 					resumeAdoption.resolve();
 					if (scenario === "SIGTERM during cleanup") {
 						await Promise.race([gate.reached, startup]);
-						expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 						process.emit("SIGTERM", "SIGTERM");
-						gate.release.resolve();
+					}
+					gate.release.resolve();
+					if (scenario !== "no signal") {
 						await Promise.race([stopping.promise, startup]);
-						expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 						process.emit("SIGTERM", "SIGTERM");
 						expect.soft(exit).not.toHaveBeenCalled();
-					}
-					if (scenario !== "no signal") {
 						expect.soft(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
 							stopRequestedAt: expect.any(String),
 							stopRequestedBySigterm: true,
@@ -911,7 +908,6 @@ it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as con
 						await Promise.race([f.internals.ready.catch((error: unknown) => error), startup.catch(() => null)]),
 					)
 					.toBe(failure);
-				expect(cleanup).toHaveBeenCalledTimes(scenario === "SIGTERM before failure" ? 0 : 1);
 				expect(gate.catalogStop).toHaveBeenCalledTimes(1);
 				expect.soft(exit.mock.calls).toEqual(scenario === "no signal" ? [] : [[143]]);
 				expect.soft(existsSync(descriptorPath)).toBe(scenario === "no signal");
@@ -1036,10 +1032,8 @@ it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after 
 			child.emit("close", 0);
 			vi.useRealTimers();
 			await Promise.race([gate.reached, startup]);
-			expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 			process.emit("SIGTERM", "SIGTERM");
 			process.emit("SIGTERM", "SIGTERM");
-			expect(process.listenerCount("SIGTERM")).toBe(baseline + 1);
 			expect(exit).not.toHaveBeenCalled();
 		} finally {
 			gate.release.resolve();
@@ -1075,7 +1069,7 @@ it.each(["restart", "SIGINT"] as const)("stops a resident worker when SIGTERM in
 			f.internals.idleEvictionSweep = sweep.promise;
 			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
 			try {
-				if (why === "restart") void f.internals.shutdown(0, false, true);
+				if (why === "restart") void f.internals.shutdown(0, { kind: "handoff", relaunch: true });
 				else process.emit(why, why);
 				process.emit("SIGTERM", "SIGTERM");
 			} finally {
@@ -1089,6 +1083,37 @@ it.each(["restart", "SIGINT"] as const)("stops a resident worker when SIGTERM in
 		} finally {
 			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
 			await closed;
+		}
+	}),
+);
+
+it.each(["restart", "archive"] as const)("records SIGTERM after %s releases its workers", (operation) =>
+	fixture(async (f) => {
+		await f.start();
+		const pid = process.pid;
+		// A replaced PID is never signalled. Its descriptor still distinguishes handoff from stop.
+		const path = writeWorkerDescriptor(f, pid, "previous-incarnation");
+		f.internals.loadWorkerDescriptors();
+		const gate = holdCatalogStop(f);
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const shutdown = f.internals.shutdown(
+			0,
+			operation === "restart" ? { kind: "handoff", relaunch: true } : { kind: "archive" },
+		);
+		try {
+			await Promise.race([gate.reached, shutdown]);
+			process.emit("SIGTERM", "SIGTERM");
+			expect(exit).not.toHaveBeenCalled();
+		} finally {
+			gate.release.resolve();
+			await shutdown;
+		}
+		expect(exit.mock.calls).toEqual([[143]]);
+		expect(f.spawn.mock.calls.filter(([, args]) => args.includes("--daemon-socket"))).toEqual([]);
+		if (operation === "restart") {
+			expect(JSON.parse(readFileSync(path, "utf8"))).not.toHaveProperty("stopRequestedAt");
+		} else {
+			expect(existsSync(path)).toBe(false);
 		}
 	}),
 );
@@ -1127,7 +1152,7 @@ it("does not treat a plain exit code 143 as SIGTERM", () =>
 			vi.spyOn(process, "exit").mockImplementation((code) => {
 				throw new Error(`exit ${code}`);
 			});
-			await expect(f.internals.shutdown(143, false)).rejects.toThrow("exit 143");
+			await expect(f.internals.shutdown(143, { kind: "handoff" })).rejects.toThrow("exit 143");
 			expect(getDaemonSocketCloseReason(await closed)).toBeUndefined();
 		} finally {
 			client.close();
@@ -1339,7 +1364,7 @@ it.each(["shutdown", "lease loss"] as const)("cancels an in-flight environment c
 			vi.spyOn(process, "exit").mockImplementation(() => {
 				throw new Error("test exit");
 			});
-			await expect(f.internals.shutdown(0, false)).rejects.toThrow("test exit");
+			await expect(f.internals.shutdown(0, { kind: "handoff" })).rejects.toThrow("test exit");
 		} else {
 			vi.spyOn(process, "exit").mockReturnValue(undefined as never);
 			f.internals.socketLease.recordCompromise(new Error("test lease lost"));
