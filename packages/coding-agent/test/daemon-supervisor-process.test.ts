@@ -1151,8 +1151,8 @@ export default function(pi) {
 
 	it("exits with status 1 after a startup failure without a signal", async () => {
 		const root = tempDir();
-		const socketPath = join(root, "blocked", "daemon.sock");
-		writeFileSync(dirname(socketPath), "not a directory");
+		// Longer than every Unix socket path limit, so startup fails at once on Linux and macOS.
+		const socketPath = join(root, "x".repeat(108));
 		const supervisor = spawnSupervisor(join(root, "agent"), socketPath, root, [], {
 			PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
 		});
