@@ -130,6 +130,22 @@ export function originalParent(entry: SessionEntry, restart: RotationRestart | u
 		: entry.parentId;
 }
 
+/** Relink through exactly the Git records removed from the destination. */
+export function parentWithoutDroppedGit(
+	parentId: string | null,
+	droppedParents: ReadonlyMap<string, string | null>,
+): string | null {
+	if (parentId === null || !droppedParents.has(parentId)) return parentId;
+	const visited = new Set<string>();
+	let id: string | null = parentId;
+	while (id !== null && droppedParents.has(id)) {
+		if (visited.has(id)) throw new Error(`Cyclic git_state parent: ${id}`);
+		visited.add(id);
+		id = droppedParents.get(id) ?? null;
+	}
+	return id;
+}
+
 function validateUsage(usage: Usage): void {
 	const u = usage;
 	if (

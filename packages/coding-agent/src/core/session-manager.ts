@@ -49,6 +49,7 @@ import { assertSessionNameAvailable } from "./session-name-holder.js";
 import {
 	assertSessionHeaderBound,
 	originalParent,
+	parentWithoutDroppedGit,
 	projectAccounting,
 	type RotationRestart,
 	RotationRestartReader,
@@ -457,6 +458,13 @@ export function parseStoredSegment(bytes: Buffer): FileEntry[] {
 	if (entries.slice(1).some((entry) => entry.type === "session")) throw new Error("Duplicate session segment header");
 	entryIndex(entries.slice(1) as SessionEntry[]);
 	return entries;
+}
+
+// The digest chain pins old headers. Their move histories must be prefixes of the
+// active header's ordered paths before they can explain any differing parent.
+function moveHistoryLength(header: SessionHeader | null, history: readonly string[]): number {
+	const paths = header?.previousSessionPaths ?? [];
+	return Array.isArray(paths) && paths.every((path, i) => path === history[i]) ? paths.length : -1;
 }
 
 function segmentId(segment: number, id: string): string {
@@ -2778,53 +2786,98 @@ export class SessionManager {
 	private _archives(operation: EvidenceOperation): Map<string, SessionEntry> {
 		const cached = operation.archives.get(this);
 		if (cached) return cached;
-		const rotation = rotationOf(this.getHeader());
 		const { paths } = this._archiveIdentity(operation);
-		const index = new Map<string, SessionEntry>();
-		const attributions = new Map<string, Usage>();
-		for (const entry of this.fileEntries)
-			if (entry.type === "child_usage_attributed") attributions.set(entry.targetId, entry.aggregateUsage);
-		for (let i = 0; i < paths.length; i++) {
-			const ref = rotation!.archives[i];
-			const bytes = readFileSync(paths[i]);
-			if (bytes.length !== ref.bytes || createHash("sha256").update(bytes).digest("hex") !== ref.sha256)
-				throw new Error(
-					`Committed session archive digest differs: ${paths[i]}; restore the original archive bytes`,
-				);
-			const entries = parseStoredSegment(bytes);
-			applyChildUsageAttributions(entries);
-			const header = entries[0] as SessionHeader;
-			const archived = rotationOf(header);
-			if (
-				header.id !== this.sessionId ||
-				(archived?.segment ?? 0) !== ref.segment ||
-				!isDeepStrictEqual(archived?.archives ?? [], rotation!.archives.slice(0, i))
-			)
-				throw new Error(`Foreign or inconsistent session archive lineage: ${paths[i]}`);
-			const restart = restartOf(header);
-			for (const entry of entries.slice(1) as SessionEntry[]) {
-				const parentId = originalParent(entry, restart);
-				const previous = index.get(entry.id);
-				if (previous && (previous.parentId !== parentId || !this._sameLogicalEntry(previous, entry, attributions)))
-					throw new Error(`Conflicting archived session ancestry or entry: ${entry.id}`);
-				index.set(entry.id, parentId === entry.parentId ? entry : { ...entry, parentId });
-			}
-		}
-		const restart = restartOf(this.getHeader());
-		for (const entry of this.byId.values()) {
-			const previous = index.get(entry.id);
-			if (
-				previous &&
-				(previous.parentId !== originalParent(entry, restart) ||
-					!this._sameLogicalEntry(previous, entry, attributions))
-			)
-				throw new Error(`Conflicting active/archive session entry: ${entry.id}`);
-		}
+		const index = SessionManager._indexArchives(this.getHeader(), this.byId, this.sessionFile, paths);
 		operation.archives.set(this, index);
 		return index;
 	}
 
-	private _sameLogicalEntry(a: SessionEntry, b: SessionEntry, attributions: ReadonlyMap<string, Usage>): boolean {
+	private static _indexArchives(
+		activeHeader: SessionHeader | null,
+		active: ReadonlyMap<string, SessionEntry>,
+		activePath: string | undefined,
+		paths: readonly string[],
+	): Map<string, SessionEntry> {
+		const index = new Map<string, SessionEntry>();
+		if (!paths.length) return index;
+		const rotation = rotationOf(activeHeader)!;
+		const attributions = new Map<string, Usage>();
+		for (const entry of active.values())
+			if (entry.type === "child_usage_attributed") attributions.set(entry.targetId, entry.aggregateUsage);
+		const history = activeHeader?.previousSessionPaths ?? [];
+		const locations =
+			Array.isArray(history) && history.length && activePath ? [...history, canonicalStoragePath(activePath)] : [];
+		const validHistory =
+			locations.length > 0 &&
+			new Set(history).size === history.length &&
+			locations.every(
+				(path, i) =>
+					typeof path === "string" &&
+					resolve(path) === path &&
+					(i === locations.length - 1 || sessionArchiveOwnerId(path) === activeHeader?.id) &&
+					(i === 0 || dirname(path) !== dirname(locations[i - 1])),
+			);
+		let previousMoves = -1;
+		let previousGitParents = new Map<string, string | null>();
+		for (let i = 0; i <= paths.length; i++) {
+			const path = paths[i];
+			let header = activeHeader;
+			let segment = active;
+			if (path) {
+				const ref = rotation.archives[i];
+				const bytes = readFileSync(path);
+				if (bytes.length !== ref.bytes || createHash("sha256").update(bytes).digest("hex") !== ref.sha256)
+					throw new Error(`Committed session archive digest differs: ${path}; restore the original archive bytes`);
+				const entries = parseStoredSegment(bytes);
+				applyChildUsageAttributions(entries);
+				header = entries[0] as SessionHeader;
+				const archived = rotationOf(header);
+				if (
+					header.id !== activeHeader?.id ||
+					(archived?.segment ?? 0) !== ref.segment ||
+					!isDeepStrictEqual(archived?.archives ?? [], rotation.archives.slice(0, i))
+				)
+					throw new Error(`Foreign or inconsistent session archive lineage: ${path}`);
+				segment = new Map((entries.slice(1) as SessionEntry[]).map((entry) => [entry.id, entry]));
+			}
+			const moves = validHistory ? moveHistoryLength(header, history) : -1;
+			if (previousMoves >= 0 && moves > previousMoves) {
+				for (const id of previousGitParents.keys()) if (segment.has(id)) previousGitParents.delete(id);
+				if (previousGitParents.size) {
+					for (const [id, entry] of index) {
+						const parentId = parentWithoutDroppedGit(entry.parentId, previousGitParents);
+						if (entry.parentId !== parentId) index.set(id, { ...entry, parentId });
+					}
+				}
+			}
+			previousMoves = moves;
+			previousGitParents = new Map();
+			const restart = restartOf(header);
+			for (const entry of segment.values()) {
+				const parentId = originalParent(entry, restart);
+				const previous = index.get(entry.id);
+				if (
+					previous &&
+					(previous.parentId !== parentId || !SessionManager._sameLogicalEntry(previous, entry, attributions))
+				)
+					throw new Error(
+						path
+							? `Conflicting archived session ancestry or entry: ${entry.id}`
+							: `Conflicting active/archive session entry: ${entry.id}`,
+					);
+				if (!path) continue;
+				if (moves >= 0 && entry.type === "git_state") previousGitParents.set(entry.id, parentId);
+				index.set(entry.id, parentId === entry.parentId ? entry : { ...entry, parentId });
+			}
+		}
+		return index;
+	}
+
+	private static _sameLogicalEntry(
+		a: SessionEntry,
+		b: SessionEntry,
+		attributions: ReadonlyMap<string, Usage>,
+	): boolean {
 		const normalized = (entry: SessionEntry): SessionEntry => {
 			let value = { ...entry, parentId: null };
 			if (entry.type === "message" && entry.message.role === "assistant") {
@@ -3729,6 +3782,20 @@ export class SessionManager {
 
 	static inMemory(cwd: string = process.cwd(), sessionDir = ""): SessionManager {
 		return new SessionManager(cwd, sessionDir, undefined, false);
+	}
+
+	/** Validate the unpublished moved segment against its verified temporary archive copy. */
+	static assertMoveArchiveEvidence(targetPath: string, entries: readonly FileEntry[], archiveDir: string): void {
+		const header = entries[0] as SessionHeader;
+		const refs = rotationOf(header)?.archives ?? [];
+		if (!refs.length) return;
+		const active = entryIndex(entries.slice(1) as SessionEntry[]);
+		SessionManager._indexArchives(
+			header,
+			active,
+			targetPath,
+			refs.map((ref) => join(archiveDir, `${ref.segment}.jsonl`)),
+		);
 	}
 
 	static assertImportEvidence(sourcePath: string, destinationPath: string): void {

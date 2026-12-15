@@ -1,0 +1,1 @@
+- Fixed session rotation and archived history lookup after moving a session that contains old Git state records.

@@ -245,6 +245,8 @@ A fork of segmented history records a source ID and leaf cutoff in `rotation.par
 
 A segmented source move records canonical old active paths in optional `previousSessionPaths` and publishes `<oldActivePath>.relocated` records through its existing move journal. These are not sessions. Archives keep their exact bytes.
 
+A move drops `git_state` records from the active segment, so `getEntry`, `isEntryOnBranch` and the rotation ancestry check project archived parents past those records without rewriting archives. An already-moved session needs no manual repair for this conflict: it recovers at its next eligible compaction-triggered rotation. A conflict not explained by a recorded move still fails with the same error.
+
 Permanent source deletion removes owned archives and redirects. Forks retain active reads, appends and active-ID branch membership; inherited archive-only reads fail visibly.
 
 An inherited-only fork (no own archives) can branch again without reading its deleted source, copying active payload and retaining its recorded parent, segment and parentSession. If a fork owns archives and its upstream source is gone, branching it may fail with `Parent session evidence is unavailable` before any write. A missing own committed archive is storage corruption: non-active membership and forking can fail with the actionable archive error. Ordinary close, update and artifact-only child cleanup retain evidence.
