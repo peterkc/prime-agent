@@ -380,7 +380,7 @@ interface ResidentWorker {
 	snapshotLoads: Map<string, Promise<DaemonAttachResult>>;
 	recovery?: Promise<void>;
 	deferredRecovery?: Promise<void>;
-	stop?: { promise: Promise<void>; force: boolean };
+	stop?: { promise: Promise<void>; force: boolean; sigterm?: true };
 	intentionalStop: boolean;
 	stopRevision: number;
 	launchEnv?: Record<string, string>;
@@ -929,6 +929,8 @@ export class DaemonSupervisor {
 	}
 
 	async start(): Promise<void> {
+		let preparedSocket = false;
+		let stopSignal: NodeJS.Signals | undefined;
 		try {
 			const agentDir = this.defaultSessionConfig.agentDir;
 			if (!agentDir) {
@@ -948,6 +950,8 @@ export class DaemonSupervisor {
 			});
 			this.assertSocketLeaseHeld();
 			await prepareDaemonSocketPath(this.socketPath, this.socketLease);
+			this.assertSupervisorServing();
+			preparedSocket = true;
 
 			mkdirSync(this.descriptorDir, { recursive: true, mode: 0o700 });
 			chmodSync(this.descriptorDir, 0o700);
@@ -959,7 +963,6 @@ export class DaemonSupervisor {
 			const workersToAdopt = [...this.workers.values()];
 
 			let direnvCommand: string | undefined;
-			let stopSignal: NodeJS.Signals | undefined;
 			const removeStartHandlers = this.onStopSignals((signal) => {
 				if (stopSignal === undefined || signal === "SIGTERM") stopSignal = signal;
 				this.cancelEnvironmentLoad?.();
@@ -1000,6 +1003,7 @@ export class DaemonSupervisor {
 			this.assertSocketLeaseHeld();
 			if (this.agentMessageTransport === "cotal") {
 				const { MeshEndpoints } = await import("./cotal/mesh-endpoints.js");
+				this.assertSupervisorServing();
 				this.mesh = new MeshEndpoints({
 					meshRoot: join(agentDir, "mesh"),
 					homeSocket: this.socketPath,
@@ -1016,6 +1020,7 @@ export class DaemonSupervisor {
 				});
 			}
 			const recoveredMoves = await this.recoverSessionMoves();
+			this.assertSupervisorServing();
 			const movedSources = new Set(
 				recoveredMoves
 					.filter((report) => report.status === "moved" || report.status === "rolled_back")
@@ -1029,6 +1034,7 @@ export class DaemonSupervisor {
 				this.log(`Skipped worker ${worker.descriptor.workerId}: its source session has a handled move journal`);
 			}
 			await this.seedRosterLedger();
+			this.assertSupervisorServing();
 			let adoptionFailure: unknown;
 			let adoptionFailed = false;
 			await Promise.all(
@@ -1047,6 +1053,9 @@ export class DaemonSupervisor {
 			if (adoptionFailed) {
 				throw adoptionFailure;
 			}
+			this.assertSupervisorServing();
+			await this.ownership.updatePhase("owner");
+			this.assertSupervisorServing();
 			for (const worker of this.workers.values()) {
 				this.scheduleOwnedWorkerCleanup(worker);
 			}
@@ -1054,9 +1063,6 @@ export class DaemonSupervisor {
 			this.scheduleScheduledSessionWakeRecompute();
 			this.rosterWatchdogTimer = setInterval(() => this.sweepRosterStaleness(), ROSTER_WATCHDOG_INTERVAL_MS);
 			this.rosterWatchdogTimer.unref();
-			this.assertSocketLeaseHeld();
-			await this.ownership.updatePhase("owner");
-			this.assertSocketLeaseHeld();
 			this.startupComplete = true;
 			this.refreshIdleExit();
 			this.log(`Prime Agent daemon supervisor ${this.generation} listening on ${this.socketPath}`);
@@ -1087,9 +1093,13 @@ export class DaemonSupervisor {
 			let stopForSigterm = false;
 			try {
 				await this.cleanupSupervisorResources(async () => {
-					if (!this.sigtermDuringShutdown) return;
+					if (stopSignal !== "SIGTERM" && !this.sigtermDuringShutdown) return;
 					stopForSigterm = true;
+					if (!preparedSocket || !this.ownership) return;
+					await this.ownership.assertCurrent();
+					this.assertSocketLeaseHeld();
 					await this.stopWorkersForSigterm();
+					this.assertSocketLeaseHeld();
 					if (!this.hasPersistedWorkerDescriptors()) rmSync(this.supervisorConfigPath, { force: true });
 				});
 				if (stopForSigterm) return process.exit(143);
@@ -8339,6 +8349,10 @@ export class DaemonSupervisor {
 		directChild?: { child: ChildProcess; closed: Promise<void> },
 	): Promise<void> {
 		const activeStop = worker.stop;
+		if (removeDescriptor === "sigterm") {
+			worker.intentionalStop = true;
+			if (activeStop) activeStop.sigterm = true;
+		}
 		if (activeStop) {
 			// Join the process stop without dropping a stronger cleanup request.
 			if (
@@ -8390,7 +8404,7 @@ export class DaemonSupervisor {
 		// entered with, and abort cleanup once the stop no longer applies: the
 		// pid changed (relaunched) or a removeDescriptor stop lost its tombstone
 		// (rescinded, even before the successor pid lands). SIGTERM can fall back to the in-memory fence.
-		const sigterm = removeDescriptor === "sigterm";
+		const isSigtermStop = () => removeDescriptor === "sigterm" || worker.stop?.sigterm === true;
 		const entryPid = worker.descriptor.pid;
 		const entryStartId = worker.descriptor.processStartId;
 		const assertStopStillApplies = () => {
@@ -8401,25 +8415,25 @@ export class DaemonSupervisor {
 				worker.descriptor.pid !== entryPid ||
 				(removeDescriptor &&
 					worker.descriptor.stopRequestedAt === undefined &&
-					!(sigterm && worker.intentionalStop))
+					!(isSigtermStop() && worker.intentionalStop))
 			) {
 				throw new Error(`Session worker ${worker.descriptor.workerId} was relaunched during stop`);
 			}
 		};
+		const { lifecycle, updatedAt } = worker.descriptor;
 		try {
 			if (removeDescriptor === true) {
 				this.persistWorkerStopTombstone(worker, archiveSession);
 			} else if (!removeDescriptor) {
-				worker.intentionalStop = true;
 				worker.descriptor.lifecycle = "recovering";
 				this.persistWorker(worker);
 			}
 		} catch (error) {
-			if (!directChild) {
-				throw error;
-			}
+			Object.assign(worker.descriptor, { lifecycle, updatedAt });
+			if (!directChild) throw error;
 			this.reportCleanupFailure(`worker rollback state ${worker.descriptor.workerId}`, error);
 		}
+		worker.intentionalStop = true;
 		const transferError = new Error("Session worker stopped during snapshot transfer");
 		const generationTranscripts = new Set<SnapshotTranscriptCache>();
 		for (const [activeSessionId, generations] of [...(worker.snapshotGenerations ?? new Map())]) {
@@ -8498,7 +8512,7 @@ export class DaemonSupervisor {
 			}
 		}
 		if (isWorkerProcessAlive()) {
-			if (!sigterm) worker.intentionalStop = worker.descriptor.stopRequestedAt !== undefined;
+			if (!isSigtermStop()) worker.intentionalStop = worker.descriptor.stopRequestedAt !== undefined;
 			if (removeDescriptor || worker.intentionalStop) {
 				this.scheduleWorkerStopFinalization(worker);
 			}
@@ -8510,7 +8524,8 @@ export class DaemonSupervisor {
 			await directChild.closed;
 		}
 		assertStopStillApplies();
-		const deleteDescriptor = removeDescriptor !== false || worker.descriptor.stopRequestedAt !== undefined;
+		const deleteDescriptor =
+			removeDescriptor !== false || isSigtermStop() || worker.descriptor.stopRequestedAt !== undefined;
 		const archiveRequested = () => deleteDescriptor && worker.descriptor.archiveOnStop === true;
 		const archive = async () => {
 			if (force) {
@@ -8746,7 +8761,6 @@ export class DaemonSupervisor {
 	}
 
 	private persistWorkerStopTombstone(worker: ResidentWorker, archiveSession = false, sigterm = false): void {
-		worker.intentionalStop = true;
 		const { descriptor } = worker;
 		const { stopRequestedAt, archiveOnStop, stopRequestedBySigterm, ownerClientId, updatedAt } = descriptor;
 		if (sigterm) {
@@ -8770,6 +8784,7 @@ export class DaemonSupervisor {
 			});
 			throw error;
 		}
+		worker.intentionalStop = true;
 	}
 
 	private write(client: DaemonSocketClient, message: DaemonOutbound): boolean {
@@ -9065,15 +9080,16 @@ export class DaemonSupervisor {
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
 		const removeSigtermHandler = this.trackShutdownSigterm();
+		const shouldExitForSigterm = () => stopWorkers === "preserve" || (!stopWorkers && this.sigtermDuringShutdown);
 		try {
 			try {
 				await this.finishShutdown(stopWorkers, relaunch, forceWorkers, closingReason);
 			} catch (error) {
 				this.reportCleanupFailure("daemon shutdown", error);
-				this.failedShutdownExit = this.cleanupAndExit("daemon shutdown resources");
-				return await this.failedShutdownExit;
+				await this.runCleanupStep("daemon shutdown resources", () => this.cleanupSupervisorResources());
+				return process.exit(shouldExitForSigterm() ? 143 : 1);
 			}
-			return process.exit(!stopWorkers && this.sigtermDuringShutdown ? 143 : exitCode);
+			return process.exit(shouldExitForSigterm() ? 143 : exitCode);
 		} finally {
 			removeSigtermHandler();
 		}
@@ -9086,6 +9102,7 @@ export class DaemonSupervisor {
 	}
 
 	private tryPersistSigtermStopTombstone(worker: ResidentWorker): void {
+		worker.intentionalStop = true;
 		try {
 			this.persistWorkerStopTombstone(worker, false, true);
 		} catch (error) {

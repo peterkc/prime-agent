@@ -14,6 +14,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { PassThrough } from "node:stream";
@@ -25,6 +26,7 @@ import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/da
 import { direnvLookup } from "../src/modes/daemon/daemon-environment.js";
 import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import type { DaemonWorkerDescriptor } from "../src/modes/daemon/daemon-worker-protocol.js";
 import * as childProcesses from "../src/utils/child-process.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -80,6 +82,11 @@ interface Fixture {
 	internals: {
 		socketLease: DaemonSocketPathLease;
 		ready: Promise<void>;
+		ownership: Awaited<ReturnType<typeof acquireDaemonSupervisorOwnership>>;
+		markReady(): void;
+		seedRosterLedger(): Promise<void>;
+		connectWorker(worker: object): Promise<void>;
+		assertSupervisorServing(): void;
 		mesh?: { stop(): Promise<void>; disconnect(worker: object): void };
 		listen(): Promise<void>;
 		catalog: { stop(): Promise<void> };
@@ -917,6 +924,103 @@ it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as con
 		}),
 );
 
+it.each(["cancelled adoption", "empty roster"] as const)("does not finish startup after SIGTERM with %s", (scenario) =>
+	fixture(async (f) => {
+		const reached = createDeferred();
+		const resume = createDeferred();
+		const catalog = holdCatalogStop(f);
+		const markReady = vi.spyOn(f.internals, "markReady");
+		const pause = async () => {
+			reached.resolve();
+			await resume.promise;
+		};
+		if (scenario === "cancelled adoption") {
+			writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+			vi.spyOn(f.internals, "connectWorker").mockImplementation(async () => {
+				await pause();
+				f.internals.assertSupervisorServing();
+			});
+		} else {
+			vi.spyOn(f.internals, "seedRosterLedger").mockImplementation(pause);
+		}
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const startup = f.start();
+		void startup.catch(() => undefined);
+		let updatePhase: MockInstance<Fixture["internals"]["ownership"]["updatePhase"]> | undefined;
+		try {
+			await Promise.race([reached.promise, startup]);
+			updatePhase = vi.spyOn(f.internals.ownership, "updatePhase");
+			process.emit("SIGTERM", "SIGTERM");
+			resume.resolve();
+			await Promise.race([catalog.reached, startup]);
+		} finally {
+			resume.resolve();
+			catalog.release.resolve();
+			await Promise.all([startup, f.internals.shutdownPromise]);
+		}
+		expect.soft(updatePhase).not.toHaveBeenCalledWith("owner");
+		expect.soft(markReady).not.toHaveBeenCalled();
+		expect(exit.mock.calls).toEqual([[143]]);
+	}),
+);
+
+it("does not stop a rival owner's workers or remove its config on SIGTERM after startup fails", () =>
+	fixture(async (f) => {
+		const rival = createServer();
+		try {
+			await once(rival.listen(f.socket), "listening");
+			const descriptorDir = join(f.root, "workers");
+			const ownership = await acquireDaemonSupervisorOwnership({
+				socketPath: f.socket,
+				descriptorDir,
+				agentDir: f.root,
+				generation: "rival",
+				appVersion: "0.0.0",
+			});
+			try {
+				mkdirSync(descriptorDir, { recursive: true });
+				const configPath = join(descriptorDir, "supervisor-config");
+				writeFileSync(configPath, "{}");
+				const catalog = holdCatalogStop(f);
+				const stopWorkers = vi.spyOn(
+					f.internals as unknown as { stopWorkersForSigterm(): Promise<void> },
+					"stopWorkersForSigterm",
+				);
+				const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+				const startup = f.start();
+				void startup.catch(() => undefined);
+				try {
+					await Promise.race([catalog.reached, startup]);
+					process.emit("SIGTERM", "SIGTERM");
+				} finally {
+					catalog.release.resolve();
+					await startup;
+				}
+				expect.soft(stopWorkers).not.toHaveBeenCalled();
+				expect(existsSync(configPath)).toBe(true);
+				expect(rival.listening).toBe(true);
+				expect(exit.mock.calls).toEqual([[143]]);
+			} finally {
+				await ownership.release();
+			}
+		} finally {
+			if (rival.listening) await new Promise<void>((resolve) => rival.close(() => resolve()));
+		}
+	}));
+
+it("honors SIGTERM when listen fails before the startup signal handoff", () =>
+	fixture(async (f) => {
+		writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+		vi.spyOn(f.internals, "listen").mockImplementation(async () => {
+			process.emit("SIGTERM", "SIGTERM");
+			throw new Error("listen failed");
+		});
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		await expect(f.start()).resolves.toBeUndefined();
+		expect(exit.mock.calls).toEqual([[143]]);
+		expect(existsSync(join(f.root, "workers", "worker.json"))).toBe(false);
+	}));
+
 it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after %s", (signal) =>
 	fixture(async (f) => {
 		const baseline = process.listenerCount("SIGTERM");
@@ -939,7 +1043,7 @@ it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after 
 			expect(exit).not.toHaveBeenCalled();
 		} finally {
 			gate.release.resolve();
-			await expect(startup).rejects.toThrow("exit 1");
+			await expect(startup).rejects.toThrow("exit 143");
 		}
 		expect(process.listenerCount("SIGTERM")).toBe(baseline);
 	}),

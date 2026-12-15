@@ -1233,6 +1233,85 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
+	it.each(["clean exit", "force timeout"] as const)(
+		"#261 keeps a SIGTERM stop joined to a recovery stop after both tombstone writes fail: %s",
+		async (outcome) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-joined-write-"));
+			supervisorRegistryDirs.add(root);
+			const worker = createExistingLaunchWorker(root, root);
+			const release = createDeferred();
+			// Use this test process only for the liveness probe. Never let the supervisor signal it.
+			worker.descriptor.pid = process.pid;
+			const supervisor = Object.assign(
+				new DaemonSupervisor(worker.descriptor.supervisorSocketPath, {
+					defaultSessionConfig: { cwd: root, agentDir: root },
+					descriptorDir: root,
+				}),
+				{ workers: new Map([[worker.descriptor.workerId, worker]]), log: vi.fn() },
+			) as unknown as {
+				stopWorker(worker: object, remove: boolean): Promise<void>;
+				persistWorker(worker: { descriptor: { stopRequestedBySigterm?: true } }): void;
+				processIdentity(): string;
+				shutdown(exitCode: number, stopWorkers: "preserve"): Promise<never>;
+			};
+			Object.assign(worker, { client: { request: () => release.promise, close() {} } });
+			const persist = supervisor.persistWorker.bind(supervisor);
+			const write = vi.spyOn(supervisor, "persistWorker").mockImplementation((resident) => {
+				if (resident.descriptor.stopRequestedBySigterm) throw new Error("tombstone write failed");
+				persist(resident);
+			});
+			const identity = vi
+				.spyOn(supervisor, "processIdentity")
+				.mockReturnValue(outcome === "clean exit" ? "gone" : "unknown");
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			try {
+				const existing = supervisor.stopWorker(worker, false).catch((error: Error) => error);
+				expect(existsSync(worker.descriptorPath)).toBe(true);
+				const shutdown = supervisor.shutdown(143, "preserve");
+				void shutdown.catch(() => undefined);
+				release.resolve();
+				await vi.advanceTimersByTimeAsync(4_000);
+				await shutdown;
+				const originalResult = await existing;
+				expect(exit.mock.calls).toEqual([[143]]);
+				expect(write).toHaveBeenCalledTimes(3);
+				if (outcome === "clean exit") {
+					expect(originalResult).toBeUndefined();
+					expect(existsSync(worker.descriptorPath)).toBe(false);
+				} else {
+					expect(originalResult).toBeInstanceOf(Error);
+					expect(identity.mock.calls.length).toBeGreaterThan(2);
+					expect(worker.intentionalStop).toBe(true);
+				}
+			} finally {
+				exit.mockRestore();
+			}
+		},
+	);
+
+	it.each([true, false])(
+		"#261 restores a worker when its stop write fails (remove descriptor: %s)",
+		async (remove) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-aborted-stop-"));
+			supervisorRegistryDirs.add(root);
+			const worker = createExistingLaunchWorker(root, root);
+			const blocker = join(root, "blocked");
+			writeFileSync(blocker, "");
+			worker.descriptorPath = join(blocker, "worker.json");
+			Object.assign(worker.descriptor, { lifecycle: "ready" });
+			const supervisor = Object.create(DaemonSupervisor.prototype) as {
+				stopWorker(worker: object, remove: boolean): Promise<void>;
+				isWorkerStopping(worker: object): boolean;
+			};
+			const before = { ...worker.descriptor };
+			await expect(supervisor.stopWorker(worker, remove)).rejects.toThrow();
+			expect.soft(worker.descriptor).toEqual(before);
+			expect.soft(worker.intentionalStop).toBe(false);
+			expect(supervisor.isWorkerStopping(worker)).toBe(false);
+		},
+	);
+
 	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-rollback-write-"));
 		supervisorRegistryDirs.add(root);
