@@ -1672,8 +1672,14 @@ describe("AgentSession compaction", () => {
 		harnesses.push(h);
 		sessionRef.current = h.session;
 		const requests: string[][] = [];
+		const reminderVisibility: boolean[][] = [];
 		const capture = (context: Context) => {
 			requests.push(context.messages.map(getMessageText));
+			reminderVisibility.push(
+				h.session.messages.flatMap((message) =>
+					message.role === "custom" && message.customType === "goal_context" ? [message.display] : [],
+				),
+			);
 		};
 		const checkpoint = () => fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 		h.setResponses([
@@ -1709,6 +1715,76 @@ describe("AgentSession compaction", () => {
 			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
 			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
 		]);
+		expect(reminderVisibility).toEqual([[false], [false]]);
+	});
+
+	it("#268: keeps the reminder bytes stable across a tool loop as usage accrues", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const objective = "ship the artifact";
+		const h = await createHarness({
+			initialGoal: { objective },
+			tools: [bigTool, createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false } },
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const reminders: string[][] = [];
+		const usage: number[] = [];
+		const capture = (context: Context, response: AssistantMessage) => {
+			usage.push(h.session.goalState.tokensUsed);
+			reminders.push(context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")));
+			return response;
+		};
+		h.setResponses([
+			(context) => capture(context, fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" })),
+			(context) =>
+				capture(
+					context,
+					fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" }),
+				),
+			fauxAssistantMessage("complete"),
+		]);
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+		expect(usage).toHaveLength(2);
+		expect(usage[1]).toBeGreaterThan(usage[0]);
+		expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
+		expect(reminders[1]).toEqual(reminders[0]);
+	});
+
+	it("#268: resumes a stop-paused goal from an uncompacted session with its reminder", async () => {
+		const goal = { objective: "ship the artifact" };
+		const original = await createHarness({ initialGoal: goal, persistSession: true });
+		harnesses.push(original);
+		original.setResponses([
+			() => {
+				original.session.requestAbort({ userStop: true });
+				return fauxAssistantMessage("interrupted");
+			},
+		]);
+		await original.session.prompt("start working");
+		await original.session.waitForIdle();
+		expect(original.session.goalState.status).toBe("paused");
+		const copy = join(original.tempDir, "goal-reopen.jsonl");
+		fs.copyFileSync(original.sessionManager.getSessionFile()!, copy);
+		const restored = await createHarness({ existingSessionFile: copy });
+		harnesses.push(restored);
+		expect(restored.session.goalState.status).toBe("paused");
+		const visibleGoalReminder = restored.session.messages.find(
+			(message) => message.role === "custom" && message.customType === "goal_context",
+		);
+
+		const reminders: string[][] = [];
+		restored.setResponses([
+			(context) => {
+				reminders.push(context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")));
+				return fauxAssistantMessage("stop the fixture", { stopReason: "aborted" });
+			},
+		]);
+		await restored.session.prompt("resume work");
+		await restored.session.waitForHeadlessIdle();
+		expect(reminders).toEqual([[expect.stringContaining("<objective>\nship the artifact\n</objective>")]]);
+		expect(visibleGoalReminder).toMatchObject({ display: true });
 	});
 
 	it("#268: continues without the other branch's goal after navigating to a compacted branch", async () => {

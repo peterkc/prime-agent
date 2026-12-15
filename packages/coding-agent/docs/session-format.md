@@ -411,9 +411,13 @@ Entries form a tree:
 2. Extracts current model and thinking level settings
 3. If a `CompactionEntry` is on the path:
    - Emits the summary first
-   - Then messages from `firstKeptEntryId` to compaction. This range keeps only the newest goal and Beads messages. It replaces older `goal_context` and `prime-beads-context/v1` entries and all `ipython_state` entries with one-line placeholders in their original positions. A placeholder is a hidden custom message (`customType` `compaction_state_placeholder`, `display: false`) that reaches the model as user-role text. It omits each `ipython_state_restored` prefix but keeps the prompt that follows it.
+   - Then messages from `firstKeptEntryId` to compaction. This range keeps the newest goal and Beads messages. Older `goal_context` and `prime-beads-context/v1` entries and all `ipython_state` entries become hidden placeholders at their original positions. Goal placeholders keep image blocks. The range omits `ipython_state_restored` prefixes but keeps the prompts that follow them.
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
+
+If a compacted branch has an active goal but no current reminder, the rebuilt context includes a hidden reminder from the latest branch goal state. This reminder is not written to the session file and does not move visible messages across the summary.
+
+Before a model request, only the latest applicable goal reminder is sent as goal context. Older or stale reminders become user-role placeholders in the request, with their images preserved. This does not change the visible transcript. A queued continuation refreshes its usage at delivery, then keeps the same text on later requests. If an active goal has no reminder, the model gets one that stays stable until the context is rebuilt or the goal changes.
 
 Bookkeeping entries such as child usage attribution, session lifecycle, agent status, and git state are ignored when building model context.
 

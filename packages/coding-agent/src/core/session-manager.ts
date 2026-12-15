@@ -573,7 +573,7 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 	return null;
 }
 
-function persistedGoalContext(details: unknown): GoalContextDetails | undefined {
+function goalContextDetails(details: unknown): GoalContextDetails | undefined {
 	const goal = details as GoalContextDetails | undefined;
 	return typeof goal?.goalId === "string" &&
 		(goal.kind === "continuation" || goal.kind === "objective_updated" || goal.kind === "budget_limit")
@@ -581,49 +581,49 @@ function persistedGoalContext(details: unknown): GoalContextDetails | undefined 
 		: undefined;
 }
 
-/** Keep at most one live reminder without erasing the turn boundaries of older reminders. */
-export function projectGoalContext(messages: AgentMessage[], goal: GoalState | undefined): AgentMessage[] {
-	const active = goal?.status === "active" && Boolean(goal.objective);
+function isCurrentGoalReminder(details: GoalContextDetails, goal: GoalState | undefined): boolean {
+	return (
+		goal !== undefined &&
+		goal.goalId === details.goalId &&
+		goal.objective === details.objective &&
+		goal.status === (details.kind === "budget_limit" ? "budget_limited" : "active")
+	);
+}
+
+function goalPlaceholderContent(content: CustomMessage["content"], text: string): CustomMessage["content"] {
+	const images = Array.isArray(content) ? content.filter((block) => block.type === "image") : [];
+	return images.length ? [{ type: "text", text }, ...images] : text;
+}
+
+/** Project a single reminder for the model without changing saved or displayed messages. */
+export function projectGoalContext(
+	messages: AgentMessage[],
+	goal: GoalState,
+	fallback: (goal: GoalState) => CustomMessage,
+): AgentMessage[] {
 	let projected: AgentMessage[] | undefined;
 	let found = false;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
-		const details = persistedGoalContext(message.details);
+		const details = goalContextDetails(message.details);
 		if (!details) continue;
-
-		const matches = goal?.goalId === details.goalId && goal?.objective === details.objective;
-		const images =
-			matches && Array.isArray(message.content)
-				? message.content.filter((block): block is ImageContent => block.type === "image")
-				: [];
-		const current =
-			!found && matches && (details.kind === "budget_limit" ? goal?.status === "budget_limited" : active);
-		if (current) {
+		if (!found && isCurrentGoalReminder(details, goal)) {
 			found = true;
-			if (details.kind !== "continuation" || !goal) continue;
-			projected ??= messages.slice();
-			projected[i] = { ...createGoalContextMessage(goal, "continuation", images), timestamp: message.timestamp };
-		} else {
-			const placeholder = "[earlier goal turn]";
-			projected ??= messages.slice();
-			projected[i] = {
-				role: "custom",
-				customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
-				content: images.length ? [{ type: "text", text: placeholder }, ...images] : placeholder,
-				display: false,
-				timestamp: message.timestamp,
-			};
+			continue;
 		}
-	}
-	const summary = messages[0];
-	if (!found && active && goal && summary?.role === "compactionSummary") {
 		projected ??= messages.slice();
-		projected.splice(1, 0, {
-			...createGoalContextMessage(goal, "continuation"),
-			timestamp: summary.timestamp,
-		});
-		projected[0] = { ...summary, retainedMessageCount: (summary.retainedMessageCount ?? 0) + 1 };
+		projected[i] = {
+			role: "custom",
+			customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
+			content: goalPlaceholderContent(message.content, "[earlier goal turn]"),
+			display: false,
+			timestamp: message.timestamp,
+		};
+	}
+	if (!found && goal.status === "active" && goal.objective) {
+		projected ??= messages.slice();
+		projected.splice(messages[0]?.role === "compactionSummary" ? 1 : 0, 0, fallback(goal));
 	}
 	return projected ?? messages;
 }
@@ -746,15 +746,13 @@ export function buildSessionContext(
 			if (entry.type === "custom_message") {
 				const type = entry.customType;
 				if (type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
-				// Structured reminders are projected against branch state below, not ranked by the cut.
-				if (type === GOAL_CONTEXT_CUSTOM_TYPE && persistedGoalContext(entry.details)) {
-					appendMessage(entry, retainedMessages);
-					continue;
-				}
 				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
 					const stub =
 						type === GOAL_CONTEXT_CUSTOM_TYPE
-							? "[goal: continuation]"
+							? goalPlaceholderContent(
+									entry.content,
+									goalContextDetails(entry.details) ? "[earlier goal turn]" : "[goal: continuation]",
+								)
 							: type === BEADS_CONTEXT_CUSTOM_TYPE
 								? "[beads-context: superseded]"
 								: "[python-state: superseded]";
@@ -792,12 +790,23 @@ export function buildSessionContext(
 		}
 	}
 
-	return {
-		messages: projectGoalContext(messages, goal && normalizeGoalState(goal)),
-		thinkingLevel,
-		serviceTier,
-		model,
-	};
+	if (compaction && goal?.status === "active" && goal.objective) {
+		const hasCurrentReminder = messages.some((message) => {
+			if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) return false;
+			const details = goalContextDetails(message.details);
+			return details !== undefined && isCurrentGoalReminder(details, goal);
+		});
+		if (!hasCurrentReminder) {
+			const reminder = createGoalContextMessage(normalizeGoalState(goal), "continuation");
+			const summary = messages[0];
+			if (summary.role === "compactionSummary") {
+				// Count the hidden reminder so it does not move a visible message across the summary.
+				summary.retainedMessageCount = (summary.retainedMessageCount ?? 0) + 1;
+				messages.splice(1, 0, { ...reminder, display: false, timestamp: summary.timestamp });
+			}
+		}
+	}
+	return { messages, thinkingLevel, serviceTier, model };
 }
 
 export function getDefaultSessionDir(_cwd: string, agentDir: string = getDefaultAgentDir()): string {

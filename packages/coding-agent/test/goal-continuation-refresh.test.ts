@@ -3,6 +3,8 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import { createGoalContextMessage } from "../src/core/goals.js";
 import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 
+const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
+
 async function goalSession() {
 	const h = await createHarness();
 	onTestFinished(h.cleanup);
@@ -11,17 +13,38 @@ async function goalSession() {
 }
 
 describe("goal continuation delivery-time refresh", () => {
-	it("#268: refreshes current accounting, keeps images and leaves the durable reminder unchanged", async () => {
-		const { session } = await goalSession();
-		const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
-		const reminder = createGoalContextMessage({ ...session.goalState, tokensUsed: 358_712 }, "continuation", [image]);
-
-		const request = await session.agent.convertToLlm([reminder, reminder]);
-		expect(request.map(getMessageText).filter((text) => text.startsWith("[goal: "))).toEqual([
-			expect.stringContaining("tokens used: 0"),
+	it("#268: refreshes queued accounting once at delivery and preserves the image", async () => {
+		const h = await goalSession();
+		const queuedAt = h.session.goalState.tokensUsed;
+		const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
+		const received: Array<{ text: string[]; tokensUsed: number; hasImage: boolean }> = [];
+		h.setResponses([
+			async () => {
+				await h.session.sendCustomMessage(reminder, { deliverAs: "followUp" });
+				return fauxAssistantMessage("charge usage before the queued continuation is delivered");
+			},
+			(context) => {
+				received.push({
+					text: context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")),
+					tokensUsed: h.session.goalState.tokensUsed,
+					hasImage: context.messages.some(
+						(message) =>
+							Array.isArray(message.content) &&
+							message.content.some((block) => block.type === "image" && block.data === image.data),
+					),
+				});
+				return fauxAssistantMessage("stop the fixture", { stopReason: "aborted" });
+			},
 		]);
-		expect(request.at(-1)?.content).toContainEqual(image);
-		expect(getMessageText(reminder)).toContain("tokens used: 358712");
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+
+		expect(received).toHaveLength(1);
+		const [{ text, tokensUsed, hasImage }] = received;
+		expect(tokensUsed).toBeGreaterThan(queuedAt);
+		expect(text).toEqual([expect.stringContaining(`tokens used: ${tokensUsed}\n`)]);
+		expect(hasImage).toBe(true);
+		expect(getMessageText(reminder)).toContain(`tokens used: ${queuedAt}\n`);
 	});
 
 	it.each([
@@ -43,26 +66,28 @@ describe("goal continuation delivery-time refresh", () => {
 		{ action: "clear", change: (h: Harness) => h.session.prompt("/goal clear") },
 	])("#268: does not deliver an old reminder after $action", async ({ change }) => {
 		const h = await goalSession();
-		const reminder = createGoalContextMessage(h.session.goalState, "continuation");
+		const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
 		await change(h);
 
 		const request = await h.session.agent.convertToLlm([reminder, fauxAssistantMessage("reply")]);
 		expect(request.map(getMessageText)).toEqual(["[earlier goal turn]", "reply"]);
+		expect(request[0].content).toContainEqual(image);
 	});
 
 	it("#268: keeps the replacement objective instead of replaying the previous goal", async () => {
 		const h = await goalSession();
-		const stale = createGoalContextMessage(h.session.goalState, "continuation");
+		const stale = createGoalContextMessage(h.session.goalState, "continuation", [image]);
 		await h.session.prompt("/goal clear");
 		h.session.handleGoalHostRequest("goal.create", { objective: "write the release notes" });
-		const current = createGoalContextMessage(h.session.goalState, "objective_updated");
+		const current = createGoalContextMessage({ ...h.session.goalState, tokensUsed: 123 }, "objective_updated");
 
 		const request = await h.session.agent.convertToLlm([stale, current]);
 		expect(request.map(getMessageText)).toEqual([
 			"[earlier goal turn]",
 			expect.stringContaining("<untrusted_objective>\nwrite the release notes\n</untrusted_objective>"),
 		]);
-		expect(getMessageText(request[1])).toBe(getMessageText(current));
+		expect(request[0].content).toContainEqual(image);
+		expect(getMessageText(request[1])).toContain("tokens used: 123\n");
 	});
 
 	it("keeps the budget-limit alert unchanged while the goal remains budget-limited", async () => {
