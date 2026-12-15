@@ -276,6 +276,7 @@ export class ReplKernelManager {
 		child: ChildProcess;
 		committed: boolean;
 		declined: boolean;
+		parked: boolean;
 		reply: Promise<void>;
 		promise?: Promise<void>;
 		waitForFinalReply: (code: number | null, signal: NodeJS.Signals | null) => void;
@@ -620,9 +621,12 @@ export class ReplKernelManager {
 		}
 		this.state = "shutdown";
 		liveKernels.delete(this);
-		// An in-flight graceful shutdown owns teardown. Cleaning up here would
-		// bump the generation and make the owning shutdown look superseded.
-		if (this.gracefulShutdownGeneration === this.startGeneration) return;
+		// An in-flight graceful shutdown owns cleanup, but its final snapshot
+		// (or the request ahead of it) must not wait for a reply from a dead child.
+		if (this.gracefulShutdownGeneration === this.startGeneration) {
+			this.rejectActiveExecution(new Error("Kernel has been shut down"));
+			return;
+		}
 		this.cleanupResources();
 	}
 
@@ -633,7 +637,7 @@ export class ReplKernelManager {
 		if (this.state === "starting") this.startupProtocolError = error;
 		this.readyDeferred?.reject(error);
 		this.rejectActiveExecution(error);
-		if (this.idleShutdown?.child === child) {
+		if (this.state === "running" && this.idleShutdown?.child === child) {
 			// A corrupt stream can't be reused, independent of the idle request.
 			if (!this.idleShutdown.committed) this.killChildToIdle();
 			return;
@@ -1106,6 +1110,7 @@ export class ReplKernelManager {
 			return { stdout: "", stderr: "", status: "aborted", durationMs: 0 };
 		}
 		await this.start({ signal: opts.signal });
+		const generation = this.startGeneration;
 		const idleAttempt = this.idleShutdown;
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
@@ -1113,6 +1118,7 @@ export class ReplKernelManager {
 		if (this.flushingSnapshotForDispose && !opts.internal) {
 			throw new Error("Kernel is shutting down");
 		}
+		if (this.idleParkReason && this.state !== "running") throw new Error(IDLE_SHUTDOWN_RETRY);
 		if (!opts.protocolRepair) await this.ensureKernelRebootstrapped(opts.signal);
 		// Aborted while waiting on the re-bootstrap: settle now instead of parking
 		// on the queue slot behind the still-running bootstrap.
@@ -1143,7 +1149,13 @@ export class ReplKernelManager {
 			if ((this.state as string) === "shutdown") {
 				throw new Error("Kernel has been shut down");
 			}
-			if (idleAttempt?.committed || this.idleShutdown?.committed || this.isParkedForIdle) {
+			if (
+				idleAttempt?.committed ||
+				idleAttempt?.parked ||
+				this.idleShutdown?.committed ||
+				this.isParkedForIdle ||
+				(!opts.protocolRepair && this.idleParkReason && (this.state !== "running" || this.startStale(generation)))
+			) {
 				throw new Error(IDLE_SHUTDOWN_RETRY);
 			}
 			// A repair started while this request was queued or busy-waiting: release
@@ -1260,6 +1272,7 @@ export class ReplKernelManager {
 				}
 				const attempt = this.idleShutdown;
 				if (attempt && !attempt.declined && childHasExited(attempt.child)) {
+					this.retainBackgroundOutput(execution);
 					throw new Error(IDLE_SHUTDOWN_RETRY);
 				}
 				throw error instanceof Error ? error : new Error(String(error));
@@ -1644,6 +1657,7 @@ export class ReplKernelManager {
 		this.activeExecution?.toolCalls.abort();
 		if (this.idleShutdown) await this.idleShutdown.reply;
 		if (this.idleShutdown?.committed) await this.idleShutdown.promise;
+		else this.idleShutdown?.finish();
 		if (this.state === "shutdown") {
 			liveKernels.delete(this);
 			if (this.gracefulShutdownGeneration === this.startGeneration) return false;
@@ -1652,20 +1666,20 @@ export class ReplKernelManager {
 		}
 		// Captured before any await: teardowns and newer starts bump the counter.
 		const generation = this.startGeneration;
-		if (opts.snapshot) {
-			await this.flushSnapshotForDispose();
-			if (this.startStale(generation)) return false;
-		}
-		// Protocol shutdown first: the runtime closes MCP servers and kills live bash() process groups a bare hard-kill would leak.
-		const protocolShutdownAvailable = this.state === "running";
-		this.state = "shutdown";
-		liveKernels.delete(this);
 		this.gracefulShutdownGeneration = generation;
 
 		let shutdownTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
 		let doneWaiterId: string | undefined;
 		let performedCleanup = false;
 		try {
+			if (opts.snapshot) {
+				await this.flushSnapshotForDispose();
+				if (this.startStale(generation)) return false;
+			}
+			// Protocol shutdown closes MCP servers and kills live bash() process groups a bare hard-kill would leak.
+			const protocolShutdownAvailable = this.state === "running";
+			this.state = "shutdown";
+			liveKernels.delete(this);
 			if (opts.drainHostRequests) {
 				const inFlightHostRequests = [...this.inFlightHostRequests];
 				if (inFlightHostRequests.length > 0) {
@@ -1707,6 +1721,8 @@ export class ReplKernelManager {
 			if (doneWaiterId) this.pendingDoneWaiters.delete(doneWaiterId);
 			if (this.gracefulShutdownGeneration === generation) this.gracefulShutdownGeneration = undefined;
 			if (!this.startStale(generation)) {
+				this.state = "shutdown";
+				liveKernels.delete(this);
 				this.cleanupResources();
 				performedCleanup = true;
 			}
@@ -1734,6 +1750,12 @@ export class ReplKernelManager {
 		try {
 			const performedCleanup = await this.shutdown();
 			if (!performedCleanup) return;
+			if (this.idleParkReason || this.idleRestoreNotice) {
+				this.idleParkReason = undefined;
+				this.idleRestoreNotice = undefined;
+				this.pendingRestore = false;
+				this.pendingRebootstrap = false;
+			}
 			this.state = "idle";
 			this.kernelStderr = "";
 			await this.start();
@@ -1971,6 +1993,7 @@ export class ReplKernelManager {
 			child,
 			committed: false,
 			declined: false,
+			parked: false,
 			reply: reply.promise,
 			promise: wait.promise,
 			waitForFinalReply: (code, signal) => {
@@ -2025,12 +2048,14 @@ export class ReplKernelManager {
 
 	private rejectLateIdleExecution(): void {
 		// A cell admitted after the deadline may be in the old child's input pipe.
-		const active = this.activeExecution;
-		if (active && !active.opts.internal) {
-			this.pendingBackgroundOutput = active.backgroundOutput;
-			this.pendingBackgroundOutputTruncated = active.backgroundOutputTruncated;
-		}
+		if (this.activeExecution) this.retainBackgroundOutput(this.activeExecution);
 		this.rejectActiveExecution(new Error(IDLE_SHUTDOWN_RETRY));
+	}
+
+	private retainBackgroundOutput(execution: ActiveExecution): void {
+		if (execution.opts.internal) return;
+		this.pendingBackgroundOutput = execution.backgroundOutput;
+		this.pendingBackgroundOutputTruncated = execution.backgroundOutputTruncated;
 	}
 
 	private finishIdleCrash(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
@@ -2045,6 +2070,7 @@ export class ReplKernelManager {
 	}
 
 	private finishIdlePark(outcome: "exited" | "timed-out" | "crashed" = "exited"): void {
+		if (this.idleShutdown) this.idleShutdown.parked = true;
 		this.state = "shutdown";
 		liveKernels.delete(this);
 		this.cleanupResources(outcome === "timed-out" ? "SIGKILL" : null, true);

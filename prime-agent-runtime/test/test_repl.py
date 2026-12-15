@@ -1497,7 +1497,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(display["id"], "det")
         self.assertEqual(display["data"], {"text/plain": "late"})
 
-    def idle_shutdown_reply(self) -> dict:
+    def idle_shutdown_reply(self, *, prune_oversized: bool = False) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             self.repl.send(
                 {
@@ -1505,6 +1505,7 @@ class ReplTest(unittest.TestCase):
                     "id": "idle",
                     "path": os.path.join(tmp, "state.dill"),
                     "manifest_path": os.path.join(tmp, "state.json"),
+                    "prune_oversized": prune_oversized,
                 }
             )
             return self.repl.until_done("idle")[-1]
@@ -1628,6 +1629,28 @@ class ReplTest(unittest.TestCase):
             "an asyncio callback is still scheduled",
             "_handle.cancel(); 42",
         )
+
+    def test_idle_shutdown_declines_a_pruning_request(self):
+        reply = self.idle_shutdown_reply(prune_oversized=True)
+        self.assertEqual(reply["status"], "error", reply)
+        self.assertEqual(reply["reason"], "idle shutdown does not prune variables")
+        self.assertEqual(one(self.repl.execute("use", "42"), "result")["text"], "42")
+
+    def test_idle_shutdown_ignores_a_timer_cancelled_during_snapshot(self):
+        events = self.repl.execute(
+            "setup",
+            "import asyncio as _asyncio\n"
+            "class _CancelsTimer:\n"
+            "    def __reduce__(self):\n"
+            "        loop = _asyncio.get_running_loop()\n"
+            "        loop.call_later(3600, print).cancel()\n"
+            "        return int, (42,)\n"
+            "kept = _CancelsTimer()",
+        )
+        self.assertEqual(events[-1]["status"], "ok")
+        reply = self.idle_shutdown_reply()
+        self.assertEqual(reply["status"], "ok", reply)
+        self.assertEqual(self.repl.proc.wait(timeout=10), 0)
 
     def test_idle_shutdown_declines_while_asyncio_server_is_listening(self):
         self.assert_idle_declines(
@@ -1756,6 +1779,25 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(reply["reason"], expected)
         events = self.repl.execute("use", "_patch.stop(); 42")
         self.assertEqual(one(events, "result")["text"], "42")
+
+    def assert_idle_declines_child_probe(self, status: int, stderr: bytes):
+        self.assert_idle_declines(
+            "import subprocess\n"
+            "from unittest.mock import patch\n"
+            "_probe = subprocess.CompletedProcess(\n"
+            f"    ['pgrep'], {status}, stdout=b'', stderr={stderr!r}\n"
+            ")\n"
+            "_patch = patch.object(subprocess, 'run', return_value=_probe)\n"
+            "_patch.start()",
+            f"child process probe failed (status {status})",
+            "_patch.stop(); 42",
+        )
+
+    def test_idle_shutdown_declines_pgrep_no_match_with_stderr(self):
+        self.assert_idle_declines_child_probe(1, b"pgrep warning")
+
+    def test_idle_shutdown_declines_pgrep_exit_two(self):
+        self.assert_idle_declines_child_probe(2, b"")
 
     def test_idle_shutdown_declines_on_snapshot_write_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

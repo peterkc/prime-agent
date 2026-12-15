@@ -409,6 +409,40 @@ raise ValueError('do not queue a debounced snapshot')`),
 		},
 	);
 
+	it("restarts a parked kernel without restoring or bootstrapping its old namespace", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-idle-restart-"));
+		const onIdleRestore = vi.fn(() => "restored after idle");
+		const manager = new ReplKernelManager({
+			python: python(),
+			cwd: snapshotDir,
+			kernelIdleShutdownMinutes: 30,
+			bootstrapCode: "marker = 'bootstrapped'",
+			onIdleRestore,
+			snapshot: { path: join(snapshotDir, "state.dill"), manifestPath: join(snapshotDir, "state.json") },
+		});
+		vi.useFakeTimers();
+		try {
+			// Set a value without scheduling a debounced save: the idle request saves it.
+			const setup = await manager.execute("kept = 42\nraise ValueError('after setting kept')");
+			expect(setup.status).toBe("error");
+			const oldChild = (manager as unknown as { child?: ChildProcess }).child;
+			if (!oldChild) throw new Error("Missing idle process");
+			const closed = once(oldChild, "close");
+			await vi.advanceTimersByTimeAsync(30 * 60_000);
+			await closed;
+			expect(manager.isParkedForIdle).toBe(true);
+			await manager.restart();
+			const cell = await manager.execute("print(globals().get('kept'), globals().get('marker'))");
+			expect(cell).toMatchObject({ stdout: "None None\n", status: "ok" });
+			expect(onIdleRestore).not.toHaveBeenCalled();
+			expect(manager.takeIdleRestoreNotice()).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+			await manager.shutdown();
+			rmSync(snapshotDir, { force: true, recursive: true });
+		}
+	});
+
 	it.each([
 		"quiet",
 		"after the reply deadline",

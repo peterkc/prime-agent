@@ -323,6 +323,13 @@ describe("SettingsManager", () => {
 				"off",
 			],
 			[
+				"zero kernel idle shutdown stays off",
+				{ kernelIdleShutdownMinutes: 0 },
+				{ kernelIdleShutdownMinutes: 10 },
+				(manager) => manager.getKernelIdleShutdownMinutes(),
+				"off",
+			],
+			[
 				"idle eviction stays global-only",
 				{ idleEvictionMinutes: 60 },
 				{ idleEvictionMinutes: 30 },

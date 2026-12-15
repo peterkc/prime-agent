@@ -10,7 +10,9 @@ import {
 } from "../src/core/kernel/shared.js";
 
 type ShutdownInternals = {
-	state: "running";
+	state: "starting" | "running";
+	doStart: () => Promise<void>;
+	executionQueue: Promise<unknown>;
 	idleShutdownSupported: boolean;
 	resetIdleShutdownTimer: () => void;
 	failProtocolFrame: (child: ShutdownInternals["child"], diagnostic: string) => void;
@@ -374,6 +376,16 @@ function idleFixture(
 	return { manager, internals, requests };
 }
 
+function holdIdleRequest(internals: ShutdownInternals) {
+	const idle = createDeferred<Record<string, unknown>>();
+	const send = internals.writeLine;
+	internals.writeLine = async (request) => {
+		if (request.type === "idle_shutdown") idle.resolve(request);
+		else await send(request);
+	};
+	return idle.promise;
+}
+
 describe("ReplKernelManager idle shutdown", () => {
 	it.each([
 		["parks a late commit and tells sent and queued cells to retry", true],
@@ -382,15 +394,10 @@ describe("ReplKernelManager idle shutdown", () => {
 		const sent = createDeferred<Record<string, unknown>>();
 		const { manager, internals, requests } = idleFixture(30, sent.resolve);
 		const child = internals.child;
-		const idle = createDeferred<Record<string, unknown>>();
-		const send = internals.writeLine;
-		internals.writeLine = async (request) => {
-			if (request.type === "idle_shutdown") idle.resolve(request);
-			else await send(request);
-		};
+		const idle = holdIdleRequest(internals);
 		try {
 			await vi.advanceTimersByTimeAsync(WINDOW);
-			const { id } = await idle.promise;
+			const { id } = await idle;
 			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
 			expect(manager.waitForIdleShutdown()).toBeUndefined();
 			expect(child.kill).not.toHaveBeenCalled();
@@ -410,6 +417,144 @@ describe("ReplKernelManager idle shutdown", () => {
 			expect(manager.isParkedForIdle).toBe(commits);
 			expect(manager.isDefunct).toBe(!commits);
 		} finally {
+			await manager.kill();
+			vi.useRealTimers();
+		}
+	});
+
+	it("rejects a queued cell when a crash during a timed-out idle attempt races a wake", async () => {
+		const sent = createDeferred<Record<string, unknown>>();
+		const booting = createDeferred<void>();
+		const release = createDeferred<void>();
+		const { manager, internals, requests } = idleFixture(30, sent.resolve);
+		const child = internals.child;
+		const idle = holdIdleRequest(internals);
+		const boot = vi.spyOn(internals, "doStart").mockImplementation(async () => {
+			if (internals.state === "running") return;
+			internals.state = "starting";
+			booting.resolve();
+			await release.promise;
+		});
+		let wake: Promise<void> | undefined;
+		try {
+			await vi.advanceTimersByTimeAsync(WINDOW);
+			await idle;
+			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+			const first = expect(manager.execute("first")).rejects.toThrow(/retry the cell/i);
+			await sent.promise;
+			const queue = internals.executionQueue;
+			const queued = manager.execute("queued").then(
+				() => "executed before boot",
+				(error: Error) => error.message,
+			);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(internals.executionQueue).not.toBe(queue);
+			child.exitCode = 1;
+			child.emit("exit", 1, null);
+			wake = manager.start();
+			// The old child is gone; fail any erroneous write instead of hanging the test.
+			internals.writeLine = async () => {
+				throw new Error("Kernel stdin is not connected");
+			};
+			child.emit("close", 1, null);
+			await booting.promise;
+			await first;
+			await expect(queued).resolves.toMatch(/retry the cell/i);
+			expect(requests).toEqual(["interrupt", "execute"]);
+		} finally {
+			release.resolve();
+			await wake;
+			boot.mockRestore();
+			await manager.kill();
+			vi.useRealTimers();
+		}
+	});
+
+	it("rejects a cell when idle commits during its start and a wake is still booting", async () => {
+		const { manager, internals, requests } = idleFixture(30);
+		const child = internals.child;
+		const idle = holdIdleRequest(internals);
+		const enteredStart = createDeferred<void>();
+		const releaseStart = createDeferred<void>();
+		const booting = createDeferred<void>();
+		const releaseBoot = createDeferred<void>();
+		const start = manager.start.bind(manager);
+		const holdStart = vi.spyOn(manager, "start").mockImplementationOnce(async (options) => {
+			await start(options);
+			enteredStart.resolve();
+			await releaseStart.promise;
+		});
+		const boot = vi.spyOn(internals, "doStart").mockImplementation(async () => {
+			if (internals.state === "running") return;
+			internals.state = "starting";
+			booting.resolve();
+			await releaseBoot.promise;
+		});
+		let wake: Promise<void> | undefined;
+		try {
+			await vi.advanceTimersByTimeAsync(WINDOW);
+			const { id } = await idle;
+			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+			const cell = manager.execute("racing cell").then(
+				() => "executed before boot",
+				(error: Error) => error.message,
+			);
+			await enteredStart.promise;
+			internals.handleEvent({ event: "done", id, status: "ok" });
+			child.exitCode = 0;
+			child.emit("exit", 0, null);
+			wake = manager.start();
+			await booting.promise;
+			releaseStart.resolve();
+			await expect(cell).resolves.toMatch(/retry the cell/i);
+			expect(requests).toEqual(["interrupt"]);
+		} finally {
+			releaseStart.resolve();
+			releaseBoot.resolve();
+			await wake;
+			holdStart.mockRestore();
+			boot.mockRestore();
+			await manager.kill();
+			vi.useRealTimers();
+		}
+	});
+
+	it("preserves buffered background output when a late cell write fails before close", async () => {
+		const { manager, internals } = idleFixture(30);
+		const idle = holdIdleRequest(internals);
+		const child = internals.child;
+		const send = internals.writeLine;
+		const sent = createDeferred<void>();
+		const write = createDeferred<void>();
+		const output = "x".repeat(64 * 1024);
+		internals.writeLine = async (request) => {
+			if (request.type !== "execute" || request.code !== "first") return send(request);
+			sent.resolve();
+			return write.promise;
+		};
+		const boot = vi.spyOn(internals, "doStart").mockImplementation(async () => {
+			internals.state = "running";
+		});
+		try {
+			internals.handleEvent({ event: "stdout", text: `${output}overflow` });
+			await vi.advanceTimersByTimeAsync(WINDOW);
+			await idle;
+			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+			const first = expect(manager.execute("first")).rejects.toThrow(/retry the cell/i);
+			await sent.promise;
+			child.exitCode = 1;
+			child.emit("exit", 1, null);
+			write.reject(new Error("EPIPE"));
+			await first;
+			child.emit("close", 1, null);
+			expect(manager.isParkedForIdle).toBe(true);
+			const result = await manager.execute("retry");
+			expect(result.status).toBe("ok");
+			const marker = "\n[... background output truncated at 65536 chars ...]";
+			expect(result.backgroundOutput?.startsWith(output)).toBe(true);
+			expect(result.backgroundOutput?.slice(output.length)).toBe(marker);
+		} finally {
+			boot.mockRestore();
 			await manager.kill();
 			vi.useRealTimers();
 		}
@@ -441,19 +586,51 @@ describe("ReplKernelManager idle shutdown", () => {
 
 	it("saves the final snapshot when disposal overlaps an idle decline", async () => {
 		const { manager, internals, requests } = idleFixture(30);
-		const send = internals.writeLine;
-		const idle = createDeferred<Record<string, unknown>>();
-		internals.writeLine = async (request) => {
-			if (request.type === "idle_shutdown") idle.resolve(request);
-			else await send(request);
-		};
+		const idle = holdIdleRequest(internals);
 		try {
 			await vi.advanceTimersByTimeAsync(WINDOW);
-			const { id } = await idle.promise;
+			const { id } = await idle;
 			const dispose = manager.shutdown({ snapshot: true });
 			internals.handleEvent({ event: "done", id, status: "error", reason: "a child process is still running" });
 			await dispose;
 			expect(requests).toEqual(["snapshot", "shutdown"]);
+		} finally {
+			await manager.kill();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["late commit", "crash", "corrupt frame"] as const)("keeps disposal terminal after a %s", async (event) => {
+		const { manager, internals } = idleFixture(30);
+		const idle = holdIdleRequest(internals);
+		const snapshot = createDeferred<void>();
+		const shutdown = createDeferred<void>();
+		const send = internals.writeLine;
+		internals.writeLine = async (request) => {
+			if (request.type === "snapshot" && event !== "corrupt frame") snapshot.resolve();
+			else if (request.type === "shutdown" && event === "corrupt frame") shutdown.resolve();
+			else await send(request);
+		};
+		const child = internals.child;
+		try {
+			await vi.advanceTimersByTimeAsync(WINDOW);
+			const { id } = await idle;
+			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+			const disposed = manager.shutdown({ snapshot: true });
+			if (event === "corrupt frame") {
+				await shutdown.promise;
+				internals.failProtocolFrame(child, "unparseable protocol line");
+			} else {
+				await snapshot.promise;
+				if (event === "late commit") internals.handleEvent({ event: "done", id, status: "ok" });
+			}
+			child.exitCode = event === "crash" ? 1 : 0;
+			child.emit("exit", child.exitCode, null);
+			child.emit("close", child.exitCode, null);
+			await expect(disposed).resolves.toBe(true);
+			expect(manager.isDefunct).toBe(true);
+			expect(manager.isParkedForIdle).toBe(false);
+			expect(child.kill).not.toHaveBeenCalledWith("SIGKILL");
 		} finally {
 			await manager.kill();
 			vi.useRealTimers();
@@ -587,6 +764,29 @@ describe("ReplKernelManager idle shutdown", () => {
 			expect(requests).toEqual([]);
 		} finally {
 			await manager.shutdown();
+			vi.useRealTimers();
+		}
+	});
+
+	it("waits the full idle window when it exceeds the maximum Node timer delay", async () => {
+		const minutes = 40_000;
+		const maxDelay = 2 ** 31 - 1;
+		const { manager, internals, requests } = idleFixture(minutes);
+		const schedule = vi.spyOn(globalThis, "setTimeout");
+		try {
+			internals.resetIdleShutdownTimer();
+			expect(schedule.mock.calls[0]?.[1]).toBe(maxDelay);
+			await vi.advanceTimersByTimeAsync(maxDelay);
+			expect(requests).toEqual([]);
+			expect(schedule.mock.calls.at(-1)?.[1]).toBe(minutes * MINUTE - maxDelay);
+			await vi.advanceTimersByTimeAsync(minutes * MINUTE - maxDelay - 1);
+			expect(requests).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(requests).toEqual(["idle_shutdown"]);
+			expect(manager.isParkedForIdle).toBe(true);
+		} finally {
+			schedule.mockRestore();
+			await manager.kill();
 			vi.useRealTimers();
 		}
 	});
