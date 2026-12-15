@@ -587,8 +587,7 @@ export function projectGoalContext(
 ): AgentMessage[] {
 	let projected: AgentMessage[] | undefined;
 	let found = false;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
+	for (const [i, message] of messages.entries()) {
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
 		const details = goalContextDetails(message.details);
 		if (!details) continue;
@@ -605,9 +604,12 @@ export function projectGoalContext(
 			timestamp: message.timestamp,
 		};
 	}
-	if (!found && goal.status === "active" && goal.objective && messages[0]?.role === "compactionSummary") {
-		projected ??= messages.slice();
-		projected.splice(1, 0, fallback(goal));
+	if (!found && goal.status === "active" && goal.objective) {
+		const summaryIndex = messages.findIndex((message) => message.role === "compactionSummary");
+		if (summaryIndex !== -1) {
+			projected ??= messages.slice();
+			projected.splice(summaryIndex + 1, 0, fallback(goal));
+		}
 	}
 	return projected ?? messages;
 }

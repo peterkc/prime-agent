@@ -288,6 +288,7 @@ import {
 	saveHarnessState,
 } from "./refinement/index.js";
 import { digestReloadInputs, type ReloadArea, type ReloadLoadRecord } from "./reload-inputs.js";
+import { carryRequestTimingDispatch } from "./request-timing.js";
 import { resolveConfigValue } from "./resolve-config-value.js";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.js";
 import {
@@ -2057,8 +2058,11 @@ export class AgentSession {
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
 		this._convertToLlm = this.agent.convertToLlm;
-		this.agent.convertToLlm = (messages) =>
-			this._convertToLlm(projectGoalContext(messages, this._goalState, (goal) => this._fallbackGoalReminder(goal)));
+		this.agent.convertToLlm = (messages) => {
+			const projected = projectGoalContext(messages, this._goalState, (goal) => this._fallbackGoalReminder(goal));
+			if (projected !== messages) carryRequestTimingDispatch(messages, projected);
+			return this._convertToLlm(projected);
+		};
 		this._guardedFixture = config.guardedTurnFixture;
 		if (this._guardedFixture) this.agent.localResponseSource = this._selectGuardedTurn;
 		this.sessionManager = config.sessionManager;

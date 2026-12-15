@@ -1,9 +1,12 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { fauxAssistantMessage, type LogEntry, setLogSink } from "@earendil-works/pi-ai";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
 import { createGoalContextMessage, type GoalContextKind, type GoalState } from "../src/core/goals.js";
 import { createCompactionSummaryMessage } from "../src/core/messages.js";
+import { createAgentSession } from "../src/core/sdk.js";
+import { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
 import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 
 const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
@@ -143,6 +146,66 @@ describe("goal continuation delivery-time refresh", () => {
 		]);
 		expect(request[0].content).toContainEqual(image);
 		expect(getMessageText(request[1])).toContain("tokens used: 123\n");
+	});
+
+	it.each([
+		{ kind: "continuation", matches: true },
+		{ kind: "objective_updated", matches: false },
+		{ kind: "budget_limit", matches: false },
+	] as const)(
+		"#268: projects exactly one current reminder after compaction with a $kind reminder",
+		async ({ kind, matches }) => {
+			const { session } = await goalSession();
+			const summary = createCompactionSummaryMessage("compacted history", 100, "2026-01-01T00:00:00.000Z");
+			const other = createGoalContextMessage(
+				matches ? session.goalState : { ...session.goalState, goalId: "old-goal", objective: "obsolete task" },
+				kind,
+			);
+			const request = await session.agent.convertToLlm([summary, other]);
+			expect(request.map(getMessageText)).toEqual([
+				expect.stringContaining("compacted history"),
+				matches ? getMessageText(other) : expect.stringContaining("<objective>\nship the artifact\n</objective>"),
+				...(matches ? [] : ["[earlier goal turn]"]),
+			]);
+		},
+	);
+
+	it("#268: keeps dispatch timing for unchanged and goal-projected context", async () => {
+		const h = await goalSession();
+		const { session } = await createAgentSession({
+			cwd: h.tempDir,
+			agentDir: h.tempDir,
+			model: h.getModel(),
+			authStorage: h.authStorage,
+			modelRegistry: h.session.modelRegistry,
+			resourceLoader: h.session.resourceLoader,
+			sessionManager: SessionManager.inMemory(h.tempDir),
+			settingsManager: SettingsManager.inMemory({ requestTiming: true }),
+		});
+		onTestFinished(() => session.dispose());
+		const entries: LogEntry[] = [];
+		setLogSink((entry) => entries.push(entry));
+		vi.useFakeTimers({ toFake: ["performance"] });
+		try {
+			for (const message of [
+				fauxAssistantMessage("unchanged"),
+				createGoalContextMessage(h.session.goalState, "continuation"),
+			]) {
+				const transformed = await session.agent.transformContext!([message]);
+				vi.advanceTimersByTime(12);
+				const projected = await session.agent.convertToLlm(transformed);
+				expect(projected.map(getMessageText)).toEqual([
+					message.role === "assistant" ? "unchanged" : "[earlier goal turn]",
+				]);
+			}
+		} finally {
+			vi.useRealTimers();
+			setLogSink(undefined);
+		}
+		expect(entries.filter((entry) => entry.component === "coding-agent.request-timing")).toMatchObject([
+			{ phase: "prompt-built", phaseMs: 12 },
+			{ phase: "prompt-built", phaseMs: 12 },
+		]);
 	});
 
 	it("keeps the budget-limit alert unchanged while the goal remains budget-limited", async () => {

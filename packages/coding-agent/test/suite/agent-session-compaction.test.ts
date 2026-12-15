@@ -1677,7 +1677,9 @@ describe("AgentSession compaction", () => {
 		sessionRef.current = h.session;
 		const requests: string[][] = [];
 		const rebuiltHasReminders: boolean[] = [];
+		const tokensAtCompaction: number[] = [];
 		const capture = (context: Context) => {
+			tokensAtCompaction.push(h.session.goalState.tokensUsed);
 			requests.push(continuationReminders(context));
 			rebuiltHasReminders.push(
 				h.session.messages.some((message) => message.role === "custom" && message.customType === "goal_context"),
@@ -1718,6 +1720,8 @@ describe("AgentSession compaction", () => {
 			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
 		]);
 		expect(rebuiltHasReminders).toEqual([false, false]);
+		expect(tokensAtCompaction[1]).toBeGreaterThan(tokensAtCompaction[0]);
+		expect(requests.map(([text]) => text.match(/tokens used: (\d+)/)?.[1])).toEqual(tokensAtCompaction.map(String));
 	});
 
 	it("#268: a new goal continuation leaves the previous reminder byte-identical", async () => {
@@ -1758,7 +1762,13 @@ describe("AgentSession compaction", () => {
 		const h = await createHarness({
 			tools: [bigTool, createFauxIpythonTool(sessionRef)],
 			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
-			extensionFactories: [extensionCompaction()],
+			extensionFactories: [
+				extensionCompaction(),
+				(pi) =>
+					pi.on("context", ({ messages }) => ({
+						messages: [userMessage("extension prefix", 1), ...messages],
+					})),
+			],
 		});
 		harnesses.push(h);
 		sessionRef.current = h.session;
@@ -1767,10 +1777,12 @@ describe("AgentSession compaction", () => {
 		await h.session.compact();
 		h.session.handleGoalHostRequest("goal.create", { objective });
 		const reminders: string[][] = [];
+		const prefixes: string[][] = [];
 		const usage: number[] = [];
 		const capture = (context: Context, response: AssistantMessage) => {
 			usage.push(h.session.goalState.tokensUsed);
 			reminders.push(continuationReminders(context));
+			prefixes.push(context.messages.slice(0, 3).map(getMessageText));
 			return response;
 		};
 		h.setResponses([
@@ -1791,6 +1803,9 @@ describe("AgentSession compaction", () => {
 		expect(usage[1]).toBeGreaterThan(usage[0]);
 		expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
 		expect(reminders[1]).toEqual(reminders[0]);
+		expect(prefixes).toEqual(
+			reminders.map(([reminder]) => ["extension prefix", expect.stringContaining("auto compacted"), reminder]),
+		);
 	});
 
 	it.each(["uncompacted", "compacted"])(

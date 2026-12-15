@@ -77,6 +77,12 @@ function takeRequestTimingDispatch(messages: object[]): number | undefined {
 	return dispatchedAtByContext.get(messages);
 }
 
+/** Keep the dispatch clock when request projection replaces the context array. */
+export function carryRequestTimingDispatch(source: AgentMessage[], projected: AgentMessage[]): void {
+	const dispatchedAt = takeRequestTimingDispatch(source);
+	if (dispatchedAt !== undefined) markRequestTimingDispatch(projected, dispatchedAt);
+}
+
 /**
  * Instruments the agent-loop transformContext seam: the entry timestamp is
  * the request's "send-received" moment (turn dispatch).
