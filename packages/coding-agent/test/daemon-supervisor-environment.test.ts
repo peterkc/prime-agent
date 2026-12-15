@@ -1118,6 +1118,50 @@ it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after 
 	}),
 );
 
+it.each(
+	signals
+		.filter((signal) => signal !== "SIGTERM")
+		.flatMap(
+			(signal) =>
+				[
+					[signal, "cancelled environment load"],
+					[signal, "failed listen"],
+				] as const,
+		),
+)("exits immediately on %s during pre-listen shutdown after %s", (signal, cause) =>
+	fixture(async (f) => {
+		const gate = holdCatalogStop(f);
+		const failure = new Error("listen failed");
+		const listen = vi.spyOn(f.internals, "listen").mockRejectedValueOnce(failure);
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const exporting = cause === "cancelled environment load" ? mockExport(f) : undefined;
+		const startup = exporting?.startup ?? f.start();
+		void startup.catch(() => undefined);
+		try {
+			if (exporting) {
+				await exporting.exportStarted;
+				process.emit(signal, signal);
+				exporting.child.emit("close", 0);
+				vi.useRealTimers();
+			}
+			await Promise.race([gate.reached, startup]);
+			expect(listen).toHaveBeenCalledTimes(exporting ? 0 : 1);
+			if (!exporting) {
+				// A first signal during failed startup cleanup also has to exit immediately.
+				await expect(f.internals.ready).rejects.toBe(failure);
+			}
+			expect(exit).not.toHaveBeenCalled();
+			process.emit(signal, signal);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(signal === "SIGINT" ? 130 : 129);
+		} finally {
+			gate.release.resolve();
+			await startup.catch(() => undefined);
+		}
+		if (exporting) await expect(startup).resolves.toBeUndefined();
+		else await expect(startup).rejects.toBe(failure);
+	}),
+);
+
 it.each(["restart", "SIGINT"] as const)("stops a resident worker when SIGTERM interrupts %s before handoff", (why) =>
 	fixture(async (f) => {
 		await f.start();

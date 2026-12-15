@@ -1,4 +1,5 @@
 import { ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
@@ -1104,61 +1105,78 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(deferWorkerRecovery).not.toHaveBeenCalled();
 	});
 
-	it("finishes the failed recovery stop when SIGTERM interrupts re-registration", async () => {
-		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-failed-recovery-"));
-		supervisorRegistryDirs.add(root);
-		const markerPath = join(root, "startup-marker");
-		workerLaunchTestState.capture = true;
-		workerLaunchTestState.fixtureMode = "successful-gate";
-		workerLaunchTestState.gateMarkerPath = markerPath;
-		const existing = createExistingLaunchWorker(root, root);
-		const reached = createDeferred();
-		const release = createDeferred();
-		const stale = recoveryDeniedError("supervisor_generation_stale");
-		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
-			...createSupervisorSnapshotState(),
-			defaultSessionConfig: { cwd: root, agentDir: root },
-			socketPath: existing.descriptor.supervisorSocketPath,
-			workers: new Map([[existing.descriptor.workerId, existing]]),
-			shuttingDown: false,
-			async assertRecoveryAllowed() {
-				if (!existing.intentionalStop) return;
-				reached.resolve();
-				await release.promise;
-				throw stale;
-			},
-			async connectWorker() {
-				await waitForStartupMarker(markerPath);
-				const child = workerLaunchTestState.spawned.at(-1)!.child;
-				Object.assign(existing, {
-					client: {
-						async request() {
-							child.kill("SIGTERM");
-							await waitForCapturedChildClose(child);
+	it.each(["SIGTERM before recovery rejection", "SIGTERM after recovery rejection", "archive"] as const)(
+		"finishes the failed recovery stop with %s",
+		async (scenario) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-failed-recovery-"));
+			supervisorRegistryDirs.add(root);
+			const markerPath = join(root, "startup-marker");
+			workerLaunchTestState.capture = true;
+			workerLaunchTestState.fixtureMode = "successful-gate";
+			workerLaunchTestState.gateMarkerPath = markerPath;
+			const existing = createExistingLaunchWorker(root, root);
+			const supervisorConfigPath = join(root, "supervisor-config");
+			writeFileSync(supervisorConfigPath, "{}");
+			const archive = scenario === "archive";
+			const reached = createDeferred();
+			const release = createDeferred();
+			const stale = recoveryDeniedError("supervisor_generation_stale");
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSupervisorSnapshotState(),
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				socketPath: existing.descriptor.supervisorSocketPath,
+				descriptorDir: root,
+				supervisorConfigPath,
+				pendingWorkerFate: archive ? { kind: "archive" } : { kind: "handoff" },
+				stopSignal: archive ? undefined : "SIGTERM",
+				workers: new Map([[existing.descriptor.workerId, existing]]),
+				shuttingDown: false,
+				async assertRecoveryAllowed() {
+					if (!existing.intentionalStop) return;
+					reached.resolve();
+					await release.promise;
+					throw stale;
+				},
+				async connectWorker() {
+					await waitForStartupMarker(markerPath);
+					const child = workerLaunchTestState.spawned.at(-1)!.child;
+					Object.assign(existing, {
+						client: {
+							async request() {
+								child.kill("SIGTERM");
+								await waitForCapturedChildClose(child);
+							},
+							close() {},
 						},
-						close() {},
-					},
-				});
-				throw new Error("launch failed");
-			},
-			log: vi.fn(),
-		}) as {
-			shuttingDown: boolean;
-			launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
-			stopWorkersForSigterm(): Promise<void>;
-		};
-		const launched = supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing);
-		void launched.catch(() => undefined);
-		try {
-			await Promise.race([reached.promise, launched]);
-			supervisor.shuttingDown = true;
-			await supervisor.stopWorkersForSigterm();
-			expect(existsSync(existing.descriptorPath)).toBe(false);
-		} finally {
-			release.resolve();
-			await expect(launched).rejects.toBe(stale);
-		}
-	});
+					});
+					throw new Error("launch failed");
+				},
+				log: vi.fn(),
+			}) as {
+				shuttingDown: boolean;
+				launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
+				commitWorkerFate(requireOwnership: boolean): Promise<void>;
+			};
+			const launched = supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing);
+			void launched.catch(() => undefined);
+			try {
+				await Promise.race([reached.promise, launched]);
+				supervisor.shuttingDown = true;
+				if (scenario !== "SIGTERM before recovery rejection") {
+					release.resolve();
+					await expect(launched).rejects.toBe(stale);
+				}
+				await supervisor.commitWorkerFate(false);
+				expect(existsSync(existing.descriptorPath)).toBe(false);
+				expect(existsSync(supervisorConfigPath)).toBe(false);
+				expect(existing.descriptor).toMatchObject({ stopRequestedAt: expect.any(String), archiveOnStop: archive });
+				if (!archive) expect(existing.descriptor).toHaveProperty("stopRequestedBySigterm", true);
+			} finally {
+				release.resolve();
+				await expect(launched).rejects.toBe(stale);
+			}
+		},
+	);
 
 	it("persists a SIGTERM tombstone when joining a stop after a failed write", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-stop-write-"));
@@ -1858,6 +1876,63 @@ describe("daemon worker supervisor monitoring", () => {
 			}
 		},
 	);
+
+	it("exits without launching when a SIGTERM stop record arrives under the replacement lock", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pa-stop-lock-"));
+		supervisorRegistryDirs.add(root);
+		vi.stubEnv(supervisorRegistryDirEnv, join(root, "owners"));
+		vi.stubEnv(DAEMON_WORKER_RECOVERY_JOURNAL_ENV, join(root, "worker.recovery.jsonl"));
+		const socket = join(root, "daemon.sock");
+		const key = createHash("sha256").update(socket).digest("hex").slice(0, 12);
+		const lock = join(root, `.supervisor-launch-${key}.lock`);
+		const daemon = new AgentDaemon(join(root, "worker.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+			worker: { authenticationToken: "token" },
+		}) as unknown as {
+			checkSupervisorAvailability(socket: string): Promise<void>;
+			canConnectToSupervisor(socket: string): Promise<boolean>;
+			log(message: string): void;
+		};
+		const probe = vi.spyOn(daemon, "canConnectToSupervisor").mockImplementation(async () => {
+			if (existsSync(lock)) {
+				writeFileSync(
+					join(root, "worker.json"),
+					JSON.stringify({
+						pid: process.pid,
+						authenticationToken: "token",
+						stopRequestedAt: new Date().toISOString(),
+						stopRequestedBySigterm: true,
+					}),
+				);
+			}
+			return false;
+		});
+		const log = vi.spyOn(daemon, "log").mockImplementation(() => {});
+		const launch = vi.spyOn(childProcessModule, "spawnHidden").mockImplementation(() => {
+			throw new Error("unexpected replacement launch");
+		});
+		const exited = new Error("worker exited");
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			expect(existsSync(lock)).toBe(false);
+			throw exited;
+		});
+		vi.useFakeTimers();
+		try {
+			await expect(daemon.checkSupervisorAvailability(socket)).rejects.toBe(exited);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			vi.clearAllTimers();
+			exit.mockRestore();
+			launch.mockRestore();
+			log.mockRestore();
+			probe.mockRestore();
+			vi.unstubAllEnvs();
+		}
+	});
 
 	it("retries when shutdown admission lookup fails", async () => {
 		vi.useFakeTimers();

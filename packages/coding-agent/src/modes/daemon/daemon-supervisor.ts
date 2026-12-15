@@ -4705,7 +4705,7 @@ export class DaemonSupervisor {
 				try {
 					await this.assertRecoveryAllowed();
 				} catch (recoveryError) {
-					if (wasUnregistered && stillRegisteredForRecovery()) this.workers.delete(workerId);
+					if (wasUnregistered && !this.shuttingDown && stillRegisteredForRecovery()) this.workers.delete(workerId);
 					throw recoveryError;
 				}
 				if (stillRegisteredForRecovery()) {
@@ -8815,7 +8815,7 @@ export class DaemonSupervisor {
 			const handler = () => {
 				if (this.exitingAfterLeaseLoss) return;
 				const canShutDown = this.startupComplete || this.ownsSocketPath;
-				if (signal !== "SIGTERM" && this.shuttingDown && canShutDown)
+				if (signal !== "SIGTERM" && this.shuttingDown && (canShutDown || this.shutdownPromise !== undefined))
 					return process.exit(stopSignalExitCode(signal));
 				if (!this.stopSignal || signal === "SIGTERM") this.stopSignal = signal;
 				this.shuttingDown = true;
