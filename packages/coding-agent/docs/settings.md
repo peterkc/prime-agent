@@ -413,6 +413,7 @@ missing-file behavior, locked replay cost and safe ledger recovery.
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `idleEvictionMinutes` | number or `"off"` | `90` | Idle threshold in minutes for whole-tree worker eviction and individual idle-child passivation; `"off"` disables both. |
+| `kernelIdleShutdownMinutes` | positive number or `"off"` | `"off"` | Minutes before an idle Python kernel can save its state and stop. The next Python cell restores it. |
 | `autoReload` | `"off"` or `"idle"` | `"off"` | Reload changed runtime files when daemon sessions are idle. |
 | `agentMessageTransport` | `"native"` or `"cotal"` | `"native"` | Global-only agent message transport. Run `prime-agent restart` after changing it. |
 | `agentMessageCanWait` | boolean | `true` | Global-only. Any value other than `true` makes new marked (`can_wait`) messages steer. Applies on the next settings re-read, normally in 1 to 5 minutes; no restart. |
@@ -423,6 +424,8 @@ Invalid values or unreadable global settings disable automatic reload.
 See [automatic runtime reload](daemon.md#automatic-runtime-reload) for timing and kernel-state limits.
 
 `idleEvictionMinutes` is a global daemon policy and is read only from `~/.prime/agent/settings.json`. Set it to a positive number to configure the idle threshold.
+
+`kernelIdleShutdownMinutes` is also read only from global settings. It applies to persistent sessions on macOS and Linux when the kernel runtime can verify that no work or child processes are still running. If the idle check or save fails, the kernel keeps running. At the save deadline, Prime Agent sends an interrupt and stops waiting. If a save hook ignores the interrupt, later cells can remain queued until it returns. It only forces the kernel to exit if the runtime has saved its state and committed to stopping but does not exit on its own. A cell already sent to a kernel that commits late gets a retry message. The next cell wakes the kernel and includes a restore notice that names values that could not be saved or restored. The setting is read when the session runtime is built. Changes apply after resuming the session or running `/reload`.
 
 ### Sessions
 

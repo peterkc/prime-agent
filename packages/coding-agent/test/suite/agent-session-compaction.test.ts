@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +28,8 @@ import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
 import { createGoalContextMessage } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
-import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
+import { ReplKernelManager } from "../../src/core/kernel/index.js";
+import { manifestPathIn, type RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { convertToLlm } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
@@ -658,6 +659,32 @@ describe("AgentSession compaction", () => {
 			["ipython_state", false],
 			["ipython_state_restored", true],
 		]);
+	});
+
+	it("includes parked Python names in compaction without waking the kernel", async () => {
+		const h = await createHarness({
+			extensionFactories: [extensionCompaction()],
+			persistSession: true,
+			settings: { compaction: { keepRecentTokens: 1 } },
+		});
+		harnesses.push(h);
+		const artifactDir = h.sessionManager.getSessionArtifactDir();
+		if (!artifactDir) throw new Error("Expected a persistent session");
+		mkdirSync(artifactDir, { recursive: true });
+		writeFileSync(manifestPathIn(artifactDir), JSON.stringify({ savedNames: ["model", "result"] }));
+		const manager = new ReplKernelManager({ cwd: artifactDir });
+		vi.spyOn(manager, "isParkedForIdle", "get").mockReturnValue(true);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "manager", "get").mockReturnValue(manager);
+		const start = vi.spyOn(manager, "start");
+		const list = vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames");
+		h.setResponses([fauxAssistantMessage("seed reply"), fauxAssistantMessage("kept reply")]);
+		await h.session.prompt("seed");
+		await h.session.prompt("keep");
+		await h.session.compact();
+		const state = h.session.messages.filter((m) => m.role === "custom" && m.customType === "ipython_state");
+		expect(state.map(getMessageText)).toEqual([expect.stringContaining("Saved names: model, result.")]);
+		expect(list).not.toHaveBeenCalled();
+		expect(start).not.toHaveBeenCalled();
 	});
 
 	it.each([

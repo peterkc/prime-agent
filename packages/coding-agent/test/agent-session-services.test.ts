@@ -450,7 +450,18 @@ describe("createAgentSessionFromServices", () => {
 			expect(waitForIdle).not.toHaveBeenCalled();
 			const originalProvisioner = Reflect.get(session, "_ipythonKernelProvisioner");
 			const execute = vi.fn(async (_code: string) => ({ status: "ok" }));
-			Reflect.set(session, "_ipythonKernelProvisioner", { manager: { isRunning: true, execute } });
+			let running = false;
+			Reflect.set(session, "_ipythonKernelProvisioner", {
+				manager: {
+					get isRunning() {
+						return running;
+					},
+					waitForIdleShutdown: async () => {
+						running = true;
+					},
+					execute,
+				},
+			});
 			await session.releaseAcpMcpServers("owner-a", ["task"]);
 			Reflect.set(session, "_ipythonKernelProvisioner", originalProvisioner);
 			expect(rebuildRuntime).not.toHaveBeenCalled();

@@ -1,9 +1,18 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { resolveKernelBootConcurrency, withKernelBootPermit } from "../src/core/kernel/boot-gate.js";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
+import {
+	createDeferred,
+	KERNEL_SHUTDOWN_TIMEOUT_MS,
+	SNAPSHOT_EXECUTION_TIMEOUT_MS,
+} from "../src/core/kernel/shared.js";
+import { createIpythonTool, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kernel-heavy"] }, () => {
@@ -237,6 +246,321 @@ describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kerne
 			expect(existsSync(join(failDir, "session.json"))).toBe(false);
 		} finally {
 			rmSync(failDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["an interrupted blocking hook", "a slow failing hook"] as const)(
+		"keeps the kernel and removes the idle snapshot temp file after %s",
+		async (mode) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-idle-timeout-"));
+			const manager = new ReplKernelManager({
+				python: python(),
+				cwd: snapshotDir,
+				kernelIdleShutdownMinutes: 30,
+				snapshot: { path: join(snapshotDir, "state.dill"), manifestPath: join(snapshotDir, "state.json") },
+			});
+			const internal = manager as unknown as {
+				child: ChildProcess;
+				writeLine: (request: Record<string, unknown>) => Promise<void>;
+			};
+			let connection: Socket | undefined;
+			const blocked = createDeferred<Socket>();
+			const server = createServer((socket) => {
+				connection = socket;
+				blocked.resolve(socket);
+			});
+			vi.useFakeTimers();
+			try {
+				const listening = once(server, "listening");
+				server.listen(0, "127.0.0.1");
+				await listening;
+				const port = server.address();
+				if (!port || typeof port === "string") throw new Error("Missing listening port");
+				const interrupted = mode === "an interrupted blocking hook";
+				const setup = `import socket as _socket
+${interrupted ? "" : "import signal as _signal"}
+class _Slow:
+    def __reduce__(self):
+        ${interrupted ? "" : "_signal.signal(_signal.SIGINT, _signal.SIG_IGN)"}
+        with _socket.create_connection(('127.0.0.1', ${port.port})) as gate:
+            gate.recv(1)
+        ${interrupted ? 'raise AssertionError("gate must stay blocked")' : "raise SystemExit('snapshot failed')"}
+value = _Slow()
+raise ValueError('do not queue a debounced snapshot')`;
+				expect((await manager.execute(setup)).status).toBe("error");
+				const child = internal.child;
+				await vi.advanceTimersByTimeAsync(30 * 60_000);
+				const socket = await blocked.promise;
+				expect(readdirSync(snapshotDir)).toEqual([expect.stringMatching(/^state\.dill\..*\.tmp$/)]);
+				const sent = createDeferred<void>();
+				const send = internal.writeLine.bind(internal);
+				const write = vi.spyOn(internal, "writeLine").mockImplementation(async (request) => {
+					await send(request);
+					if (request.type === "execute") sent.resolve();
+				});
+				await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS - 1);
+				expect(write).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(write).toHaveBeenCalledWith({ type: "interrupt", id: expect.any(String) });
+				expect(manager.waitForIdleShutdown()).toBeUndefined();
+				expect(manager.isRunning).toBe(true);
+				const next = manager.execute("print(type(value).__name__)");
+				void next.catch(() => {});
+				await sent.promise;
+				if (!interrupted) socket.end("!");
+				await expect(next).resolves.toMatchObject({ stdout: "_Slow\n", status: "ok" });
+				expect(internal.child).toBe(child);
+				expect(readdirSync(snapshotDir)).toEqual([]);
+			} finally {
+				connection?.destroy();
+				server.close();
+				vi.useRealTimers();
+				await manager.kill();
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each(["a blocked atexit hook", "a crash during the save"] as const)(
+		"wakes with a restore notice after %s",
+		async (mode) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-idle-exit-"));
+			const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+				python: python(),
+				snapshotDir,
+				kernelIdleShutdownMinutes: 30,
+			});
+			vi.useFakeTimers();
+			try {
+				const manager = await provisioner.ensure();
+				const crash = mode === "a crash during the save";
+				if (crash) {
+					await manager.execute("value = 41");
+					expect(await manager.snapshotState()).toMatchObject({ saved: ["value"] });
+				}
+				// Drain the debounced snapshot before advancing the idle clock.
+				await vi.advanceTimersByTimeAsync(2_000);
+				await manager.listNamespaceNames();
+				const internal = manager as unknown as {
+					child: ChildProcess;
+					kernelStderr: string;
+					handleEvent: (event: Record<string, unknown>) => void;
+				};
+				const child = internal.child;
+				const exited = once(child, "exit");
+				const blocked = createDeferred<void>();
+				const handle = internal.handleEvent.bind(internal);
+				vi.spyOn(internal, "handleEvent").mockImplementation((event) => {
+					handle(event);
+					if (event.event === "stdout" && event.text === "hook reached") blocked.resolve();
+				});
+				const hook = crash
+					? `class _Stuck:
+    def __reduce__(self):
+        _block()
+unsaved = _Stuck()`
+					: `import atexit as _atexit
+_atexit.register(_block)`;
+				expect(
+					await manager.execute(`import threading as _threading
+from rlm import repl as _repl
+def _block():
+    _repl._send({'event': 'stdout', 'text': 'hook reached'})
+    _threading.Event().wait()
+value = 42
+${hook}
+raise ValueError('do not queue a debounced snapshot')`),
+				).toMatchObject({ status: "error" });
+				await vi.advanceTimersByTimeAsync(30 * 60_000);
+				const parked = manager.waitForIdleShutdown();
+				expect(parked).toBeDefined();
+				await blocked.promise;
+				if (crash) {
+					child.kill("SIGKILL");
+				} else {
+					await vi.advanceTimersByTimeAsync(KERNEL_SHUTDOWN_TIMEOUT_MS - 1);
+					expect(manager.isParkedForIdle).toBe(false);
+					await vi.advanceTimersByTimeAsync(1);
+					expect(manager.isParkedForIdle).toBe(true);
+				}
+				await expect(exited).resolves.toEqual([null, "SIGKILL"]);
+				await parked;
+				const tool = createIpythonTool(snapshotDir, { provisioner });
+				const result = await tool.execute("wake", { code: "print(value)" });
+				expect(result.details?.status).toBe("ok");
+				const [notice] = result.content;
+				if (notice?.type !== "text") throw new Error("Missing kernel result");
+				expect(notice.text).toContain("[python-state-restored]");
+				if (crash) {
+					expect(notice.text).toContain("stopped unexpectedly while idle");
+					expect(internal.kernelStderr).toContain("code=null signal=SIGKILL");
+					expect(notice.text).toContain("Changes since the last save may be lost.");
+					expect(notice.text).toContain("41\n");
+				} else {
+					expect(notice.text).toContain("restarted in this session after being idle");
+					expect(notice.text).toContain("42\n");
+				}
+			} finally {
+				vi.useRealTimers();
+				await provisioner.manager?.kill();
+				await provisioner.dispose({ snapshot: false });
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.each([
+		"quiet",
+		"after the reply deadline",
+		"with a failed restore",
+		"with an unsavable value",
+		"with a racing cell",
+		"with buffered background output",
+		"with the boot gate full",
+	] as const)("parks a kernel %s and wakes the same provisioner on a fresh process", async (mode) => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-idle-wake-"));
+		const resumeNotice = vi.fn();
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+			python: python(),
+			snapshotDir,
+			kernelIdleShutdownMinutes: 30,
+			onRestore: resumeNotice,
+		});
+		const release = createDeferred<void>();
+		const releasePermits = createDeferred<void>();
+		const permits: Promise<void>[] = [];
+		try {
+			vi.useFakeTimers();
+			const manager = await provisioner.ensure();
+			// Finish the startup snapshot on real I/O before jumping the idle clock.
+			await vi.advanceTimersByTimeAsync(2_000);
+			await manager.listNamespaceNames();
+			// Hold the protocol request, not an artificial wall-clock delay.
+			const internal = manager as unknown as {
+				child: ChildProcess | undefined;
+				idleShutdown: { promise: Promise<void> } | undefined;
+				writeLine: (request: Record<string, unknown>) => Promise<void>;
+			};
+			const oldChild = internal.child;
+			const send = internal.writeLine.bind(internal);
+			const write = vi.spyOn(internal, "writeLine").mockImplementation(async (request) => {
+				if (request.type === "idle_shutdown") {
+					await release.promise;
+				}
+				return send(request);
+			});
+			const setup = mode === "with an unsavable value" ? "\nunsavable = (i for i in range(3))" : "";
+			// Error cells may change state, but do not schedule the debounced snapshot.
+			expect(
+				(
+					await manager.execute(`kept = 41${setup}
+raise ValueError('changed before error')`)
+				).status,
+			).toBe("error");
+			if (mode === "with buffered background output") {
+				oldChild?.stdout?.emit(
+					"data",
+					Buffer.from(`${JSON.stringify({ event: "stdout", text: "late output\n" })}\n`),
+				);
+			}
+			await vi.advanceTimersByTimeAsync(30 * 60_000);
+			expect(write.mock.calls.at(-1)?.[0].type).toBe("idle_shutdown");
+			const stopped = internal.idleShutdown?.promise;
+			expect(stopped).toBeDefined();
+			if (mode === "with a racing cell") {
+				const running = (await provisioner.ensure()).execute("print(kept + 1, callable(bash))");
+				await vi.advanceTimersByTimeAsync(0);
+				expect(write.mock.calls.at(-1)?.[0].type).toBe("idle_shutdown");
+				release.resolve();
+				await expect(running).resolves.toMatchObject({ stdout: "42 True\n", status: "ok" });
+			} else {
+				const exit = oldChild ? once(oldChild, "exit") : Promise.reject(new Error("Missing idle process"));
+				if (mode === "after the reply deadline") {
+					await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+					expect(provisioner.hasRunningKernel).toBe(true);
+				}
+				release.resolve();
+				await stopped;
+				await exit;
+				expect(oldChild?.exitCode).toBe(0);
+				expect(provisioner.hasRunningKernel).toBe(false);
+				if (mode === "with the boot gate full") {
+					const started: Promise<void>[] = [];
+					for (let i = 0; i < resolveKernelBootConcurrency(); i++) {
+						const entered = createDeferred<void>();
+						started.push(entered.promise);
+						permits.push(
+							withKernelBootPermit(() => {
+								entered.resolve();
+								return releasePermits.promise;
+							}),
+						);
+					}
+					await Promise.all(started);
+				}
+				if (mode === "quiet" || mode === "after the reply deadline" || mode === "with a failed restore") {
+					const tool = createIpythonTool(snapshotDir, { provisioner });
+					const payload = join(snapshotDir, "kernel-state.dill");
+					if (mode === "with a failed restore") {
+						writeFileSync(payload, "invalid payload");
+						// A successful non-tool cell can schedule a snapshot without delivering the notice.
+						await manager.execute("new_value = 42");
+						await vi.advanceTimersByTimeAsync(2_000);
+						await manager.listNamespaceNames();
+						expect(readFileSync(payload, "utf8")).toBe("invalid payload");
+					}
+					const code = "print(globals().get('kept', 'missing'))";
+					const result = await tool.execute("wake", { code });
+					expect(result.content).toEqual([
+						{ type: "text", text: expect.stringContaining("[python-state-restored]") },
+					]);
+					const [notice] = result.content;
+					if (notice.type !== "text") throw new Error("Missing restore notice");
+					expect(notice.text).toContain("restarted in this session after being idle");
+					expect(notice.text).toContain(
+						"Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.",
+					);
+					if (mode === "with a failed restore") {
+						expect(notice.text).toContain("saved state could not be restored");
+						expect(notice.text).toContain("These could not be restored and must be recreated if needed: kept.");
+						expect(notice.text).toContain("missing\n");
+					} else {
+						expect(notice.text).toContain("Saved values were restored for 1 names");
+						expect(notice.text).toContain("41\n");
+					}
+					const again = await tool.execute("again", { code: "print(42)" });
+					expect(again.content).toEqual([{ type: "text", text: "42\n" }]);
+				} else {
+					const execution = manager.execute("print(kept + 1, callable(bash))");
+					if (mode === "with the boot gate full") {
+						await vi.advanceTimersByTimeAsync(0);
+						expect(internal.child).toBeUndefined();
+						releasePermits.resolve();
+					}
+					await expect(execution).resolves.toMatchObject({
+						stdout: "42 True\n",
+						status: "ok",
+						...(mode === "with buffered background output" ? { backgroundOutput: "late output\n" } : {}),
+					});
+				}
+			}
+			expect(provisioner.manager).toBe(manager);
+			expect(oldChild?.exitCode).toBe(0);
+			expect(internal.child?.pid).not.toBe(oldChild?.pid);
+			expect(resumeNotice).not.toHaveBeenCalled();
+			if (mode === "with a failed restore") expect(provisioner.lastRestore).toBeUndefined();
+			else expect(provisioner.lastRestore?.restored).toContain("kept");
+			if (mode === "with an unsavable value") {
+				const manifest = JSON.parse(readFileSync(join(snapshotDir, "kernel-state.json"), "utf8"));
+				expect(manifest.skipped).toContainEqual(expect.objectContaining({ name: "unsavable" }));
+			}
+		} finally {
+			release.resolve();
+			releasePermits.resolve();
+			await Promise.all(permits);
+			vi.useRealTimers();
+			await provisioner.dispose({ snapshot: false });
+			rmSync(snapshotDir, { recursive: true, force: true });
 		}
 	});
 });

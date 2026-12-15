@@ -96,7 +96,9 @@ describe("goal continuation vs unsettled subagent work", () => {
 			}),
 			{
 				_mcpManager: { canReleaseAcpServers: () => true, replaceAcpServers: () => false },
-				_ipythonKernelProvisioner: { manager: { isRunning: true, execute: () => closePromise } },
+				_ipythonKernelProvisioner: {
+					manager: { isRunning: true, waitForIdleShutdown: () => undefined, execute: () => closePromise },
+				},
 				acquireSessionInputPause: AgentSession.prototype.acquireSessionInputPause,
 				_sessionInputPumpEpoch: 0,
 				_notifySessionInputCheckpointChange: () => {},

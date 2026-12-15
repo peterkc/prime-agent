@@ -31,6 +31,11 @@ from .bash import _kill_live_handles
 
 if TYPE_CHECKING:
     import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from typing import ParamSpec, TypeVar
+
+    _P = ParamSpec("_P")
+    _T = TypeVar("_T")
 
 PROTOCOL_VERSION = 3
 HOST_REQUEST_CELL_ID = True
@@ -68,6 +73,46 @@ _protocol_fd: int = -1
 _write_lock = threading.Lock()
 _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
+_runtime_threads: set[threading.Thread] = set()
+_pgrep_path: str | None = None
+
+
+def _create_default_executor_type() -> type[ThreadPoolExecutor]:
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    class _DefaultExecutor(ThreadPoolExecutor):
+        """Track work the queue alone cannot see once a worker takes it."""
+
+        def __init__(self) -> None:
+            super().__init__(thread_name_prefix="asyncio")
+            self._pending = 0
+            self._pending_lock = threading.Lock()
+
+        def submit(self, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> Future[_T]:
+            with self._pending_lock:
+                self._pending += 1
+            try:
+                future = super().submit(fn, *args, **kwargs)
+            except BaseException:
+                self._work_finished()
+                raise
+            future.add_done_callback(self._work_finished)
+            return future
+
+        def _work_finished(self, _future: Future[Any] | None = None) -> None:
+            with self._pending_lock:
+                self._pending -= 1
+
+        def quiet_threads(self) -> set[threading.Thread] | None:
+            with self._pending_lock:
+                if self._pending or not self._work_queue.empty():
+                    return None
+                return set(self._threads)
+
+    return _DefaultExecutor
+
+
+_default_executor_type: type[ThreadPoolExecutor] | None = None
 
 
 class _CellExecution:
@@ -400,7 +445,7 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
             # would kill the serve loop. Record it; the finishing phase consumes it.
             _handoff_interrupted = True
             return
-        # Post-run repr/drain is synchronous main-thread work: raise into it.
+        # Synchronous repr/drain or an idle save: raise into it.
         # The equality revalidation drops a SIGINT delayed past the done send.
         if _sigint_target is not None and _sigint_target == _finishing_rid:
             raise KeyboardInterrupt
@@ -425,8 +470,8 @@ def _request_interrupt(target: str | None) -> None:
 
     Runs on the reader thread. Without a target id the interrupt applies to
     the running request, else to the next queued one; with a target id it
-    applies to that request only. A request finishing its post-run repr/drain
-    is still interrupted (never parked: parking would hit the NEXT request).
+    applies to that request only. Post-run repr/drain and idle saves are
+    synchronous, but still own their interrupts.
     Interrupts for finished or unknown requests are dropped.
     """
     global _sigint_target
@@ -790,6 +835,9 @@ def _snapshot_state(
         return {"error": f"dill unavailable: {err}"}
     dill.settings["recurse"] = True
 
+    # Pickle hooks can change cwd. Keep ownership of both staged paths.
+    path = os.path.abspath(path)
+    manifest_path = os.path.abspath(manifest_path)
     saved: list[str] = []
     skipped: list[dict[str, str]] = []
     oversized: list[str] = []
@@ -1094,6 +1142,33 @@ def _restore_state(ns: dict[str, Any], path: str, committed: list[dict[str, Any]
     return result
 
 
+def _snapshot_request(
+    req: dict[str, Any],
+    ns: dict[str, Any],
+    committed: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    prune = req.get("prune_oversized", False)
+    if not isinstance(prune, bool):
+        return {"error": "prune_oversized must be a boolean"}
+    for field in ("max_bytes", "max_variable_bytes"):
+        # Any present value must be a non-negative int; a JSON null is not a valid way to ask
+        # for the default, and a negative cap would prune every user variable from ns.
+        if field in req and (isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0):
+            return {"error": f"{field} must be a non-negative integer"}
+    # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
+    if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
+        return {"error": "path and manifest_path must differ"}
+    return _snapshot_state(
+        ns,
+        req["path"],
+        req["manifest_path"],
+        req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
+        req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+        prune,
+        committed,
+    )
+
+
 async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
     """Run snapshot/restore as an interruptible task and reply in the done event."""
     import asyncio
@@ -1103,26 +1178,7 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
 
     async def run() -> dict[str, Any]:
         if req["type"] == "snapshot":
-            prune = req.get("prune_oversized", False)
-            if not isinstance(prune, bool):
-                return {"error": "prune_oversized must be a boolean"}
-            for field in ("max_bytes", "max_variable_bytes"):
-                # Any present value must be a non-negative int; a JSON null is not a valid way to ask
-                # for the default, and a negative cap would prune every user variable from ns.
-                if field in req and (isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0):
-                    return {"error": f"{field} must be a non-negative integer"}
-            # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
-            if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
-                return {"error": "path and manifest_path must differ"}
-            return _snapshot_state(
-                ns,
-                req["path"],
-                req["manifest_path"],
-                req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
-                req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
-                prune,
-                committed,
-            )
+            return _snapshot_request(req, ns, committed)
         return _restore_state(ns, req["path"], committed)
 
     assert _loop is not None
@@ -1233,6 +1289,112 @@ async def _handle_request(
         _send({"event": "done", "id": rid, "status": "error"})
 
 
+def _idle_decline_reason(
+    queue: asyncio.Queue[dict[str, Any]],
+    idle_rid: str | None = None,
+) -> str | None:
+    import asyncio
+    import subprocess
+
+    with _interrupt_lock:
+        if _inflight - {idle_rid} or _active["task"] is not None or not queue.empty():
+            return "a request is in flight"
+    if _pending_host or _host_closed:
+        return "host requests are pending or the connection is closing"
+    current = asyncio.current_task()
+    if any(task is not current for task in asyncio.all_tasks()):
+        return "an asyncio task is still running"
+    # Pending callbacks can start work without appearing in all_tasks().
+    loop = asyncio.get_running_loop()
+    wakeup = getattr(loop, "_read_from_self", None)
+    for handle in (*getattr(loop, "_ready"), *getattr(loop, "_scheduled")):
+        # The selector self-pipe wakeup just drains the wakeup socket.
+        if not handle.cancelled() and handle._callback != wakeup:
+            return "an asyncio callback is still scheduled"
+    # The protocol reader runs on a thread; only the loop's self-pipe is
+    # registered by the runtime. A listening socket can be live with no task.
+    registrations = getattr(loop, "_selector").get_map()
+    if registrations is None:
+        return "idle check failed: asyncio selector registrations unavailable"
+    self_pipe_fd = getattr(loop, "_ssock").fileno()
+    if any(fd != self_pipe_fd for fd in registrations):
+        return "asyncio I/O is still registered"
+    executor = getattr(loop, "_default_executor", None)
+    workers = (
+        executor.quiet_threads()
+        if _default_executor_type is not None and type(executor) is _default_executor_type
+        else set()
+    )
+    if workers is None or any(t not in _runtime_threads and t not in workers for t in threading.enumerate()):
+        return "a background thread is still running"
+    if _pgrep_path is None:
+        return "child process probe is unsupported on this platform"
+    handlers = getattr(loop, "_signal_handlers")
+    if not isinstance(handlers, dict):
+        return "idle check failed: asyncio signal registrations unavailable"
+    if handlers:
+        return "an asyncio signal handler is still registered"
+    if any(any(signal.getitimer(timer)) for timer in (signal.ITIMER_REAL, signal.ITIMER_VIRTUAL, signal.ITIMER_PROF)):
+        return "a signal timer is still armed"
+
+    # pgrep excludes itself. Only a clean no-match result proves no children.
+    probe = subprocess.run(
+        [_pgrep_path, "-P", str(os.getpid())],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=2,
+        env={},
+    )
+    if probe.returncode == 1 and not probe.stdout and not probe.stderr:
+        return None
+    if probe.returncode == 0 and probe.stdout and not probe.stderr:
+        return "a child process is still running"
+    return f"child process probe failed (status {probe.returncode})"
+
+
+def _prepare_idle_shutdown(
+    req: dict[str, Any],
+    ns: dict[str, Any],
+    queue: asyncio.Queue[dict[str, Any]],
+) -> str | None:
+    global _finishing_rid
+    rid = req["id"]
+    try:
+        reason = _idle_decline_reason(queue, rid)
+    except Exception as exc:
+        reason = f"idle check failed: {_safe_str(exc)}"
+    if reason is None and req.get("prune_oversized", False) is not False:
+        reason = "idle shutdown does not prune variables"
+    if reason is not None:
+        _finish_request(rid)
+        return reason
+
+    try:
+        try:
+            # The finishing slot delivers SIGINT to synchronous work on the
+            # loop. Do not yield between the checks, snapshot, and exit.
+            with _interrupt_lock:
+                if _consume_pending_interrupt(rid):
+                    return "state snapshot interrupted"
+                _finishing_rid = rid
+            result = _snapshot_request(req, ns)
+        finally:
+            _finish_request(rid)
+    except KeyboardInterrupt:
+        # SIGINT can land before the finally clears the finishing slot.
+        _finish_request(rid)
+        return "state snapshot interrupted"
+    except BaseException as exc:  # User pickle hooks can raise SystemExit.
+        return f"state snapshot failed: {_safe_str(exc)}"
+    if "error" in result:
+        return f"state snapshot failed: {result['error']}"
+    # Pickling can invoke user code that starts new work.
+    try:
+        return _idle_decline_reason(queue)
+    except Exception as exc:
+        return f"idle check failed: {_safe_str(exc)}"
+
+
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
     while True:
         req = await queue.get()
@@ -1241,11 +1403,19 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         # that cell's own problem for that cell only.
         signal.signal(signal.SIGINT, _sigint_handler)
         rtype = req.get("type")
-        if rtype == "shutdown":
+        if rtype == "idle_shutdown":
+            reason = _prepare_idle_shutdown(req, ns, queue)
+            if reason is not None:
+                _send({"event": "done", "id": req["id"], "status": "error", "reason": reason})
+                continue
+            _fail_pending_host_requests()
+        if rtype in ("shutdown", "idle_shutdown"):
             rid = req.get("id")
             # MCP children must close before the loop dies; close() is internally bounded under the host's 5s deadline.
             mcp_mod = sys.modules.get("rlm.mcp")
-            if mcp_mod is not None:
+            # Idle shutdown already ruled out an MCP worker or child. Do
+            # not start the MCP loop just to close an unused registry.
+            if rtype == "shutdown" and mcp_mod is not None:
                 try:
                     await mcp_mod.close()
                 except BaseException as exc:
@@ -1254,6 +1424,9 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
             _kill_live_handles()
             if isinstance(rid, str):
                 _send({"event": "done", "id": rid, "status": "ok"})
+            if rtype == "idle_shutdown":
+                assert _loop is not None
+                _loop.stop()  # Do not dispatch another selector turn after committing.
             return
         if rtype == "execute":
             await _handle_request(_handle_execute, req, ns)
@@ -1272,6 +1445,7 @@ _REQUIRED_FIELDS = {
     "list_names": ("id",),
     "read_scratch_index": ("id",),
     "shutdown": (),
+    "idle_shutdown": ("id", "path", "manifest_path"),
 }
 
 
@@ -1308,7 +1482,7 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
     if missing:
         _protocol_error(f"{rtype} request needs string fields: {', '.join(missing)}")
         return
-    if rtype in ("execute", "snapshot", "restore"):
+    if rtype in ("execute", "snapshot", "restore", "idle_shutdown"):
         with _interrupt_lock:
             # A reused in-flight id would corrupt interrupt/finish bookkeeping.
             duplicate = req["id"] in _inflight
@@ -1405,8 +1579,14 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
     os._exit(1)
 
 
-def _start_owner_watchdog() -> None:
-    threading.Thread(target=_owner_watchdog, args=(_resolve_owner_pid(), os.getppid()), daemon=True).start()
+def _start_owner_watchdog() -> threading.Thread:
+    watchdog = threading.Thread(
+        target=_owner_watchdog,
+        args=(_resolve_owner_pid(), os.getppid()),
+        daemon=True,
+    )
+    watchdog.start()
+    return watchdog
 
 
 _pump_out: _Pump
@@ -1437,9 +1617,9 @@ def _setup_fds() -> int:
 
 
 def main() -> None:
-    global _loop, _serve_task
+    global _loop, _serve_task, _default_executor_type, _pgrep_path
     stdin_fd = _setup_fds()
-    _start_owner_watchdog()
+    watchdog = _start_owner_watchdog()
 
     # Alias the executing module so an in-cell `from rlm.repl import emit`
     # binds the live module, not a second copy.
@@ -1449,10 +1629,17 @@ def main() -> None:
     user_module.__dict__["__builtins__"] = __builtins__
     sys.modules["__main__"] = user_module
 
-    _send({"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()})
+    ready = {"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()}
+    if sys.platform in ("darwin", "linux"):
+        import shutil
 
-    # The event-loop stack (asyncio plus its ssl, concurrent.futures, and
-    # logging imports) is the heaviest part of this module's boot chain; load
+        pgrep = shutil.which("pgrep")
+        if pgrep is not None:
+            _pgrep_path = os.path.abspath(pgrep)
+            ready["idle_shutdown"] = True
+    _send(ready)
+
+    # The event-loop stack is the heaviest part of this module's boot chain; load
     # it after the ready event so kernel startup stays lean. The loop, reader
     # thread, and serve task all come up here before the host's first request
     # can be served, and every function that references asyncio runs only
@@ -1460,9 +1647,17 @@ def main() -> None:
     import asyncio
 
     _loop = asyncio.new_event_loop()
+    _default_executor_type = _create_default_executor_type()
+    _loop.set_default_executor(_default_executor_type())
     asyncio.set_event_loop(_loop)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
+    reader = threading.Thread(
+        target=_read_requests,
+        args=(stdin_fd, queue),
+        daemon=True,
+    )
+    _runtime_threads.update((threading.current_thread(), watchdog, reader, _pump_out._thread, _pump_err._thread))
+    reader.start()
 
     _serve_task = _loop.create_task(_serve(queue, user_module.__dict__))
     # _sigint_handler has no task to target before serving starts, so installing

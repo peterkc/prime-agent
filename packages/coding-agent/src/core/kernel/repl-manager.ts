@@ -20,6 +20,7 @@ import { v4 as uuid } from "uuid";
 import { spawnHidden } from "../../utils/child-process.js";
 import { reapKernelOrphanProcesses, recordOrphanProcessState } from "../orphan-process-journal.js";
 import type { CodemodeNestedCall } from "../tools/codemode.js";
+import { withKernelBootPermit } from "./boot-gate.js";
 import { ensureKernelPython } from "./bootstrap.js";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
@@ -67,8 +68,14 @@ import {
 	type SnapshotResult,
 } from "./state-snapshot.js";
 
+function childHasExited(child: ChildProcess): boolean {
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
 const REPL_PROTOCOL_VERSION = 3;
 const READY_TIMEOUT_MS = 30_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+const IDLE_SHUTDOWN_RETRY = "Python kernel stopped after a late idle shutdown reply. Retry the cell to wake it.";
 const REPAIR_STEP_TIMEOUT_MS = 30_000;
 // Runtime-minted host-request ids never repeat; the bound only guards a
 // misbehaving runtime from growing the dedup set forever.
@@ -206,6 +213,7 @@ export class ReplKernelManager {
 		| "onBackgroundWorkSettled"
 		| "pythonSkills"
 		| "snapshot"
+		| "onIdleRestore"
 		| "bootstrapCode"
 		| "stderrLogPath"
 	>;
@@ -219,7 +227,7 @@ export class ReplKernelManager {
 	private readonly activeExecutionIdleWaiters = new Set<() => void>();
 	private readonly lateSentAgentMessageHandlers = new Map<string, (message: KernelSentAgentMessage) => void>();
 	/** Resolvers for done events outside the active execution (the shutdown reply). */
-	private readonly pendingDoneWaiters = new Map<string, () => void>();
+	private readonly pendingDoneWaiters = new Map<string, (event: Record<string, unknown>) => void>();
 	// Source of the most recently started cell, retained after it finishes so
 	// rlm.run spawns from detached asyncio tasks (cell already idle) can still
 	// attribute their spawning program.
@@ -261,8 +269,26 @@ export class ReplKernelManager {
 	};
 	private rebootstrapPromise?: Promise<boolean>;
 	private teardownInFlight = 0;
+	private readonly idleShutdownMs: number;
+	private idleShutdownSupported = false;
+	private idleShutdownTimer?: ReturnType<typeof globalThis.setTimeout>;
+	private idleShutdown?: {
+		child: ChildProcess;
+		committed: boolean;
+		declined: boolean;
+		reply: Promise<void>;
+		promise?: Promise<void>;
+		waitForFinalReply: (code: number | null, signal: NodeJS.Signals | null) => void;
+		finish: () => void;
+	};
+	private pendingRequests = 0;
+	private idleParkReason?: "idle" | "crash";
+	private idleRestoreNotice?: { text: string; failed: boolean };
 
 	constructor(options: KernelManagerOptions) {
+		const minutes = options.kernelIdleShutdownMinutes;
+		this.idleShutdownMs =
+			typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
 		this.options = {
 			python: options.python,
 			cwd: options.cwd,
@@ -272,6 +298,7 @@ export class ReplKernelManager {
 			onBackgroundWorkSettled: options.onBackgroundWorkSettled,
 			pythonSkills: options.pythonSkills,
 			snapshot: options.snapshot,
+			onIdleRestore: options.onIdleRestore,
 			bootstrapCode: options.bootstrapCode,
 			stderrLogPath: options.stderrLogPath,
 		};
@@ -337,8 +364,14 @@ export class ReplKernelManager {
 		if (options.signal?.aborted) {
 			throw createKernelStartupAbortError();
 		}
+		const parking = this.waitForIdleShutdown();
+		if (parking) {
+			await raceStartupWithAbort(parking, options.signal);
+			if (this.teardownInFlight > 0) throw new Error("Kernel is shutting down");
+		}
 		if (!this.startPromise) {
-			const startPromise = this.doStart({ onBootstrapProgress: options.onBootstrapProgress }).catch((error) => {
+			const boot = () => this.doStart({ onBootstrapProgress: options.onBootstrapProgress });
+			const startPromise = (this.isParkedForIdle ? withKernelBootPermit(boot) : boot()).catch((error) => {
 				// Only clear our own memoization: a stale start must not evict a newer one.
 				if (this.startPromise === startPromise) this.startPromise = undefined;
 				throw error;
@@ -394,6 +427,7 @@ export class ReplKernelManager {
 		if (child.pid !== undefined) recordOrphanProcessState(child.pid, true);
 		this.readyDeferred = createDeferred<number>();
 		this.startupProtocolError = undefined;
+		this.idleShutdownSupported = false;
 		this.wireChild(child);
 
 		try {
@@ -419,6 +453,7 @@ export class ReplKernelManager {
 		}
 
 		this.state = "running";
+		this.resetIdleShutdownTimer();
 	}
 
 	/** True when a teardown (or newer start) superseded the start that captured `generation`. */
@@ -568,17 +603,27 @@ export class ReplKernelManager {
 
 		child.on("exit", (code, signal) => {
 			if (this.child !== child) return;
-			if (this.state !== "shutdown") {
-				this.appendKernelDiagnostic(`unexpected exit code=${code} signal=${signal}`);
+			if (this.idleShutdown?.child === child && !this.idleShutdown.declined && this.state === "running") {
+				// The last stdout frame can arrive after exit, and an inherited pipe may never close.
+				if (this.idleShutdown.committed) this.finishIdlePark();
+				else this.idleShutdown.waitForFinalReply(code, signal);
+				return;
 			}
-			this.state = "shutdown";
-			liveKernels.delete(this);
-			// This exit is part of an in-flight graceful shutdown(): that call owns the
-			// teardown and runs cleanupResources itself. Cleaning up here would bump the
-			// generation and misread the owning shutdown as superseded.
-			if (this.gracefulShutdownGeneration === this.startGeneration) return;
-			this.cleanupResources();
+			this.finishChildExit(code, signal);
 		});
+		child.once("close", (code, signal) => this.finishIdleCrash(child, code, signal));
+	}
+
+	private finishChildExit(code: number | null, signal: NodeJS.Signals | null): void {
+		if (this.state !== "shutdown") {
+			this.appendKernelDiagnostic(`unexpected exit code=${code} signal=${signal}`);
+		}
+		this.state = "shutdown";
+		liveKernels.delete(this);
+		// An in-flight graceful shutdown owns teardown. Cleaning up here would
+		// bump the generation and make the owning shutdown look superseded.
+		if (this.gracefulShutdownGeneration === this.startGeneration) return;
+		this.cleanupResources();
 	}
 
 	private failProtocolFrame(child: ChildProcess, diagnostic: string): void {
@@ -588,6 +633,11 @@ export class ReplKernelManager {
 		if (this.state === "starting") this.startupProtocolError = error;
 		this.readyDeferred?.reject(error);
 		this.rejectActiveExecution(error);
+		if (this.idleShutdown?.child === child) {
+			// A corrupt stream can't be reused, independent of the idle request.
+			if (!this.idleShutdown.committed) this.killChildToIdle();
+			return;
+		}
 		if (this.teardownInFlight > 0 || this.state !== "running") return;
 
 		if (this.protocolRepairOwner) {
@@ -613,11 +663,13 @@ export class ReplKernelManager {
 			() => {
 				if (this.protocolRepairPromise === repair) this.protocolRepairPromise = undefined;
 				if (this.protocolRepairOwner === owner) this.protocolRepairOwner = undefined;
+				if (!this.idleShutdownTimer) this.resetIdleShutdownTimer();
 			},
 			(repairError) => {
 				this.appendKernelDiagnostic(`protocol repair failed: ${errorMessage(repairError)}`);
 				if (this.protocolRepairPromise === repair) this.protocolRepairPromise = undefined;
 				if (this.protocolRepairOwner === owner) this.protocolRepairOwner = undefined;
+				if (!this.idleShutdownTimer) this.resetIdleShutdownTimer();
 			},
 		);
 	}
@@ -626,8 +678,9 @@ export class ReplKernelManager {
 		if (this.child !== child || this.state === "shutdown") return;
 		this.killChildToIdle();
 
+		// An idle wake takes the boot permit before doStart increments this.
+		const generation = this.startGeneration + 1;
 		const start = this.start();
-		const generation = this.startGeneration;
 		try {
 			await start;
 		} catch (error) {
@@ -655,27 +708,32 @@ export class ReplKernelManager {
 
 		// Restore revives only the user namespace; live handles (rlm, bash, skills)
 		// come from the runtime bootstrap, so a repaired kernel must re-run it.
-		if (!this.options.bootstrapCode) return;
-		const bootstrapped = await this.bootstrapRepairedKernel(this.options.bootstrapCode);
-		if (this.startStale(generation) || (this.state as string) !== "running") {
-			this.finishFailedProtocolRepair(owner);
-			return;
+		if (this.options.bootstrapCode) {
+			const bootstrapped = await this.bootstrapReplacementKernel(this.options.bootstrapCode, REPAIR_STEP_TIMEOUT_MS);
+			if (this.startStale(generation) || (this.state as string) !== "running") {
+				this.finishFailedProtocolRepair(owner);
+				return;
+			}
+			if (!bootstrapped) {
+				if (owner.superseded || this.protocolRepairOwner !== owner) return;
+				this.appendKernelDiagnostic("protocol repair bootstrap failed; discarding replacement kernel");
+				this.killChildToIdle();
+				return;
+			}
+		} else {
+			this.pendingRebootstrap = false;
 		}
-		if (!bootstrapped) {
-			if (owner.superseded || this.protocolRepairOwner !== owner) return;
-			this.appendKernelDiagnostic("protocol repair bootstrap failed; discarding replacement kernel");
-			this.killChildToIdle();
-		}
+		this.completeIdleRestore(restored);
 	}
 
-	/** Bounded bootstrap of a repaired kernel; false when it failed. Never throws. */
-	private async bootstrapRepairedKernel(code: string): Promise<boolean> {
+	/** Returns false on bootstrap failure. Never throws. */
+	private async bootstrapReplacementKernel(code: string, executionTimeoutMs?: number): Promise<boolean> {
 		try {
 			const r = await this.enqueueRequest(
 				{ type: "execute", code },
 				code,
 				{ internal: true, protocolRepair: true },
-				REPAIR_STEP_TIMEOUT_MS,
+				executionTimeoutMs,
 			);
 			if (r.status !== "ok") {
 				this.appendKernelDiagnostic(
@@ -722,8 +780,8 @@ export class ReplKernelManager {
 			});
 		}
 		// An aborted request never executes, so it may skip the wait; race the
-		// signal like waitForProtocolRepair does instead of riding out the
-		// bootstrap bound after a mid-wait abort.
+		// signal like waitForProtocolRepair does instead of waiting for the
+		// bootstrap to finish after a mid-wait abort.
 		if (signal) {
 			if (signal.aborted) return;
 			let onAbort: () => void = () => {};
@@ -738,24 +796,38 @@ export class ReplKernelManager {
 			}
 			if (signal.aborted) return;
 		}
-		const ok = await task; // bounded by REPAIR_STEP_TIMEOUT_MS
-		if (!ok) throw new Error("Kernel bootstrap failed after protocol repair");
+		const ok = await task;
+		if (!ok) throw new Error("Kernel bootstrap failed after restart");
 	}
 
 	/** Restore (one-shot, best-effort) then bootstrap the lazily started fresh kernel. */
 	private async reprovisionFreshKernel(code: string | undefined): Promise<boolean> {
+		let restored: RestoreResult | null = null;
 		if (this.options.snapshot && this.pendingRestore) {
-			await this.performRestore(true); // clears pendingRestore on success
+			restored = await this.performRestore(true); // clears pendingRestore on success
 			// Corrupted during the restore: the spawned repair owns the kernel now.
 			if (this.protocolRepairPromise || this.state !== "running") return false;
 			// One attempt per discard: a clean restore failure falls back to an
 			// empty namespace (ordinary startup semantics), never a retry loop.
 			this.pendingRestore = false;
 		}
-		if (!code || !this.pendingRebootstrap) return true;
-		const ok = await this.bootstrapRepairedKernel(code);
-		if (!ok && this.state === "running") this.killChildToIdle();
-		return ok;
+		// Waking from idle uses the same unbounded bootstrap as first startup.
+		const bootstrapTimeout = this.idleParkReason ? undefined : REPAIR_STEP_TIMEOUT_MS;
+		if (code && this.pendingRebootstrap && !(await this.bootstrapReplacementKernel(code, bootstrapTimeout))) {
+			if (this.state === "running") this.killChildToIdle();
+			return false;
+		}
+		if (!code) this.pendingRebootstrap = false;
+		this.completeIdleRestore(restored);
+		return true;
+	}
+
+	private completeIdleRestore(restored: RestoreResult | null): void {
+		const parkReason = this.idleParkReason;
+		if (!parkReason) return;
+		this.idleParkReason = undefined;
+		const notice = this.options.onIdleRestore?.(restored, parkReason === "crash");
+		if (notice) this.idleRestoreNotice = { text: notice, failed: restored === null };
 	}
 
 	/** Kill the current child and settle at clean idle, so the next start spawns fresh. */
@@ -869,6 +941,7 @@ export class ReplKernelManager {
 				activity.pid > 0 &&
 				typeof activity.active === "boolean"
 			) {
+				this.resetIdleShutdownTimer();
 				if (activity.active) {
 					if (!this.backgroundBashHandles.has(activity.id)) {
 						this.backgroundBashHandles.set(activity.id, activity.pid);
@@ -891,6 +964,7 @@ export class ReplKernelManager {
 			return;
 		}
 		if (type === "ready") {
+			this.idleShutdownSupported = event.idle_shutdown === true;
 			this.readyDeferred?.resolve(typeof event.protocol === "number" ? event.protocol : -1);
 			return;
 		}
@@ -911,7 +985,7 @@ export class ReplKernelManager {
 			} else if (type === "done" && id) {
 				const waiter = this.pendingDoneWaiters.get(id);
 				this.pendingDoneWaiters.delete(id);
-				waiter?.();
+				waiter?.(event);
 			} else if (type === "error" && id === undefined) {
 				this.appendKernelDiagnostic(`protocol error: ${String(event.evalue ?? "")}`);
 			}
@@ -1010,10 +1084,29 @@ export class ReplKernelManager {
 		opts: ExecuteOptions,
 		executionTimeoutMs?: number,
 	): Promise<InternalExecuteResult> {
+		if (!this.idleShutdownMs) return this.runRequest(requestFields, code, opts, executionTimeoutMs);
+		const activity = requestFields.type !== "snapshot";
+		this.pendingRequests++;
+		if (activity) this.resetIdleShutdownTimer();
+		try {
+			return await this.runRequest(requestFields, code, opts, executionTimeoutMs);
+		} finally {
+			this.pendingRequests--;
+			if (activity || !this.idleShutdownTimer) this.resetIdleShutdownTimer();
+		}
+	}
+
+	private async runRequest(
+		requestFields: Record<string, unknown> & { type: string },
+		code: string,
+		opts: ExecuteOptions,
+		executionTimeoutMs?: number,
+	): Promise<InternalExecuteResult> {
 		if (opts.signal?.aborted) {
 			return { stdout: "", stderr: "", status: "aborted", durationMs: 0 };
 		}
 		await this.start({ signal: opts.signal });
+		const idleAttempt = this.idleShutdown;
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
 		}
@@ -1049,6 +1142,9 @@ export class ReplKernelManager {
 			}
 			if ((this.state as string) === "shutdown") {
 				throw new Error("Kernel has been shut down");
+			}
+			if (idleAttempt?.committed || this.idleShutdown?.committed || this.isParkedForIdle) {
+				throw new Error(IDLE_SHUTDOWN_RETRY);
 			}
 			// A repair started while this request was queued or busy-waiting: release
 			// the slot so the repair's own restore can run, then requeue behind it.
@@ -1104,15 +1200,17 @@ export class ReplKernelManager {
 			diffs: [],
 			attachments: [],
 			sentAgentMessages: [],
-			backgroundOutput: this.pendingBackgroundOutput,
-			backgroundOutputTruncated: this.pendingBackgroundOutputTruncated,
+			backgroundOutput: opts.internal ? "" : this.pendingBackgroundOutput,
+			backgroundOutputTruncated: !opts.internal && this.pendingBackgroundOutputTruncated,
 			status: "ok",
 			settled: false,
 			resolve: result.resolve,
 			reject: result.reject,
 		};
-		this.pendingBackgroundOutput = "";
-		this.pendingBackgroundOutputTruncated = false;
+		if (!opts.internal) {
+			this.pendingBackgroundOutput = "";
+			this.pendingBackgroundOutputTruncated = false;
+		}
 		let abortTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
 		const clearAbortTimer = () => {
 			if (abortTimer) {
@@ -1160,6 +1258,10 @@ export class ReplKernelManager {
 					this.activeExecution = undefined;
 					execution.toolCalls.abort();
 				}
+				const attempt = this.idleShutdown;
+				if (attempt && !attempt.declined && childHasExited(attempt.child)) {
+					throw new Error(IDLE_SHUTDOWN_RETRY);
+				}
 				throw error instanceof Error ? error : new Error(String(error));
 			}
 			return await result.promise;
@@ -1171,6 +1273,7 @@ export class ReplKernelManager {
 
 	private appendBackgroundOutput(text: string): void {
 		if (!text) return;
+		if (!this.activeExecution) this.resetIdleShutdownTimer();
 		const execution = this.activeExecution;
 		if (execution) {
 			if (execution.backgroundOutput.length >= MAX_BACKGROUND_OUTPUT_CHARS) {
@@ -1249,6 +1352,7 @@ export class ReplKernelManager {
 			});
 		}
 		if (didClearActive) {
+			if (!this.pendingRequests) this.resetIdleShutdownTimer();
 			this.notifyActiveExecutionIdle();
 		}
 	}
@@ -1391,8 +1495,9 @@ export class ReplKernelManager {
 			}
 		})();
 		this.inFlightHostRequests.add(task);
+		this.resetIdleShutdownTimer();
 		void task.finally(() => {
-			this.inFlightHostRequests.delete(task);
+			if (this.inFlightHostRequests.delete(task) && !this.startStale(generation)) this.resetIdleShutdownTimer();
 		});
 	}
 
@@ -1427,14 +1532,15 @@ export class ReplKernelManager {
 		return handler({ ...data, cellSourceCode }, cell);
 	}
 
-	private async interrupt(): Promise<void> {
-		const requestId = this.activeExecution?.requestId;
+	private async interrupt(requestId = this.activeExecution?.requestId): Promise<void> {
 		if (!requestId) return;
 		await this.writeLine({ type: "interrupt", id: requestId });
 	}
 
-	private cleanupResources(killSignal: NodeJS.Signals = "SIGTERM"): void {
+	private cleanupResources(killSignal: NodeJS.Signals | null = "SIGTERM", preserveBackgroundOutput = false): void {
 		this.startGeneration++; // any teardown invalidates in-flight starts
+		this.clearIdleShutdownTimer();
+		this.idleShutdown?.finish();
 		this.clearSnapshotTimer();
 		this.lateSentAgentMessageHandlers.clear();
 		this.pendingDoneWaiters.clear();
@@ -1450,9 +1556,10 @@ export class ReplKernelManager {
 				this.appendKernelDiagnostic(`background work settled callback failed: ${errorMessage(error)}`);
 			}
 		}
-		// Stale pre-teardown background output must not surface after a restart.
-		this.pendingBackgroundOutput = "";
-		this.pendingBackgroundOutputTruncated = false;
+		if (!preserveBackgroundOutput) {
+			this.pendingBackgroundOutput = "";
+			this.pendingBackgroundOutputTruncated = false;
+		}
 		this.rejectActiveExecution(new Error("Kernel has been shut down"));
 		const child = this.child;
 		this.child = undefined;
@@ -1469,10 +1576,12 @@ export class ReplKernelManager {
 			}
 			const pid = child.pid;
 			let signaled = false;
-			try {
-				signaled = child.kill(killSignal);
-			} catch {
-				// The kernel has already exited.
+			if (killSignal) {
+				try {
+					signaled = child.kill(killSignal);
+				} catch {
+					// The kernel has already exited.
+				}
 			}
 			// Inactive only when the signal proved the pid still named our un-reaped child.
 			if (pid !== undefined && signaled) recordOrphanProcessState(pid, false);
@@ -1519,6 +1628,7 @@ export class ReplKernelManager {
 		}
 
 		this.teardownInFlight++;
+		this.clearIdleShutdownTimer();
 		this.supersedeProtocolRepair();
 		const operation = this.performShutdown(opts);
 		this.gracefulShutdownPromise = operation;
@@ -1532,6 +1642,8 @@ export class ReplKernelManager {
 
 	private async performShutdown(opts: KernelShutdownOptions): Promise<boolean> {
 		this.activeExecution?.toolCalls.abort();
+		if (this.idleShutdown) await this.idleShutdown.reply;
+		if (this.idleShutdown?.committed) await this.idleShutdown.promise;
 		if (this.state === "shutdown") {
 			liveKernels.delete(this);
 			if (this.gracefulShutdownGeneration === this.startGeneration) return false;
@@ -1569,7 +1681,7 @@ export class ReplKernelManager {
 				const requestId = uuid();
 				doneWaiterId = requestId;
 				const doneReply = new Promise<void>((resolve) => {
-					this.pendingDoneWaiters.set(requestId, resolve);
+					this.pendingDoneWaiters.set(requestId, () => resolve());
 				});
 				const shutdownDeadline = new Promise<never>((_resolve, reject) => {
 					shutdownTimer = globalThis.setTimeout(
@@ -1610,6 +1722,8 @@ export class ReplKernelManager {
 		if (this.flushingSnapshotForDispose) {
 			throw new Error("Kernel is shutting down");
 		}
+		this.resetIdleShutdownTimer();
+		this.pendingRequests++;
 		const prev = this.executionQueue;
 		let resolveNext: () => void = () => {};
 		this.executionQueue = new Promise<void>((r) => {
@@ -1624,6 +1738,8 @@ export class ReplKernelManager {
 			this.kernelStderr = "";
 			await this.start();
 		} finally {
+			this.pendingRequests--;
+			this.resetIdleShutdownTimer();
 			resolveNext();
 		}
 	}
@@ -1652,7 +1768,7 @@ export class ReplKernelManager {
 		options: { executionTimeoutMs?: number; pruneOversized?: boolean } = {},
 	): Promise<SnapshotResult | null> {
 		const cfg = this.options.snapshot;
-		if (!cfg || !this.isRunning) return null;
+		if (!cfg || !this.isRunning || this.idleRestoreNotice?.failed) return null;
 		try {
 			const r = await this.enqueueRequest(
 				{
@@ -1789,6 +1905,174 @@ export class ReplKernelManager {
 		}
 	}
 
+	private clearIdleShutdownTimer(): void {
+		clearTimeout(this.idleShutdownTimer);
+		this.idleShutdownTimer = undefined;
+	}
+
+	private resetIdleShutdownTimer(): void {
+		this.clearIdleShutdownTimer();
+		if (!this.idleShutdownMs || !this.idleShutdownSupported || !this.options.snapshot) return;
+		if (!this.isRunning || this.teardownInFlight > 0) return;
+		this.scheduleIdleShutdown(Date.now() + this.idleShutdownMs);
+	}
+
+	private scheduleIdleShutdown(deadline: number): void {
+		this.idleShutdownTimer = globalThis.setTimeout(
+			() => {
+				this.idleShutdownTimer = undefined;
+				if (Date.now() < deadline) {
+					this.scheduleIdleShutdown(deadline);
+					return;
+				}
+				const child = this.child;
+				if (!child || !this.isRunning || this.teardownInFlight > 0) return;
+				if (!this.canParkKernel()) return;
+				this.clearSnapshotTimer();
+				this.requestIdleShutdown(child);
+			},
+			Math.min(MAX_TIMER_DELAY_MS, Math.ceil(deadline - Date.now())),
+		);
+		this.idleShutdownTimer.unref?.();
+	}
+
+	private canParkKernel(): boolean {
+		return (
+			!this.idleShutdown &&
+			!this.idleRestoreNotice &&
+			!this.activeExecution &&
+			this.pendingRequests === 0 &&
+			this.inFlightHostRequests.size === 0 &&
+			!this.hasBackgroundWork &&
+			!this.protocolRepairPromise &&
+			!this.pendingRestore &&
+			!this.pendingRebootstrap
+		);
+	}
+
+	private requestIdleShutdown(child: ChildProcess): void {
+		const cfg = this.options.snapshot;
+		if (!cfg) return;
+		const requestId = uuid();
+		const reply = createDeferred<void>();
+		const wait = createDeferred<void>();
+		const exited = createDeferred<void>();
+		let timer = globalThis.setTimeout(() => {
+			// Interrupt like a debounced snapshot, without killing the child. Keep
+			// the reply handler: a save already committing can still finish.
+			void this.interrupt(requestId).catch(() => undefined);
+			attempt.promise = undefined;
+			this.logIdleShutdownDecline(`no reply within ${SNAPSHOT_EXECUTION_TIMEOUT_MS}ms`);
+			reply.resolve();
+			wait.resolve();
+		}, SNAPSHOT_EXECUTION_TIMEOUT_MS);
+		timer.unref?.();
+		const attempt: NonNullable<ReplKernelManager["idleShutdown"]> = {
+			child,
+			committed: false,
+			declined: false,
+			reply: reply.promise,
+			promise: wait.promise,
+			waitForFinalReply: (code, signal) => {
+				clearTimeout(timer);
+				attempt.promise = exited.promise;
+				timer = globalThis.setTimeout(() => this.finishIdleCrash(child, code, signal), KERNEL_SHUTDOWN_TIMEOUT_MS);
+				timer.unref?.();
+			},
+			finish: () => {
+				clearTimeout(timer);
+				this.pendingDoneWaiters.delete(requestId);
+				this.idleShutdown = undefined;
+				reply.resolve();
+				wait.resolve();
+				exited.resolve();
+				this.resetIdleShutdownTimer();
+			},
+		};
+		this.idleShutdown = attempt;
+		this.pendingDoneWaiters.set(requestId, (response) => {
+			if (response.status !== "ok") {
+				attempt.declined = true;
+				this.logIdleShutdownDecline(typeof response.reason === "string" ? response.reason : "no acknowledgement");
+				// Keep the attempt through the rest of this stdout chunk in case it is corrupt.
+				queueMicrotask(() => {
+					if (this.idleShutdown === attempt && !childHasExited(child)) attempt.finish();
+				});
+				return;
+			}
+			clearTimeout(timer);
+			attempt.committed = true;
+			attempt.promise = exited.promise;
+			timer = globalThis.setTimeout(() => this.finishIdlePark("timed-out"), KERNEL_SHUTDOWN_TIMEOUT_MS);
+			timer.unref?.();
+			reply.resolve();
+			this.rejectLateIdleExecution();
+			if (childHasExited(child) && this.state === "running") this.finishIdlePark();
+		});
+		void this.writeLine({
+			type: "idle_shutdown",
+			id: requestId,
+			path: cfg.path,
+			manifest_path: cfg.manifestPath,
+			max_bytes: cfg.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES,
+			max_variable_bytes: cfg.maxVariableBytes ?? DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES,
+		}).catch((error) => {
+			if (this.idleShutdown !== attempt || attempt.committed || childHasExited(child)) return;
+			this.logIdleShutdownDecline(errorMessage(error));
+			attempt.finish();
+		});
+	}
+
+	private rejectLateIdleExecution(): void {
+		// A cell admitted after the deadline may be in the old child's input pipe.
+		const active = this.activeExecution;
+		if (active && !active.opts.internal) {
+			this.pendingBackgroundOutput = active.backgroundOutput;
+			this.pendingBackgroundOutputTruncated = active.backgroundOutputTruncated;
+		}
+		this.rejectActiveExecution(new Error(IDLE_SHUTDOWN_RETRY));
+	}
+
+	private finishIdleCrash(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
+		if (this.idleShutdown?.child !== child || this.state !== "running") return;
+		if (this.idleShutdown.declined) {
+			this.finishChildExit(code, signal);
+			return;
+		}
+		this.appendKernelDiagnostic(`kernel exited without committing idle shutdown: code=${code} signal=${signal}`);
+		this.rejectLateIdleExecution();
+		this.finishIdlePark("crashed");
+	}
+
+	private finishIdlePark(outcome: "exited" | "timed-out" | "crashed" = "exited"): void {
+		this.state = "shutdown";
+		liveKernels.delete(this);
+		this.cleanupResources(outcome === "timed-out" ? "SIGKILL" : null, true);
+		this.pendingRebootstrap = true;
+		this.pendingRestore = true;
+		this.idleParkReason = outcome === "crashed" ? "crash" : "idle";
+		this.state = "idle";
+	}
+
+	private logIdleShutdownDecline(reason: string): void {
+		const message = `idle shutdown declined: ${reason}`;
+		this.appendKernelDiagnostic(message);
+		const log = this.openStderrLog();
+		if (!log) return;
+		try {
+			const line = Buffer.from(`[kernel] ${message}\n`);
+			if (line.length <= log.budget) writeFullySync(log.fd, line);
+		} catch (error) {
+			this.appendKernelDiagnostic(`kernel stderr log write failed: ${errorMessage(error)}`);
+		} finally {
+			try {
+				closeSync(log.fd);
+			} catch (error) {
+				this.appendKernelDiagnostic(`kernel stderr log close failed: ${errorMessage(error)}`);
+			}
+		}
+	}
+
 	private scheduleSnapshot(): void {
 		const cfg = this.options.snapshot;
 		if (!cfg) return;
@@ -1865,8 +2149,23 @@ export class ReplKernelManager {
 		this.cleanupResources();
 	}
 
+	waitForIdleShutdown(): Promise<void> | undefined {
+		return this.idleShutdown?.promise;
+	}
+
+	takeIdleRestoreNotice(): string | undefined {
+		const notice = this.idleRestoreNotice;
+		this.idleRestoreNotice = undefined;
+		return notice?.text;
+	}
+
+	get isParkedForIdle(): boolean {
+		return this.state === "idle" && this.idleParkReason !== undefined;
+	}
+
+	/** False while awaiting an idle attempt; callers needing a live kernel should first await waitForIdleShutdown(). */
 	get isRunning(): boolean {
-		return this.state === "running";
+		return this.state === "running" && !this.waitForIdleShutdown();
 	}
 
 	get isDefunct(): boolean {

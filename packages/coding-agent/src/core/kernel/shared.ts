@@ -72,6 +72,8 @@ export interface KernelManagerOptions {
 	pythonSkills?: readonly KernelPythonSkill[];
 	/** Persist/revive the user namespace across kernel restarts and session resume. */
 	snapshot?: KernelSnapshotConfig;
+	kernelIdleShutdownMinutes?: number | "off";
+	onIdleRestore?: (result: RestoreResult | null, idleSaveCrashed: boolean) => string;
 	/** Runtime bootstrap re-run on a protocol-repaired kernel so live handles (rlm, bash, skills) exist again. */
 	bootstrapCode?: string;
 	/** File receiving the kernel process's stderr, rotated once at each spawn. */
@@ -310,6 +312,9 @@ export interface ScratchIndex {
 export interface KernelClient {
 	readonly ownerSessionId: string | undefined;
 	readonly isRunning: boolean;
+	readonly isParkedForIdle: boolean;
+	waitForIdleShutdown(): Promise<void> | undefined;
+	takeIdleRestoreNotice(): string | undefined;
 	readonly hasBackgroundWork: boolean;
 	/** Terminal: the kernel died or was torn down; only a fresh manager can serve again. */
 	readonly isDefunct: boolean;

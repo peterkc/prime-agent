@@ -1,9 +1,27 @@
 import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
+import { createDeferred, SNAPSHOT_EXECUTION_TIMEOUT_MS } from "../src/core/kernel/shared.js";
+
+const IDLE_WINDOW_MS = 30 * 60_000;
+
+type KernelInternals = {
+	child: ChildProcess;
+	writeLine: (request: Record<string, unknown>) => Promise<void>;
+	protocolRepairPromise?: Promise<void>;
+};
+
+async function parkKernel(manager: ReplKernelManager): Promise<void> {
+	const exited = once((manager as unknown as KernelInternals).child, "exit");
+	await vi.advanceTimersByTimeAsync(IDLE_WINDOW_MS);
+	await expect(exited).resolves.toEqual([0, null]);
+	await manager.waitForIdleShutdown();
+	expect(manager.isParkedForIdle).toBe(true);
+}
 
 let tempDir = "";
 
@@ -36,13 +54,14 @@ if (fs.existsSync(process.env.FAKE_REPL_CORRUPT_BOOT)) {
     JSON.stringify({ event: "ready", protocol: 3, python: process.version }) + "\\nBROKEN-WITH-READY\\n",
   );
 } else if (!(count > 1 && fs.existsSync(process.env.FAKE_REPL_DELAY_READY))) {
-  emit({ event: "ready", protocol: 3, python: process.version });
+  emit({ event: "ready", protocol: 3, python: process.version, idle_shutdown: true });
 }
 const input = readline.createInterface({ input: process.stdin });
 input.on("line", (line) => {
   const request = JSON.parse(line);
   if (request.type === "execute") {
-    if (request.code === "hang") {
+    if (request.code === "hang" || request.code === "hang-with-background") {
+      if (request.code === "hang-with-background") emit({ event: "stdout", text: "background from old child" });
       emit({ event: "stdout", id: request.id, text: "hanging" });
       return;
     }
@@ -96,7 +115,7 @@ input.on("line", (line) => {
     emit({ event: "done", id: request.id, status: "ok" });
     return;
   }
-  if (request.type === "snapshot") {
+  if (request.type === "snapshot" || request.type === "idle_shutdown") {
     if (fs.existsSync(process.env.FAKE_REPL_CORRUPT_SNAPSHOT)) {
       process.stdout.write("BROKEN-SNAPSHOT\\n");
       return;
@@ -104,6 +123,7 @@ input.on("line", (line) => {
     fs.writeFileSync(request.path, JSON.stringify(state));
     fs.writeFileSync(request.manifest_path, "{}");
     emit({ event: "done", id: request.id, status: "ok", saved: Object.keys(state), skipped: [], bytes: 1 });
+    if (request.type === "idle_shutdown") process.exit(0);
     return;
   }
   if (request.type === "restore") {
@@ -150,7 +170,9 @@ describe("ReplKernelManager corrupt protocol repair", () => {
 		}
 	});
 
-	function newManager(options: { snapshot?: boolean; debounceMs?: number; bootstrapCode?: string } = {}): {
+	function newManager(
+		options: { snapshot?: boolean; debounceMs?: number; bootstrapCode?: string; idleShutdown?: boolean } = {},
+	): {
 		manager: ReplKernelManager;
 		bootCorruptionPath: string;
 		bootstrapCorruptionPath: string;
@@ -207,6 +229,8 @@ describe("ReplKernelManager corrupt protocol repair", () => {
 						}
 					: undefined,
 				bootstrapCode: options.bootstrapCode,
+				kernelIdleShutdownMinutes: options.idleShutdown ? 30 : undefined,
+				onIdleRestore: (result) => `Process reset; restored ${(result?.restored ?? []).join(", ")}`,
 			}),
 			bootCorruptionPath,
 			bootstrapCorruptionPath,
@@ -329,6 +353,111 @@ describe("ReplKernelManager corrupt protocol repair", () => {
 			expect(spawnCount(countPath)).toBe(2);
 		} finally {
 			await manager.shutdown({ snapshot: true, drainHostRequests: true });
+		}
+	});
+
+	it("allows a wake bootstrap to take longer than a protocol repair step", async () => {
+		const { manager } = newManager({ snapshot: true, bootstrapCode: "bootstrap", idleShutdown: true });
+		const internal = manager as unknown as KernelInternals;
+		const enteredBootstrap = createDeferred<void>();
+		const releaseBootstrap = createDeferred<void>();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		try {
+			await manager.start();
+			await parkKernel(manager);
+			const send = internal.writeLine.bind(internal);
+			vi.spyOn(internal, "writeLine").mockImplementation(async (request) => {
+				if (request.code === "bootstrap") {
+					enteredBootstrap.resolve();
+					await releaseBootstrap.promise;
+				}
+				await send(request);
+			});
+			const wake = manager.execute("read-boot");
+			void wake.catch(() => {});
+			await enteredBootstrap.promise;
+			await vi.advanceTimersByTimeAsync(31_001);
+			releaseBootstrap.resolve();
+			await expect(wake).resolves.toMatchObject({ status: "ok", stdout: "live" });
+		} finally {
+			releaseBootstrap.resolve();
+			vi.useRealTimers();
+			await manager.kill();
+		}
+	});
+
+	it("delivers the idle restore notice after repairing a corrupt wake restore", async () => {
+		const { manager, countPath, restoreCorruptionPath, restoreFailurePath, restoreLogPath } = newManager({
+			snapshot: true,
+			debounceMs: 2 * IDLE_WINDOW_MS,
+			bootstrapCode: "bootstrap",
+			idleShutdown: true,
+		});
+		const internal = manager as unknown as KernelInternals;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		try {
+			await manager.execute("seed");
+			await parkKernel(manager);
+			writeFileSync(restoreCorruptionPath, "1");
+			const send = internal.writeLine.bind(internal);
+			vi.spyOn(internal, "writeLine").mockImplementation(async (request) => {
+				if (request.type === "restore" && spawnCount(countPath) === 3) rmSync(restoreCorruptionPath);
+				await send(request);
+			});
+			await expect(manager.execute("read")).rejects.toThrow("Kernel bootstrap failed after restart");
+			await internal.protocolRepairPromise;
+			expect(restoreCount(restoreLogPath)).toBe(2);
+			expect(manager.takeIdleRestoreNotice()).toBe("Process reset; restored value");
+			expect(manager.takeIdleRestoreNotice()).toBeUndefined();
+			await expect(manager.execute("read-boot")).resolves.toMatchObject({ status: "ok", stdout: "live" });
+			await expect(manager.execute("read")).resolves.toMatchObject({ status: "ok", stdout: "persisted" });
+			expect(spawnCount(countPath)).toBe(3);
+
+			writeFileSync(restoreFailurePath, "1");
+			await expect(manager.execute("corrupt-active")).rejects.toThrow("Kernel protocol error");
+			const repair = internal.protocolRepairPromise;
+			expect(repair).toBeDefined();
+			await repair;
+			expect(manager.isRunning).toBe(false);
+			expect(manager.isParkedForIdle).toBe(false);
+		} finally {
+			vi.useRealTimers();
+			await manager.kill();
+		}
+	});
+
+	it("rejects a cell sent after the idle reply deadline as retryable and preserves background output on crash", async () => {
+		const { manager } = newManager({ snapshot: true, idleShutdown: true });
+		const internal = manager as unknown as KernelInternals;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		try {
+			await manager.start();
+			const send = internal.writeLine.bind(internal);
+			vi.spyOn(internal, "writeLine").mockImplementation(async (request) => {
+				if (request.type !== "idle_shutdown") await send(request);
+			});
+			await vi.advanceTimersByTimeAsync(IDLE_WINDOW_MS);
+			expect(manager.waitForIdleShutdown()).toBeDefined();
+			await vi.advanceTimersByTimeAsync(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+
+			const started = createDeferred<void>();
+			const rejected = expect(
+				manager.execute("hang-with-background", { onStream: () => started.resolve() }),
+			).rejects.toThrow(/retry the cell/i);
+			await started.promise;
+			const child = internal.child;
+			const exited = once(child, "exit");
+			child.kill("SIGKILL");
+			await exited;
+			await rejected;
+			expect(manager.isParkedForIdle).toBe(true);
+			await expect(manager.execute("read")).resolves.toMatchObject({
+				status: "ok",
+				backgroundOutput: "background from old child",
+			});
+		} finally {
+			vi.useRealTimers();
+			await manager.kill();
 		}
 	});
 
@@ -481,7 +610,7 @@ describe("ReplKernelManager corrupt protocol repair", () => {
 			// lazy attempt on kernel 3 fails the same way: the snapshot was never
 			// the culprit, so neither discard may poison it.
 			await expect(manager.execute("corrupt-active")).rejects.toThrow("Kernel protocol error");
-			await expect(manager.execute("read")).rejects.toThrow("Kernel bootstrap failed after protocol repair");
+			await expect(manager.execute("read")).rejects.toThrow("Kernel bootstrap failed after restart");
 
 			rmSync(bootstrapFailurePath);
 			await expect(manager.execute("read")).resolves.toMatchObject({ status: "ok", stdout: "persisted" });
