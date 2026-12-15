@@ -26,15 +26,7 @@ import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file
 import { isProcessAlive } from "../utils/child-process.js";
 import { readBytesSync, readLinesAsBuffers } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
-import {
-	createGoalContextMessage,
-	GOAL_CONTEXT_CUSTOM_TYPE,
-	GOAL_STATE_CUSTOM_TYPE,
-	type GoalContextDetails,
-	type GoalState,
-	isPersistedGoalState,
-	normalizeGoalState,
-} from "./goals.js";
+import { GOAL_CONTEXT_CUSTOM_TYPE, type GoalContextDetails, type GoalState } from "./goals.js";
 import {
 	type BashExecutionMessage,
 	BEADS_CONTEXT_CUSTOM_TYPE,
@@ -581,9 +573,8 @@ function goalContextDetails(details: unknown): GoalContextDetails | undefined {
 		: undefined;
 }
 
-function isCurrentGoalReminder(details: GoalContextDetails, goal: GoalState | undefined): boolean {
+function isCurrentGoalReminder(details: GoalContextDetails, goal: GoalState): boolean {
 	return (
-		goal !== undefined &&
 		goal.goalId === details.goalId &&
 		goal.objective === details.objective &&
 		goal.status === (details.kind === "budget_limit" ? "budget_limited" : "active")
@@ -595,7 +586,7 @@ function goalPlaceholderContent(content: CustomMessage["content"], text: string)
 	return images.length ? [{ type: "text", text }, ...images] : text;
 }
 
-/** Project a single reminder for the model without changing saved or displayed messages. */
+/** Project goal reminders for the model without changing saved or displayed messages. */
 export function projectGoalContext(
 	messages: AgentMessage[],
 	goal: GoalState,
@@ -608,7 +599,7 @@ export function projectGoalContext(
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
 		const details = goalContextDetails(message.details);
 		if (!details) continue;
-		if (!found && isCurrentGoalReminder(details, goal)) {
+		if (isCurrentGoalReminder(details, goal)) {
 			found = true;
 			continue;
 		}
@@ -621,9 +612,9 @@ export function projectGoalContext(
 			timestamp: message.timestamp,
 		};
 	}
-	if (!found && goal.status === "active" && goal.objective) {
+	if (!found && goal.status === "active" && goal.objective && messages[0]?.role === "compactionSummary") {
 		projected ??= messages.slice();
-		projected.splice(messages[0]?.role === "compactionSummary" ? 1 : 0, 0, fallback(goal));
+		projected.splice(1, 0, fallback(goal));
 	}
 	return projected ?? messages;
 }
@@ -668,7 +659,6 @@ export function buildSessionContext(
 	let serviceTier: ServiceTier = "default";
 	let model: { provider: string; modelId: string } | null = null;
 	let compaction: CompactionEntry | null = null;
-	let goal: GoalState | undefined;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
@@ -681,12 +671,6 @@ export function buildSessionContext(
 			model = { provider: entry.message.provider, modelId: entry.message.model };
 		} else if (entry.type === "compaction") {
 			compaction = entry;
-		} else if (
-			entry.type === "custom" &&
-			entry.customType === GOAL_STATE_CUSTOM_TYPE &&
-			isPersistedGoalState(entry.data)
-		) {
-			goal = entry.data;
 		}
 	}
 
@@ -790,22 +774,6 @@ export function buildSessionContext(
 		}
 	}
 
-	if (compaction && goal?.status === "active" && goal.objective) {
-		const hasCurrentReminder = messages.some((message) => {
-			if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) return false;
-			const details = goalContextDetails(message.details);
-			return details !== undefined && isCurrentGoalReminder(details, goal);
-		});
-		if (!hasCurrentReminder) {
-			const reminder = createGoalContextMessage(normalizeGoalState(goal), "continuation");
-			const summary = messages[0];
-			if (summary.role === "compactionSummary") {
-				// Count the hidden reminder so it does not move a visible message across the summary.
-				summary.retainedMessageCount = (summary.retainedMessageCount ?? 0) + 1;
-				messages.splice(1, 0, { ...reminder, display: false, timestamp: summary.timestamp });
-			}
-		}
-	}
 	return { messages, thinkingLevel, serviceTier, model };
 }
 

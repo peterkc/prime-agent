@@ -18,8 +18,10 @@ describe("goal continuation delivery-time refresh", () => {
 		const queuedAt = h.session.goalState.tokensUsed;
 		const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
 		const received: Array<{ text: string[]; tokensUsed: number; hasImage: boolean }> = [];
+		const beforeDelivery: string[][] = [];
 		h.setResponses([
-			async () => {
+			async (context) => {
+				beforeDelivery.push(context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")));
 				await h.session.sendCustomMessage(reminder, { deliverAs: "followUp" });
 				return fauxAssistantMessage("charge usage before the queued continuation is delivered");
 			},
@@ -39,6 +41,7 @@ describe("goal continuation delivery-time refresh", () => {
 		await h.session.prompt("start working");
 		await h.session.waitForHeadlessIdle();
 
+		expect(beforeDelivery).toEqual([[]]);
 		expect(received).toHaveLength(1);
 		const [{ text, tokensUsed, hasImage }] = received;
 		expect(tokensUsed).toBeGreaterThan(queuedAt);

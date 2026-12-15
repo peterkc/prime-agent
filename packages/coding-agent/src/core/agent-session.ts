@@ -1718,7 +1718,10 @@ export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	private readonly _convertToLlm: Agent["convertToLlm"];
-	private readonly _fallbackGoalReminders = new WeakMap<AgentMessage[], CustomMessage<GoalContextDetails>>();
+	private _compactionGoalReminder?: {
+		readonly compactionId: string | undefined;
+		readonly message: CustomMessage<GoalContextDetails>;
+	};
 	private _serviceTierPreference: ServiceTier;
 	/** Runtime-only override; resume restores the effective level recorded in history. */
 	private _thinkingLevelPreference?: { readonly level: ThinkingLevel; readonly persist?: false };
@@ -3476,19 +3479,19 @@ export class AgentSession {
 	}
 
 	private _fallbackGoalReminder(goal: GoalState): CustomMessage<GoalContextDetails> {
-		// A goal can become active without a queued reminder. Freeze its fallback for this history, not across rebuilds.
-		const history = this.agent.state.messages;
-		const previous = this._fallbackGoalReminders.get(history);
+		const compactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+		const previous = this._compactionGoalReminder;
 		if (
-			previous?.details &&
-			previous.details.goalId === goal.goalId &&
-			previous.details.objective === goal.objective
+			previous &&
+			previous.compactionId === compactionId &&
+			previous.message.details?.goalId === goal.goalId &&
+			previous.message.details?.objective === goal.objective
 		) {
-			return previous;
+			return previous.message;
 		}
-		const reminder = createGoalContextMessage(goal, "continuation");
-		this._fallbackGoalReminders.set(history, reminder);
-		return reminder;
+		const message = createGoalContextMessage(goal, "continuation");
+		this._compactionGoalReminder = { compactionId, message };
+		return message;
 	}
 
 	/**

@@ -415,9 +415,9 @@ Entries form a tree:
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
 
-If a compacted branch has an active goal but no current reminder, the rebuilt context includes a hidden reminder from the latest branch goal state. This reminder is not written to the session file and does not move visible messages across the summary.
+Before a model request, the newest reminder for the live goal supplies current goal context. Earlier reminders for that same active goal keep their original text so new turns can reuse the prompt cache. Reminders that no longer match the goal or its status become user-role placeholders with their images preserved. This does not change the visible transcript.
 
-Before a model request, only the latest applicable goal reminder is sent as goal context. Older or stale reminders become user-role placeholders in the request, with their images preserved. This does not change the visible transcript. A queued continuation refreshes its usage at delivery, then keeps the same text on later requests. If an active goal has no reminder, the model gets one that stays stable until the context is rebuilt or the goal changes.
+A queued continuation refreshes its usage at delivery, then keeps the same text on later requests. If context starts with a compaction summary and lacks a reminder for the active goal, the model gets a stable fallback just after the summary. The fallback never enters the transcript and is dropped from model requests when a matching reminder is present.
 
 Bookkeeping entries such as child usage attribution, session lifecycle, agent status, and git state are ignored when building model context.
 
