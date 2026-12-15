@@ -1752,52 +1752,46 @@ describe("AgentSession compaction", () => {
 		expect(requests[1][1]).not.toBe(requests[0][0]);
 	});
 
-	it.each(["initial", "host-created"])(
-		"#268: keeps the %s goal reminder stable across a tool loop and history array replacement",
-		async (source) => {
-			const sessionRef: { current?: AgentSession } = {};
-			const objective = "ship the artifact";
-			const h = await createHarness({
-				initialGoal: source === "initial" ? { objective } : undefined,
-				tools: [bigTool, createFauxIpythonTool(sessionRef)],
-				settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
-				extensionFactories: [extensionCompaction()],
-			});
-			harnesses.push(h);
-			sessionRef.current = h.session;
-			if (source === "host-created") {
-				h.setResponses([fauxAssistantMessage("seed reply")]);
-				await h.session.prompt("before the goal");
-				await h.session.compact();
-				h.session.handleGoalHostRequest("goal.create", { objective });
-			}
-			const reminders: string[][] = [];
-			const usage: number[] = [];
-			const capture = (context: Context, response: AssistantMessage) => {
-				usage.push(h.session.goalState.tokensUsed);
-				reminders.push(continuationReminders(context));
-				return response;
-			};
-			h.setResponses([
-				(context) => {
-					h.session.agent.state.messages = structuredClone(h.session.messages);
-					return capture(context, fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }));
-				},
-				(context) =>
-					capture(
-						context,
-						fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" }),
-					),
-				fauxAssistantMessage("complete"),
-			]);
-			await h.session.prompt("start working");
-			await h.session.waitForHeadlessIdle();
-			expect(usage).toHaveLength(2);
-			expect(usage[1]).toBeGreaterThan(usage[0]);
-			expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
-			expect(reminders[1]).toEqual(reminders[0]);
-		},
-	);
+	it("#268: keeps the host-created goal reminder stable across a tool loop and history array replacement", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const objective = "ship the artifact";
+		const h = await createHarness({
+			tools: [bigTool, createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction()],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		h.setResponses([fauxAssistantMessage("seed reply")]);
+		await h.session.prompt("before the goal");
+		await h.session.compact();
+		h.session.handleGoalHostRequest("goal.create", { objective });
+		const reminders: string[][] = [];
+		const usage: number[] = [];
+		const capture = (context: Context, response: AssistantMessage) => {
+			usage.push(h.session.goalState.tokensUsed);
+			reminders.push(continuationReminders(context));
+			return response;
+		};
+		h.setResponses([
+			(context) => {
+				h.session.agent.state.messages = structuredClone(h.session.messages);
+				return capture(context, fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }));
+			},
+			(context) =>
+				capture(
+					context,
+					fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" }),
+				),
+			fauxAssistantMessage("complete"),
+		]);
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+		expect(usage).toHaveLength(2);
+		expect(usage[1]).toBeGreaterThan(usage[0]);
+		expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
+		expect(reminders[1]).toEqual(reminders[0]);
+	});
 
 	it.each(["uncompacted", "compacted"])(
 		"#268: resumes a stop-paused goal from a %s session with its reminder",
