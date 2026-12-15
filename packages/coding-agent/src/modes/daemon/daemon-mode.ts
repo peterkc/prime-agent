@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -871,6 +871,8 @@ export class AgentDaemon {
 			this.supervisorAbsentSince = undefined;
 			return;
 		}
+		const stopped = this.stopForSigtermTombstone();
+		if (stopped) return stopped;
 		if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 			this.supervisorAbsentSince = undefined;
 			this.scheduleSupervisorAvailabilityCheck(supervisorSocketPath, 5000);
@@ -1035,6 +1037,38 @@ export class AgentDaemon {
 		});
 	}
 
+	private stopForSigtermTombstone(): Promise<never> | undefined {
+		if (!this.hasSigtermStopTombstone()) return;
+		this.log("supervisor stopped this worker via SIGTERM; exiting without launching a replacement");
+		return this.shutdown(0);
+	}
+
+	private hasSigtermStopTombstone(): boolean {
+		// Workers and their recovery journals have the same basename in the descriptor directory.
+		const journalPath = process.env[DAEMON_WORKER_RECOVERY_JOURNAL_ENV];
+		if (!this.options.worker || !journalPath?.endsWith(".recovery.jsonl")) return false;
+		const descriptorPath = `${journalPath.slice(0, -".recovery.jsonl".length)}.json`;
+		try {
+			const descriptor: unknown = JSON.parse(readFileSync(descriptorPath, "utf8"));
+			return (
+				typeof descriptor === "object" &&
+				descriptor !== null &&
+				"pid" in descriptor &&
+				descriptor.pid === process.pid &&
+				"authenticationToken" in descriptor &&
+				descriptor.authenticationToken === this.options.worker.authenticationToken &&
+				"stopRequestedAt" in descriptor &&
+				typeof descriptor.stopRequestedAt === "string" &&
+				"stopRequestedBySigterm" in descriptor &&
+				descriptor.stopRequestedBySigterm === true
+			);
+		} catch (error) {
+			if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
+			this.log(`Could not read SIGTERM stop record ${descriptorPath}: ${String(error)}`);
+			return false;
+		}
+	}
+
 	private async launchReplacementSupervisor(supervisorSocketPath: string): Promise<void> {
 		if (this.supervisorLaunchInProgress || this.shuttingDown) {
 			return;
@@ -1063,6 +1097,8 @@ export class AgentDaemon {
 			if (await isDaemonShutdownAdmissionActive(supervisorSocketPath)) {
 				return;
 			}
+			const stopped = this.stopForSigtermTombstone();
+			if (stopped) return stopped; // Release the launch lock in finally before shutdown exits the process.
 			const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", supervisorSocketPath]);
 			const environment = createCliSubprocessEnv();
 			delete environment[DAEMON_WORKER_ROLE_ENV];

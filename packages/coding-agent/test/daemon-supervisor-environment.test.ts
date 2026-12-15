@@ -1,4 +1,5 @@
-import { ChildProcess, execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import type * as NodeFs from "node:fs";
 import {
 	accessSync,
@@ -13,16 +14,20 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, it, type MockInstance, vi } from "vitest";
 import { repositorySocketPath } from "../src/cli/repository-daemon.js";
 import { getDaemonLogPath } from "../src/config.js";
-import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
+import { getProcessStartId } from "../src/core/session-lease.js";
+import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/daemon-client.js";
 import { direnvLookup } from "../src/modes/daemon/daemon-environment.js";
 import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import type { DaemonWorkerDescriptor } from "../src/modes/daemon/daemon-worker-protocol.js";
 import * as childProcesses from "../src/utils/child-process.js";
 import { createDeferred } from "./suite/scheduling.js";
 
@@ -76,10 +81,35 @@ interface Fixture {
 	create(launchEnv?: Record<string, string>): Promise<NodeJS.ProcessEnv>;
 	internals: {
 		socketLease: DaemonSocketPathLease;
+		ready: Promise<void>;
+		ownership: Awaited<ReturnType<typeof acquireDaemonSupervisorOwnership>>;
+		markReady(): void;
+		seedRosterLedger(): Promise<void>;
+		connectWorker(worker: object): Promise<void>;
+		preparedSocket: boolean;
+		assertSocketLeaseHeld(): void;
+		assertSupervisorServing(): void;
+		mesh?: { stop(): Promise<void>; disconnect(worker: object): void };
 		listen(): Promise<void>;
+		catalog: { stop(): Promise<void> };
+		idleEvictionSweep?: Promise<void>;
 		cleanupSupervisorResources(): Promise<void>;
-		shutdown(exitCode: number, stopWorkers: boolean): Promise<never>;
-		workers: Map<string, { descriptor: { pid: number; lifecycle: string }; launchEnv: NodeJS.ProcessEnv }>;
+		shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true } | { kind: "archive" }): Promise<never>;
+		shutdownPromise?: Promise<never>;
+		loadWorkerDescriptors(): void;
+		adoptOrRecoverWorker(worker: object): Promise<void>;
+		workers: Map<
+			string,
+			{
+				descriptor: { pid: number; lifecycle: string };
+				launchEnv: NodeJS.ProcessEnv;
+				client?: {
+					request(command: { type: "shutdown" }, timeout: number): Promise<void>;
+					requestWorker?(command: { type: "worker_archive_and_shutdown" }, timeout: number): Promise<void>;
+					close(): void;
+				};
+			}
+		>;
 	};
 	spawn: MockInstance<typeof childProcesses.spawnHidden>;
 	calls(): Array<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string; pid: number; pgid: number }>;
@@ -673,6 +703,593 @@ it.each(["timeout", "lease", "timeout after exit", "lease after exit", ...signal
 		}),
 );
 
+function holdCatalogStop(f: Fixture) {
+	const reached = createDeferred();
+	const release = createDeferred();
+	const stop = f.internals.catalog.stop.bind(f.internals.catalog);
+	const catalogStop = vi.spyOn(f.internals.catalog, "stop").mockImplementation(async () => {
+		reached.resolve();
+		await release.promise;
+		await stop();
+	});
+	return { reached: reached.promise, release, catalogStop };
+}
+
+function writeWorkerDescriptor(f: Fixture, pid: number, processStartId: string | undefined): string {
+	const now = new Date().toISOString();
+	const workersDir = join(f.root, "workers");
+	const descriptorPath = join(workersDir, "worker.json");
+	const descriptor: DaemonWorkerDescriptor = {
+		version: 2,
+		workerId: "worker",
+		pid,
+		processStartId,
+		socketPath: join(f.root, "worker.sock"),
+		recoveryJournalPath: join(workersDir, "worker.recovery.jsonl"),
+		supervisorSocketPath: f.socket,
+		authenticationToken: "fixture",
+		rootActiveSessionId: "active",
+		createdAt: now,
+		updatedAt: now,
+		lifecycle: "ready",
+		createCommand: { type: "create", noSession: true },
+		consecutiveFailures: 0,
+	};
+	mkdirSync(workersDir, { recursive: true });
+	writeFileSync(descriptorPath, JSON.stringify(descriptor));
+	return descriptorPath;
+}
+
+it("stops the previous generation on SIGTERM after socket preparation but before descriptor load", () =>
+	fixture(async (f) => {
+		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+			detached: true,
+			stdio: "ignore",
+		});
+		const closed = once(worker, "close");
+		try {
+			await once(worker, "spawn");
+			const pid = worker.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			const path = writeWorkerDescriptor(f, pid, processStartId);
+			const checkLease = f.internals.assertSocketLeaseHeld.bind(f.internals);
+			const assertLease = vi.spyOn(f.internals, "assertSocketLeaseHeld").mockImplementation(() => {
+				checkLease();
+				if (!f.internals.preparedSocket) return;
+				assertLease.mockRestore();
+				process.emit("SIGTERM", "SIGTERM");
+			});
+			const signals = childProcesses.signalProcessGroupOrProcess;
+			const records: unknown[] = [];
+			vi.spyOn(childProcesses, "signalProcessGroupOrProcess").mockImplementation((target, signal) => {
+				if (target === pid) records.push(JSON.parse(readFileSync(path, "utf8")));
+				return signals(target, signal);
+			});
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			await f.start();
+			expect(exit.mock.calls).toEqual([[143]]);
+			expect(records).toEqual([expect.objectContaining({ pid, stopRequestedBySigterm: true })]);
+			expect(await closed).toEqual([null, "SIGTERM"]);
+			expect(existsSync(path)).toBe(false);
+			expect(f.spawn.mock.calls).toEqual([]);
+		} finally {
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+			await closed;
+		}
+	}));
+
+it.each([
+	["false", 5000],
+	[true, 1000],
+] as const)("uses the expected archive shutdown grace for force=%j", (force, timeout) =>
+	fixture(async (f) => {
+		await f.start();
+		writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+		f.internals.loadWorkerDescriptors();
+		const requestWorker = vi.fn(async (_command: { type: "worker_archive_and_shutdown" }, _timeout: number) => {});
+		f.internals.workers.get("worker")!.client = { requestWorker, request: async () => {}, close() {} };
+		const exited = createDeferred<number | undefined>();
+		vi.spyOn(process, "exit").mockImplementation((code) => {
+			exited.resolve(code as number | undefined);
+			return undefined as never;
+		});
+		const client = new DaemonClient(f.socket);
+		try {
+			await client.connect();
+			await client.waitForHello();
+			expect(await client.request({ type: "shutdown", force: force as unknown as boolean })).toMatchObject({
+				success: true,
+			});
+			expect(await exited.promise).toBe(0);
+			expect(requestWorker.mock.calls).toEqual([[{ type: "worker_archive_and_shutdown" }, timeout]]);
+		} finally {
+			client.close();
+			await f.internals.shutdownPromise;
+		}
+	}),
+);
+
+it.each([
+	["verified", ["SIGTERM"], undefined],
+	["unverifiable", ["SIGTERM"], undefined],
+	["verified", ["SIGINT", "SIGTERM"], undefined],
+	...signals.filter((signal) => signal !== "SIGTERM").map((signal) => ["verified", [signal], "SIGTERM"] as const),
+	["verified", ["SIGINT"], "no signal"],
+] as const)(
+	"handles a %s no-session worker on startup signals %j then %s at handoff",
+	(identity, stopSignals, atHandoff) =>
+		fixture(async (f) => {
+			const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				detached: true,
+				stdio: "ignore",
+			});
+			const spawned = once(worker, "spawn");
+			const closed = once(worker, "close");
+			try {
+				await spawned;
+				const pid = worker.pid!;
+				const processStartId = getProcessStartId(pid);
+				if (!processStartId) throw new Error("Fixture worker process identity missing");
+				const descriptorPath = writeWorkerDescriptor(f, pid, identity === "verified" ? processStartId : undefined);
+				const gate = holdCatalogStop(f);
+				const handoff = createDeferred();
+				const resumeHandoff = createDeferred();
+				if (atHandoff) {
+					f.internals.mesh = {
+						async stop() {
+							handoff.resolve();
+							await resumeHandoff.promise;
+						},
+						disconnect() {},
+					};
+				}
+				vi.spyOn(process, "exit").mockImplementation((code) => {
+					throw new Error(`exit ${code}`);
+				});
+				const { child, startup, exportStarted } = mockExport(f);
+				const requested = createDeferred<number>();
+				const reply = createDeferred();
+				try {
+					await exportStarted;
+					if (identity === "verified") {
+						f.internals.workers.get("worker")!.client = {
+							request: async (_command, timeout) => {
+								requested.resolve(timeout);
+								await reply.promise;
+							},
+							close() {},
+						};
+					}
+					for (const signal of stopSignals) process.emit(signal, signal);
+					child.emit("close", 0);
+					vi.useRealTimers();
+					if (atHandoff) {
+						await Promise.race([handoff.promise, startup]);
+						if (atHandoff === "SIGTERM") process.emit("SIGTERM", "SIGTERM");
+						resumeHandoff.resolve();
+					}
+					if (identity === "verified" && atHandoff !== "no signal") {
+						const timeout = await Promise.race([requested.promise, gate.reached, startup]);
+						expect(timeout, "worker must be asked to stop before handoff").toBe(5_000);
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							pid,
+							stopRequestedAt: expect.any(String),
+							archiveOnStop: false,
+						});
+						expect(process.kill(pid, 0)).toBe(true);
+						worker.kill("SIGTERM");
+						await closed;
+						reply.resolve();
+					}
+					await Promise.race([gate.reached, startup]);
+					if (atHandoff === "no signal") {
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).not.toHaveProperty("stopRequestedAt");
+						expect(process.kill(pid, 0)).toBe(true);
+					} else if (identity === "unverifiable") {
+						expect(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							pid,
+							stopRequestedAt: expect.any(String),
+							archiveOnStop: false,
+						});
+						expect(process.kill(pid, 0)).toBe(true);
+					} else {
+						expect(existsSync(descriptorPath)).toBe(false);
+						expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+						expect(await closed).toEqual([null, "SIGTERM"]);
+					}
+					expect(existsSync(f.socket)).toBe(false);
+				} finally {
+					resumeHandoff.resolve();
+					reply.resolve();
+					gate.release.resolve();
+					await expect.soft(startup).rejects.toThrow(atHandoff === "no signal" ? "exit 130" : "exit 143");
+				}
+			} finally {
+				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				await closed;
+			}
+		}),
+);
+
+it.each(["SIGTERM before failure", "SIGTERM during cleanup", "no signal"] as const)(
+	"handles a worker adoption failure during startup with %s",
+	(scenario) =>
+		fixture(async (f) => {
+			const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+				detached: true,
+				stdio: "ignore",
+			});
+			const closed = once(worker, "close");
+			const adoption = createDeferred();
+			const resumeAdoption = createDeferred();
+			const workerStop = createDeferred();
+			const stopping = createDeferred();
+			const gate = holdCatalogStop(f);
+			const baseline = process.listenerCount("SIGTERM");
+			const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+			const failure = new Error("adoption failed");
+			vi.spyOn(f.internals, "adoptOrRecoverWorker").mockImplementation(async () => {
+				f.internals.workers.get("worker")!.client = {
+					async request() {
+						stopping.resolve();
+						await workerStop.promise;
+						worker.kill("SIGTERM");
+						await closed;
+					},
+					close() {},
+				};
+				adoption.resolve();
+				await resumeAdoption.promise;
+				throw failure;
+			});
+			try {
+				await once(worker, "spawn");
+				const pid = worker.pid!;
+				const processStartId = getProcessStartId(pid);
+				if (!processStartId) throw new Error("Fixture worker process identity missing");
+				const descriptorPath = writeWorkerDescriptor(f, pid, processStartId);
+				const startup = f.start();
+				void startup.catch(() => undefined);
+				try {
+					await Promise.race([adoption.promise, startup]);
+					if (scenario === "SIGTERM before failure") process.emit("SIGTERM", "SIGTERM");
+					resumeAdoption.resolve();
+					if (scenario === "SIGTERM during cleanup") {
+						await Promise.race([gate.reached, startup]);
+						process.emit("SIGTERM", "SIGTERM");
+					}
+					gate.release.resolve();
+					if (scenario !== "no signal") {
+						await Promise.race([stopping.promise, startup]);
+						process.emit("SIGTERM", "SIGTERM");
+						expect.soft(exit).not.toHaveBeenCalled();
+						expect.soft(JSON.parse(readFileSync(descriptorPath, "utf8"))).toMatchObject({
+							stopRequestedAt: expect.any(String),
+							stopRequestedBySigterm: true,
+						});
+					}
+				} finally {
+					resumeAdoption.resolve();
+					workerStop.resolve();
+					gate.release.resolve();
+					await expect.soft(startup).rejects.toThrow(scenario === "no signal" ? "adoption failed" : "exit 143");
+					await f.internals.shutdownPromise?.catch(() => undefined);
+				}
+				expect.soft(f.log()).toContain("Daemon supervisor startup failed: Error: adoption failed");
+				expect
+					.soft(
+						await Promise.race([f.internals.ready.catch((error: unknown) => error), startup.catch(() => null)]),
+					)
+					.toBe(failure);
+				expect(gate.catalogStop).toHaveBeenCalledTimes(1);
+				expect.soft(exit.mock.calls).toEqual(scenario === "no signal" ? [] : [[143]]);
+				expect.soft(existsSync(descriptorPath)).toBe(scenario === "no signal");
+				expect.soft(worker.signalCode).toBe(scenario === "no signal" ? null : "SIGTERM");
+				expect(process.listenerCount("SIGTERM")).toBe(baseline);
+			} finally {
+				if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+				await closed;
+			}
+		}),
+);
+
+it.each(["cancelled adoption", "empty roster"] as const)("does not finish startup after SIGTERM with %s", (scenario) =>
+	fixture(async (f) => {
+		const reached = createDeferred();
+		const resume = createDeferred();
+		const catalog = holdCatalogStop(f);
+		const markReady = vi.spyOn(f.internals, "markReady");
+		const pause = async () => {
+			reached.resolve();
+			await resume.promise;
+		};
+		if (scenario === "cancelled adoption") {
+			writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+			vi.spyOn(f.internals, "connectWorker").mockImplementation(async () => {
+				await pause();
+				f.internals.assertSupervisorServing();
+			});
+		} else {
+			vi.spyOn(f.internals, "seedRosterLedger").mockImplementation(pause);
+		}
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const startup = f.start();
+		void startup.catch(() => undefined);
+		let updatePhase: MockInstance<Fixture["internals"]["ownership"]["updatePhase"]> | undefined;
+		try {
+			await Promise.race([reached.promise, startup]);
+			updatePhase = vi.spyOn(f.internals.ownership, "updatePhase");
+			process.emit("SIGTERM", "SIGTERM");
+			resume.resolve();
+			await Promise.race([catalog.reached, startup]);
+		} finally {
+			resume.resolve();
+			catalog.release.resolve();
+			await Promise.all([startup, f.internals.shutdownPromise]);
+		}
+		expect.soft(updatePhase).not.toHaveBeenCalledWith("owner");
+		expect.soft(markReady).not.toHaveBeenCalled();
+		expect(exit.mock.calls).toEqual([[143]]);
+	}),
+);
+
+it("does not intercept SIGTERM or touch a rival owner's workers if startup fails before socket preparation", () =>
+	fixture(async (f) => {
+		const rival = createServer();
+		try {
+			await once(rival.listen(f.socket), "listening");
+			const descriptorDir = join(f.root, "workers");
+			const ownership = await acquireDaemonSupervisorOwnership({
+				socketPath: f.socket,
+				descriptorDir,
+				agentDir: f.root,
+				generation: "rival",
+				appVersion: "0.0.0",
+			});
+			try {
+				mkdirSync(descriptorDir, { recursive: true });
+				const configPath = join(descriptorDir, "supervisor-config");
+				writeFileSync(configPath, "{}");
+				const catalog = holdCatalogStop(f);
+				const stopWorkers = vi.spyOn(
+					f.internals as unknown as { stopWorkersForSigterm(): Promise<void> },
+					"stopWorkersForSigterm",
+				);
+				const listeners = process.listeners("SIGTERM");
+				const startup = f.start();
+				void startup.catch(() => undefined);
+				try {
+					await Promise.race([catalog.reached, startup]);
+					expect.soft(process.listeners("SIGTERM")).toEqual(listeners);
+				} finally {
+					catalog.release.resolve();
+					await expect(startup).rejects.toThrow();
+				}
+				expect.soft(stopWorkers).not.toHaveBeenCalled();
+				expect(existsSync(configPath)).toBe(true);
+				expect(rival.listening).toBe(true);
+			} finally {
+				await ownership.release();
+			}
+		} finally {
+			if (rival.listening) await new Promise<void>((resolve) => rival.close(() => resolve()));
+		}
+	}));
+
+it("honors SIGTERM when listen fails before the startup signal handoff", () =>
+	fixture(async (f) => {
+		writeWorkerDescriptor(f, process.pid, "previous-incarnation");
+		vi.spyOn(f.internals, "listen").mockImplementation(async () => {
+			process.emit("SIGTERM", "SIGTERM");
+			throw new Error("listen failed");
+		});
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		await expect(f.start()).resolves.toBeUndefined();
+		expect(exit.mock.calls).toEqual([[143]]);
+		expect(existsSync(join(f.root, "workers", "worker.json"))).toBe(false);
+	}));
+
+it.each(signals)("ignores repeated SIGTERM during failed startup shutdown after %s", (signal) =>
+	fixture(async (f) => {
+		const baseline = process.listenerCount("SIGTERM");
+		const gate = holdCatalogStop(f);
+		gate.catalogStop.mockRejectedValueOnce(new Error("catalog stop failed"));
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+		const { child, startup, exportStarted } = mockExport(f);
+		try {
+			await exportStarted;
+			process.emit(signal, signal);
+			child.emit("close", 0);
+			vi.useRealTimers();
+			await Promise.race([gate.reached, startup]);
+			process.emit("SIGTERM", "SIGTERM");
+			process.emit("SIGTERM", "SIGTERM");
+			expect(exit).not.toHaveBeenCalled();
+		} finally {
+			gate.release.resolve();
+			await expect(startup).rejects.toThrow("exit 143");
+		}
+		expect(process.listenerCount("SIGTERM")).toBe(baseline);
+	}),
+);
+
+it.each(
+	signals
+		.filter((signal) => signal !== "SIGTERM")
+		.flatMap(
+			(signal) =>
+				[
+					[signal, "cancelled environment load"],
+					[signal, "failed listen"],
+				] as const,
+		),
+)("exits immediately on %s during pre-listen shutdown after %s", (signal, cause) =>
+	fixture(async (f) => {
+		const gate = holdCatalogStop(f);
+		const failure = new Error("listen failed");
+		const listen = vi.spyOn(f.internals, "listen").mockRejectedValueOnce(failure);
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const exporting = cause === "cancelled environment load" ? mockExport(f) : undefined;
+		const startup = exporting?.startup ?? f.start();
+		void startup.catch(() => undefined);
+		try {
+			if (exporting) {
+				await exporting.exportStarted;
+				process.emit(signal, signal);
+				exporting.child.emit("close", 0);
+				vi.useRealTimers();
+			}
+			await Promise.race([gate.reached, startup]);
+			expect(listen).toHaveBeenCalledTimes(exporting ? 0 : 1);
+			if (!exporting) {
+				// A first signal during failed startup cleanup also has to exit immediately.
+				await expect(f.internals.ready).rejects.toBe(failure);
+			}
+			expect(exit).not.toHaveBeenCalled();
+			process.emit(signal, signal);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(signal === "SIGINT" ? 130 : 129);
+		} finally {
+			gate.release.resolve();
+			await startup.catch(() => undefined);
+		}
+		if (exporting) await expect(startup).resolves.toBeUndefined();
+		else await expect(startup).rejects.toBe(failure);
+	}),
+);
+
+it.each(["restart", "SIGINT"] as const)("stops a resident worker when SIGTERM interrupts %s before handoff", (why) =>
+	fixture(async (f) => {
+		await f.start();
+		const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+			detached: true,
+			stdio: "ignore",
+		});
+		const closed = once(worker, "close");
+		try {
+			await once(worker, "spawn");
+			const pid = worker.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			const descriptorPath = writeWorkerDescriptor(f, pid, processStartId);
+			f.internals.loadWorkerDescriptors();
+			f.internals.workers.get("worker")!.client = {
+				async request() {
+					worker.kill("SIGTERM");
+					await closed;
+				},
+				close() {},
+			};
+			const sweep = createDeferred();
+			f.internals.idleEvictionSweep = sweep.promise;
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			try {
+				if (why === "restart") void f.internals.shutdown(0, { kind: "handoff", relaunch: true });
+				else process.emit(why, why);
+				process.emit("SIGTERM", "SIGTERM");
+			} finally {
+				sweep.resolve();
+				await f.internals.shutdownPromise;
+			}
+			expect.soft(worker.signalCode).toBe("SIGTERM");
+			expect.soft(existsSync(descriptorPath)).toBe(false);
+			expect(f.spawn.mock.calls.filter(([, args]) => args.includes("--daemon-socket"))).toEqual([]);
+			expect(exit.mock.calls).toEqual([[143]]);
+		} finally {
+			if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+			await closed;
+		}
+	}),
+);
+
+it.each(["restart", "archive"] as const)("records SIGTERM after %s releases its workers", (operation) =>
+	fixture(async (f) => {
+		await f.start();
+		const pid = process.pid;
+		// A replaced PID is never signalled. Its descriptor still distinguishes handoff from stop.
+		const path = writeWorkerDescriptor(f, pid, "previous-incarnation");
+		f.internals.loadWorkerDescriptors();
+		const gate = holdCatalogStop(f);
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const shutdown = f.internals.shutdown(
+			0,
+			operation === "restart" ? { kind: "handoff", relaunch: true } : { kind: "archive" },
+		);
+		try {
+			await Promise.race([gate.reached, shutdown]);
+			process.emit("SIGTERM", "SIGTERM");
+			expect(exit).not.toHaveBeenCalled();
+		} finally {
+			gate.release.resolve();
+			await shutdown;
+		}
+		expect(exit.mock.calls).toEqual([[143]]);
+		expect(f.spawn.mock.calls.filter(([, args]) => args.includes("--daemon-socket"))).toEqual([]);
+		if (operation === "restart") {
+			expect(JSON.parse(readFileSync(path, "utf8"))).not.toHaveProperty("stopRequestedAt");
+		} else {
+			expect(existsSync(path)).toBe(false);
+		}
+	}),
+);
+
+it.each(signals.filter((signal) => signal !== "SIGTERM"))(
+	"exits immediately on repeated %s during a stalled shutdown, while SIGTERM joins",
+	(signal) =>
+		fixture(async (f) => {
+			await f.start();
+			const gate = holdCatalogStop(f);
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			process.emit(signal, signal);
+			const shutdown = f.internals.shutdownPromise;
+			if (!shutdown) throw new Error("Signal did not start shutdown");
+			try {
+				await Promise.race([gate.reached, shutdown]);
+				process.emit("SIGTERM", "SIGTERM");
+				expect(exit).not.toHaveBeenCalled();
+				process.emit(signal, signal);
+				expect(exit.mock.calls).toEqual([[signal === "SIGINT" ? 130 : 129]]);
+			} finally {
+				gate.release.resolve();
+				await shutdown;
+			}
+		}),
+);
+
+it.each(signals.filter((signal) => signal !== "SIGTERM"))("exits nonzero when %s handoff cleanup fails", (signal) =>
+	fixture(async (f) => {
+		await f.start();
+		vi.spyOn(f.internals.catalog, "stop").mockRejectedValueOnce(new Error("catalog stop failed"));
+		const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		process.emit(signal, signal);
+		await f.internals.shutdownPromise;
+		expect(existsSync(f.socket)).toBe(false);
+		expect(exit.mock.calls).toEqual([[1]]);
+	}),
+);
+
+it("does not treat a plain exit code 143 as SIGTERM", () =>
+	fixture(async (f) => {
+		await f.start();
+		const client = new DaemonClient(f.socket);
+		try {
+			await client.connect();
+			await client.waitForHello();
+			const closed = new Promise<Error>((resolveClose) => client.onClose(resolveClose));
+			vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+			await expect(f.internals.shutdown(143, { kind: "handoff" })).rejects.toThrow("exit 143");
+			expect(getDaemonSocketCloseReason(await closed)).toBeUndefined();
+		} finally {
+			client.close();
+		}
+	}));
+
 const WATCH_PERIOD = 15_000;
 const WATCH_CHILD_PID = 1_000_000_000;
 
@@ -878,7 +1495,7 @@ it.each(["shutdown", "lease loss"] as const)("cancels an in-flight environment c
 			vi.spyOn(process, "exit").mockImplementation(() => {
 				throw new Error("test exit");
 			});
-			await expect(f.internals.shutdown(0, false)).rejects.toThrow("test exit");
+			await expect(f.internals.shutdown(0, { kind: "handoff" })).rejects.toThrow("test exit");
 		} else {
 			vi.spyOn(process, "exit").mockReturnValue(undefined as never);
 			f.internals.socketLease.recordCompromise(new Error("test lease lost"));

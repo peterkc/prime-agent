@@ -205,6 +205,8 @@ export interface DaemonWorkerDescriptor {
 	consecutiveFailures: number;
 	/** Durable intent written before root termination so replacement supervisors never recover it. */
 	stopRequestedAt?: string;
+	/** A worker stopped by SIGTERM must exit rather than launch another supervisor. */
+	stopRequestedBySigterm?: true;
 	/** Complete the root's archived lifecycle state after its process has stopped. */
 	archiveOnStop?: boolean;
 	lastFailureAt?: string;
@@ -248,6 +250,7 @@ export function durableDaemonWorkerDescriptor(descriptor: DaemonWorkerDescriptor
 		createCommand: durableDaemonCreateCommand(descriptor.createCommand),
 		consecutiveFailures: descriptor.consecutiveFailures,
 		...(descriptor.stopRequestedAt !== undefined ? { stopRequestedAt: descriptor.stopRequestedAt } : {}),
+		...(descriptor.stopRequestedBySigterm === true ? { stopRequestedBySigterm: true as const } : {}),
 		...(descriptor.archiveOnStop !== undefined ? { archiveOnStop: descriptor.archiveOnStop } : {}),
 		...(descriptor.lastFailureAt !== undefined ? { lastFailureAt: descriptor.lastFailureAt } : {}),
 		...(descriptor.lifecycle === "failed" ? { lastError: "Waiting for a client with fresh runtime context" } : {}),

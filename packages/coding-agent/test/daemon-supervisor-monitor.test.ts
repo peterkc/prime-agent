@@ -1,5 +1,6 @@
-import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
 	existsSync,
@@ -49,6 +50,7 @@ import {
 	DaemonWorkerProbeTimeoutError,
 } from "../src/modes/daemon/daemon-worker-client.js";
 import {
+	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
 	DAEMON_WORKER_STARTUP_GATE_COMMIT,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 	type DaemonWorkerFrameHeader,
@@ -370,6 +372,8 @@ async function createLeaseLossShutdownHarness() {
 		appVersion: "0.0.0",
 		registryDir,
 	});
+	const supervisorConfigPath = join(descriptorDir, "supervisor-config");
+	writeFileSync(supervisorConfigPath, "{}");
 	const sweep = createDeferred();
 	const log = vi.fn();
 	const catalogStop = vi.fn(async () => {});
@@ -377,10 +381,9 @@ async function createLeaseLossShutdownHarness() {
 	const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 		startupComplete: true,
 		descriptorDir,
-		supervisorConfigPath: join(descriptorDir, "config.json"),
+		supervisorConfigPath,
 		snapshotCacheRoot: join(root, "cache"),
 		idleEvictionSweep: sweep.promise,
-		signalCleanupHandlers: [],
 		workers: new Map(),
 		openingWorkers: new Map(),
 		catalogOpeningWorkers: new Map(),
@@ -390,12 +393,14 @@ async function createLeaseLossShutdownHarness() {
 		socketLease: lease,
 		log,
 	}) as {
-		shutdown(exitCode: number, stopWorkers: boolean): Promise<never>;
+		shutdown(exitCode: number, fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean }): Promise<never>;
 		handleSocketLeaseCompromised(error: Error): void;
+		registerSignalHandlers(): void;
+		removeSignalHandlers?: () => void;
 	};
 	lease.onCompromised((error) => supervisor.handleSocketLeaseCompromised(error));
 	const ownerPath = join(registryDir, `${generation}.owner`);
-	return { supervisor, lease, sweep, ownerPath, descriptorDir, catalogStop, log };
+	return { supervisor, lease, sweep, ownerPath, descriptorDir, supervisorConfigPath, catalogStop, log };
 }
 
 describe("daemon worker supervisor monitoring", () => {
@@ -1100,6 +1105,312 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(deferWorkerRecovery).not.toHaveBeenCalled();
 	});
 
+	it.each(["SIGTERM before recovery rejection", "SIGTERM after recovery rejection", "archive"] as const)(
+		"finishes the failed recovery stop with %s",
+		async (scenario) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-failed-recovery-"));
+			supervisorRegistryDirs.add(root);
+			const markerPath = join(root, "startup-marker");
+			workerLaunchTestState.capture = true;
+			workerLaunchTestState.fixtureMode = "successful-gate";
+			workerLaunchTestState.gateMarkerPath = markerPath;
+			const existing = createExistingLaunchWorker(root, root);
+			const supervisorConfigPath = join(root, "supervisor-config");
+			writeFileSync(supervisorConfigPath, "{}");
+			const archive = scenario === "archive";
+			const reached = createDeferred();
+			const release = createDeferred();
+			const stale = recoveryDeniedError("supervisor_generation_stale");
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSupervisorSnapshotState(),
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				socketPath: existing.descriptor.supervisorSocketPath,
+				descriptorDir: root,
+				supervisorConfigPath,
+				pendingWorkerFate: archive ? { kind: "archive" } : { kind: "handoff" },
+				stopSignal: archive ? undefined : "SIGTERM",
+				workers: new Map([[existing.descriptor.workerId, existing]]),
+				shuttingDown: false,
+				async assertRecoveryAllowed() {
+					if (!existing.intentionalStop) return;
+					reached.resolve();
+					await release.promise;
+					throw stale;
+				},
+				async connectWorker() {
+					await waitForStartupMarker(markerPath);
+					const child = workerLaunchTestState.spawned.at(-1)!.child;
+					Object.assign(existing, {
+						client: {
+							async request() {
+								child.kill("SIGTERM");
+								await waitForCapturedChildClose(child);
+							},
+							close() {},
+						},
+					});
+					throw new Error("launch failed");
+				},
+				log: vi.fn(),
+			}) as {
+				shuttingDown: boolean;
+				launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
+				commitWorkerFate(requireOwnership: boolean): Promise<void>;
+			};
+			const launched = supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing);
+			void launched.catch(() => undefined);
+			try {
+				await Promise.race([reached.promise, launched]);
+				supervisor.shuttingDown = true;
+				if (scenario !== "SIGTERM before recovery rejection") {
+					release.resolve();
+					await expect(launched).rejects.toBe(stale);
+				}
+				await supervisor.commitWorkerFate(false);
+				expect(existsSync(existing.descriptorPath)).toBe(false);
+				expect(existsSync(supervisorConfigPath)).toBe(false);
+				expect(existing.descriptor).toMatchObject({ stopRequestedAt: expect.any(String), archiveOnStop: archive });
+				if (!archive) expect(existing.descriptor).toHaveProperty("stopRequestedBySigterm", true);
+			} finally {
+				release.resolve();
+				await expect(launched).rejects.toBe(stale);
+			}
+		},
+	);
+
+	it("persists a SIGTERM tombstone when joining a stop after a failed write", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-stop-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const stop = createDeferred();
+		const stoppingWorker = Object.assign(worker, { stop: { promise: stop.promise, force: false } });
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			workers: new Map([[worker.descriptor.workerId, stoppingWorker]]),
+			log() {
+				// Remove the write fault before SIGTERM joins the in-flight stop.
+				expect.soft(worker.descriptor.stopRequestedAt).toEqual(expect.any(String));
+				rmSync(blocker);
+				mkdirSync(blocker);
+			},
+		}) as { stopWorkersForSigterm(): Promise<void> };
+		const shutdown = supervisor.stopWorkersForSigterm();
+		try {
+			expect(existsSync(worker.descriptorPath)).toBe(true);
+			expect(JSON.parse(readFileSync(worker.descriptorPath, "utf8"))).toMatchObject({
+				stopRequestedAt: expect.any(String),
+				stopRequestedBySigterm: true,
+			});
+		} finally {
+			stop.resolve();
+			await shutdown;
+		}
+	});
+
+	it("stops the worker even when both SIGTERM tombstone writes fail", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-sigterm-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const log = vi.fn();
+		const supervisor = Object.assign(
+			new DaemonSupervisor(worker.descriptor.supervisorSocketPath, {
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				descriptorDir: root,
+			}),
+			{ workers: new Map([[worker.descriptor.workerId, worker]]), log },
+		) as unknown as {
+			shutdown(
+				exitCode: number,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+			): Promise<never>;
+		};
+		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+		const closed = once(child, "close");
+		try {
+			await once(child, "spawn");
+			const pid = child.pid!;
+			const processStartId = getProcessStartId(pid);
+			if (!processStartId) throw new Error("Fixture worker process identity missing");
+			Object.assign(worker.descriptor, { pid, processStartId });
+			Object.assign(worker, {
+				client: {
+					async request() {
+						if (child.kill("SIGTERM")) await closed;
+					},
+					close() {},
+				},
+			});
+			await expect.soft(supervisor.shutdown(143, { kind: "preserve" })).rejects.toThrow("exit 143");
+			expect.soft(child.signalCode).toBe("SIGTERM");
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("worker stop tombstone"));
+		} finally {
+			exit.mockRestore();
+			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			await closed;
+		}
+	});
+
+	it.each(["clean exit", "force timeout"] as const)(
+		"keeps a SIGTERM stop joined to a recovery stop after both tombstone writes fail: %s",
+		async (outcome) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-joined-write-"));
+			supervisorRegistryDirs.add(root);
+			const worker = createExistingLaunchWorker(root, root);
+			const release = createDeferred();
+			const publishing = createDeferred();
+			// Use this test process only for the liveness probe. Never let the supervisor signal it.
+			worker.descriptor.pid = process.pid;
+			const supervisor = Object.assign(
+				new DaemonSupervisor(worker.descriptor.supervisorSocketPath, {
+					defaultSessionConfig: { cwd: root, agentDir: root },
+					descriptorDir: root,
+				}),
+				{ workers: new Map([[worker.descriptor.workerId, worker]]), log: vi.fn() },
+			) as unknown as {
+				stopWorker(worker: object, remove: boolean): Promise<void>;
+				persistWorker(worker: { descriptor: { stopRequestedBySigterm?: true } }): void;
+				processIdentity(): string;
+				shutdown(
+					exitCode: number,
+					fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+				): Promise<never>;
+			};
+			Object.assign(worker, { client: { request: () => release.promise, close() {} } });
+			const persist = supervisor.persistWorker.bind(supervisor);
+			vi.spyOn(supervisor, "persistWorker").mockImplementation((resident) => {
+				if (resident.descriptor.stopRequestedBySigterm) {
+					publishing.resolve();
+					throw new Error("tombstone write failed");
+				}
+				persist(resident);
+			});
+			const identity = vi
+				.spyOn(supervisor, "processIdentity")
+				.mockReturnValue(outcome === "clean exit" ? "gone" : "unknown");
+			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			try {
+				const existing = supervisor.stopWorker(worker, false).catch((error: Error) => error);
+				expect(existsSync(worker.descriptorPath)).toBe(true);
+				const shutdown = supervisor.shutdown(143, { kind: "preserve" });
+				void shutdown.catch(() => undefined);
+				await Promise.race([publishing.promise, shutdown]);
+				release.resolve();
+				await vi.advanceTimersByTimeAsync(4_000);
+				await shutdown;
+				const originalResult = await existing;
+				expect(exit.mock.calls).toEqual([[143]]);
+				expect(worker.descriptor).toMatchObject({
+					stopRequestedAt: expect.any(String),
+					stopRequestedBySigterm: true,
+				});
+				if (outcome === "clean exit") {
+					expect(originalResult).toBeUndefined();
+					expect(existsSync(worker.descriptorPath)).toBe(false);
+				} else {
+					expect(originalResult).toBeInstanceOf(Error);
+					expect(identity.mock.calls.length).toBeGreaterThan(2);
+					expect(worker.intentionalStop).toBe(true);
+				}
+			} finally {
+				exit.mockRestore();
+			}
+		},
+	);
+
+	it.each([true, false])("restores a worker when its stop write fails (remove descriptor: %s)", async (remove) => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-aborted-stop-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		Object.assign(worker.descriptor, { lifecycle: "ready" });
+		const supervisor = Object.create(DaemonSupervisor.prototype) as {
+			stopWorker(worker: object, remove: boolean): Promise<void>;
+			isWorkerStopping(worker: object): boolean;
+		};
+		const before = { ...worker.descriptor };
+		await expect(supervisor.stopWorker(worker, remove)).rejects.toThrow();
+		expect.soft(worker.descriptor).toEqual(before);
+		expect.soft(worker.intentionalStop).toBe(false);
+		expect(supervisor.isWorkerStopping(worker)).toBe(false);
+	});
+
+	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-rollback-write-"));
+		supervisorRegistryDirs.add(root);
+		const worker = createExistingLaunchWorker(root, root);
+		Object.assign(worker.descriptor, { ownerClientId: "saved-session-owner" });
+		const blocker = join(root, "blocked");
+		writeFileSync(blocker, "");
+		worker.descriptorPath = join(blocker, "worker.json");
+		const child = new ChildProcess();
+		const closed = createDeferred();
+		const release = createDeferred();
+		const client = { requestWorker: () => release.promise, close() {} };
+		Object.assign(worker, { client });
+		const recoverWorker = vi.fn();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			shuttingDown: false,
+			assertRecoveryAllowed: vi.fn(async () => undefined),
+			recoverWorker,
+			log(message: string) {
+				if (message.includes("worker rollback state")) {
+					rmSync(blocker);
+					mkdirSync(blocker);
+					return;
+				}
+				if (!message.includes("stop tombstone")) return;
+				expect.soft(worker.descriptor).toHaveProperty("ownerClientId", undefined);
+				expect
+					.soft(worker.descriptor)
+					.toMatchObject({ stopRequestedAt: expect.any(String), stopRequestedBySigterm: true });
+				expect.soft(worker.descriptor).not.toHaveProperty("archiveOnStop", true);
+				rmSync(blocker);
+				mkdirSync(blocker);
+			},
+		}) as DeferredRecoveryHarness & {
+			stopWorker(
+				worker: object,
+				remove: boolean,
+				force: boolean,
+				archive: boolean,
+				recovery: boolean,
+				directChild: { child: ChildProcess; closed: Promise<void> },
+			): Promise<void>;
+			stopWorkersForSigterm(): Promise<void>;
+		};
+		const rollback = supervisor.stopWorker(worker, true, false, true, false, { child, closed: closed.promise });
+		let shutdown: Promise<void> | undefined;
+		try {
+			await supervisor.handleWorkerClose(worker, client, new Error("worker closed during rollback"));
+			expect.soft(recoverWorker).not.toHaveBeenCalled();
+			rmSync(blocker, { recursive: true });
+			writeFileSync(blocker, "");
+			shutdown = supervisor.stopWorkersForSigterm();
+			void shutdown.catch(() => undefined);
+			const tombstone = JSON.parse(readFileSync(worker.descriptorPath, "utf8"));
+			expect(tombstone).toMatchObject({ stopRequestedAt: expect.any(String), stopRequestedBySigterm: true });
+			expect(tombstone).not.toHaveProperty("ownerClientId");
+		} finally {
+			Object.assign(child, { exitCode: 0 });
+			closed.resolve();
+			release.resolve();
+			await Promise.all([rollback, shutdown]);
+		}
+	});
+
 	it("attempts every shutdown cleanup step before exiting", async () => {
 		const cleanupSocket = vi.fn(() => {
 			throw new Error("daemon socket cleanup failed");
@@ -1115,11 +1426,13 @@ describe("daemon worker supervisor monitoring", () => {
 		type ShutdownHarness = {
 			socketLease?: { release(): Promise<void> };
 			ownership?: { release(): Promise<void> };
-			shutdown(exitCode: number, stopWorkers: boolean, relaunch?: boolean, forceWorkers?: boolean): Promise<never>;
+			shutdown(
+				exitCode: number,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+			): Promise<never>;
 		};
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
-			signalCleanupHandlers: [],
 			workers: new Map(),
 			clients: new Set(),
 			catalog: { stop: vi.fn(async () => undefined) },
@@ -1131,7 +1444,7 @@ describe("daemon worker supervisor monitoring", () => {
 		}) as ShutdownHarness;
 
 		try {
-			await expect(supervisor.shutdown(42, false)).rejects.toThrow("exit 42");
+			await expect(supervisor.shutdown(42, { kind: "handoff" })).rejects.toThrow("exit 42");
 			expect(cleanupSocket).toHaveBeenCalledOnce();
 			expect(leaseRelease).toHaveBeenCalledOnce();
 			expect(ownershipRelease).toHaveBeenCalledOnce();
@@ -1179,7 +1492,6 @@ describe("daemon worker supervisor monitoring", () => {
 		const log = vi.fn();
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			shuttingDown: false,
-			signalCleanupHandlers: [],
 			workers,
 			clients: new Set(),
 			persistWorkerStopTombstone: vi.fn(),
@@ -1189,11 +1501,14 @@ describe("daemon worker supervisor monitoring", () => {
 			snapshotCacheRoot: join(root, "cache"),
 			log,
 		}) as {
-			shutdown(exitCode: number, stopWorkers: boolean, relaunch?: boolean, forceWorkers?: boolean): Promise<never>;
+			shutdown(
+				exitCode: number,
+				fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+			): Promise<never>;
 		};
 
 		try {
-			const shutdown = supervisor.shutdown(0, true, false, true).then(
+			const shutdown = supervisor.shutdown(0, { kind: "archive", force: true }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
@@ -1203,7 +1518,7 @@ describe("daemon worker supervisor monitoring", () => {
 			expect(workers.has(worker.descriptor.workerId)).toBe(true);
 			expect(killSpy).not.toHaveBeenCalled();
 			expect(catalogStop).toHaveBeenCalledOnce();
-			expect(log).toHaveBeenCalledWith(expect.stringContaining("remains tombstoned for recovery"));
+			expect(worker.descriptor.archiveOnStop).toBe(true);
 			expect(exit).toHaveBeenCalledWith(0);
 		} finally {
 			exit.mockRestore();
@@ -1243,7 +1558,6 @@ describe("daemon worker supervisor monitoring", () => {
 			});
 			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 				shuttingDown: false,
-				signalCleanupHandlers: [],
 				workers,
 				clients: new Set(),
 				persistWorker: vi.fn(),
@@ -1259,11 +1573,14 @@ describe("daemon worker supervisor monitoring", () => {
 				snapshotCacheRoot: join(root, "cache"),
 				log: vi.fn(),
 			}) as {
-				shutdown(exitCode: number, stopWorkers: boolean, relaunch: boolean, forceWorkers: boolean): Promise<never>;
+				shutdown(
+					exitCode: number,
+					fate: { kind: "handoff" | "archive" | "preserve"; force?: boolean },
+				): Promise<never>;
 			};
 			try {
 				if (phase === "TERM") chmodSync(dir, 0o755);
-				const shutdown = supervisor.shutdown(0, true, false, true).then(
+				const shutdown = supervisor.shutdown(0, { kind: "archive", force: true }).then(
 					() => undefined,
 					(error: unknown) => error,
 				);
@@ -1387,13 +1704,13 @@ describe("daemon worker supervisor monitoring", () => {
 	])(
 		"#226 completes an in-progress shutdown after lease loss when $condition",
 		async ({ scanFails, expectedExit }) => {
-			const { supervisor, lease, sweep, ownerPath, descriptorDir, catalogStop, log } =
+			const { supervisor, lease, sweep, ownerPath, descriptorDir, supervisorConfigPath, catalogStop, log } =
 				await createLeaseLossShutdownHarness();
 			const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
 			try {
 				// Given a shutdown waiting for the idle eviction sweep, lose the lease before scanning descriptors.
 				expect(existsSync(ownerPath)).toBe(true);
-				const shutdown = supervisor.shutdown(scanFails ? 0 : 42, true);
+				const shutdown = supervisor.shutdown(scanFails ? 0 : 42, { kind: "archive" });
 				lease.recordCompromise(new Error("lock refresh failed"));
 				if (scanFails) rmSync(descriptorDir, { recursive: true });
 				sweep.resolve();
@@ -1402,6 +1719,7 @@ describe("daemon worker supervisor monitoring", () => {
 				await shutdown;
 				expect(existsSync(ownerPath)).toBe(false);
 				expect(catalogStop).toHaveBeenCalledOnce();
+				expect(existsSync(supervisorConfigPath)).toBe(false);
 				expect(exit.mock.calls).toEqual([[expectedExit]]);
 				if (scanFails) {
 					expect(log).toHaveBeenCalledWith(expect.stringMatching(/daemon shutdown.*ENOENT.*scandir/));
@@ -1416,24 +1734,27 @@ describe("daemon worker supervisor monitoring", () => {
 	it("#232 releases ownership before exiting when shutdown arrives during lease-loss cleanup", async () => {
 		const { supervisor, lease, sweep, ownerPath } = await createLeaseLossShutdownHarness();
 		const exits: Array<{ code: number; claimExists: boolean }> = [];
-		const exitedAfterLeaseLoss = createDeferred();
 		const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
 			exits.push({ code: Number(code), claimExists: existsSync(ownerPath) });
-			if (code === 1) exitedAfterLeaseLoss.resolve();
 			return undefined as never;
 		});
+		supervisor.registerSignalHandlers();
 		try {
-			// Given a lease loss whose cleanup is waiting for the sweep, request shutdown before it completes.
+			// Given a lease loss whose cleanup is waiting for the sweep, send shutdown and stop signals.
 			expect(existsSync(ownerPath)).toBe(true);
 			lease.recordCompromise(new Error("lock refresh failed"));
-			const shutdown = supervisor.shutdown(0, true).then(() => existsSync(ownerPath));
+			const shutdown = supervisor.shutdown(0, { kind: "archive" }).then(() => existsSync(ownerPath));
+			process.emit("SIGINT", "SIGINT");
+			if (process.platform !== "win32") process.emit("SIGHUP", "SIGHUP");
+			process.emit("SIGTERM", "SIGTERM");
 			sweep.resolve();
-			const [claimExistsAfterShutdown] = await Promise.all([shutdown, exitedAfterLeaseLoss.promise]);
+			const claimExistsAfterShutdown = await shutdown;
 
 			// Then the lease-loss exit is the only exit, and the claim is already gone.
 			expect(exits).toEqual([{ code: 1, claimExists: false }]);
 			expect(claimExistsAfterShutdown).toBe(false);
 		} finally {
+			supervisor.removeSignalHandlers?.();
 			exit.mockRestore();
 		}
 	});
@@ -1520,6 +1841,97 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(daemon.launchReplacementSupervisor).toHaveBeenCalledTimes(2);
 		expect(daemon.canConnectToSupervisor).toHaveBeenCalledTimes(4);
 		expect(daemon.supervisorMonitorTimer).toBeDefined();
+	});
+
+	it.each(["invalid JSON", "read error"])(
+		"relaunches and applies the orphan exit window after a SIGTERM record %s",
+		async (kind) => {
+			vi.useFakeTimers();
+			const daemon = Object.assign(
+				createHarness(async () => false),
+				{
+					sessions: new Map(),
+					log: vi.fn(),
+					shutdown: vi.fn(async () => {
+						daemon.shuttingDown = true;
+					}),
+				},
+			);
+			const root = mkdtempSync(join(tmpdir(), "pa-stop-record-"));
+			supervisorRegistryDirs.add(root);
+			const socket = join(root, "daemon.sock");
+			const descriptor = join(root, "worker.json");
+			if (kind === "invalid JSON") writeFileSync(descriptor, "{");
+			else mkdirSync(descriptor);
+			vi.stubEnv(DAEMON_WORKER_RECOVERY_JOURNAL_ENV, join(root, "worker.recovery.jsonl"));
+			vi.stubEnv("PRIME_AGENT_INTERNAL_WORKER_SUPERVISOR_LOST_EXIT_MS", "0");
+			try {
+				daemon.scheduleSupervisorAvailabilityCheck(socket, 1500);
+				await settleSupervisorAvailabilityCheck(daemon, 1500);
+				expect(daemon.launchReplacementSupervisor).toHaveBeenCalledExactlyOnceWith(socket);
+				expect(daemon.shutdown).toHaveBeenCalledExactlyOnceWith(0);
+				expect(daemon.log).toHaveBeenCalledWith(expect.stringContaining(descriptor));
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
+
+	it("exits without launching when a SIGTERM stop record arrives under the replacement lock", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pa-stop-lock-"));
+		supervisorRegistryDirs.add(root);
+		vi.stubEnv(supervisorRegistryDirEnv, join(root, "owners"));
+		vi.stubEnv(DAEMON_WORKER_RECOVERY_JOURNAL_ENV, join(root, "worker.recovery.jsonl"));
+		const socket = join(root, "daemon.sock");
+		const key = createHash("sha256").update(socket).digest("hex").slice(0, 12);
+		const lock = join(root, `.supervisor-launch-${key}.lock`);
+		const daemon = new AgentDaemon(join(root, "worker.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+			worker: { authenticationToken: "token" },
+		}) as unknown as {
+			checkSupervisorAvailability(socket: string): Promise<void>;
+			canConnectToSupervisor(socket: string): Promise<boolean>;
+			log(message: string): void;
+		};
+		const probe = vi.spyOn(daemon, "canConnectToSupervisor").mockImplementation(async () => {
+			if (existsSync(lock)) {
+				writeFileSync(
+					join(root, "worker.json"),
+					JSON.stringify({
+						pid: process.pid,
+						authenticationToken: "token",
+						stopRequestedAt: new Date().toISOString(),
+						stopRequestedBySigterm: true,
+					}),
+				);
+			}
+			return false;
+		});
+		const log = vi.spyOn(daemon, "log").mockImplementation(() => {});
+		const launch = vi.spyOn(childProcessModule, "spawnHidden").mockImplementation(() => {
+			throw new Error("unexpected replacement launch");
+		});
+		const exited = new Error("worker exited");
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			expect(existsSync(lock)).toBe(false);
+			throw exited;
+		});
+		vi.useFakeTimers();
+		try {
+			await expect(daemon.checkSupervisorAvailability(socket)).rejects.toBe(exited);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			vi.clearAllTimers();
+			exit.mockRestore();
+			launch.mockRestore();
+			log.mockRestore();
+			probe.mockRestore();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("retries when shutdown admission lookup fails", async () => {
@@ -1777,6 +2189,7 @@ describe("daemon worker supervisor monitoring", () => {
 				lifecycle: "ready" | "recovering";
 				consecutiveFailures: number;
 				stopRequestedAt?: string;
+				stopRequestedBySigterm?: boolean;
 				archiveOnStop?: boolean;
 			};
 			intentionalStop: boolean;
@@ -1799,6 +2212,7 @@ describe("daemon worker supervisor monitoring", () => {
 				lifecycle: "ready",
 				consecutiveFailures: 2,
 				stopRequestedAt: new Date().toISOString(),
+				stopRequestedBySigterm: true,
 				archiveOnStop: true,
 			},
 			intentionalStop: true,
@@ -1807,6 +2221,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const persistWorker = vi.fn(() => {
 			expect(worker.intentionalStop).toBe(false);
 			expect(worker.descriptor.stopRequestedAt).toBeUndefined();
+			expect(worker.descriptor.stopRequestedBySigterm).toBeUndefined();
 			expect(worker.descriptor.archiveOnStop).toBeUndefined();
 			expect(worker.descriptor.lifecycle).toBe("recovering");
 			expect(worker.descriptor.consecutiveFailures).toBe(0);
