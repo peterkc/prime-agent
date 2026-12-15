@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, ServiceTier, TextContent, Usage } from "@earendil-works/pi-ai";
@@ -24,7 +25,7 @@ import { v7 as uuidv7 } from "uuid";
 import { getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.js";
 import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file.js";
 import { isProcessAlive } from "../utils/child-process.js";
-import { readBytesSync, readLinesAsBuffers } from "../utils/file-lines.js";
+import { readBytesSync, readFileChunksSync, readLinesAsBuffers, splitBufferLines } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
 import { GOAL_CONTEXT_CUSTOM_TYPE, type GoalContextDetails, type GoalState } from "./goals.js";
 import {
@@ -48,6 +49,7 @@ import {
 import { assertSessionNameAvailable } from "./session-name-holder.js";
 import {
 	assertSessionHeaderBound,
+	isDroppedOnMove,
 	originalParent,
 	parentWithoutDroppedGit,
 	projectAccounting,
@@ -58,9 +60,12 @@ import {
 	rotationAssistants,
 	rotationOf,
 	rotationUsageEntries,
+	SESSION_ROTATION_THRESHOLD_BYTES,
+	SESSION_STREAMING_LOAD_THRESHOLD_BYTES,
 	type SessionArchiveRef,
 	type SessionRotation,
 	serializeSessionEntries,
+	serializeSessionLines,
 	validateRotationEntries,
 	withRotationRestart,
 } from "./session-rotation-state.js";
@@ -83,10 +88,9 @@ import {
 } from "./usage.js";
 
 export type { SessionArchiveRef, SessionRotation } from "./session-rotation-state.js";
-export { rotationUsageEntries } from "./session-rotation-state.js";
+export { rotationUsageEntries, SESSION_ROTATION_THRESHOLD_BYTES } from "./session-rotation-state.js";
 
 export const CURRENT_SESSION_VERSION = 3;
-export const SESSION_ROTATION_THRESHOLD_BYTES = 32 * 1024 * 1024;
 const SESSION_LIST_SEARCH_TEXT_MAX_CHARS = 64 * 1024;
 const ROTATION_PREVIEW_MAX_BYTES = 64 * 1024;
 
@@ -104,7 +108,6 @@ function rotationPreview(message: Message): string {
 }
 const SESSION_LIST_PARSE_MAX_LINE_CHARS = 1024 * 1024;
 const SESSION_LIST_LARGE_MESSAGE_PREVIEW_MAX_CHARS = 256;
-const SESSION_STREAMING_LOAD_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const SESSION_ASYNC_PARSE_YIELD_BYTES = 4 * 1024 * 1024;
 
 // Entry types that can represent user intent (vs. daemon bookkeeping like
@@ -450,14 +453,85 @@ function entryIndex(entries: readonly SessionEntry[]): Map<string, SessionEntry>
 }
 
 export function parseStoredSegment(bytes: Buffer): FileEntry[] {
-	const content = bytes.toString("utf8");
-	if (!Buffer.from(content, "utf8").equals(bytes)) throw new Error("Stored session segment is not valid UTF-8");
-	const entries = parseEntriesFromBuffer(bytes, true);
+	if (!isUtf8(bytes)) throw new Error("Stored session segment is not valid UTF-8");
+	return validateStoredEntries(parseEntriesFromBuffer(bytes, true));
+}
+
+function validateStoredEntries(entries: FileEntry[]): FileEntry[] {
 	if (entries[0]?.type !== "session" || typeof entries[0].id !== "string")
 		throw new Error("Missing session segment header");
 	if (entries.slice(1).some((entry) => entry.type === "session")) throw new Error("Duplicate session segment header");
 	entryIndex(entries.slice(1) as SessionEntry[]);
 	return entries;
+}
+
+type SegmentDigest = Pick<SessionArchiveRef, "bytes" | "sha256">;
+
+function digestChunks(chunks: Iterable<Buffer>): SegmentDigest {
+	const hash = createHash("sha256");
+	let bytes = 0;
+	for (const chunk of chunks) {
+		hash.update(chunk);
+		bytes += chunk.length;
+	}
+	return { bytes, sha256: hash.digest("hex") };
+}
+
+function sameDigest(a: SegmentDigest, b: SegmentDigest): boolean {
+	return a.bytes === b.bytes && a.sha256 === b.sha256;
+}
+
+function readStoredSegment(
+	path: string,
+	options: { archive?: SessionArchiveRef; activeId?: string } = {},
+): { entries: FileEntry[]; digest: SegmentDigest; headerBytes: number } {
+	const hash = createHash("sha256");
+	let bytes = 0;
+	function* hashedChunks() {
+		for (const chunk of readFileChunksSync(path)) {
+			hash.update(chunk);
+			bytes += chunk.length;
+			yield chunk;
+		}
+	}
+	const parser = new SessionEntriesParser(true);
+	let headerBytes = 0;
+	let validUtf8 = true;
+	let parseError: { cause: unknown } | undefined;
+	for (const { line, terminated } of splitBufferLines(hashedChunks())) {
+		if (options.activeId !== undefined && headerBytes === 0) {
+			headerBytes = line.length + 1;
+			if (!terminated || headerBytes >= 64 * 1024)
+				throw new Error("Archive input header exceeds the 64 KiB first-line bound");
+			const header = JSON.parse(line.toString("utf8")) as SessionHeader;
+			if (header?.type !== "session" || header.id !== options.activeId)
+				throw new Error("Archive input must begin with its session header");
+		}
+		// LF cannot appear in a multi-byte character. Validate after rejoining split lines.
+		validUtf8 &&= isUtf8(line);
+		if (!validUtf8 || parseError) continue;
+		try {
+			parser.add(line, terminated);
+		} catch (cause) {
+			parseError = { cause };
+		}
+	}
+	const digest = { bytes, sha256: hash.digest("hex") };
+	if (options.archive && !sameDigest(digest, options.archive))
+		throw new Error(`Committed session archive digest differs: ${path}; restore the original archive bytes`);
+	if (options.activeId !== undefined && headerBytes === 0)
+		throw new Error("Archive input header exceeds the 64 KiB first-line bound");
+	if (!validUtf8) throw new Error("Stored session segment is not valid UTF-8");
+	if (parseError) throw parseError.cause;
+	return { entries: validateStoredEntries(parser.finish()), digest, headerBytes };
+}
+
+function* sessionLineBytes(entries: readonly FileEntry[]): Generator<Buffer> {
+	for (const line of serializeSessionLines(entries)) yield Buffer.from(`${line}\n`);
+}
+
+function sameSerializedRows<T>(a: readonly T[], b: readonly T[]): boolean {
+	return a.length === b.length && a.every((value, i) => JSON.stringify(value) === JSON.stringify(b[i]));
 }
 
 // The digest chain pins old headers. Their move histories must be prefixes of the
@@ -940,9 +1014,11 @@ function repairJsonlDamage(filePath: string): void {
 	}
 	if (!dirty) return;
 	const metadata = statMetadataIfPresent(targetPath);
-	const content = keptLines.length > 0 ? `${keptLines.map((kept) => kept.toString("utf8")).join("\n")}\n` : "";
+	function* repairedLines(): Generator<Buffer> {
+		for (const kept of keptLines) yield Buffer.from(`${kept.toString("utf8")}\n`);
+	}
 	try {
-		writeFileAtomicSync(targetPath, content, {
+		writeFileAtomicSync(targetPath, repairedLines(), {
 			...(metadata === undefined ? {} : { mode: metadata.mode }),
 			beforeRename: (tempPath) => {
 				if (metadata !== undefined) chownSync(tempPath, metadata.uid, metadata.gid);
@@ -985,7 +1061,11 @@ function finalizeLoadedEntries(entries: FileEntry[]): FileEntry[] {
 
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	if (!existsSync(filePath)) return [];
-	return finalizeLoadedEntries(parseEntriesFromBuffer(readFileSync(filePath)));
+	if (statSync(filePath).size < SESSION_STREAMING_LOAD_THRESHOLD_BYTES)
+		return finalizeLoadedEntries(parseEntriesFromBuffer(readFileSync(filePath)));
+	const parser = new SessionEntriesParser();
+	for (const { line, terminated } of splitBufferLines(readFileChunksSync(filePath))) parser.add(line, terminated);
+	return finalizeLoadedEntries(parser.finish());
 }
 
 // Buffer variant for callers that must verify the byte count they read (parse caches).
@@ -2825,10 +2905,7 @@ export class SessionManager {
 			let segment = active;
 			if (path) {
 				const ref = rotation.archives[i];
-				const bytes = readFileSync(path);
-				if (bytes.length !== ref.bytes || createHash("sha256").update(bytes).digest("hex") !== ref.sha256)
-					throw new Error(`Committed session archive digest differs: ${path}; restore the original archive bytes`);
-				const entries = parseStoredSegment(bytes);
+				const { entries } = readStoredSegment(path, { archive: ref });
 				applyChildUsageAttributions(entries);
 				header = entries[0] as SessionHeader;
 				const archived = rotationOf(header);
@@ -2866,7 +2943,7 @@ export class SessionManager {
 							: `Conflicting active/archive session entry: ${entry.id}`,
 					);
 				if (!path) continue;
-				if (moves >= 0 && entry.type === "git_state") previousGitParents.set(entry.id, parentId);
+				if (moves >= 0 && isDroppedOnMove(entry)) previousGitParents.set(entry.id, parentId);
 				index.set(entry.id, parentId === entry.parentId ? entry : { ...entry, parentId });
 			}
 		}
@@ -2937,7 +3014,7 @@ export class SessionManager {
 			operation.parents.set(this, this.parentEvidenceCache.manager);
 			return this.parentEvidenceCache.manager;
 		}
-		const entries = parseStoredSegment(readFileSync(path));
+		const { entries } = readStoredSegment(path);
 		const source = entries[0] as SessionHeader;
 		if (
 			source.id !== parent.sessionId ||
@@ -3117,16 +3194,20 @@ export class SessionManager {
 			if (boundary < 0 || !branch.includes(compaction))
 				throw new Error("Compaction keep boundary is not on the active branch");
 			if (current?.archives.length) this._archives(evidenceOperation());
-			const original = readFileSync(this.sessionFile);
-			const headerEnd = original.indexOf(0x0a);
-			if (headerEnd < 0 || headerEnd + 1 >= 64 * 1024)
-				throw new Error("Archive input header exceeds the 64 KiB first-line bound");
-			const originalHeader = JSON.parse(original.subarray(0, headerEnd).toString("utf8")) as SessionHeader;
-			if (originalHeader?.type !== "session" || originalHeader.id !== this.sessionId)
-				throw new Error("Archive input must begin with its session header");
-			const persisted = parseStoredSegment(original);
+			const {
+				entries: persisted,
+				digest,
+				headerBytes,
+			} = readStoredSegment(this.sessionFile, {
+				activeId: this.sessionId,
+			});
 			applyChildUsageAttributions(persisted);
-			if (serializeSessionEntries(persisted) !== serializeSessionEntries(this.fileEntries))
+			assertSessionHeaderBound(header);
+			validateRotationEntries(header, this.getEntries());
+			if (
+				!sameSerializedRows(persisted, this.fileEntries) ||
+				!isDeepStrictEqual(restartOf(persisted[0] as SessionHeader)?.lines ?? [], restartOf(header)?.lines ?? [])
+			)
 				throw new Error("Active session entries changed; reopen before rotation");
 			const kept = new Set(branch.slice(boundary).map((entry) => entry.id));
 			const supported = new Set([
@@ -3210,8 +3291,7 @@ export class SessionManager {
 			}
 			const archive: SessionArchiveRef = {
 				segment: current?.segment ?? 0,
-				bytes: original.length,
-				sha256: createHash("sha256").update(original).digest("hex"),
+				...digest,
 			};
 			const rotation: SessionRotation = {
 				version: 1,
@@ -3223,56 +3303,61 @@ export class SessionManager {
 				accounting: { messageCount, lastActivityTime },
 			};
 			const projected = projectAccounting(header, entries, assistants, originalParents);
-			candidate = [
+			const replacementSegment = [
 				withRotationRestart({ ...header, rotation }, { originalParents, accounting: projected, firstMessage }),
 				...replacement,
 			];
-			const serialized = serializeSessionEntries(candidate);
-			if (Buffer.byteLength(serialized) >= original.length)
-				throw new Error(
-					`Retained session state cannot shrink the active file (${Buffer.byteLength(serialized)} bytes)`,
-				);
-			candidate = parseStoredSegment(Buffer.from(serialized));
+			const parser = new SessionEntriesParser(true);
+			let replacementBytes = 0;
+			for (const line of sessionLineBytes(replacementSegment)) {
+				replacementBytes += line.length;
+				parser.add(line.subarray(0, -1));
+			}
+			if (replacementBytes >= archive.bytes)
+				throw new Error(`Retained session state cannot shrink the active file (${replacementBytes} bytes)`);
+			candidate = validateStoredEntries(parser.finish());
 			applyChildUsageAttributions(candidate);
-			const candidateEntries = candidate.slice(1) as SessionEntry[];
-			if (
-				JSON.stringify(this.buildSessionContext()) !==
-				JSON.stringify(buildSessionContext(candidateEntries, this.leafId))
-			)
+			const { messages, ...context } = this.buildSessionContext();
+			const { messages: nextMessages, ...nextContext } = buildSessionContext(
+				candidate.slice(1) as SessionEntry[],
+				this.leafId,
+			);
+			if (JSON.stringify(context) !== JSON.stringify(nextContext) || !sameSerializedRows(messages, nextMessages))
 				throw new Error("Replacement context differs; rotation refused");
 			const archivePath = sessionArchivePath(this.sessionFile, this.sessionId, archive.segment);
 			const metadata = statMetadataIfPresent(this.sessionFile)!;
 			step = "archive publication";
 			mkdirSync(dirname(archivePath), { recursive: true });
-			writeFileAtomicSync(archivePath, original.toString("utf8"), {
+			writeFileAtomicSync(archivePath, readFileChunksSync(this.sessionFile), {
 				mode: metadata.mode,
 				fsync: true,
 				fsyncDir: true,
 				beforeRename: (temp) => {
 					chownSync(temp, metadata.uid, metadata.gid);
-					if (!readFileSync(temp).equals(original)) throw new Error("Archive bytes differ before publication");
-					const existing = existsSync(archivePath) ? readFileSync(archivePath) : undefined;
-					const sameHeaderPrefix =
-						existing &&
-						existing.length > headerEnd &&
-						existing.length < original.length &&
-						(originalHeader.rotation?.segment ?? 0) === archive.segment &&
-						original.subarray(0, existing.length).equals(existing);
-					if (existing && !existing.equals(original) && !sameHeaderPrefix)
-						throw new Error(`Existing archive segment differs; publication refused: ${archivePath}`);
+					if (!sameDigest(digestChunks(readFileChunksSync(temp)), archive))
+						throw new Error("Archive bytes differ before publication");
+					if (existsSync(archivePath)) {
+						const existing = digestChunks(readFileChunksSync(archivePath));
+						const sameHeaderPrefix =
+							existing.bytes >= headerBytes &&
+							existing.bytes < archive.bytes &&
+							sameDigest(existing, digestChunks(readFileChunksSync(temp, existing.bytes)));
+						if (!sameDigest(existing, archive) && !sameHeaderPrefix)
+							throw new Error(`Existing archive segment differs; publication refused: ${archivePath}`);
+					}
 				},
 			});
 			step = "active publication";
 			const activePath = canonicalStoragePath(this.sessionFile);
-			writeFileAtomicSync(activePath, serialized, {
+			writeFileAtomicSync(activePath, sessionLineBytes(replacementSegment), {
 				mode: metadata.mode,
 				fsync: true,
 				fsyncDir: true,
 				beforeRename: (temp) => {
 					chownSync(temp, metadata.uid, metadata.gid);
-					if (!readFileSync(this.sessionFile!).equals(original))
+					if (!sameDigest(digestChunks(readFileChunksSync(activePath)), archive))
 						throw new Error("Active generation changed before publication");
-					if (!isDeepStrictEqual(finalizeLoadedEntries(parseStoredSegment(readFileSync(temp))), candidate))
+					if (!isDeepStrictEqual(finalizeLoadedEntries(readStoredSegment(temp).entries), candidate))
 						throw new Error("Replacement validation differs");
 				},
 			});
@@ -3286,7 +3371,7 @@ export class SessionManager {
 				committed =
 					nextSegment !== undefined && rotation?.segment === nextSegment && rotation.compactionId === compactionId;
 				if (committed)
-					this._adoptPublishedSegment(finalizeLoadedEntries(parseStoredSegment(readFileSync(this.sessionFile))));
+					this._adoptPublishedSegment(finalizeLoadedEntries(readStoredSegment(this.sessionFile).entries));
 			} catch (reconcileError) {
 				if (committed)
 					this.storageWriteError = new Error(

@@ -130,6 +130,10 @@ export function originalParent(entry: SessionEntry, restart: RotationRestart | u
 		: entry.parentId;
 }
 
+export function isDroppedOnMove(entry: FileEntry): entry is Extract<SessionEntry, { type: "git_state" }> {
+	return entry.type === "git_state";
+}
+
 /** Relink through exactly the Git records removed from the destination. */
 export function parentWithoutDroppedGit(
 	parentId: string | null,
@@ -384,12 +388,21 @@ export function withRotationRestart(header: SessionHeader, state: RotationRestar
 	return result;
 }
 
-export function serializeSessionEntries(entries: readonly FileEntry[]): string {
+export const SESSION_ROTATION_THRESHOLD_BYTES = 32 * 1024 * 1024;
+export const SESSION_STREAMING_LOAD_THRESHOLD_BYTES = 128 * 1024 * 1024;
+
+export function* serializeSessionLines(entries: readonly FileEntry[]): Generator<string> {
 	const header = entries[0];
 	if (header?.type !== "session") throw new Error("Missing session header");
 	assertSessionHeaderBound(header);
 	validateRotationEntries(header, entries.slice(1) as SessionEntry[]);
-	return `${[JSON.stringify(header), ...(restartOf(header)?.lines ?? []), ...entries.slice(1).map((e) => JSON.stringify(e))].join("\n")}\n`;
+	yield JSON.stringify(header);
+	yield* restartOf(header)?.lines ?? [];
+	for (let i = 1; i < entries.length; i++) yield JSON.stringify(entries[i]);
+}
+
+export function serializeSessionEntries(entries: readonly FileEntry[]): string {
+	return `${[...serializeSessionLines(entries)].join("\n")}\n`;
 }
 
 export function rotationUsageEntries(
