@@ -26,6 +26,7 @@ import {
 } from "../../src/core/compaction/compaction.js";
 import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
+import { createGoalContextMessage } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
 import type { RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { convertToLlm } from "../../src/core/messages.js";
@@ -1651,6 +1652,100 @@ describe("AgentSession compaction", () => {
 
 		expect(harness.eventsOfType("compaction_end").find((event) => event.result)?.result).toBeDefined();
 		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("#268: shows one current goal in each continuation after the last reminder is compacted away", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const compactTool = {
+			...bigTool,
+			execute: async () => {
+				expect(sessionRef.current!.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+				return { content: [{ type: "text" as const, text: "checkpoint" }], details: {} };
+			},
+		};
+		const h = await createHarness({
+			initialGoal: { objective: "finish the artifact" },
+			tools: [compactTool, createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction("checkpoint summary")],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const requests: string[][] = [];
+		const capture = (context: Context) => {
+			requests.push(context.messages.map(getMessageText));
+		};
+		const checkpoint = () => fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+		h.setResponses([
+			checkpoint(),
+			(context) => {
+				capture(context);
+				return checkpoint();
+			},
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage(fauxToolCall("ipython", { code: "goal.complete" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("complete"),
+		]);
+
+		await h.session.prompt("start working");
+		await h.session.waitForHeadlessIdle();
+
+		const branch = h.sessionManager.getBranch();
+		const reminder = branch.findIndex(
+			(entry) => entry.type === "custom_message" && entry.customType === "goal_context",
+		);
+		const compactions = h.eventsOfType("compaction_end");
+		expect(reminder).toBeGreaterThanOrEqual(0);
+		expect(compactions.map(({ reason, result }) => [reason, result !== undefined])).toEqual([
+			["requested", true],
+			["requested", true],
+		]);
+		for (const { result } of compactions) {
+			expect(branch.findIndex((entry) => entry.id === result!.firstKeptEntryId)).toBeGreaterThan(reminder);
+		}
+		expect(requests.map((texts) => texts.filter((text) => text.startsWith("[goal: ")))).toEqual([
+			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
+			[expect.stringContaining("<objective>\nfinish the artifact\n</objective>")],
+		]);
+	});
+
+	it("#268: continues without the other branch's goal after navigating to a compacted branch", async () => {
+		const h = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction()],
+		});
+		harnesses.push(h);
+		h.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("second reply")]);
+		await h.session.prompt("first prompt");
+		const forkPoint = h.sessionManager.getLeafId()!;
+		await h.session.prompt("second prompt");
+		await h.session.compact();
+		const compacted = h.sessionManager.getLeafId()!;
+
+		await h.session.navigateTree(forkPoint);
+		h.session.handleGoalHostRequest("goal.create", { objective: "different branch objective" });
+		await h.session.sendCustomMessage(createGoalContextMessage(h.session.goalState, "continuation"));
+		expect(h.session.messages.map(getMessageText)).toContainEqual(
+			expect.stringContaining("different branch objective"),
+		);
+
+		await h.session.navigateTree(compacted);
+		const requests: string[][] = [];
+		h.setResponses([
+			(context) => {
+				requests.push(context.messages.map(getMessageText));
+				return fauxAssistantMessage("ordinary reply");
+			},
+		]);
+		await h.session.prompt("continue on this branch");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toEqual(expect.arrayContaining(["second reply", "continue on this branch"]));
+		expect(
+			requests[0].some((text) => text.startsWith("[goal: ") || text.includes("different branch objective")),
+		).toBe(false);
+		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant" });
 	});
 
 	// Regression (BUG B): an assistant-text threshold stop reads as "task finished",

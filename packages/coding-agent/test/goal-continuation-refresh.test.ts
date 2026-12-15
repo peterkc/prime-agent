@@ -1,119 +1,79 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { describe, expect, it } from "vitest";
-import { AgentSession } from "../src/core/agent-session.js";
-import { createGoalContextMessage, type GoalContextKind, type GoalState } from "../src/core/goals.js";
-import type { CustomMessage } from "../src/core/messages.js";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { createGoalContextMessage } from "../src/core/goals.js";
+import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 
-type Harness = {
-	_goalState: GoalState;
-};
-
-const refresh = Reflect.get(AgentSession.prototype, "_refreshGoalContextMessageAtDelivery") as (
-	this: Harness,
-	message: AgentMessage,
-) => void;
-
-function goalState(overrides: Partial<GoalState> = {}): GoalState {
-	return {
-		active: true,
-		goalId: "goal-1",
-		objective: "ship the artifact",
-		status: "active",
-		tokensUsed: 1_000,
-		timeUsedSeconds: 10,
-		continuationsUsed: 1,
-		createdAt: 1_757_500_000_000,
-		updatedAt: 1_757_500_000_000,
-		...overrides,
-	};
-}
-
-function frozenMessage(at: GoalState, kind: GoalContextKind): CustomMessage {
-	// Build with the real constructor so the wire format is exercised.
-	return createGoalContextMessage(at, kind) as unknown as CustomMessage;
-}
-
-function textOf(message: CustomMessage): string {
-	return typeof message.content === "string"
-		? message.content
-		: message.content
-				.filter((block) => block.type === "text")
-				.map((block) => (block as { text: string }).text)
-				.join("\n");
+async function goalSession() {
+	const h = await createHarness();
+	onTestFinished(h.cleanup);
+	h.session.handleGoalHostRequest("goal.create", { objective: "ship the artifact" });
+	return h;
 }
 
 describe("goal continuation delivery-time refresh", () => {
-	it("refreshes stale accounting in place, preserving message identity", () => {
-		const mode: Harness = { _goalState: goalState({ tokensUsed: 401_869, continuationsUsed: 4 }) };
-		const frozen = frozenMessage(goalState({ tokensUsed: 358_712, continuationsUsed: 3 }), "continuation");
-		expect(textOf(frozen)).toContain("tokens used: 358712");
-
-		refresh.call(mode, frozen as unknown as AgentMessage);
-
-		expect(textOf(frozen)).toContain("tokens used: 401869");
-		expect(textOf(frozen)).not.toContain("tokens used: 358712");
-		expect((frozen.details as { continuationsUsed: number }).continuationsUsed).toBe(4);
-	});
-
-	it("keeps images from the queued message while refreshing the text", () => {
-		const mode: Harness = { _goalState: goalState({ tokensUsed: 9_000 }) };
+	it("#268: refreshes current accounting, keeps images and leaves the durable reminder unchanged", async () => {
+		const { session } = await goalSession();
 		const image = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" } as const;
-		const frozen = createGoalContextMessage(goalState({ tokensUsed: 1_000 }), "continuation", [
-			image as never,
-		]) as unknown as CustomMessage;
+		const reminder = createGoalContextMessage({ ...session.goalState, tokensUsed: 358_712 }, "continuation", [image]);
 
-		refresh.call(mode, frozen as unknown as AgentMessage);
-
-		const blocks = frozen.content as Array<{ type: string }>;
-		expect(blocks.some((block) => block.type === "image")).toBe(true);
-		expect(textOf(frozen)).toContain("tokens used: 9000");
+		const request = await session.agent.convertToLlm([reminder, reminder]);
+		expect(request.map(getMessageText).filter((text) => text.startsWith("[goal: "))).toEqual([
+			expect.stringContaining("tokens used: 0"),
+		]);
+		expect(request.at(-1)?.content).toContainEqual(image);
+		expect(getMessageText(reminder)).toContain("tokens used: 358712");
 	});
 
-	it("leaves the message untouched when the goal id no longer matches", () => {
-		const mode: Harness = { _goalState: goalState({ goalId: "goal-2", tokensUsed: 9_000 }) };
-		const frozen = frozenMessage(goalState({ tokensUsed: 1_000 }), "continuation");
+	it.each([
+		{ action: "pause", change: (h: Harness) => h.session.prompt("/goal pause") },
+		{
+			action: "stop",
+			change: async (h: Harness) => {
+				h.setResponses([
+					() => {
+						h.session.requestAbort({ userStop: true });
+						return fauxAssistantMessage("interrupted");
+					},
+				]);
+				await h.session.prompt("start");
+				await h.session.waitForIdle();
+				expect(h.session.goalState.status).toBe("paused");
+			},
+		},
+		{ action: "clear", change: (h: Harness) => h.session.prompt("/goal clear") },
+	])("#268: does not deliver an old reminder after $action", async ({ change }) => {
+		const h = await goalSession();
+		const reminder = createGoalContextMessage(h.session.goalState, "continuation");
+		await change(h);
 
-		refresh.call(mode, frozen as unknown as AgentMessage);
-
-		expect(textOf(frozen)).toContain("tokens used: 1000");
+		const request = await h.session.agent.convertToLlm([reminder, fauxAssistantMessage("reply")]);
+		expect(request.map(getMessageText)).toEqual(["[earlier goal turn]", "reply"]);
 	});
 
-	it("leaves the message untouched when the goal is no longer active", () => {
-		const mode: Harness = { _goalState: goalState({ status: "paused", active: false }) };
-		const frozen = frozenMessage(goalState({ tokensUsed: 1_000 }), "continuation");
+	it("#268: keeps the replacement objective instead of replaying the previous goal", async () => {
+		const h = await goalSession();
+		const stale = createGoalContextMessage(h.session.goalState, "continuation");
+		await h.session.prompt("/goal clear");
+		h.session.handleGoalHostRequest("goal.create", { objective: "write the release notes" });
+		const current = createGoalContextMessage(h.session.goalState, "objective_updated");
 
-		refresh.call(mode, frozen as unknown as AgentMessage);
-
-		expect(textOf(frozen)).toContain("tokens used: 1000");
+		const request = await h.session.agent.convertToLlm([stale, current]);
+		expect(request.map(getMessageText)).toEqual([
+			"[earlier goal turn]",
+			expect.stringContaining("<untrusted_objective>\nwrite the release notes\n</untrusted_objective>"),
+		]);
+		expect(getMessageText(request[1])).toBe(getMessageText(current));
 	});
 
-	it("never refreshes budget_limit or objective_updated kinds", () => {
-		const mode: Harness = { _goalState: goalState({ tokensUsed: 9_000 }) };
-		const budget = frozenMessage(goalState({ tokensUsed: 1_000 }), "budget_limit");
-		const updated = frozenMessage(
-			goalState({ tokensUsed: 1_000, objective: "older objective" }),
-			"objective_updated",
-		);
-
-		refresh.call(mode, budget as unknown as AgentMessage);
-		refresh.call(mode, updated as unknown as AgentMessage);
-
-		expect(textOf(budget)).toContain("1000");
-		expect(textOf(updated)).toContain("1000");
-		expect(textOf(updated)).toContain("older objective");
-	});
-
-	it("ignores non-goal-context messages", () => {
-		const mode: Harness = { _goalState: goalState() };
-		const other: CustomMessage = {
-			role: "custom",
-			customType: "unrelated_type",
-			content: "frozen",
-			display: true,
-			timestamp: 1,
-		};
-
-		expect(() => refresh.call(mode, other as unknown as AgentMessage)).not.toThrow();
-		expect(other.content).toBe("frozen");
+	it("keeps the budget-limit alert unchanged while the goal remains budget-limited", async () => {
+		const h = await createHarness({ initialGoal: { objective: "ship the artifact", tokenBudget: 1 } });
+		onTestFinished(h.cleanup);
+		h.setResponses([fauxAssistantMessage("first response"), fauxAssistantMessage("budget acknowledged")]);
+		await h.session.prompt("start");
+		await h.session.waitForHeadlessIdle();
+		expect(h.session.goalState.status).toBe("budget_limited");
+		const budget = createGoalContextMessage({ ...h.session.goalState, tokensUsed: 1 }, "budget_limit");
+		const request = await h.session.agent.convertToLlm([budget]);
+		expect(request.map(getMessageText)).toEqual([getMessageText(budget)]);
 	});
 });

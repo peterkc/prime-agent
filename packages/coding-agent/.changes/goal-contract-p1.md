@@ -1,0 +1,1 @@
+- Fixed active goals losing their current reminder after compaction ([#268](https://github.com/peterkc/prime-agent/issues/268)).

@@ -26,7 +26,15 @@ import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file
 import { isProcessAlive } from "../utils/child-process.js";
 import { readBytesSync, readLinesAsBuffers } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
-import { GOAL_CONTEXT_CUSTOM_TYPE } from "./goals.js";
+import {
+	createGoalContextMessage,
+	GOAL_CONTEXT_CUSTOM_TYPE,
+	GOAL_STATE_CUSTOM_TYPE,
+	type GoalContextDetails,
+	type GoalState,
+	isPersistedGoalState,
+	normalizeGoalState,
+} from "./goals.js";
 import {
 	type BashExecutionMessage,
 	BEADS_CONTEXT_CUSTOM_TYPE,
@@ -565,6 +573,61 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 	return null;
 }
 
+function persistedGoalContext(details: unknown): GoalContextDetails | undefined {
+	const goal = details as GoalContextDetails | undefined;
+	return typeof goal?.goalId === "string" &&
+		(goal.kind === "continuation" || goal.kind === "objective_updated" || goal.kind === "budget_limit")
+		? goal
+		: undefined;
+}
+
+/** Keep at most one live reminder without erasing the turn boundaries of older reminders. */
+export function projectGoalContext(messages: AgentMessage[], goal: GoalState | undefined): AgentMessage[] {
+	const active = goal?.status === "active" && Boolean(goal.objective);
+	let projected: AgentMessage[] | undefined;
+	let found = false;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
+		const details = persistedGoalContext(message.details);
+		if (!details) continue;
+
+		const matches = goal?.goalId === details.goalId && goal?.objective === details.objective;
+		const images =
+			matches && Array.isArray(message.content)
+				? message.content.filter((block): block is ImageContent => block.type === "image")
+				: [];
+		const current =
+			!found && matches && (details.kind === "budget_limit" ? goal?.status === "budget_limited" : active);
+		if (current) {
+			found = true;
+			if (details.kind !== "continuation" || !goal) continue;
+			projected ??= messages.slice();
+			projected[i] = { ...createGoalContextMessage(goal, "continuation", images), timestamp: message.timestamp };
+		} else {
+			const placeholder = "[earlier goal turn]";
+			projected ??= messages.slice();
+			projected[i] = {
+				role: "custom",
+				customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
+				content: images.length ? [{ type: "text", text: placeholder }, ...images] : placeholder,
+				display: false,
+				timestamp: message.timestamp,
+			};
+		}
+	}
+	const summary = messages[0];
+	if (!found && active && goal && summary?.role === "compactionSummary") {
+		projected ??= messages.slice();
+		projected.splice(1, 0, {
+			...createGoalContextMessage(goal, "continuation"),
+			timestamp: summary.timestamp,
+		});
+		projected[0] = { ...summary, retainedMessageCount: (summary.retainedMessageCount ?? 0) + 1 };
+	}
+	return projected ?? messages;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -605,6 +668,7 @@ export function buildSessionContext(
 	let serviceTier: ServiceTier = "default";
 	let model: { provider: string; modelId: string } | null = null;
 	let compaction: CompactionEntry | null = null;
+	let goal: GoalState | undefined;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
@@ -617,6 +681,12 @@ export function buildSessionContext(
 			model = { provider: entry.message.provider, modelId: entry.message.model };
 		} else if (entry.type === "compaction") {
 			compaction = entry;
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === GOAL_STATE_CUSTOM_TYPE &&
+			isPersistedGoalState(entry.data)
+		) {
+			goal = entry.data;
 		}
 	}
 
@@ -676,6 +746,11 @@ export function buildSessionContext(
 			if (entry.type === "custom_message") {
 				const type = entry.customType;
 				if (type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
+				// Structured reminders are projected against branch state below, not ranked by the cut.
+				if (type === GOAL_CONTEXT_CUSTOM_TYPE && persistedGoalContext(entry.details)) {
+					appendMessage(entry, retainedMessages);
+					continue;
+				}
 				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
 					const stub =
 						type === GOAL_CONTEXT_CUSTOM_TYPE
@@ -717,7 +792,12 @@ export function buildSessionContext(
 		}
 	}
 
-	return { messages, thinkingLevel, serviceTier, model };
+	return {
+		messages: projectGoalContext(messages, goal && normalizeGoalState(goal)),
+		thinkingLevel,
+		serviceTier,
+		model,
+	};
 }
 
 export function getDefaultSessionDir(_cwd: string, agentDir: string = getDefaultAgentDir()): string {
