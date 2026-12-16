@@ -2177,6 +2177,44 @@ export default function (pi) {
 		});
 	});
 
+	it("retries a conflicting import closed during mesh startup", async () => {
+		const mesh = createMesh("import-close");
+		const holder = createMesh("import-holder");
+		const holderOwner = {};
+		await holder.register(session("holder", "shared"), holderOwner, receiveNothing);
+		const imported = { ...session("imported", "Shared"), creating: true };
+		const stopping = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const stop = CotalEndpoint.prototype.stop;
+		const spy = vi.spyOn(CotalEndpoint.prototype, "stop").mockImplementation(async function (this: CotalEndpoint) {
+			// Hold the failed startup in its real cleanup after the name claim is refused.
+			if (this.card.name === "Shared") {
+				stopping.resolve();
+				await release.promise;
+			}
+			await stop.call(this);
+		});
+		const owner = {};
+		const opening = mesh.register(imported, owner, receiveNothing);
+		try {
+			await Promise.race([stopping.promise, opening]);
+			const closing = mesh.close(owner);
+			release.resolve();
+			const [opened, closed] = await Promise.allSettled([opening, closing]);
+			expect(opened).toMatchObject({ status: "rejected", reason: { code: "session_name_in_use" } });
+			expect.soft(closed).toEqual({ status: "fulfilled", value: undefined });
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+		}
+
+		await holder.refreshParkedName("holder", holderOwner, "renamed");
+		const nextOwner = {};
+		await mesh.register(imported, nextOwner, receiveNothing);
+		expect(await mesh.hasEndpoint("imported", nextOwner)).toBe(true);
+		await mesh.close(nextOwner);
+	});
+
 	it.each([{}, { name: "Shared" }])("refuses a mesh-only import name conflict (%j)", async (override) => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);

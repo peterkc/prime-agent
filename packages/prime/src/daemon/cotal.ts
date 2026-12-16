@@ -360,7 +360,8 @@ export class CotalMesh {
 		if (row?.owner !== owner) return;
 		row.abort.abort();
 		row.closing ??= (async () => {
-			await row.startup;
+			// Enrollment reports startup failures to its caller; cleanup still owns the row.
+			await row.startup?.catch(() => {});
 			await this.stop(row);
 			if (this.sessions.get(sessionId) === row) this.sessions.delete(sessionId);
 		})();
