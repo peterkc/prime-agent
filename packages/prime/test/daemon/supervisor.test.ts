@@ -146,6 +146,55 @@ it("recovers at startup after worker exit or restart but not after kill", async 
 	});
 });
 
+it("clears a provisional startup name conflict without losing the real worker error", async () => {
+	mkdirSync(join(dir, "daemon"));
+	writeFileSync(
+		roster(),
+		JSON.stringify([
+			{ activeSessionId: "a", cwd: dir, sessionPath: join(dir, "a"), name: "x" },
+			{ activeSessionId: "b", cwd: dir, sessionPath: join(dir, "b"), name: "y" },
+		]),
+	);
+	const reportA = Promise.withResolvers<() => void>();
+	const bExited = Promise.withResolvers<void>();
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command?.type !== "open") return;
+			if (r.command.descriptor.activeSessionId === "a") {
+				reportA.resolve(() => {
+					child.emit("message", { type: "session_name_at_open", id: "name-a", name: "w" });
+					child.emit("message", { id: r.id, success: true, data: {} });
+				});
+			} else {
+				child.once("exit", () => bExited.resolve());
+				child.emit("message", { type: "session_name_at_open", id: "name-b", name: "x" });
+				child.emit("message", { id: r.id, success: false, code: "daemon_error", error: "Worker open failed" });
+			}
+			return true;
+		}),
+	);
+	const finishA = await reportA.promise;
+	let provisional: unknown;
+	try {
+		await bExited.promise;
+		provisional = await request({ type: "list" });
+	} finally {
+		finishA();
+	}
+	expect(provisional).toMatchObject({
+		sessions: [
+			{ activeSessionId: "a", error: expect.stringContaining("top-level session b") },
+			{ activeSessionId: "b", error: expect.stringMatching(/Worker open failed.*top-level session a/) },
+		],
+	});
+	await request({ type: "wait_for_idle", activeSessionId: "a" });
+	const settled = (await request({ type: "list" })) as { sessions: { activeSessionId: string; error?: string }[] };
+	expect(settled.sessions.map(({ activeSessionId, error }) => [activeSessionId, error])).toEqual([
+		["a", undefined],
+		["b", "Error: Worker open failed"],
+	]);
+});
+
 it("refuses a conflicting explicit import name before launching a worker", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);

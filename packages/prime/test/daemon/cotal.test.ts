@@ -1219,7 +1219,12 @@ process.disconnect();`,
 						state: "running",
 						error: expect.stringContaining(holder.activeSessionId),
 					},
-					{ activeSessionId: holder.activeSessionId, name: "held name", state: "running" },
+					{
+						activeSessionId: holder.activeSessionId,
+						name: "held name",
+						state: "running",
+						error: expect.stringContaining(target.activeSessionId),
+					},
 				],
 			});
 			expect(
@@ -1864,25 +1869,42 @@ process.disconnect();`,
 		const mesh = createMesh("legacy-names");
 		const owner = {};
 		const legacy = session("legacy", "Shared", join(root, "parent.jsonl"));
-		const routed: string[] = [];
-		const received = Promise.withResolvers<void>();
+		const received = Promise.withResolvers<AgentMessageDelivery>();
+		const replied = Promise.withResolvers<AgentMessageDelivery>();
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-		await mesh.register(session("holder", "shared"), owner, async () => {
-			routed.push("holder");
-			received.resolve();
-		});
-		await mesh.register(legacy, owner, async () => {
-			routed.push("legacy");
-		});
+		await mesh.register(session("holder", "shared"), owner, async (message) => received.resolve(message));
+		await mesh.register(legacy, owner, async (message) => replied.resolve(message));
 		expect(warn).toHaveBeenCalledWith(expect.stringContaining("only by ID"));
 		await expect(mesh.send("legacy", owner, "shared", "by name", {})).resolves.toMatchObject({
 			target: { sessionId: "holder" },
 		});
-		await received.promise;
-		await expect(mesh.send("holder", owner, "legacy", "by ID", {})).resolves.toMatchObject({
-			target: { sessionId: "legacy" },
+		const { from } = await received.promise;
+		expect(from).toMatchObject({ sessionId: "legacy", sessionName: "legacy" });
+		await expect(mesh.send("holder", owner, from.sessionName!, "reply", {})).resolves.toMatchObject({
+			target: { sessionId: "legacy", sessionName: "legacy" },
 		});
-		expect(routed[0]).toBe("holder");
+		expect(await replied.promise).toMatchObject({ message: "reply" });
+	});
+
+	it("still routes locally by the old name after a parked card refresh fails", async () => {
+		const mesh = createMesh("parked-card-write");
+		const owner = {};
+		const delivered = Promise.withResolvers<AgentMessageDelivery>();
+		const replied = Promise.withResolvers<AgentMessageDelivery>();
+		await mesh.register(session("sender", "held name"), owner, async (message) => replied.resolve(message));
+		await mesh.register(session("parked", "old name"), owner, async (message) => delivered.resolve(message));
+		vi.spyOn(CotalEndpoint.prototype, "setCardName").mockRejectedValueOnce(new Error("card write failed"));
+
+		await mesh.refreshParkedName("parked", owner, "held name");
+		expect(mesh.reason).toBe("card write failed");
+		await expect(mesh.send("sender", owner, "old name", "use last published name", {})).resolves.toMatchObject({
+			target: { sessionId: "parked" },
+		});
+		expect(await delivered.promise).toMatchObject({ message: "use last published name" });
+		await expect(mesh.send("parked", owner, "sender", "reply", {})).resolves.toMatchObject({
+			from: { sessionName: "old name" },
+		});
+		expect(await replied.promise).toMatchObject({ message: "reply" });
 	});
 
 	it("retries enrollment on the next send after the names-lease wait expires", async () => {
@@ -1951,21 +1973,26 @@ process.disconnect();`,
 		}
 	});
 
-	it("uses the directory name for a peer hosted by another daemon", async () => {
-		const local = createMesh("name-local");
-		const remote = createMesh("name-remote");
-		const owner = {};
-		const delivered = Promise.withResolvers<AgentMessageDelivery>();
-		await local.register(session("local"), owner, async (message) => delivered.resolve(message));
-		await remote.register(session("remote", "old remote name"), owner, async () => {});
-		const path = join(meshRoot, "directory", "remote.json");
-		writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), name: "published name" }));
-		await expect(local.send("local", owner, "published name", "to remote", {})).resolves.toMatchObject({
-			target: { sessionId: "remote", sessionName: "published name" },
-		});
-		await remote.send("remote", owner, "local", "from remote", {});
-		expect(await delivered.promise).toMatchObject({ from: { sessionId: "remote", sessionName: "published name" } });
-	});
+	it.each(["local", "remote"])(
+		"uses the directory name for a %s peer before the resident name changes",
+		async (location) => {
+			const local = createMesh("name-local");
+			const remote = location === "local" ? local : createMesh("name-remote");
+			const owner = {};
+			const delivered = Promise.withResolvers<AgentMessageDelivery>();
+			await local.register(session("local"), owner, async (message) => delivered.resolve(message));
+			await remote.register(session("remote", "old remote name"), owner, async () => {});
+			const path = join(meshRoot, "directory", "remote.json");
+			writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), name: "published name" }));
+			await expect(local.send("local", owner, "published name", "to remote", {})).resolves.toMatchObject({
+				target: { sessionId: "remote", sessionName: "published name" },
+			});
+			await remote.send("remote", owner, "local", "from remote", {});
+			expect(await delivered.promise).toMatchObject({
+				from: { sessionId: "remote", sessionName: "published name" },
+			});
+		},
+	);
 
 	it("rejects a transcript header without a newline in the first 64 KiB", () => {
 		const { path } = session("long-header");
@@ -2139,11 +2166,50 @@ export default function (pi) {
 		const mesh = createMesh("new-name-conflict");
 		const owner = {};
 		await mesh.register(session("holder", "shared"), owner, receiveNothing);
-		await mesh.register({ ...session("created", "Shared"), creating: true }, owner, receiveNothing);
-		expect(mesh.reason).toContain("session_name_in_use");
+		await expect(
+			mesh.register({ ...session("created", "Shared"), creating: true }, owner, receiveNothing),
+		).rejects.toMatchObject({
+			code: "session_name_in_use",
+		});
+		expect(existsSync(join(meshRoot, "directory", "created.json"))).toBe(false);
 		await expect(mesh.send("created", owner, "holder", "must not store", {})).rejects.toMatchObject({
 			code: "mesh_not_stored",
 		});
+	});
+
+	it.each([{}, { name: "Shared" }])("refuses a mesh-only import name conflict (%j)", async (override) => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		const model = await configureLocalModel();
+		const remote = createMesh("remote-import-holder");
+		await remote.register(session("holder", "shared"), {}, receiveNothing);
+		const imported = session("imported", "Shared");
+		expect(SessionManager.open(imported.path).getSessionName()).toBe("Shared");
+		const started = join(root, "started");
+		mkdirSync(join(root, "extensions"));
+		writeFileSync(
+			join(root, "extensions", "observe-start.js"),
+			`import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringify(started)}, "started"));`,
+		);
+		const heldPath = `${imported.path}.held-inputs.json`;
+		const held = JSON.stringify([
+			{ kind: "local", id: "held", input: { type: "user", text: "held prompt", behavior: "prompt" } },
+		]);
+		writeFileSync(heldPath, held, { mode: 0o600 });
+		await startSupervisorFixture();
+
+		await expect(
+			request({ type: "create", cwd: root, sessionPath: imported.path, ...override }),
+		).rejects.toMatchObject({
+			code: "session_name_in_use",
+		});
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		expect(existsSync(join(meshRoot, "directory", "imported.json"))).toBe(false);
+		expect(existsSync(started)).toBe(false);
+		expect(existsSync(join(meshRoot, "enrollments", "imported.json"))).toBe(false);
+		expect(readFileSync(heldPath, "utf8")).toBe(held);
+		expect(model.requests).toEqual([]);
 	});
 
 	it("restores a stopped root before admitting a broker message queued while it was down", async () => {

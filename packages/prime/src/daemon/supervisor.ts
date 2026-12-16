@@ -195,12 +195,16 @@ export async function supervise(
 	const clients = new Set<Socket>();
 	let stopping = false;
 	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
-	const summary = (r: Root) => ({
-		...r.descriptor,
-		state: r.closing ? "stopping" : r.opening ? "starting" : r.worker ? "running" : "stopped",
-		workerPid: r.worker?.child.pid,
-		error: r.lastError,
-	});
+	const summary = (r: Root) => {
+		const name = normalizeStoredSessionName(r.descriptor.name);
+		const conflict = name ? nameConflict(r, name)?.message : undefined;
+		return {
+			...r.descriptor,
+			state: r.closing ? "stopping" : r.opening ? "starting" : r.worker ? "running" : "stopped",
+			workerPid: r.worker?.child.pid,
+			error: [r.lastError, conflict].filter(Boolean).join("; ") || undefined,
+		};
+	};
 	function nameConflict(root: Root, name: string) {
 		const key = name.toLowerCase();
 		for (const existing of roots.values()) {
@@ -302,9 +306,10 @@ export async function supervise(
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
 				if (request.type === "session_name_at_open") {
 					const { name } = request;
-					const conflict = name ? nameConflict(root, name) : undefined;
-					if (conflict && mode === "import") throw conflict;
-					if (conflict) root.lastError = conflict.message;
+					if (mode === "import" && name) {
+						const conflict = nameConflict(root, name);
+						if (conflict) throw conflict;
+					}
 					if (root.descriptor.name !== name) {
 						root.descriptor.name = name;
 						persist();
@@ -396,7 +401,6 @@ export async function supervise(
 				});
 			},
 		);
-		root.lastError = undefined;
 		root.worker = worker;
 		root.opening = (async () => {
 			try {
@@ -413,6 +417,7 @@ export async function supervise(
 					OPEN_MS,
 					"Worker did not open",
 				)) as WorkerOpened;
+				root.lastError = undefined;
 				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
 			} catch (error) {

@@ -204,6 +204,7 @@ export class CotalMesh {
 
 	private async enroll(row: Resident): Promise<void> {
 		row.startup ??= this.start(row).catch((error: unknown) => {
+			if (row.session.creating && error instanceof DaemonError && error.code === "session_name_in_use") throw error;
 			const reason =
 				error instanceof SessionAlreadyActiveError &&
 				(error.sessionPath ===
@@ -325,8 +326,9 @@ export class CotalMesh {
 		const row = this.sessions.get(sessionId);
 		if (row?.owner !== owner) return;
 		try {
-			await this.rename(sessionId, owner, name);
 			await row.startup;
+			await row.endpoint?.setCardName(name ?? sessionId);
+			row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
 			if (row.endpoint && row.header && !row.abort.signal.aborted) {
 				await this.publishName(row, row.endpoint, row.header);
 				row.failure = undefined;
@@ -342,13 +344,6 @@ export class CotalMesh {
 		if (row?.owner !== owner) return;
 		row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
 		await row.endpoint?.setCardName(name ?? sessionId);
-	}
-
-	private peerName(entry: DirectoryEntry) {
-		const local = this.sessions.get(entry.sessionId);
-		return local && entry.homeSocket === this.socket
-			? (local.session.endpoint.sessionName ?? entry.sessionId)
-			: entry.name;
 	}
 
 	private peerInfo(entry: DirectoryEntry) {
@@ -447,7 +442,7 @@ export class CotalMesh {
 				if (exact) return [{ entry: exact, info: this.peerInfo(exact) }];
 				const key = selector.toLowerCase();
 				return rows.flatMap((entry) => {
-					if (entry.idOnly || this.peerName(entry).toLowerCase() !== key) return [];
+					if (entry.idOnly || entry.name.toLowerCase() !== key) return [];
 					try {
 						return [{ entry, info: this.peerInfo(entry) }];
 					} catch {
@@ -498,7 +493,7 @@ export class CotalMesh {
 				target: {
 					sessionId: recipient.sessionId,
 					activeSessionId: recipient.sessionId,
-					sessionName: this.peerName(recipient),
+					sessionName: recipient.idOnly ? recipient.sessionId : recipient.name,
 					runtimeKind: targetInfo.header.depth > 0 ? "subagent" : "top-level",
 				},
 				message,
@@ -577,7 +572,7 @@ export class CotalMesh {
 							: undefined;
 			const from: AgentSessionMessageEndpoint = {
 				sessionId: sender?.sessionId ?? message.from.id,
-				sessionName: sender ? this.peerName(sender) : message.from.name,
+				sessionName: sender ? (sender.idOnly ? sender.sessionId : sender.name) : message.from.name,
 				runtimeKind: source?.header.depth ? "subagent" : "top-level",
 			};
 			const stopped = new Promise<never>((_, reject) => {

@@ -145,6 +145,27 @@ export function readSessionHeader(file: string, sessionId?: string): HostedName 
 	return { sessionId: header.id, depth, parent };
 }
 
+/** Check current published name claims without changing the directory. */
+export function assertMeshNameAvailable(root: string, claimant: HostedName, name: string) {
+	for (const entry of name ? directoryEntries(root) : []) {
+		if (entry.sessionId === claimant.sessionId || entry.idOnly || entry.name.toLowerCase() !== name.toLowerCase())
+			continue;
+		let holder: HostedName;
+		try {
+			const record = readEnrollment(root, entry.sessionId);
+			if (!record || !existsSync(record.sessionFile)) continue;
+			holder = readSessionHeader(record.sessionFile, entry.sessionId);
+		} catch {
+			holder = { sessionId: entry.sessionId, depth: 0 };
+		}
+		if (holder.depth === 0 || claimant.depth === 0 || holder.parent === claimant.parent)
+			throw new DaemonError(
+				"session_name_in_use",
+				`Session name ${JSON.stringify(name)} is already used by ${holder.sessionId}`,
+			);
+	}
+}
+
 /** Serialize checking and publishing a name across daemons, including hosted storage writes. */
 export function withMeshName<T>(
 	root: string,
@@ -156,23 +177,7 @@ export function withMeshName<T>(
 	mkSecretDir(root);
 	const lock = acquire(join(root, "names"));
 	try {
-		for (const entry of name ? directoryEntries(root) : []) {
-			if (entry.sessionId === claimant.sessionId || entry.idOnly || entry.name.toLowerCase() !== name.toLowerCase())
-				continue;
-			let holder: HostedName;
-			try {
-				const record = readEnrollment(root, entry.sessionId);
-				if (!record || !existsSync(record.sessionFile)) continue;
-				holder = readSessionHeader(record.sessionFile, entry.sessionId);
-			} catch {
-				holder = { sessionId: entry.sessionId, depth: 0 };
-			}
-			if (holder.depth === 0 || claimant.depth === 0 || holder.parent === claimant.parent)
-				throw new DaemonError(
-					"session_name_in_use",
-					`Session name ${JSON.stringify(name)} is already used by ${holder.sessionId}`,
-				);
-		}
+		assertMeshNameAvailable(root, claimant, name);
 		const result = write();
 		const ownPath = directoryPath(root, claimant.sessionId);
 		const existing = json(ownPath);

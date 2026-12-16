@@ -1,4 +1,5 @@
-- Fixed daemon Cotal messages to use current session names without scanning transcripts.
+- Fixed daemon Cotal messages to resolve names without scanning transcripts and label ID-only senders by session ID.
 - Fixed daemon session listing to use the stored name when a root reopens and to list children through symlinks without cycling or listing a child tree twice.
-- Changed daemon root reopens to report duplicate stored names in `daemon list` without blocking restart, recovery, or wake. Creating or importing a root still refuses a conflicting name, and an explicit import `--name` is saved to the transcript.
+- Changed `daemon list` to show current root name conflicts without blocking restart, recovery, or wake. Creating or importing a root refuses names already held in the daemon roster or published in the Cotal directory, and an explicit import `--name` is saved to the transcript.
+- Fixed local Cotal delivery by the last published name when a parked session card update fails.
 - Changed the privacy documentation to describe daemon proxy behavior and Cotal enrollment connections and records.

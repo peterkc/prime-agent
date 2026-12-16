@@ -14,7 +14,7 @@ import {
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
-import { withMeshName } from "./cotal-names.ts";
+import { assertMeshNameAvailable, readSessionHeader, withMeshName } from "./cotal-names.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease, waitForSessionLease } from "./lease.ts";
@@ -249,8 +249,12 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			}
 		}
 		const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
-		if (mode !== "create")
-			await syncRootName?.((mode === "import" ? descriptor.name : undefined) ?? sessionManager.getSessionName());
+		if (mode !== "create") {
+			const name = (mode === "import" ? descriptor.name : undefined) ?? sessionManager.getSessionName();
+			await syncRootName?.(name);
+			if (mode === "import" && names && name)
+				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), name);
+		}
 		const { settingsManager, resourceLoader } = resources ?? (await loadWorkerResources(cwd, agentDir, handlers));
 		if (mode !== "create") {
 			const context = sessionManager.buildSessionContext();
@@ -409,7 +413,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		if (mesh) {
 			meshSessionId = session.sessionId;
 			await mesh.register(
-				{ endpoint: current().endpoint, path: lease.sessionPath, creating: mode === "create" },
+				{ endpoint: current().endpoint, path: lease.sessionPath, creating: mode !== "reopen" },
 				current,
 				meshReady.promise,
 			);
