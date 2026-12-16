@@ -1,0 +1,1 @@
+- Documented daemon messaging, scheduled checks, and Radius privacy defaults, and extended the Linux privacy capture to cover daemon sessions.
