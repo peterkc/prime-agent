@@ -283,6 +283,7 @@ export async function supervise(
 			await closing;
 			return open(root, mode, recovering);
 		}
+		let renamed = false;
 		const worker = new RootWorker(
 			launch(),
 			() => {
@@ -300,22 +301,26 @@ export async function supervise(
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
 				if (request.type === "session_name_at_open") {
-					if (mode === "import" && request.name) reserveName(root, request.name);
+					if (!request.name || (mode === "import" && root.descriptor.name)) return;
+					const previous = root.descriptor.name;
+					reserveName(root, request.name);
+					if (previous !== request.name) persist();
+					if (root.wakeMeshId) await mesh?.refreshParkedName(root.wakeMeshId, root, request.name);
 					return;
 				}
 				if (request.type === "session_renamed") {
 					const { endpoint } = request;
-					mesh?.rename(
-						endpoint.sessionId,
-						endpoint.sessionId === root.wakeMeshId ? root : worker,
-						endpoint.sessionName,
-					);
-					if (!root.opening && endpoint.activeSessionId === root.descriptor.activeSessionId) {
+					if (endpoint.activeSessionId === root.descriptor.activeSessionId) {
+						renamed = true;
 						root.endpoint = endpoint;
 						root.descriptor.name = endpoint.sessionName;
 						persist();
 					}
-					return;
+					return mesh?.rename(
+						endpoint.sessionId,
+						endpoint.sessionId === root.wakeMeshId ? root : worker,
+						endpoint.sessionName,
+					);
 				}
 				if (request.type === "mesh_close")
 					return request.sessionId === root.wakeMeshId
@@ -397,7 +402,7 @@ export async function supervise(
 						type: "open",
 						descriptor: root.descriptor,
 						create: mode === "create",
-						reserveStoredName: mode === "import" ? true : undefined,
+						transcriptOpen: mode === "create" ? undefined : mode,
 						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
@@ -406,7 +411,7 @@ export async function supervise(
 					OPEN_MS,
 					"Worker did not open",
 				)) as WorkerOpened;
-				root.endpoint = result?.endpoint;
+				if (!renamed) root.endpoint = result?.endpoint;
 				root.lastError = undefined;
 				return worker;
 			} catch (error) {
@@ -435,10 +440,21 @@ export async function supervise(
 		});
 		return root.closing;
 	}
+	function visitSessionPath(path: string, visited: Set<string>): string | undefined {
+		try {
+			const canonical = canonicalSessionPath(path);
+			if (visited.has(canonical)) return;
+			visited.add(canonical);
+			return canonical;
+		} catch (error) {
+			console.error(`Cannot list children of ${path}: ${String(error)}`);
+		}
+	}
 	function* childRows(
-		path: string,
+		parent: string,
 		cwd: string,
 		workerPid: number | undefined,
+		visited: Set<string>,
 	): Generator<{
 		runtimeKind: "subagent";
 		rlmChildId: string;
@@ -451,19 +467,19 @@ export async function supervise(
 		workerPid: number | undefined;
 		state: "running" | "stopped";
 	}> {
-		let parent: string;
 		let records: ReturnType<typeof readChildLedger>;
 		try {
-			parent = canonicalSessionPath(path);
 			records = readChildLedger(parent);
 		} catch (error) {
-			console.error(`Cannot list children of ${path}: ${String(error)}`);
+			console.error(`Cannot list children of ${parent}: ${String(error)}`);
 			return;
 		}
 		for (const record of records) {
 			if (record.status === "cancelled") continue;
 			const sessionPath = childSessionPath(parent, record.id);
 			if (!existsSync(sessionPath)) continue;
+			const child = visitSessionPath(sessionPath, visited);
+			if (!child) continue;
 			yield {
 				runtimeKind: "subagent",
 				rlmChildId: record.id,
@@ -476,12 +492,17 @@ export async function supervise(
 				workerPid,
 				state: workerPid ? "running" : "stopped",
 			};
-			yield* childRows(sessionPath, cwd, workerPid);
+			yield* childRows(child, cwd, workerPid, visited);
 		}
 	}
 	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
 		if (command.type === "list") {
 			const roster = Array.from(roots.values(), summary);
+			const visited = new Set<string>();
+			const children = roster.flatMap((row) => {
+				const parent = visitSessionPath(row.sessionPath, visited);
+				return parent ? [...childRows(parent, row.cwd, row.workerPid, visited)] : [];
+			});
 			return {
 				pid: process.pid,
 				...(command.status
@@ -492,7 +513,7 @@ export async function supervise(
 								meshError: transport.kind === "refused" ? transport.reason : mesh?.reason,
 							}
 					: {}),
-				sessions: [...roster, ...roster.flatMap((row) => [...childRows(row.sessionPath, row.cwd, row.workerPid)])],
+				sessions: [...roster, ...children],
 			};
 		}
 		if (command.type === "create") {

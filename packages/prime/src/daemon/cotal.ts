@@ -284,29 +284,7 @@ export class CotalMesh {
 			});
 			await endpoint.start();
 			row.abort.signal.throwIfAborted();
-			mkSecretDir(join(meshRoot, "directory"));
-			await waitForNameLease(meshRoot, row.abort.signal, () => {
-				const name = row.session.endpoint.sessionName ?? id;
-				const publish = (idOnly: boolean) =>
-					writeAtomic(
-						directoryPath(meshRoot, id),
-						JSON.stringify({
-							sessionId: id,
-							name,
-							principal: endpoint.card.id,
-							homeSocket: this.socket,
-							idOnly,
-						}),
-					);
-				try {
-					withMeshName(meshRoot, header, name, () => publish(false), acquireSessionLease);
-				} catch (error) {
-					if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
-						throw error;
-					console.warn(`Mesh session ${id} is reachable only by ID: ${meshError(error)}`);
-					publish(true);
-				}
-			});
+			await this.publishName(row, endpoint, header);
 			row.connected = true;
 			row.failure = undefined;
 		} catch (error) {
@@ -315,10 +293,48 @@ export class CotalMesh {
 		}
 	}
 
-	rename(sessionId: string, owner: object, name: string | undefined) {
+	private publishName(row: Resident, endpoint: CotalEndpoint, header: ReturnType<typeof readSessionHeader>) {
+		const { meshRoot } = this.chosen;
+		const id = row.session.endpoint.sessionId;
+		mkSecretDir(join(meshRoot, "directory"));
+		return waitForNameLease(meshRoot, row.abort.signal, () => {
+			const name = row.session.endpoint.sessionName ?? id;
+			const publish = (idOnly: boolean) =>
+				writeAtomic(
+					directoryPath(meshRoot, id),
+					JSON.stringify({
+						sessionId: id,
+						name,
+						principal: endpoint.card.id,
+						homeSocket: this.socket,
+						idOnly,
+					}),
+				);
+			try {
+				withMeshName(meshRoot, header, name, () => publish(false), acquireSessionLease);
+			} catch (error) {
+				if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
+					throw error;
+				console.warn(`Mesh session ${id} is reachable only by ID: ${meshError(error)}`);
+				publish(true);
+			}
+		});
+	}
+
+	async refreshParkedName(sessionId: string, owner: object, name: string) {
 		const row = this.sessions.get(sessionId);
-		if (row?.owner === owner)
-			row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
+		if (row?.owner !== owner || row.session.endpoint.sessionName === name) return;
+		await this.rename(sessionId, owner, name);
+		await row.startup;
+		if (row.endpoint && row.header && !row.abort.signal.aborted)
+			await this.publishName(row, row.endpoint, row.header);
+	}
+
+	async rename(sessionId: string, owner: object, name: string | undefined) {
+		const row = this.sessions.get(sessionId);
+		if (row?.owner !== owner) return;
+		row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
+		await row.endpoint?.setCardName(name ?? sessionId);
 	}
 
 	private peerName(entry: DirectoryEntry) {

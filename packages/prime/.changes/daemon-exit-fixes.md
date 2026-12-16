@@ -1,3 +1,4 @@
 - Fixed daemon Cotal messages to use current session names without scanning transcripts.
-- Fixed daemon session listing to preserve reopened root names and include children of roots opened through symlinks.
+- Fixed daemon session listing to use the stored name when a root reopens and to list children through symlinks without cycling or listing a child tree twice.
+- Changed daemon root reopens to refuse a stored name already held by another top-level session. On `create --session`, an explicit `--name` wins and is saved to the transcript.
 - Changed the privacy documentation to describe daemon proxy behavior and Cotal enrollment connections and records.

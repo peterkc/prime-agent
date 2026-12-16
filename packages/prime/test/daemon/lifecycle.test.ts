@@ -228,6 +228,20 @@ describe("hosted roots", () => {
 		await expect(f.create({ name: "ALPHA" })).rejects.toMatchObject({ code: "session_name_in_use" });
 	});
 
+	it.each(["alpha", undefined])("uses explicit --name on a transcript stored as %s", async (stored) => {
+		const original = await f.create({ name: stored });
+		await f.cli("kill", original.activeSessionId);
+		const holder = await f.create({ name: "alpha" });
+		const imported: Root = await f.cli("create", "--session", original.sessionPath, "--name", "beta");
+		const names = [
+			{ activeSessionId: holder.activeSessionId, name: "alpha" },
+			{ activeSessionId: imported.activeSessionId, name: "beta" },
+		];
+		expect(await f.cli("list")).toMatchObject({ sessions: names });
+		expect(JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"))).toMatchObject(names);
+		expect(SessionManager.open(original.sessionPath).getSessionName()).toBe("beta");
+	});
+
 	it("rejects an unknown create model without a transcript", async () => {
 		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
 			code: "unknown_model",
@@ -340,7 +354,7 @@ describe("hosted roots", () => {
 		beforeEach(async () => {
 			root = await f.create({ model: "local/echo", name: "original", message: "one" });
 		});
-		it("preserves a changed model and name on reopen without adding model entries", async () => {
+		it("restores the offline transcript name and model on reopen without adding model entries", async () => {
 			await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
 			await request({ type: "kill", activeSessionId: root.activeSessionId });
 			const manager = SessionManager.open(root.sessionPath);
@@ -356,6 +370,31 @@ describe("hosted roots", () => {
 			expect(restored.buildSessionContext().model).toEqual({ provider: "local", modelId: "other" });
 			expect(restored.getSessionName()).toBe("changed");
 			expect(restored.getEntries().filter((e) => e.type === "model_change")).toHaveLength(count);
+			const renamed = { activeSessionId: root.activeSessionId, name: "changed" };
+			expect(await f.cli("list")).toMatchObject({ sessions: [renamed] });
+			expect(JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
+		});
+
+		it("refuses to reopen an offline transcript renamed to another root's name", async () => {
+			await wait(root.activeSessionId);
+			await f.cli("kill", root.activeSessionId);
+			const holder = await f.create({ name: "changed" });
+			await request({ type: "shutdown" });
+			SessionManager.open(root.sessionPath).appendSessionInfo("CHANGED");
+			const roster = join(f.agent, "daemon", "roster.json");
+			writeFileSync(roster, JSON.stringify([holder, root]));
+			await f.start();
+			await wait(holder.activeSessionId);
+			await expect(request({ type: "restart", activeSessionId: root.activeSessionId })).rejects.toMatchObject({
+				code: "session_name_in_use",
+			});
+			expect(await f.cli("list")).toMatchObject({
+				sessions: [
+					{ activeSessionId: holder.activeSessionId, name: "changed", state: "running" },
+					{ activeSessionId: root.activeSessionId, name: "original", state: "stopped" },
+				],
+			});
+			expect(readFileSync(roster, "utf8")).toBe(JSON.stringify([holder, root]));
 		});
 	});
 
@@ -501,6 +540,7 @@ await supervise(() => {
       leaseContended = true;
       return;
     }
+    if (reply.type !== undefined) return;
     process.send({ openReply: reply, leaseContended });
     worker.off("message", onMessage);
   }

@@ -845,6 +845,7 @@ process.disconnect();`,
 		let registered: ReturnType<typeof Promise.withResolvers<void>>;
 		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let senderEndpoint: CotalEndpoint | undefined;
 		let enrollment: string;
 		let removed: ReturnType<typeof Promise.withResolvers<void>>;
 		let workerClosed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -891,7 +892,16 @@ process.disconnect();`,
 			signal.throwIfAborted();
 			mesh = createMesh("waiting-sender");
 			owner = {};
-			await mesh.register(session("sender"), owner, async () => {});
+			const startEndpoint = vi.spyOn(CotalEndpoint.prototype, "start");
+			try {
+				await mesh.register(session("sender"), owner, async () => {});
+				senderEndpoint = startEndpoint.mock.contexts.find(
+					(endpoint): endpoint is CotalEndpoint =>
+						endpoint instanceof CotalEndpoint && endpoint.card.name === "sender",
+				);
+			} finally {
+				startEndpoint.mockRestore();
+			}
 			signal.throwIfAborted();
 			received = Promise.withResolvers<string>();
 			failedRecover = Promise.withResolvers<Reply>();
@@ -1141,6 +1151,23 @@ process.disconnect();`,
 			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
 			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
+		});
+
+		it("refreshes the directory and roster when a parked root wakes with an offline name", async () => {
+			const { activeSessionId, sessionPath } = target;
+			const directory = join(meshRoot, "directory", `${activeSessionId}.json`);
+			const { principal } = JSON.parse(readFileSync(directory, "utf8"));
+			SessionManager.open(sessionPath).appendSessionInfo("changed");
+			const receipt = await mesh.send("sender", owner, activeSessionId, "wake the renamed root", {});
+			expect(await received.promise).toBe(receipt.cotalId);
+			const renamed = { activeSessionId, name: "changed" };
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ ...renamed, state: "running" }] });
+			expect(JSON.parse(readFileSync(join(root, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
+			expect(JSON.parse(readFileSync(directory, "utf8"))).toMatchObject({ principal, name: "changed" });
+			expect(senderEndpoint).toBeDefined();
+			expect((await senderEndpoint!.readPresence()).find(({ card }) => card.id === principal)).toMatchObject({
+				card: { name: "changed" },
+			});
 		});
 
 		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
@@ -1902,6 +1929,36 @@ export default function (pi) {
 		});
 		expect(JSON.parse(readFileSync(join(meshRoot, "directory", `${activeSessionId}.json`), "utf8"))).toMatchObject({
 			name: "updated source",
+		});
+		const renamed = { activeSessionId, name: "updated source" };
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ name: "target" }, renamed] });
+		expect(JSON.parse(readFileSync(join(root, "daemon", "roster.json"), "utf8"))).toMatchObject([
+			{ name: "target" },
+			renamed,
+		]);
+		await expect(request({ type: "create", cwd: root, name: "updated source" })).rejects.toMatchObject({
+			code: "session_name_in_use",
+		});
+	});
+
+	it("keeps a root rename reported while the worker is opening", async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		await configureLocalModel();
+		mkdirSync(join(root, "extensions"));
+		writeFileSync(
+			join(root, "extensions", "rename-on-open.js"),
+			`export default (pi) => pi.on("session_start", () => { pi.setSessionName("opened name"); });`,
+		);
+		await startSupervisorFixture();
+		const { activeSessionId } = (await request({ type: "create", cwd: root, name: "requested" })) as {
+			activeSessionId: string;
+		};
+		const renamed = { activeSessionId, name: "opened name" };
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [renamed] });
+		expect(JSON.parse(readFileSync(join(root, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
+		expect(JSON.parse(readFileSync(join(meshRoot, "directory", `${activeSessionId}.json`), "utf8"))).toMatchObject({
+			name: "opened name",
 		});
 	});
 

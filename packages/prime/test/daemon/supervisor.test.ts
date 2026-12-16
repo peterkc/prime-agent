@@ -191,6 +191,43 @@ it("lists a root's child beside the canonical transcript, including through a sy
 	}
 });
 
+it("lists a canonical child tree once and skips a child symlink to an ancestor", async () => {
+	const path = join(dir, "root.jsonl");
+	const alias = join(dir, "alias.jsonl");
+	writeFileSync(path, "");
+	symlinkSync(path, alias);
+	const children = ["11111111", "22222222"].map((prefix, index) => ({
+		id: `sub-${prefix}-1111-1111-1111-111111111111`,
+		sessionId: `${prefix}-2222-2222-2222-222222222222`,
+		name: index === 0 ? "child" : "cycle",
+		label: "child",
+		depth: 1,
+		maxDepth: 1,
+		startedAt: 0,
+		status: "done" as const,
+	}));
+	const lease = acquireSessionLease(path);
+	try {
+		writeChildLedger(lease, children);
+		for (const [index, child] of children.entries()) {
+			const file = childSessionPath(path, child.id);
+			mkdirSync(join(file, ".."), { recursive: true });
+			if (index === 0) writeFileSync(file, "");
+			else symlinkSync(path, file);
+		}
+	} finally {
+		lease.release();
+	}
+	await start();
+	await request({ type: "create", cwd: dir, sessionPath: alias });
+	await request({ type: "create", cwd: dir, sessionPath: path });
+	for (const status of [false, true]) {
+		expect(await request({ type: "list", status })).toMatchObject({
+			sessions: [{ sessionPath: alias }, { sessionPath: path }, { sessionId: children[0].sessionId, name: "child" }],
+		});
+	}
+});
+
 it("returns the created id alongside a rejected initial prompt", async () => {
 	await start(() =>
 		childFor((child, r) => {

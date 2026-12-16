@@ -102,7 +102,7 @@ export type WorkerCommand =
 			type: "open";
 			descriptor: Descriptor;
 			create: boolean;
-			reserveStoredName?: true;
+			transcriptOpen?: "import" | "reopen";
 			recovering?: true;
 			mesh?: { root?: string };
 	  }
