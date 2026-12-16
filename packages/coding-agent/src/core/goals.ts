@@ -375,7 +375,7 @@ export function debitGoalTurn(goal: GoalState, turnId: string): GoalState {
 		turnsUsed,
 		active: !limit,
 		status: limit ? "limit_reached" : "active",
-		lastReason: limit ? "Turn cap reached. Not verified. Use /goal extend <turns>." : undefined,
+		lastReason: limit ? "Turn cap reached. Not verified. Use /goal extend <turns>, then /goal resume." : undefined,
 	};
 }
 
@@ -441,7 +441,13 @@ export function extendGoal(goal: GoalState, turns: number): GoalState {
 	) {
 		throw new Error("Only a goal held at its turn limit can add a positive whole number of turns.");
 	}
-	return { ...goal, active: true, status: "active", maxTurns: goal.maxTurns + turns, lastReason: undefined };
+	return {
+		...goal,
+		active: false,
+		status: "paused",
+		maxTurns: goal.maxTurns + turns,
+		lastReason: "Turn cap extended. Use /goal resume.",
+	};
 }
 
 export function goalReportMessage(goal: GoalState): CustomMessage {
@@ -609,7 +615,7 @@ export function createGoalContextMessage(
 	};
 }
 
-/** Keep sent reminders stable and update only a newly delivered reminder. */
+/** Keep the provider's history stable and project only an unseen, owned reminder. */
 export function projectGoalContext(
 	messages: AgentMessage[],
 	goal: GoalState,
@@ -620,62 +626,64 @@ export function projectGoalContext(
 ): AgentMessage[] {
 	const owned =
 		owner && ownsGoal(goal, owner, branch) && (goal.status === "active" || goal.status === "limit_reached");
-	const matches = (message: AgentMessage): message is CustomMessage<GoalContextDetails> => {
-		if (!owned || message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) return false;
-		const details = message.details as GoalContextDetails | undefined;
-		return details?.goalId === owner.id && details.revision === owner.revision;
-	};
-	let newest: AgentMessage | undefined;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (matches(messages[i])) {
-			newest = messages[i];
-			break;
+	let newest = -1;
+	if (owned) {
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
+			const details = message.details as GoalContextDetails | undefined;
+			if (details?.goalId === owner.id && details.revision === owner.revision) {
+				newest = index;
+				break;
+			}
 		}
 	}
 	let projected: AgentMessage[] | undefined;
+	let summary = -1;
 	for (const [index, message] of messages.entries()) {
+		if (summary === -1 && message.role === "compactionSummary") summary = index;
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
-		const images = Array.isArray(message.content)
-			? message.content.filter((part): part is ImageContent => part.type === "image")
-			: [];
-		let replacement: AgentMessage;
-		if (matches(message)) {
-			const id = message.details?.reminderId;
+		const details = message.details as GoalContextDetails | undefined;
+		const id =
+			details?.goalId === goal.goalId && details?.revision === goal.contract?.revision
+				? details?.reminderId
+				: undefined;
+		let replacement = id ? sent.get(id) : undefined;
+		if (!replacement) {
+			const images = Array.isArray(message.content)
+				? message.content.filter((part): part is ImageContent => part.type === "image")
+				: [];
 			replacement =
-				(id ? sent.get(id) : undefined) ??
-				(message === newest ? createGoalContextMessage(goal, "continuation", images) : message);
+				index === newest
+					? createGoalContextMessage(goal, "continuation", images)
+					: {
+							role: "custom",
+							customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
+							content: images.length
+								? [{ type: "text", text: GOAL_HISTORY_PLACEHOLDER }, ...images]
+								: GOAL_HISTORY_PLACEHOLDER,
+							display: false,
+							timestamp: message.timestamp,
+						};
 			if (id) sent.set(id, replacement);
-		} else {
-			const text = GOAL_HISTORY_PLACEHOLDER;
-			replacement = {
-				role: "custom",
-				customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
-				content: images.length ? [{ type: "text", text }, ...images] : text,
-				display: false,
-				timestamp: message.timestamp,
-			};
 		}
-		if (replacement !== message) {
-			projected ??= messages.slice();
-			projected[index] = replacement;
-		}
+		projected ??= messages.slice();
+		projected[index] = replacement;
 	}
-	if (owned) {
-		const summary = messages.findIndex((message) => message.role === "compactionSummary");
-		const reminder =
-			summary === -1
-				? newest
-					? undefined
-					: createGoalContextMessage(goal, "continuation")
-				: compactionReminder(!newest);
-		if (reminder) {
-			projected ??= messages.slice();
-			projected.splice(summary === -1 ? messages.length : summary + 1, 0, reminder);
-		}
-		if (goal.status === "limit_reached") {
-			projected ??= messages.slice();
-			projected.push(goalReportMessage(goal));
-		}
+	const needsReminder = !!owned && newest === -1;
+	const reminder =
+		summary !== -1
+			? compactionReminder(needsReminder)
+			: needsReminder
+				? createGoalContextMessage(goal, "continuation")
+				: undefined;
+	if (reminder) {
+		projected ??= messages.slice();
+		projected.splice(summary === -1 ? messages.length : summary + 1, 0, reminder);
+	}
+	if (owned && goal.status === "limit_reached") {
+		projected ??= messages.slice();
+		projected.push(goalReportMessage(goal));
 	}
 	return projected ?? messages;
 }

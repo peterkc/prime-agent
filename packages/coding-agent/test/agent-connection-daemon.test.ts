@@ -946,9 +946,11 @@ describe("DaemonAgentConnection", () => {
 			);
 			await connection.promptFromEditor("/goal status");
 			await connection.promptFromEditor("ordinary editor input");
+			await connection.promptFromEditor("/goal notes\nTreat the rest as ordinary input.");
 			expect(direct.requests.filter(({ type }) => type === "prompt")).toMatchObject([
 				{ message: "/goal status" },
 				{ message: "ordinary editor input" },
+				{ message: "/goal notes\nTreat the rest as ordinary input." },
 			]);
 			expect([...supervisor.requests, ...direct.requests].some(({ type }) => type === "goal_dialog")).toBe(false);
 		} finally {

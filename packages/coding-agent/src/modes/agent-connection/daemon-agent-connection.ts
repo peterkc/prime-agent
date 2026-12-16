@@ -25,6 +25,7 @@ import type { RefinementResult } from "../../core/refinement/index.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { SessionAlreadyActiveError } from "../../core/session-lease.js";
 import type { SessionStats } from "../../core/session-stats.js";
+import { parseSessionSlashCommand } from "../../core/slash-commands.js";
 import type {
 	DeferredQuestionnaires,
 	ResolveDeferredQuestionnaire,
@@ -1309,7 +1310,9 @@ export class DaemonAgentConnection implements AgentConnection {
 
 	async promptFromEditor(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
 		const text = message.trim();
-		if (!/^\/goal(?:\s|$)/.test(text) || isGoalStatusCommand(text)) return this.prompt(message, options);
+		if (parseSessionSlashCommand(text)?.name !== "goal" || isGoalStatusCommand(text)) {
+			return this.prompt(message, options);
+		}
 		if (this.options.supportsExtensionUi === false || !this.client.supportsServerCapability("goal_ui")) {
 			throw new Error("This daemon cannot open goal forms. Use an in-process interactive editor.");
 		}

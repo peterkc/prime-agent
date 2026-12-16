@@ -2148,13 +2148,7 @@ describe("AgentSession compaction", () => {
 			expect(restored.session.goalState).toMatchObject({ status: "paused", turnsUsed: 1 });
 			await restored.session.promptFromGoalEditor("/goal resume");
 			await restored.session.waitForHeadlessIdle();
-			expect(reminders).toEqual([
-				[],
-				[
-					...(mode === "uncompacted" ? [expect.stringContaining("turns used: 0 / 2")] : []),
-					expect.stringContaining("<objective>\nship the artifact\n</objective>"),
-				],
-			]);
+			expect(reminders).toEqual([[], [expect.stringContaining("<objective>\nship the artifact\n</objective>")]]);
 			expect(reminders[1].at(-1)).toContain("turns used: 2 / 2");
 			expect(restored.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 			if (mode === "compacted") expect(visibleGoalReminder).toBeUndefined();

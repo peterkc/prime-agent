@@ -186,13 +186,19 @@ Enter the objective, done condition, and turn cap. Review the proposed checks, e
 
 ```text
 /goal status
+/goal cancel
 /goal pause
 /goal resume
 /goal extend 3
+/goal resume
 /goal clear
 ```
 
-A user stop pauses goal work. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session. The TUI tray, ACP status, and daemon CLI show the goal state and turn counts. A regular prompt does not resume a paused goal; use `/goal resume` in the interactive editor. At the turn limit, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same confirmed goal. This release does not verify or mark a goal complete. The agent may inspect the goal with `await goal.get()`.
+Esc, `/goal pause`, and update-restart preparation pause goal turns. Workers already started by the goal can finish while it is paused. Their reports wait for the next counted goal turn; `/goal clear` or `/goal stop` keeps waiting reports visible without sending them to the model. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session.
+
+At the turn cap, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same goal but does not restart it. Only `/goal resume` in the interactive editor restarts a held goal with budget available. Cancelling a restart does not resume the goal. After a committed restart, captured reports return as ordinary input while the goal stays paused.
+
+The TUI tray, ACP status, and daemon CLI show the goal state and turn counts. This release does not verify or mark a goal complete. The agent may inspect the goal with `await goal.get()`.
 
 Goal-owned work cannot create an RLM heartbeat. Ordinary RLM tasks and the user’s `/heartbeat` command still work.
 

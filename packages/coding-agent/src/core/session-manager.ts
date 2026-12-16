@@ -91,6 +91,7 @@ export type { SessionArchiveRef, SessionRotation } from "./session-rotation-stat
 export { rotationUsageEntries, SESSION_ROTATION_THRESHOLD_BYTES } from "./session-rotation-state.js";
 
 export const CURRENT_SESSION_VERSION = 3;
+export const RECOVERED_GOAL_CHILD_NOTICE = "recovered_goal_child_notice";
 const SESSION_LIST_SEARCH_TEXT_MAX_CHARS = 64 * 1024;
 const ROTATION_PREVIEW_MAX_BYTES = 64 * 1024;
 
@@ -753,8 +754,15 @@ export function buildSessionContext(
 		const retainedMessages: AgentMessage[] = [];
 		const firstKept = path.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
 		const seen = new Set<string>();
-		for (let i = compactionIdx - 1; firstKept >= 0 && i >= firstKept; i--) {
+		for (let i = compactionIdx - 1; i >= 0; i--) {
 			const entry = path[i];
+			if (firstKept < 0 || i < firstKept) {
+				// Display-only goal evidence stays on its branch even before the compaction cut.
+				if (entry.type === "custom_message" && entry.customType === RECOVERED_GOAL_CHILD_NOTICE) {
+					appendMessage(entry, retainedMessages);
+				}
+				continue;
+			}
 			if (entry.type === "custom_message") {
 				const type = entry.customType;
 				if (type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;

@@ -57,6 +57,7 @@ export function startSideQuestion(
 	onEvent: (event: SideQuestionEvent) => void | Promise<void>,
 	previousTurns: SideQuestionTurn[] = [],
 	retry: ProviderRetryPolicy = DEFAULT_PROVIDER_RETRY_POLICY,
+	context?: Pick<Agent, "transformContext">,
 ): SideQuestionRun {
 	const model = parent.state.model;
 	if (!model) {
@@ -105,7 +106,7 @@ export function startSideQuestion(
 			tools: parent.state.tools,
 		},
 		convertToLlm: parent.convertToLlm,
-		transformContext: parent.transformContext,
+		transformContext: context ? context.transformContext : parent.transformContext,
 		// Side questions are excluded from session history; their calls carry no provenance.
 		streamFn: unwrapSemanticEdgeStreamFn(parent.streamFn),
 		getApiKey: parent.getApiKey,

@@ -21,14 +21,7 @@ import { basename, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
-import {
-	type Api,
-	type AssistantMessage,
-	type Context,
-	fauxAssistantMessage,
-	fauxToolCall,
-	type Model,
-} from "@earendil-works/pi-ai";
+import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses.js";
@@ -3774,6 +3767,7 @@ describe("pi-hpdal worker restart readiness", () => {
 					},
 					getSessionActionRecoverySnapshot: () => ({ actions: [] }),
 					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
+					getGoalResultRestartSnapshot: () => [],
 				});
 				await worker.handleWorkerCommand(client, {
 					type: "worker_prepare_update",
@@ -5165,9 +5159,9 @@ describe("mesh worker persistence", () => {
 			});
 			await (
 				source.live.session as unknown as {
-					_deferRlmTerminalNotice(message: typeof notice): Promise<void>;
+					_deferRlmTerminalNotice(message: typeof notice, ordinaryRun: { id: string }): Promise<void>;
 				}
-			)._deferRlmTerminalNotice(notice);
+			)._deferRlmTerminalNotice(notice, { id: "child" });
 			expect(source.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 			const internals = source.h.internals as unknown as {
 				createUpdateRestartSession(state: ActiveSessionState): {
@@ -6828,7 +6822,7 @@ describe("mesh worker persistence", () => {
 	async function startDaemonFixtureGoal(
 		live: Harness,
 		objective: string,
-		responses: AssistantMessage[],
+		responses: Parameters<Harness["setResponses"]>[0],
 	): Promise<void> {
 		const settled = createDeferred();
 		let failure: string | undefined;
@@ -6853,6 +6847,154 @@ describe("mesh worker persistence", () => {
 		await settled.promise;
 		if (failure) throw new Error(failure);
 	}
+
+	it("#268 D29: attributes native worker messages without giving worker turns goal authority", async () => {
+		let parent: ActiveSessionState;
+		let child: AgentSession | undefined;
+		let laterReplyId: string | undefined;
+		const lead = await createHarness({
+			persistSession: true,
+			agentMessageController: daemonMessageController(),
+			tools: [
+				{
+					name: "ipython",
+					label: "Spawn",
+					description: "Run a native RLM child",
+					parameters: Type.Object({}),
+					execute: async () => {
+						await expect(heartbeat(lead.session)).rejects.toThrow("Goal work cannot create an RLM heartbeat");
+						const handle = await lead.session.runRlmChild("original worker task", { name: "fixture-worker" });
+						// Wait for native terminal publication before the next lead request.
+						const session = lead.session as unknown as {
+							_activeRlmChildRuns: Map<string, { settlement: { promise: Promise<void> } }>;
+						};
+						await session._activeRlmChildRuns.get(handle.rlm_child_id)!.settlement.promise;
+						return { content: [], details: {} };
+					},
+				},
+			],
+		});
+		function daemonMessageController(): AgentSessionMessageController {
+			return {
+				listAgents: () => daemon.createAgentMessageController(() => parent).listAgents(),
+				sendAgentMessage: (input) => daemon.createAgentMessageController(() => parent).sendAgentMessage(input),
+			};
+		}
+		const heartbeat = (session: AgentSession) =>
+			session.handleRlmHeartbeatHostRequest("rlm_heartbeat.create", {
+				instruction: "check ordinary worker",
+				interval: "1h",
+			});
+		const send = (message: string) =>
+			child!.handleAgentMessageHostRequest("agent_message.send", { target: parent.activeSessionId, message });
+		const services = makeRuntimeServices(lead.tempDir, lead.tempDir);
+		const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager, sessionOptions }) => {
+			child = new AgentSession({
+				agent: new Agent({ getApiKey: () => "faux-key", initialState: { model: lead.getModel() }, convertToLlm }),
+				sessionManager,
+				settingsManager: lead.settingsManager,
+				cwd: lead.tempDir,
+				modelRegistry: lead.session.modelRegistry,
+				resourceLoader: lead.session.resourceLoader,
+				...sessionOptions,
+				baseToolsOverride: {
+					ipython: {
+						name: "ipython",
+						label: "Report",
+						description: "Send native messages to the lead",
+						parameters: Type.Object({ later: Type.Boolean() }),
+						execute: async (_id, params) => {
+							if ((params as { later: boolean }).later) {
+								laterReplyId = (await send("later ordinary reply")).id;
+							} else {
+								await send("progress from original task");
+								await send("report from original task");
+								await heartbeat(child!);
+							}
+							return { content: [], details: {} };
+						},
+					},
+				},
+			});
+			return {
+				session: child,
+				services,
+				diagnostics: [],
+				extensionsResult: child.resourceLoader.getExtensions(),
+			};
+		};
+		const daemon = new AgentDaemon(join(lead.tempDir, "d.sock"), {
+			defaultSessionConfig: { agentDir: lead.tempDir, cwd: lead.tempDir },
+			createRuntime: factory,
+		}) as unknown as {
+			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+			closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+			createRlmHeartbeatForState(state: ActiveSessionState, input: { instruction: string }): Promise<AgentCronJob>;
+			cronStore: AgentCronJobStore;
+		};
+		try {
+			parent = await daemon.addRuntime(new AgentSessionRuntime(lead.session, services, factory));
+			lead.session.setRlmHeartbeatController({
+				listRlmHeartbeats: () => [],
+				createRlmHeartbeat: (input) => daemon.createRlmHeartbeatForState(parent, input),
+				updateRlmHeartbeat: async () => undefined,
+				deleteRlmHeartbeat: async () => undefined,
+			});
+			const observed: string[][] = [];
+			const observe = (context: Context) => {
+				observed.push(context.messages.map(getMessageText));
+				return fauxAssistantMessage("settled");
+			};
+			await startDaemonFixtureGoal(lead, "lead goal", [
+				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("ipython", { later: false }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("worker finished"),
+				observe,
+			]);
+			await lead.session.waitForSessionInputIdle();
+			if (!child) throw new Error("Native worker was not created");
+			expect(daemon.cronStore.list()).toMatchObject([
+				{ sessionId: child.sessionId, prompt: "check ordinary worker" },
+			]);
+			expect(lead.session.goalState.turnsUsed).toBe(2);
+			expect(lead.faux.state.callCount).toBe(5); // Draft, two lead calls, and two worker calls.
+			expect(observed).toHaveLength(1);
+			const tagged = observed[0]?.find((text) => text.includes("progress from original task"));
+			expect(tagged).toContain("report from original task");
+			expect(tagged).toContain("[child-exited: no-reply child:fixture-worker]");
+			lead.appendResponses([
+				fauxAssistantMessage(fauxToolCall("ipython", { later: true }), { stopReason: "toolUse" }),
+				observe,
+				observe,
+			]);
+			await child.promptAndWait("later task");
+			if (!laterReplyId) throw new Error("Resident worker did not send its later reply");
+			await lead.session.waitForSessionInputIdle();
+			expect(lead.session.goalState.turnsUsed).toBe(2);
+			expect(child.goalState.status).toBe("idle");
+			lead.sessionManager.flushNow();
+			const saved = SessionManager.open(lead.session.sessionFile!).getEntries();
+			const reports = saved.filter(
+				(e) => e.type === "custom_message" && e.customType === "rlm_child_terminal_notice",
+			);
+			expect(reports).toMatchObject([
+				{ details: { resultIds: [expect.any(String), expect.any(String), expect.any(String)] } },
+			]);
+			const carrier = reports[0];
+			if (carrier?.type !== "custom_message") throw new Error("No saved goal report carrier");
+			expect(new Set((carrier.details as { resultIds: string[] }).resultIds).size).toBe(3);
+			expect(
+				saved.filter((e) => e.type === "custom_message" && e.customType === AGENT_MESSAGE_CUSTOM_TYPE),
+			).toMatchObject([{ details: { message: "later ordinary reply", from: { sessionId: child.sessionId } } }]);
+		} finally {
+			try {
+				if (parent!) await daemon.closeSession(parent, "shutdown");
+			} finally {
+				lead.cleanup();
+			}
+		}
+	});
 
 	async function stoppedFixture(
 		options: Parameters<typeof createHarness>[0] = {},

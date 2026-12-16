@@ -138,6 +138,7 @@ import { resolveSessionPath } from "../../core/session-resolver.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import { SettingsManager } from "../../core/settings-manager.js";
 import { type SideQuestionRun, startSideQuestion } from "../../core/side-question.js";
+import { parseSessionSlashCommand } from "../../core/slash-commands.js";
 import { isProcessAlive, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import { tryAcquireDirLock } from "../../utils/dir-lock.js";
 import { killTrackedDetachedChildren } from "../../utils/shell.js";
@@ -3642,7 +3643,11 @@ export class AgentDaemon {
 					targetKind: input.targetKind,
 					receiverRole: input.receiverRole,
 					fromState,
-					goalResult: fromState.runtime.session?.captureDelegatedGoalResult?.(),
+					reporter:
+						this.sessions.get(fromState.activeSessionId) === fromState &&
+						!this.closingSessions.has(fromState.activeSessionId)
+							? fromState.runtime.session.captureRlmGoalReporter?.(fromState.runtime.metadata.rlmChildId)
+							: undefined,
 					origin: "agent",
 				});
 			},
@@ -4505,7 +4510,7 @@ export class AgentDaemon {
 			if (flow?.client === client && flow.state === state) flow.retire();
 			return;
 		}
-		if (!state || typeof command.text !== "string" || !/^\/goal(?:\s|$)/.test(command.text)) {
+		if (!state || typeof command.text !== "string" || parseSessionSlashCommand(command.text)?.name !== "goal") {
 			throw new Error("Goal form needs a live session and a /goal control.");
 		}
 		const isAttached = () => {
@@ -5265,6 +5270,7 @@ export class AgentDaemon {
 					},
 					command.previousTurns,
 					providerRetryPolicy(state.runtime.session.settingsManager),
+					{ transformContext: state.runtime.session.getSideQuestionTransformContext() },
 				);
 				this.sideQuestionRuns.set(command.sideQuestionId, {
 					run,
@@ -6828,7 +6834,7 @@ export class AgentDaemon {
 		targetKind?: "name";
 		receiverRole?: AgentFamilyRelationship;
 		fromState?: ActiveSessionState;
-		goalResult?: ReturnType<AgentSession["captureDelegatedGoalResult"]>;
+		reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>;
 		sender?: AgentSessionMessageSender;
 		clientId?: string;
 		senderKey?: string;
@@ -6923,11 +6929,17 @@ export class AgentDaemon {
 			target: this.createAgentSessionMessageEndpoint(targetState),
 		};
 		try {
+			const reporter = options.reporter;
+			const isParentReport =
+				reporter !== undefined &&
+				reporter.childSessionId === options.fromState?.runtime.session.sessionId &&
+				reporter.ownerSessionId === targetState.runtime.session.sessionId &&
+				reporter.ownerActiveSessionId === targetState.activeSessionId;
 			const { status } = await this.acceptAgentSessionMessage(
 				targetState,
 				payload,
 				undefined,
-				payload.fromRelationship === "child" ? options.goalResult : undefined,
+				isParentReport ? reporter : undefined,
 			);
 			return createAgentSessionMessageReceipt(payload, status);
 		} catch (error) {
@@ -7564,7 +7576,7 @@ export class AgentDaemon {
 		targetState: ActiveSessionState,
 		payload: AgentSessionMessagePayload,
 		startTracking?: () => void,
-		goalResult?: ReturnType<AgentSession["captureDelegatedGoalResult"]>,
+		reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>,
 	): Promise<{ status: AgentSessionMessageDeliveryStatus }> {
 		const message = createAgentSessionMessage(payload);
 		const recipientSession = targetState.runtime.session;
@@ -7596,7 +7608,7 @@ export class AgentDaemon {
 					) {
 						throw new Error("Target session changed before agent message delivery");
 					}
-					if (payload.deliveryMode === "follow_up" && this.meshRecipientBusy(recipientSession))
+					if (!reporter && payload.deliveryMode === "follow_up" && this.meshRecipientBusy(recipientSession))
 						throw new AgentMessageRunActiveError("run_active");
 					startTracking?.();
 				},
@@ -7605,7 +7617,7 @@ export class AgentDaemon {
 					preflightQueued = didSucceed && didQueue === true;
 				},
 			},
-			...(goalResult ? ([goalResult] as const) : []),
+			...(reporter ? ([reporter] as const) : []),
 		);
 		if (preflightFailed) {
 			throw new Error("Agent message was not accepted");
@@ -7704,7 +7716,7 @@ export class AgentDaemon {
 		const { ordinary, recovered } = session.getNextTurnRecoverySnapshot();
 		const queue = {
 			actions: session.getSessionActionRecoverySnapshot(),
-			nextTurn: recovered,
+			nextTurn: [...recovered, ...session.getGoalResultRestartSnapshot()],
 			ordinaryNextTurn: ordinary,
 		};
 		const hasQueuedMessages = queue.actions.actions.length > 0 || queue.nextTurn.length > 0 || ordinary.length > 0;
