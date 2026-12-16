@@ -3,7 +3,8 @@
 # checks can flag changes inside a preserving span even after re-locking, but
 # can miss changes outside that span. A table-test binding locks the whole file,
 # not the presence of the title in its purpose. Any edit to that file can change
-# its hash. A drift diagnostic does not establish a behavior change: review the
+# its hash. A plain test symbol binding locks that test's body. A drift
+# diagnostic does not establish a behavior change: review the
 # affected invariant and leave spec or lock changes to maintainer approval.
 # AEL does not run Vitest or prove daemon behavior. The existing Vitest jobs
 # check behavior when run. The daemon process smoke job skips a change that
