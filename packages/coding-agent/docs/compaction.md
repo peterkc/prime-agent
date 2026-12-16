@@ -275,7 +275,7 @@ path/to/changed.ts
 
 ### Message Serialization
 
-Native compaction omits assistant thinking blocks before serializing messages to text. This applies to `generateSummary()`, the split-turn prefix summary, and the request-size estimates for both. Branch summaries and their request-size estimates also omit thinking blocks. A decision recorded only in a thinking block is not available to either summary model.
+Native compaction omits assistant thinking blocks before serializing messages to text. This applies to `generateSummary()`, the split-turn prefix summary, and the request-size estimates for both. Branch summaries, their request-size estimates and the `prepareBranchEntries()` token budget also omit thinking blocks. An extension that serializes the messages from `prepareBranchEntries()` should filter thinking first, as shown below, or the text can exceed that budget. A decision recorded only in a thinking block is not available to either summary model.
 
 The exported [`serializeConversation()`](../src/core/compaction/utils.ts) still includes thinking blocks when callers pass them in. Native compaction sends text like this:
 

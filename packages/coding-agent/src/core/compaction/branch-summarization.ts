@@ -50,7 +50,7 @@ export interface BranchPreparation {
 	messages: AgentMessage[];
 	/** File operations extracted from tool calls */
 	fileOps: FileOperations;
-	/** Total estimated tokens in messages */
+	/** Total estimated tokens in messages, excluding assistant thinking blocks */
 	totalTokens: number;
 }
 
@@ -154,6 +154,9 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
  *
  * Walks entries from NEWEST to OLDEST, adding messages until we hit the token budget.
  * This ensures we keep the most recent context when the branch is too long.
+ * Token counts leave out assistant thinking blocks, because branch summary
+ * requests omit them. Filter thinking before serializing these messages to
+ * stay within the budget.
  *
  * Also collects file operations from:
  * - Tool calls in assistant messages
