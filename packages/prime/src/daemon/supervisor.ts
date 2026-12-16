@@ -216,8 +216,8 @@ export async function supervise(
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
 			await Promise.race(familyWakes);
 		assertAvailable();
-		if (target.worker || target.opening) return open(target, false, recovering);
-		const opening = open(target, false, recovering);
+		if (target.worker || target.opening) return open(target, "reopen", recovering);
+		const opening = open(target, "reopen", recovering);
 		// The initiating send gets the open error; later sends only wait for the free slot.
 		const done = opening
 			.then(
@@ -273,7 +273,7 @@ export async function supervise(
 			await deliverMesh(root, worker, id, delivery, cotalId, mode);
 		});
 	}
-	async function open(root: Root, create: boolean, recovering?: true): Promise<RootWorker> {
+	async function open(root: Root, mode: "create" | "import" | "reopen", recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
@@ -281,7 +281,7 @@ export async function supervise(
 		const closing = root.wakeMeshClosing ?? root.meshClosing;
 		if (closing) {
 			await closing;
-			return open(root, create, recovering);
+			return open(root, mode, recovering);
 		}
 		const worker = new RootWorker(
 			launch(),
@@ -299,6 +299,10 @@ export async function supervise(
 			},
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
+				if (request.type === "session_name_at_open") {
+					if (mode === "import" && request.name) reserveName(root, request.name);
+					return;
+				}
 				if (request.type === "session_renamed") {
 					const { endpoint } = request;
 					mesh?.rename(
@@ -392,7 +396,8 @@ export async function supervise(
 					worker.send({
 						type: "open",
 						descriptor: root.descriptor,
-						create,
+						create: mode === "create",
+						reserveStoredName: mode === "import" ? true : undefined,
 						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
@@ -513,13 +518,11 @@ export async function supervise(
 				},
 			};
 			// A starting root already owns its requested name. Check and insert before awaiting worker open.
-			if (name && !command.sessionPath) reserveName(root, name);
+			if (name) reserveName(root, name);
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {
-				worker = await open(root, !command.sessionPath);
-				const openedName = root.endpoint?.sessionName ?? name;
-				if (command.sessionPath && openedName) reserveName(root, openedName);
+				worker = await open(root, command.sessionPath ? "import" : "create");
 				persist();
 			} catch (error) {
 				roots.delete(id);
@@ -553,7 +556,7 @@ export async function supervise(
 			return { closed: true };
 		}
 		if (command.type === "restart") await close(root);
-		const worker = await open(root, false);
+		const worker = await open(root, "reopen");
 		if (command.type === "restart") return summary(root);
 		return worker.send(command.type === "prompt" ? command : { type: command.type });
 	}
@@ -617,7 +620,7 @@ export async function supervise(
 		async function recover() {
 			for (const root of pending) {
 				try {
-					await open(root, false, true);
+					await open(root, "reopen", true);
 				} catch (error) {
 					// An enrolled root can wake on a broker offer even after the startup lease wait expires.
 					if (error instanceof DaemonError && error.code === "session_already_active") {

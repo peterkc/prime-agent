@@ -146,6 +146,18 @@ it("recovers at startup after worker exit or restart but not after kill", async 
 	});
 });
 
+it("refuses a conflicting explicit reopen name before launching a worker", async () => {
+	const launch = vi.fn(() => childFor());
+	await start(launch);
+	await create("taken");
+	await expect(
+		request({ type: "create", cwd: dir, sessionPath: "stopped.jsonl", name: "TAKEN" }),
+	).rejects.toMatchObject({
+		code: "session_name_in_use",
+	});
+	expect(launch).toHaveBeenCalledTimes(1);
+});
+
 it("lists a root's child beside the canonical transcript, including through a symlink", async () => {
 	const path = join(dir, "root.jsonl");
 	const alias = join(dir, "alias.jsonl");

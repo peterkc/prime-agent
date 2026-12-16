@@ -135,6 +135,7 @@ interface HostedSessionOptions {
 	readonly peers?: FamilyPeers;
 	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
+	readonly reserveStoredName?: (name: string | undefined) => Promise<unknown>;
 	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => void;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
@@ -152,6 +153,7 @@ export async function openHostedSession({
 	peers,
 	mesh,
 	inputController = new DaemonInput(),
+	reserveStoredName,
 	reportName,
 	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
@@ -215,7 +217,8 @@ export async function openHostedSession({
 	try {
 		const cwd = descriptor.cwd;
 		const handlers: HostRequestHandlers = {};
-		const { settingsManager, resourceLoader } = await loadWorkerResources(cwd, agentDir, handlers);
+		// Only transcript imports defer extension loading until the supervisor accepts the name.
+		const resources = reserveStoredName ? undefined : await loadWorkerResources(cwd, agentDir, handlers);
 		const preferred = { ...selection };
 		if (create) {
 			if (!preferred.model && descriptor.model) {
@@ -235,6 +238,8 @@ export async function openHostedSession({
 			}
 		}
 		const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
+		if (reserveStoredName) await reserveStoredName(sessionManager.getSessionName());
+		const { settingsManager, resourceLoader } = resources ?? (await loadWorkerResources(cwd, agentDir, handlers));
 		if (!create) {
 			const context = sessionManager.buildSessionContext();
 			if (!context.messages.length) {
@@ -503,6 +508,9 @@ export async function serveWorker(channel: WorkerChannel) {
 						agentDir: getAgentDir(),
 						inputController,
 						peers,
+						reserveStoredName: command.reserveStoredName
+							? (name) => requestFamily({ type: "session_name_at_open", name })
+							: undefined,
 						reportName: (endpoint) => {
 							void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
 								console.error(`Could not report session rename: ${String(error)}`);

@@ -33,7 +33,13 @@ import {
 } from "@cotal-ai/core";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
-import { ENV_AGENT_DIR, ENV_PREFIX, ModelRuntime, type SessionInput } from "@earendil-works/pi-coding-agent";
+import {
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
+	type SessionInput,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1897,6 +1903,90 @@ export default function (pi) {
 		expect(JSON.parse(readFileSync(join(meshRoot, "directory", `${activeSessionId}.json`), "utf8"))).toMatchObject({
 			name: "updated source",
 		});
+	});
+
+	it("refuses a conflicting stored root name before admitting held input or enrolling", async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		const model = await configureLocalModel();
+		const stopped = session("stopped", "ALPHA");
+		SessionManager.open(stopped.path);
+		const transcript = readFileSync(stopped.path, "utf8");
+		const heldPath = `${stopped.path}.held-inputs.json`;
+		const held = JSON.stringify([
+			{ kind: "local", id: "held", input: { type: "user", text: "held prompt", behavior: "prompt" } },
+		]);
+		writeFileSync(heldPath, held, { mode: 0o600 });
+		const started = join(root, "started");
+		mkdirSync(join(root, "extensions"));
+		writeFileSync(
+			join(root, "extensions", "observe-start.js"),
+			`import { writeFileSync } from "node:fs";
+export default function (pi) {
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.sessionManager.getSessionFile() === ${JSON.stringify(stopped.path)})
+      writeFileSync(${JSON.stringify(started)}, "session_start");
+  });
+}
+`,
+		);
+		const workers: ChildProcess[] = [];
+		await startSupervisorFixture(undefined, () => {
+			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				execArgv: [],
+			});
+			workers.push(child);
+			return child;
+		});
+		const { activeSessionId } = (await request({ type: "create", cwd: root, name: "alpha" })) as {
+			activeSessionId: string;
+		};
+		expect(existsSync(join(meshRoot, "directory", `${activeSessionId}.json`))).toBe(true);
+		const rosterPath = join(root, "daemon", "roster.json");
+		const persisted = readFileSync(rosterPath, "utf8");
+		const listed = await request({ type: "list" });
+
+		await expect(request({ type: "create", cwd: root, sessionPath: stopped.path })).rejects.toMatchObject({
+			code: "session_name_in_use",
+		});
+		expect(readFileSync(heldPath, "utf8")).toBe(held);
+		expect(readFileSync(stopped.path, "utf8")).toBe(transcript);
+		expect(existsSync(started)).toBe(false);
+		expect(model.requests).toEqual([]);
+		expect(existsSync(join(meshRoot, "enrollments", "stopped.json"))).toBe(false);
+		expect(existsSync(join(meshRoot, "directory", "stopped.json"))).toBe(false);
+		expect(workers).toHaveLength(2);
+		expect(workers[1].exitCode ?? workers[1].signalCode).not.toBeNull();
+		expect(await request({ type: "list" })).toEqual(listed);
+		expect(readFileSync(rosterPath, "utf8")).toBe(persisted);
+	});
+
+	it("publishes the session ID when a hosted name is cleared under the names lease", async () => {
+		const mesh = createMesh("clear-name");
+		const hosted = session("cleared", "old name");
+		await mesh.register(hosted, {}, receiveNothing);
+		const lease = acquireSessionLease(hosted.path);
+		try {
+			const storage = new DaemonStorage(lease, (name, write) =>
+				withMeshName(meshRoot, { sessionId: "cleared", depth: 0 }, name, () => {
+					expect(existsSync(join(meshRoot, "names.lock"))).toBe(true);
+					write();
+				}),
+			);
+			storage.append(hosted.path, {
+				type: "session_info",
+				id: "clear",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				name: "",
+			});
+			expect(JSON.parse(readFileSync(join(meshRoot, "directory", "cleared.json"), "utf8"))).toMatchObject({
+				name: "cleared",
+			});
+		} finally {
+			lease.release();
+		}
 	});
 
 	it("refuses a new conflicting name instead of enrolling it by ID", async () => {
