@@ -36,6 +36,7 @@ import {
 	clampServiceTier,
 	clampThinkingLevel,
 	cleanupSessionResources,
+	completeSimple,
 	getSupportedThinkingLevels,
 	isContextOverflow,
 	modelsAreEqual,
@@ -181,21 +182,44 @@ import { emitSessionShutdownEvent } from "./extensions/runner.js";
 import type { ChildStatus } from "./extensions/types.js";
 import { noNestedToolExecution, type RegisteredToolExecution } from "./extensions/wrapper.js";
 import {
+	canContinueGoal,
+	chargeGoalResponse,
+	confirmedGoal,
 	createGoalContextMessage,
+	DEFAULT_GOAL_TURNS,
+	debitGoalTurn,
 	emptyGoalState,
+	extendGoal,
+	failGoal,
+	failGoalDebit,
+	GOAL_COMPLETION_REFUSAL,
 	GOAL_CONTEXT_CUSTOM_TYPE,
 	GOAL_CONTEXT_PREVIEW_LABEL,
+	GOAL_DRAFT_TIMEOUT_MS,
+	GOAL_DRAFT_USAGE_CUSTOM_TYPE,
+	GOAL_INTAKE_REFUSAL,
+	GOAL_INTAKE_REQUIRED_REASON,
 	GOAL_SKILL_NAME,
 	GOAL_STATE_CUSTOM_TYPE,
 	GOAL_USER_STOP_PAUSE_REASON,
 	type GoalContextDetails,
 	type GoalHostResponse,
+	type GoalOwner,
 	type GoalState,
-	type GoalStatus,
+	goalCompatibilityMirror,
 	goalHostResponse,
 	goalTokenDeltaForUsage,
-	isPersistedGoalState,
 	normalizeGoalState,
+	ownerOfGoal,
+	ownsGoal,
+	parseGoalIntake,
+	parseGoalProposal,
+	pauseGoal,
+	previewGoal,
+	projectGoalContext,
+	restoreGoalState,
+	resumeGoal,
+	settleUnownedGoal,
 	validateGoalBudget,
 	validateGoalObjective,
 } from "./goals.js";
@@ -353,7 +377,6 @@ import type {
 import {
 	CURRENT_SESSION_VERSION,
 	getLatestCompactionEntry,
-	projectGoalContext,
 	type SessionHeader,
 	SessionManager,
 } from "./session-manager.js";
@@ -462,6 +485,7 @@ type NestedToolEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | Too
 	extensionPath: string;
 };
 
+const RECOVERED_GOAL_CHILD_NOTICE = "recovered_goal_child_notice";
 const NESTED_TOOL_AUDIT = "extension.nested-tool";
 
 export type AgentSessionEvent =
@@ -702,7 +726,32 @@ export interface PromptOptions {
 	priority?: SessionActionPriority;
 }
 
+interface DelegatedGoalResult {
+	readonly owner: GoalOwner;
+	readonly producer: RlmChildRun;
+}
+
+type GoalResultBinding = GoalOwner | RlmChildRun;
+
+interface PendingGoalResult {
+	readonly id: string;
+	readonly binding: GoalResultBinding;
+	readonly producer: RlmChildRun;
+	readonly message: CustomMessage;
+}
+
+interface GoalResultReservation {
+	readonly binding: GoalResultBinding;
+	readonly turn: GoalTurn | RlmChildRun;
+	results: PendingGoalResult[];
+	inFlight: boolean;
+	committed?: CustomMessage;
+}
+
 interface InternalPromptOptions extends PromptOptions {
+	goalResult?: DelegatedGoalResult;
+	goalTask?: RlmChildRun;
+	goalEditorStamp?: GoalEditorStamp;
 	skipPrePromptWork?: boolean;
 	returnAfterAccepted?: boolean;
 	agentMessageId?: string;
@@ -782,7 +831,17 @@ function turnExecutionPoliciesEqual(left: TurnExecutionPolicy, right: TurnExecut
 	);
 }
 
+interface GoalTurn {
+	readonly owner: GoalOwner;
+	countContinuationOnStart?: boolean;
+	turnId?: string;
+}
+
 interface PreparedTurnPayload extends SessionTurnPayload {
+	readonly goalTurn?: GoalTurn;
+	readonly goalTask?: RlmChildRun;
+	readonly terminalNoticeOwner?: GoalOwner;
+	readonly interruptsGoal: boolean;
 	images?: ImageContent[];
 	content?: (TextContent | ImageContent)[];
 	customMessage?: CustomMessage;
@@ -903,6 +962,7 @@ export function classifyNextTurnContext(messages: readonly CustomMessage[]): Nex
 			case IPYTHON_STATE_RESTORED_CUSTOM_TYPE:
 			case PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE:
 			case GOAL_CONTEXT_CUSTOM_TYPE:
+			case RECOVERED_GOAL_CHILD_NOTICE:
 			case HARNESS_DIGEST_CUSTOM_TYPE:
 				ordinary.push(message);
 				break;
@@ -1124,6 +1184,9 @@ function createAgentMessageDeferred(): AgentMessageDeferred {
 
 /** One-shot settlement for a scheduled post-compaction continuation; a settled failure is never re-exposed to later waiters. */
 interface PostCompactionContinuationSettlement extends AgentMessageDeferred {
+	goalTurn?: GoalTurn;
+	goalTask?: RlmChildRun;
+	goalInterruptEpoch?: number;
 	continueAfterSessionInput: boolean;
 	settled: boolean;
 }
@@ -1148,11 +1211,38 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+export type GoalEditorUi = Pick<ExtensionUIContext, "confirm" | "notify"> &
+	Partial<Pick<ExtensionUIContext, "select">> & {
+		editor(title: string, prefill?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
+		settled?(): void;
+	};
+
+interface GoalEditorStamp {
+	readonly text: string;
+	readonly ui?: GoalEditorUi;
+	readonly signal?: AbortSignal;
+	readonly sessionId: string;
+	readonly branch: number;
+	readonly revision: string | undefined;
+	readonly attempt: GoalDraftAttempt | undefined;
+	readonly maxTurns: number | undefined;
+	readonly lastLogicalTurnId: string | undefined;
+}
+
+interface GoalDraftAttempt {
+	readonly id: string;
+	readonly sessionId: string;
+	readonly branch: number;
+	readonly controller: AbortController;
+}
+
 type GoalSlashCommand =
 	| { kind: "status" }
 	| { kind: "clear" }
 	| { kind: "pause" }
 	| { kind: "resume" }
+	| { kind: "cancel" }
+	| { kind: "extend"; turns: number }
 	| { kind: "start"; objective: string; tokenBudget?: number };
 
 type AutonomousSlashCommand = { kind: "status" } | { kind: "on"; config?: AgentAutonomousConfig } | { kind: "off" };
@@ -1172,6 +1262,8 @@ type AutonomousRuntimeSnapshot = Pick<
 
 interface RlmChildRun {
 	id: string;
+	goalOwner?: GoalOwner;
+	canRunGoalTask?: () => boolean;
 	// Only live spawns carry a session binding; delete tombstones do not.
 	ownerSessionId?: string;
 	ownerActiveSessionId?: string;
@@ -1679,10 +1771,6 @@ export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	private readonly _convertToLlm: Agent["convertToLlm"];
-	private _compactionGoalReminder?: {
-		readonly compactionId: string | undefined;
-		readonly message: CustomMessage<GoalContextDetails>;
-	};
 	private _serviceTierPreference: ServiceTier;
 	/** Runtime-only override; resume restores the effective level recorded in history. */
 	private _thinkingLevelPreference?: { readonly level: ThinkingLevel; readonly persist?: false };
@@ -1713,6 +1801,7 @@ export class AgentSession {
 	// Invalidates preparation when a branch pause starts and finishes before its next await resumes.
 	private _sessionInputPumpEpoch = 0;
 	private _sessionInputArrivalEpoch = 0;
+	private _goalInterruptEpoch = 0;
 	// Persists abort/restart suspension after the initiating call returns.
 	private _sessionInputPumpSuspended = false;
 	private _sessionInputSuspendedForUserStop = false;
@@ -1734,8 +1823,21 @@ export class AgentSession {
 	private _recoveredNextTurnMessages: CustomMessage[] = [];
 
 	private _goalState: GoalState = emptyGoalState();
+	private _pendingGoalDraft?: GoalDraftAttempt;
+	private _bootstrapGoalNoticePending = false;
+	private _goalRunOwner?: GoalOwner;
+	private _runningGoal?: GoalTurn;
+	private _runningGoalTask?: RlmChildRun;
+	private _retryBackoff?: { goalTurn?: GoalTurn; goalTask?: RlmChildRun };
+	private _directContinuation?: { goalTurn?: GoalTurn; goalTask?: RlmChildRun };
+	private _pendingGoalResults: PendingGoalResult[] = [];
+	private _goalResultReservation?: GoalResultReservation;
+	private readonly _baseTransformContext: Agent["transformContext"];
+	private readonly _goalEditorStamps = new WeakMap<QueuedSessionAction, GoalEditorStamp>();
+	private readonly _goalWorkAfterCommit = new WeakMap<QueuedSessionAction, () => Promise<void>>();
 	private _goalAccountingStartedAt: number | undefined = undefined;
 	private _goalContinuationAwaitsRlmWork = false;
+	private _goalWakeOwner?: GoalOwner;
 	private _goalAccountedAssistantMessages = new WeakSet<AssistantMessage>();
 	private _goalAbortInProgress = false;
 	private _meshFollowUpPending = false;
@@ -1750,18 +1852,29 @@ export class AgentSession {
 
 	private _resumeGoalAfterMeshIdle(): void {
 		if (this._meshGoalResume) return;
+		const owed = this._goalWakeOwner;
+		const interruptEpoch = this._goalInterruptEpoch;
 		this._meshGoalResume = (async () => {
 			await this.agent.waitForIdle();
 			await this._agentEventQueue;
 			if (
 				this._meshFollowUpPending ||
 				!this._goalContinuationAwaitsMesh ||
+				this._goalWakeOwner !== owed ||
+				!(owed ? this._canRunGoal(owed) : this._goalState.status === "active") ||
 				this._disposed ||
-				this._disposing ||
-				this._goalState.status !== "active"
+				this._disposing
 			)
 				return;
 			this._goalContinuationAwaitsMesh = false;
+			if (
+				owed &&
+				(this._goalInterruptEpoch !== interruptEpoch ||
+					this._actionStore.unfinishedActions().some((action) => this._interruptsGoal(action)))
+			) {
+				this._settleUnownedGoal();
+				return;
+			}
 			this._goalContinuationAwaitsRlmWork = true;
 			this._maybeResumeGoalContinuationAfterRlmWork();
 		})()
@@ -1774,11 +1887,11 @@ export class AgentSession {
 				if (
 					!this._meshFollowUpPending &&
 					this._goalContinuationAwaitsMesh &&
+					(this._goalWakeOwner ? this._canRunGoal(this._goalWakeOwner) : this._goalState.status === "active") &&
 					!this._disposed &&
 					!this._disposing &&
 					!this._sessionInputPumpSuspended &&
-					this._sessionInputAdmissionPauses.size === 0 &&
-					this._goalState.status === "active"
+					this._sessionInputAdmissionPauses.size === 0
 				)
 					this._resumeGoalAfterMeshIdle();
 			});
@@ -2002,6 +2115,9 @@ export class AgentSession {
 	private _queuedGoalThresholdContinuation: AgentMessage | undefined;
 	private _pendingAutoRefineReview: { reason: AutoRefineReason; review: AutoRefineReview } | undefined;
 	private _autoRefineBranchVersion = 0;
+	private _goalBranchVersion = 0;
+	private readonly _sentGoalReminders = new Map<string, AgentMessage>();
+	private _compactionGoalReminder?: { id: string; message: CustomMessage<GoalContextDetails> };
 	private _autoRefineReviewAbort?: AbortController;
 	private _refineAbortController?: AbortController;
 	private readonly _autoRefineReviewer?: AutoRefineReviewer;
@@ -2017,9 +2133,21 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this._baseTransformContext = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			const transformed = (await this._baseTransformContext?.(messages, signal)) ?? messages;
+			return this._commitGoalResultCarrier(messages, transformed, signal);
+		};
 		this._convertToLlm = this.agent.convertToLlm;
 		this.agent.convertToLlm = (messages) => {
-			const projected = projectGoalContext(messages, this._goalState, (goal) => this._fallbackGoalReminder(goal));
+			const projected = projectGoalContext(
+				this._withoutRecoveryEvidence(messages),
+				this._goalState,
+				this._runningGoal?.owner,
+				this._goalBranchVersion,
+				this._sentGoalReminders,
+				(needed) => this._fallbackGoalReminder(needed),
+			);
 			if (projected !== messages) carryRequestTimingDispatch(messages, projected);
 			return this._convertToLlm(projected);
 		};
@@ -2085,16 +2213,9 @@ export class AgentSession {
 			defaultLimits: this.settingsManager.getAutonomousLimits(),
 		});
 		this._goalState = this._loadPersistedGoalState();
-		// Seed initial goal from CLI --goal flag, but only for top-level sessions
-		// and only when the branch contains only bootstrap entry types (model_change,
-		// thinking_level_change, service_tier_change) and no persisted
-		// thread_goal_state. This prevents reseeding after clear/complete/error
-		// or restart/rehydration of a session that already has messages or a goal.
 		if (this._rlmDepth === 0 && config.initialGoal && this._isBranchSeedable()) {
-			this._goalState = this._startGoal(config.initialGoal.objective, config.initialGoal.tokenBudget);
-			// Goal context is the model's only source of goal visibility; action
-			// admission is unavailable mid-construction, so ride the next turn.
-			this._pendingNextTurnMessages.push(createGoalContextMessage(this._goalState, "continuation"));
+			this._goalState = { ...this._goalState, lastError: GOAL_INTAKE_REFUSAL };
+			this._bootstrapGoalNoticePending = true;
 		}
 		this._restoreLateIpythonSentAgentMessages();
 		// Cannot await in a constructor; a live wake job restores within a microtask, only a rebuilt job waits on the store.
@@ -2114,6 +2235,7 @@ export class AgentSession {
 			includeAllExtensionTools: true,
 		});
 		this._commitLoadRecord();
+		this._settleUnownedGoal();
 		this._ensureHarnessDigestContext();
 	}
 
@@ -2284,6 +2406,8 @@ export class AgentSession {
 	 */
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
+			if (this._runningGoal && !this._canRunGoal(this._runningGoal.owner))
+				return { block: true, reason: "Goal work is held; no tool may execute." };
 			if (toolCall.name === GUARDED_READ && toolCall.id.startsWith("guarded_")) {
 				const emission = this._guardedEmission;
 				if (emission?.id === toolCall.id) {
@@ -2533,18 +2657,7 @@ export class AgentSession {
 	}
 
 	private _loadPersistedGoalState(): GoalState {
-		const branch = this.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
-			if (
-				entry.type === "custom" &&
-				entry.customType === GOAL_STATE_CUSTOM_TYPE &&
-				isPersistedGoalState(entry.data)
-			) {
-				return normalizeGoalState(entry.data);
-			}
-		}
-		return emptyGoalState();
+		return restoreGoalState(this.sessionManager.getBranch());
 	}
 
 	/**
@@ -2576,6 +2689,7 @@ export class AgentSession {
 	}
 
 	private _reloadGoalStateFromBranch(options: { monotonicTokens?: boolean } = {}): void {
+		this._retireGoalDraft();
 		const previous = this._goalState;
 		const reloaded = this._loadPersistedGoalState();
 		if (options.monotonicTokens && reloaded.goalId !== undefined && reloaded.goalId === previous.goalId) {
@@ -2610,11 +2724,44 @@ export class AgentSession {
 	}
 
 	private _persistGoalState(goal: GoalState): void {
-		this.sessionManager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, goal);
-		// Force flush so the goal state is durable on disk immediately,
-		// even before the first assistant response. This ensures idempotent
-		// restart/rehydration can detect the persisted goal.
-		this.sessionManager.flushNow();
+		const manager = this.sessionManager;
+		if (!goal.contract && !this._goalState.contract) {
+			manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, goal);
+			manager.flushNow();
+			return;
+		}
+		const firstSave = !!goal.contract && this._goalState.contract?.revision !== goal.contract.revision;
+		const mirror = goalCompatibilityMirror(goal, firstSave);
+		if (!firstSave && mirror) {
+			manager.appendPairedCustomEntries(
+				GOAL_STATE_CUSTOM_TYPE,
+				(id) => ({ version: 1, state: goal, mirror: { id, order: "after", data: mirror } }),
+				mirror,
+			);
+			return;
+		}
+		const mirrorId = mirror ? manager.appendCustomEntryWithRollback(GOAL_STATE_CUSTOM_TYPE, mirror) : undefined;
+		if (mirrorId) manager.verifyLastPersistedEntry(mirrorId);
+		const entryId = manager.appendCustomEntryWithRollback(GOAL_STATE_CUSTOM_TYPE, {
+			version: 1,
+			state: goal,
+			...(mirrorId ? { mirror: { id: mirrorId, order: "before", data: mirror } } : {}),
+		});
+		manager.verifyLastPersistedEntry(entryId);
+	}
+
+	private _ownsLiveGoal(owner: GoalOwner): boolean {
+		return this._goalRunOwner === owner && ownsGoal(this._goalState, owner, this._goalBranchVersion);
+	}
+
+	private _canRunGoal(owner: GoalOwner): boolean {
+		return this._ownsLiveGoal(owner) && this._goalState.status === "active";
+	}
+
+	private _canContinueGoal(owner: GoalOwner | undefined): boolean {
+		return owner !== undefined
+			? this._canRunGoal(owner)
+			: canContinueGoal(this._goalState, undefined, this._goalBranchVersion);
 	}
 
 	private _setGoalState(next: GoalState, options: { persist?: boolean } = {}): void {
@@ -2622,14 +2769,38 @@ export class AgentSession {
 			...next,
 			updatedAt: Date.now(),
 		});
+		const previousStatus = this._goalState.status;
+		if (options.persist !== false) this._persistGoalState(normalized);
+		if (normalized.contract?.revision !== this._goalState.contract?.revision) this._sentGoalReminders.clear();
 		this._goalState = normalized;
+		if (previousStatus !== normalized.status) {
+			if (normalized.status !== "active") this._retireGoalResults(normalized.status === "limit_reached");
+			if (
+				previousStatus === "active" &&
+				(normalized.status === "paused" ||
+					normalized.status === "limit_reached" ||
+					normalized.status === "budget_limited")
+			) {
+				this._warnAboutRunningGoalBackgroundCommands();
+			}
+		}
+		if (
+			this._goalRunOwner &&
+			(!this._ownsLiveGoal(this._goalRunOwner) ||
+				(normalized.status !== "active" && normalized.status !== "limit_reached"))
+		) {
+			this._goalRunOwner = undefined;
+		}
+		for (const run of this._activeRlmChildRuns.values()) {
+			if (run.goalOwner && !run.canRunGoalTask?.()) {
+				run.suppressTerminalNotice = true;
+				this._cancelRlmChildRun(run, "The owning goal no longer admits work.");
+			}
+		}
 		if (normalized.status === "active") {
 			this._goalAccountingStartedAt ??= Date.now();
 		} else {
 			this._goalAccountingStartedAt = undefined;
-		}
-		if (options.persist !== false) {
-			this._persistGoalState(normalized);
 		}
 		this._emitGoalUpdate();
 	}
@@ -2661,6 +2832,7 @@ export class AgentSession {
 		predicate: (action: QueuedSessionAction) => boolean,
 		error: Error,
 		candidates = this._actionStore.clearableActions(),
+		settleGoal = true,
 	): QueuedSessionAction[] {
 		const matching = candidates.filter(predicate);
 		const previousStates = new Map(matching.map((action) => [action.id, action.lifecycle.state]));
@@ -2681,6 +2853,7 @@ export class AgentSession {
 		}
 		for (const action of actions) {
 			const ticket = this._actionStore.ticketFor(action);
+			this._takeGoalEditorStamp(action)?.ui?.settled?.();
 			if (
 				action.payload.kind === "turn" &&
 				(action.payload.acceptedAgentMessage ||
@@ -2731,11 +2904,17 @@ export class AgentSession {
 		}
 		this._parkNextTurnContext(restorable);
 		if (actions.length > 0) this._notifySessionInputCheckpointChange();
+		if (settleGoal && actions.some((action) => action.payload.kind === "turn" && action.payload.goalTurn)) {
+			this._settleUnownedGoal();
+		}
 		return actions;
 	}
 
 	private _clearQueuedGoalContexts(): void {
+		this._retireGoalResults();
 		this._goalContinuationAwaitsRlmWork = false;
+		this._goalContinuationAwaitsMesh = false;
+		this._goalWakeOwner = undefined;
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
 			(message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE,
 		);
@@ -2754,30 +2933,10 @@ export class AgentSession {
 			(action) =>
 				action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE,
 			new Error("Queued goal context was cleared before delivery."),
+			undefined,
+			false,
 		);
 		this._emitQueueUpdate();
-	}
-
-	private _startGoal(objectiveText: string, tokenBudget: number | undefined): GoalState {
-		const objective = validateGoalObjective(objectiveText);
-		const budget = validateGoalBudget(tokenBudget);
-		const now = Date.now();
-		const goal: GoalState = {
-			active: true,
-			status: "active",
-			goalId: randomUUID(),
-			objective,
-			tokenBudget: budget,
-			tokensUsed: 0,
-			timeUsedSeconds: 0,
-			continuationsUsed: 0,
-			createdAt: now,
-			updatedAt: now,
-		};
-		this._goalAccountingStartedAt = now;
-		this._goalContinuationAwaitsRlmWork = false;
-		this._setGoalState(goal);
-		return this._goalState;
 	}
 
 	private _clearGoal(): void {
@@ -2786,72 +2945,65 @@ export class AgentSession {
 	}
 
 	private _pauseGoal(reason = "Paused by user"): void {
-		this._clearQueuedGoalContexts();
-		if (
-			this._goalState.status !== "active" &&
-			!(this._goalState.status === "paused" && this._goalState.lastReason === GOAL_USER_STOP_PAUSE_REASON)
-		) {
-			this._emitGoalUpdate();
-			return;
-		}
 		const goal = this._goalWithAccountedWallClock();
-		this._setGoalState({
-			...goal,
-			active: false,
-			status: "paused",
-			lastReason: reason,
-			lastError: undefined,
-		});
-	}
-
-	/** A user input after a user stop resumes the goal, without a goal run ahead of that input. */
-	private _resumeStopPausedGoal(): void {
-		if (this._goalState.status !== "paused" || this._goalState.lastReason !== GOAL_USER_STOP_PAUSE_REASON) return;
-		this._resumeGoal({ queueContext: false }).catch((error: unknown) => {
-			console.warn(`Warning: Could not persist user stop goal resume: ${this._asError(error).message}`);
-		});
-	}
-
-	private async _resumeGoal(options: { queueContext?: boolean } = {}): Promise<void> {
-		if (!this._goalState.objective) {
+		const next = pauseGoal(goal, reason);
+		if (next === goal) {
+			this._clearQueuedGoalContexts();
 			this._emitGoalUpdate();
 			return;
 		}
-		if (this._goalState.status !== "paused" && this._goalState.status !== "budget_limited") {
+		this._commitGoalPause(next);
+	}
+
+	private _settleUnownedGoal(): void {
+		const goal = this._goalWithCurrentWallClock();
+		const next = settleUnownedGoal(goal, this._hasPendingOwnedGoalWork());
+		if (next === goal) return;
+		try {
+			this._commitGoalPause(next);
+		} catch (error) {
+			this._surfaceSessionInputError(error);
+		}
+	}
+
+	private _commitGoalPause(next: GoalState): void {
+		this._goalAccountingStartedAt = undefined;
+		try {
+			this._clearQueuedGoalContexts();
+			this._setGoalState(next);
+		} catch (error) {
+			// Stop dispatch even if the hold could not be written. Surface the failure to the caller.
+			this._setGoalState(next, { persist: false });
+			throw error;
+		}
+	}
+
+	private async _resumeGoal(): Promise<void> {
+		const goal = this._goalState;
+		const next = resumeGoal(goal);
+		if (goal.status === "active" && goal.contract) {
+			if (!this._hasPendingOwnedGoalWork()) this._runOrQueueGoalContext();
+			else this._emitGoalUpdate();
+			return;
+		}
+		if (next === goal) {
 			this._emitGoalUpdate();
 			return;
 		}
-		const exhausted =
-			this._goalState.tokenBudget !== undefined && this._goalState.tokensUsed >= this._goalState.tokenBudget;
-		const nextStatus: GoalStatus = exhausted ? "budget_limited" : "active";
-		this._setGoalState({
-			...this._goalState,
-			active: nextStatus === "active",
-			status: nextStatus,
-			lastReason: exhausted ? "Goal token budget already reached" : undefined,
-			lastError: undefined,
-		});
-		if (nextStatus === "active" && options.queueContext !== false) {
-			await this._runOrQueueGoalContext("continuation");
-		}
+		if (next.active) this._ensureGoalRuntimeActive();
+		this._setGoalState(next);
+		if (next.active) this._runOrQueueGoalContext();
 	}
 
 	private _finishGoalWithError(errorMessage: string): void {
-		if (!this._goalState.objective || this._goalState.status !== "active") {
-			return;
-		}
 		const goal = this._goalWithAccountedWallClock();
-		this._setGoalState({
-			...goal,
-			active: false,
-			status: "error",
-			lastReason: errorMessage,
-			lastError: errorMessage,
-		});
+		const next = failGoal(goal, errorMessage);
+		if (next !== goal) this._setGoalState(next);
 	}
 
 	private _finishGoalForTerminalAssistantMessage(message: AssistantMessage): void {
-		if (this._goalState.status !== "active") {
+		const owner = this._runningGoal?.owner;
+		if (!owner || !this._canRunGoal(owner)) {
 			return;
 		}
 
@@ -2875,27 +3027,18 @@ export class AgentSession {
 		}
 	}
 
-	private _stopGoalContinuationForTerminalMessage(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-			return false;
-		}
-		try {
-			this._finishGoalForTerminalAssistantMessage(message);
-		} catch {
-			// Goal hooks must not reject; listener failures should not crash the agent loop.
-		}
-		return true;
-	}
-
 	private _parseGoalSlashCommand(text: string): GoalSlashCommand | undefined {
 		const command = parseSessionSlashCommand(text);
 		if (command?.name !== "goal") return undefined;
 
 		const rest = command.args;
 		const normalized = rest.toLowerCase();
-		if (!rest || normalized === "status") {
-			return { kind: "status" };
-		}
+		if (!rest) return { kind: "start", objective: "" };
+		if (normalized === "status") return { kind: "status" };
+		if (normalized === "cancel") return { kind: "cancel" };
+		const extension = /^extend\s+(\d+)$/i.exec(rest);
+		if (extension) return { kind: "extend", turns: Number(extension[1]) };
+		if (/^extend(?:\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+))?$/i.test(rest)) throw new Error("Usage: /goal extend <turns>");
 		if (normalized === "clear" || normalized === "stop") {
 			return { kind: "clear" };
 		}
@@ -3129,11 +3272,6 @@ export class AgentSession {
 		this.agent.modelOverride = undefined;
 	}
 
-	/**
-	 * Goals are pursued through the kernel goal skill, so the only tool the
-	 * model needs is ipython. Force-activate it (including into a live
-	 * continuation context) so the model can always reach `goal.complete()`.
-	 */
 	private _ensureGoalRuntimeActive(context?: AgentContext): void {
 		if (!this._includeGoals) {
 			throw new Error("Goals are disabled. Enable goals before using /goal.");
@@ -3158,6 +3296,11 @@ export class AgentSession {
 
 	private _maybeResumeGoalContinuationAfterRlmWork(): void {
 		if (!this._goalContinuationAwaitsRlmWork) return;
+		const owner = this._goalWakeOwner;
+		if (this._goalState.contract && (!owner || !this._ownsLiveGoal(owner))) {
+			this._goalContinuationAwaitsRlmWork = false;
+			return;
+		}
 		if (
 			this._disposed ||
 			this._disposing ||
@@ -3182,25 +3325,28 @@ export class AgentSession {
 		const goalBeforeResume = this._goalState;
 		try {
 			this._ensureGoalRuntimeActive();
-			this._setGoalState({
-				...this._goalState,
-				continuationsUsed: this._goalState.continuationsUsed + 1,
-				lastReason: undefined,
-				lastError: undefined,
-			});
+			if (!owner) {
+				this._setGoalState({
+					...this._goalState,
+					continuationsUsed: this._goalState.continuationsUsed + 1,
+					lastReason: undefined,
+					lastError: undefined,
+				});
+			}
 			const message = createGoalContextMessage(this._goalState, "continuation");
 			const normalized = normalizeMessageContent(message.content);
 			// No front: a settling child's terminal notice must be read first.
 			this._admitSessionInput(
 				this._createPreparedTurnAction("followUp", normalized.text, normalized.images, {
 					message,
+					goalTurn: owner && { owner, countContinuationOnStart: true },
 					resumeIfIdle: true,
 				}),
 			);
 			this._goalContinuationAwaitsRlmWork = false;
 		} catch {
-			// Admission can race a new pause; roll back so the retry re-counts.
-			this._setGoalState(goalBeforeResume);
+			// Legacy continuations counted at admission; owned turns count at start.
+			if (!owner) this._setGoalState(goalBeforeResume);
 		}
 	}
 
@@ -3444,19 +3590,15 @@ export class AgentSession {
 		}
 	}
 
-	private _fallbackGoalReminder(goal: GoalState): CustomMessage<GoalContextDetails> {
-		const compactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+	private _fallbackGoalReminder(needed: boolean): CustomMessage<GoalContextDetails> | undefined {
+		const id = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
 		const previous = this._compactionGoalReminder;
-		if (
-			previous &&
-			previous.compactionId === compactionId &&
-			previous.message.details?.goalId === goal.goalId &&
-			previous.message.details?.objective === goal.objective
-		) {
+		if (id && previous?.id === id && previous.message.details?.revision === this._goalState.contract?.revision) {
 			return previous.message;
 		}
-		const message = createGoalContextMessage(goal, "continuation");
-		this._compactionGoalReminder = { compactionId, message };
+		if (!needed) return undefined;
+		const message = createGoalContextMessage(this._goalState, "continuation");
+		if (id) this._compactionGoalReminder = { id, message };
 		return message;
 	}
 
@@ -3469,9 +3611,7 @@ export class AgentSession {
 	 * early or ignoring limits. Refresh the frozen content in place at
 	 * delivery, preserving the message identity every queue/dedup marker
 	 * (post-compaction continuation tracking, threshold dedup) matches on.
-	 * Budget-limit steers are excluded: they are created immediately after the
-	 * accounting event they report, and `objective_updated` carries the
-	 * objective snapshot that was the event.
+	 * Historical reminder kinds are never refreshed.
 	 */
 	private _refreshGoalContextMessageAtDelivery(message: AgentMessage): void {
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) return;
@@ -3494,13 +3634,17 @@ export class AgentSession {
 		custom.timestamp = fresh.timestamp;
 	}
 
-	private _runOrQueueGoalContext(kind: "continuation" | "objective_updated", images?: ImageContent[]): void {
+	private _runOrQueueGoalContext(images?: ImageContent[]): void {
 		if (!this._goalState.objective) return;
 		this._ensureGoalRuntimeActive();
-		const message = createGoalContextMessage(this._goalState, kind, images);
+		const message = createGoalContextMessage(this._goalState, "continuation", images);
+		const owner = ownerOfGoal(this._goalState, this._goalBranchVersion);
+		if (owner && !this._ownsLiveGoal(this._goalRunOwner ?? owner)) this._goalRunOwner = owner;
+		const liveOwner = owner ? this._goalRunOwner : undefined;
 		const normalized = normalizeMessageContent(message.content);
 		const action = this._createPreparedTurnAction("followUp", normalized.text, normalized.images, {
 			message,
+			goalTurn: liveOwner && { owner: liveOwner },
 			resumeIfIdle: true,
 			// Front insertion only holds while nothing can be admitted ahead of it.
 			priority: "pinned",
@@ -3508,91 +3652,267 @@ export class AgentSession {
 		this._admitSessionInput(action, { front: true, wake: false });
 	}
 
-	private async _handleGoalSlashCommand(text: string, images: ImageContent[] | undefined): Promise<boolean> {
-		const command = this._parseGoalSlashCommand(text);
-		if (!command) {
-			return false;
-		}
-
-		if (command.kind === "status") {
-			this._emitGoalUpdate();
-			return true;
-		}
-
-		if (command.kind === "clear") {
-			this._clearGoal();
-			return true;
-		}
-
-		if (command.kind === "pause") {
-			this._pauseGoal();
-			return true;
-		}
-
-		if (command.kind === "resume") {
-			await this._resumeGoal();
-			return true;
-		}
-
-		const previousWasActive = this._goalState.status === "active";
-		if (!this.isStreaming) {
-			await this._validateCanStartAgentRun();
-		}
-		this._ensureGoalRuntimeActive();
-		this._clearQueuedGoalContexts();
-		this._startGoal(command.objective, command.tokenBudget);
-		await this._runOrQueueGoalContext(previousWasActive ? "objective_updated" : "continuation", images);
-		return true;
+	private _retireGoalDraft(): void {
+		const pending = this._pendingGoalDraft;
+		this._pendingGoalDraft = undefined;
+		pending?.controller.abort();
 	}
 
-	private _accountGoalUsageForAssistantMessage(message: AssistantMessage): boolean {
-		if (!this._goalState.objective) {
-			return false;
+	private _isGoalDraftCurrent(attempt: GoalDraftAttempt): boolean {
+		return (
+			this._pendingGoalDraft === attempt &&
+			attempt.sessionId === this.sessionId &&
+			attempt.branch === this._goalBranchVersion &&
+			!attempt.controller.signal.aborted &&
+			!this._disposed
+		);
+	}
+
+	private _takeGoalEditorStamp(action: QueuedSessionAction): GoalEditorStamp | undefined {
+		const stamp = this._goalEditorStamps.get(action);
+		this._goalEditorStamps.delete(action);
+		return stamp;
+	}
+
+	private _isCurrentGoalEditorStamp(stamp: GoalEditorStamp | undefined, text: string): stamp is GoalEditorStamp {
+		return (
+			!!stamp &&
+			stamp.text === text &&
+			!stamp.signal?.aborted &&
+			stamp.sessionId === this.sessionId &&
+			stamp.branch === this._goalBranchVersion &&
+			stamp.revision === this._goalState.contract?.revision &&
+			stamp.attempt === this._pendingGoalDraft
+		);
+	}
+
+	private _handleGoalSlashCommand(text: string, action: QueuedSessionAction, report: () => void): void {
+		const stamp = this._takeGoalEditorStamp(action);
+		let drafting = false;
+		try {
+			const command = this._parseGoalSlashCommand(text);
+			if (!command) return;
+			if (command.kind === "status") {
+				this._emitGoalUpdate();
+				return;
+			}
+			if (!this._isCurrentGoalEditorStamp(stamp, text)) {
+				throw new Error("Use /goal in the interactive editor to authorize goal controls.");
+			}
+			switch (command.kind) {
+				case "cancel":
+					this._retireGoalDraft();
+					return;
+				case "extend": {
+					if (
+						stamp.maxTurns !== this._goalState.maxTurns ||
+						stamp.lastLogicalTurnId !== this._goalState.lastLogicalTurnId
+					) {
+						throw new Error("This goal limit has changed. Use a fresh /goal extend control.");
+					}
+					const next = extendGoal(this._goalState, command.turns);
+					this._ensureGoalRuntimeActive();
+					this._setGoalState(next);
+					this._runOrQueueGoalContext();
+					return;
+				}
+				case "clear":
+					this._retireGoalDraft();
+					this._clearGoal();
+					return;
+				case "pause":
+					this._retireGoalDraft();
+					this._pauseGoal();
+					return;
+				case "resume": {
+					if (!this._goalState.contract) throw new Error(GOAL_INTAKE_REQUIRED_REASON);
+					this._goalWorkAfterCommit.set(action, async () => {
+						await this._resumeGoal();
+						report();
+					});
+					return;
+				}
+				case "start": {
+					this._ensureGoalRuntimeActive();
+					this._retireGoalDraft();
+					const attempt: GoalDraftAttempt = {
+						id: randomUUID(),
+						sessionId: this.sessionId,
+						branch: this._goalBranchVersion,
+						controller: new AbortController(),
+					};
+					this._pendingGoalDraft = attempt;
+					this._goalWorkAfterCommit.set(action, () =>
+						this._collectGoalDraft(attempt, command, report, stamp.ui, stamp.signal),
+					);
+					drafting = true;
+					return;
+				}
+			}
+		} finally {
+			if (!drafting) stamp?.ui?.settled?.();
 		}
-		if (message.stopReason === "error" || message.stopReason === "aborted") {
-			return false;
-		}
-		if (this._goalAccountedAssistantMessages.has(message)) {
-			return false;
-		}
-		// Usage is attributed at the assistant message's message_end, which fires
-		// before that turn's ipython cell runs. goal.complete() only arrives later
-		// over the kernel host bridge, so the completing turn is always accounted
-		// while the goal is still active. Only count turns spent pursuing the goal;
-		// post-completion turns (e.g. a closing summary) must not be attributed.
-		if (this._goalState.status !== "active") {
-			return false;
-		}
-		this._goalAccountedAssistantMessages.add(message);
-		const tokenDelta = goalTokenDeltaForUsage(message.usage);
-		const goal = this._goalWithAccountedWallClock();
-		const nextGoal: GoalState = {
-			...goal,
-			tokensUsed: goal.tokensUsed + tokenDelta,
+	}
+
+	private async _collectGoalDraft(
+		attempt: GoalDraftAttempt,
+		command: Extract<GoalSlashCommand, { kind: "start" }>,
+		report: () => void,
+		ui = this._extensionUIContext as GoalEditorUi | undefined,
+		boundSignal?: AbortSignal,
+	): Promise<void> {
+		const retire = () => {
+			if (this._pendingGoalDraft === attempt) this._retireGoalDraft();
+			else attempt.controller.abort();
 		};
-		const budgetReached = nextGoal.tokenBudget !== undefined && nextGoal.tokensUsed >= nextGoal.tokenBudget;
-		if (!budgetReached) {
-			this._setGoalState(nextGoal);
-			return false;
+		boundSignal?.addEventListener("abort", retire, { once: true });
+		if (boundSignal?.aborted) retire();
+		try {
+			if (!ui || !this._isGoalDraftCurrent(attempt)) return;
+			const previous = this._goalState;
+			const legacy = previous.lastReason === GOAL_INTAKE_REQUIRED_REASON ? previous : undefined;
+			const prefill = {
+				objective: command.objective || legacy?.objective || "",
+				doneCondition: "",
+				maxTurns: DEFAULT_GOAL_TURNS,
+				tokenBudget:
+					command.tokenBudget ??
+					(!command.objective || command.objective === legacy?.objective ? legacy?.tokenBudget : undefined),
+			};
+			const input = await ui.editor(
+				"Goal intake: enter an objective, a done condition and a turn cap",
+				JSON.stringify(prefill, null, 2),
+				{ signal: attempt.controller.signal },
+			);
+			if (input === undefined || !this._isGoalDraftCurrent(attempt)) return;
+			const fields = parseGoalIntake(input);
+			if (
+				legacy?.objective === fields.objective &&
+				legacy.tokenBudget !== undefined &&
+				legacy.tokensUsed >= legacy.tokenBudget &&
+				(fields.tokenBudget === undefined || fields.tokenBudget <= legacy.tokensUsed)
+			) {
+				throw new Error("Raise the spent token budget explicitly before resubmitting /goal.");
+			}
+			const model = this.model;
+			if (!model) throw new Error("Select a model and resubmit /goal.");
+			const auth = await this._modelRegistry.getApiKeyAndHeaders(model);
+			if (!this._isGoalDraftCurrent(attempt)) return;
+			if (!auth.ok) throw new Error("Drafting was unavailable. Check model access and resubmit /goal.");
+			const signal = AbortSignal.any([attempt.controller.signal, AbortSignal.timeout(GOAL_DRAFT_TIMEOUT_MS)]);
+			let result: AssistantMessage | undefined;
+			try {
+				result = await completeSimple(
+					model,
+					{
+						systemPrompt:
+							"Propose a goal contract as JSON with criteria, exclusions, stopAndAsk, and optional tracker. Criteria have an id, kind (command, artifact, prose, or unsupported), and command, path, or text as appropriate. Do not run any checks.",
+						messages: [
+							{
+								role: "user",
+								content: JSON.stringify({ ...fields, workspace: basename(this._cwd) }),
+								timestamp: 0,
+							},
+						],
+					},
+					{ apiKey: auth.apiKey, headers: auth.headers, signal, timeoutMs: GOAL_DRAFT_TIMEOUT_MS },
+				);
+			} finally {
+				if (this.sessionId === attempt.sessionId) {
+					// The attempt receipt is audit-only. Only the confirmed revision can charge a goal.
+					const direct = result?.usage;
+					const usage =
+						direct &&
+						(direct.input > 0 ||
+							direct.output > 0 ||
+							(result?.stopReason !== "error" && result?.stopReason !== "aborted"))
+							? { input: direct.input, output: direct.output }
+							: null;
+					this.sessionManager.appendCustomEntryWithRollback(GOAL_DRAFT_USAGE_CUSTOM_TYPE, {
+						attemptId: attempt.id,
+						usage,
+					});
+				}
+			}
+			if (!this._isGoalDraftCurrent(attempt)) return;
+			if (signal.aborted || result.stopReason === "aborted" || result.stopReason === "error")
+				throw new Error("Drafting was unavailable. Clarify and resubmit /goal.");
+			const text = result.content
+				.filter((block) => block.type === "text")
+				.map((block) => block.text)
+				.join("");
+			let contract = parseGoalProposal(text, fields, attempt.id);
+			if (ui.select) {
+				const choice = await ui.select("Drafted goal", ["Review and confirm", "Edit proposal", "Cancel"], {
+					signal: attempt.controller.signal,
+				});
+				if (!this._isGoalDraftCurrent(attempt)) return;
+				if (choice === "Edit proposal") {
+					const edited = await ui.editor("Edit goal proposal", JSON.stringify(contract, null, 2), {
+						signal: attempt.controller.signal,
+					});
+					if (edited === undefined || !this._isGoalDraftCurrent(attempt)) return;
+					contract = parseGoalProposal(edited, fields, attempt.id, "editor");
+				} else if (choice !== "Review and confirm") {
+					return;
+				}
+			}
+			if (
+				!(await ui.confirm("Confirm goal contract", previewGoal(fields, contract, this._cwd), {
+					signal: attempt.controller.signal,
+				}))
+			)
+				return;
+			const fence = await this._acquireSessionActionCommitFence();
+			try {
+				if (!this._isGoalDraftCurrent(attempt)) return;
+				const goal = confirmedGoal(
+					fields,
+					contract,
+					previous,
+					goalTokenDeltaForUsage(result.usage),
+					randomUUID(),
+					Date.now(),
+				);
+				this._setGoalState(goal);
+				this._clearQueuedGoalContexts();
+				if (goal.active) {
+					this._runOrQueueGoalContext();
+					this._scheduleSessionInputPump();
+				}
+				report();
+			} finally {
+				fence.release();
+			}
+		} catch (error) {
+			if (this._isGoalDraftCurrent(attempt))
+				ui?.notify(`Goal intake failed: ${this._asError(error).message}`, "warning");
+		} finally {
+			boundSignal?.removeEventListener("abort", retire);
+			if (this._pendingGoalDraft === attempt) this._retireGoalDraft();
+			ui?.settled?.();
 		}
-		this._setGoalState({
-			...nextGoal,
-			active: false,
-			status: "budget_limited",
-			lastReason: `Reached ${nextGoal.tokenBudget} token goal budget`,
-			lastError: undefined,
-		});
-		return true;
 	}
 
 	private get _steeringStopPending(): boolean {
+		const stopsRun = (action: QueuedSessionAction) => {
+			if (!this._runningGoal || this._interruptsGoal(action)) return true;
+			const input = action.payload;
+			return (
+				input.kind === "session_command" &&
+				input.command.name === "goal" &&
+				/^(pause|clear|stop)$/i.test(input.command.args) &&
+				this._isCurrentGoalEditorStamp(this._goalEditorStamps.get(action), input.text)
+			);
+		};
 		return (
-			this._actionStore.queuedActions("next_turn_boundary").length > 0 ||
+			this._actionStore.queuedActions("next_turn_boundary").some(stopsRun) ||
 			this._actionStore
 				.activeActions("next_turn_boundary")
 				.some(
 					(action) =>
 						action.payload.kind === "turn" &&
+						stopsRun(action) &&
 						(action.lifecycle.state === "selected" || action.lifecycle.state === "preparing"),
 				)
 		);
@@ -3603,21 +3923,8 @@ export class AgentSession {
 	}
 
 	private async _shouldStopAfterTurn(context: ShouldStopAfterTurnContext): Promise<boolean> {
-		if (this._stopGoalContinuationForTerminalMessage(context.message)) {
-			return true;
-		}
-		try {
-			if (this._accountGoalUsageForAssistantMessage(context.message)) {
-				const message = createGoalContextMessage(this._goalState, "budget_limit");
-				const normalized = normalizeMessageContent(message.content);
-				await this._queuePreparedPrompt("steer", normalized.text, normalized.images, {
-					message,
-					resumeIfIdle: true,
-				});
-			}
-		} catch {
-			// Goal accounting must not interrupt the core agent loop.
-		}
+		if (this._runningGoal && !this._canRunGoal(this._runningGoal.owner)) return true;
+		if (context.message.stopReason === "error" || context.message.stopReason === "aborted") return true;
 		// Serialized refine checkpoint: in print/headless mode, run refinement
 		// planning+apply synchronously here — the quiescent boundary between
 		// turns — so it never overlaps the primary model request.
@@ -3635,7 +3942,8 @@ export class AgentSession {
 		}
 		// Steering stops continuation only after mandatory serialized checkpoints.
 		// Returning true here still prevents the agent loop from starting another turn.
-		return this._steeringStopPending;
+		if (this._steeringStopPending) return true;
+		return false;
 	}
 
 	private async _shouldStopForThresholdCompaction(context: ShouldStopAfterTurnContext): Promise<boolean> {
@@ -4178,6 +4486,8 @@ export class AgentSession {
 	private async _queueAutonomousContinuationForThresholdCompaction(
 		message: AssistantMessage,
 	): Promise<AgentMessage | undefined> {
+		// Compaction may still run after cutoff, but must not turn owned work into an autonomous request.
+		if (this._runningGoal) return undefined;
 		const queuedMessage = this._queuedAutonomousThresholdContinuations.get(message);
 		if (queuedMessage && this._postCompactionContinuationMessages.includes(queuedMessage)) {
 			return queuedMessage;
@@ -4219,10 +4529,11 @@ export class AgentSession {
 	// The role heuristic reads an assistant-last threshold stop as "task finished" and
 	// agent.continue() cannot resume from it, so the goal continuation is queued as a session input.
 	private _queueGoalContinuationForThresholdCompaction(message: AssistantMessage): boolean {
+		const owner = this._runningGoal?.owner;
 		if (message.stopReason === "error" || message.stopReason === "aborted") {
 			return false;
 		}
-		if (this._goalState.status !== "active" || !this._goalState.objective) {
+		if (!this._canContinueGoal(owner) || !this._goalState.objective) {
 			return false;
 		}
 		const alreadyQueued = this._queuedGoalThresholdContinuation;
@@ -4243,17 +4554,19 @@ export class AgentSession {
 		}
 		try {
 			this._ensureGoalRuntimeActive();
-			this._setGoalState({
-				...this._goalState,
-				continuationsUsed: this._goalState.continuationsUsed + 1,
-				lastReason: undefined,
-				lastError: undefined,
-			});
+			if (!owner)
+				this._setGoalState({
+					...this._goalState,
+					continuationsUsed: this._goalState.continuationsUsed + 1,
+					lastReason: undefined,
+					lastError: undefined,
+				});
 			const goalMessage = createGoalContextMessage(this._goalState, "continuation");
 			const normalized = normalizeMessageContent(goalMessage.content);
 			this._admitSessionInput(
 				this._createPreparedTurnAction("followUp", normalized.text, normalized.images, {
 					message: goalMessage,
+					goalTurn: owner && { owner, countContinuationOnStart: true },
 				}),
 			);
 			this._queuedGoalThresholdContinuation = goalMessage;
@@ -4263,8 +4576,7 @@ export class AgentSession {
 		}
 	}
 
-	// Withdraws a goal continuation queued for a threshold compaction the user cancelled,
-	// rolling back the continuationsUsed increment so the next natural stop re-queues it.
+	// Withdraw the undispatched successor when threshold compaction is cancelled.
 	private _clearQueuedGoalContinuationAfterCancelledThresholdCompaction(
 		queuedGoalContinuation: AgentMessage | undefined,
 	): void {
@@ -4272,12 +4584,15 @@ export class AgentSession {
 		const cancelled = this._cancelSessionActions(
 			(action) => action.payload.kind === "turn" && primaryDeliveryRecord(action).message === queuedGoalContinuation,
 			new Error("Queued goal continuation was cleared before delivery."),
+			undefined,
+			false,
 		);
 		this._queuedGoalThresholdContinuation = undefined;
-		// A stale marker (continuation already consumed) matches no action; only an
-		// actual cancellation may roll back its queue-time continuationsUsed increment.
 		if (cancelled.length === 0) return;
-		this._setGoalState({ ...this._goalState, continuationsUsed: this._goalState.continuationsUsed - 1 });
+		if (cancelled.some((action) => action.payload.kind === "turn" && !action.payload.goalTurn)) {
+			this._setGoalState({ ...this._goalState, continuationsUsed: this._goalState.continuationsUsed - 1 });
+		}
+		this._settleUnownedGoal();
 		this._emitQueueUpdate();
 	}
 
@@ -4342,24 +4657,15 @@ export class AgentSession {
 	 * goal skill). All goal state stays host-side; the kernel only sees the
 	 * serialized snake_case response.
 	 */
-	handleGoalHostRequest(type: string, payload: Record<string, unknown> = {}): GoalHostResponse {
-		if (!this._includeGoals) {
-			throw new Error("goals are disabled in this session");
-		}
+	handleGoalHostRequest(type: string, _payload: Record<string, unknown> = {}): GoalHostResponse {
+		if (!this._includeGoals) throw new Error("goals are disabled in this session");
 		switch (type) {
 			case "goal.get":
-				return goalHostResponse(this.goalState, false);
-			case "goal.create": {
-				if (typeof payload.objective !== "string") {
-					throw new Error("goal.create objective must be a string");
-				}
-				if (payload.token_budget !== undefined && typeof payload.token_budget !== "number") {
-					throw new Error("goal.create token_budget must be an integer when provided");
-				}
-				return goalHostResponse(this._createGoalFromHost(payload.objective, payload.token_budget), false);
-			}
+				return goalHostResponse(this.goalState);
+			case "goal.create":
+				throw new Error(GOAL_INTAKE_REFUSAL);
 			case "goal.complete":
-				return goalHostResponse(this._completeGoalFromHost(), true);
+				throw new Error(GOAL_COMPLETION_REFUSAL);
 			default:
 				throw new Error(`unknown goal request type "${type}"`);
 		}
@@ -4507,6 +4813,9 @@ export class AgentSession {
 				};
 			}
 			case "rlm_heartbeat.create": {
+				if (this.isStreaming && (this._runningGoal || this._runningGoalTask?.goalOwner)) {
+					throw new Error("Goal work cannot create an RLM heartbeat. Continue without scheduling a heartbeat.");
+				}
 				if (typeof payload.instruction !== "string") {
 					throw new Error("rlm_heartbeat.create instruction must be a string");
 				}
@@ -4649,53 +4958,9 @@ export class AgentSession {
 		}
 	}
 
-	private _createGoalFromHost(objective: string, tokenBudget: number | undefined): GoalState {
-		switch (this._goalState.status) {
-			case "active":
-				throw new Error(
-					"cannot create a new goal because this thread already has an active goal; run `await goal.complete()` when it is achieved, or ask the user to clear it with /goal clear",
-				);
-			case "paused":
-				throw new Error(
-					"cannot create a new goal because a paused goal exists; ask the user to resume it with /goal resume or clear it with /goal clear",
-				);
-			case "budget_limited":
-				throw new Error(
-					"cannot create a new goal because a budget-limited goal exists; ask the user to resume it with /goal resume or clear it with /goal clear",
-				);
-			default:
-				// idle, or a terminal record (complete / error): nothing pending, start fresh.
-				return this._startGoal(objective, tokenBudget);
-		}
-	}
-
-	private _completeGoalFromHost(): GoalState {
-		if (!this._goalState.objective || this._goalState.status === "idle") {
-			throw new Error("cannot complete goal because this thread has no goal");
-		}
-		const goal = this._goalWithAccountedWallClock();
-		// A turn can cross the budget and complete the goal at once: accounting
-		// runs at message_end, before the completing ipython cell executes, so a
-		// budget-limit context may already be steered. It is stale now — drop it.
-		this._clearQueuedGoalContexts();
-		this._setGoalState({
-			...goal,
-			active: false,
-			status: "complete",
-			lastReason: "Goal achieved",
-			lastError: undefined,
-		});
-		return this._goalState;
-	}
-
-	private async _getGoalContinuationMessages(
-		context: GetContinuationMessagesContext,
-		signal?: AbortSignal,
-	): Promise<AgentMessage[]> {
-		if (this._stopGoalContinuationForTerminalMessage(context.message)) {
-			return [];
-		}
-		if (signal?.aborted || this._goalState.status !== "active" || !this._goalState.objective) {
+	private _getGoalContinuationMessages(context: GetContinuationMessagesContext, signal?: AbortSignal): AgentMessage[] {
+		if (context.message.stopReason === "error" || context.message.stopReason === "aborted") return [];
+		if (signal?.aborted || !this._canContinueGoal(this._runningGoal?.owner) || !this._goalState.objective) {
 			return [];
 		}
 		// Delegating and ending the turn is correct behavior; hold the
@@ -4703,11 +4968,15 @@ export class AgentSession {
 		// handles finish instead of re-prompting a waiting parent.
 		if (this._hasUnsettledRlmQuiescenceWork() || this._hasLiveBackgroundBashHandles()) {
 			this._goalContinuationAwaitsRlmWork = true;
+			this._goalWakeOwner = this._runningGoal?.owner;
 			return [];
 		}
 		this._goalContinuationAwaitsRlmWork = false;
 		try {
 			this._ensureGoalRuntimeActive(context.context);
+			if (this._runningGoal) {
+				return [createGoalContextMessage(this._goalState, "continuation")];
+			}
 			const nextGoal = {
 				...this._goalState,
 				continuationsUsed: this._goalState.continuationsUsed + 1,
@@ -4731,27 +5000,55 @@ export class AgentSession {
 		context: GetContinuationMessagesContext,
 		signal?: AbortSignal,
 	): Promise<AgentMessage[]> {
-		if (this.queuedActionCount > 0) {
+		const owner = this._runningGoal?.owner;
+		if (
+			owner
+				? this._actionStore.queuedActions().some((action) => this._interruptsGoal(action))
+				: this.queuedActionCount > 0
+		) {
 			return [];
 		}
 		const arrivalEpoch = this._sessionInputArrivalEpoch;
+		const goalInterruptEpoch = this._goalInterruptEpoch;
 		const goalSnapshot = this._goalState;
 		const goalAccountingStartedAt = this._goalAccountingStartedAt;
-		if (this._goalState.status === "active" && this._meshFollowUpPending) {
+		if (this._meshFollowUpPending && this._canContinueGoal(owner)) {
+			this._goalWakeOwner = owner;
 			this._goalContinuationAwaitsMesh = true;
 			this._resumeGoalAfterMeshIdle();
 			return [];
 		}
-		this._goalContinuationAwaitsMesh = false;
-		const goalMessages = await this._getGoalContinuationMessages(context, signal);
+		if (!this._goalWakeOwner || owner) this._goalContinuationAwaitsMesh = false;
+		const goalMessages = this._getGoalContinuationMessages(context, signal);
+		if (this._runningGoal && this._goalState.status !== "active") return [];
 		if (goalMessages.length > 0 || signal?.aborted) {
-			if (goalMessages.length > 0 && this._sessionInputArrivalEpoch !== arrivalEpoch) {
+			if (goalMessages.length > 0 && this._goalInterruptEpoch !== goalInterruptEpoch) {
 				this._setGoalState(goalSnapshot);
 				this._goalAccountingStartedAt = goalAccountingStartedAt;
 				return [];
 			}
+			if (
+				owner &&
+				goalMessages.length > 0 &&
+				(this._actionStore.queuedActions().length > 0 ||
+					this._pendingGoalResults.some((result) => result.binding === owner))
+			) {
+				// Run queued non-turn commands and internal notices before the owed successor.
+				const message = goalMessages[0] as CustomMessage;
+				const normalized = normalizeMessageContent(message.content);
+				this._admitSessionInput(
+					this._createPreparedTurnAction("followUp", normalized.text, normalized.images, {
+						message,
+						goalTurn: { owner, countContinuationOnStart: true },
+						resumeIfIdle: true,
+					}),
+				);
+				return [];
+			}
+			if (goalMessages.length > 0 && this._runningGoal) this._runningGoal.countContinuationOnStart = true;
 			return goalMessages;
 		}
+		if (this.queuedActionCount > 0) return [];
 		if (
 			this._autonomousContinuationSuppressionDepth > 0 ||
 			context.newMessages.some((message) => this._autonomousContinuationSuppressedMessages.has(message))
@@ -4896,6 +5193,66 @@ export class AgentSession {
 	}
 
 	private _handleAgentEvent = (event: AgentEvent): void => {
+		const running = this._runningGoal;
+		if (event.type === "turn_start" && !running && this._runningGoalTask?.goalOwner) {
+			this._takeEligibleResults(this._runningGoalTask, this._runningGoalTask);
+		}
+		if (event.type === "turn_start" && running) {
+			if (!this._ownsLiveGoal(running.owner)) {
+				throw new Error("The selected goal revision is no longer live.");
+			}
+			this._takeEligibleResults(running.owner, running, running.turnId === undefined);
+			const turnId = running.turnId ?? randomUUID();
+			const goal = this._goalState;
+			const next = debitGoalTurn(
+				running.countContinuationOnStart && !running.turnId
+					? { ...goal, continuationsUsed: goal.continuationsUsed + 1, lastReason: undefined, lastError: undefined }
+					: goal,
+				turnId,
+			);
+			try {
+				const file = this.sessionManager.getSessionFile();
+				if (!file || !existsSync(file)) throw new Error("The session has no saved file.");
+				if (next !== this._goalState) this._setGoalState(next);
+			} catch (cause) {
+				const failed = failGoalDebit(this._goalState);
+				this._setGoalState(failed, { persist: false });
+				throw new Error(failed.lastError, { cause });
+			}
+			running.turnId = turnId;
+			running.countContinuationOnStart = false;
+		} else if (
+			event.type === "message_end" &&
+			running?.turnId &&
+			event.message.role === "assistant" &&
+			event.message.stopReason !== "error" &&
+			event.message.stopReason !== "aborted" &&
+			ownsGoal(this._goalState, running.owner, this._goalBranchVersion) &&
+			!this._goalAccountedAssistantMessages.has(event.message)
+		) {
+			this._setGoalState(chargeGoalResponse(this._goalWithAccountedWallClock(), event.message.usage));
+			this._goalAccountedAssistantMessages.add(event.message);
+		} else if (
+			event.type === "turn_end" &&
+			running &&
+			event.message.stopReason !== "error" &&
+			event.message.stopReason !== "aborted"
+		) {
+			running.turnId = undefined;
+			this._returnUncommittedGoalResults();
+			this._goalResultReservation = undefined;
+		}
+		if (event.type === "agent_end") this._returnUncommittedGoalResults();
+		if (
+			event.type === "turn_end" &&
+			!running &&
+			this._runningGoalTask?.goalOwner &&
+			event.message.stopReason !== "error" &&
+			event.message.stopReason !== "aborted"
+		) {
+			this._returnUncommittedGoalResults();
+			this._goalResultReservation = undefined;
+		}
 		if (event.type === "agent_end" || event.type === "agent_start") {
 			this._guardedStage = undefined;
 			this._guardedStagedRun = undefined;
@@ -5218,14 +5575,6 @@ export class AgentSession {
 					// A parked session that completes a model call has its quota back:
 					// clear the park (cancelling the pending wake) and resume the task.
 					await this._completeQuotaParkResume();
-				}
-				if (this._accountGoalUsageForAssistantMessage(assistantMsg)) {
-					const message = createGoalContextMessage(this._goalState, "budget_limit");
-					const normalized = normalizeMessageContent(message.content);
-					await this._queuePreparedPrompt("steer", normalized.text, normalized.images, {
-						message,
-						resumeIfIdle: true,
-					});
 				}
 			}
 		}
@@ -5694,6 +6043,8 @@ export class AgentSession {
 			this._pendingRequestedRefine = undefined;
 			this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 			this._autoRefineBranchVersion++;
+			this._goalBranchVersion++;
+			this._goalRunOwner = undefined;
 			this._cancelActiveRlmChildRuns("Parent session disposed");
 			for (const unsubscribe of this._rlmChildUnsubscribes.values()) {
 				unsubscribe();
@@ -6554,6 +6905,39 @@ export class AgentSession {
 	 * @throws Error if streaming and no streamingBehavior specified
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
+	async promptFromGoalEditor(text: string, options?: PromptOptions, ui?: GoalEditorUi): Promise<void> {
+		if (parseSessionSlashCommand(text)?.name !== "goal") return this.prompt(text, options);
+		return this.prepareGoalEditorPrompt(text, options, ui)();
+	}
+
+	/** Capture the host stamp before displaying a daemon form, not when its reply arrives. */
+	prepareGoalEditorPrompt(
+		text: string,
+		options?: PromptOptions,
+		ui?: GoalEditorUi,
+	): (() => Promise<void>) & { isCurrent(): boolean } {
+		const goalEditorStamp: GoalEditorStamp = {
+			text,
+			ui,
+			signal: options?.signal,
+			sessionId: this.sessionId,
+			branch: this._goalBranchVersion,
+			revision: this._goalState.contract?.revision,
+			attempt: this._pendingGoalDraft,
+			maxTurns: this._goalState.maxTurns,
+			lastLogicalTurnId: this._goalState.lastLogicalTurnId,
+		};
+		let submitted = false;
+		const isCurrent = () =>
+			!submitted && !this._disposed && !this._disposing && this._isCurrentGoalEditorStamp(goalEditorStamp, text);
+		const submit = async () => {
+			if (submitted) throw new Error("This goal editor control was already submitted.");
+			submitted = true;
+			await this._prompt(text, { ...options, goalEditorStamp });
+		};
+		return Object.assign(submit, { isCurrent });
+	}
+
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		return this._prompt(text, options);
 	}
@@ -6563,6 +6947,10 @@ export class AgentSession {
 	}
 
 	async promptAndWait(text: string, options?: PromptOptions): Promise<void> {
+		return this._promptAndWait(text, options);
+	}
+
+	private async _promptAndWait(text: string, options?: InternalPromptOptions): Promise<void> {
 		const agentMessageId = options?.agentMessageId ?? `prompt-wait:${randomUUID()}`;
 		if (this._agentMessageOutcomes.get(agentMessageId)?.completion?.deferred) {
 			throw new Error(`Prompt completion id is already in use: ${agentMessageId}`);
@@ -6574,7 +6962,7 @@ export class AgentSession {
 		const signal = options?.signal;
 		let cancelQueuedPrompt: (() => void) | undefined;
 		try {
-			await this.promptUntilAccepted(text, { ...options, agentMessageId });
+			await this._prompt(text, { ...options, agentMessageId, returnAfterAccepted: true });
 			if (signal) {
 				cancelQueuedPrompt = () => {
 					const error = new Error("Prompt was cancelled before it started.");
@@ -6600,7 +6988,17 @@ export class AgentSession {
 		}
 	}
 
-	async acceptAgentMessagePrompt(text: string, options?: PromptOptions): Promise<void> {
+	captureDelegatedGoalResult(): DelegatedGoalResult | undefined {
+		const task = this.isStreaming ? this._runningGoalTask : undefined;
+		if (!task?.goalOwner) return undefined;
+		return { owner: task.goalOwner, producer: task };
+	}
+
+	async acceptAgentMessagePrompt(
+		text: string,
+		options?: PromptOptions,
+		goalResult?: DelegatedGoalResult,
+	): Promise<void> {
 		if (this._pendingStopNote) await this._pendingStopNote;
 		const customMessage =
 			options?.customMessage && isAgentSessionMessage(options.customMessage) ? options.customMessage : undefined;
@@ -6620,6 +7018,19 @@ export class AgentSession {
 				throw new AgentMessageClearedError("Agent message was cleared before admission");
 			}
 		};
+		if (goalResult && customMessage) {
+			// The parent already owns the successor. Carry the reply into it instead of
+			// starting a separate request that consumes the reply without advancing the goal.
+			const fence = await this._acquireSessionActionCommitFence(options?.signal);
+			try {
+				admissionCommitted();
+				this._retainGoalResult(goalResult.owner, goalResult.producer, customMessage);
+				options?.preflightResult?.(true, true);
+				return;
+			} finally {
+				fence.release();
+			}
+		}
 		if (
 			this._sessionInputPumpSuspended &&
 			(this._isBusyForSessionInput("preflight") ||
@@ -6628,7 +7039,7 @@ export class AgentSession {
 			options.streamingBehavior
 		) {
 			admissionCommitted();
-			const queued = await this.queueAgentMessagePrompt(text, options.streamingBehavior, customMessage);
+			const queued = await this.queueAgentMessagePrompt(text, options.streamingBehavior, customMessage, goalResult);
 			options.preflightResult?.(queued, queued);
 			return;
 		}
@@ -6641,6 +7052,7 @@ export class AgentSession {
 			returnAfterAccepted: true,
 			agentMessageId: options?.agentMessageId ?? customMessage?.details.id ?? parseAgentSessionMessagePromptId(text),
 			customMessage,
+			goalResult,
 			admissionCommitted,
 		});
 		if (customMessage?.details.fromRelationship === "parent") this._repliedToParentSinceTask = false;
@@ -6650,12 +7062,18 @@ export class AgentSession {
 		text: string,
 		streamingBehavior: "steer" | "followUp",
 		customMessage?: AgentSessionMessage,
+		goalResult?: DelegatedGoalResult,
 	): Promise<boolean> {
 		const agentMessageId = customMessage?.details.id ?? parseAgentSessionMessagePromptId(text);
+		const terminalNoticeOwner = goalResult?.owner;
+		const goalTask = this._goalTaskForResult(terminalNoticeOwner);
 		if (streamingBehavior === "steer") {
 			await this._queuePreparedPrompt("steer", text, undefined, {
 				agentMessageId,
 				message: customMessage,
+				goalTask,
+				terminalNoticeOwner,
+				interruptsGoal: this._hasGoalOwnershipBoundary() ? !goalResult : undefined,
 			});
 			if (customMessage?.details.fromRelationship === "parent") this._repliedToParentSinceTask = false;
 			return true;
@@ -6663,6 +7081,9 @@ export class AgentSession {
 		const queued = await this._queuePreparedPrompt("followUp", text, undefined, {
 			agentMessageId,
 			message: customMessage,
+			goalTask,
+			terminalNoticeOwner,
+			interruptsGoal: this._hasGoalOwnershipBoundary() ? !goalResult : undefined,
 		});
 		if (queued && customMessage?.details.fromRelationship === "parent") this._repliedToParentSinceTask = false;
 		return queued;
@@ -6673,6 +7094,7 @@ export class AgentSession {
 		await this._promptInjectedMessage(message.content, message, {
 			...options,
 			followUpQueueKey: options?.followUpQueueKey ?? `heartbeat:${job.id}`,
+			interruptsGoal: true,
 			resumeIfIdle: true,
 		});
 	}
@@ -6687,6 +7109,148 @@ export class AgentSession {
 		if (action.payload.kind !== "turn") return false;
 		const message = primaryDeliveryRecord(action).message;
 		return message.role === "custom" && isRlmTerminalNotice(message);
+	}
+
+	private _isLiveResultBinding(binding: GoalResultBinding): boolean {
+		return "settlement" in binding ? binding.canRunGoalTask?.() === true : this._canRunGoal(binding);
+	}
+
+	private _retainGoalResult(binding: GoalResultBinding, producer: RlmChildRun, message: CustomMessage): void {
+		const result = { id: randomUUID(), binding, producer, message: cloneCustomMessage(message) };
+		if (
+			this._isLiveResultBinding(binding) &&
+			producer.status !== "cancelled" &&
+			!producer.detachedDeletion &&
+			!this._deletedRlmChildIds.has(producer.id)
+		) {
+			this._pendingGoalResults.push(result);
+		} else {
+			this._showRetiredGoalResults([result]);
+		}
+	}
+
+	private _withdrawGoalResults(matches: (result: PendingGoalResult) => boolean): void {
+		const withdrawn: PendingGoalResult[] = [];
+		const keep = (result: PendingGoalResult) => {
+			if (!matches(result)) return true;
+			withdrawn.push(result);
+			return false;
+		};
+		this._pendingGoalResults = this._pendingGoalResults.filter(keep);
+		const reservation = this._goalResultReservation;
+		if (reservation && !reservation.committed) {
+			reservation.results = reservation.results.filter(reservation.inFlight ? keep : (result) => !matches(result));
+		}
+		this._showRetiredGoalResults(withdrawn);
+	}
+
+	private _warnAboutRunningGoalBackgroundCommands(): void {
+		const count = this._ipythonKernelProvisioner?.manager?.backgroundWorkCount ?? 0;
+		if (!count) return;
+		this._appendDurableSessionCommandMessage(
+			`${count} background commands still running; their output runs as ordinary turns`,
+			{ name: "goal", args: "status", text: "/goal status" },
+			true,
+		);
+	}
+
+	private _showRetiredGoalResults(results: PendingGoalResult[]): void {
+		for (const { message } of results) {
+			const evidence = { ...message, customType: RECOVERED_GOAL_CHILD_NOTICE, display: true };
+			this.agent.state.messages.push(evidence);
+			this._emit({ type: "message_start", message: evidence });
+			this._emit({ type: "message_end", message: evidence });
+		}
+	}
+
+	private _takeEligibleResults(binding: GoalResultBinding, turn: GoalTurn | RlmChildRun, canTakeNew = true): void {
+		const previous = this._goalResultReservation;
+		if (previous?.turn === turn && (previous.inFlight || previous.committed)) return;
+		if (!this._isLiveResultBinding(binding)) return;
+		const results =
+			previous?.turn === turn
+				? previous.results
+				: canTakeNew
+					? this._pendingGoalResults.filter((result) => result.binding === binding)
+					: [];
+		if (results.length === 0) return;
+		const ids = new Set(results.map(({ id }) => id));
+		this._pendingGoalResults = this._pendingGoalResults.filter(({ id }) => !ids.has(id));
+		this._goalResultReservation = { binding, turn, results, inFlight: true };
+	}
+
+	private _retireGoalResults(preserveFinalReservation = false): void {
+		const pending = this._pendingGoalResults;
+		this._pendingGoalResults = [];
+		if (!preserveFinalReservation) {
+			const reservation = this._goalResultReservation;
+			this._goalResultReservation = undefined;
+			if (reservation?.inFlight && !reservation.committed) pending.push(...reservation.results);
+		}
+		this._showRetiredGoalResults(pending);
+	}
+
+	private _returnUncommittedGoalResults(): void {
+		const reservation = this._goalResultReservation;
+		if (!reservation?.inFlight || reservation.committed) return;
+		reservation.inFlight = false;
+		if (this._isLiveResultBinding(reservation.binding)) {
+			this._pendingGoalResults.unshift(...reservation.results);
+		} else {
+			this._goalResultReservation = undefined;
+			this._showRetiredGoalResults(reservation.results);
+		}
+	}
+
+	private async _commitGoalResultCarrier(
+		messages: AgentMessage[],
+		transformed: AgentMessage[],
+		signal?: AbortSignal,
+	): Promise<AgentMessage[]> {
+		const reservation = this._goalResultReservation;
+		if (!reservation?.inFlight || reservation.committed) return transformed;
+		const owner = this._runningGoal?.owner ?? this._runningGoalTask;
+		if (reservation.binding !== owner || reservation.turn !== (this._runningGoal ?? this._runningGoalTask))
+			return transformed;
+		// Inputs are published asynchronously. Keep the carrying entry after its primary input.
+		await this._agentEventQueue;
+		signal?.throwIfAborted();
+		if (this._goalResultReservation !== reservation) throw new Error("Goal result handoff was retired.");
+		if (reservation.results.length === 0) return transformed;
+		if ("settlement" in reservation.binding && !this._isLiveResultBinding(reservation.binding)) {
+			this._withdrawGoalResults((result) => result.binding === reservation.binding);
+			throw new Error("The delegated goal task no longer admits delivery.");
+		}
+		const carrier: CustomMessage = {
+			role: "custom",
+			customType: RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+			content: reservation.results.flatMap(({ message }) =>
+				typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content,
+			),
+			details: { resultIds: reservation.results.map(({ id }) => id) },
+			display: true,
+			timestamp: Date.now(),
+		};
+		const entryId = this.sessionManager.appendCustomMessageEntryWithRollback(
+			carrier.customType,
+			carrier.content,
+			carrier.display,
+			carrier.details,
+		);
+		if (!this.sessionManager.isEntryPersisted(entryId)) throw new Error("Goal result was not persisted.");
+		reservation.committed = carrier;
+		this.agent.state.messages.push(carrier);
+		if (messages !== this.agent.state.messages) messages.push(carrier);
+		this._emit({ type: "message_start", message: carrier });
+		this._emit({ type: "message_end", message: carrier });
+		return transformed === messages || transformed === this.agent.state.messages
+			? transformed
+			: [...transformed, carrier];
+	}
+
+	private _goalTaskForResult(owner: GoalOwner | undefined): RlmChildRun | undefined {
+		const task = this._rlmSpawnRun;
+		return owner && task?.goalOwner === owner && task.canRunGoalTask?.() ? task : undefined;
 	}
 
 	private _hasDeferredRlmTerminalNotices(): boolean {
@@ -6772,12 +7336,19 @@ export class AgentSession {
 		return undefined;
 	}
 
-	private async _deferRlmTerminalNotice(message: CustomMessage): Promise<void> {
+	private async _deferRlmTerminalNotice(
+		message: CustomMessage,
+		owned?: { binding: GoalResultBinding; producer: RlmChildRun },
+	): Promise<void> {
 		this._assertRlmTerminalNotice(message);
 		const fence = await this._acquireRlmTerminalNoticeRetentionFence();
 		if (!fence) return;
 		try {
 			if (this._disposed || this._disposing) return;
+			if (owned) {
+				this._retainGoalResult(owned.binding, owned.producer, message);
+				return;
+			}
 			this._pendingNextTurnMessages.push(cloneCustomMessage(message));
 			this._flushDeferredRlmTerminalNotices();
 		} finally {
@@ -6840,7 +7411,11 @@ export class AgentSession {
 	private async _promptInjectedMessage(
 		text: string,
 		message: CustomMessage,
-		options?: InternalPromptOptions & { executionPolicy?: TurnExecutionPolicy },
+		options?: InternalPromptOptions & {
+			executionPolicy?: TurnExecutionPolicy;
+			terminalNoticeOwner?: GoalOwner;
+			interruptsGoal?: boolean;
+		},
 	): Promise<void> {
 		if (!this.isStreaming && options?.resumeIfIdle) this._resumeSessionInputAdmission();
 		const admissionEpoch = this._sessionInputPumpEpoch;
@@ -6873,6 +7448,8 @@ export class AgentSession {
 				recoveredPrefixes,
 				queueKey: options?.followUpQueueKey,
 				previewLabel: injectedMessagePreviewLabel(message),
+				terminalNoticeOwner: options?.terminalNoticeOwner,
+				interruptsGoal: options?.interruptsGoal,
 				suppressAutonomousContinuation: options?.suppressAutonomousContinuation,
 				resumeIfIdle:
 					!visibleQueued ||
@@ -6952,6 +7529,16 @@ export class AgentSession {
 					throw new Error("Session input was invalidated before admission");
 				}
 				options?.admissionCommitted?.();
+				if (this._bootstrapGoalNoticePending) {
+					this._appendDurableSessionCommandMessage(
+						GOAL_INTAKE_REFUSAL,
+						{ name: "goal", args: "", text: "/goal" },
+						true,
+						false,
+						true,
+					);
+					this._bootstrapGoalNoticePending = false;
+				}
 				const isInternalPrompt = options?.internalPrompt === true;
 				const expandPromptTemplates = isInternalPrompt ? false : (options?.expandPromptTemplates ?? true);
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
@@ -6989,6 +7576,20 @@ export class AgentSession {
 				const wasRuntimeBusy = this.isStreaming || this.isCompacting || this.isRetrying || this.isBashRunning;
 				const wasBusy = wasRuntimeBusy || pendingOwnedWork;
 				if (normalized.kind === "sessionCommand") {
+					if (normalized.command.name === "goal" && normalized.command.args.toLowerCase() === "status") {
+						try {
+							this._appendDurableSessionCommandMessage(normalized.text, normalized.command, false);
+							this._emitGoalUpdate();
+							this._reportGoalStatus(normalized.command);
+						} finally {
+							options?.goalEditorStamp?.ui?.settled?.();
+						}
+						commitFence?.release();
+						reportPreflight(true);
+						this._settleAgentMessage(options?.agentMessageId, "delivery");
+						this._settleAgentMessage(options?.agentMessageId, "completion");
+						return;
+					}
 					const schedule = options?.streamingBehavior ?? (this.isStreaming ? "steer" : "followUp");
 					const action = this._createSessionCommandAction(
 						normalized.text,
@@ -7001,12 +7602,18 @@ export class AgentSession {
 							priority: options?.priority,
 						},
 					);
+					if (options?.goalEditorStamp && normalized.command.name === "goal") {
+						this._goalEditorStamps.set(action, options.goalEditorStamp);
+					}
 					const result = this._admitSessionInput(action, {
 						immediatelyEligible: !wasBusy && this._canStartSessionActionImmediately(),
 					});
 					commitFence?.release();
 					reportPreflight(result.accepted, result.disposition === "queued");
-					if (!result.accepted || !result.ticket) return;
+					if (!result.accepted || !result.ticket) {
+						this._takeGoalEditorStamp(action)?.ui?.settled?.();
+						return;
+					}
 					if (options?.returnAfterAccepted) {
 						if (result.disposition === "starts_when_admitted") await result.ticket.delivered;
 						return;
@@ -7040,6 +7647,11 @@ export class AgentSession {
 							timestamp: Date.now(),
 						} satisfies UserMessage);
 				const acceptedAgentMessage = options?.skipPrePromptWork === true && options.returnAfterAccepted === true;
+				const preservesMeshWait =
+					acceptedAgentMessage &&
+					this._goalContinuationAwaitsMesh &&
+					isAgentSessionMessage(primaryMessage) &&
+					primaryMessage.details.deliveryMode === "follow_up";
 				const prefixMessages = visibleQueued ? this._pendingNextTurnMessages.slice() : undefined;
 				const recoveredPrefixes = visibleQueued ? this._recoveredNextTurnMessages.slice() : undefined;
 				const action = this._createPreparedTurnAction(schedule, normalized.text, normalized.images, {
@@ -7047,6 +7659,11 @@ export class AgentSession {
 					queueKey: options?.followUpQueueKey,
 					content,
 					message: primaryMessage,
+					goalTask: options?.goalTask ?? this._goalTaskForResult(options?.goalResult?.owner),
+					terminalNoticeOwner: options?.goalResult?.owner,
+					interruptsGoal: this._hasGoalOwnershipBoundary()
+						? !options?.goalResult && !options?.goalTask?.goalOwner && !preservesMeshWait
+						: undefined,
 					prefixMessages,
 					recoveredPrefixes,
 					suppressAutonomousContinuation: options?.suppressAutonomousContinuation,
@@ -7075,7 +7692,6 @@ export class AgentSession {
 					parkedPrefixCount: prefixMessages?.length,
 					parkedRecoveredCount: recoveredPrefixes?.length,
 				});
-				if (result.accepted && !acceptedAgentMessage && action.priority === "user") this._resumeStopPausedGoal();
 				commitFence?.release();
 				if (!result.accepted || !result.ticket) {
 					reportPreflight(false, false);
@@ -7317,6 +7933,7 @@ export class AgentSession {
 								},
 							},
 							queueVisible: recovered.payload.queueVisible,
+							interruptsGoal: false,
 							acceptedAgentMessage: recovered.payload.acceptedAgentMessage,
 							acceptedBeforeCompletion: recovered.payload.acceptedBeforeCompletion,
 						}
@@ -7591,6 +8208,10 @@ export class AgentSession {
 			priority?: SessionActionPriority;
 			executionPolicy?: TurnExecutionPolicy;
 			queueVisible?: boolean;
+			goalTurn?: GoalTurn;
+			goalTask?: RlmChildRun;
+			terminalNoticeOwner?: GoalOwner;
+			interruptsGoal?: boolean;
 			acceptedAgentMessage?: boolean;
 			acceptedBeforeCompletion?: boolean;
 		},
@@ -7623,6 +8244,12 @@ export class AgentSession {
 			inputId: options.inputId,
 			executionPolicy: options.executionPolicy ?? this._turnExecutionPolicy("queued"),
 			queueVisible: options.queueVisible ?? true,
+			goalTurn: options.goalTurn,
+			goalTask: options.goalTask,
+			terminalNoticeOwner: options.terminalNoticeOwner,
+			interruptsGoal:
+				options.interruptsGoal ??
+				(!options.goalTurn && !options.terminalNoticeOwner && options.queueVisible !== false),
 			acceptedAgentMessage: options.acceptedAgentMessage ?? false,
 			acceptedBeforeCompletion: options.acceptedBeforeCompletion ?? false,
 		};
@@ -7802,6 +8429,7 @@ export class AgentSession {
 			disposition,
 		});
 		this._sessionInputArrivalEpoch++;
+		if (this._interruptsGoal(action)) this._goalInterruptEpoch++;
 		this._emitQueueUpdate();
 		if (
 			!options.restore &&
@@ -7834,6 +8462,10 @@ export class AgentSession {
 			resumeIfIdle?: boolean;
 			source?: InputSource | "internal";
 			priority?: SessionActionPriority;
+			goalTurn?: GoalTurn;
+			goalTask?: RlmChildRun;
+			terminalNoticeOwner?: GoalOwner;
+			interruptsGoal?: boolean;
 			preserveOrder?: boolean;
 		} = {},
 	): Promise<boolean> {
@@ -7899,6 +8531,20 @@ export class AgentSession {
 		this._sessionInputPump.catch(() => {});
 	}
 
+	private _interruptsGoal(action: QueuedSessionAction): boolean {
+		return action.payload.kind === "turn" && action.payload.interruptsGoal;
+	}
+
+	private _yieldReadyGoalContinuations(): void {
+		const ready = this._actionStore.queuedActions();
+		if (!ready.some((action) => this._interruptsGoal(action))) return;
+		this._cancelSessionActions(
+			(action) => action.payload.kind === "turn" && action.payload.goalTurn !== undefined,
+			new Error("Unrelated input took the goal continuation's place."),
+			ready,
+		);
+	}
+
 	private async _pumpSessionInputs(epoch: number): Promise<void> {
 		let blocked = false;
 		try {
@@ -7928,6 +8574,7 @@ export class AgentSession {
 					this._notifySessionInputCheckpointChange();
 					return;
 				}
+				if (!preselected) this._yieldReadyGoalContinuations();
 				const first = preselected ?? this._actionStore.selectFirst();
 				if (!first) return;
 				if (first.payload.kind === "session_command") {
@@ -7943,11 +8590,14 @@ export class AgentSession {
 							? this.steeringMode
 							: this.followUpMode;
 				const actions: QueuedSessionAction[] = [first];
-				while (!preselected && mode === "all") {
+				while (!preselected && !first.payload.goalTurn && mode === "all") {
 					const next = this._actionStore.queuedActions(first.delivery)[0];
 					if (
 						!next ||
 						next.payload.kind !== "turn" ||
+						next.payload.goalTurn !== undefined ||
+						next.payload.goalTask !== first.payload.goalTask ||
+						next.payload.terminalNoticeOwner !== first.payload.terminalNoticeOwner ||
 						(forcedAllSteeringActionIds !== undefined && !forcedAllSteeringActionIds.has(next.id)) ||
 						!turnExecutionPoliciesEqual(first.payload.executionPolicy, next.payload.executionPolicy)
 					) {
@@ -8069,6 +8719,7 @@ export class AgentSession {
 							this._actionStore.releaseTerminal(action);
 						}
 					}
+					this._settleUnownedGoal();
 					this._notifySessionInputCheckpointChange();
 					this._emitQueueUpdate();
 				}
@@ -8122,6 +8773,7 @@ export class AgentSession {
 					ticket.settleCompleted(commandError);
 					this._rejectAgentMessage(action.agentMessageId, commandError);
 				} finally {
+					this._takeGoalEditorStamp(action)?.ui?.settled?.();
 					this._actionStore.releaseTerminal(action);
 					this._notifySessionInputCheckpointChange();
 					this._emitQueueUpdate();
@@ -8130,6 +8782,10 @@ export class AgentSession {
 		} finally {
 			commitFence.release();
 		}
+		const goalWork = this._goalWorkAfterCommit.get(action);
+		this._goalWorkAfterCommit.delete(action);
+		if (goalWork)
+			void goalWork().catch((error) => this._reportSessionCommandFailure(input.command, this._asError(error)));
 	}
 
 	/**
@@ -8273,6 +8929,20 @@ export class AgentSession {
 					) {
 						throw new DeferredSessionInputError("Agent became active before session input handoff");
 					}
+					const goalTurn = turns[0].payload.goalTurn;
+					const goalTask = turns[0].payload.goalTask;
+					if (goalTask?.goalOwner && !goalTask.canRunGoalTask?.()) {
+						throw new Error("The selected delegated task is no longer eligible.");
+					}
+					const owner = goalTurn?.owner;
+					if (owner) {
+						if (!this._canRunGoal(owner)) {
+							throw new Error("The selected goal revision is no longer eligible.");
+						}
+						if (this._actionStore.queuedActions().some((queued) => this._interruptsGoal(queued))) {
+							throw new DeferredSessionInputError("Ordinary input arrived before goal handoff");
+						}
+					}
 					if (executionPolicy.nextTurnContextTiming === "commit") {
 						nextTurnMessages = this._takePendingNextTurnMessages();
 					}
@@ -8328,6 +8998,8 @@ export class AgentSession {
 					// decision and may carry images the session model cannot serve.
 					this.agent.modelOverride = this._imageModelOverrideForTurns(turns, preparedMessages);
 					this._agentStartContinues = false;
+					this._runningGoal = goalTurn;
+					this._runningGoalTask = goalTask;
 					return turns.some((action) => action.suppressAutonomousContinuation)
 						? this._runWithAutonomousContinuationSuppressed(() => this.agent.prompt(preparedMessages))
 						: this.agent.prompt(preparedMessages);
@@ -8392,12 +9064,12 @@ export class AgentSession {
 					displayResult = false;
 					break;
 				}
-				case "goal":
-					await this._handleGoalSlashCommand(input.text, input.images);
-					resultText = this._goalState.objective
-						? `Goal ${this._goalState.status}: ${this._goalState.objective}`
-						: "No active goal.";
+				case "goal": {
+					const report = () => this._reportGoalStatus(input.command);
+					this._handleGoalSlashCommand(input.text, action, report);
+					if (!this._goalWorkAfterCommit.has(action)) report();
 					break;
+				}
 				case "autonomous":
 					await this._handleAutonomousSlashCommand(input.text);
 					break;
@@ -8408,26 +9080,33 @@ export class AgentSession {
 		} catch (error) {
 			if (error instanceof CompactionSkippedError) return;
 			const commandError = error instanceof Error ? error : new Error(String(error));
-			try {
-				this._appendDurableSessionCommandMessage(
-					`Command failed: ${commandError.message}`,
-					input.command,
-					true,
-					true,
-				);
-			} catch {
-				// The result row is also the command-correlated UI settle edge.
-				const message = createSessionSlashCommandResultMessage(`Command failed: ${commandError.message}`, {
-					command: input.command,
-					success: false,
-					severity: "error",
-					error: commandError.message,
-				});
-				this._emit({ type: "message_start", message });
-				this._emit({ type: "message_end", message });
-			}
+			this._reportSessionCommandFailure(input.command, commandError);
 			throw commandError;
 		}
+	}
+
+	private _reportSessionCommandFailure(command: SessionSlashCommand, commandError: Error): void {
+		try {
+			this._appendDurableSessionCommandMessage(`Command failed: ${commandError.message}`, command, true, true);
+		} catch {
+			// The result row is also the command-correlated UI settle edge.
+			const message = createSessionSlashCommandResultMessage(`Command failed: ${commandError.message}`, {
+				command: command,
+				success: false,
+				severity: "error",
+				error: commandError.message,
+			});
+			this._emit({ type: "message_start", message });
+			this._emit({ type: "message_end", message });
+		}
+	}
+
+	private _reportGoalStatus(command: SessionSlashCommand): void {
+		this._appendDurableSessionCommandMessage(
+			this._goalState.objective ? `Goal ${this._goalState.status}: ${this._goalState.objective}` : "No active goal.",
+			command,
+			true,
+		);
 	}
 
 	private _appendDurableSessionCommandMessage(
@@ -8806,6 +9485,8 @@ export class AgentSession {
 		}
 		const images = mutation.images?.map((image) => ({ ...image }));
 		if (item.payload.kind === "session_command") {
+			const stamp = this._goalEditorStamps.get(item);
+			if (stamp && stamp.text !== mutation.text) return "rejected";
 			const command = parseSessionSlashCommand(mutation.text);
 			if (!command) return "invalid";
 			item.payload.text = mutation.text;
@@ -8918,6 +9599,35 @@ export class AgentSession {
 		return visibleSessionActionProjection(this._actionStore.queuedActions("when_run_idle")).map(
 			queuedAgentMessagePreview,
 		);
+	}
+
+	private _hasPendingOwnedGoalWork(): boolean {
+		const isCurrent = (owner: GoalOwner | undefined): boolean => !!owner && this._ownsLiveGoal(owner);
+		return (
+			((this._goalContinuationAwaitsMesh || this._goalContinuationAwaitsRlmWork) &&
+				isCurrent(this._goalWakeOwner)) ||
+			isCurrent(this._retryBackoff?.goalTurn?.owner) ||
+			isCurrent(this._directContinuation?.goalTurn?.owner) ||
+			(this._postCompactionContinuationScheduled &&
+				isCurrent(this._postCompactionContinuationSettlement?.goalTurn?.owner)) ||
+			(this.isStreaming && isCurrent(this._runningGoal?.owner)) ||
+			this._actionStore
+				.unfinishedActions()
+				.some((action) => action.payload.kind === "turn" && isCurrent(action.payload.goalTurn?.owner)) ||
+			[...this._activeRlmChildRuns.values()].some(
+				(run) => (run.status === "queued" || run.status === "running") && isCurrent(run.goalOwner),
+			)
+		);
+	}
+
+	private _hasGoalOwnershipBoundary(): boolean {
+		return !!this._goalState.contract || this._rlmSpawnRun?.canRunGoalTask?.() === true;
+	}
+
+	private _withoutRecoveryEvidence(messages: AgentMessage[]): AgentMessage[] {
+		const isEvidence = (message: AgentMessage) =>
+			message.role === "custom" && message.customType === RECOVERED_GOAL_CHILD_NOTICE;
+		return messages.some(isEvidence) ? messages.filter((message) => !isEvidence(message)) : messages;
 	}
 
 	getSessionActionRecoverySnapshot(): SessionActionRecoverySnapshot {
@@ -9072,6 +9782,9 @@ export class AgentSession {
 				if (signal?.aborted) throw new Error("Update restart preparation cancelled");
 				await waitForPromiseOrAbort(this._agentEventQueue, signal, "Update restart preparation cancelled");
 				if (signal?.aborted) throw new Error("Update restart preparation cancelled");
+				if (this._queuedWorkPauses.size > 0 && this._goalState.status === "active" && this._goalState.contract) {
+					this._pauseGoal("Interrupted by restart. Use /goal resume to continue.");
+				}
 				this.sessionManager.flushNow();
 				return;
 			} finally {
@@ -9374,6 +10087,7 @@ export class AgentSession {
 	}
 
 	requestAbort(options: { userStop?: boolean } = {}): void {
+		this._retireGoalDraft();
 		const userStop = options.userStop === true && this.isSessionActive;
 		for (const run of [...this._unsettledRlmChildRuns]) {
 			if (run.status === "cancelled") this._abandonRlmRunForQuiescence(run);
@@ -9399,16 +10113,28 @@ export class AgentSession {
 		this.abortBash();
 		this._pendingRequestedRefine = undefined;
 		this._autoRefineBranchVersion++;
+		this._goalBranchVersion++;
+		this._goalRunOwner = undefined;
+		const pauseOnStop = userStop && this._goalState.status === "active";
+		if (!pauseOnStop) {
+			try {
+				this._clearQueuedGoalContexts();
+			} catch (error) {
+				this._surfaceSessionInputError(error);
+			}
+		}
 		this._autoRefineReviewAbort?.abort();
 		this._refineAbortController?.abort();
 		this.agent.abort();
 		this._goalContinuationAwaitsMesh = false;
-		if (userStop && this._goalState.status === "active") {
+		if (pauseOnStop) {
 			try {
 				this._pauseGoal(GOAL_USER_STOP_PAUSE_REASON);
 			} catch (error) {
 				console.warn(`Warning: Could not persist user stop goal pause: ${this._asError(error).message}`);
 			}
+		} else {
+			this._settleUnownedGoal();
 		}
 		if (userStop && !this._pendingStopNote) {
 			this._pendingStopNote = this.agent
@@ -9489,8 +10215,7 @@ export class AgentSession {
 		}
 		this._forcedAllSteeringActionIds = new Set(queuedSteering.map((action) => action.id));
 		this.requestAbort({ userStop: true });
-		// Sending queued user steering redirects the goal rather than stopping it.
-		if (queuedSteering.some((action) => action.priority === "user")) this._resumeStopPausedGoal();
+		// Deliver steering as ordinary work without releasing the goal hold.
 		this.resumeQueuedWork();
 		return true;
 	}
@@ -10024,8 +10749,9 @@ export class AgentSession {
 		if (options.skipAbort && this.isStreaming) {
 			throw new Error("Cannot compact without aborting while the agent is running.");
 		}
-		const hadPostCompactionContinue = this._postCompactionContinuationScheduled;
-		const continueAfterSessionInput = this._postCompactionContinuationSettlement?.continueAfterSessionInput ?? false;
+		const pendingContinue = this._postCompactionContinuationScheduled
+			? this._postCompactionContinuationSettlement
+			: undefined;
 		this._disconnectFromAgent();
 		if (!options.skipAbort) await this.abort({ userStop: false });
 		let didCompact = false;
@@ -10095,19 +10821,14 @@ export class AgentSession {
 			this._scheduleSessionInputPump();
 			if (didCompact) {
 				this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
-				if (this._goalState.status === "active" && !compactionAbort.signal.aborted) {
-					this._goalContinuationAwaitsRlmWork ||= !this.agent.hasQueuedMessages();
-					this.resumeQueuedWork();
-					if (this.agent.hasQueuedMessages()) this._schedulePostCompactionContinue();
-				}
-				if (hadPostCompactionContinue) {
-					this._schedulePostCompactionContinue(continueAfterSessionInput);
+				if (pendingContinue) {
+					this._schedulePostCompactionContinue(pendingContinue.continueAfterSessionInput, pendingContinue);
 				}
 				// Queued agent or session-owned inputs resume the loop; defer refine
 				// behind them instead of interleaving it before their turns.
 				this._scheduleAutoRefineAfterCompaction(
 					this._goalContinuationAwaitsRlmWork ||
-						hadPostCompactionContinue ||
+						pendingContinue !== undefined ||
 						this.agent.hasQueuedMessages() ||
 						this.unfinishedActionCount > 0,
 				);
@@ -10359,6 +11080,9 @@ export class AgentSession {
 	}
 
 	private async _invalidatePendingAutoRefineForBranchChange(): Promise<void> {
+		this._retireGoalResults();
+		this._goalBranchVersion++;
+		this._goalRunOwner = undefined;
 		this._autoRefineReviewAbort?.abort();
 		this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 		this._assistantTurnsSinceAutoRefine = 0;
@@ -10439,9 +11163,15 @@ export class AgentSession {
 		this._scheduleAutoRefine("compact");
 	}
 
-	private _schedulePostCompactionContinue(continueAfterSessionInput = false): void {
+	private _schedulePostCompactionContinue(
+		continueAfterSessionInput = false,
+		dispatch?: Pick<PostCompactionContinuationSettlement, "goalTurn" | "goalTask" | "goalInterruptEpoch">,
+	): void {
 		if (!this._postCompactionContinuationSettlement || this._postCompactionContinuationSettlement.settled) {
 			this._postCompactionContinuationSettlement = createPostCompactionContinuationSettlement();
+			this._postCompactionContinuationSettlement.goalTurn = dispatch?.goalTurn;
+			this._postCompactionContinuationSettlement.goalTask = dispatch?.goalTask;
+			this._postCompactionContinuationSettlement.goalInterruptEpoch = dispatch?.goalInterruptEpoch;
 		}
 		const settlement = this._postCompactionContinuationSettlement;
 		settlement.continueAfterSessionInput ||= continueAfterSessionInput;
@@ -10507,6 +11237,15 @@ export class AgentSession {
 					continue;
 				}
 
+				if (
+					settlement.goalInterruptEpoch !== undefined &&
+					(settlement.goalInterruptEpoch !== this._goalInterruptEpoch ||
+						this._actionStore.unfinishedActions().some((action) => this._interruptsGoal(action)))
+				) {
+					this._cancelPostCompactionContinue();
+					this._settleUnownedGoal();
+					return;
+				}
 				continuationMessages = [...this._scheduledPostCompactionContinuationMessages];
 				if (continuationMessages.length > 0 && !this._sessionOwnsScheduledContinuations(continuationMessages)) {
 					this._cancelPostCompactionContinue();
@@ -10518,8 +11257,9 @@ export class AgentSession {
 					waitForSessionInput = true;
 				} else {
 					this._postCompactionContinuationScheduled = false;
-					this._agentStartContinues = true;
-					continuation = this.agent.continue();
+					const goalTurn = settlement.goalTurn;
+					if (goalTurn && !this._canContinueOwnedRun(goalTurn)) return;
+					continuation = this._continueOwnedRun(settlement.goalTurn, settlement.goalTask);
 				}
 			} finally {
 				commitFence.release();
@@ -10560,6 +11300,35 @@ export class AgentSession {
 					this._settlePostCompactionContinue(this._asError(error));
 				}
 				return;
+			}
+		}
+	}
+
+	private _canContinueOwnedRun(turn: GoalTurn): boolean {
+		const goal = this._goalState;
+		return (
+			this._ownsLiveGoal(turn.owner) &&
+			(goal.status === "active" ||
+				(goal.status === "limit_reached" && turn.turnId !== undefined && turn.turnId === goal.lastLogicalTurnId))
+		);
+	}
+
+	private async _continueOwnedRun(goalTurn: GoalTurn | undefined, goalTask?: RlmChildRun): Promise<void> {
+		if ((goalTurn && !this._canContinueOwnedRun(goalTurn)) || (goalTask?.goalOwner && !goalTask.canRunGoalTask?.())) {
+			throw new Error("The goal no longer admits continuation.");
+		}
+		const dispatch = { goalTurn, goalTask };
+		this._directContinuation = dispatch;
+		this._runningGoal = goalTurn;
+		this._runningGoalTask = goalTask;
+		this._agentStartContinues = true;
+		try {
+			await this.agent.continue();
+			if (goalTurn || goalTask?.goalOwner) await this._agentEventQueue;
+		} finally {
+			if (this._directContinuation === dispatch) {
+				this._directContinuation = undefined;
+				if (goalTurn) this._settleUnownedGoal();
 			}
 		}
 	}
@@ -11227,7 +11996,7 @@ export class AgentSession {
 					planningState,
 					history,
 					conversationText: serializeConversationWithoutThinking(
-						convertToLlm(this._maskToolResultMessages(this.agent.state.messages)),
+						convertToLlm(this._withoutRecoveryEvidence(this._maskToolResultMessages(this.agent.state.messages))),
 					).slice(-80_000),
 				},
 				signal,
@@ -11451,6 +12220,16 @@ export class AgentSession {
 		skipAbortedCheck = true,
 		queueAutonomousContinuation = true,
 	): Promise<boolean> {
+		const dispatch =
+			queueAutonomousContinuation && (this._runningGoal || this._runningGoalTask?.goalOwner)
+				? ([
+						{
+							goalTurn: this._runningGoal,
+							goalTask: this._runningGoalTask,
+							goalInterruptEpoch: this._goalInterruptEpoch,
+						},
+					] as const)
+				: ([] as const);
 		// An abort drops any compaction the model requested this turn, even on the
 		// pre-prompt path (skipAbortedCheck=false) which continues to threshold checks.
 		if (assistantMessage.stopReason === "aborted") {
@@ -11523,11 +12302,11 @@ export class AgentSession {
 			if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
 				this.agent.state.messages = messages.slice(0, -1);
 			}
-			return await this._runAutoCompaction("overflow", true);
+			return await this._runAutoCompaction("overflow", true, ...dispatch);
 		}
 
 		if (this._pendingRequestedCompaction !== undefined) {
-			return await this._runAutoCompaction("requested", false);
+			return await this._runAutoCompaction("requested", false, ...dispatch);
 		}
 
 		if (!settings.enabled || assistantIsFromBeforeCompaction) return false;
@@ -11546,7 +12325,7 @@ export class AgentSession {
 			) {
 				this._continueAfterThresholdCompaction = true;
 			}
-			return await this._runAutoCompaction("threshold", false);
+			return await this._runAutoCompaction("threshold", false, ...dispatch);
 		}
 		return false;
 	}
@@ -11612,6 +12391,7 @@ export class AgentSession {
 	private async _runAutoCompaction(
 		reason: "overflow" | "threshold" | "requested",
 		willRetry: boolean,
+		dispatch?: Pick<PostCompactionContinuationSettlement, "goalTurn" | "goalTask" | "goalInterruptEpoch">,
 	): Promise<boolean> {
 		// Any compaction consumes a pending model request and honors its instructions
 		// (overflow recovery can fire first and take the request with it).
@@ -11635,7 +12415,7 @@ export class AgentSession {
 				(reason === "requested" || reason === "threshold") &&
 				(shouldContinueAfterCompaction || this.agent.hasQueuedMessages() || this.hasPendingSessionWork)
 			) {
-				this._schedulePostCompactionContinue(shouldContinueAfterCompaction);
+				this._schedulePostCompactionContinue(shouldContinueAfterCompaction, dispatch);
 			}
 		};
 
@@ -11692,13 +12472,13 @@ export class AgentSession {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
 
-				this._schedulePostCompactionContinue(true);
+				this._schedulePostCompactionContinue(true, dispatch);
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
 				return true;
 			} else if (shouldContinueAfterCompaction || hasQueuedMessages) {
 				// Compaction can intentionally stop a tool loop between turns.
 				// Queued follow-up/steering/custom messages can also be waiting.
-				this._schedulePostCompactionContinue(shouldContinueAfterCompaction);
+				this._schedulePostCompactionContinue(shouldContinueAfterCompaction, dispatch);
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
 			} else {
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
@@ -12867,7 +13647,7 @@ export class AgentSession {
 				tools: [],
 			},
 			convertToLlm: this._convertToLlm,
-			transformContext: this.agent.transformContext,
+			transformContext: this._baseTransformContext,
 			streamFn: this.agent.streamFn,
 			getApiKey: this.agent.getApiKey,
 			onPayload: this.agent.onPayload,
@@ -12938,6 +13718,8 @@ export class AgentSession {
 			return false;
 		}
 		run.status = "cancelled";
+		this._withdrawGoalResults((result) => result.producer === run);
+		run.session?._withdrawGoalResults((result) => result.binding === run);
 		if (this._sessionInputPumpSuspended) this._abandonRlmRunForQuiescence(run);
 		run.error = reason;
 		run.publication.reject(new Error(reason));
@@ -13726,6 +14508,7 @@ export class AgentSession {
 			if (this._cancelRlmChildRun(run, "Deleted by parent orchestrator")) {
 				run.deletionNeedsCompletionNotice = true;
 			} else {
+				this._withdrawGoalResults((result) => result.producer === run);
 				this._emitRlmSubagentRemoval(subagent);
 			}
 			const liveSession = run.session;
@@ -13762,6 +14545,7 @@ export class AgentSession {
 			throw error;
 		}
 		this._deletedRlmChildIds.add(childId);
+		if (retained?.run) this._withdrawGoalResults((result) => result.producer === retained.run);
 		// The receipt promises a collectable cancelled envelope, so a child deleted
 		// without an active run still needs its accepted-delete tombstone.
 		this._removeRlmSubagentTracking(childId, this._runForRetainedRlmChildDeletion(childId, subagent, retained));
@@ -14026,6 +14810,7 @@ export class AgentSession {
 			const run = session._activeRlmChildRuns.get(childId);
 			if (run) {
 				if (run.status !== "running" && run.status !== "queued" && !run.settled) {
+					session._withdrawGoalResults((result) => result.producer === run);
 					if (session._sessionInputPumpSuspended) session._abandonRlmRunForQuiescence(run);
 					else run.suppressTerminalNotice = true;
 					return true;
@@ -14221,6 +15006,17 @@ export class AgentSession {
 		// executing now. A spawn arriving outside an active run (a detached kernel task
 		// firing while the parent is idle) has no such turn; an absent edge beats a wrong one.
 		const spawnedByRequestId = this.isStreaming ? this._semanticEdges.lastTurnRequestId : undefined;
+		const localOwner = this.isStreaming ? this._runningGoal?.owner : undefined;
+		const goalOwner = localOwner;
+		const resultBinding =
+			localOwner ?? (this.isStreaming && this._runningGoalTask?.goalOwner ? this._runningGoalTask : undefined);
+		const canRunGoal = () => localOwner !== undefined && this._canRunGoal(localOwner);
+		const checkGoal = () => {
+			if (goalOwner && !canRunGoal()) {
+				throw new Error("The owning goal no longer admits child work.");
+			}
+		};
+		checkGoal();
 		const { name: rawName, model: rawModel, thinking: rawThinking, ...unsupported } = kwargs;
 		const unsupportedKwargs = Object.keys(unsupported);
 		if (unsupportedKwargs.length > 0) {
@@ -14268,6 +15064,7 @@ export class AgentSession {
 			if (this._disposed || this._disposing) {
 				throw new Error("Cannot spawn a subagent after its parent was disposed");
 			}
+			checkGoal();
 			childSessionDir = this._createChildRlmSessionDir();
 		} catch (error) {
 			releaseReservedSessionName();
@@ -14276,6 +15073,7 @@ export class AgentSession {
 		const childNodeId = basename(childSessionDir);
 		const sessionName = requestedSessionName ?? createDefaultRlmSubagentSessionName(prompt, childNodeId);
 		if (!requestedSessionName) await this._assertRlmSubagentSessionNameAvailable(sessionName);
+		checkGoal();
 		const startedAt = Date.now();
 		const parentAssistantForUsage = this._findLastAssistantMessage();
 		if (parentAssistantForUsage && !this._rlmDurableParentUsage.has(parentAssistantForUsage)) {
@@ -14380,6 +15178,10 @@ export class AgentSession {
 		const startedMonotonicAt = performance.now();
 		const run: RlmChildRun = {
 			id: childNodeId,
+			goalOwner,
+			canRunGoalTask: goalOwner
+				? () => (run.status === "queued" || run.status === "running") && canRunGoal()
+				: undefined,
 			ownerSessionId: this.sessionId,
 			parentTaskAccepted: false,
 			spawnReported: false,
@@ -14403,6 +15205,7 @@ export class AgentSession {
 		};
 		const throwIfCancelled = () => {
 			if (run.status === "cancelled") throw new Error(run.error ?? "RLM child cancelled");
+			checkGoal();
 		};
 		this._activeRlmChildRuns.set(run.id, run);
 		this._unsettledRlmChildRuns.add(run);
@@ -14452,7 +15255,10 @@ export class AgentSession {
 		const deliverTerminalMessageToParent = async (message: CustomMessage): Promise<void> => {
 			// Synthesized lifecycle notices always use the parent's private durable
 			// path. Explicit child replies continue through agent_message separately.
-			await this._deferRlmTerminalNotice(message);
+			await this._deferRlmTerminalNotice(
+				message,
+				resultBinding ? { binding: resultBinding, producer: run } : undefined,
+			);
 		};
 
 		run.completeDeletion = () => {
@@ -14494,6 +15300,7 @@ export class AgentSession {
 			let childRuntime: RlmSubagentRuntime | undefined;
 			try {
 				try {
+					throwIfCancelled();
 					childRuntime = await this._createRlmSubagentRuntime(subagentOptions);
 				} finally {
 					// Admission settled: in daemon mode the spawn edge is now
@@ -14502,7 +15309,7 @@ export class AgentSession {
 					releaseReservedSessionName();
 				}
 				const child = childRuntime.session;
-				if (run.status === "cancelled") throw new Error(run.error ?? "RLM child cancelled");
+				throwIfCancelled();
 				if (child.sessionName !== sessionName) child.setSessionName(sessionName);
 				publishChildSession(child);
 				throwIfCancelled();
@@ -14621,12 +15428,14 @@ export class AgentSession {
 				};
 				throwIfCancelled();
 				const parentReplyCountBeforeRun = child._parentReplyCount;
-				await child.promptAndWait(content, {
+				await child._promptAndWait(content, {
+					goalTask: run,
 					expandPromptTemplates: false,
 					source: "extension",
 					customMessage: spawnMessage,
 				});
 				await child.waitForRlmQuiescence();
+				throwIfCancelled();
 				if (run.error) throw new Error(run.error);
 				run.status = "done";
 				// Only successful completions return; the edge lands on the parent's next commit.
@@ -14736,6 +15545,7 @@ export class AgentSession {
 					}
 				}
 			} finally {
+				if (run.goalOwner) childSession?._withdrawGoalResults((result) => result.binding === run);
 				try {
 					flushPendingChildUsageAttribution();
 				} finally {
@@ -14777,6 +15587,7 @@ export class AgentSession {
 					run.settlement.resolve();
 					this._unsettledRlmChildRuns.delete(run);
 					this._maybeResumeGoalContinuationAfterRlmWork();
+					if (run.goalOwner) this._settleUnownedGoal();
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				}
 			}
@@ -14872,6 +15683,16 @@ export class AgentSession {
 
 		if (this._isStructuredPermanentProviderRetryExhausted(message)) {
 			return false;
+		}
+		if (this._runningGoal || this._runningGoalTask?.goalOwner) {
+			// A missing or ambiguous provider disposition cannot authorize replay of owned work.
+			const kind = this._getProviderStreamFailureKind(message);
+			const status = providerStreamFailureStatus(message);
+			return (
+				(kind === "rate_limit" && status === 429) ||
+				(kind === "overloaded" && (status === 503 || status === 529)) ||
+				(kind === "auth" && status === 401)
+			);
 		}
 
 		return true;
@@ -15111,9 +15932,20 @@ export class AgentSession {
 			this.agent.state.messages = messages.slice(0, -1);
 		}
 
-		this._retryAbortController = new AbortController();
+		const retry = { goalTurn: this._runningGoal, goalTask: this._runningGoalTask };
+		this._retryBackoff = retry;
+		const controller = new AbortController();
+		this._retryAbortController = controller;
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
+			await sleep(delayMs, controller.signal);
+			while (
+				(retry.goalTurn || retry.goalTask?.goalOwner) &&
+				this._queuedWorkPauses.size > 0 &&
+				!controller.signal.aborted
+			) {
+				await this._waitForSessionActivityChange(controller.signal);
+			}
+			controller.signal.throwIfAborted();
 		} catch {
 			const attempt = this._retryAttempt;
 			this._markProviderAuthStaleForRetryFailure(message, options);
@@ -15130,17 +15962,19 @@ export class AgentSession {
 			});
 			this._resolveRetry();
 			this._retryAuthFailureSources = [];
+			if (this._retryBackoff === retry) this._retryBackoff = undefined;
 			return false;
 		}
 		this._retryAbortController = undefined;
 
 		const retryGeneration = this._retryGeneration;
+		const { goalTurn, goalTask } = retry;
 		setTimeout(() => {
 			// A retry aborted between the sleep and this scheduled start must not
 			// re-issue the turn (e.g. onto a quota-blocked primary after a restore).
+			if (this._retryBackoff === retry) this._retryBackoff = undefined;
 			if (this._retryGeneration !== retryGeneration || !this.isRetrying) return;
-			this._agentStartContinues = true;
-			this.agent.continue().catch((error: unknown) => {
+			this._continueOwnedRun(goalTurn, goalTask).catch((error: unknown) => {
 				// A continue that never starts must still resolve the retry (else isRetrying
 				// sticks forever) — unless a newer retry owns the state by now.
 				if (this._retryGeneration !== retryGeneration || !this.isRetrying) return;
@@ -15333,6 +16167,17 @@ export class AgentSession {
 		abortMessage: string,
 		parkedAttempt: number,
 	): Promise<boolean> {
+		if (this._runningGoal || this._runningGoalTask?.goalOwner) {
+			// A durable quota wake has no live binding after a reload.
+			if (this._runningGoal) this._pauseGoal("Provider quota exhausted. Use /goal resume when quota resets.");
+			this._finishQuotaParkedTurn(
+				message,
+				options,
+				parkedAttempt,
+				"Goal work cannot schedule a durable quota wake.",
+			);
+			return false;
+		}
 		const existing = this._quotaPark;
 		if (existing !== undefined && existing.resumeAtMs > Date.now()) {
 			// Already parked for this window (e.g. a heartbeat turn failed while
@@ -16416,6 +17261,7 @@ export class AgentSession {
 			this._reloadGoalStateFromBranch({ monotonicTokens: Boolean(summaryText) });
 			this._reloadRlmMaxDepthFromBranch();
 			await this._reloadQuotaParkFromBranch();
+			this._settleUnownedGoal();
 			this._invalidateQueuedPromptPreparation();
 
 			await this._extensionRunner.emit({

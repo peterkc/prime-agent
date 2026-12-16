@@ -158,10 +158,14 @@ import {
 	type DaemonServerCapability,
 	type DaemonUpdateRestartManifest,
 	failure,
+	type GoalUiReplyMethod,
+	goalUiFlowId,
 	isDaemonCommandEnvelope,
 	isDaemonMutatingCommand,
 	isSessionSummary,
+	isSocketBoundGoalUiCommand,
 	type MeshNotifyResult,
+	parseGoalUiReply,
 	salvageDaemonCommandId,
 	success,
 	UPDATE_RESTART_DRAIN_COMMANDS,
@@ -789,6 +793,14 @@ function normalizeCapabilities(
 	return normalized;
 }
 
+interface SupervisorGoalUiFlow {
+	readonly client: DaemonSocketClient;
+	readonly worker: ResidentWorker;
+	readonly link: DaemonWorkerClient;
+	readonly session: string;
+	pending?: { readonly id: string; readonly method: GoalUiReplyMethod };
+}
+
 export async function runDaemonSupervisorMode(options: DaemonSupervisorOptions): Promise<never> {
 	const socketPath = normalizeSocketPath(options.socketPath ?? defaultDaemonSocketPath());
 	const supervisor = new DaemonSupervisor(socketPath, options);
@@ -828,6 +840,7 @@ export class DaemonSupervisor {
 	private updateRestartPhase?: "draining" | "fencing" | "prepared";
 	private readonly mutationDrain = new MutationDrainLatch();
 	private readonly clients = new Set<DaemonSocketClient>();
+	private readonly goalUiFlows = new Map<string, SupervisorGoalUiFlow>();
 	private readonly reloadRequesters = new Map<string, Map<DaemonSocketClient, number>>();
 	private readonly connectionIds = new WeakMap<DaemonSocketClient, string>();
 	private readonly sessionInputPauseEpochs = new WeakMap<DaemonSocketClient, number>();
@@ -2220,6 +2233,7 @@ export class DaemonSupervisor {
 				this.log(`Failed to release input pauses for disconnected client ${ownerClientId}: ${String(error)}`),
 			);
 			this.clients.delete(client);
+			this.retireClientGoalUiFlows(client);
 			this.cancelWaitingPromptAdmissionsForClient(client);
 			for (const activeSessionId of [...client.attachedActiveSessionIds]) {
 				client.attachedActiveSessionIds.delete(activeSessionId);
@@ -2557,7 +2571,9 @@ export class DaemonSupervisor {
 
 		const mutation = isDaemonMutatingCommand(command);
 		const journalIdentity =
-			envelopeClientId && command.id && mutation ? { clientId: envelopeClientId, commandId: command.id } : undefined;
+			envelopeClientId && command.id && mutation && !isSocketBoundGoalUiCommand(command)
+				? { clientId: envelopeClientId, commandId: command.id }
+				: undefined;
 		const existing = journalIdentity
 			? this.commandJournal.lookup(journalIdentity.clientId, journalIdentity.commandId)
 			: undefined;
@@ -2669,11 +2685,101 @@ export class DaemonSupervisor {
 		}
 	}
 
+	private hasGoalUiAttachment(client: DaemonSocketClient, session: string): boolean {
+		const capabilities = client.capabilitiesByActiveSessionId?.get(session);
+		return (
+			this.clients.has(client) &&
+			client.socket.writable &&
+			client.attachedActiveSessionIds.has(session) &&
+			capabilities?.has("goal_ui") === true &&
+			capabilities.has("extension_ui")
+		);
+	}
+
+	private isGoalUiLinkLive(flow: SupervisorGoalUiFlow): boolean {
+		return (
+			this.workers.get(flow.worker.descriptor.workerId) === flow.worker &&
+			flow.worker.client === flow.link &&
+			flow.link.isConnected
+		);
+	}
+
+	private retireGoalUiFlow(id: string, flow: SupervisorGoalUiFlow): void {
+		this.goalUiFlows.delete(id);
+		if (!this.isGoalUiLinkLive(flow)) return;
+		void flow.link
+			.request({ type: "goal_dialog", activeSessionId: flow.session, text: "", flowId: id, retire: true }, 5000)
+			.then((response) => {
+				if (!response.success) throw new Error(response.error);
+			})
+			.catch((error: unknown) => this.log(`Could not retire goal form: ${String(error)}`));
+	}
+
+	private async openGoalUi(
+		client: DaemonSocketClient,
+		command: Extract<DaemonCommand, { type: "goal_dialog" }>,
+	): Promise<DaemonResponse> {
+		const session = command.activeSessionId;
+		if (command.flowId !== undefined || command.retire !== undefined || !this.hasGoalUiAttachment(client, session)) {
+			throw new Error("Goal form needs a capable live attachment. Use the interactive editor.");
+		}
+		const [match, ambiguous] = this.matchWorkers(session, (worker) =>
+			this.isWorkerAccessibleToClient(client, worker),
+		);
+		const link = match?.worker.client;
+		if (!match || ambiguous || !link?.isConnected || !link.supportsServerCapability("goal_ui")) {
+			throw new Error("The attached worker does not support goal forms. Use a goal-capable interactive editor.");
+		}
+		const id = randomUUID();
+		const flow = { client, worker: match.worker, link, session };
+		this.goalUiFlows.set(id, flow);
+		try {
+			const response = await link.request(
+				{ type: "goal_dialog", activeSessionId: session, text: command.text, flowId: id },
+				5000,
+			);
+			// A public close can send retirement before the worker finishes admitting the open.
+			if (!response.success || !this.hasGoalUiAttachment(client, session)) this.retireGoalUiFlow(id, flow);
+			return responseWithId(response, command.id);
+		} catch (error) {
+			this.retireGoalUiFlow(id, flow);
+			throw error;
+		}
+	}
+
 	private async handleCommand(
 		client: DaemonSocketClient,
 		command: DaemonCommand,
 		cancellationAdmission?: SupervisorPromptAdmission,
 	): Promise<DaemonResponse | undefined> {
+		if (command.type === "goal_dialog") return this.openGoalUi(client, command);
+		if (command.type === "extension_ui_response") {
+			const id = goalUiFlowId(command.requestId);
+			if (id !== undefined) {
+				const flow = this.goalUiFlows.get(id);
+				const pending = flow?.pending;
+				if (
+					!flow ||
+					flow.client !== client ||
+					flow.session !== command.activeSessionId ||
+					!this.hasGoalUiAttachment(client, flow.session) ||
+					!this.isGoalUiLinkLive(flow) ||
+					pending?.id !== command.requestId
+				) {
+					throw new Error("Goal reply does not match this live attachment.");
+				}
+				const response = parseGoalUiReply(pending.method, command.response);
+				if (!response) throw new Error("Invalid goal form reply.");
+				flow.pending = undefined;
+				return responseWithId(
+					await flow.link.request(
+						{ type: command.type, activeSessionId: flow.session, requestId: pending.id, response },
+						5000,
+					),
+					command.id,
+				);
+			}
+		}
 		if (HEARTBEAT_TRACKING_COMMANDS.has(command.type)) {
 			client.tracksHeartbeats = true;
 		}
@@ -5088,6 +5194,9 @@ export class DaemonSupervisor {
 	}
 
 	private async handleWorkerClose(worker: ResidentWorker, client: DaemonWorkerClient, error: Error): Promise<void> {
+		for (const [id, flow] of this.goalUiFlows) {
+			if (flow.link === client) this.goalUiFlows.delete(id);
+		}
 		if (worker.client !== client) {
 			return;
 		}
@@ -6807,8 +6916,9 @@ export class DaemonSupervisor {
 		if (command.clientId) {
 			client.id = command.clientId;
 		}
-		client.capabilities = normalizeCapabilities(command.capabilities, command.supportsExtensionUi);
-		client.supportsExtensionUi = client.capabilities.has("extension_ui");
+		const capabilities = normalizeCapabilities(command.capabilities, command.supportsExtensionUi);
+		client.capabilities = capabilities;
+		client.supportsExtensionUi = capabilities.has("extension_ui");
 
 		let result = match.worker.snapshotCache.get(activeSessionId);
 		if (
@@ -6941,6 +7051,9 @@ export class DaemonSupervisor {
 					lastEventSequence: publicResult.lastEventSequence,
 				});
 			}
+			client.capabilitiesByActiveSessionId ??= new Map();
+			client.capabilitiesByActiveSessionId.set(activeSessionId, capabilities);
+			if (!this.hasGoalUiAttachment(client, activeSessionId)) this.retireClientGoalUiFlows(client, activeSessionId);
 			void this.syncWorkerExtensionUi(activeSessionId);
 			const detachingSessions = this.detachingInputPauseSessions?.get(client);
 			detachingSessions?.delete(command.activeSessionId);
@@ -7267,11 +7380,21 @@ export class DaemonSupervisor {
 		});
 	}
 
+	private retireClientGoalUiFlows(client: DaemonSocketClient, session?: string): void {
+		for (const [id, flow] of this.goalUiFlows) {
+			if (flow.client === client && (session === undefined || flow.session === session)) {
+				this.retireGoalUiFlow(id, flow);
+			}
+		}
+	}
+
 	private detachClient(client: DaemonSocketClient, activeSessionId?: string): void {
 		const targets = activeSessionId ? [activeSessionId] : [...client.attachedActiveSessionIds];
 		for (const selector of targets) {
 			const match = this.matchWorkers(selector)[0];
 			const resolvedId = match ? (match.summary.activeSessionId ?? match.summary.id) : selector;
+			this.retireClientGoalUiFlows(client, resolvedId);
+			client.capabilitiesByActiveSessionId?.delete(resolvedId);
 			if (!client.attachedActiveSessionIds.delete(resolvedId)) {
 				continue;
 			}
@@ -7700,6 +7823,33 @@ export class DaemonSupervisor {
 				this.streamReconstructor.observe(decodedOutbound);
 			} catch {
 				// A malformed worker event is still isolated to this worker connection.
+			}
+		}
+		if (decodedOutbound?.type === "extension_ui_request") {
+			const id = goalUiFlowId(decodedOutbound.id);
+			if (id !== undefined) {
+				const flow = this.goalUiFlows.get(id);
+				if (
+					flow &&
+					flow.worker === worker &&
+					flow.link === source &&
+					this.isGoalUiLinkLive(flow) &&
+					flow.session === activeSessionId &&
+					flow.session === decodedOutbound.activeSessionId
+				) {
+					if (decodedOutbound.method === "goal_dialog_finished") {
+						this.goalUiFlows.delete(id);
+					} else if (this.hasGoalUiAttachment(flow.client, flow.session)) {
+						const method = decodedOutbound.method;
+						if (method === "confirm" || method === "editor") {
+							flow.pending = { id: decodedOutbound.id, method };
+							this.writeSerialized(flow.client, publicPayload);
+						} else if (method === "notify") {
+							this.writeSerialized(flow.client, publicPayload);
+						}
+					}
+				}
+				return;
 			}
 		}
 		const replacementSnapshotFollows =

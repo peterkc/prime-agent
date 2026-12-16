@@ -12,6 +12,7 @@ import {
 import type { AgentSessionEvent } from "../core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../core/agent-session-config.js";
 import { type AgentCronJob, formatAgentCronJob } from "../core/cron-jobs.js";
+import type { GoalState } from "../core/goals.js";
 import { sessionArtifactFiles } from "../core/session-file-actions.js";
 import { canonicalSessionPath } from "../core/session-lease.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../core/session-manager.js";
@@ -1672,7 +1673,7 @@ class DaemonAttachTerminal {
 		switch (message.type) {
 			case "daemon_hello":
 				return;
-			case "session_attached":
+			case "session_attached": {
 				this.isStreaming = message.state.isStreaming;
 				this.writeLine(chalk.bold(`Attached to ${message.state.sessionName ?? message.activeSessionId}`));
 				if (message.state.model) {
@@ -1681,6 +1682,8 @@ class DaemonAttachTerminal {
 				if (message.state.sessionFile) {
 					this.writeLine(chalk.dim(`Session: ${message.state.sessionFile}`));
 				}
+				const goal = message.snapshot?.state.goal;
+				if (goal && goal.status !== "idle") this.printGoalStatus(goal);
 				this.printHelp();
 				if (message.messages.length > 0) {
 					this.writeLine(chalk.bold("Transcript"));
@@ -1688,6 +1691,7 @@ class DaemonAttachTerminal {
 				}
 				this.rl?.prompt();
 				return;
+			}
 			case "session_event":
 				if (message.event.type !== "refine_complete") {
 					this.handleSessionEvent(message.event);
@@ -1702,17 +1706,20 @@ class DaemonAttachTerminal {
 				}
 				this.rl?.prompt();
 				return;
-			case "session_resynced":
+			case "session_resynced": {
 				this.isStreaming = message.snapshot.state.isStreaming;
 				this.writeLine(
 					chalk.dim(`Session resynchronized: ${message.snapshot.state.sessionName ?? message.activeSessionId}`),
 				);
+				const resyncedGoal = message.snapshot.state.goal;
+				if (resyncedGoal && resyncedGoal.status !== "idle") this.printGoalStatus(resyncedGoal);
 				if (message.snapshot.messages.length > 0) {
 					this.writeLine(chalk.bold("Transcript"));
 					this.printTranscript(message.snapshot.messages);
 				}
 				this.rl?.prompt();
 				return;
+			}
 			case "session_detached":
 				return;
 			case "session_closed":
@@ -1788,7 +1795,7 @@ class DaemonAttachTerminal {
 				this.writeLine(chalk.dim(`Subagent ${event.child.label}: ${event.child.status}`));
 				return;
 			case "goal_update":
-				this.writeLine(chalk.dim(`Goal: ${event.goal.status}`));
+				this.printGoalStatus(event.goal);
 				return;
 			case "refine_failed":
 				this.writeLine(chalk.red(`Refinement failed: ${event.error}`));
@@ -1815,6 +1822,51 @@ class DaemonAttachTerminal {
 		const body = getMessageText(message).trim();
 		const label = formatRole(role);
 		this.writeLine(body ? `${label}\n${indent(body)}` : `${label} ${chalk.dim("[no text content]")}`);
+	}
+
+	private printGoalStatus(goal: GoalState): void {
+		if (goal.status === "active" || goal.status === "paused") {
+			const turns =
+				goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+					? `${goal.turnsUsed}/${goal.maxTurns}${goal.status === "active" ? " turns" : ""}`
+					: "turns unavailable";
+			const parts = [`Goal ${goal.status}`, turns];
+			if (
+				goal.status === "paused" &&
+				goal.contract &&
+				goal.turnsUsed !== undefined &&
+				goal.maxTurns !== undefined &&
+				goal.turnsUsed < goal.maxTurns
+			) {
+				parts.push("/goal resume in the TUI");
+			}
+			const reason = goal.lastReason ?? goal.lastError;
+			if (reason) parts.push(reason);
+			else if (goal.status === "paused" && !goal.contract)
+				parts.push("Use /goal in the TUI to review and confirm it.");
+			if (goal.tokenBudget !== undefined) parts.push(`${goal.tokensUsed} / ${goal.tokenBudget} tokens`);
+			this.writeLine(chalk.dim(parts.join(" · ")));
+			return;
+		}
+		if (goal.status !== "limit_reached" && goal.status !== "budget_limited") {
+			this.writeLine(chalk.dim(`Goal: ${goal.status}`));
+			return;
+		}
+		const parts: string[] = [goal.status];
+		const reason = goal.lastReason ?? goal.lastError;
+		if (reason) parts.push(reason);
+		parts.push(
+			goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+				? `${goal.turnsUsed} / ${goal.maxTurns} turns`
+				: "turns unavailable",
+		);
+		if (goal.tokenBudget !== undefined) parts.push(`${goal.tokensUsed} / ${goal.tokenBudget} tokens`);
+		if (goal.status === "limit_reached") {
+			parts.push("Not verified. Use /goal extend <turns> in the TUI to add turns.");
+		} else {
+			parts.push("Not verified. Use the TUI to review the goal.");
+		}
+		this.writeLine(chalk.dim(`Goal: ${parts.join(" — ")}`));
 	}
 
 	private printHelp(): void {

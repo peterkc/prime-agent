@@ -5955,11 +5955,12 @@ export class InteractiveMode {
 					return;
 				}
 				try {
-					await this.agentConnection.prompt(text, {
-						streamingBehavior,
-						queueIfBusy: true,
-						images,
-					});
+					const options = { streamingBehavior, queueIfBusy: true, images };
+					if (this.agentConnection.promptFromEditor) {
+						await this.agentConnection.promptFromEditor(text, options);
+					} else {
+						await this.agentConnection.prompt(text, options);
+					}
 				} catch (error) {
 					// Generation guards editor ownership, not draft durability: a stale
 					// rejection must be retained rather than overwrite newer input or vanish.
@@ -6877,7 +6878,7 @@ export class InteractiveMode {
 	}
 
 	private updateGoalTrayTimer(goal: GoalState): void {
-		if (goal.status === "active") {
+		if (goal.status === "active" && (goal.turnsUsed === undefined || goal.maxTurns === undefined)) {
 			if (!this.goalTrayTimer) {
 				this.goalTrayTimer = setInterval(() => {
 					this.subagentSummaryLine.invalidate();
@@ -6930,6 +6931,7 @@ export class InteractiveMode {
 				return false;
 			case "paused":
 			case "budget_limited":
+			case "limit_reached":
 			case "complete":
 				return previous.lastReason !== next.lastReason;
 			case "error":
@@ -6953,10 +6955,17 @@ export class InteractiveMode {
 				return goal.objective
 					? `Goal${this.formatGoalDetailSuffix(goal.objective, visibleWidth("Goal"))}`
 					: "Pursuing goal";
-			case "paused":
-				return goal.lastReason
-					? `Goal paused${this.formatGoalDetailSuffix(goal.lastReason, visibleWidth("Goal paused"))}`
-					: "Goal paused (/goal resume)";
+			case "paused": {
+				const reason = goal.lastReason ?? (goal.contract ? "/goal resume" : "Use /goal to review and confirm it.");
+				return `Goal paused${this.formatGoalDetailSuffix(reason, visibleWidth("Goal paused"))}`;
+			}
+			case "limit_reached": {
+				const turns =
+					goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+						? `${goal.turnsUsed} / ${goal.maxTurns} turns`
+						: "turns unavailable";
+				return `Goal turn limit: ${turns} · ${goal.lastReason ?? "Not verified. Use /goal extend <turns>."}`;
+			}
 			case "budget_limited":
 				if (goal.lastReason) {
 					const prefix = `Goal budget limited${usageText}`;
@@ -7305,13 +7314,25 @@ export class InteractiveMode {
 
 	private getTrayGoalLabel(): string | undefined {
 		const goal = this.getGoalState();
+		const counts =
+			goal.turnsUsed !== undefined && goal.maxTurns !== undefined ? `${goal.turnsUsed}/${goal.maxTurns}` : undefined;
 		switch (goal.status) {
 			case "active":
-				return `Pursuing goal (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
-			case "paused":
-				return `Goal paused (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+				return counts
+					? `Goal active · ${counts} turns`
+					: `Pursuing goal (${this.formatGoalElapsed(goal.timeUsedSeconds)}) · turns unavailable`;
+			case "paused": {
+				const nextAction = goal.contract
+					? "/goal resume"
+					: (goal.lastReason ?? "Use /goal to review and confirm it.");
+				return `Goal paused · ${counts ?? "turns unavailable"} · ${nextAction}`;
+			}
 			case "budget_limited":
-				return `Goal budget limited (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+				return counts
+					? `Goal budget limited · ${counts} turns · Not verified. Use /goal to review.`
+					: `Goal budget limited (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+			case "limit_reached":
+				return this.formatGoalStatus(goal);
 			case "idle":
 			case "complete":
 			case "error":

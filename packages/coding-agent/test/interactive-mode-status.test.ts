@@ -8,7 +8,7 @@ import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { ExtensionUIDialogOptions } from "../src/core/extensions/index.js";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.js";
-import { emptyGoalState } from "../src/core/goals.js";
+import { emptyGoalState, GOAL_INTAKE_REQUIRED_REASON } from "../src/core/goals.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type { ModelRegistry } from "../src/core/model-registry.js";
 import {
@@ -67,6 +67,43 @@ function createConnectionState(overrides: Partial<AgentConnectionState> = {}): A
 		...overrides,
 	};
 }
+
+test("renders active, resumable and intake goal status in the tray", () => {
+	initTheme("dark");
+	const activeGoal = {
+		...emptyGoalState(),
+		status: "active" as const,
+		active: true,
+		turnsUsed: 1,
+		maxTurns: 3,
+		contract: { revision: "r1", doneCondition: "marker exists", criteria: [], exclusions: [], stopAndAsk: [] },
+	};
+	const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+		connectionState: createConnectionState({ goal: activeGoal }),
+		isInlinePickerOpen: () => false,
+		getTrayHeartbeatLabel: () => undefined,
+		getModelContextLabel: () => undefined,
+	}) as { connectionState: AgentConnectionState; getTrayContextLabel(): string | undefined };
+	const tray = new SubagentSummaryLine(undefined, () => mode.getTrayContextLabel());
+	const render = () => stripAnsi(tray.render(120).join("\n")).trim();
+	expect(render()).toBe("Goal active · 1/3 turns");
+	mode.connectionState = createConnectionState({
+		goal: { ...activeGoal, active: false, status: "paused", lastReason: "No goal-owned work remains." },
+	});
+	expect(render()).toBe("Goal paused · 1/3 · /goal resume");
+	mode.connectionState = createConnectionState({
+		goal: { ...emptyGoalState(), status: "paused", lastReason: GOAL_INTAKE_REQUIRED_REASON },
+	});
+	expect(render()).toContain("Use /goal to review and confirm");
+	expect(render()).not.toMatch(/\d+\s*\/\s*\d+|\/goal resume/);
+	mode.connectionState = createConnectionState({
+		goal: { ...activeGoal, active: false, status: "limit_reached", turnsUsed: 3 },
+	});
+	const exhausted = render();
+	expect(exhausted).toContain("3 / 3 turns");
+	expect(exhausted).toContain("Not verified");
+	expect(exhausted).toContain("/goal extend");
+});
 
 type RenderSessionContextHarness = {
 	pendingTools: Map<string, ToolExecutionComponent>;

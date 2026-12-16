@@ -1,0 +1,7 @@
+- Added interactive confirmation and a saved turn cap for `/goal`. Only goal-owned turns count. The last allowed turn reports progress without running tools.
+- Existing unfinished goals need confirmation before resuming after upgrade. Use `/goal extend <turns>` to re-arm a goal held at its turn cap. An exhausted token budget still stops work.
+- A confirmed goal pauses when no goal-owned work remains. Only `/goal resume` restarts it. The TUI tray, ACP status, and daemon CLI show the goal state and turn counts.
+- Agent calls no longer start or mark goals complete. This release does not verify goal completion.
+- Goal-owned work cannot create an RLM heartbeat. Ordinary RLM and user heartbeats are unchanged. Pause active goals before downgrading.
+- `--goal <objective>` no longer starts work. It shows a notice to use `/goal` in an interactive editor.
+- A cold restart pauses the goal. Ordinary restart recovery and background Bash delivery still follow their previous paths. A running Bash command can wake an uncounted ordinary turn after pause or cutoff.

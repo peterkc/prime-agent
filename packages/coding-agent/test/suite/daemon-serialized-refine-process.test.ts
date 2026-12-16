@@ -18,10 +18,9 @@
  *     worker before the agent loop terminates.
  *   - The exact model ("faux/faux") supplied via --model arrives at the
  *     worker extension context.
- *   - --goal "Process proof goal" --goal-token-budget 1 seeds an initial
- *     goal that is persisted to the session JSONL before the first message,
- *     then becomes budget_limited from the first assistant response usage
- *     (withUsageEstimate produces positive input/output) so the agent does
+ *   - A bootstrap --goal does not start unconfirmed work. The ordinary
+ *     request still runs with positive usage and goal status explains how
+ *     to use the interactive editor.
  *     not auto-continue.
  */
 
@@ -204,7 +203,7 @@ describe("Real-process serializedRefine — JSON mode", () => {
 
 		// Clean exit — the production env scrub allowed the supervisor
 		// to start correctly despite the inherited worker role env var.
-		expect(result).toMatchObject({ code: 0, signal: null });
+		expect(result, result.stderr).toMatchObject({ code: 0, signal: null });
 		expect(result.stderr).not.toContain("Timed out waiting for daemon");
 
 		// Daemon socket exists — the daemon path was used.
@@ -238,16 +237,12 @@ describe("Real-process serializedRefine — JSON mode", () => {
 		// deferred to a post-exit drain.
 		expect(refineComplete!.seq).toBeLessThan(agentEnd!.seq);
 
-		// ----------------------------------------------------------------
-		// Goal persistence proof: recursively find the actual session JSONL
-		// under AGENT_DIR, parse it, and assert the initial goal state
-		// custom entry precedes the first message entry and has the exact
-		// objective/budget from --goal/--goal-token-budget.
-		// ----------------------------------------------------------------
+		// Read the session JSONL produced by the real worker.
 		interface JsonlEntry {
 			type: string;
 			customType?: string;
-			data?: Record<string, unknown>;
+			content?: string;
+			display?: boolean;
 			message?: { role: string; usage?: { input?: number; output?: number } };
 		}
 
@@ -290,43 +285,27 @@ describe("Real-process serializedRefine — JSON mode", () => {
 			.filter(Boolean)
 			.map((line) => JSON.parse(line) as JsonlEntry);
 
-		// Find the first thread_goal_state custom entry.
-		const goalEntries = jsonlEntries.filter((e) => e.type === "custom" && e.customType === "thread_goal_state");
-		expect(goalEntries.length).toBeGreaterThanOrEqual(1);
+		const goalEntries = jsonlEntries.filter(
+			(entry) => entry.type === "custom" && entry.customType === "thread_goal_state",
+		);
+		expect(goalEntries).toEqual([]);
+		expect(jsonlEntries.some((entry) => entry.customType === "goal_context")).toBe(false);
+		expect(jsonlEntries.some((entry) => entry.type === "message")).toBe(true);
 
-		const firstGoalEntry = goalEntries[0]!;
-		const goalData = firstGoalEntry.data!;
-		expect(goalData.objective).toBe("Process proof goal");
-		expect(goalData.tokenBudget).toBe(1);
-		expect(goalData.status).toBe("active");
-
-		// Find the index of the first goal entry and first message entry.
-		const firstGoalIndex = jsonlEntries.indexOf(firstGoalEntry);
-		const firstMessageIndex = jsonlEntries.findIndex((e) => e.type === "message");
-		expect(firstMessageIndex).toBeGreaterThan(-1);
-
-		// CRITICAL: The initial goal state must be persisted BEFORE the
-		// first message entry. This proves the goal was seeded at session
-		// creation (before any model interaction) via flushNow.
-		expect(firstGoalIndex).toBeLessThan(firstMessageIndex);
-
-		// The first assistant message must have positive usage (input > 0
-		// and output > 0) produced by withUsageEstimate, which means the
-		// goal accounting will consume real tokens and reach the budget.
-		const assistantMessages = jsonlEntries.filter((e) => e.type === "message" && e.message?.role === "assistant");
+		const assistantMessages = jsonlEntries.filter(
+			(entry) => entry.type === "message" && entry.message?.role === "assistant",
+		);
 		expect(assistantMessages.length).toBeGreaterThanOrEqual(1);
 		const firstAssistant = assistantMessages[0]!;
 		expect(firstAssistant.message!.usage!.input!).toBeGreaterThan(0);
 		expect(firstAssistant.message!.usage!.output!).toBeGreaterThan(0);
 
-		// A budget_limited goal state entry must exist AFTER the first
-		// message, proving the goal consumed real usage and stopped the
-		// agent from auto-continuing.
-		const budgetLimitedEntries = goalEntries.filter(
-			(e) => (e.data as Record<string, unknown>)?.status === "budget_limited",
+		expect(jsonlEntries).toContainEqual(
+			expect.objectContaining({
+				type: "custom_message",
+				display: true,
+				content: expect.stringContaining("Use /goal in an interactive editor"),
+			}),
 		);
-		expect(budgetLimitedEntries.length).toBeGreaterThanOrEqual(1);
-		const budgetLimitedIndex = jsonlEntries.indexOf(budgetLimitedEntries[0]!);
-		expect(budgetLimitedIndex).toBeGreaterThan(firstMessageIndex);
 	}, 120_000);
 });

@@ -445,6 +445,7 @@ class FakeDaemonClient {
 			case "set_scoped_models":
 			case "rename_saved_session":
 			case "extension_ui_response":
+			case "goal_dialog":
 			case "detach":
 				return { type: "response", command: command.type, success: true };
 			case "cancel_rlm_child":
@@ -930,6 +931,69 @@ describe("DaemonAgentConnection", () => {
 			]);
 		} finally {
 			await connection.dispose();
+		}
+	});
+
+	it("checks goal capability on the selected worker without changing ordinary editor input", async () => {
+		const supervisor = new FakeDaemonClient();
+		supervisor.serverCapabilities.add("goal_ui");
+		const direct = new FakeDaemonClient();
+		const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+		const connection = await DaemonAgentConnection.attach(routed, "active-1");
+		try {
+			await expect(connection.promptFromEditor("/goal Ship the release")).rejects.toThrow(
+				"Use an in-process interactive editor.",
+			);
+			await connection.promptFromEditor("/goal status");
+			await connection.promptFromEditor("ordinary editor input");
+			expect(direct.requests.filter(({ type }) => type === "prompt")).toMatchObject([
+				{ message: "/goal status" },
+				{ message: "ordinary editor input" },
+			]);
+			expect([...supervisor.requests, ...direct.requests].some(({ type }) => type === "goal_dialog")).toBe(false);
+		} finally {
+			await connection.dispose();
+			routed.close();
+		}
+	});
+
+	it("does not move a pending worker goal reply to the public socket", async () => {
+		const supervisor = new FakeDaemonClient();
+		supervisor.serverCapabilities.add("goal_ui");
+		const direct = new FakeDaemonClient();
+		direct.serverCapabilities.add("goal_ui");
+		const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+		const connection = await DaemonAgentConnection.attach(routed, "active-1");
+		const requests: AgentConnectionEvent[] = [];
+		const unsubscribe = connection.subscribe((event) => {
+			if (event.type === "extension_ui_request") requests.push(event);
+		});
+		try {
+			expect(direct.requests.find(({ type }) => type === "attach")).toMatchObject({
+				capabilities: expect.arrayContaining(["goal_ui"]),
+			});
+			await connection.promptFromEditor("/goal Ship the release");
+			expect(direct.requests.filter(({ type }) => type === "goal_dialog")).toHaveLength(1);
+			const form = {
+				type: "extension_ui_request",
+				id: "goal:direct-flow:request",
+				activeSessionId: "active-1",
+				method: "confirm",
+				payload: {},
+			} as const;
+			direct.emitMessage(form);
+			expect(requests).toHaveLength(1);
+			routed.fallbackToSupervisor();
+			await expect(connection.respondToExtensionUiRequest(form.id, { confirmed: true })).rejects.toThrow(
+				"Open a new goal form.",
+			);
+			expect([...supervisor.requests, ...direct.requests].some(({ type }) => type === "extension_ui_response")).toBe(
+				false,
+			);
+		} finally {
+			unsubscribe();
+			await connection.dispose();
+			routed.close();
 		}
 	});
 

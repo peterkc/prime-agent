@@ -16,6 +16,8 @@ import {
 	type DaemonResponse,
 	type DaemonServerCapability,
 	getDaemonCommandCompatibilities,
+	goalUiFlowId,
+	isDaemonDialogExtensionUiRequest,
 	isSessionPlaneDaemonCommand,
 	meetsDaemonCommandCompatibility,
 } from "./daemon-protocol.js";
@@ -28,6 +30,8 @@ export class DaemonDirectTransportClosedError extends DaemonSocketClosedError {
 		this.name = "DaemonDirectTransportClosedError";
 	}
 }
+
+type GoalUiTransport = Pick<DaemonTransportClient, "request" | "isConnected">;
 
 export class DaemonControlPlaneTransportError extends Error {
 	constructor(cause: Error) {
@@ -43,6 +47,7 @@ export class DaemonControlPlaneTransportError extends Error {
  */
 export class DaemonRoutedClient implements DaemonTransportClient {
 	private direct?: DaemonWorkerClient;
+	private readonly goalResponseTransports = new Map<string, GoalUiTransport>();
 	private readonly messageListeners = new Set<DaemonClientMessageListener>();
 	private readonly closeListeners = new Set<DaemonClientCloseListener>();
 	private readonly unsubscribeSupervisorMessage: () => void;
@@ -56,8 +61,9 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 		direct: DaemonWorkerClient,
 	) {
 		this.direct = direct;
-		this.unsubscribeSupervisorMessage = supervisor.onMessage((message) => this.emitMessage(message));
+		this.unsubscribeSupervisorMessage = supervisor.onMessage((message) => this.forwardMessage(supervisor, message));
 		this.unsubscribeSupervisorClose = supervisor.onClose((error) => {
+			this.forgetGoalResponses(supervisor);
 			if (!this.closed) this.emitClose(error);
 		});
 		this.bindDirect(direct);
@@ -84,6 +90,7 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 	}
 
 	supportsServerCapability(capability: DaemonServerCapability): boolean {
+		if (capability === "goal_ui") return (this.direct ?? this.supervisor).supportsServerCapability(capability);
 		return (
 			this.supervisor.supportsServerCapability(capability) ||
 			this.direct?.supportsServerCapability(capability) === true
@@ -108,6 +115,7 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 	}
 
 	resetTransportForReconnect(): void {
+		this.forgetGoalResponses(this.supervisor);
 		this.supervisor.resetTransportForReconnect();
 	}
 
@@ -133,7 +141,27 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 		if (command.type === "reattach") {
 			// Reattach may land on a different worker; the direct link to the old one is stale on success.
 			return this.requestControlPlane(command, timeoutMs, options).then((response) => {
-				if (response.success) this.fallbackToSupervisor();
+				if (response.success) {
+					this.goalResponseTransports.clear();
+					this.fallbackToSupervisor();
+				}
+				return response;
+			});
+		}
+		if (command.type === "goal_dialog") {
+			const selected = this.direct ?? this.supervisor;
+			if (!selected.isConnected || !selected.supportsServerCapability("goal_ui")) {
+				return Promise.reject(new DaemonCapabilityUnavailableError(command.type, "goal_ui"));
+			}
+			return selected.request(command, timeoutMs, { ...options, recoverable: false });
+		}
+		if (command.type === "extension_ui_response" && goalUiFlowId(command.requestId) !== undefined) {
+			const origin = this.goalResponseTransports.get(command.requestId);
+			if (!origin?.isConnected || origin !== (this.direct ?? this.supervisor)) {
+				return Promise.reject(new Error("The goal form is no longer on this connection. Open a new goal form."));
+			}
+			return origin.request(command, timeoutMs, { ...options, recoverable: false }).then((response) => {
+				if (response.success) this.goalResponseTransports.delete(command.requestId);
 				return response;
 			});
 		}
@@ -167,6 +195,7 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 	fallbackToSupervisor(): void {
 		const direct = this.direct;
 		if (!direct) return;
+		this.forgetGoalResponses(direct);
 		this.direct = undefined;
 		this.unsubscribeDirectMessage?.();
 		this.unsubscribeDirectMessage = undefined;
@@ -182,14 +211,16 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 		this.unsubscribeSupervisorMessage();
 		this.unsubscribeSupervisorClose();
 		this.supervisor.close();
+		this.goalResponseTransports.clear();
 		this.messageListeners.clear();
 		this.closeListeners.clear();
 	}
 
 	private bindDirect(direct: DaemonWorkerClient): void {
-		this.unsubscribeDirectMessage = direct.onMessage((message) => this.emitMessage(message));
+		this.unsubscribeDirectMessage = direct.onMessage((message) => this.forwardMessage(direct, message));
 		this.unsubscribeDirectClose = direct.onClose((error) => {
 			if (this.closed || this.direct !== direct) return;
+			this.forgetGoalResponses(direct);
 			this.direct = undefined;
 			this.unsubscribeDirectMessage?.();
 			this.unsubscribeDirectMessage = undefined;
@@ -198,7 +229,17 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 		});
 	}
 
-	private emitMessage(message: Parameters<DaemonClientMessageListener>[0]): void {
+	private forgetGoalResponses(transport: GoalUiTransport): void {
+		for (const [id, origin] of this.goalResponseTransports) {
+			if (origin === transport) this.goalResponseTransports.delete(id);
+		}
+	}
+
+	private forwardMessage(transport: GoalUiTransport, message: Parameters<DaemonClientMessageListener>[0]): void {
+		if (message.type === "extension_ui_request" && goalUiFlowId(message.id) !== undefined) {
+			if (transport !== (this.direct ?? this.supervisor)) return;
+			if (isDaemonDialogExtensionUiRequest(message.method)) this.goalResponseTransports.set(message.id, transport);
+		}
 		for (const listener of [...this.messageListeners]) listener(message);
 	}
 

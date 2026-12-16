@@ -49,6 +49,10 @@ export interface PrimeAgentGoalMeta {
 	objective?: string;
 	tokenBudget?: number;
 	tokensUsed?: number;
+	reason?: string;
+	turnsUsed?: number;
+	maxTurns?: number;
+	nextAction?: string;
 }
 
 export interface PrimeAgentRefinementMeta {

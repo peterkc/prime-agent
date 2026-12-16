@@ -1,4 +1,4 @@
-"""Prime Agent goal skill: manage the persistent thread goal from the kernel.
+"""Prime Agent goal skill: read the persistent thread goal from the kernel.
 
 All goal state lives in the TypeScript host; these functions are thin typed
 wrappers over the generic host bridge (`rlm.host_request`). They only work
@@ -23,14 +23,7 @@ async def get() -> dict[str, Any]:
 
 
 async def create(objective: str, token_budget: int | None = None) -> dict[str, Any]:
-    """Start a new active thread goal.
-
-    Fails while a goal is still pending (active, paused, or budget-limited);
-    a completed or errored goal is replaced. Only create a goal when the user
-    or system/developer instructions explicitly ask for a persistent
-    long-running goal. Set `token_budget` only when an explicit token budget is
-    requested.
-    """
+    """Legacy control refused by the host. Use the interactive `/goal` editor."""
     if not isinstance(objective, str):
         raise TypeError(f"objective must be str, got {type(objective).__name__}")
     if token_budget is not None and not isinstance(token_budget, int):
@@ -42,11 +35,5 @@ async def create(objective: str, token_budget: int | None = None) -> dict[str, A
 
 
 async def complete() -> dict[str, Any]:
-    """Mark the existing thread goal achieved.
-
-    Use only when the objective has actually been achieved and no required
-    work remains — not because the budget is nearly exhausted or because you
-    are stopping work. Pause, resume, and budget-limit transitions are
-    controlled by the user and the host.
-    """
+    """Legacy control refused by the host; this release cannot verify completion."""
     return await host_request("goal.complete")

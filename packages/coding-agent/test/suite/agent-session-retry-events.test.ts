@@ -10,10 +10,13 @@ import {
 	type ServiceTier,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
+import { restoreGoalState } from "../../src/core/goals.js";
+import { SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
-import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./harness.js";
+import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
 	const normalized: string[] = [];
@@ -944,17 +947,14 @@ describe("AgentSession retry and event characterization", () => {
 	it("re-parks at the wake with the newly reported reset and stops at the park bound", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000, maxParks: 2 }));
 		harness.setResponses([farReset(), farReset(), farReset()]);
-		await promptParked(harness, "/goal finish the task");
+		await promptParked(harness, "finish the task");
 		const reparked = waitForRetryEnds(harness, 2);
 		await fireQuotaWake(harness);
 		await reparked;
 		expect([harness.session.isQuotaParked, quotaPark(harness)?.parkCount]).toEqual([true, 2]);
-		expect(harness.session.goalState.status).toBe("active");
 		const spent = waitForRetryEnds(harness, 3);
-		const goalErrored = waitFor(harness, () => harness.session.goalState.status === "error");
 		await fireQuotaWake(harness);
 		await spent;
-		await goalErrored;
 		expect(harness.session.isQuotaParked).toBe(false);
 		expect(harness.eventsOfType("auto_retry_end").at(-1)?.finalError).toContain("maxWaitMs");
 	});
@@ -1122,21 +1122,106 @@ describe("AgentSession retry and event characterization", () => {
 		expect(quotaEntries(harness, "provider_quota_resume")[0]?.outcome).toBe("wake");
 	});
 
-	it("preserves an active goal across a quota park and resumes its continuation", async () => {
-		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }));
-		const completeGoal = (): AssistantMessage => {
-			harness.session.handleGoalHostRequest("goal.complete", {});
-			return fauxAssistantMessage("Goal complete.");
-		};
-		harness.setResponses([farReset(), fauxAssistantMessage("recovered"), completeGoal]);
-		await promptParked(harness, "/goal finish the task");
-		// The parked turn is the park's pause, not the goal's death.
-		expect([harness.session.isQuotaParked, harness.session.goalState.status]).toEqual([true, "active"]);
-		const goalTurns = assistantTurns(harness);
-		await fireQuotaWake(harness);
-		await goalTurns(); // the wake's resume probe
-		await goalTurns(); // the resumed goal-driven continuation completes the goal
-		expect([harness.session.isQuotaParked, harness.session.goalState.status]).toEqual([false, "complete"]);
+	function savedGoal(h: Harness) {
+		return restoreGoalState(SessionManager.open(h.session.sessionFile!).getBranch());
+	}
+
+	function goalDraftResponse(): AssistantMessage {
+		return fauxAssistantMessage(
+			JSON.stringify({
+				criteria: [{ id: "verify", kind: "artifact", path: "result" }],
+				exclusions: [],
+				stopAndAsk: [],
+			}),
+		);
+	}
+
+	async function confirmRetryGoal(h: Harness): Promise<void> {
+		const confirmed = createDeferred();
+		await h.session.promptFromGoalEditor("/goal finish the task", undefined, {
+			editor: async () =>
+				JSON.stringify({ objective: "finish the task", doneCondition: "result exists", maxTurns: 2 }),
+			confirm: async () => true,
+			notify: () => {},
+			settled: confirmed.resolve,
+		});
+		await confirmed.promise;
+	}
+
+	it("#268: holds an owned quota failure for explicit resume without scheduling an ordinary wake", async () => {
+		const h = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		const jobs = new AgentCronJobStore(join(h.sessionManager.getSessionArtifactDir()!, "scheduled-jobs.json"));
+		const requests: Array<{ saved: ReturnType<typeof savedGoal>; context: string[] }> = [];
+		h.setResponses([
+			goalDraftResponse(),
+			(context) => {
+				requests.push({ saved: savedGoal(h), context: context.messages.map(getMessageText) });
+				return farReset();
+			},
+			(context) => {
+				requests.push({ saved: savedGoal(h), context: context.messages.map(getMessageText) });
+				return fauxAssistantMessage("Progress, remaining work and next step.");
+			},
+		]);
+
+		await confirmRetryGoal(h);
+		await h.session.waitForHeadlessIdle();
+		expect.soft(h.session.isQuotaParked).toBe(false);
+		expect.soft(jobs.listForRestartReadiness()).toEqual([]);
+		expect.soft(h.faux.state.callCount).toBe(2);
+		expect(requests).toHaveLength(1);
+		const [failed] = requests;
+		expect(failed.context.filter((text) => text.startsWith("[goal: "))).toEqual([
+			expect.stringContaining("finish the task"),
+		]);
+		expect(failed.saved).toMatchObject({ status: "active", turnsUsed: 1, lastLogicalTurnId: expect.any(String) });
+		expect(savedGoal(h)).toMatchObject({
+			status: "paused",
+			lastReason: expect.stringContaining("/goal resume"),
+			turnsUsed: 1,
+			lastLogicalTurnId: failed.saved.lastLogicalTurnId,
+		});
+
+		await h.session.promptFromGoalEditor("/goal resume");
+		await h.session.waitForHeadlessIdle();
+		expect(h.faux.state.callCount).toBe(3);
+		expect(requests).toHaveLength(2);
+		expect(requests[1].saved).toMatchObject({
+			status: "limit_reached",
+			turnsUsed: 2,
+			lastLogicalTurnId: expect.any(String),
+		});
+		expect(requests[1].saved.lastLogicalTurnId).not.toBe(failed.saved.lastLogicalTurnId);
+		expect(jobs.listForRestartReadiness()).toEqual([]);
+	});
+
+	it("#268: does not automatically replay an owned request after a connection loss with no refusal status", async () => {
+		const h = await parkHarness({ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } }, true);
+		const retryEnded = createDeferred();
+		onTestFinished(
+			h.session.subscribe((event) => {
+				if (event.type === "auto_retry_end") retryEnded.resolve();
+			}),
+		);
+		const requests: Array<ReturnType<typeof savedGoal>> = [];
+		h.setResponses([
+			goalDraftResponse(),
+			() => {
+				requests.push(savedGoal(h));
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "Network connection lost." });
+			},
+			fauxAssistantMessage("Unexpected replay."),
+		]);
+
+		await confirmRetryGoal(h);
+		await h.session.waitForHeadlessIdle();
+		if (h.session.isRetrying) await retryEnded.promise;
+		await h.session.waitForHeadlessIdle();
+
+		expect(requests).toMatchObject([{ status: "active", turnsUsed: 1, lastLogicalTurnId: expect.any(String) }]);
+		expect.soft(h.faux.state.callCount).toBe(2);
+		expect.soft(h.eventsOfType("auto_retry_start")).toEqual([]);
+		expect(savedGoal(h)).toMatchObject({ turnsUsed: 1, lastLogicalTurnId: requests[0].lastLogicalTurnId });
 	});
 
 	it("does not park while a backup model is configured and available", async () => {

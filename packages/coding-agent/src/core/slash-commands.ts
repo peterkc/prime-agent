@@ -174,7 +174,7 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	},
 	{
 		name: "goal",
-		description: "Set or view a persistent goal; supports pause, resume, and clear",
+		description: "Open goal intake or manage a confirmed goal (status, pause, resume, extend, clear, cancel)",
 		argumentHint: "[objective]",
 		takesArgument: true,
 	},

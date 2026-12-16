@@ -19,7 +19,7 @@ import type {
 	AgentConnectionState,
 } from "../agent-connection/types.js";
 import { latestAutonomousGateAttempt } from "../headless-completion.js";
-import { type AcpEventMappingState, acpUpdatesForSessionEvent } from "./acp-events.js";
+import { type AcpEventMappingState, acpGoalMeta, acpUpdatesForSessionEvent } from "./acp-events.js";
 import { resolveAcpMcpServers } from "./acp-mcp.js";
 import { PRIME_AGENT_META_NAMESPACE, type PrimeAgentAutonomousMeta, primeAgentMeta } from "./acp-meta.js";
 import { type AcpStopReason, acpStopReason } from "./acp-stop-reason.js";
@@ -733,21 +733,28 @@ export async function runAcpModeWithConnection(
 
 	const handle = acp
 		.agent({ name: "prime-agent" })
-		.onRequest("initialize", async () => ({
-			protocolVersion: acp.PROTOCOL_VERSION,
-			agentCapabilities: {
-				loadSession: false,
-				promptCapabilities: { image: true, embeddedContext: true },
-				...(supportsMcpServers ? { mcpCapabilities: { http: true } } : {}),
-				// Advertise close so a client knows it can release the session (and
-				// the single-session slot) instead of dropping the connection.
-				sessionCapabilities: { close: {} },
-			},
-			agentInfo: { name: "prime-agent", title: "Prime Agent", version: VERSION },
-			// Advertise prime-agent extras under a namespaced key: ACP reserves
-			// every object root for future protocol fields.
-			_meta: primeAgentMeta({}),
-		}))
+		.onRequest("initialize", async () => {
+			// Goal status is optional; an older connection may not supply it.
+			const goal = await connection
+				.getState()
+				.then((state) => state.goal)
+				.catch(() => undefined);
+			return {
+				protocolVersion: acp.PROTOCOL_VERSION,
+				agentCapabilities: {
+					loadSession: false,
+					promptCapabilities: { image: true, embeddedContext: true },
+					...(supportsMcpServers ? { mcpCapabilities: { http: true } } : {}),
+					// Advertise close so a client knows it can release the session (and
+					// the single-session slot) instead of dropping the connection.
+					sessionCapabilities: { close: {} },
+				},
+				agentInfo: { name: "prime-agent", title: "Prime Agent", version: VERSION },
+				// Advertise prime-agent extras under a namespaced key: ACP reserves
+				// every object root for future protocol fields.
+				_meta: primeAgentMeta(goal && goal.status !== "idle" ? { goal: acpGoalMeta(goal) } : {}),
+			};
+		})
 		.onRequest("session/new", async (ctx: any) => {
 			// Reserve the single-session slot before the first await. Otherwise two
 			// concurrent requests can both pass the empty-slot check while cwd or

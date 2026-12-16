@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { emptyGoalState } from "../src/core/goals.js";
 import { type AcpEventMappingState, acpUpdatesForSessionEvent } from "../src/modes/acp/acp-events.js";
-
+import { PRIME_AGENT_META_NAMESPACE } from "../src/modes/acp/acp-meta.js";
 import type { AgentConnectionSessionEvent } from "../src/modes/agent-connection/types.js";
 
 /** Real streaming shape: the discriminator is on the event, delta is a string. */
@@ -55,6 +56,36 @@ describe("ACP session event mapping", () => {
 				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x", partial: {} } as never,
 			} as AgentConnectionSessionEvent),
 		).toEqual([]);
+	});
+
+	it("preserves numeric goal counts and the limit reason in namespaced ACP status", () => {
+		const updates = acpUpdatesForSessionEvent({
+			type: "goal_update",
+			goal: {
+				...emptyGoalState(),
+				status: "limit_reached",
+				turnsUsed: 4,
+				maxTurns: 4,
+				lastReason: "Turn cap reached. Not verified.",
+			},
+		});
+		expect(JSON.parse(JSON.stringify(updates))).toEqual([
+			{
+				sessionUpdate: "session_info_update",
+				_meta: {
+					[PRIME_AGENT_META_NAMESPACE]: {
+						goal: {
+							status: "limit_reached",
+							tokensUsed: 0,
+							turnsUsed: 4,
+							maxTurns: 4,
+							reason: "Turn cap reached. Not verified.",
+							nextAction: expect.stringContaining("/goal extend"),
+						},
+					},
+				},
+			},
+		]);
 	});
 
 	it("emits nothing for events ACP has no place for", () => {

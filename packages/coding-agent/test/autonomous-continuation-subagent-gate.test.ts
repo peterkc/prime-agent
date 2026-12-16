@@ -6,6 +6,7 @@ import {
 	DEFAULT_AUTONOMOUS_LIMITS,
 	DEFAULT_AUTONOMOUS_SUBAGENT_KEEP_ALIVE_MS,
 } from "../src/core/autonomous.js";
+import { ActionStore } from "../src/core/session-action-store.js";
 
 type FakeAssistantMessage = { role: "assistant"; stopReason: string };
 
@@ -23,9 +24,10 @@ type FakeSession = {
 	_sessionInputArrivalEpoch: number;
 	_cwd: string | undefined;
 	queuedActionCount: number;
+	_actionStore: ActionStore;
 	_goalState: { status: string; objective?: string };
 	_goalAccountingStartedAt: number | undefined;
-	_getGoalContinuationMessages: () => Promise<unknown[]>;
+	_getGoalContinuationMessages: () => unknown[];
 	_autonomousContinuationSuppressionDepth: number;
 	_autonomousContinuationSuppressedMessages: WeakSet<object>;
 	_hasUnsettledRlmQuiescenceWork: () => boolean;
@@ -79,9 +81,10 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_sessionInputArrivalEpoch: 0,
 		_cwd: undefined,
 		queuedActionCount: 0,
+		_actionStore: new ActionStore(),
 		_goalState: { status: "idle" },
 		_goalAccountingStartedAt: undefined,
-		_getGoalContinuationMessages: async () => [],
+		_getGoalContinuationMessages: () => [],
 		_autonomousContinuationSuppressionDepth: 0,
 		_autonomousContinuationSuppressedMessages: new WeakSet(),
 		_hasUnsettledRlmQuiescenceWork: () => false,

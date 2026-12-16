@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { repositoryDaemon } from "../src/cli/repository-daemon.js";
 import type * as SessionHosts from "../src/cli/session-hosts.js";
 import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
+import { emptyGoalState } from "../src/core/goals.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
 import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
@@ -894,6 +895,97 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		await expect(command).resolves.toBe(true);
 		expect(client?.messageListenerCountAtClose).toBe(0);
 		expect(client?.closeListenerCountAtClose).toBe(0);
+	});
+
+	it.each([
+		["attach snapshot", "limit_reached"],
+		["live update", "limit_reached"],
+		["resync snapshot", "limit_reached"],
+		["legacy attach", "idle"],
+		["attach snapshot", "active"],
+		["live update", "paused"],
+		["resync snapshot", "paused"],
+		["attach snapshot", "legacy"],
+	] as const)("prints daemon attach goal status: %s (%s)", async (kind, status) => {
+		const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+		const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const activeSessionId = "active-1";
+		const goal = {
+			...emptyGoalState(),
+			status: status === "legacy" ? ("paused" as const) : status,
+			...(status === "legacy"
+				? { lastReason: "Saved goal needs confirmation. Use /goal." }
+				: { turnsUsed: 2, maxTurns: status === "limit_reached" ? 2 : 3 }),
+			...(status === "limit_reached" ? { lastReason: "Turn cap reached." } : {}),
+			...(status === "paused" || status === "active"
+				? {
+						contract: {
+							revision: "fixture",
+							doneCondition: "ready",
+							criteria: [],
+							exclusions: [],
+							stopAndAsk: [],
+						},
+					}
+				: {}),
+		};
+		const state = makeSessionSummary(activeSessionId, "saved-1", "my-goal");
+		const command = handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", "attach", activeSessionId]);
+		try {
+			await flushPromises();
+			const client = daemonClientMock.instances[0];
+			expect(client?.requests.map((request) => request.type)).toEqual(["attach"]);
+			const attached = {
+				type: "session_attached",
+				activeSessionId,
+				state,
+				messages: [],
+				...(kind === "attach snapshot" ? { snapshot: { state: { goal } } } : {}),
+			};
+			client?.emitMessage(attached);
+			if (kind === "live update") {
+				const event = { type: "goal_update", goal };
+				client?.emitMessage({ type: "session_event", activeSessionId, event });
+			} else if (kind === "resync snapshot") {
+				const resynced = {
+					type: "session_resynced",
+					activeSessionId,
+					snapshot: { state: { ...state, goal }, messages: [] },
+				};
+				client?.emitMessage(resynced);
+			}
+			const text = stripAnsi(output.mock.calls.map(([chunk]) => String(chunk)).join(""));
+			expect(text).toContain("Attached to my-goal");
+			if (kind === "legacy attach") {
+				expect(text).not.toContain("Goal:");
+			} else if (status === "limit_reached") {
+				expect(text).toContain("2 / 2 turns");
+				expect(text).toContain("Turn cap reached.");
+				expect(text).toContain("Not verified");
+				expect(text).toContain("TUI");
+			} else if (status === "legacy") {
+				expect(text).toContain("Goal paused · turns unavailable");
+				expect(text).toContain("needs confirmation");
+				expect(text).not.toContain("/goal resume");
+			} else {
+				expect(text).toContain(`Goal ${status} · 2/3`);
+				if (status === "paused") expect(text).toContain("/goal resume");
+				else expect(text).not.toContain("/goal resume");
+			}
+		} finally {
+			const closed = { type: "session_closed", activeSessionId, reason: "Test complete" };
+			daemonClientMock.instances[0]?.emitMessage(closed);
+			try {
+				await command;
+			} finally {
+				output.mockRestore();
+				if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+				else Reflect.deleteProperty(process.stdin, "isTTY");
+			}
+		}
+		expect(process.exitCode).toBeUndefined();
+		expect(daemonClientMock.instances[0]?.requests.map((request) => request.type)).toEqual(["attach", "detach"]);
 	});
 
 	it("ends json attach when the session closes", async () => {

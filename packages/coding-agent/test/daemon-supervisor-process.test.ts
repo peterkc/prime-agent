@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
 	copyFileSync,
@@ -18,6 +18,7 @@ import {
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	createSpaceAuth,
 	mintCreds,
@@ -30,6 +31,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
+import type { GoalState } from "../src/core/goals.js";
 import { readActiveOrphanProcesses } from "../src/core/orphan-process-journal.js";
 import {
 	acquireSessionLease,
@@ -38,13 +40,19 @@ import {
 	SESSION_LEASE_OWNER_ID_ENV,
 	SESSION_LEASES_ENABLED_ENV,
 } from "../src/core/session-lease.js";
-import { getSessionArtifactPathForFile, readSessionInfo, SessionManager } from "../src/core/session-manager.js";
+import {
+	getSessionArtifactPathForFile,
+	loadEntriesFromFile,
+	readSessionInfo,
+	SessionManager,
+} from "../src/core/session-manager.js";
 import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
+import type { AgentConnectionExtensionUiRequest } from "../src/modes/agent-connection/types.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { AgentRoster } from "../src/modes/daemon/agent-roster.js";
 import { claimEnrollment } from "../src/modes/daemon/cotal/enrollment.js";
 import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/daemon-client.js";
-import type { DaemonCommand, DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
+import type { DaemonCommand, DaemonOutbound, DaemonPeerTransportTicket } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { acquireDaemonSocketPathLease } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
@@ -52,6 +60,7 @@ import {
 	acquireDaemonShutdownAdmission,
 	isDaemonShutdownAdmissionActive,
 } from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
 import {
 	type DaemonWorkerDescriptor,
 	type DaemonWorkerFrameHeader,
@@ -392,6 +401,99 @@ function waitForSupervisorLog(child: ChildProcess, marker: string): Promise<void
 	});
 }
 
+async function goalFormAfter(
+	connection: DaemonAgentConnection,
+	action: () => Promise<void>,
+): Promise<AgentConnectionExtensionUiRequest> {
+	const forms = new EventEmitter();
+	const unsubscribe = connection.subscribe((event) => {
+		if (
+			event.type === "extension_ui_request" &&
+			event.request.id.startsWith("goal:") &&
+			(event.request.method === "confirm" || event.request.method === "editor")
+		) {
+			forms.emit("form", event.request);
+		}
+	});
+	const stop = new AbortController();
+	try {
+		const [[form]] = await Promise.all([
+			once(forms, "form", { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]) }),
+			action(),
+		]);
+		return form;
+	} finally {
+		stop.abort();
+		unsubscribe();
+	}
+}
+
+function goalProcessFixture(root: string, oldWorker: boolean) {
+	const agentDir = join(root, "agent");
+	const socketPath = join(root, "d.sock");
+	const extensionPath = join(root, "goal-faux.mts");
+	const entrypoint = join(root, "goal-daemon.mts");
+	const fileUrl = (path: string) => JSON.stringify(pathToFileURL(resolve(__dirname, path)).href);
+	writeFileSync(
+		extensionPath,
+		`import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fauxAssistantMessage, getApiProvider, registerFauxProvider } from ${fileUrl("../../ai/src/index.ts")};
+export default (pi) => {
+ const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux" }] });
+ const draft = fauxAssistantMessage(JSON.stringify({ criteria: [{ id: "artifact", kind: "artifact", path: "result" }], exclusions: [], stopAndAsk: [] }));
+ let runs = 0;
+ const complete = (context) => {
+  if (context.systemPrompt?.startsWith("Propose a goal contract")) return draft;
+  writeFileSync(join(${JSON.stringify(root)}, "goal-run-" + ++runs), "");
+  return fauxAssistantMessage("Final report.");
+ };
+ faux.setResponses(Array(5).fill(complete));
+ const model = faux.getModel();
+ pi.registerProvider(model.provider, { api: faux.api, apiKey: "faux-key", baseUrl: model.baseUrl, streamSimple: getApiProvider(faux.api).streamSimple, models: faux.models });
+};`,
+	);
+	writeFileSync(
+		entrypoint,
+		`import { renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AgentSession } from ${fileUrl("../src/core/agent-session.ts")};
+import { AgentDaemon } from ${fileUrl("../src/modes/daemon/daemon-mode.ts")};
+import { isDaemonWorkerProcess } from ${fileUrl("../src/modes/daemon/daemon-worker-protocol.ts")};
+import { main } from ${fileUrl("../src/main.ts")};
+const args = process.argv.slice(2);
+function record(name, value) {
+ const path = join(${JSON.stringify(root)}, name);
+ writeFileSync(path + ".tmp", JSON.stringify(value));
+ renameSync(path + ".tmp", path);
+}
+if (isDaemonWorkerProcess()) {
+ const write = AgentDaemon.prototype.write;
+ AgentDaemon.prototype.write = function(client, message) {
+  if (${oldWorker} && message.type === "daemon_hello") {
+   message = { ...message, serverCapabilities: message.serverCapabilities.filter(capability => capability !== "goal_ui") };
+  }
+  if (message.type === "extension_ui_request" && message.method === "confirm" && message.payload.message?.includes("Objective: retire on close")) {
+   client.socket.once("close", () => record("origin-detached", { requestId: message.id, attached: client.attachedActiveSessionIds.has(message.activeSessionId) }));
+  }
+  return write.call(this, client, message);
+ };
+ const prepare = AgentSession.prototype.prepareGoalEditorPrompt;
+ AgentSession.prototype.prepareGoalEditorPrompt = function(text, options, ui) {
+  if (text !== "/goal retire on close") return prepare.call(this, text, options, ui);
+  return prepare.call(this, text, options, { ...ui, async confirm(title, message, opts) {
+   const confirmed = await ui.confirm(title, message, opts);
+   if (message.includes("Objective: retire on close")) record("pending-retired", { confirmed, aborted: options.signal.aborted });
+   return confirmed;
+  } });
+ };
+}
+await main(args[0] === "--mode" ? [...args, "--offline"] : ["--mode", "daemon", "--daemon-socket", args[0], "--offline"]);`,
+	);
+	const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {}, entrypoint);
+	return { agentDir, socketPath, extensionPath, supervisor };
+}
+
 describe("daemon supervisor resident workers", () => {
 	it.each([true, false, "client joins pending"] as const)(
 		"TM-14 TM-15 TM-19 real supervisor relays a native form only when all UI clients are capable: %s",
@@ -511,6 +613,210 @@ export default function(pi) {
 				await client.request({ type: "shutdown", force: true });
 				client.close();
 				await waitForExit(supervisor);
+			}
+		},
+	);
+
+	it.each(["direct", "public supervisor", "old worker"] as const)(
+		"#268 AC-33: binds goal forms to the requesting socket (%s)",
+		async (route) => {
+			const root = tempDir();
+			const { agentDir, socketPath, extensionPath, supervisor } = goalProcessFixture(root, route === "old worker");
+			const requests = vi.spyOn(DaemonWorkerClient.prototype, "request");
+			const publicRequests = vi.spyOn(DaemonClient.prototype, "request");
+			const clients: DaemonClient[] = [];
+			const workers: DaemonWorkerClient[] = [];
+			const connections: DaemonAgentConnection[] = [];
+			const controls = new Map<DaemonClient, string[]>();
+			const watchWire = (wire: DaemonClient | DaemonWorkerClient) => {
+				const deliveries: string[] = [];
+				wire.onMessage((message) => {
+					if (message.type === "extension_ui_request" && message.id.startsWith("goal:"))
+						deliveries.push(message.id);
+				});
+				return deliveries;
+			};
+			async function connectControl() {
+				const client = new DaemonClient(socketPath);
+				clients.push(client);
+				controls.set(client, watchWire(client));
+				await client.connect();
+				await client.waitForHello();
+				return client;
+			}
+			try {
+				await waitForSupervisorReady(supervisor, socketPath);
+				const client = await connectControl();
+				const created = await client.request({
+					type: "create",
+					config: {
+						cwd: root,
+						agentDir,
+						sessionDir: join(root, "sessions"),
+						noSkills: true,
+						extensions: [extensionPath],
+						model: "faux/faux",
+					},
+				});
+				if (!created.success) throw new Error(created.error);
+				const summary = requireSummary(created.data);
+				const activeSessionId = summary.activeSessionId ?? summary.id;
+				const sessionFile = summary.sessionFile;
+				if (!sessionFile) throw new Error("Worker did not expose its session file");
+				const descriptor = readWorkerDescriptor(agentDir);
+				const attach = async (control: DaemonClient, directTransport: boolean) => {
+					const start = requests.mock.calls.length;
+					const connection = await DaemonAgentConnection.attach(control, activeSessionId, { directTransport });
+					connections.push(connection);
+					const index = requests.mock.calls.findIndex(([command], i) => i >= start && command.type === "attach");
+					if (!directTransport) {
+						expect(index).toBe(-1);
+						return { connection };
+					}
+					const worker = requests.mock.contexts[index];
+					if (!(worker instanceof DaemonWorkerClient)) throw new Error("No direct worker handled attach");
+					workers.push(worker);
+					const hello = await worker.waitForHello();
+					expect(hello.socketPath).toBe(descriptor.socketPath);
+					return { connection, worker, hello, deliveries: watchWire(worker) };
+				};
+				const origin = await attach(client, route !== "public supervisor");
+				async function intake(connection: DaemonAgentConnection, objective: string) {
+					const proof = await goalFormAfter(connection, () => connection.promptFromEditor(`/goal ${objective}`));
+					expect(proof).toMatchObject({ method: "confirm", payload: { message: `/goal ${objective}` } });
+					const editor = await goalFormAfter(connection, () =>
+						connection.respondToExtensionUiRequest(proof.id, { confirmed: true }),
+					);
+					expect(editor.method).toBe("editor");
+					const contract = await goalFormAfter(connection, () =>
+						connection.respondToExtensionUiRequest(editor.id, {
+							value: JSON.stringify({ objective, doneCondition: "result exists", maxTurns: 1 }),
+						}),
+					);
+					expect(contract).toMatchObject({
+						method: "confirm",
+						payload: { message: expect.stringContaining(`Objective: ${objective}`) },
+					});
+					return contract.id;
+				}
+				const reply = (requestId: string) =>
+					({
+						type: "extension_ui_response",
+						activeSessionId,
+						requestId,
+						response: { confirmed: true },
+					}) as const;
+				async function confirmOnWorker(connection: DaemonAgentConnection, worker: DaemonWorkerClient, id: string) {
+					const index = requests.mock.calls.length;
+					await connection.respondToExtensionUiRequest(id, { confirmed: true });
+					expect(requests.mock.calls[index]?.[0]).toMatchObject(reply(id));
+					expect(requests.mock.contexts[index]).toBe(worker);
+					await expect(requests.mock.results[index].value).resolves.toMatchObject({ success: true });
+				}
+				const goalRun = (n: number) => join(root, `goal-run-${n}`);
+				const objectives = () => {
+					if (!existsSync(sessionFile)) return [];
+					const revisions = new Map<string, string>();
+					for (const entry of loadEntriesFromFile(sessionFile)) {
+						if (entry.type !== "custom" || entry.customType !== "thread_goal_state") continue;
+						const state = (entry.data as { state?: GoalState } | undefined)?.state;
+						if (state?.contract && state.objective) revisions.set(state.contract.revision, state.objective);
+					}
+					return [...revisions.values()];
+				};
+				if (route === "old worker") {
+					expect(client.hello?.serverCapabilities).toContain("goal_ui");
+					if (!origin.hello) throw new Error("Old worker is not directly attached");
+					expect(origin.hello.serverCapabilities).not.toContain("goal_ui");
+					publicRequests.mockClear();
+					requests.mockClear();
+					await expect(origin.connection.promptFromEditor("/goal unsupported")).rejects.toThrow(
+						/goal.*(form|editor)|interactive.*goal/i,
+					);
+					expect(publicRequests).not.toHaveBeenCalled();
+					expect(requests).not.toHaveBeenCalled();
+					const publicClient = await connectControl();
+					await attach(publicClient, false);
+					expect(
+						await publicClient.request({ type: "goal_dialog", activeSessionId, text: "/goal unsupported" }),
+					).toMatchObject({
+						success: false,
+						error: expect.stringMatching(/worker.*(goal|form)/i),
+					});
+					expect([...controls.values()].flat()).toEqual([]);
+					expect(objectives()).toEqual([]);
+					return;
+				}
+				if (route === "public supervisor") {
+					const id = await intake(origin.connection, "public confirmation");
+					expect(controls.get(client)).toContain(id);
+					await origin.connection.respondToExtensionUiRequest(id, { confirmed: true });
+					await meshPath(goalRun(1), AbortSignal.timeout(5000));
+					expect(objectives()).toEqual(["public confirmation"]);
+					return;
+				}
+
+				if (!origin.worker || !origin.hello) throw new Error("Origin is not directly attached");
+				const foreign = await attach(await connectControl(), true);
+				if (!foreign.worker || !foreign.hello) throw new Error("Second client is not directly attached");
+				expect(foreign.hello.clientId).not.toBe(origin.hello.clientId);
+				const first = await intake(origin.connection, "direct confirmation");
+				expect(origin.deliveries).toContain(first);
+				expect(await foreign.worker.request(reply(first))).toMatchObject({ success: false });
+				const ticket = await client.request({ type: "get_direct_worker_transport", activeSessionId });
+				if (!ticket.success) throw new Error(ticket.error);
+				const unattached = new DaemonWorkerClient(descriptor.socketPath);
+				workers.push(unattached);
+				await unattached.connect();
+				await unattached.authenticatePeer(ticket.data as DaemonPeerTransportTicket);
+				expect(
+					await unattached.request({ type: "goal_dialog", activeSessionId, text: "/goal ticket only" }),
+				).toMatchObject({ success: false });
+				expect(await unattached.request(reply(first))).toMatchObject({ success: false });
+				expect(objectives()).toEqual([]);
+				await confirmOnWorker(origin.connection, origin.worker, first);
+				expect(await origin.worker.request(reply(first))).toMatchObject({ success: false });
+				await meshPath(goalRun(1), AbortSignal.timeout(5000));
+				expect(objectives()).toEqual(["direct confirmation"]);
+
+				const pending = await intake(origin.connection, "retire on close");
+				expect(origin.deliveries).toContain(pending);
+				const beforeTimeout = AbortSignal.timeout(5000);
+				origin.worker.close();
+				const detached = join(root, "origin-detached");
+				const retired = join(root, "pending-retired");
+				await Promise.all([meshPath(detached, beforeTimeout), meshPath(retired, beforeTimeout)]);
+				expect(JSON.parse(readFileSync(detached, "utf8"))).toEqual({
+					requestId: pending,
+					attached: false,
+				});
+				expect(JSON.parse(readFileSync(retired, "utf8"))).toEqual({ confirmed: false, aborted: true });
+				await expect(foreign.connection.getState()).resolves.toMatchObject({ activeSessionId });
+				const reconnected = await attach(await connectControl(), true);
+				if (!reconnected.worker || !reconnected.hello) throw new Error("Replacement is not directly attached");
+				expect(reconnected.hello.clientId).not.toBe(origin.hello.clientId);
+				expect(await reconnected.worker.request(reply(pending))).toMatchObject({ success: false });
+				expect(objectives()).toEqual(["direct confirmation"]);
+				const fresh = await intake(reconnected.connection, "fresh confirmation");
+				expect(fresh).not.toBe(pending);
+				expect(reconnected.deliveries).toContain(fresh);
+				await confirmOnWorker(reconnected.connection, reconnected.worker, fresh);
+				expect(await reconnected.worker.request(reply(fresh))).toMatchObject({ success: false });
+				await meshPath(goalRun(2), AbortSignal.timeout(5000));
+				expect(objectives()).toEqual(["direct confirmation", "fresh confirmation"]);
+				expect(
+					publicRequests.mock.calls.filter(
+						([command]) => command.type === "goal_dialog" || command.type === "extension_ui_response",
+					),
+				).toEqual([]);
+				expect([...controls.values()].flat()).toEqual([]);
+				expect(foreign.deliveries).toEqual([]);
+			} finally {
+				await Promise.all(connections.map((connection) => connection.dispose()));
+				for (const worker of workers) worker.close();
+				for (const client of clients) client.close();
+				requests.mockRestore();
+				publicRequests.mockRestore();
 			}
 		},
 	);

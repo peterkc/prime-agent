@@ -175,32 +175,30 @@ Scheduled jobs are persisted per session and continue while the UI is detached. 
 
 ## Persistent Goals
 
-A goal is a durable objective that the harness continues to present across turns until it is complete, paused, budget-limited, errored, or cleared. Start one explicitly from the TUI:
+A goal is a saved objective with a done condition and a turn cap. Open the goal form in an interactive editor:
 
 ```text
+/goal
 /goal Ship the release and verify every published artifact
-/goal --budget 200000 Complete the repository migration
 ```
 
-Manage its state with:
+Enter the objective, done condition, and turn cap. Review the proposed checks, exclusions, and reasons to stop and ask. Work starts only after you confirm. An optional token cap limits spending in addition to the turn cap. `--goal <objective>` prints a notice to use the editor; it does not start work.
 
 ```text
 /goal status
 /goal pause
 /goal resume
+/goal extend 3
 /goal clear
 ```
 
-The model uses the kernel-side `goal` skill to inspect or finish the objective:
+A user stop pauses goal work. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session. The TUI tray, ACP status, and daemon CLI show the goal state and turn counts. A regular prompt does not resume a paused goal; use `/goal resume` in the interactive editor. At the turn limit, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same confirmed goal. This release does not verify or mark a goal complete. The agent may inspect the goal with `await goal.get()`.
 
-```python
-state = await goal.get()
-await goal.complete()
-```
+Goal-owned work cannot create an RLM heartbeat. Ordinary RLM tasks and the user’s `/heartbeat` command still work.
 
-Stopping active work pauses an active goal with the reason "Paused by user stop until the next user prompt". Agent messages, background-command notices, heartbeats, scheduled prompts, and extension messages do not resume it. The next user prompt resumes it before that prompt runs, with no goal continuation ahead of the prompt. An interrupt that sends queued user steering redirects the goal instead, so the goal stays active. This pause survives restart. `/goal resume` and `/goal clear` still work; a goal paused with `/goal pause` does not resume automatically.
+A cold restart pauses a confirmed goal. The usual restart recovery can still run queued input or send an ordinary Continue. It does not resume the goal. A background Bash command can still start an ordinary, uncounted turn after pause or cutoff. The goal status warns when commands remain live.
 
-Goal state records token usage, elapsed time, continuation count, and an optional explicit token budget. The harness keeps prompting an active goal after ordinary assistant turns; only `goal.complete()` marks successful completion. Creating a persistent goal is an explicit user or host action, not something the agent should infer from every task.
+**Before a manual rollback:** Pause active goals. Verify no active dispatch or restart manifest remains. Do not downgrade while a goal is active. Automatic recovery across versions is not supported.
 
 ## Autonomous Mode
 

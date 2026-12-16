@@ -27,7 +27,7 @@ import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file
 import { isProcessAlive } from "../utils/child-process.js";
 import { readBytesSync, readFileChunksSync, readLinesAsBuffers, splitBufferLines } from "../utils/file-lines.js";
 import { captureGitContext, type GitContext, gitContextsEqual } from "../utils/git.js";
-import { GOAL_CONTEXT_CUSTOM_TYPE, type GoalContextDetails, type GoalState } from "./goals.js";
+import { GOAL_CONTEXT_CUSTOM_TYPE, GOAL_HISTORY_PLACEHOLDER } from "./goals.js";
 import {
 	type BashExecutionMessage,
 	BEADS_CONTEXT_CUSTOM_TYPE,
@@ -647,55 +647,6 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 	return null;
 }
 
-function goalContextDetails(details: unknown): GoalContextDetails | undefined {
-	const goal = details as GoalContextDetails | undefined;
-	return typeof goal?.goalId === "string" &&
-		(goal.kind === "continuation" || goal.kind === "objective_updated" || goal.kind === "budget_limit")
-		? goal
-		: undefined;
-}
-
-function goalPlaceholderContent(content: CustomMessage["content"]): CustomMessage["content"] {
-	const text = "[earlier goal turn]";
-	const images = Array.isArray(content) ? content.filter((block) => block.type === "image") : [];
-	return images.length ? [{ type: "text", text }, ...images] : text;
-}
-
-/** Project goal reminders for the model without changing saved or displayed messages. */
-export function projectGoalContext(
-	messages: AgentMessage[],
-	goal: GoalState,
-	fallback: (goal: GoalState) => CustomMessage,
-): AgentMessage[] {
-	let projected: AgentMessage[] | undefined;
-	let found = false;
-	for (const [i, message] of messages.entries()) {
-		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
-		const details = goalContextDetails(message.details);
-		if (!details) continue;
-		if (goal.goalId === details.goalId && goal.objective === details.objective) {
-			found = true;
-			continue;
-		}
-		projected ??= messages.slice();
-		projected[i] = {
-			role: "custom",
-			customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
-			content: goalPlaceholderContent(message.content),
-			display: false,
-			timestamp: message.timestamp,
-		};
-	}
-	if (!found && goal.status === "active" && goal.objective) {
-		const summaryIndex = messages.findIndex((message) => message.role === "compactionSummary");
-		if (summaryIndex !== -1) {
-			projected ??= messages.slice();
-			projected.splice(summaryIndex + 1, 0, fallback(goal));
-		}
-	}
-	return projected ?? messages;
-}
-
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -810,7 +761,7 @@ export function buildSessionContext(
 				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
 					const stub =
 						type === GOAL_CONTEXT_CUSTOM_TYPE
-							? "[goal: continuation]"
+							? GOAL_HISTORY_PLACEHOLDER
 							: type === BEADS_CONTEXT_CUSTOM_TYPE
 								? "[beads-context: superseded]"
 								: "[python-state: superseded]";
@@ -2587,11 +2538,15 @@ export class SessionManager {
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {
+		return this._appendCustomEntry(customType, data, this._newEntryId());
+	}
+
+	private _appendCustomEntry(customType: string, data: unknown, id: string): string {
 		const entry: CustomEntry = {
 			type: "custom",
 			customType,
 			data,
-			id: this._newEntryId(),
+			id,
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -2601,6 +2556,32 @@ export class SessionManager {
 
 	appendCustomEntryWithRollback(customType: string, data?: unknown): string {
 		return this._appendEntryWithRollback(() => this.appendCustomEntry(customType, data));
+	}
+
+	/** Persist a record referring to its exact immediate legacy successor. */
+	appendPairedCustomEntries(customType: string, first: (secondId: string) => unknown, second: unknown): void {
+		const firstId = this._newEntryId();
+		let secondId = this._newEntryId();
+		while (secondId === firstId) secondId = this._newEntryId();
+		const written = this._appendEntryWithRollback(() =>
+			this._appendCustomEntry(customType, first(secondId), firstId),
+		);
+		this.verifyLastPersistedEntry(written);
+		this._appendEntryWithRollback(() => this._appendCustomEntry(customType, second, secondId));
+		this.verifyLastPersistedEntry(secondId);
+	}
+
+	verifyLastPersistedEntry(entryId: string): void {
+		const file = this.sessionFile;
+		const entry = this.getLeafEntry();
+		if (!file || entry?.id !== entryId || !this.isEntryPersisted(entryId)) {
+			throw new Error("Goal work needs a writable saved session.");
+		}
+		const end = statSync(file).size;
+		const bytes = Buffer.from(`${JSON.stringify(entry)}\n`);
+		if (end < bytes.length || !readBytesSync(file, end - bytes.length, end).equals(bytes)) {
+			throw new Error("The saved goal entry could not be verified.");
+		}
 	}
 
 	appendChildUsageAttribution(
@@ -3811,6 +3792,14 @@ export class SessionManager {
 	static create(cwd: string, sessionDir?: string): SessionManager {
 		const dir = sessionDir ?? getDefaultSessionDir(cwd);
 		return new SessionManager(cwd, dir, undefined, true);
+	}
+
+	/** Inspect a saved branch without repairing or rewriting its file. */
+	static inspectBranch(path: string): readonly SessionEntry[] {
+		const entries = loadEntriesFromFile(path);
+		const header = entries[0];
+		if (header?.type !== "session") return [];
+		return new SessionManager(header.cwd, dirname(path), path, false, entries).getBranch();
 	}
 
 	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {

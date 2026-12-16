@@ -310,7 +310,11 @@ export class ReplKernelManager {
 	}
 
 	get hasBackgroundWork(): boolean {
-		return this.backgroundBashHandles.size > 0;
+		return this.backgroundWorkCount > 0;
+	}
+
+	get backgroundWorkCount(): number {
+		return this.backgroundBashHandles.size;
 	}
 
 	private appendKernelDiagnostic(message: string): void {

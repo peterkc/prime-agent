@@ -87,8 +87,14 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 44 adds optional blocker identities and an interruption policy for manual restart.
 // Revision 45 adds capability-gated worker source authentication for messaging and replacement.
 // Revision 46 adds staged next-turn recovery (separate ordinary context) and optional pending-context residency metadata.
-export const DAEMON_SCHEMA_REVISION = 46;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-46-staged-next-turn";
+// Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
+export const DAEMON_SCHEMA_REVISION = 47;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-47-goal-ui";
+
+export function goalUiFlowId(requestId: unknown): string | undefined {
+	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
+	return typeof requestId === "string" && requestId.startsWith("goal:") ? requestId.split(":", 2)[1] : undefined;
+}
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -111,6 +117,7 @@ export type DaemonClientCapability =
 	| "heartbeat_catalog"
 	| "runtime_reload_events"
 	| "questionnaire_ui"
+	| "goal_ui"
 	| "deferred_questionnaires";
 export type DaemonServerCapability =
 	| DaemonClientCapability
@@ -176,6 +183,7 @@ export const DAEMON_SUPPORTED_CLIENT_CAPABILITIES: readonly DaemonClientCapabili
 	"heartbeat_catalog",
 	"runtime_reload_events",
 	"questionnaire_ui",
+	"goal_ui",
 	"deferred_questionnaires",
 ];
 
@@ -771,6 +779,8 @@ export type DaemonCommand =
 			requestId: string;
 			response: DaemonExtensionUIResponse;
 	  }
+	// flowId and retire are private to the authenticated supervisor-to-worker link.
+	| { id?: string; type: "goal_dialog"; activeSessionId: string; text: string; flowId?: string; retire?: true }
 	| { id?: string; type: "report_render_mode"; activeSessionId: string; mode: "native" | "ansi" }
 	| { id?: string; type: "ack_result"; commandId: string }
 	| { id?: string; type: "restart_readiness"; horizonMinutes: number; includeBlockers?: true }
@@ -850,6 +860,8 @@ const DEFERRED_QUESTIONNAIRES_COMPATIBILITY = {
 export const DAEMON_SESSION_EVENT_COMPATIBILITY = {
 	deferred_questionnaires_changed: DEFERRED_QUESTIONNAIRES_COMPATIBILITY,
 } as const;
+
+const GOAL_UI_COMPATIBILITY = { minProtocol: 7, minSchemaRevision: 47, capability: "goal_ui" } as const;
 
 export const DAEMON_COMMAND_COMPATIBILITY = {
 	ack_result: LEGACY_DAEMON_COMMAND,
@@ -964,6 +976,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	get_tool_definition: LEGACY_DAEMON_COMMAND,
 	set_session_entry_label: LEGACY_DAEMON_COMMAND,
 	extension_ui_response: LEGACY_DAEMON_COMMAND,
+	goal_dialog: GOAL_UI_COMPATIBILITY,
 	report_render_mode: { minProtocol: 7, minSchemaRevision: 31, capability: "render_mode" },
 	restart_readiness: { minProtocol: 7, minSchemaRevision: 43, capability: "restart_readiness" },
 	prepare_update_restart: LEGACY_DAEMON_COMMAND,
@@ -1116,6 +1129,7 @@ export const DAEMON_COMMAND_PLANE = {
 	get_tool_definition: "session",
 	set_session_entry_label: "session",
 	extension_ui_response: "session",
+	goal_dialog: "session",
 	report_render_mode: "session",
 	restart_readiness: "control",
 	prepare_update_restart: "control",
@@ -1150,8 +1164,9 @@ export function getDaemonCommandCompatibilities(command: DaemonCommand): readonl
 	}
 	if (command.type === "mesh_send" && (command.canWait === true || command.replyTo !== undefined))
 		requirements.push({ minProtocol: 7, minSchemaRevision: 39, capability: "mesh_follow_up" });
-	if (command.type === "extension_ui_response" && "status" in command.response) {
-		requirements.push(DAEMON_EXTENSION_UI_COMPATIBILITY.questionnaire);
+	if (command.type === "extension_ui_response") {
+		if (goalUiFlowId(command.requestId) !== undefined) requirements.push(DAEMON_EXTENSION_UI_COMPATIBILITY.goal);
+		else if ("status" in command.response) requirements.push(DAEMON_EXTENSION_UI_COMPATIBILITY.questionnaire);
 	}
 	if ((command.type === "attach" || command.type === "reattach") && command.recoveryConfig !== undefined) {
 		requirements.push(OWNED_SESSION_RECOVERY_CONTEXT);
@@ -1233,6 +1248,7 @@ export interface DaemonQuestionnaireUIRequest {
 
 export const DAEMON_EXTENSION_UI_COMPATIBILITY = {
 	questionnaire: { minProtocol: 7, minSchemaRevision: 33, capability: "questionnaire_ui" },
+	goal: GOAL_UI_COMPATIBILITY,
 } as const satisfies Record<string, DaemonCommandCompatibility>;
 
 export type DaemonExtensionUIResponse =
@@ -1240,6 +1256,19 @@ export type DaemonExtensionUIResponse =
 	| { confirmed: boolean }
 	| { cancelled: true }
 	| DaemonQuestionnaireUIResponse;
+
+export type GoalUiReplyMethod = "confirm" | "editor";
+
+export function parseGoalUiReply(method: GoalUiReplyMethod, response: unknown): DaemonExtensionUIResponse | undefined {
+	if (typeof response !== "object" || response === null) return undefined;
+	if ("cancelled" in response && response.cancelled === true) return { cancelled: true };
+	if (method === "confirm" && "confirmed" in response && typeof response.confirmed === "boolean") {
+		return { confirmed: response.confirmed };
+	}
+	if (method === "editor" && "value" in response && typeof response.value === "string") {
+		return { value: response.value };
+	}
+}
 
 export function isDaemonDialogExtensionUiRequest(
 	method: string,
@@ -1547,6 +1576,13 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"get_rlm_max_depth_status",
 	"get_tool_definition",
 ]);
+
+export function isSocketBoundGoalUiCommand(command: DaemonCommand): boolean {
+	return (
+		command.type === "goal_dialog" ||
+		(command.type === "extension_ui_response" && goalUiFlowId(command.requestId) !== undefined)
+	);
+}
 
 export function isDaemonMutatingCommand(command: Pick<DaemonCommand, "type">): boolean {
 	return !READ_ONLY_DAEMON_COMMANDS.has(command.type);

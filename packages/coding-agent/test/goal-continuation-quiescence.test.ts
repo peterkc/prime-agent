@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
+import type { GoalOwner } from "../src/core/goals.js";
 
 type Harness = {
 	_goalState: { status: string; objective?: string; continuationsUsed: number };
+	_canContinueGoal(owner: GoalOwner | undefined): boolean;
 	_goalContinuationAwaitsRlmWork: boolean;
 	_meshFollowUpPending: boolean;
 	_goalContinuationAwaitsMesh: boolean;
@@ -26,10 +28,11 @@ type Harness = {
 	_admitSessionInput: ReturnType<typeof vi.fn>;
 };
 
+const canContinueGoal = Reflect.get(AgentSession.prototype, "_canContinueGoal") as Harness["_canContinueGoal"];
 const getGoalContinuation = Reflect.get(AgentSession.prototype, "_getGoalContinuationMessages") as (
 	this: Harness,
 	context: { message: unknown; context: unknown },
-) => Promise<unknown[]>;
+) => unknown[];
 const maybeResume = Reflect.get(AgentSession.prototype, "_maybeResumeGoalContinuationAfterRlmWork") as (
 	this: Harness,
 ) => void;
@@ -43,6 +46,7 @@ const setMeshPending = Reflect.get(AgentSession.prototype, "setMeshFollowUpPendi
 function harness(overrides: Partial<Harness> = {}): Harness {
 	return {
 		_goalState: { status: "active", objective: "ship it", continuationsUsed: 0 },
+		_canContinueGoal: canContinueGoal,
 		_goalContinuationAwaitsRlmWork: false,
 		_meshFollowUpPending: false,
 		_goalContinuationAwaitsMesh: false,
@@ -172,24 +176,24 @@ describe("goal continuation vs unsettled subagent work", () => {
 		expect(mode._goalState.continuationsUsed).toBe(1);
 	});
 
-	it("defers the continuation while descendant work is unsettled", async () => {
+	it("defers the continuation while descendant work is unsettled", () => {
 		const mode = harness({ _hasUnsettledRlmQuiescenceWork: () => true });
-		await expect(getGoalContinuation.call(mode, context)).resolves.toEqual([]);
+		expect(getGoalContinuation.call(mode, context)).toEqual([]);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
 		expect(mode._goalState.continuationsUsed).toBe(0);
 	});
 
-	it("continues normally when no descendant work is pending", async () => {
+	it("continues normally when no descendant work is pending", () => {
 		const mode = harness();
-		const messages = await getGoalContinuation.call(mode, context);
+		const messages = getGoalContinuation.call(mode, context);
 		expect(messages).toHaveLength(1);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(false);
 		expect(mode._goalState.continuationsUsed).toBe(1);
 	});
 
-	it("defers the continuation while a background bash handle runs and keeps the deferral on resume", async () => {
+	it("defers the continuation while a background bash handle runs and keeps the deferral on resume", () => {
 		const mode = harness({ _hasLiveBackgroundBashHandles: () => true });
-		await expect(getGoalContinuation.call(mode, context)).resolves.toEqual([]);
+		expect(getGoalContinuation.call(mode, context)).toEqual([]);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
 		expect(mode._goalState.continuationsUsed).toBe(0);
 		maybeResume.call(mode);

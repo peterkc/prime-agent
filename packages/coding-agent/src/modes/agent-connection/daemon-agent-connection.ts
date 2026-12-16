@@ -18,6 +18,7 @@ import type {
 	AgentHeartbeatManagementAction,
 	AgentHeartbeatUpdateAction,
 } from "../../core/cron-jobs.js";
+import { isGoalStatusCommand } from "../../core/goals.js";
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
@@ -46,6 +47,7 @@ import {
 	type DaemonReplayInfo,
 	type DaemonSessionClosedReason,
 	type DaemonSessionSnapshot,
+	goalUiFlowId,
 	isDaemonDialogExtensionUiRequest,
 	isSessionSummary,
 	isUnknownDaemonCommandError,
@@ -386,6 +388,11 @@ export class DaemonAgentConnection implements AgentConnection {
 			!(error instanceof DaemonDirectTransportClosedError);
 		const invalidatedInputPause = !directSessionSurvives && this.sessionInputPauses.size > 0;
 		if (!directSessionSurvives) {
+			for (let i = this.pendingExtensionUiRequests.length - 1; i >= 0; i--) {
+				if (goalUiFlowId(this.pendingExtensionUiRequests[i].id) !== undefined) {
+					this.pendingExtensionUiRequests.splice(i, 1);
+				}
+			}
 			this.sessionInputPauses.clear();
 			this.sessionInputPauseGeneration++;
 			// The stream died with the transport. A waiting switch is not failed here:
@@ -517,6 +524,9 @@ export class DaemonAgentConnection implements AgentConnection {
 					"attach_snapshot",
 					"event_sequence",
 					...(supportsExtensionUi ? (["extension_ui"] as const) : []),
+					...(supportsExtensionUi && this.client.supportsServerCapability("goal_ui")
+						? (["goal_ui"] as const)
+						: []),
 					...(supportsExtensionUi &&
 					this.options.supportsQuestionnaireUi &&
 					this.client.supportsServerCapability("questionnaire_ui")
@@ -1290,11 +1300,21 @@ export class DaemonAgentConnection implements AgentConnection {
 	}
 
 	async respondToExtensionUiRequest(requestId: string, response: AgentConnectionExtensionUiResponse): Promise<void> {
-		await this.requestOk({
-			type: "extension_ui_response",
-			activeSessionId: this.activeSessionId,
-			requestId,
-			response,
+		await this.requestData<unknown>(
+			{ type: "extension_ui_response", activeSessionId: this.activeSessionId, requestId, response },
+			undefined,
+			goalUiFlowId(requestId) === undefined ? undefined : { recoverable: false },
+		);
+	}
+
+	async promptFromEditor(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
+		const text = message.trim();
+		if (!/^\/goal(?:\s|$)/.test(text) || isGoalStatusCommand(text)) return this.prompt(message, options);
+		if (this.options.supportsExtensionUi === false || !this.client.supportsServerCapability("goal_ui")) {
+			throw new Error("This daemon cannot open goal forms. Use an in-process interactive editor.");
+		}
+		await this.requestData<unknown>({ type: "goal_dialog", activeSessionId: this.activeSessionId, text }, undefined, {
+			recoverable: false,
 		});
 	}
 
@@ -1749,6 +1769,8 @@ export class DaemonAgentConnection implements AgentConnection {
 		let reattached = false;
 		try {
 			const supportsExtensionUi = this.options.supportsExtensionUi !== false;
+			// Reattach starts on the control plane and then retires the old direct connection.
+			const attaching = this.client instanceof DaemonRoutedClient ? this.client.controlPlaneTransport : this.client;
 			const result = await this.requestData<DaemonAttachResult>({
 				type: "reattach",
 				activeSessionId: sourceActiveSessionId,
@@ -1759,6 +1781,7 @@ export class DaemonAgentConnection implements AgentConnection {
 					"attach_snapshot",
 					"event_sequence",
 					...(supportsExtensionUi ? (["extension_ui"] as const) : []),
+					...(supportsExtensionUi && attaching.supportsServerCapability("goal_ui") ? (["goal_ui"] as const) : []),
 					...(supportsExtensionUi &&
 					this.options.supportsQuestionnaireUi &&
 					this.client.supportsServerCapability("questionnaire_ui")
