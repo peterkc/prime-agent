@@ -13,7 +13,7 @@ import { createSpaceAuth } from "@cotal-ai/core";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { request } from "../../dist/daemon/protocol.js";
 import { childSessionPath, readChildLedger } from "../../dist/daemon/storage.js";
-import { bootstrapBroker, cliEntry, reserveLoopback, startBroker, writeLocalModel, writeMeshConfig } from "../daemon/fixtures.ts";
+import { bootstrapBroker, cliEntry, startBroker, writeLocalModel, writeMeshConfig } from "../daemon/fixtures.ts";
 
 const childName = "capture-child";
 const payload = "CAPTURE_DAEMON_DELIVERY";
@@ -38,7 +38,7 @@ if (!import.meta.main) {
 	syncBuiltinESMExports();
 }
 
-function model(capture) {
+function model() {
 	const failed = Promise.withResolvers();
 	void failed.promise.catch(() => {});
 	const cells = new Map([
@@ -69,12 +69,12 @@ function model(capture) {
 		} catch (error) {
 			failed.reject(error);
 			res.destroy();
-			if (capture) server.closeAllConnections();
+			server.closeAllConnections();
 		}
 	});
 	server.once("error", failed.reject);
 	// test-policy: allow fixed-resource -- The container stub publishes no host port and owns its network namespace.
-	server.listen(capture ? 8080 : 0, capture ? "0.0.0.0" : "127.0.0.1");
+	server.listen(8080, "0.0.0.0");
 	return { server, failed: failed.promise };
 }
 
@@ -82,7 +82,8 @@ function startDaemon(env, cwd) {
 	const launcher = spawn(process.execPath, [cliEntry, "daemon", "start"], { cwd, env, stdio: ["ignore", "pipe", "inherit"] });
 	const ready = Promise.withResolvers();
 	const failed = Promise.withResolvers();
-	const exited = once(launcher, "exit");
+	// The supervisor exit event is relayed on stdout; drain it before counting.
+	const closed = once(launcher, "close");
 	void ready.promise.catch(() => {});
 	void failed.promise.catch(() => {});
 	const processes = [];
@@ -109,7 +110,7 @@ function startDaemon(env, cwd) {
 			failed.reject(error);
 		}
 	});
-	void exited.then(([code, signal]) => {
+	void closed.then(([code, signal]) => {
 		if (!stopping || code !== 0) failed.reject(new Error(`Daemon launcher exited: ${signal ?? code}`));
 	}, failed.reject);
 	return {
@@ -119,14 +120,14 @@ function startDaemon(env, cwd) {
 			try {
 				await Promise.race([ready.promise, failed.promise]);
 				assert.deepEqual(await Promise.race([request({ type: "shutdown" }), failed.promise]), { stopped: true });
-				assert.deepEqual(await exited, [0, null]);
+				assert.deepEqual(await closed, [0, null]);
 				assert.equal(processes.filter((p) => p.kind === "start").length, processes.filter((p) => p.kind === "exit").length);
 			} catch (error) {
 				if (supervisor && !processes.some((p) => p.pid === supervisor && p.kind === "exit")) {
 					try { process.kill(-supervisor, "SIGKILL"); } catch (kill) { if (kill.code !== "ESRCH") throw kill; }
 				}
 				launcher.kill();
-				await Promise.allSettled([exited]);
+				await Promise.allSettled([closed]);
 				throw error;
 			} finally {
 				lines.close();
@@ -204,9 +205,8 @@ async function scenario(mode, stub) {
 		writeFileSync(join(bin, "cotal"), `#!/bin/sh\ntouch '${invoked}'\nexit 1\n`, { mode: 0o700 });
 		if (mode === "cotal") {
 			// Container runs have the port declared in their isolated boundary rules.
-			const configuredPort = process.env.CAPTURE_BROKER_PORT;
-			const port = configuredPort === undefined ? await reserveLoopback() : Number(configuredPort);
-			assert.ok(Number.isInteger(port) && port > 1024 && port !== 4222 && port <= 65535);
+			const port = Number(process.env.CAPTURE_BROKER_PORT);
+			assert.ok(Number.isInteger(port) && port > 1024 && port !== 4222 && port <= 65535, "Set CAPTURE_BROKER_PORT to the fixture's non-default port");
 			const server = `nats://127.0.0.1:${port}`;
 			const auth = await createSpaceAuth("capture");
 			mkdirSync(mesh, { mode: 0o700 });
@@ -215,28 +215,15 @@ async function scenario(mode, stub) {
 			const binary = join(dirname(cliRequire.resolve(`@eplightning/nats-server-${process.platform}-${process.arch}`)), "bin/nats-server");
 			const version = execFileSync(binary, ["--version"], { encoding: "utf8" }).trim();
 			assert.match(version, /^nats-server: v\d/);
-			const freshStore = !existsSync(join(root, "store"));
-			assert.ok(freshStore);
 			const running = await startBroker(root, auth, port, cleanups);
 			stopBroker = running.stop;
 			failures.push(running.failed);
 			await Promise.race([running.failed, bootstrapBroker(server, auth)]);
 			assert.ok(existsSync(join(root, "store")));
-			broker = { binary, version, port, freshStore };
+			broker = { binary, version, port };
 			console.log(`CAPTURE_BROKER ${JSON.stringify(broker)}`);
 		}
-		let url = stub;
-		if (!url) {
-			const { server, failed } = model(false);
-			failures.push(failed);
-			cleanups.push(async () => {
-				server.closeAllConnections();
-				await new Promise((done) => server.close(done));
-			});
-			await Promise.race([once(server, "listening"), failed]);
-			url = `http://127.0.0.1:${server.address().port}/v1`;
-		}
-		writeLocalModel(agent, url, [{ id: "echo" }], { agentMessageTransport: mode === "native" ? "native" : undefined, cacheWarming: "off" });
+		writeLocalModel(agent, stub, [{ id: "echo" }], { agentMessageTransport: mode === "native" ? "native" : undefined, cacheWarming: "off" });
 		process.env.PRIME_AGENT_CODING_AGENT_DIR = agent;
 		const env = { ...process.env, PATH: [bin, "/usr/bin", "/bin"].join(delimiter), NODE_OPTIONS: `--import=${import.meta.url}` };
 		cleanups.push(stop);
@@ -260,7 +247,9 @@ async function scenario(mode, stub) {
 		const childId = child.rlm_child_id;
 		assert.ok(childId);
 		const childPath = childSessionPath(lead.sessionPath, childId);
-		await untilFile(lead.sessionPath, () => readChildLedger(lead.sessionPath).find(({ id, status }) => id === childId && status === "done"), whileRunning);
+		const childState = await untilFile(lead.sessionPath, () =>
+			readChildLedger(lead.sessionPath).find(({ id, status }) => id === childId && status !== "queued" && status !== "running"), whileRunning);
+		assert.equal(childState.status, "done", `Child ${childId} did not complete`);
 		const receipt = await turn(mode === "cotal" ? "send a Cotal message" : "send a native message");
 		if (mode === "cotal") {
 			assert.equal(receipt.deliveryStatus, "stored");
@@ -284,15 +273,21 @@ async function scenario(mode, stub) {
 		state.jobs[0].nextRunAt = new Date(0).toISOString();
 		writeFileSync(path, JSON.stringify(state));
 		await start();
-		const ran = await untilFile(path, () => readJson(path).jobs.find(({ runCount }) => runCount > 0), whileRunning);
+		const ran = await untilFile(path, () => {
+			const current = readJson(path).jobs.find(({ id }) => id === job.heartbeat.id);
+			assert.ok(current, "Scheduled check disappeared from the store");
+			if (current.status !== "active" || current.runCount > 0 || current.lastSkippedAt || current.lastError) return current;
+		}, whileRunning);
+		assert.equal(ran.status, "active", "Scheduled check stopped before it ran");
+		assert.equal(ran.lastSkippedAt, undefined, "Scheduled check was skipped");
+		assert.equal(ran.lastError, undefined, "Scheduled check failed");
+		assert.equal(ran.runCount, 1, "Expected one completed scheduled check");
 		await idle();
-		assert.equal(ran.runCount, 1);
-		assert.equal(ran.lastError, undefined);
 		assert.ok(SessionManager.open(lead.sessionPath).buildSessionContext().messages.some((message) => message.role === "custom" && typeof message.content === "string" && message.content.includes(checkPrompt)));
 		await stop();
 		if (stopBroker) assert.deepEqual(await stopBroker(), [0, null], "Broker did not shut down cleanly");
 		assert.ok(!existsSync(invoked), "Cotal CLI presence marker was executed");
-		return { mode, versions, broker, cotalCliExecuted: false, daemonRuns, childId, receipt, recipientDelivery: recipientDelivery.content, job, runCount: ran.runCount };
+		return { mode, versions, broker, daemonRuns, childId, receipt, recipientDelivery: recipientDelivery.content, job, runCount: ran.runCount };
 	} catch (error) {
 		scenarioError = error;
 		throw error;
@@ -308,12 +303,12 @@ async function scenario(mode, stub) {
 if (import.meta.main) {
 	const [mode, path, stub] = process.argv.slice(2);
 	if (mode === "stub") {
-		const { server, failed } = model(true);
+		const { server, failed } = model();
 		await Promise.race([once(server, "listening"), failed]);
 		console.log("STUB_READY");
 		await failed;
 	} else {
-		assert.ok(path, "Usage: node daemon-scenario.mjs <cotal|native> <result.json> [stub-base-url]");
+		assert.ok(path && stub, "Usage: node daemon-scenario.mjs <cotal|native> <result.json> <stub-base-url>");
 		const result = await scenario(mode, stub);
 		writeFileSync(resolve(path), `${JSON.stringify(result, null, 2)}\n`, { flag: "wx" });
 	}

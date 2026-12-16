@@ -15,7 +15,7 @@ npm run build:offline
 node packages/prime/test/privacy-capture/run.mjs /tmp/prime-capture-results
 ```
 
-The output directory must not exist. An optional second argument is the Docker executable path. Image construction uses the pinned public base image, distribution tools and Python interpreter. It installs npm packages with `npm ci --ignore-scripts`, including both Cotal 0.202.8 pins and the optional broker for the image platform. It installs hash-checked Python wheels from the workspace runtime lock without resolving dependencies. The scenarios install and download nothing. The runner copies built workspace outputs and package metadata into a temporary build context. It does not mount the checkout or host HOME. Each scenario gets fresh containers, an internal network and a synthetic HOME; the runner removes its containers, networks and image tag at the end or on failure. Docker may retain build cache layers.
+The output directory must not exist. An optional second argument is the Docker executable path. Image construction uses the pinned public base image, distribution tools and Python interpreter. It installs npm packages with `npm ci --ignore-scripts`, including both Cotal 0.202.8 pins and the optional broker for the image platform. It includes dev dependencies for the test tools, so it does not match a production install. It installs hash-checked Python wheels from the workspace runtime lock without resolving dependencies. The scenarios install and download nothing. The runner copies built workspace outputs and package metadata into a temporary build context. It does not mount the checkout or host HOME. Each scenario gets fresh containers, an internal network and a synthetic HOME; the runner removes its containers, networks and image tag at the end or on failure. Docker may retain build cache layers.
 
 ## Preflight
 
@@ -48,5 +48,5 @@ Each scenario has `app.log`, `boundary.log`, `dns.log`, `stub.log`, `exit.txt`, 
 
 - This is a Linux-only check. It does not certify macOS-specific paths. System-wide macOS `tcpdump` would require root and could capture unrelated traffic.
 - The boundary logs transport destinations, not HTTPS paths or contents. The release and catalog APIs share a destination.
-- The syscall trace follows only the application and its descendants. Unconnected datagrams are observed only if they reach the packet boundary. The boundary rejects and logs IPv6 output packets if any reach it.
+- The syscall trace follows only the application and its descendants. Unconnected datagrams, TCP Fast Open via `sendto(MSG_FASTOPEN)`, and `io_uring` connect are observed only if they reach the packet boundary. The boundary rejects and logs IPv6 output packets if any reach it.
 - Only the exercised CLI and daemon paths are checked. Denying egress can change fallback behavior. This is not full privacy certification.

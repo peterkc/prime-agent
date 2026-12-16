@@ -26,7 +26,7 @@ const waitAfterPrompt = 21_000;
 const limits = [
 	"Linux only; macOS-specific code paths are not certified.",
 	"HTTPS contents and request paths are not visible; pi.dev hosts both release and catalog requests.",
-	"Descendant connect traces include attempts that fail before a packet exists. Unconnected datagrams are covered only if they reach the packet boundary.",
+	"Descendant connect traces include attempts that fail before a packet exists. Unconnected datagrams, TCP Fast Open via sendto(MSG_FASTOPEN), and io_uring connect are covered only if they reach the packet boundary.",
 	"Only the exercised CLI and daemon paths are checked; no external DNS is queried.",
 ];
 
@@ -62,7 +62,20 @@ async function stub(mode) {
 	server.listen(8080, "0.0.0.0", () => console.log("STUB_READY"));
 }
 
-function follow(executable, args, log, env) {
+async function withinFailureBound(work, step) {
+	let timer;
+	const deadline = new Promise((_, reject) => {
+		// test-policy: allow wall-clock-timer -- Reject a missing event; only the event can pass.
+		timer = setTimeout(() => reject(new Error(`Timed out waiting for ${step}`)), 90_000);
+	});
+	try {
+		return await Promise.race([...work, deadline]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function follow(executable, args, log, env, boundLegacyCli) {
 	const child = spawn(executable, args, { env, stdio: ["pipe", "pipe", "pipe"] });
 	let output = "";
 	const capture = (chunk) => {
@@ -71,10 +84,11 @@ function follow(executable, args, log, env) {
 	};
 	child.stdout.on("data", capture);
 	child.stderr.on("data", capture);
-	const exited = new Promise((resolve) => {
-		child.on("error", (error) => capture(String(error)));
-		child.on("close", (code) => resolve(code));
+	const exited = new Promise((resolve, reject) => {
+		child.once("error", (error) => { capture(String(error)); reject(error); });
+		child.once("close", (code) => resolve(code));
 	});
+	void exited.catch(() => {});
 	let stdinError;
 	child.stdin.on("error", (error) => { stdinError = error; });
 	return { child, exited, output: () => output, async write(input) {
@@ -87,9 +101,10 @@ function follow(executable, args, log, env) {
 		child.stderr.on("data", check);
 		try {
 			check();
-			await Promise.race([matched.promise, exited.then((code) => {
+			const events = [matched.promise, exited.then((code) => {
 				throw new Error(`Exited (${code}) before ${pattern}: ${log}`);
-			})]);
+			})];
+			await (boundLegacyCli ? withinFailureBound(events, `${pattern} in ${log}`) : Promise.race(events));
 		} finally {
 			child.stdout.off("data", check);
 			child.stderr.off("data", check);
@@ -114,8 +129,9 @@ function prepare(context) {
 		}
 	}
 	for (const file of ["Dockerfile", "run.mjs"]) cpSync(join(here, file), join(context, file));
-	for (const file of ["test/privacy-capture/daemon-scenario.mjs", "test/daemon/fixtures.ts", "runtime/src"]) {
-		copy(`packages/prime/${file}`, `built/packages/prime/${file}`);
+	const runtimeFiles = execFileSync("git", ["-C", root, "ls-files", "-z", "--", "packages/prime/runtime/src"], { encoding: "utf8" }).split("\0").filter(Boolean);
+	for (const file of ["packages/prime/test/privacy-capture/daemon-scenario.mjs", "packages/prime/test/daemon/fixtures.ts", ...runtimeFiles]) {
+		copy(file, `built/${file}`);
 	}
 	execFileSync("uv", ["export", "--locked", "--offline", "--no-dev", "--no-emit-project", "--no-header", "--output-file", join(context, "kernel-requirements.txt")], {
 		cwd: join(root, "packages/prime/runtime"),
@@ -147,6 +163,14 @@ function internetCalls(traces, syscall) {
 		assert.ok(match, `Unparsed Internet ${syscall} in PID ${pid}: ${line}`);
 		return [{ pid, address: (match[2] ?? match[3]).replace(/^::ffff:/, ""), port: Number(match[1]), syscall: line }];
 	}));
+}
+
+function assertConnect(attempts, address, port) {
+	assert.ok(attempts.some((attempt) => attempt.address === address && attempt.port === port), `No traced connect to ${address}:${port}`);
+}
+
+function assertNoCotalCliExec(execs) {
+	assert.ok(!execs.some((line) => /(?:\/\.?bin\/cotal|\/cotal-ai\/dist\/cotal\.js)"/.test(line)), "The Cotal CLI was executed");
 }
 
 function assertDefaultAttempts(attempts, stubIp, dnsIp, port) {
@@ -274,11 +298,16 @@ function checkLocal() {
 	console.log("Preflight passed: local scripts and container arguments (no Docker calls)");
 }
 
+function dockerSessionName() {
+	const session = process.env.PRIME_CAPTURE_DOCKER_SESSION ?? "privacy-capture";
+	assert.match(session, /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/, "Invalid capture Docker session name");
+	return session;
+}
+
 async function runCapture(output, executable, preflight) {
 	let dockerEnv = process.env;
 	const docker = (args, options = {}) => execFileSync(executable, args, { env: dockerEnv, encoding: "utf8", timeout: 600_000, maxBuffer: 32 * 1024 * 1024, ...options });
-	const session = process.env.PRIME_CAPTURE_DOCKER_SESSION ?? "privacy-capture";
-	assert.match(session, /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/, "Invalid capture Docker session name");
+	const session = dockerSessionName();
 	const label = ["--label", `prime.session=${session}`];
 	const prefix = `${session}-${randomUUID().slice(0, 12)}`;
 	const image = `${prefix}:local`;
@@ -304,7 +333,7 @@ async function runCapture(output, executable, preflight) {
 		const followers = running.splice(0);
 		for (const follower of followers) follower.child.kill();
 		if (errors.length) throw new AggregateError(errors, "Capture cleanup failed");
-		return Promise.all(followers.map((follower) => follower.exited));
+		return Promise.allSettled(followers.map((follower) => follower.exited));
 	}
 	async function finish() {
 		try {
@@ -337,6 +366,7 @@ async function runCapture(output, executable, preflight) {
 				TMPDIR: tmpdir(),
 				DOCKER_HOST: process.env.DOCKER_HOST,
 				DOCKER_CONFIG: dockerConfig,
+				...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}),
 				PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
 			};
 		}
@@ -360,6 +390,7 @@ async function runCapture(output, executable, preflight) {
 		docker(["build", ...label, "--tag", image, context], { stdio: "inherit" });
 		for (const scenario of preflight ? ["preflight"] : scenarios) {
 			const daemon = scenario.startsWith("daemon-");
+			const boundLegacyCli = !daemon && !preflight && scenario !== "no-packet";
 			const port = scenarioBrokerPort(scenario);
 			const dir = join(output, scenario);
 			mkdirSync(dir);
@@ -371,19 +402,19 @@ async function runCapture(output, executable, preflight) {
 			const common = ["--network", network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges"];
 			step = "model stub startup";
 			container(names.stub, [...common, "--user", "node", image, "node", daemon || preflight ? driver : "/capture/run.mjs", "stub", scenario.endsWith("print") ? "print" : "interactive"]);
-			const stubLog = follow(executable, ["logs", "-f", names.stub], join(dir, "stub.log"), dockerEnv);
+			const stubLog = follow(executable, ["logs", "-f", names.stub], join(dir, "stub.log"), dockerEnv, boundLegacyCli);
 			running.push(stubLog);
 			await stubLog.expect(/STUB_READY/);
 			const stubIp = ip(names.stub, network);
 			step = "DNS resolver startup";
 			container(names.dns, [...common, "--cap-add", "NET_BIND_SERVICE", "--cap-add", "SETGID", image, "dnsmasq", "--keep-in-foreground", "--user=root", "--group=root", "--no-resolv", "--no-hosts", "--log-queries", "--log-facility=-", `--address=/${host}/${stubIp}`, ...Object.entries(sink).map(([name, address]) => `--address=/${name === "other" ? "#" : name}/${address}`)]);
-			const dnsLog = follow(executable, ["logs", "-f", names.dns], join(dir, "dns.log"), dockerEnv);
+			const dnsLog = follow(executable, ["logs", "-f", names.dns], join(dir, "dns.log"), dockerEnv, boundLegacyCli);
 			running.push(dnsLog);
 			await dnsLog.expect(/started, version/);
 			const dnsIp = ip(names.dns, network);
 			step = "network boundary startup";
 			container(names.boundary, [...common, "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", "--cap-add", "SETGID", "--cap-add", "SETUID", image, "sh", "-c", boundaryScript(stubIp, dnsIp, port)]);
-			const boundaryLog = follow(executable, ["logs", "-f", names.boundary], join(dir, "boundary.log"), dockerEnv);
+			const boundaryLog = follow(executable, ["logs", "-f", names.boundary], join(dir, "boundary.log"), dockerEnv, boundLegacyCli);
 			running.push(boundaryLog);
 			await boundaryLog.expect(/ALLOW .*listening on nflog:1/);
 			await boundaryLog.expect(/BLOCK .*listening on nflog:2/);
@@ -401,7 +432,7 @@ async function runCapture(output, executable, preflight) {
 				assert.equal(docker(["network", "inspect", "--format", '{{index .Labels "prime.session"}}', network]).trim(), session, network);
 				step = "unprivileged smoke entrypoint";
 			}
-			const appLog = follow(executable, ["start", "-a", ...(interactive ? ["-i"] : []), names.app], join(dir, "app.log"), dockerEnv);
+			const appLog = follow(executable, ["start", "-a", ...(interactive ? ["-i"] : []), names.app], join(dir, "app.log"), dockerEnv, boundLegacyCli);
 			running.push(appLog);
 			if (interactive) {
 				await stubLog.expect(/ANSWER_SENT/);
@@ -413,12 +444,13 @@ async function runCapture(output, executable, preflight) {
 				assert.equal(docker(["inspect", "-f", "{{.State.Running}}", names.app]).trim(), "true", "Interactive app exited before /quit");
 				await appLog.write("/quit\r");
 			}
-			const exit = await Promise.race([
+			const exitEvents = [
 				appLog.exited,
 				...[["stub", stubLog], ["DNS", dnsLog], ["boundary", boundaryLog]].map(([name, log]) => log.exited.then((status) => {
 					throw new Error(`${name} exited during ${scenario}: ${status}`);
 				})),
-			]);
+			];
+			const exit = await (boundLegacyCli ? withinFailureBound(exitEvents, `${scenario} app exit`) : Promise.race(exitEvents));
 			writeFileSync(join(dir, "exit.txt"), `exit=${exit}\n`);
 			docker(["cp", `${names.app}:${home}/.`, join(dir, "home")]);
 			if (preflight) {
@@ -458,6 +490,11 @@ async function runCapture(output, executable, preflight) {
 			const queries = [...dnsLog.output().matchAll(/query\[[^\]]+\] (\S+) from/g)].map((match) => match[1]);
 			const requests = stubLog.output().split("\n").filter((line) => line.startsWith("REQUEST ")).map((line) => JSON.parse(line.slice(8)));
 			const checkDefault = () => assertDefaultTraffic(blocks, queries, requests, allows, stubIp, dnsIp, port);
+			// The other rows do not contact the stub. They check their own trace evidence below.
+			if (!["sentinel", "forbidden", "no-packet"].includes(scenario)) {
+				assert.ok(allows.some((line) => line.includes(` > ${stubIp}.8080: Flags [S]`)), "No stub connection packet");
+				assertConnect(attempts, stubIp, 8080);
+			}
 			if (daemon) {
 				checkDefault();
 				assertNoSentinelOpens(opened);
@@ -469,12 +506,11 @@ async function runCapture(output, executable, preflight) {
 				assert.ok(result.childId);
 				assert.match(result.recipientDelivery, /CAPTURE_DAEMON_DELIVERY/);
 				assert.equal(result.runCount, 1);
-				assert.equal(result.cotalCliExecuted, false);
 				const execs = traces.split("\n").filter((line) => /^execve(?:at)?\(/.test(line));
 				for (const invoked of [driver, "/daemon/supervisor.js", "/daemon/worker.js", "\"-m\", \"rlm.repl\""]) {
 					assert.ok(execs.some((line) => line.includes(invoked)), `No traced ${invoked} process`);
 				}
-				assert.ok(!execs.some((line) => /\/bin\/cotal"|\/dist\/cotal\.js"/.test(line)), "The Cotal CLI was executed");
+				assertNoCotalCliExec(execs);
 				const brokerExecs = execs.filter((line) => line.includes('/bin/nats-server"'));
 				const binds = internetCalls(byPid, "bind");
 				if (port === undefined) {
@@ -483,11 +519,11 @@ async function runCapture(output, executable, preflight) {
 					assert.ok(!binds.some((bind) => bind.port !== 0), "Native scenario bound an Internet server port");
 				} else {
 					assert.equal(result.broker.port, port);
-					assert.equal(result.broker.freshStore, true);
 					assert.equal(result.receipt.deliveryStatus, "stored");
 					assert.ok(brokerExecs.some((line) => line.includes(result.broker.binary) && line.includes('"-c"')));
 					assert.ok(binds.some((bind) => bind.address === "127.0.0.1" && bind.port === port));
-					assert.ok(attempts.some((attempt) => attempt.address === "127.0.0.1" && attempt.port === port));
+					assert.ok(allows.some((line) => line.includes(` > 127.0.0.1.${port}: Flags [S]`)), "No broker connection packet");
+					assertConnect(attempts, "127.0.0.1", port);
 				}
 				console.log(`${scenario}: passed`);
 			} else if (scenario === "no-packet") {
@@ -500,11 +536,13 @@ async function runCapture(output, executable, preflight) {
 				assert.throws(checkAttempts, /Unexpected Internet connect attempts/);
 				console.log(`${scenario}: default connect assertion rejected a failed syscall without a packet`);
 			} else if (scenario === "sentinel") {
+				assert.deepEqual(attempts, [], "Sentinel-open control made an Internet connect");
 				assert.deepEqual(opened, [".claude.json"], "Sentinel-open control not detected");
 				assert.throws(() => assertNoSentinelOpens(opened), /Unexpected sentinel file open/);
 				console.log(`${scenario}: default sentinel assertion rejected deliberate open`);
 			} else if (scenario === "forbidden") {
 				assert.ok(blocks.some((line) => line.includes(`${forbidden}.8080`)), "Forbidden-address block missing");
+				assertConnect(attempts, forbidden, 8080);
 				assert.match(appLog.output(), /^FORBIDDEN_REJECTED$/m);
 				assert.throws(checkDefault, /Unexpected blocked connection attempts/);
 				console.log(`${scenario}: default traffic assertion rejected deliberate request`);
@@ -523,7 +561,6 @@ async function runCapture(output, executable, preflight) {
 				assert.match(JSON.stringify(chats[0].prompts), new RegExp(prompt.replace(".", "\\.")));
 				assert.match(appLog.output(), new RegExp(answer));
 				assert.ok(queries.includes(host), "No stub DNS query");
-				assert.match(boundaryLog.output(), new RegExp(`ALLOW .*${stubIp.replaceAll(".", "\\.")}\\.8080`));
 				if (!optIn || !interactive) {
 					if (optIn) checkAttempts();
 					checkDefault();
@@ -556,6 +593,7 @@ async function runCapture(output, executable, preflight) {
 if (process.argv[2] === "stub") {
 	await stub(process.argv[3]);
 } else if (process.argv[2] === "--preflight-local") {
+	dockerSessionName();
 	checkLocal();
 } else {
 	const preflight = process.argv[2] === "--preflight";
