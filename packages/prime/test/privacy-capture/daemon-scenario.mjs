@@ -121,6 +121,9 @@ function startDaemon(env, cwd) {
 				await Promise.race([ready.promise, failed.promise]);
 				assert.deepEqual(await Promise.race([request({ type: "shutdown" }), failed.promise]), { stopped: true });
 				assert.deepEqual(await closed, [0, null]);
+				for (const { role, pid, kind, code, signal } of processes) {
+					if (kind === "exit") assert.equal(code, 0, `${role} ${pid} exited during shutdown: ${signal ?? code}`);
+				}
 				assert.equal(processes.filter((p) => p.kind === "start").length, processes.filter((p) => p.kind === "exit").length);
 			} catch (error) {
 				if (supervisor && !processes.some((p) => p.pid === supervisor && p.kind === "exit")) {

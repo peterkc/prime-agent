@@ -522,6 +522,7 @@ async function runCapture(output, executable, preflight) {
 					assert.equal(result.receipt.deliveryStatus, "stored");
 					assert.ok(brokerExecs.some((line) => line.includes(result.broker.binary) && line.includes('"-c"')));
 					assert.ok(binds.some((bind) => bind.address === "127.0.0.1" && bind.port === port));
+					assert.deepEqual(binds.filter((bind) => bind.port !== 0 && (bind.address !== "127.0.0.1" || bind.port !== port)), [], "Unexpected Cotal scenario Internet bind");
 					assert.ok(allows.some((line) => line.includes(` > 127.0.0.1.${port}: Flags [S]`)), "No broker connection packet");
 					assertConnect(attempts, "127.0.0.1", port);
 				}
