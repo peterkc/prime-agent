@@ -4,4 +4,5 @@
 - Fixed local Cotal delivery by the last published name when a parked session card update fails.
 - Fixed immediate session import retries after a Cotal name conflict closes the worker.
 - Fixed rapid renames after a parked session wakes so Cotal publishes the last name.
+- Fixed Cotal enrollment publishing an old name when a worker renames the session during startup.
 - Changed the privacy documentation to describe daemon proxy behavior and Cotal enrollment connections and records.

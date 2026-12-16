@@ -345,20 +345,22 @@ export class CotalMesh {
 	private async updateName(sessionId: string, owner: object, name: string | undefined, mode?: "publish") {
 		const row = this.sessions.get(sessionId);
 		if (row?.owner !== owner) return;
+		const session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
+		// A worker rename must reach any enrollment already in progress.
+		if (mode !== "publish") row.session = session;
 		row.nameUpdate = (row.nameUpdate ?? Promise.resolve())
 			.catch(() => {})
 			.then(async () => {
 				try {
 					await row.startup;
 					if (row.abort.signal.aborted) return;
-					const session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
 					await row.endpoint?.setCardName(name ?? sessionId);
 					if (row.abort.signal.aborted) return;
 					if (mode === "publish" && row.endpoint && row.header) {
 						await this.publishName(row, row.endpoint, row.header, session);
 						row.failure = undefined;
 					}
-					row.session = session;
+					if (mode === "publish") row.session = session;
 				} catch (error) {
 					if (mode !== "publish") throw error;
 					row.failure = meshError(error);

@@ -2216,6 +2216,47 @@ export default function (pi) {
 		}
 	});
 
+	it("publishes the worker's new name when renamed during first enrollment (#348)", async () => {
+		const mesh = createMesh("rename-during-enrollment");
+		const owner = {};
+		const starting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let agent: CotalEndpoint | undefined;
+		const start = CotalEndpoint.prototype.start;
+		const spy = vi.spyOn(CotalEndpoint.prototype, "start").mockImplementation(async function (this: CotalEndpoint) {
+			if (this.card.name === "prime-mesh-provisioner") {
+				starting.resolve();
+				await release.promise;
+			} else {
+				agent = this;
+			}
+			await start.call(this);
+		});
+		const opening = mesh.register({ ...session("target", "N0"), creating: true }, owner, async () => {});
+		try {
+			await Promise.race([starting.promise, opening]);
+			const renamed = mesh.rename("target", owner, "N1");
+			release.resolve();
+			await Promise.all([opening, renamed]);
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+			await opening;
+		}
+
+		const entry = JSON.parse(readFileSync(join(meshRoot, "directory", "target.json"), "utf8"));
+		expect.soft(entry).toMatchObject({ name: "N1", idOnly: false });
+		expect.soft(agent?.card).toMatchObject({ name: "N1" });
+		await expect
+			.soft(mesh.register({ ...session("replacement", "N0"), creating: true }, owner, receiveNothing))
+			.resolves.toBeUndefined();
+		await mesh.register(session("sender"), owner, receiveNothing);
+		await expect.soft(mesh.send("sender", owner, "N1", "hello", {})).resolves.toMatchObject({
+			deliveryStatus: "stored",
+			target: { sessionId: "target", sessionName: "N1" },
+		});
+	});
+
 	it("releases a refused mesh registration for retry without removing its owner (#348)", async () => {
 		const mesh = createMesh("new-name-conflict");
 		const owner = {};
