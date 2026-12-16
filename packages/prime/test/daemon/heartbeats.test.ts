@@ -1,6 +1,6 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { once } from "node:events";
-import {
+import fs, {
 	closeSync,
 	globSync,
 	mkdirSync,
@@ -12,6 +12,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,6 +61,7 @@ afterEach(async ({ task }) => {
 		while (cleanup.length) await cleanup.pop()!();
 	} finally {
 		vi.restoreAllMocks();
+		syncBuiltinESMExports();
 		console.info("heartbeat timing", task.name, {
 			body: Math.round(end - bodyAt),
 			setup: Math.round(bodyAt - setupAt),
@@ -529,6 +531,9 @@ describe("independent sessions", () => {
 	let entered: Set<number>;
 
 	beforeEach(async () => {
+		// This checks reference-model invariants; crash tests cover durability, and flushes make runtime depend on disk speed.
+		vi.spyOn(fs, "fsyncSync").mockImplementation(() => {});
+		syncBuiltinESMExports();
 		clocks = [];
 		beats = [];
 		paths = [];

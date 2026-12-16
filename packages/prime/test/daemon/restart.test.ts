@@ -1885,6 +1885,9 @@ describe("DaemonInput stateful reference-model verification", () => {
 	});
 
 	it("preserves pause, broker-custody, and no-replay invariants across mid-run hold/recover restarts", async () => {
+		// This checks reference-model invariants; crash tests cover durability, and flushes make runtime depend on disk speed.
+		vi.spyOn(fs, "fsyncSync").mockImplementation(() => {});
+		syncBuiltinESMExports();
 		const sessionPath = join(dir, "fc-restart.jsonl");
 		writeFileSync(sessionPath, "");
 		const lease = acquireSessionLease(sessionPath);
