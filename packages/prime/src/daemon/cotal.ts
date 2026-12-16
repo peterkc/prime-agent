@@ -321,13 +321,20 @@ export class CotalMesh {
 		});
 	}
 
-	async refreshParkedName(sessionId: string, owner: object, name: string) {
+	async refreshParkedName(sessionId: string, owner: object, name: string | undefined) {
 		const row = this.sessions.get(sessionId);
-		if (row?.owner !== owner || row.session.endpoint.sessionName === name) return;
-		await this.rename(sessionId, owner, name);
-		await row.startup;
-		if (row.endpoint && row.header && !row.abort.signal.aborted)
-			await this.publishName(row, row.endpoint, row.header);
+		if (row?.owner !== owner) return;
+		try {
+			await this.rename(sessionId, owner, name);
+			await row.startup;
+			if (row.endpoint && row.header && !row.abort.signal.aborted) {
+				await this.publishName(row, row.endpoint, row.header);
+				row.failure = undefined;
+			}
+		} catch (error) {
+			row.failure = meshError(error);
+			console.error(`Mesh session ${sessionId}: ${row.failure}`);
+		}
 	}
 
 	async rename(sessionId: string, owner: object, name: string | undefined) {

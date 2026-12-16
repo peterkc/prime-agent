@@ -35,6 +35,7 @@ import {
 	type Descriptor,
 	type FamilyRequest,
 	failure,
+	type OpenMode,
 	type Reply,
 	type WorkerCommand,
 	type WorkerInbound,
@@ -127,7 +128,6 @@ interface HostedSessionOptions {
 	readonly recovering?: true;
 	readonly modelRuntime: ModelRuntime;
 	readonly agentDir: string;
-	readonly create?: { depth: number; maxDepth?: number; parentSession?: string };
 	readonly selection?: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel">;
 	readonly note?: (message: string) => void;
 	readonly parent?: FamilyParent;
@@ -135,30 +135,33 @@ interface HostedSessionOptions {
 	readonly peers?: FamilyPeers;
 	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
-	readonly reportStoredName?: (name: string | undefined) => Promise<unknown>;
-	readonly importing?: boolean;
+	readonly syncRootName?: (name: string | undefined) => Promise<unknown>;
 	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => void;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
 
-export async function openHostedSession({
-	descriptor,
-	recovering,
-	modelRuntime,
-	agentDir,
-	create,
-	selection,
-	note,
-	parent,
-	childId,
-	peers,
-	mesh,
-	inputController = new DaemonInput(),
-	reportStoredName,
-	importing,
-	reportName,
-	scheduleChildReopen = sequentialChildReopen(),
-}: HostedSessionOptions) {
+type HostedOpenMode =
+	| { readonly mode: "create"; readonly depth?: number; readonly maxDepth?: number; readonly parentSession?: string }
+	| { readonly mode: Exclude<OpenMode, "create"> };
+
+export async function openHostedSession(options: HostedSessionOptions & HostedOpenMode) {
+	const {
+		descriptor,
+		mode,
+		recovering,
+		modelRuntime,
+		agentDir,
+		selection,
+		note,
+		parent,
+		childId,
+		peers,
+		mesh,
+		inputController = new DaemonInput(),
+		syncRootName,
+		reportName,
+		scheduleChildReopen = sequentialChildReopen(),
+	} = options;
 	const lease = (recovering ? waitForSessionLease : acquireSessionLease)(descriptor.sessionPath);
 	const names = mesh?.root;
 	const storage = new DaemonStorage(
@@ -219,17 +222,23 @@ export async function openHostedSession({
 	try {
 		const cwd = descriptor.cwd;
 		const handlers: HostRequestHandlers = {};
-		// Root transcript opens defer extension loading until the supervisor accepts the name.
-		const resources = reportStoredName ? undefined : await loadWorkerResources(cwd, agentDir, handlers);
+		// Imports must reserve their name before loading extensions.
+		const resources = mode === "import" ? undefined : await loadWorkerResources(cwd, agentDir, handlers);
 		const preferred = { ...selection };
-		if (create) {
+		if (mode === "create") {
 			if (!preferred.model && descriptor.model) {
 				const result = resolveCliModel({ cliModel: descriptor.model, modelRuntime });
 				if (!result.model) throw new DaemonError("unknown_model", result.error ?? "Unknown model");
 				preferred.model = result.model;
 			}
 			preferred.thinkingLevel ??= descriptor.thinking;
-			storage.createHeader(cwd, descriptor.activeSessionId, create.depth, create.maxDepth, create.parentSession);
+			storage.createHeader(
+				cwd,
+				descriptor.activeSessionId,
+				options.depth ?? 0,
+				options.maxDepth,
+				options.parentSession,
+			);
 		} else {
 			try {
 				storage.repair(lease.sessionPath);
@@ -240,9 +249,10 @@ export async function openHostedSession({
 			}
 		}
 		const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
-		if (reportStoredName) await reportStoredName(sessionManager.getSessionName());
+		if (mode !== "create")
+			await syncRootName?.((mode === "import" ? descriptor.name : undefined) ?? sessionManager.getSessionName());
 		const { settingsManager, resourceLoader } = resources ?? (await loadWorkerResources(cwd, agentDir, handlers));
-		if (!create) {
+		if (mode !== "create") {
 			const context = sessionManager.buildSessionContext();
 			if (!context.messages.length) {
 				preferred.model =
@@ -271,7 +281,7 @@ export async function openHostedSession({
 				throw new Error("Hosted session replacement is not supported");
 			},
 		);
-		if ((create || importing) && descriptor.name && session.sessionName !== descriptor.name)
+		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
 			session.setSessionName(descriptor.name);
 		const rlm = new RlmHost(
 			session,
@@ -283,9 +293,9 @@ export async function openHostedSession({
 					descriptor: { activeSessionId: record.sessionId, cwd, sessionPath: path, name: record.name },
 					modelRuntime,
 					agentDir,
-					create: childSelection
-						? { depth: record.depth, maxDepth: record.maxDepth, parentSession: lease.sessionPath }
-						: undefined,
+					...(childSelection
+						? { mode: "create", depth: record.depth, maxDepth: record.maxDepth, parentSession: lease.sessionPath }
+						: { mode: "reopen" }),
 					selection: childSelection,
 					note: (message) => rlm.updateProgress(record.id, message),
 					parent: { current, children },
@@ -399,15 +409,15 @@ export async function openHostedSession({
 		if (mesh) {
 			meshSessionId = session.sessionId;
 			await mesh.register(
-				{ endpoint: current().endpoint, path: lease.sessionPath, creating: create !== undefined },
+				{ endpoint: current().endpoint, path: lease.sessionPath, creating: mode === "create" },
 				current,
 				meshReady.promise,
 			);
 		}
 		scheduled.start();
-		const recovered = create ? [] : inputController.recover(lease);
+		const recovered = mode === "create" ? [] : inputController.recover(lease);
 		opened = true;
-		if (!create) rlm.recover(recovered);
+		if (mode !== "create") rlm.recover(recovered);
 		meshReady.resolve();
 		return { session, inputController, close, recovered, current, familyHandlers, heartbeats: scheduled };
 	} catch (error) {
@@ -511,17 +521,14 @@ export async function serveWorker(channel: WorkerChannel) {
 						agentDir: getAgentDir(),
 						inputController,
 						peers,
-						importing: command.transcriptOpen === "import",
-						reportStoredName: command.transcriptOpen
-							? (name) => requestFamily({ type: "session_name_at_open", name })
-							: undefined,
+						mode: command.mode,
+						syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
 						reportName: (endpoint) => {
 							void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
 								console.error(`Could not report session rename: ${String(error)}`);
 							});
 						},
 						mesh: command.mesh && { ...mesh, root: command.mesh.root },
-						create: command.create ? { depth: 0 } : undefined,
 					}),
 				);
 				try {

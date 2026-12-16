@@ -27,7 +27,7 @@ const hosted = await openHostedSession({
 	descriptor: { cwd, sessionPath: path, activeSessionId: "crash" },
 	agentDir,
 	modelRuntime,
-	create: { depth: 0 },
+	mode: "create",
 	selection: { model: faux.getModel() },
 	inputController,
 });

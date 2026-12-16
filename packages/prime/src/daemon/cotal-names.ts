@@ -126,7 +126,10 @@ export function readSessionHeader(file: string, sessionId?: string): HostedName 
 	const line: number[] = [];
 	try {
 		// A buffered line reader can read into the transcript body before returning its first line.
-		while (readSync(fd, byte, 0, 1, null) && byte[0] !== 10) line.push(byte[0]!);
+		while (readSync(fd, byte, 0, 1, null) && byte[0] !== 10) {
+			line.push(byte[0]!);
+			if (line.length === 64 * 1024) throw new Error("Enrollment transcript identity mismatch");
+		}
 	} finally {
 		closeSync(fd);
 	}

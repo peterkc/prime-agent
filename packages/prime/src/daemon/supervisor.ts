@@ -17,6 +17,7 @@ import {
 	type FamilyRequest,
 	failure,
 	greeting,
+	type OpenMode,
 	type Reply,
 	socketPath,
 	type WorkerCommand,
@@ -200,16 +201,15 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
-	function reserveName(root: Root, name: string) {
+	function nameConflict(root: Root, name: string) {
 		const key = name.toLowerCase();
 		for (const existing of roots.values()) {
 			if (existing !== root && normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
-				throw new DaemonError(
+				return new DaemonError(
 					"session_name_in_use",
 					`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
 				);
 		}
-		root.descriptor.name = name;
 	}
 	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
@@ -273,7 +273,7 @@ export async function supervise(
 			await deliverMesh(root, worker, id, delivery, cotalId, mode);
 		});
 	}
-	async function open(root: Root, mode: "create" | "import" | "reopen", recovering?: true): Promise<RootWorker> {
+	async function open(root: Root, mode: OpenMode, recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
@@ -301,11 +301,14 @@ export async function supervise(
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
 				if (request.type === "session_name_at_open") {
-					if (!request.name || (mode === "import" && root.descriptor.name)) return;
-					const previous = root.descriptor.name;
-					reserveName(root, request.name);
-					if (previous !== request.name) persist();
-					if (root.wakeMeshId) await mesh?.refreshParkedName(root.wakeMeshId, root, request.name);
+					const { name } = request;
+					const conflict = name ? nameConflict(root, name) : undefined;
+					if (conflict && mode === "import") throw conflict;
+					if (conflict) root.lastError = conflict.message;
+					if (root.descriptor.name !== name) {
+						root.descriptor.name = name;
+						persist();
+					}
 					return;
 				}
 				if (request.type === "session_renamed") {
@@ -316,11 +319,9 @@ export async function supervise(
 						root.descriptor.name = endpoint.sessionName;
 						persist();
 					}
-					return mesh?.rename(
-						endpoint.sessionId,
-						endpoint.sessionId === root.wakeMeshId ? root : worker,
-						endpoint.sessionName,
-					);
+					return endpoint.sessionId === root.wakeMeshId
+						? mesh?.refreshParkedName(endpoint.sessionId, root, endpoint.sessionName)
+						: mesh?.rename(endpoint.sessionId, worker, endpoint.sessionName);
 				}
 				if (request.type === "mesh_close")
 					return request.sessionId === root.wakeMeshId
@@ -330,7 +331,8 @@ export async function supervise(
 				if (request.type === "mesh_register") {
 					const id = request.session.endpoint.sessionId;
 					if (id === root.wakeMeshId) {
-						if (await mesh?.hasEndpoint(id, root)) return;
+						if (mesh && (await mesh.hasEndpoint(id, root)))
+							return mesh.refreshParkedName(id, root, request.session.endpoint.sessionName);
 						await removeWakeMesh(root);
 						if (root.worker !== worker)
 							throw new DaemonError("command_not_dispatched", "Worker is not available");
@@ -394,6 +396,7 @@ export async function supervise(
 				});
 			},
 		);
+		root.lastError = undefined;
 		root.worker = worker;
 		root.opening = (async () => {
 			try {
@@ -401,8 +404,7 @@ export async function supervise(
 					worker.send({
 						type: "open",
 						descriptor: root.descriptor,
-						create: mode === "create",
-						transcriptOpen: mode === "create" ? undefined : mode,
+						mode,
 						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
@@ -412,7 +414,6 @@ export async function supervise(
 					"Worker did not open",
 				)) as WorkerOpened;
 				if (!renamed) root.endpoint = result?.endpoint;
-				root.lastError = undefined;
 				return worker;
 			} catch (error) {
 				root.lastError = String(error);
@@ -539,7 +540,8 @@ export async function supervise(
 				},
 			};
 			// A starting root already owns its requested name. Check and insert before awaiting worker open.
-			if (name) reserveName(root, name);
+			const conflict = name ? nameConflict(root, name) : undefined;
+			if (conflict) throw conflict;
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {

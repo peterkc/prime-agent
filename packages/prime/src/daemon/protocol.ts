@@ -97,12 +97,12 @@ export interface Descriptor {
 	model?: string;
 	thinking?: ThinkingLevel;
 }
+export type OpenMode = "create" | "import" | "reopen";
 export type WorkerCommand =
 	| {
 			type: "open";
 			descriptor: Descriptor;
-			create: boolean;
-			transcriptOpen?: "import" | "reopen";
+			mode: OpenMode;
 			recovering?: true;
 			mesh?: { root?: string };
 	  }

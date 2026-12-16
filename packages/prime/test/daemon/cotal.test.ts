@@ -44,6 +44,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } from "../../src/daemon/cotal.ts";
+import { readSessionHeader } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
@@ -845,6 +846,8 @@ process.disconnect();`,
 		let registered: ReturnType<typeof Promise.withResolvers<void>>;
 		let failedRecover: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let wakeOpen: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let renamed: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let senderEndpoint: CotalEndpoint | undefined;
 		let enrollment: string;
 		let removed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -865,6 +868,13 @@ process.disconnect();`,
 				'await agent_message.send("from the recovered root", receiver_name="sender")',
 			);
 			signal.throwIfAborted();
+			mkdirSync(join(root, "extensions"));
+			writeFileSync(
+				join(root, "extensions", "rename-on-prompt.js"),
+				`export default (pi) => pi.on("before_agent_start", ({ prompt }) => {
+  if (prompt === "republish name") pi.setSessionName("recovered name");
+});`,
+			);
 			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
 			const abandoned = task.name === earlyCleanup ? new AbortController() : undefined;
 			const releaseOn = abandoned ? AbortSignal.any([signal, abandoned.signal]) : signal;
@@ -906,6 +916,8 @@ process.disconnect();`,
 			received = Promise.withResolvers<string>();
 			failedRecover = Promise.withResolvers<Reply>();
 			outbound = Promise.withResolvers<Reply>();
+			wakeOpen = Promise.withResolvers<Reply>();
+			renamed = Promise.withResolvers<Reply>();
 			const parked = Promise.withResolvers<NonNullable<SupervisorFixtureFrame["parked"]>>();
 			registered = Promise.withResolvers<void>();
 			const startupOpen = Promise.withResolvers<Reply>();
@@ -949,6 +961,15 @@ const enrollmentFailure = ${JSON.stringify(enrollmentFailure)};
 const hasEndpoint = CotalMesh.prototype.hasEndpoint;
 let parkedTarget;
 let targetWorker;
+let refreshFailed = false;
+const setCardName = CotalEndpoint.prototype.setCardName;
+CotalEndpoint.prototype.setCardName = function (name) {
+  if (name === "recovered name" && !refreshFailed) {
+    refreshFailed = true;
+    throw new Error("injected parked-name refresh failure");
+  }
+  return setCardName.call(this, name);
+};
 let killDuringRegister = ${killDuringRegister};
 let killDuringStop = ${killDuringStop};
 let refuse = ${refuseParked};
@@ -1045,16 +1066,21 @@ await supervise(() => {
   const send = worker.send.bind(worker);
   let openId;
   let sendId;
+  let renameId;
   worker.send = (frame, ...args) => {
     if (frame.command?.type === "open" && frame.command.descriptor.activeSessionId === targetId) {
       targetWorker = worker;
       openId = frame.id;
     }
-    if (frame.type === "family_result" && frame.reply.id === sendId) process.send({ sendReply: frame.reply });
+    if (frame.type === "family_result") {
+      if (frame.reply.id === sendId) process.send({ sendReply: frame.reply });
+      if (frame.reply.id === renameId) process.send({ renameReply: frame.reply });
+    }
     return send(frame, ...args);
   };
   worker.on("message", (reply) => {
     if (reply.type === "mesh_send") sendId = reply.id;
+    if (reply.type === "session_renamed") renameId = reply.id;
     if (reply.id !== openId) return;
     if (reply.error === "injected worker recovery failure") {
       worker.once("exit", () => setImmediate(() => process.send({ openReply: reply })));
@@ -1068,6 +1094,7 @@ process.disconnect();`,
 				started.crash();
 				expect(await started.exited).toEqual([null, "SIGKILL"]);
 				signal.throwIfAborted();
+				let startupSettled = false;
 				const observe = (frame: SupervisorFixtureFrame) => {
 					if (signal.aborted) return;
 					if (frame.removed) removed.resolve();
@@ -1076,11 +1103,13 @@ process.disconnect();`,
 					if (frame.parked) parked.resolve(frame.parked);
 					if (frame.owner === "worker") registered.resolve();
 					if (frame.openReply) {
-						startupOpen.resolve(frame.openReply);
+						if (startupSettled) wakeOpen.resolve(frame.openReply);
+						else startupOpen.resolve(frame.openReply);
 						if (!frame.openReply.success && frame.openReply.error === "injected worker recovery failure")
 							failedRecover.resolve(frame.openReply);
 					}
 					if (frame.sendReply) outbound.resolve(frame.sendReply);
+					if (frame.renameReply) renamed.resolve(frame.renameReply);
 				};
 				const supervisor = await forkSupervisor(replacement, observe, { signal });
 				signal.throwIfAborted();
@@ -1100,6 +1129,7 @@ process.disconnect();`,
 					success: false,
 					code: "session_already_active",
 				});
+				startupSettled = true;
 				signal.throwIfAborted();
 				expect(JSON.parse(readFileSync(join(`${target.sessionPath}.lock`, "owner.json"), "utf8"))).toMatchObject({
 					pid: target.workerPid,
@@ -1153,13 +1183,20 @@ process.disconnect();`,
 			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
 		});
 
-		it("refreshes the directory and roster when a parked root wakes with an offline name", async () => {
+		async function wakeWithName(name: string) {
 			const { activeSessionId, sessionPath } = target;
+			SessionManager.open(sessionPath).appendSessionInfo(name);
+			const receipt = await mesh.send("sender", owner, activeSessionId, "wake the renamed root", {});
+			expect(await wakeOpen.promise).toMatchObject({ success: true });
+			expect(await received.promise).toBe(receipt.cotalId);
+			return receipt;
+		}
+
+		it("refreshes the directory and roster when a parked root wakes with an offline name", async () => {
+			const { activeSessionId } = target;
 			const directory = join(meshRoot, "directory", `${activeSessionId}.json`);
 			const { principal } = JSON.parse(readFileSync(directory, "utf8"));
-			SessionManager.open(sessionPath).appendSessionInfo("changed");
-			const receipt = await mesh.send("sender", owner, activeSessionId, "wake the renamed root", {});
-			expect(await received.promise).toBe(receipt.cotalId);
+			await wakeWithName("changed");
 			const renamed = { activeSessionId, name: "changed" };
 			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ ...renamed, state: "running" }] });
 			expect(JSON.parse(readFileSync(join(root, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
@@ -1168,6 +1205,49 @@ process.disconnect();`,
 			expect((await senderEndpoint!.readPresence()).find(({ card }) => card.id === principal)).toMatchObject({
 				card: { name: "changed" },
 			});
+		});
+
+		it("wakes and delivers when a parked root's stored name conflicts with a running root", async () => {
+			const holder = (await request({ type: "create", cwd: root, name: "held name" })) as typeof target;
+			const receipt = await wakeWithName("held name");
+			expect(entriesFor(target.sessionPath, receipt.cotalId)).toHaveLength(1);
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [
+					{
+						activeSessionId: target.activeSessionId,
+						name: "held name",
+						state: "running",
+						error: expect.stringContaining(holder.activeSessionId),
+					},
+					{ activeSessionId: holder.activeSessionId, name: "held name", state: "running" },
+				],
+			});
+			expect(
+				JSON.parse(readFileSync(join(meshRoot, "directory", `${target.activeSessionId}.json`), "utf8")),
+			).toMatchObject({
+				name: "held name",
+				idOnly: true,
+			});
+		});
+
+		it("keeps a parked open after a name refresh fails and republishes on rename", async () => {
+			const { activeSessionId } = target;
+			const directory = join(meshRoot, "directory", `${activeSessionId}.json`);
+			await wakeWithName("recovered name");
+			expect(await request({ type: "list", status: true })).toMatchObject({
+				meshError: "injected parked-name refresh failure",
+				sessions: [{ activeSessionId, name: "recovered name", state: "running" }],
+			});
+			expect(JSON.parse(readFileSync(directory, "utf8"))).toMatchObject({ name: "target" });
+			await request({ type: "prompt", activeSessionId, message: "republish name" });
+			await request({ type: "wait_for_idle", activeSessionId });
+			expect(await renamed.promise).toMatchObject({ success: true });
+			const { principal, name } = JSON.parse(readFileSync(directory, "utf8"));
+			expect(name).toBe("recovered name");
+			expect((await senderEndpoint!.readPresence()).find(({ card }) => card.id === principal)).toMatchObject({
+				card: { name: "recovered name" },
+			});
+			expect(await request({ type: "list", status: true })).not.toHaveProperty("meshError");
 		});
 
 		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
@@ -1289,7 +1369,7 @@ process.disconnect();`,
 			descriptor: { activeSessionId: "target", cwd: root, sessionPath: path, name: "target" },
 			modelRuntime,
 			agentDir: root,
-			create: { depth: 0 },
+			mode: "create",
 		});
 		cleanups.push(() => target.close("restart"));
 		const mesh = createMesh("hold");
@@ -1508,7 +1588,7 @@ process.disconnect();`,
 				descriptor: { activeSessionId: "terminal", cwd: root, sessionPath: path, name: "terminal" },
 				modelRuntime,
 				agentDir: root,
-				create: { depth: 0 },
+				mode: "create",
 			});
 			cleanups.push(() => target.close("restart"));
 			const append = DaemonStorage.prototype.append;
@@ -1887,6 +1967,15 @@ process.disconnect();`,
 		expect(await delivered.promise).toMatchObject({ from: { sessionId: "remote", sessionName: "published name" } });
 	});
 
+	it("rejects a transcript header without a newline in the first 64 KiB", () => {
+		const { path } = session("long-header");
+		const header = readFileSync(path, "utf8").split("\n")[0]!;
+		writeFileSync(path, `${header.padEnd(64 * 1024 - 1)}\n`);
+		expect(readSessionHeader(path, "long-header")).toMatchObject({ sessionId: "long-header" });
+		writeFileSync(path, `${header.padEnd(64 * 1024)}\n`);
+		expect(() => readSessionHeader(path, "long-header")).toThrow("Enrollment transcript identity mismatch");
+	});
+
 	it("refuses to enroll a session if its transcript header has a different ID", async () => {
 		const mesh = createMesh("mismatched-header");
 		const wrong = session("wrong");
@@ -1962,7 +2051,7 @@ export default function (pi) {
 		});
 	});
 
-	it("refuses a conflicting stored root name before admitting held input or enrolling", async () => {
+	it("refuses a conflicting stored name on import before admitting held input or enrolling", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		const model = await configureLocalModel();
@@ -2111,6 +2200,8 @@ export default function (pi) {
 							reply: { success: true, id: frame.id, data: undefined },
 						});
 					})();
+				} else if (frame.type === "session_name_at_open") {
+					channel.emit("message", { type: "family_result", reply: { id: frame.id, success: true } });
 				} else if (frame.type === "mesh_close") {
 					void mesh.remove(frame.sessionId, owner).then(() =>
 						channel.emit("message", {
@@ -2129,7 +2220,7 @@ export default function (pi) {
 				id: "open",
 				command: {
 					type: "open",
-					create: false,
+					mode: "reopen",
 					mesh: { root: meshRoot },
 					descriptor: { activeSessionId: "reopen", sessionPath: target.path, cwd: root },
 				},
@@ -2548,6 +2639,7 @@ interface SupervisorFixtureFrame {
 	readonly acked?: string;
 	readonly openReply?: Reply;
 	readonly sendReply?: Reply;
+	readonly renameReply?: Reply;
 	readonly owner?: "worker";
 	readonly parked?: { readonly kind: "usable" } | { readonly kind: "refused" | "error"; readonly reason: string };
 }
@@ -2898,7 +2990,8 @@ it("waits for a local child to finish opening before sending through Cotal", asy
 		descriptor: { activeSessionId: "child", cwd: root, sessionPath: childPath, name: "child" },
 		modelRuntime,
 		agentDir: root,
-		create: { depth: 1 },
+		mode: "create",
+		depth: 1,
 		selection: { model: faux.getModel() },
 	});
 	cleanups.push(() => runtime.close("restart"));
@@ -2949,7 +3042,7 @@ it("waits out a held names lease when creating a named hosted session", async ()
 			descriptor: { activeSessionId: "named", sessionPath: join(root, "named.jsonl"), name: "named", cwd: root },
 			agentDir: root,
 			modelRuntime,
-			create: { depth: 0 },
+			mode: "create",
 			selection: { model: faux.getModel() },
 			mesh: { root: meshRoot, register: vi.fn(), close: vi.fn(), delete: vi.fn(), send: vi.fn() },
 		});

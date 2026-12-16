@@ -245,7 +245,7 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	if (mode === "worker") {
 		const { session, close } = await openHostedSession({
 			descriptor: { activeSessionId: randomUUID(), cwd: dir, sessionPath: join(dir, "lead.jsonl") },
-			create: { depth: 0 },
+			mode: "create",
 			agentDir,
 			modelRuntime,
 			selection: { model: faux.getModel() },

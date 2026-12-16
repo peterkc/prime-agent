@@ -109,7 +109,7 @@ async function open(name = "root", create = true, inputController?: DaemonInput)
 		descriptor: { cwd: dir, sessionPath: path, activeSessionId: name },
 		agentDir: agent,
 		modelRuntime,
-		create: create ? { depth: 0 } : undefined,
+		mode: create ? "create" : "reopen",
 		selection: { model: faux.getModel() },
 		inputController,
 	});

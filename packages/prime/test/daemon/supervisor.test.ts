@@ -146,7 +146,7 @@ it("recovers at startup after worker exit or restart but not after kill", async 
 	});
 });
 
-it("refuses a conflicting explicit reopen name before launching a worker", async () => {
+it("refuses a conflicting explicit import name before launching a worker", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);
 	await create("taken");

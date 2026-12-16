@@ -375,26 +375,49 @@ describe("hosted roots", () => {
 			expect(JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
 		});
 
-		it("refuses to reopen an offline transcript renamed to another root's name", async () => {
+		it("clears the roster name when a transcript name was cleared offline", async () => {
 			await wait(root.activeSessionId);
-			await f.cli("kill", root.activeSessionId);
-			const holder = await f.create({ name: "changed" });
 			await request({ type: "shutdown" });
-			SessionManager.open(root.sessionPath).appendSessionInfo("CHANGED");
-			const roster = join(f.agent, "daemon", "roster.json");
-			writeFileSync(roster, JSON.stringify([holder, root]));
+			SessionManager.open(root.sessionPath).appendSessionInfo("");
 			await f.start();
-			await wait(holder.activeSessionId);
-			await expect(request({ type: "restart", activeSessionId: root.activeSessionId })).rejects.toMatchObject({
-				code: "session_name_in_use",
-			});
-			expect(await f.cli("list")).toMatchObject({
-				sessions: [
-					{ activeSessionId: holder.activeSessionId, name: "changed", state: "running" },
-					{ activeSessionId: root.activeSessionId, name: "original", state: "stopped" },
-				],
-			});
-			expect(readFileSync(roster, "utf8")).toBe(JSON.stringify([holder, root]));
+			await wait(root.activeSessionId);
+			const { sessions } = await f.cli("list");
+			expect(sessions).toMatchObject([{ activeSessionId: root.activeSessionId, state: "running" }]);
+			expect(sessions[0]).not.toHaveProperty("name");
+			const roster = JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"));
+			expect(roster[0]).not.toHaveProperty("name");
+			await expect(f.create({ name: "original" })).resolves.toMatchObject({ name: "original" });
+		});
+	});
+
+	it("recovers mutually renamed roots and lists both conflicts after daemon restart", async () => {
+		const extensions = join(f.agent, "extensions");
+		mkdirSync(extensions);
+		writeFileSync(
+			join(extensions, "rename.js"),
+			`export default (pi) => pi.on("before_agent_start", () => pi.setSessionName("shared"));`,
+		);
+		const a = await f.create({ name: "alpha" });
+		const b = await f.create({ name: "bravo" });
+		for (const { activeSessionId, sessionPath } of [a, b]) {
+			await request({ type: "prompt", activeSessionId, message: "rename" });
+			await wait(activeSessionId);
+			expect(SessionManager.open(sessionPath).getSessionName()).toBe("shared");
+		}
+		await request({ type: "shutdown" });
+		await f.start();
+		await Promise.all([wait(a.activeSessionId), wait(b.activeSessionId)]);
+		const conflict = (holder: Root) =>
+			expect.stringContaining(`already used by top-level session ${holder.activeSessionId}`);
+		expect(await f.cli("list")).toMatchObject({
+			sessions: [
+				{ activeSessionId: a.activeSessionId, name: "shared", state: "running", error: conflict(b) },
+				{ activeSessionId: b.activeSessionId, name: "shared", state: "running", error: conflict(a) },
+			],
+		});
+		await expect(request({ type: "restart", activeSessionId: a.activeSessionId })).resolves.toMatchObject({
+			state: "running",
+			error: conflict(b),
 		});
 	});
 

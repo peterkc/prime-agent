@@ -157,7 +157,7 @@ async function host(options: { depth?: number; inherited?: number; settings?: Re
 			descriptor,
 			agentDir: agent,
 			modelRuntime: runtime,
-			create,
+			...(create ? { mode: "create", ...create } : { mode: "reopen" }),
 			selection: { model: faux.getModel() },
 			scheduleChildReopen,
 		});
