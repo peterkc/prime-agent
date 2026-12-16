@@ -53,7 +53,7 @@ import {
 	deliverCotalMessage,
 	familyMessageHostHandlers,
 } from "../../src/daemon/messages.ts";
-import { type Reply, request, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
+import { type Reply, request, socketPath, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
 import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -67,6 +67,7 @@ import {
 	writeLocalModel,
 	writeMeshConfig,
 } from "./fixtures.ts";
+import { wire } from "./wire.ts";
 
 let root: string;
 let meshRoot: string;
@@ -848,6 +849,7 @@ process.disconnect();`,
 		let outbound: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let wakeOpen: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let renamed: ReturnType<typeof Promise.withResolvers<Reply>>;
+		let renamedAgain: ReturnType<typeof Promise.withResolvers<Reply>>;
 		let senderEndpoint: CotalEndpoint | undefined;
 		let enrollment: string;
 		let removed: ReturnType<typeof Promise.withResolvers<void>>;
@@ -863,9 +865,12 @@ process.disconnect();`,
 		beforeEach(async ({ task, signal }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+			const checksRenameOrder = task.name.includes("keeps the last of two parked renames");
 			await configureLocalModel(
 				undefined,
-				'await agent_message.send("from the recovered root", receiver_name="sender")',
+				checksRenameOrder
+					? 'await agent_message.send("test local name", receiver_name="second name")'
+					: 'await agent_message.send("from the recovered root", receiver_name="sender")',
 			);
 			signal.throwIfAborted();
 			mkdirSync(join(root, "extensions"));
@@ -873,6 +878,10 @@ process.disconnect();`,
 				join(root, "extensions", "rename-on-prompt.js"),
 				`export default (pi) => pi.on("before_agent_start", ({ prompt }) => {
   if (prompt === "republish name") pi.setSessionName("recovered name");
+  if (prompt === "rename twice") {
+    pi.setSessionName("first name");
+    pi.setSessionName("second name");
+  }
 });`,
 			);
 			const plainSupervisor = new URL("../../dist/daemon/supervisor.js", import.meta.url);
@@ -918,6 +927,7 @@ process.disconnect();`,
 			outbound = Promise.withResolvers<Reply>();
 			wakeOpen = Promise.withResolvers<Reply>();
 			renamed = Promise.withResolvers<Reply>();
+			renamedAgain = Promise.withResolvers<Reply>();
 			const parked = Promise.withResolvers<NonNullable<SupervisorFixtureFrame["parked"]>>();
 			registered = Promise.withResolvers<void>();
 			const startupOpen = Promise.withResolvers<Reply>();
@@ -962,8 +972,26 @@ const hasEndpoint = CotalMesh.prototype.hasEndpoint;
 let parkedTarget;
 let targetWorker;
 let refreshFailed = false;
+const firstCard = Promise.withResolvers();
+const releaseFirst = Promise.withResolvers();
+let secondStarted = false;
+const refreshName = CotalMesh.prototype.refreshParkedName;
+CotalMesh.prototype.refreshParkedName = function (id, owner, name) {
+  const result = refreshName.call(this, id, owner, name);
+  if (name === "second name") {
+    // A concurrent setter has entered by the time the first setter and this request have both yielded.
+    // Let that request finish before releasing the first. A queued setter cannot have entered yet.
+    void firstCard.promise.then(() => releaseFirst.resolve(secondStarted ? result : undefined));
+  }
+  return result;
+};
 const setCardName = CotalEndpoint.prototype.setCardName;
-CotalEndpoint.prototype.setCardName = function (name) {
+CotalEndpoint.prototype.setCardName = async function (name) {
+  if (name === "first name") {
+    firstCard.resolve();
+    await releaseFirst.promise;
+  }
+  if (name === "second name") secondStarted = true;
   if (name === "recovered name" && !refreshFailed) {
     refreshFailed = true;
     throw new Error("injected parked-name refresh failure");
@@ -1066,7 +1094,7 @@ await supervise(() => {
   const send = worker.send.bind(worker);
   let openId;
   let sendId;
-  let renameId;
+  const renameIds = new Set();
   worker.send = (frame, ...args) => {
     if (frame.command?.type === "open" && frame.command.descriptor.activeSessionId === targetId) {
       targetWorker = worker;
@@ -1074,13 +1102,13 @@ await supervise(() => {
     }
     if (frame.type === "family_result") {
       if (frame.reply.id === sendId) process.send({ sendReply: frame.reply });
-      if (frame.reply.id === renameId) process.send({ renameReply: frame.reply });
+      if (renameIds.delete(frame.reply.id)) process.send({ renameReply: frame.reply });
     }
     return send(frame, ...args);
   };
   worker.on("message", (reply) => {
     if (reply.type === "mesh_send") sendId = reply.id;
-    if (reply.type === "session_renamed") renameId = reply.id;
+    if (reply.type === "session_renamed") renameIds.add(reply.id);
     if (reply.id !== openId) return;
     if (reply.error === "injected worker recovery failure") {
       worker.once("exit", () => setImmediate(() => process.send({ openReply: reply })));
@@ -1095,6 +1123,7 @@ process.disconnect();`,
 				expect(await started.exited).toEqual([null, "SIGKILL"]);
 				signal.throwIfAborted();
 				let startupSettled = false;
+				let sawRename = false;
 				const observe = (frame: SupervisorFixtureFrame) => {
 					if (signal.aborted) return;
 					if (frame.removed) removed.resolve();
@@ -1109,7 +1138,10 @@ process.disconnect();`,
 							failedRecover.resolve(frame.openReply);
 					}
 					if (frame.sendReply) outbound.resolve(frame.sendReply);
-					if (frame.renameReply) renamed.resolve(frame.renameReply);
+					if (frame.renameReply) {
+						(sawRename ? renamedAgain : renamed).resolve(frame.renameReply);
+						sawRename = true;
+					}
 				};
 				const supervisor = await forkSupervisor(replacement, observe, { signal });
 				signal.throwIfAborted();
@@ -1233,6 +1265,28 @@ process.disconnect();`,
 				name: "held name",
 				idOnly: true,
 			});
+		});
+
+		it("keeps the last of two parked renames in the directory, card and local lookup (#348)", async () => {
+			const { activeSessionId } = target;
+			await wakeWithName("changed");
+			await request({ type: "prompt", activeSessionId, message: "rename twice" });
+			const replies = await Promise.all([renamed.promise, renamedAgain.promise]);
+			expect(replies).toMatchObject([{ success: true }, { success: true }]);
+
+			const directory = join(meshRoot, "directory", `${activeSessionId}.json`);
+			const { principal, name } = JSON.parse(readFileSync(directory, "utf8"));
+			expect.soft(name).toBe("second name");
+			expect.soft((await senderEndpoint!.readPresence()).find(({ card }) => card.id === principal)).toMatchObject({
+				card: { name: "second name" },
+			});
+			const sender = (await request({ type: "create", cwd: root, name: "local-source" })) as typeof target;
+			await request({ type: "prompt", activeSessionId: sender.activeSessionId, message: "send while refused" });
+			expect(await outbound.promise).toMatchObject({
+				success: true,
+				data: { target: { sessionId: activeSessionId, sessionName: "second name" } },
+			});
+			await request({ type: "wait_for_idle", activeSessionId: sender.activeSessionId });
 		});
 
 		it("keeps a parked open after a name refresh fails and republishes on rename", async () => {
@@ -2162,19 +2216,22 @@ export default function (pi) {
 		}
 	});
 
-	it("refuses a new conflicting name instead of enrolling it by ID", async () => {
+	it("releases a refused mesh registration for retry without removing its owner (#348)", async () => {
 		const mesh = createMesh("new-name-conflict");
 		const owner = {};
 		await mesh.register(session("holder", "shared"), owner, receiveNothing);
-		await expect(
-			mesh.register({ ...session("created", "Shared"), creating: true }, owner, receiveNothing),
-		).rejects.toMatchObject({
+		const created = { ...session("created", "Shared"), creating: true };
+		await expect(mesh.register(created, owner, receiveNothing)).rejects.toMatchObject({
 			code: "session_name_in_use",
 		});
 		expect(existsSync(join(meshRoot, "directory", "created.json"))).toBe(false);
 		await expect(mesh.send("created", owner, "holder", "must not store", {})).rejects.toMatchObject({
 			code: "mesh_not_stored",
 		});
+		await mesh.refreshParkedName("holder", owner, "renamed");
+		const nextOwner = {};
+		await mesh.register(created, nextOwner, receiveNothing);
+		expect(await mesh.hasEndpoint("created", nextOwner)).toBe(true);
 	});
 
 	it("retries a conflicting import closed during mesh startup", async () => {
@@ -2213,6 +2270,73 @@ export default function (pi) {
 		await mesh.register(imported, nextOwner, receiveNothing);
 		expect(await mesh.hasEndpoint("imported", nextOwner)).toBe(true);
 		await mesh.close(nextOwner);
+	});
+
+	it("allows an immediate daemon import retry after worker exit during Cotal name refusal (#348)", async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		await configureLocalModel();
+		const holder = createMesh("late-import-holder");
+		const holderOwner = {};
+		const imported = session("imported", "Shared");
+		const conflicting = session("holder", "shared");
+		const register = CotalMesh.prototype.register;
+		let first = true;
+		vi.spyOn(CotalMesh.prototype, "register").mockImplementation(async function (
+			this: CotalMesh,
+			value,
+			owner,
+			handoff,
+		) {
+			if (value.endpoint.sessionId === "imported" && first) {
+				first = false;
+				// The holder publishes after the import's early name check, but before enrollment.
+				await register.call(holder, conflicting, holderOwner, receiveNothing);
+			}
+			await register.call(this, value, owner, handoff);
+		});
+		let firstWorker: ChildProcess | undefined;
+		await startSupervisorFixture(undefined, () => {
+			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				execArgv: [],
+			});
+			firstWorker ??= child;
+			return child;
+		});
+		const stopping = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const stop = CotalEndpoint.prototype.stop;
+		const spy = vi.spyOn(CotalEndpoint.prototype, "stop").mockImplementation(async function (this: CotalEndpoint) {
+			if (this.card.name === "Shared" && firstWorker?.connected) {
+				stopping.resolve();
+				await release.promise;
+			}
+			await stop.call(this);
+		});
+		const client = await wire(socketPath());
+		const command = { type: "create", cwd: root, sessionPath: imported.path } as const;
+		try {
+			client.send("import", command);
+			await stopping.promise;
+			const worker = firstWorker!;
+			const exited = once(worker, "exit");
+			worker.kill("SIGKILL");
+			await exited;
+			await holder.refreshParkedName("holder", holderOwner, "renamed");
+			// While the close is held, list can answer but the failed import must not.
+			client.send("list", { type: "list" });
+			const reply = (await client.read()) as Reply;
+			if (reply.id === "list") release.resolve();
+			const failed = reply.id === "import" ? reply : await client.read();
+			expect(failed).toMatchObject({ id: "import", success: false, code: "command_result_uncertain" });
+			await expect(request(command)).resolves.toMatchObject({ name: "Shared", state: "running" });
+			expect(reply).toMatchObject({ id: "list", success: true, data: { sessions: [] } });
+		} finally {
+			release.resolve();
+			client.close();
+			spy.mockRestore();
+		}
 	});
 
 	it.each([{}, { name: "Shared" }])("refuses a mesh-only import name conflict (%j)", async (override) => {

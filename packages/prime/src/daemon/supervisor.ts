@@ -555,7 +555,7 @@ export async function supervise(
 			} catch (error) {
 				roots.delete(id);
 				persist();
-				if (root.worker) await close(root);
+				if (root.worker || root.meshClosing) await close(root).catch(() => {});
 				throw error;
 			}
 			if (command.message) {

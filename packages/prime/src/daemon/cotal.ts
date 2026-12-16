@@ -151,6 +151,7 @@ interface Resident {
 	claim?: SessionLease;
 	failure?: string;
 	startup?: Promise<void>;
+	nameUpdate?: Promise<void>;
 	closing?: Promise<void>;
 	connected: boolean;
 }
@@ -199,7 +200,13 @@ export class CotalMesh {
 		if (this.sessions.has(id)) throw new Error("Mesh session already registered");
 		const row: Resident = { session, owner, handoff, abort: new AbortController(), connected: false };
 		this.sessions.set(id, row);
-		await this.enroll(row);
+		try {
+			await this.enroll(row);
+		} catch (error) {
+			// Failed startup has stopped the endpoint. A concurrent remove still owns its cleanup.
+			if (this.sessions.get(id) === row && !row.closing) this.sessions.delete(id);
+			throw error;
+		}
 	}
 
 	private async enroll(row: Resident): Promise<void> {
@@ -294,12 +301,17 @@ export class CotalMesh {
 		}
 	}
 
-	private publishName(row: Resident, endpoint: CotalEndpoint, header: ReturnType<typeof readSessionHeader>) {
+	private publishName(
+		row: Resident,
+		endpoint: CotalEndpoint,
+		header: ReturnType<typeof readSessionHeader>,
+		session = row.session,
+	) {
 		const { meshRoot } = this.chosen;
-		const id = row.session.endpoint.sessionId;
+		const id = session.endpoint.sessionId;
 		mkSecretDir(join(meshRoot, "directory"));
 		return waitForNameLease(meshRoot, row.abort.signal, () => {
-			const name = row.session.endpoint.sessionName ?? id;
+			const name = session.endpoint.sessionName ?? id;
 			const publish = (idOnly: boolean) =>
 				writeAtomic(
 					directoryPath(meshRoot, id),
@@ -314,7 +326,7 @@ export class CotalMesh {
 			try {
 				withMeshName(meshRoot, header, name, () => publish(false), acquireSessionLease);
 			} catch (error) {
-				if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
+				if (session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
 					throw error;
 				console.warn(`Mesh session ${id} is reachable only by ID: ${meshError(error)}`);
 				publish(true);
@@ -323,27 +335,37 @@ export class CotalMesh {
 	}
 
 	async refreshParkedName(sessionId: string, owner: object, name: string | undefined) {
-		const row = this.sessions.get(sessionId);
-		if (row?.owner !== owner) return;
-		try {
-			await row.startup;
-			await row.endpoint?.setCardName(name ?? sessionId);
-			row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
-			if (row.endpoint && row.header && !row.abort.signal.aborted) {
-				await this.publishName(row, row.endpoint, row.header);
-				row.failure = undefined;
-			}
-		} catch (error) {
-			row.failure = meshError(error);
-			console.error(`Mesh session ${sessionId}: ${row.failure}`);
-		}
+		await this.updateName(sessionId, owner, name, "publish");
 	}
 
 	async rename(sessionId: string, owner: object, name: string | undefined) {
+		await this.updateName(sessionId, owner, name);
+	}
+
+	private async updateName(sessionId: string, owner: object, name: string | undefined, mode?: "publish") {
 		const row = this.sessions.get(sessionId);
 		if (row?.owner !== owner) return;
-		row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
-		await row.endpoint?.setCardName(name ?? sessionId);
+		row.nameUpdate = (row.nameUpdate ?? Promise.resolve())
+			.catch(() => {})
+			.then(async () => {
+				try {
+					await row.startup;
+					if (row.abort.signal.aborted) return;
+					const session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
+					await row.endpoint?.setCardName(name ?? sessionId);
+					if (row.abort.signal.aborted) return;
+					if (mode === "publish" && row.endpoint && row.header) {
+						await this.publishName(row, row.endpoint, row.header, session);
+						row.failure = undefined;
+					}
+					row.session = session;
+				} catch (error) {
+					if (mode !== "publish") throw error;
+					row.failure = meshError(error);
+					console.error(`Mesh session ${sessionId}: ${row.failure}`);
+				}
+			});
+		await row.nameUpdate;
 	}
 
 	private peerInfo(entry: DirectoryEntry) {
