@@ -24,9 +24,8 @@ import {
 	meshError,
 	object,
 	readEnrollment,
+	readSessionHeader,
 	recordPath,
-	type SessionInfo,
-	sessionInfo,
 	withMeshName,
 } from "./cotal-names.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
@@ -138,23 +137,13 @@ function ensureEnrollment(root: string, id: string, file: string): Enrollment {
 	return record;
 }
 
-function endpointName(row: DirectoryEntry, root: string): string | undefined {
-	try {
-		const record = readEnrollment(root, row.sessionId);
-		if (row.idOnly || !record || !existsSync(record.sessionFile)) return undefined;
-		return sessionInfo(record.sessionFile, row.sessionId).name ?? row.sessionId;
-	} catch {
-		// One unreadable peer must not break name lookups between healthy peers.
-		return undefined;
-	}
-}
-
 function notStored(reason: string) {
 	return new DaemonError("mesh_not_stored", `Message was not stored: ${reason}`);
 }
 
 interface Resident {
-	readonly session: MeshSession;
+	session: MeshSession;
+	header?: ReturnType<typeof readSessionHeader>;
 	readonly handoff: (delivery: AgentMessageDelivery, id: string, mode: "steer" | "follow_up") => Promise<void>;
 	readonly owner: object;
 	readonly abort: AbortController;
@@ -184,7 +173,7 @@ export class CotalMesh {
 
 	enrolledRoot(descriptor: Descriptor): MeshSession | undefined {
 		const path = canonicalSessionPath(descriptor.sessionPath);
-		const info = sessionInfo(path);
+		const info = readSessionHeader(path);
 		const record = readEnrollment(this.chosen.meshRoot, info.sessionId);
 		if (record?.sessionFile !== path) return;
 		return {
@@ -192,7 +181,7 @@ export class CotalMesh {
 			endpoint: {
 				sessionId: info.sessionId,
 				activeSessionId: descriptor.activeSessionId,
-				sessionName: info.name,
+				sessionName: descriptor.name,
 				runtimeKind: "top-level",
 			},
 		};
@@ -236,7 +225,8 @@ export class CotalMesh {
 		const { meshRoot, config } = this.chosen;
 		const id = row.session.endpoint.sessionId;
 		const file = canonicalSessionPath(row.session.path);
-		const info = sessionInfo(file, id);
+		const header = readSessionHeader(file, id);
+		row.header = header;
 		mkSecretDir(join(meshRoot, "enrollments"));
 		row.claim = acquireSessionLease(recordPath(meshRoot, id));
 		try {
@@ -268,7 +258,7 @@ export class CotalMesh {
 			const endpoint = new CotalEndpoint({
 				space: config.space,
 				servers: config.server,
-				card: { name: info.name ?? id, id: record.identity.id, kind: "agent" },
+				card: { name: row.session.endpoint.sessionName ?? id, id: record.identity.id, kind: "agent" },
 				lifecycleUid: record.lifecycleUid,
 				channels: [],
 				watchPresence: false,
@@ -290,14 +280,13 @@ export class CotalMesh {
 				if (!connected) row.connected = false;
 			});
 			endpoint.on("message", (message: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
-				if (meta.kind === "dm" && delivery.durable) void this.receive(row, message, delivery);
+				if (meta.kind === "dm" && delivery.durable) void this.receive(row, header, message, delivery);
 			});
 			await endpoint.start();
 			row.abort.signal.throwIfAborted();
 			mkSecretDir(join(meshRoot, "directory"));
 			await waitForNameLease(meshRoot, row.abort.signal, () => {
-				const current = sessionInfo(file, id);
-				const name = current.name ?? id;
+				const name = row.session.endpoint.sessionName ?? id;
 				const publish = (idOnly: boolean) =>
 					writeAtomic(
 						directoryPath(meshRoot, id),
@@ -310,7 +299,7 @@ export class CotalMesh {
 						}),
 					);
 				try {
-					withMeshName(meshRoot, current, name, () => publish(false), acquireSessionLease);
+					withMeshName(meshRoot, header, name, () => publish(false), acquireSessionLease);
 				} catch (error) {
 					if (row.session.creating || !(error instanceof DaemonError) || error.code !== "session_name_in_use")
 						throw error;
@@ -324,6 +313,28 @@ export class CotalMesh {
 			await this.stop(row);
 			throw error;
 		}
+	}
+
+	rename(sessionId: string, owner: object, name: string | undefined) {
+		const row = this.sessions.get(sessionId);
+		if (row?.owner === owner)
+			row.session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
+	}
+
+	private peerName(entry: DirectoryEntry) {
+		const local = this.sessions.get(entry.sessionId);
+		return local && entry.homeSocket === this.socket
+			? (local.session.endpoint.sessionName ?? entry.sessionId)
+			: entry.name;
+	}
+
+	private peerInfo(entry: DirectoryEntry) {
+		const record = readEnrollment(this.chosen.meshRoot, entry.sessionId);
+		if (!record || !existsSync(record.sessionFile)) throw new Error("Target is no longer enrolled");
+		const local = this.sessions.get(entry.sessionId);
+		const header =
+			entry.homeSocket === this.socket && local?.session.path === record.sessionFile ? local.header : undefined;
+		return { path: record.sessionFile, header: header ?? readSessionHeader(record.sessionFile, entry.sessionId) };
 	}
 
 	async remove(sessionId: string, owner: object) {
@@ -403,16 +414,23 @@ export class CotalMesh {
 		const endpoint = row.endpoint;
 		if (!endpoint) throw notStored(row.failure ?? "sender is not enrolled");
 		let recipient: DirectoryEntry;
-		let targetInfo: ReturnType<typeof sessionInfo>;
+		let targetInfo: ReturnType<CotalMesh["peerInfo"]>;
 		try {
 			if (!row.connected) await untilConnected(row, endpoint, deadline);
 			row.abort.signal.throwIfAborted();
 			const rows = directoryEntries(meshRoot);
 			const find = (selector: string) => {
 				const exact = rows.find((entry) => entry.sessionId === selector);
-				return exact
-					? [exact]
-					: rows.filter((entry) => endpointName(entry, meshRoot)?.toLowerCase() === selector.toLowerCase());
+				if (exact) return [{ entry: exact, info: this.peerInfo(exact) }];
+				const key = selector.toLowerCase();
+				return rows.flatMap((entry) => {
+					if (entry.idOnly || this.peerName(entry).toLowerCase() !== key) return [];
+					try {
+						return [{ entry, info: this.peerInfo(entry) }];
+					} catch {
+						return [];
+					}
+				});
 			};
 			let matches = find(target);
 			const separator = target.indexOf("/");
@@ -423,13 +441,10 @@ export class CotalMesh {
 			if (matches.length !== 1)
 				throw new Error(
 					matches.length
-						? `Ambiguous mesh target: ${matches.map((entry) => entry.sessionId).join(", ")}`
+						? `Ambiguous mesh target: ${matches.map(({ entry }) => entry.sessionId).join(", ")}`
 						: `Unknown mesh target ${JSON.stringify(target)}`,
 				);
-			recipient = matches[0]!;
-			const enrollment = readEnrollment(meshRoot, recipient.sessionId);
-			if (!enrollment || !existsSync(enrollment.sessionFile)) throw new Error("Target is no longer enrolled");
-			targetInfo = sessionInfo(enrollment.sessionFile, recipient.sessionId);
+			({ entry: recipient, info: targetInfo } = matches[0]!);
 			if (Date.now() >= deadline) throw new Error("Mesh deadline elapsed before publish");
 		} catch (error) {
 			throw notStored(meshError(error));
@@ -460,8 +475,8 @@ export class CotalMesh {
 				target: {
 					sessionId: recipient.sessionId,
 					activeSessionId: recipient.sessionId,
-					sessionName: targetInfo.name ?? recipient.sessionId,
-					runtimeKind: targetInfo.depth > 0 ? "subagent" : "top-level",
+					sessionName: this.peerName(recipient),
+					runtimeKind: targetInfo.header.depth > 0 ? "subagent" : "top-level",
 				},
 				message,
 				deliveryStatus: "stored",
@@ -477,7 +492,12 @@ export class CotalMesh {
 		}
 	}
 
-	private async receive(row: Resident, message: CotalMessage, delivery: Delivery) {
+	private async receive(
+		row: Resident,
+		target: ReturnType<typeof readSessionHeader>,
+		message: CotalMessage,
+		delivery: Delivery,
+	) {
 		const { signal } = row.abort;
 		const id = message.id;
 		// Match the pending attempt, not just the recipient: a duplicate must not ack the first copy.
@@ -512,40 +532,30 @@ export class CotalMesh {
 				return;
 			}
 			const { text, scheduling } = payload;
-			const destination = row.session.endpoint;
 			const { meshRoot } = this.chosen;
 			const sender = directoryEntries(meshRoot).find((entry) => entry.principal === message.from.id);
-			const targetInfo = sessionInfo(row.session.path, destination.sessionId);
-			// Sender details only label the message; unreadable sender files must not block delivery.
-			let fromInfo: Enrollment | undefined;
-			let sourceInfo: SessionInfo | undefined;
+			// Unreadable sender enrollment must not prevent delivery.
+			let source: ReturnType<CotalMesh["peerInfo"]> | undefined;
 			try {
-				fromInfo = sender && readEnrollment(meshRoot, sender.sessionId);
-				sourceInfo =
-					fromInfo && existsSync(fromInfo.sessionFile)
-						? sessionInfo(fromInfo.sessionFile, fromInfo.sessionId)
-						: undefined;
+				if (sender) source = this.peerInfo(sender);
 			} catch {
-				fromInfo = undefined;
-				sourceInfo = undefined;
+				source = undefined;
 			}
 			const relation =
-				fromInfo?.sessionFile === targetInfo.parent
-					? fromInfo
-						? "parent"
-						: undefined
-					: sourceInfo?.parent === canonicalSessionPath(row.session.path)
+				source && source.path === target.parent
+					? "parent"
+					: source?.header.parent === row.session.path
 						? "child"
-						: sourceInfo &&
-								sourceInfo.sessionId !== targetInfo.sessionId &&
-								sourceInfo.parent === targetInfo.parent &&
-								(sourceInfo.parent !== undefined || sender?.homeSocket === this.socket)
+						: source &&
+								source.header.sessionId !== target.sessionId &&
+								source.header.parent === target.parent &&
+								(target.parent !== undefined || sender?.homeSocket === this.socket)
 							? "sibling"
 							: undefined;
 			const from: AgentSessionMessageEndpoint = {
 				sessionId: sender?.sessionId ?? message.from.id,
-				sessionName: sourceInfo?.name ?? message.from.name,
-				runtimeKind: sourceInfo?.depth ? "subagent" : "top-level",
+				sessionName: sender ? this.peerName(sender) : message.from.name,
+				runtimeKind: source?.header.depth ? "subagent" : "top-level",
 			};
 			const stopped = new Promise<never>((_, reject) => {
 				cancel = () => reject(new Error("Recipient closed before persistence confirmation"));

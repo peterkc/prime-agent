@@ -1,0 +1,3 @@
+- Fixed daemon Cotal messages to use current session names without scanning transcripts.
+- Fixed daemon session listing to preserve reopened root names and include children of roots opened through symlinks.
+- Changed the privacy documentation to describe daemon proxy behavior and Cotal enrollment connections and records.

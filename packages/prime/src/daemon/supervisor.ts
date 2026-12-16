@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
-import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
+import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
 	type Command,
@@ -200,6 +200,17 @@ export async function supervise(
 		workerPid: r.worker?.child.pid,
 		error: r.lastError,
 	});
+	function reserveName(root: Root, name: string) {
+		const key = name.toLowerCase();
+		for (const existing of roots.values()) {
+			if (existing !== root && normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
+				throw new DaemonError(
+					"session_name_in_use",
+					`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
+				);
+		}
+		root.descriptor.name = name;
+	}
 	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
@@ -288,6 +299,20 @@ export async function supervise(
 			},
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
+				if (request.type === "session_renamed") {
+					const { endpoint } = request;
+					mesh?.rename(
+						endpoint.sessionId,
+						endpoint.sessionId === root.wakeMeshId ? root : worker,
+						endpoint.sessionName,
+					);
+					if (!root.opening && endpoint.activeSessionId === root.descriptor.activeSessionId) {
+						root.endpoint = endpoint;
+						root.descriptor.name = endpoint.sessionName;
+						persist();
+					}
+					return;
+				}
 				if (request.type === "mesh_close")
 					return request.sessionId === root.wakeMeshId
 						? removeWakeMesh(root)
@@ -406,7 +431,7 @@ export async function supervise(
 		return root.closing;
 	}
 	function* childRows(
-		parent: string,
+		path: string,
 		cwd: string,
 		workerPid: number | undefined,
 	): Generator<{
@@ -421,11 +446,13 @@ export async function supervise(
 		workerPid: number | undefined;
 		state: "running" | "stopped";
 	}> {
+		let parent: string;
 		let records: ReturnType<typeof readChildLedger>;
 		try {
+			parent = canonicalSessionPath(path);
 			records = readChildLedger(parent);
 		} catch (error) {
-			console.error(`Cannot list children of ${parent}: ${String(error)}`);
+			console.error(`Cannot list children of ${path}: ${String(error)}`);
 			return;
 		}
 		for (const record of records) {
@@ -485,21 +512,14 @@ export async function supervise(
 					thinking: command.thinking,
 				},
 			};
-			if (name) {
-				const key = name.toLowerCase();
-				// A starting root already owns its name. Check and insert before awaiting worker open.
-				for (const existing of roots.values()) {
-					if (normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
-						throw new DaemonError(
-							"session_name_in_use",
-							`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
-						);
-				}
-			}
+			// A starting root already owns its requested name. Check and insert before awaiting worker open.
+			if (name && !command.sessionPath) reserveName(root, name);
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {
 				worker = await open(root, !command.sessionPath);
+				const openedName = root.endpoint?.sessionName ?? name;
+				if (command.sessionPath && openedName) reserveName(root, openedName);
 				persist();
 			} catch (error) {
 				roots.delete(id);

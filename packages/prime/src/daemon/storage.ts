@@ -57,6 +57,13 @@ function publish(path: string, data: string, mode: "create" | "replace"): void {
 	}
 }
 
+export function quarantineFile(path: string): string {
+	const rejected = `${path}.rejected`;
+	const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
+	renameSync(path, destination);
+	return destination;
+}
+
 export function writeAtomic(path: string, data: string): void {
 	publish(path, data, "replace");
 }
@@ -179,7 +186,7 @@ export class DaemonStorage implements SessionStorageBackend {
 	}
 
 	append(path: string, entry: SessionEntry): void {
-		if (entry.type === "session_info" && entry.name && this.writeName) {
+		if (entry.type === "session_info" && entry.name !== undefined && this.writeName) {
 			this.writeName(entry.name, () => this.appendEntry(path, entry));
 		} else this.appendEntry(path, entry);
 	}
@@ -356,10 +363,7 @@ export function readChildLedger(parent: string): readonly ChildRecord[] {
 /** Only the parent lease holder may remove a bad roster from the live path. */
 export function quarantineChildLedger(lease: SessionLease): void {
 	lease.assertHeld();
-	const path = `${lease.sessionPath}.rlm-children.json`;
-	const rejected = `${path}.rejected`;
-	const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
-	renameSync(path, destination);
+	const destination = quarantineFile(`${lease.sessionPath}.rlm-children.json`);
 	console.error(`Invalid RLM child ledger moved to ${destination}`);
 }
 

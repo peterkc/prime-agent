@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SessionInput } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
@@ -7,7 +7,7 @@ import { Check } from "typebox/value";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { DaemonInput, HeartbeatActivity } from "./input.ts";
 import type { SessionLease } from "./lease.ts";
-import { writeAtomic } from "./storage.ts";
+import { quarantineFile, writeAtomic } from "./storage.ts";
 
 const HEARTBEAT_PROMPT_CUSTOM_TYPE = "heartbeat_prompt";
 
@@ -87,9 +87,7 @@ class Store {
 			return state;
 		} catch (error) {
 			this.lease.assertHeld();
-			const rejected = `${this.path}.rejected`;
-			const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
-			renameSync(this.path, destination);
+			const destination = quarantineFile(this.path);
 			console.error(`Scheduled jobs file moved to ${destination}: ${String(error)}`);
 			return { jobs: [], dispatches: [] };
 		}

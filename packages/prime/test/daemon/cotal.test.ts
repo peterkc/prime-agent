@@ -42,6 +42,7 @@ import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
 	AGENT_MESSAGE_CUSTOM_TYPE,
+	type AgentMessageDelivery,
 	deliverCotalMessage,
 	familyMessageHostHandlers,
 } from "../../src/daemon/messages.ts";
@@ -1799,24 +1800,103 @@ process.disconnect();`,
 		await deliver.promise;
 	});
 
-	it("does not reread an unchanged transcript on a second name lookup", async () => {
-		const mesh = createMesh("name-cache");
+	it("sends and receives with hosted names without reading either transcript body", async () => {
+		const mesh = createMesh("resident-names");
 		const owner = {};
-		const target = session("receiver", "first");
-		await mesh.register(session("sender"), owner, receiveNothing);
-		await mesh.register(target, owner, async () => {});
-		writeFileSync(target.path, '{"type":"session_info","name":"renamed"}\n', { flag: "a" });
+		const sender = session("sender", "Sender Name");
+		const target = session("receiver", "Receiver Name");
+		const delivered = Promise.withResolvers<AgentMessageDelivery>();
+		await mesh.register(sender, owner, receiveNothing);
+		await mesh.register(target, owner, async (message) => delivered.resolve(message));
+		const paths = [sender.path, target.path];
+		for (const path of paths)
+			writeFileSync(path, `${JSON.stringify({ type: "message", content: "x".repeat(1_000_000) })}\n`, { flag: "a" });
 		const read = vi.spyOn(fs, "readFileSync");
+		const open = vi.spyOn(fs, "openSync");
 		syncBuiltinESMExports();
 		try {
-			await mesh.send("sender", owner, "renamed", "first lookup", {});
-			expect(read.mock.calls.filter(([path]) => path === target.path)).toHaveLength(1);
-			await mesh.send("sender", owner, "renamed", "second lookup", {});
-			expect(read.mock.calls.filter(([path]) => path === target.path)).toHaveLength(1);
+			await expect(mesh.send("sender", owner, "Receiver Name", "message", {})).resolves.toMatchObject({
+				from: { sessionName: "Sender Name" },
+				target: { sessionName: "Receiver Name" },
+			});
+			expect(await delivered.promise).toMatchObject({ from: { sessionName: "Sender Name" }, message: "message" });
+			for (const path of paths) {
+				const bytes = read.mock.calls.reduce((total, [file], index) => {
+					const result = read.mock.results[index];
+					return file === path && result?.type === "return" ? total + Buffer.byteLength(result.value) : total;
+				}, 0);
+				expect(bytes, `bytes read from ${path}`).toBe(0);
+				expect(
+					open.mock.calls.some(([file]) => file === path),
+					`opened ${path}`,
+				).toBe(false);
+			}
 		} finally {
+			open.mockRestore();
 			read.mockRestore();
 			syncBuiltinESMExports();
 		}
+	});
+
+	it("uses the directory name for a peer hosted by another daemon", async () => {
+		const local = createMesh("name-local");
+		const remote = createMesh("name-remote");
+		const owner = {};
+		const delivered = Promise.withResolvers<AgentMessageDelivery>();
+		await local.register(session("local"), owner, async (message) => delivered.resolve(message));
+		await remote.register(session("remote", "old remote name"), owner, async () => {});
+		const path = join(meshRoot, "directory", "remote.json");
+		writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), name: "published name" }));
+		await expect(local.send("local", owner, "published name", "to remote", {})).resolves.toMatchObject({
+			target: { sessionId: "remote", sessionName: "published name" },
+		});
+		await remote.send("remote", owner, "local", "from remote", {});
+		expect(await delivered.promise).toMatchObject({ from: { sessionId: "remote", sessionName: "published name" } });
+	});
+
+	it("refuses to enroll a session if its transcript header has a different ID", async () => {
+		const mesh = createMesh("mismatched-header");
+		const wrong = session("wrong");
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		await mesh.register({ ...wrong, endpoint: { ...wrong.endpoint, sessionId: "claimed" } }, {}, receiveNothing);
+		expect(mesh.reason).toBe("Enrollment transcript identity mismatch");
+		expect(error).toHaveBeenCalledWith("Mesh session claimed: Enrollment transcript identity mismatch");
+		expect(existsSync(join(meshRoot, "enrollments", "claimed.json"))).toBe(false);
+	});
+
+	it("uses a worker's renamed session on its next Cotal message", async () => {
+		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		await configureLocalModel(undefined, 'await agent_message.send("renamed sender", receiver_name="target")');
+		const delivered = Promise.withResolvers<AgentMessageDelivery>();
+		mkdirSync(join(root, "extensions"));
+		writeFileSync(
+			join(root, "extensions", "rename.js"),
+			`
+export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    if (event.prompt === "send while refused") pi.setSessionName("updated source");
+  });
+}
+`,
+		);
+		await startSupervisorFixture((frame) => {
+			if (frame.type === undefined && frame.command.type === "mesh_deliver")
+				delivered.resolve(frame.command.delivery);
+		});
+		await request({ type: "create", cwd: root, name: "target" });
+		const { activeSessionId } = (await request({ type: "create", cwd: root, name: "source" })) as {
+			activeSessionId: string;
+		};
+		await request({ type: "prompt", activeSessionId, message: "send while refused" });
+		await request({ type: "wait_for_idle", activeSessionId });
+		expect(await delivered.promise).toMatchObject({
+			from: { sessionName: "updated source" },
+			message: "renamed sender",
+		});
+		expect(JSON.parse(readFileSync(join(meshRoot, "directory", `${activeSessionId}.json`), "utf8"))).toMatchObject({
+			name: "updated source",
+		});
 	});
 
 	it("refuses a new conflicting name instead of enrolling it by ID", async () => {

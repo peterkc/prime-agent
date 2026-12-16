@@ -210,6 +210,24 @@ describe("hosted roots", () => {
 		});
 	});
 
+	it("reserves the stored name when the CLI reopens a stopped transcript", async () => {
+		const original = await f.create({ name: "before" });
+		await request({ type: "kill", activeSessionId: original.activeSessionId });
+		SessionManager.open(original.sessionPath).appendSessionInfo("alpha");
+		const reopened: Root = await f.cli("create", "--session", original.sessionPath);
+		const unnamed = await f.create();
+		await request({ type: "kill", activeSessionId: unnamed.activeSessionId });
+		const other = await f.create({ sessionPath: unnamed.sessionPath });
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId: reopened.activeSessionId, name: "alpha" },
+				{ activeSessionId: other.activeSessionId },
+			],
+		});
+		expect(other).not.toHaveProperty("name");
+		await expect(f.create({ name: "ALPHA" })).rejects.toMatchObject({ code: "session_name_in_use" });
+	});
+
 	it("rejects an unknown create model without a transcript", async () => {
 		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
 			code: "unknown_model",

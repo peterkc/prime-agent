@@ -21,6 +21,7 @@ import { acquireSessionLease, waitForSessionLease } from "./lease.ts";
 import {
 	type AgentMessageReceipt,
 	type AgentMessageSchedulingOptions,
+	type AgentSessionMessageEndpoint,
 	deliverAgentMessage,
 	deliverCotalMessage,
 	type FamilyPeers,
@@ -134,6 +135,7 @@ interface HostedSessionOptions {
 	readonly peers?: FamilyPeers;
 	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
+	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => void;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
 
@@ -150,6 +152,7 @@ export async function openHostedSession({
 	peers,
 	mesh,
 	inputController = new DaemonInput(),
+	reportName,
 	scheduleChildReopen = sequentialChildReopen(),
 }: HostedSessionOptions) {
 	const lease = (recovering ? waitForSessionLease : acquireSessionLease)(descriptor.sessionPath);
@@ -280,6 +283,7 @@ export async function openHostedSession({
 					parent: { current, children },
 					childId: record.id,
 					mesh,
+					reportName,
 					scheduleChildReopen,
 				}),
 			note ?? (() => {}),
@@ -361,6 +365,10 @@ export async function openHostedSession({
 				...localChildren.sort(byName),
 			];
 		}
+		if (reportName)
+			session.subscribe((event) => {
+				if (event.type === "session_info_changed") reportName(current().endpoint);
+			});
 		const familyHandlers = familyMessageHostHandlers(
 			current,
 			family,
@@ -495,6 +503,11 @@ export async function serveWorker(channel: WorkerChannel) {
 						agentDir: getAgentDir(),
 						inputController,
 						peers,
+						reportName: (endpoint) => {
+							void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
+								console.error(`Could not report session rename: ${String(error)}`);
+							});
+						},
 						mesh: command.mesh && { ...mesh, root: command.mesh.root },
 						create: command.create ? { depth: 0 } : undefined,
 					}),

@@ -1,12 +1,23 @@
 import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
+import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { failure, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
+import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
 import { wire } from "./wire.ts";
@@ -133,6 +144,39 @@ it("recovers at startup after worker exit or restart but not after kill", async 
 	expect(await request({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: b.activeSessionId, state: "running" }],
 	});
+});
+
+it("lists a root's child beside the canonical transcript, including through a symlink", async () => {
+	const path = join(dir, "root.jsonl");
+	const alias = join(dir, "alias.jsonl");
+	const id = "sub-11111111-1111-1111-1111-111111111111";
+	const sessionId = "22222222-2222-2222-2222-222222222222";
+	const childPath = childSessionPath(path, id);
+	writeFileSync(path, "");
+	symlinkSync(path, alias);
+	mkdirSync(join(childPath, ".."), { recursive: true });
+	writeFileSync(childPath, "");
+	const lease = acquireSessionLease(path);
+	try {
+		writeChildLedger(lease, [
+			{ id, sessionId, name: "child", label: "child", depth: 1, maxDepth: 1, startedAt: 0, status: "done" },
+		]);
+	} finally {
+		lease.release();
+	}
+	await start();
+	for (const sessionPath of [path, alias]) {
+		const { activeSessionId } = (await request({ type: "create", cwd: dir, sessionPath })) as {
+			activeSessionId: string;
+		};
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId, sessionPath },
+				{ sessionId, sessionPath: childPath, parentSessionPath: path, name: "child" },
+			],
+		});
+		await request({ type: "kill", activeSessionId });
+	}
 });
 
 it("returns the created id alongside a rejected initial prompt", async () => {

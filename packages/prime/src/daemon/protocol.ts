@@ -118,6 +118,7 @@ export interface WorkerRequest {
 export type FamilyRequest =
 	| { type: "family_roots"; id: string }
 	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery }
+	| { type: "session_renamed"; id: string; endpoint: AgentSessionMessageEndpoint }
 	| { type: "mesh_register"; id: string; session: MeshSession }
 	| { type: "mesh_close"; id: string; sessionId: string }
 	| { type: "mesh_delete"; id: string; sessionId: string; path: string }
