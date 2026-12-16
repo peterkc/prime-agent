@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "invariant.aborted_stop_rollback": {
+      "verifier_files": {
+        "packages/coding-agent/test/daemon-supervisor-monitor.test.ts": {
+          "content_hash": "4a7fa9227ea20503dd64ef5aeb317b7c1efcc91e2a95634bdfb8a21dd1a6f290"
+        }
+      }
+    },
+    "invariant.cleanup_ownership": {
+      "verifier_symbols": {
+        "packages::coding-agent::test::daemon-socket.test::defaultdaemonsocketpath::does_not_unlink_a_replacement_daemon_s_socket_during_delayed_cleanup": {
+          "file": "packages/coding-agent/test/daemon-socket.test.ts",
+          "body_hash": "d31ec6d9067109c7ffb71b6c77d52fb11d417ca438df6dc04825e07f04a36270"
+        },
+        "packages::coding-agent::test::daemon-supervisor-environment.test::does_not_intercept_sigterm_or_touch_a_rival_owner_s_workers_if_startup_fails_before_socket_preparation": {
+          "file": "packages/coding-agent/test/daemon-supervisor-environment.test.ts",
+          "body_hash": "ff1067bb6c0df193ac5f735cbaf2a573b2b7fb0fca52a7562f66580162c8369f"
+        },
+        "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::treats_a_recycled_pid_as_gone_instead_of_killing_its_new_owner": {
+          "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
+          "body_hash": "a66bd9b7c3cf88ef0d7bad02bcd59b7d757e428ca666f42483eede6f685db11f"
+        }
+      }
+    },
+    "invariant.signal_handoff_command_archive": {
+      "verifier_files": {
+        "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
+          "content_hash": "ff617eccdcc343bcad9fb060c230c5fc0833781b45468dac7606f4e607585345"
+        }
+      }
+    },
+    "invariant.sigterm_preserve_stop": {
+      "verifier_files": {
+        "packages/coding-agent/test/daemon-supervisor-environment.test.ts": {
+          "content_hash": "7e4291a2e65d391d7da0cf018d69ae715089cecb53fb7f7bb705ef953b5a564c"
+        },
+        "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
+          "content_hash": "ff617eccdcc343bcad9fb060c230c5fc0833781b45468dac7606f4e607585345"
+        }
+      },
+      "verifier_symbols": {
+        "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::exits_without_launching_when_a_sigterm_stop_record_arrives_under_the_replacement_lock": {
+          "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
+          "body_hash": "ff33732db992d0d7d296894be82bd2c677fd2330aa3c56e9fe7959d0dc761d70"
+        },
+        "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::persists_a_sigterm_tombstone_when_joining_a_stop_after_a_failed_write": {
+          "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
+          "body_hash": "5f398f50af41664e6629632091d1894e48fa1eae7696e9ae98083a8f88f3bca4"
+        },
+        "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::stops_the_worker_even_when_both_sigterm_tombstone_writes_fail": {
+          "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
+          "body_hash": "afbfa485edc8a69ab48e565c20dcd0c79cd15493f92da2349cadd5fe5a7837ea"
+        }
+      }
+    },
+    "invariant.startup_shutdown_fence": {
+      "verifier_files": {
+        "packages/coding-agent/test/daemon-supervisor-environment.test.ts": {
+          "content_hash": "7e4291a2e65d391d7da0cf018d69ae715089cecb53fb7f7bb705ef953b5a564c"
+        }
+      }
+    },
+    "operation.daemon_socket::cleanup_socket": {
+      "signatures": {
+        "packages::coding-agent::src::modes::daemon::daemon-socket::cleanupDaemonSocketPath": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-socket.ts",
+          "signature_hash": "8c5f187b594c994efe18b54daa4a7f19d2c69dfbdff22889f7f61a9ad1f7be12"
+        }
+      }
+    },
+    "operation.daemon_supervisor::shutdown": {
+      "signatures": {
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::commitWorkerFate": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "84e19be6f80a86e5a7270a93316ac095f551b87eddc995706b0d6f2ddb54459f"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::handleCommand": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "dbe70b5a92202fa22a229cc7c2c1387d27d5010425d3fd4a467d798814edfb70"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::registerSignalHandlers": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "826f77531b5f35028e408480cbba5096904cf0197d56bd908590c9be6651c4b9"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::runShutdown": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "61d60b65426f08776eceafd640214ea1f27dc4b494cf5fcb7cb699bb526c4da8"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::stopWorkersForSigterm": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "3a2fb1c38a6376556937ce0056798599984dcb8668f4611f5f62f38592bd7ad8"
+        }
+      }
+    },
+    "operation.daemon_supervisor::start": {
+      "signatures": {
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::assertSupervisorServing": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "b30203d50fe178c920aaef48bd23700c2c13f01fdff7160c5b0bbae0b000b54b"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::start": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "b24a46893c2cb69dee7b978d4407b4fc95404f54340e4047a12a7a5e0e225b26"
+        }
+      }
+    },
+    "operation.daemon_supervisor::stop_worker": {
+      "signatures": {
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::persistWorkerStopTombstone": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "e97a5d8203192a2b6b0664ceda57136685e001f49402608364d6262de7ac854e"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::stopWorker": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "e0b04a6ffe479222b139e48d5bebef6bdac03e2ff6f5558282723e4e0400f44a"
+        },
+        "packages::coding-agent::src::modes::daemon::daemon-supervisor::DaemonSupervisor::stopWorkerUntracked": {
+          "file": "packages/coding-agent/src/modes/daemon/daemon-supervisor.ts",
+          "signature_hash": "02ee674165aeacb772c81f1af2b120727520cb9978e3700bc3f9ba2457b1df1f"
+        }
+      }
+    }
+  }
+}
