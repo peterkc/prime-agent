@@ -97,8 +97,15 @@ export interface Descriptor {
 	model?: string;
 	thinking?: ThinkingLevel;
 }
+export type OpenMode = "create" | "import" | "reopen";
 export type WorkerCommand =
-	| { type: "open"; descriptor: Descriptor; create: boolean; recovering?: true; mesh?: { root?: string } }
+	| {
+			type: "open";
+			descriptor: Descriptor;
+			mode: OpenMode;
+			recovering?: true;
+			mesh?: { root?: string };
+	  }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {
@@ -118,6 +125,8 @@ export interface WorkerRequest {
 export type FamilyRequest =
 	| { type: "family_roots"; id: string }
 	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery }
+	| { type: "session_name_at_open"; id: string; name?: string }
+	| { type: "session_renamed"; id: string; endpoint: AgentSessionMessageEndpoint }
 	| { type: "mesh_register"; id: string; session: MeshSession }
 	| { type: "mesh_close"; id: string; sessionId: string }
 	| { type: "mesh_delete"; id: string; sessionId: string; path: string }

@@ -99,7 +99,7 @@ async function open(
 		descriptor: descriptor(name),
 		agentDir: agent,
 		modelRuntime,
-		create: { depth: 0 },
+		mode: "create",
 		selection: { model },
 	});
 	cleanups.push(() => hosted.close("restart"));
@@ -922,6 +922,7 @@ describe("retained direct children", () => {
 		scheduleCount = 0;
 		parent = await openHostedSession({
 			descriptor: descriptor("parent"),
+			mode: "reopen",
 			agentDir: agent,
 			modelRuntime: runtime,
 			scheduleChildReopen: (callback) => {
@@ -1058,7 +1059,7 @@ describe("supervisor family relay", () => {
 						workerById.set(attached.activeSessionId, child);
 						const result = () => {
 							pendingOpens.delete(attached.activeSessionId);
-							if (!command.create && failOpen)
+							if (command.mode === "reopen" && failOpen)
 								child.emit("message", {
 									id,
 									success: false,
@@ -1067,8 +1068,8 @@ describe("supervisor family relay", () => {
 								});
 							else ok({ opened: true, endpoint: endpoint(attached) });
 						};
-						if (!command.create) opened.push(attached.activeSessionId);
-						if (!command.create && holdOpens) pendingOpens.set(attached.activeSessionId, result);
+						if (command.mode === "reopen") opened.push(attached.activeSessionId);
+						if (command.mode === "reopen" && holdOpens) pendingOpens.set(attached.activeSessionId, result);
 						else queueMicrotask(result);
 					} else if (command.type === "family_deliver") {
 						delivered.push({ target: attached.activeSessionId, delivery: command.delivery });

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
-import { acquireSessionLease, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
+import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
 	type Command,
@@ -17,6 +17,7 @@ import {
 	type FamilyRequest,
 	failure,
 	greeting,
+	type OpenMode,
 	type Reply,
 	socketPath,
 	type WorkerCommand,
@@ -194,19 +195,33 @@ export async function supervise(
 	const clients = new Set<Socket>();
 	let stopping = false;
 	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
-	const summary = (r: Root) => ({
-		...r.descriptor,
-		state: r.closing ? "stopping" : r.opening ? "starting" : r.worker ? "running" : "stopped",
-		workerPid: r.worker?.child.pid,
-		error: r.lastError,
-	});
+	const summary = (r: Root) => {
+		const name = normalizeStoredSessionName(r.descriptor.name);
+		const conflict = name ? nameConflict(r, name)?.message : undefined;
+		return {
+			...r.descriptor,
+			state: r.closing ? "stopping" : r.opening ? "starting" : r.worker ? "running" : "stopped",
+			workerPid: r.worker?.child.pid,
+			error: [r.lastError, conflict].filter(Boolean).join("; ") || undefined,
+		};
+	};
+	function nameConflict(root: Root, name: string) {
+		const key = name.toLowerCase();
+		for (const existing of roots.values()) {
+			if (existing !== root && normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
+				return new DaemonError(
+					"session_name_in_use",
+					`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
+				);
+		}
+	}
 	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
 			await Promise.race(familyWakes);
 		assertAvailable();
-		if (target.worker || target.opening) return open(target, false, recovering);
-		const opening = open(target, false, recovering);
+		if (target.worker || target.opening) return open(target, "reopen", recovering);
+		const opening = open(target, "reopen", recovering);
 		// The initiating send gets the open error; later sends only wait for the free slot.
 		const done = opening
 			.then(
@@ -262,7 +277,7 @@ export async function supervise(
 			await deliverMesh(root, worker, id, delivery, cotalId, mode);
 		});
 	}
-	async function open(root: Root, create: boolean, recovering?: true): Promise<RootWorker> {
+	async function open(root: Root, mode: OpenMode, recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
@@ -270,8 +285,9 @@ export async function supervise(
 		const closing = root.wakeMeshClosing ?? root.meshClosing;
 		if (closing) {
 			await closing;
-			return open(root, create, recovering);
+			return open(root, mode, recovering);
 		}
+		let renamed = false;
 		const worker = new RootWorker(
 			launch(),
 			() => {
@@ -288,6 +304,30 @@ export async function supervise(
 			},
 			async (request) => {
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
+				if (request.type === "session_name_at_open") {
+					const { name } = request;
+					if (mode === "import" && name) {
+						const conflict = nameConflict(root, name);
+						if (conflict) throw conflict;
+					}
+					if (root.descriptor.name !== name) {
+						root.descriptor.name = name;
+						persist();
+					}
+					return;
+				}
+				if (request.type === "session_renamed") {
+					const { endpoint } = request;
+					if (endpoint.activeSessionId === root.descriptor.activeSessionId) {
+						renamed = true;
+						root.endpoint = endpoint;
+						root.descriptor.name = endpoint.sessionName;
+						persist();
+					}
+					return endpoint.sessionId === root.wakeMeshId
+						? mesh?.refreshParkedName(endpoint.sessionId, root, endpoint.sessionName)
+						: mesh?.rename(endpoint.sessionId, worker, endpoint.sessionName);
+				}
 				if (request.type === "mesh_close")
 					return request.sessionId === root.wakeMeshId
 						? removeWakeMesh(root)
@@ -296,7 +336,8 @@ export async function supervise(
 				if (request.type === "mesh_register") {
 					const id = request.session.endpoint.sessionId;
 					if (id === root.wakeMeshId) {
-						if (await mesh?.hasEndpoint(id, root)) return;
+						if (mesh && (await mesh.hasEndpoint(id, root)))
+							return mesh.refreshParkedName(id, root, request.session.endpoint.sessionName);
 						await removeWakeMesh(root);
 						if (root.worker !== worker)
 							throw new DaemonError("command_not_dispatched", "Worker is not available");
@@ -367,7 +408,7 @@ export async function supervise(
 					worker.send({
 						type: "open",
 						descriptor: root.descriptor,
-						create,
+						mode,
 						recovering,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
@@ -376,8 +417,8 @@ export async function supervise(
 					OPEN_MS,
 					"Worker did not open",
 				)) as WorkerOpened;
-				root.endpoint = result?.endpoint;
 				root.lastError = undefined;
+				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
 			} catch (error) {
 				root.lastError = String(error);
@@ -405,10 +446,21 @@ export async function supervise(
 		});
 		return root.closing;
 	}
+	function visitSessionPath(path: string, visited: Set<string>): string | undefined {
+		try {
+			const canonical = canonicalSessionPath(path);
+			if (visited.has(canonical)) return;
+			visited.add(canonical);
+			return canonical;
+		} catch (error) {
+			console.error(`Cannot list children of ${path}: ${String(error)}`);
+		}
+	}
 	function* childRows(
 		parent: string,
 		cwd: string,
 		workerPid: number | undefined,
+		visited: Set<string>,
 	): Generator<{
 		runtimeKind: "subagent";
 		rlmChildId: string;
@@ -432,6 +484,8 @@ export async function supervise(
 			if (record.status === "cancelled") continue;
 			const sessionPath = childSessionPath(parent, record.id);
 			if (!existsSync(sessionPath)) continue;
+			const child = visitSessionPath(sessionPath, visited);
+			if (!child) continue;
 			yield {
 				runtimeKind: "subagent",
 				rlmChildId: record.id,
@@ -444,12 +498,17 @@ export async function supervise(
 				workerPid,
 				state: workerPid ? "running" : "stopped",
 			};
-			yield* childRows(sessionPath, cwd, workerPid);
+			yield* childRows(child, cwd, workerPid, visited);
 		}
 	}
 	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
 		if (command.type === "list") {
 			const roster = Array.from(roots.values(), summary);
+			const visited = new Set<string>();
+			const children = roster.flatMap((row) => {
+				const parent = visitSessionPath(row.sessionPath, visited);
+				return parent ? [...childRows(parent, row.cwd, row.workerPid, visited)] : [];
+			});
 			return {
 				pid: process.pid,
 				...(command.status
@@ -460,7 +519,7 @@ export async function supervise(
 								meshError: transport.kind === "refused" ? transport.reason : mesh?.reason,
 							}
 					: {}),
-				sessions: [...roster, ...roster.flatMap((row) => [...childRows(row.sessionPath, row.cwd, row.workerPid)])],
+				sessions: [...roster, ...children],
 			};
 		}
 		if (command.type === "create") {
@@ -485,26 +544,18 @@ export async function supervise(
 					thinking: command.thinking,
 				},
 			};
-			if (name) {
-				const key = name.toLowerCase();
-				// A starting root already owns its name. Check and insert before awaiting worker open.
-				for (const existing of roots.values()) {
-					if (normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
-						throw new DaemonError(
-							"session_name_in_use",
-							`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
-						);
-				}
-			}
+			// A starting root already owns its requested name. Check and insert before awaiting worker open.
+			const conflict = name ? nameConflict(root, name) : undefined;
+			if (conflict) throw conflict;
 			roots.set(id, root);
 			let worker: RootWorker;
 			try {
-				worker = await open(root, !command.sessionPath);
+				worker = await open(root, command.sessionPath ? "import" : "create");
 				persist();
 			} catch (error) {
 				roots.delete(id);
 				persist();
-				if (root.worker) await close(root);
+				if (root.worker || root.meshClosing) await close(root).catch(() => {});
 				throw error;
 			}
 			if (command.message) {
@@ -533,7 +584,7 @@ export async function supervise(
 			return { closed: true };
 		}
 		if (command.type === "restart") await close(root);
-		const worker = await open(root, false);
+		const worker = await open(root, "reopen");
 		if (command.type === "restart") return summary(root);
 		return worker.send(command.type === "prompt" ? command : { type: command.type });
 	}
@@ -597,7 +648,7 @@ export async function supervise(
 		async function recover() {
 			for (const root of pending) {
 				try {
-					await open(root, false, true);
+					await open(root, "reopen", true);
 				} catch (error) {
 					// An enrolled root can wake on a broker offer even after the startup lease wait expires.
 					if (error instanceof DaemonError && error.code === "session_already_active") {

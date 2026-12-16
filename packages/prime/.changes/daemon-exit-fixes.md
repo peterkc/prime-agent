@@ -1,0 +1,8 @@
+- Fixed daemon Cotal messages to resolve names without scanning transcripts and label ID-only senders by session ID.
+- Fixed daemon session listing to use the stored name when a root reopens and to list children through symlinks without cycling or listing a child tree twice.
+- Changed `daemon list` to show current root name conflicts without blocking restart, recovery, or wake. Creating or importing a root refuses names already held in the daemon roster or published in the Cotal directory, and an explicit import `--name` is saved to the transcript.
+- Fixed local Cotal delivery by the last published name when a parked session card update fails.
+- Fixed immediate session import retries after a Cotal name conflict closes the worker.
+- Fixed rapid renames after a parked session wakes so Cotal publishes the last name.
+- Fixed Cotal enrollment publishing an old name when a worker renames the session during startup.
+- Changed the privacy documentation to describe daemon proxy behavior and Cotal enrollment connections and records.

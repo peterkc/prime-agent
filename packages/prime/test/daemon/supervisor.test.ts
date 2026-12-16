@@ -1,12 +1,23 @@
 import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
+import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { failure, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
+import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
 import { wire } from "./wire.ts";
@@ -133,6 +144,137 @@ it("recovers at startup after worker exit or restart but not after kill", async 
 	expect(await request({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: b.activeSessionId, state: "running" }],
 	});
+});
+
+it("clears a provisional startup name conflict without losing the real worker error", async () => {
+	mkdirSync(join(dir, "daemon"));
+	writeFileSync(
+		roster(),
+		JSON.stringify([
+			{ activeSessionId: "a", cwd: dir, sessionPath: join(dir, "a"), name: "x" },
+			{ activeSessionId: "b", cwd: dir, sessionPath: join(dir, "b"), name: "y" },
+		]),
+	);
+	const reportA = Promise.withResolvers<() => void>();
+	const bExited = Promise.withResolvers<void>();
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command?.type !== "open") return;
+			if (r.command.descriptor.activeSessionId === "a") {
+				reportA.resolve(() => {
+					child.emit("message", { type: "session_name_at_open", id: "name-a", name: "w" });
+					child.emit("message", { id: r.id, success: true, data: {} });
+				});
+			} else {
+				child.once("exit", () => bExited.resolve());
+				child.emit("message", { type: "session_name_at_open", id: "name-b", name: "x" });
+				child.emit("message", { id: r.id, success: false, code: "daemon_error", error: "Worker open failed" });
+			}
+			return true;
+		}),
+	);
+	const finishA = await reportA.promise;
+	let provisional: unknown;
+	try {
+		await bExited.promise;
+		provisional = await request({ type: "list" });
+	} finally {
+		finishA();
+	}
+	expect(provisional).toMatchObject({
+		sessions: [
+			{ activeSessionId: "a", error: expect.stringContaining("top-level session b") },
+			{ activeSessionId: "b", error: expect.stringMatching(/Worker open failed.*top-level session a/) },
+		],
+	});
+	await request({ type: "wait_for_idle", activeSessionId: "a" });
+	const settled = (await request({ type: "list" })) as { sessions: { activeSessionId: string; error?: string }[] };
+	expect(settled.sessions.map(({ activeSessionId, error }) => [activeSessionId, error])).toEqual([
+		["a", undefined],
+		["b", "Error: Worker open failed"],
+	]);
+});
+
+it("refuses a conflicting explicit import name before launching a worker", async () => {
+	const launch = vi.fn(() => childFor());
+	await start(launch);
+	await create("taken");
+	await expect(
+		request({ type: "create", cwd: dir, sessionPath: "stopped.jsonl", name: "TAKEN" }),
+	).rejects.toMatchObject({
+		code: "session_name_in_use",
+	});
+	expect(launch).toHaveBeenCalledTimes(1);
+});
+
+it("lists a root's child beside the canonical transcript, including through a symlink", async () => {
+	const path = join(dir, "root.jsonl");
+	const alias = join(dir, "alias.jsonl");
+	const id = "sub-11111111-1111-1111-1111-111111111111";
+	const sessionId = "22222222-2222-2222-2222-222222222222";
+	const childPath = childSessionPath(path, id);
+	writeFileSync(path, "");
+	symlinkSync(path, alias);
+	mkdirSync(join(childPath, ".."), { recursive: true });
+	writeFileSync(childPath, "");
+	const lease = acquireSessionLease(path);
+	try {
+		writeChildLedger(lease, [
+			{ id, sessionId, name: "child", label: "child", depth: 1, maxDepth: 1, startedAt: 0, status: "done" },
+		]);
+	} finally {
+		lease.release();
+	}
+	await start();
+	for (const sessionPath of [path, alias]) {
+		const { activeSessionId } = (await request({ type: "create", cwd: dir, sessionPath })) as {
+			activeSessionId: string;
+		};
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId, sessionPath },
+				{ sessionId, sessionPath: childPath, parentSessionPath: path, name: "child" },
+			],
+		});
+		await request({ type: "kill", activeSessionId });
+	}
+});
+
+it("lists a canonical child tree once and skips a child symlink to an ancestor", async () => {
+	const path = join(dir, "root.jsonl");
+	const alias = join(dir, "alias.jsonl");
+	writeFileSync(path, "");
+	symlinkSync(path, alias);
+	const children = ["11111111", "22222222"].map((prefix, index) => ({
+		id: `sub-${prefix}-1111-1111-1111-111111111111`,
+		sessionId: `${prefix}-2222-2222-2222-222222222222`,
+		name: index === 0 ? "child" : "cycle",
+		label: "child",
+		depth: 1,
+		maxDepth: 1,
+		startedAt: 0,
+		status: "done" as const,
+	}));
+	const lease = acquireSessionLease(path);
+	try {
+		writeChildLedger(lease, children);
+		for (const [index, child] of children.entries()) {
+			const file = childSessionPath(path, child.id);
+			mkdirSync(join(file, ".."), { recursive: true });
+			if (index === 0) writeFileSync(file, "");
+			else symlinkSync(path, file);
+		}
+	} finally {
+		lease.release();
+	}
+	await start();
+	await request({ type: "create", cwd: dir, sessionPath: alias });
+	await request({ type: "create", cwd: dir, sessionPath: path });
+	for (const status of [false, true]) {
+		expect(await request({ type: "list", status })).toMatchObject({
+			sessions: [{ sessionPath: alias }, { sessionPath: path }, { sessionId: children[0].sessionId, name: "child" }],
+		});
+	}
 });
 
 it("returns the created id alongside a rejected initial prompt", async () => {

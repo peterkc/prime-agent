@@ -40,6 +40,8 @@ The daemon defaults to Cotal. Prime pins `@cotal-ai/core` to `0.202.8` and tests
 
 The supervisor decides once at startup. If the Cotal CLI or mesh configuration is missing, `daemon start` and `daemon status` report why native mode is active until restart. If the mesh is configured but refuses the connection, `daemon status` reports the error and sends fail without trying native delivery. A `stored` receipt means the broker stored the message, not that the recipient read it. Do not automatically resend if storage is uncertain. If a session’s first enrollment fails for a reason other than mesh claim contention, repair the mesh and restart the session or daemon to enroll again.
 
+Cotal uses the last published directory name, which can be stale while a session is stopped or killed or after its transcript is renamed offline. A displayed title is not a guaranteed reply address; use the session ID to address a specific session.
+
 The no-off-machine guarantee applies only to a trusted standalone local broker. A clustered broker can announce peers that the client may dial on reconnect. Clustered and mixed-version meshes are not validated.
 
 The daemon downloads nothing. `prime-agent mesh install` is planned for a later stage.

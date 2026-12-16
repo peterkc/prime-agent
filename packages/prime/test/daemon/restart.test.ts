@@ -37,7 +37,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonInput, type HeartbeatActivity } from "../../src/daemon/input.ts";
 import { acquireSessionLease, type SessionLease } from "../../src/daemon/lease.ts";
 import { AGENT_MESSAGE_CUSTOM_TYPE } from "../../src/daemon/messages.ts";
-import { type Descriptor, type Reply, request, type WorkerCommand } from "../../src/daemon/protocol.ts";
+import {
+	type Descriptor,
+	type OpenMode,
+	type Reply,
+	request,
+	type WorkerCommand,
+	type WorkerOutbound,
+} from "../../src/daemon/protocol.ts";
 import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -471,14 +478,14 @@ it.each(["success", "repair failure"] as const)("repairs torn append before writ
 	};
 	if (fault) {
 		try {
-			expect(await worker.open(false)).toMatchObject({ success: false, error: "repair failed" });
+			expect(await worker.open("reopen")).toMatchObject({ success: false, error: "repair failed" });
 			expect(readFileSync(path)).toEqual(damaged);
 		} finally {
 			fault.mockRestore();
 			syncBuiltinESMExports();
 		}
 	} else {
-		expect(await worker.open(false)).toMatchObject({ success: true });
+		expect(await worker.open("reopen")).toMatchObject({ success: true });
 		await worker.close();
 		const reopenedLease = acquireSessionLease(path);
 		cleanups.push(() => reopenedLease.release());
@@ -516,8 +523,10 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	const root: Descriptor = { activeSessionId: "worker-test", cwd: dir, sessionPath };
 	const channel = Object.assign(new EventEmitter(), {
 		connected: true,
-		send(reply: Reply, flushed: () => void) {
-			channel.emit(reply.id, reply);
+		send(reply: WorkerOutbound, flushed: () => void) {
+			if (reply.type === "session_name_at_open") {
+				channel.emit("message", { type: "family_result", reply: { id: reply.id, success: true } });
+			} else channel.emit(reply.id, reply);
 			flushed();
 			return true;
 		},
@@ -548,7 +557,7 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	return {
 		root,
 		disconnect,
-		open: (create: boolean) => send({ type: "open", descriptor: root, create }),
+		open: (mode: OpenMode) => send({ type: "open", descriptor: root, mode }),
 		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
 		wait: () => send({ type: "wait_for_idle" }),
 		abort: () => send({ type: "abort" }),
@@ -603,7 +612,7 @@ it.each(["held item", "pause only"] as const)("disconnect during bind preserves 
 		rename(from, to);
 	});
 	syncBuiltinESMExports();
-	void worker.open(false).catch(() => {});
+	void worker.open("reopen").catch(() => {});
 	await entering.promise;
 	const disconnected = worker.disconnect();
 	await closing.promise;
@@ -612,7 +621,7 @@ it.each(["held item", "pause only"] as const)("disconnect during bind preserves 
 	expect(heldWrites).toEqual([]);
 	expect(readFileSync(path, "utf8")).toBe(held);
 	const reopened = workerFixture(worker.root.sessionPath);
-	expect(await reopened.open(false)).toMatchObject({ success: true });
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
 	await reopened.wait();
 	if (kind === "pause only") {
 		expect(await reopened.close()).toMatchObject({ success: true });
@@ -623,7 +632,7 @@ it.each(["held item", "pause only"] as const)("disconnect during bind preserves 
 it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure in %s", async (fault) => {
 	const model = await localModel();
 	const worker = workerFixture();
-	expect(await worker.open(true)).toMatchObject({ success: true });
+	expect(await worker.open("create")).toMatchObject({ success: true });
 	await worker.prompt("set");
 	await worker.wait();
 	const stopKernel = vi.spyOn(ReplKernelManager.prototype, "shutdown");
@@ -657,14 +666,14 @@ it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure i
 it("a user-stopped queue remains paused until a new prompt after reopen", async () => {
 	const model = await localModel();
 	const worker = workerFixture();
-	expect(await worker.open(true)).toMatchObject({ success: true });
+	expect(await worker.open("create")).toMatchObject({ success: true });
 	await worker.prompt("hold");
 	await model.held;
 	await worker.prompt("saved");
 	await worker.abort();
 	await worker.close();
 	const reopened = workerFixture(worker.root.sessionPath);
-	expect(await reopened.open(false)).toMatchObject({ success: true });
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
 	await reopened.wait();
 	expect(users(worker.root)).toEqual(["hold"]);
 	await reopened.prompt("resume");
@@ -682,7 +691,7 @@ it.each(["schema mismatch", "duplicate ID"] as const)("opens after quarantining 
 	const rejected = `${path}.rejected`;
 	if (kind === "duplicate ID") writeFileSync(rejected, "previous rejection");
 	const error = vi.spyOn(console, "error");
-	expect(await worker.open(false)).toMatchObject({ success: true });
+	expect(await worker.open("reopen")).toMatchObject({ success: true });
 	const moved = kind === "schema mismatch" ? rejected : globSync(`${rejected}.*`)[0];
 	expect(moved, "rejected held file").toBeDefined();
 	expect(readFileSync(moved, "utf8")).toBe(data);
@@ -705,7 +714,7 @@ it("replays a queued custom message without display on the next prompt", async (
 	});`,
 	);
 	const worker = workerFixture();
-	expect(await worker.open(true)).toMatchObject({ success: true });
+	expect(await worker.open("create")).toMatchObject({ success: true });
 	expect(await worker.close()).toMatchObject({ success: true });
 	const path = heldPath(worker.root);
 	const pending = JSON.parse(readFileSync(path, "utf8"));
@@ -715,7 +724,7 @@ it("replays a queued custom message without display on the next prompt", async (
 	expect(pending[0].input.message).not.toHaveProperty("display");
 	rmSync(extension);
 	const reopened = workerFixture(worker.root.sessionPath);
-	expect(await reopened.open(false)).toMatchObject({ success: true });
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
 	expect(existsSync(`${path}.rejected`)).toBe(false);
 	await reopened.prompt("continue");
 	await reopened.wait();
@@ -759,7 +768,7 @@ it("recovers one saved note and one model-context copy after a committed append 
 		agentDir,
 		modelRuntime,
 		selection: { model: faux.getModel() },
-		create: { depth: 0 },
+		mode: "create",
 	});
 	cleanups.push(() => close("restart"));
 	async function prompt(text: string) {
@@ -825,7 +834,7 @@ it("logs recovered input preparation failure without replay", async () => {
 	const path = makeTranscript(worker);
 	writeFileSync(path, JSON.stringify([heldPrompt("no model available")]));
 	const error = vi.spyOn(console, "error");
-	expect(await worker.open(false)).toMatchObject({ success: true });
+	expect(await worker.open("reopen")).toMatchObject({ success: true });
 	await worker.wait();
 	expect(error).toHaveBeenCalledWith(expect.stringMatching(/Recovered input held-id failed: .*model/i));
 	expect(users(worker.root)).toEqual([]);
@@ -834,7 +843,7 @@ it("logs recovered input preparation failure without replay", async () => {
 
 it("reports a missing transcript with the original reopen error", async () => {
 	const worker = workerFixture();
-	expect(await worker.open(false)).toMatchObject({
+	expect(await worker.open("reopen")).toMatchObject({
 		success: false,
 		code: "daemon_error",
 		error: "Missing hosted session",
@@ -1876,6 +1885,9 @@ describe("DaemonInput stateful reference-model verification", () => {
 	});
 
 	it("preserves pause, broker-custody, and no-replay invariants across mid-run hold/recover restarts", async () => {
+		// This checks reference-model invariants; crash tests cover durability, and flushes make runtime depend on disk speed.
+		vi.spyOn(fs, "fsyncSync").mockImplementation(() => {});
+		syncBuiltinESMExports();
 		const sessionPath = join(dir, "fc-restart.jsonl");
 		writeFileSync(sessionPath, "");
 		const lease = acquireSessionLease(sessionPath);

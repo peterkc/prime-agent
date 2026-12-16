@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import type {
 	AgentSession,
 	InputTicket,
@@ -13,7 +13,7 @@ import { Check } from "typebox/value";
 import type { SessionLease } from "./lease.ts";
 import { AGENT_MESSAGE_CUSTOM_TYPE } from "./messages.ts";
 import { DaemonError } from "./protocol.ts";
-import { writeAtomic } from "./storage.ts";
+import { quarantineFile, writeAtomic } from "./storage.ts";
 
 export type HeartbeatActivity = Pick<
 	AgentSession,
@@ -369,9 +369,7 @@ export class DaemonInput implements SessionInputController {
 			held = decodeHeldInputs(raw);
 		} catch (error) {
 			lease.assertHeld();
-			const rejected = `${path}.rejected`;
-			const destination = existsSync(rejected) ? `${rejected}.${randomUUID()}` : rejected;
-			renameSync(path, destination);
+			const destination = quarantineFile(path);
 			console.error(`Held input file moved to ${destination}: ${String(error)}`);
 			return [];
 		}

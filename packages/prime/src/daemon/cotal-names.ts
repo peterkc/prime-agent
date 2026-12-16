@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { mkSecretDir } from "@cotal-ai/core/secret-fs";
 import { canonicalSessionPath, waitForSessionLease } from "./lease.ts";
@@ -120,26 +120,20 @@ export function directoryEntries(root: string): DirectoryEntry[] {
 		});
 }
 
-export type SessionInfo = HostedName & { name?: string };
-const transcriptInfo = new Map<
-	string,
-	{ size: number; modified: number; changed: number; inode: number; data: SessionInfo }
->();
-
-export function sessionInfo(file: string, sessionId?: string): SessionInfo {
-	const stat = statSync(file);
-	const cached = transcriptInfo.get(file);
-	if (
-		cached &&
-		(sessionId === undefined || cached.data.sessionId === sessionId) &&
-		cached.size === stat.size &&
-		cached.modified === stat.mtimeMs &&
-		cached.changed === stat.ctimeMs &&
-		cached.inode === stat.ino
-	)
-		return cached.data;
-	const lines = readFileSync(file, "utf8").trimEnd().split("\n");
-	const header = object(JSON.parse(lines[0]!));
+export function readSessionHeader(file: string, sessionId?: string): HostedName {
+	const fd = openSync(file, "r");
+	const byte = Buffer.allocUnsafe(1);
+	const line: number[] = [];
+	try {
+		// A buffered line reader can read into the transcript body before returning its first line.
+		while (readSync(fd, byte, 0, 1, null) && byte[0] !== 10) {
+			line.push(byte[0]!);
+			if (line.length === 64 * 1024) throw new Error("Enrollment transcript identity mismatch");
+		}
+	} finally {
+		closeSync(fd);
+	}
+	const header = object(JSON.parse(Buffer.from(line).toString("utf8")));
 	if (
 		header?.type !== "session" ||
 		typeof header.id !== "string" ||
@@ -148,21 +142,28 @@ export function sessionInfo(file: string, sessionId?: string): SessionInfo {
 		throw new Error("Enrollment transcript identity mismatch");
 	const parent = typeof header.parentSession === "string" ? canonicalSessionPath(header.parentSession) : undefined;
 	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
-	let name: string | undefined;
-	for (const [index, line] of lines.slice(1).entries()) {
-		if (!/"type"\s*:\s*"session_info"/.test(line)) continue;
+	return { sessionId: header.id, depth, parent };
+}
+
+/** Check current published name claims without changing the directory. */
+export function assertMeshNameAvailable(root: string, claimant: HostedName, name: string) {
+	for (const entry of name ? directoryEntries(root) : []) {
+		if (entry.sessionId === claimant.sessionId || entry.idOnly || entry.name.toLowerCase() !== name.toLowerCase())
+			continue;
+		let holder: HostedName;
 		try {
-			const entry = object(JSON.parse(line));
-			if (entry?.type === "session_info" && typeof entry.name === "string") name = entry.name.trim() || undefined;
-		} catch (error) {
-			if (index !== lines.length - 2) throw error;
+			const record = readEnrollment(root, entry.sessionId);
+			if (!record || !existsSync(record.sessionFile)) continue;
+			holder = readSessionHeader(record.sessionFile, entry.sessionId);
+		} catch {
+			holder = { sessionId: entry.sessionId, depth: 0 };
 		}
+		if (holder.depth === 0 || claimant.depth === 0 || holder.parent === claimant.parent)
+			throw new DaemonError(
+				"session_name_in_use",
+				`Session name ${JSON.stringify(name)} is already used by ${holder.sessionId}`,
+			);
 	}
-	const data = { sessionId: header.id, depth, parent, name };
-	// A supervisor can visit a shared directory over its lifetime; bound retained metadata.
-	if (!cached && transcriptInfo.size >= 512) transcriptInfo.delete(transcriptInfo.keys().next().value!);
-	transcriptInfo.set(file, { size: stat.size, modified: stat.mtimeMs, changed: stat.ctimeMs, inode: stat.ino, data });
-	return data;
 }
 
 /** Serialize checking and publishing a name across daemons, including hosted storage writes. */
@@ -176,27 +177,12 @@ export function withMeshName<T>(
 	mkSecretDir(root);
 	const lock = acquire(join(root, "names"));
 	try {
-		for (const entry of directoryEntries(root)) {
-			if (entry.sessionId === claimant.sessionId || entry.idOnly) continue;
-			let holder: HostedName & { name?: string };
-			try {
-				const record = readEnrollment(root, entry.sessionId);
-				if (!record || !existsSync(record.sessionFile)) continue;
-				holder = sessionInfo(record.sessionFile, entry.sessionId);
-			} catch {
-				holder = { sessionId: entry.sessionId, name: entry.name, depth: 0 };
-			}
-			if ((holder.name ?? holder.sessionId).toLowerCase() !== name.toLowerCase()) continue;
-			if (holder.depth === 0 || claimant.depth === 0 || holder.parent === claimant.parent)
-				throw new DaemonError(
-					"session_name_in_use",
-					`Session name ${JSON.stringify(name)} is already used by ${holder.sessionId}`,
-				);
-		}
+		assertMeshNameAvailable(root, claimant, name);
 		const result = write();
 		const ownPath = directoryPath(root, claimant.sessionId);
 		const existing = json(ownPath);
-		if (existing?.idOnly === true) writeAtomic(ownPath, JSON.stringify({ ...existing, name, idOnly: false }));
+		if (existing && (existing.name !== (name || claimant.sessionId) || existing.idOnly === true))
+			writeAtomic(ownPath, JSON.stringify({ ...existing, name: name || claimant.sessionId, idOnly: false }));
 		return result;
 	} finally {
 		lock.release();

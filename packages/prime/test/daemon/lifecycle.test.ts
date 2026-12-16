@@ -210,6 +210,38 @@ describe("hosted roots", () => {
 		});
 	});
 
+	it("reserves the stored name when the CLI reopens a stopped transcript", async () => {
+		const original = await f.create({ name: "before" });
+		await request({ type: "kill", activeSessionId: original.activeSessionId });
+		SessionManager.open(original.sessionPath).appendSessionInfo("alpha");
+		const reopened: Root = await f.cli("create", "--session", original.sessionPath);
+		const unnamed = await f.create();
+		await request({ type: "kill", activeSessionId: unnamed.activeSessionId });
+		const other = await f.create({ sessionPath: unnamed.sessionPath });
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId: reopened.activeSessionId, name: "alpha" },
+				{ activeSessionId: other.activeSessionId },
+			],
+		});
+		expect(other).not.toHaveProperty("name");
+		await expect(f.create({ name: "ALPHA" })).rejects.toMatchObject({ code: "session_name_in_use" });
+	});
+
+	it.each(["alpha", undefined])("uses explicit --name on a transcript stored as %s", async (stored) => {
+		const original = await f.create({ name: stored });
+		await f.cli("kill", original.activeSessionId);
+		const holder = await f.create({ name: "alpha" });
+		const imported: Root = await f.cli("create", "--session", original.sessionPath, "--name", "beta");
+		const names = [
+			{ activeSessionId: holder.activeSessionId, name: "alpha" },
+			{ activeSessionId: imported.activeSessionId, name: "beta" },
+		];
+		expect(await f.cli("list")).toMatchObject({ sessions: names });
+		expect(JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"))).toMatchObject(names);
+		expect(SessionManager.open(original.sessionPath).getSessionName()).toBe("beta");
+	});
+
 	it("rejects an unknown create model without a transcript", async () => {
 		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
 			code: "unknown_model",
@@ -322,7 +354,7 @@ describe("hosted roots", () => {
 		beforeEach(async () => {
 			root = await f.create({ model: "local/echo", name: "original", message: "one" });
 		});
-		it("preserves a changed model and name on reopen without adding model entries", async () => {
+		it("restores the offline transcript name and model on reopen without adding model entries", async () => {
 			await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
 			await request({ type: "kill", activeSessionId: root.activeSessionId });
 			const manager = SessionManager.open(root.sessionPath);
@@ -338,7 +370,76 @@ describe("hosted roots", () => {
 			expect(restored.buildSessionContext().model).toEqual({ provider: "local", modelId: "other" });
 			expect(restored.getSessionName()).toBe("changed");
 			expect(restored.getEntries().filter((e) => e.type === "model_change")).toHaveLength(count);
+			const renamed = { activeSessionId: root.activeSessionId, name: "changed" };
+			expect(await f.cli("list")).toMatchObject({ sessions: [renamed] });
+			expect(JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"))).toMatchObject([renamed]);
 		});
+
+		it("clears the roster name when a transcript name was cleared offline", async () => {
+			await wait(root.activeSessionId);
+			await request({ type: "shutdown" });
+			SessionManager.open(root.sessionPath).appendSessionInfo("");
+			await f.start();
+			await wait(root.activeSessionId);
+			const { sessions } = await f.cli("list");
+			expect(sessions).toMatchObject([{ activeSessionId: root.activeSessionId, state: "running" }]);
+			expect(sessions[0]).not.toHaveProperty("name");
+			const roster = JSON.parse(readFileSync(join(f.agent, "daemon", "roster.json"), "utf8"));
+			expect(roster[0]).not.toHaveProperty("name");
+			await expect(f.create({ name: "original" })).resolves.toMatchObject({ name: "original" });
+		});
+	});
+
+	it("lists both reopened name conflicts until one root renames away", async () => {
+		const extensions = join(f.agent, "extensions");
+		mkdirSync(extensions);
+		writeFileSync(
+			join(extensions, "rename.js"),
+			`export default (pi) => pi.on("before_agent_start", ({ prompt }) => pi.setSessionName(prompt));`,
+		);
+		const a = await f.create({ name: "alpha" });
+		const b = await f.create({ name: "bravo" });
+		for (const [{ activeSessionId, sessionPath }, name] of [
+			[a, "shared"],
+			[b, "SHARED"],
+		] as const) {
+			await request({ type: "prompt", activeSessionId, message: name });
+			await wait(activeSessionId);
+			expect(SessionManager.open(sessionPath).getSessionName()).toBe(name);
+		}
+		const conflict = (holder: Root) =>
+			expect.stringContaining(`already used by top-level session ${holder.activeSessionId}`);
+		const duplicates = {
+			sessions: [
+				{ activeSessionId: a.activeSessionId, name: "shared", state: "running", error: conflict(b) },
+				{ activeSessionId: b.activeSessionId, name: "SHARED", state: "running", error: conflict(a) },
+			],
+		};
+		expect(await f.cli("list")).toMatchObject(duplicates);
+		await request({ type: "shutdown" });
+		await f.start();
+		await Promise.all([wait(a.activeSessionId), wait(b.activeSessionId)]);
+		expect(await f.cli("list")).toMatchObject(duplicates);
+		await expect(request({ type: "restart", activeSessionId: a.activeSessionId })).resolves.toMatchObject({
+			state: "running",
+			error: conflict(b),
+		});
+		await request({ type: "prompt", activeSessionId: b.activeSessionId, message: "unique" });
+		await wait(b.activeSessionId);
+		const listed = (await f.cli("list")) as { sessions: Root[] };
+		expect(listed.sessions.map(({ activeSessionId, name }) => [activeSessionId, name])).toEqual([
+			[a.activeSessionId, "shared"],
+			[b.activeSessionId, "unique"],
+		]);
+		for (const row of listed.sessions) expect(row).not.toHaveProperty("error");
+
+		await request({ type: "prompt", activeSessionId: b.activeSessionId, message: "SHARED" });
+		await wait(b.activeSessionId);
+		expect(await f.cli("list")).toMatchObject(duplicates);
+		await request({ type: "kill", activeSessionId: a.activeSessionId });
+		const surviving = (await f.cli("list")) as { sessions: Root[] };
+		expect(surviving.sessions).toMatchObject([{ activeSessionId: b.activeSessionId, name: "SHARED" }]);
+		expect(surviving.sessions[0]).not.toHaveProperty("error");
 	});
 
 	describe("two roots", () => {
@@ -483,6 +584,7 @@ await supervise(() => {
       leaseContended = true;
       return;
     }
+    if (reply.type !== undefined) return;
     process.send({ openReply: reply, leaseContended });
     worker.off("message", onMessage);
   }
