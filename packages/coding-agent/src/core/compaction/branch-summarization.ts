@@ -24,6 +24,7 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	omitAssistantThinking,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationWithoutThinking,
 } from "./utils.js";
@@ -188,7 +189,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 		if (!message) continue;
 		extractFileOpsFromMessage(message, fileOps);
 
-		const tokens = estimateTokens(message);
+		const tokens = estimateTokens(message.role === "assistant" ? omitAssistantThinking(message) : message);
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {

@@ -107,6 +107,41 @@ describe("AgentSession branch summary auxiliary model", () => {
 		}
 	});
 
+	it.each([
+		["keeps older visible context when thinking pushes the branch over budget", 232],
+		["keeps the newest visible reply when its thinking alone exceeds the budget", 260],
+		["still drops over-budget visible entries when there is no thinking", 0],
+	])("%s (#241)", async (_label, thinkingChars) => {
+		const harness = await createHarness({
+			// Leave a 64-token input budget after the 16,384-token reserve.
+			models: [{ id: "session-model", name: "Session Model", contextWindow: 16_448 }],
+			persistSession: true,
+		});
+		try {
+			const { sessionManager } = harness;
+			const targetId = sessionManager.appendMessage({ role: "user", content: "Earlier", timestamp: 0 });
+			if (thinkingChars === 0) {
+				sessionManager.appendMessage({ role: "user", content: "x".repeat(300), timestamp: 1 });
+			}
+			sessionManager.appendMessage({ role: "user", content: "Oldest visible message", timestamp: 2 });
+			const reply = fauxText("Visible reply");
+			sessionManager.appendMessage(
+				fauxAssistantMessage(thinkingChars ? [fauxThinking("t".repeat(thinkingChars)), reply] : [reply]),
+			);
+
+			completeSimpleMock.mockReset().mockResolvedValue(fauxAssistantMessage("Test summary"));
+			const result = await harness.session.navigateTree(targetId, { summarize: true });
+			expect(result.summaryEntry?.summary).toContain("Test summary");
+			expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+			const context: PiAi.Context = completeSimpleMock.mock.calls[0][1];
+			expect(getMessageText(context.messages[0])).toContain(
+				"<conversation>\n[User]: Oldest visible message\n\n[Assistant]: Visible reply\n</conversation>",
+			);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("estimates the branch summary request without budgeting for thinking (#241)", async () => {
 		const harness = await createHarness();
 		try {

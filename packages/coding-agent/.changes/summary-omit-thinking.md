@@ -1,1 +1,1 @@
-- Fixed branch summarization and refinement failures caused by sending assistant thinking text to providers that reject it.
+- Fixed branch summarization and refinement failures caused by sending assistant thinking text to providers that reject it ([#241](https://github.com/peterkc/prime-agent/issues/241)). The `session_before_refine` event's `conversationText` also omits thinking.
