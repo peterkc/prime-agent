@@ -263,6 +263,18 @@ export function serializeConversation(messages: Message[]): string {
 
 	return parts.join("\n\n");
 }
+
+// Omit thinking from summary and refinement inputs without changing the session messages.
+export function serializeConversationWithoutThinking(messages: Message[]): string {
+	return serializeConversation(
+		messages.map((message) =>
+			message.role === "assistant"
+				? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+				: message,
+		),
+	);
+}
+
 export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI coding assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
