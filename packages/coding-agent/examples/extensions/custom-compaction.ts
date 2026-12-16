@@ -50,8 +50,13 @@ export default function (pi: ExtensionAPI) {
 			"info",
 		);
 
-		// Convert messages to readable text format
-		const conversationText = serializeConversation(convertToLlm(allMessages));
+		// Filter thinking without changing the original messages
+		const messages = convertToLlm(allMessages).map((message) =>
+			message.role === "assistant"
+				? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+				: message,
+		);
+		const conversationText = serializeConversation(messages);
 
 		// Include previous summary context if available
 		const previousContext = previousSummary ? `\n\nPrevious session summary for context:\n${previousSummary}` : "";

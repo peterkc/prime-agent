@@ -56,6 +56,22 @@ describe("AgentSession branch summary auxiliary model", () => {
 		harness.cleanup();
 	});
 
+	it("does not call the provider for a thinking-only branch (#241)", async () => {
+		const harness = await createHarness({ persistSession: true });
+		try {
+			const { sessionManager } = harness;
+			const targetId = sessionManager.appendMessage({ role: "user", content: "Earlier", timestamp: 0 });
+			sessionManager.appendMessage(fauxAssistantMessage(fauxThinking("Synthetic reasoning marker")));
+			completeSimpleMock.mockReset().mockResolvedValue(fauxAssistantMessage("Unexpected summary"));
+
+			const result = await harness.session.navigateTree(targetId, { summarize: true });
+			expect(completeSimpleMock).not.toHaveBeenCalled();
+			expect(result.summaryEntry?.summary).toBe("No content to summarize");
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("summarizes the visible branch with a provider that refuses thinking (#241)", async () => {
 		const thinking = fauxThinking("Synthetic reasoning marker");
 		const call = fauxToolCall("echo", { value: "ping" });
@@ -136,6 +152,19 @@ describe("AgentSession branch summary auxiliary model", () => {
 			const context: PiAi.Context = completeSimpleMock.mock.calls[0][1];
 			expect(getMessageText(context.messages[0])).toContain(
 				"<conversation>\n[User]: Oldest visible message\n\n[Assistant]: Visible reply\n</conversation>",
+			);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("budgets only the reserve plus one token for a thinking-only branch (#241)", async () => {
+		const harness = await createHarness();
+		try {
+			harness.sessionManager.appendMessage(fauxAssistantMessage(fauxThinking("Synthetic reasoning marker")));
+			const reserveTokens = 12_000;
+			expect(estimateBranchSummaryRequestTokens(harness.sessionManager.getBranch(), { reserveTokens })).toBe(
+				reserveTokens + 1,
 			);
 		} finally {
 			harness.cleanup();

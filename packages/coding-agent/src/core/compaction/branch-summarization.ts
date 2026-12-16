@@ -302,12 +302,11 @@ export async function generateBranchSummary(
 
 	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget);
 
-	// Nothing model-visible remains after filtering.
-	if (messages.length === 0) {
-		return { summary: "No content to summarize" };
-	}
 	// Serialize before the LLM call so it summarizes rather than continues this branch.
 	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages));
+	if (!conversationText.trim()) {
+		return { summary: "No content to summarize" };
+	}
 	const promptText = buildBranchSummaryPrompt(conversationText, customInstructions, replaceInstructions);
 
 	const summarizationMessages = [
@@ -383,19 +382,14 @@ export function estimateBranchSummaryRequestTokens(
 	// Mirrors generateBranchSummary: the same budget decides which entries fit.
 	const tokenBudget = branchSummaryTokenBudget(contextWindow, reserveTokens);
 	const { messages } = prepareBranchEntries(entries, tokenBudget);
-	if (messages.length === 0) {
-		// No wire request is issued for this shape, but a resolved model whose
-		// window is at or below the reserve would slice with a non-positive
-		// budget, which prepareBranchEntries treats as unlimited and would send
-		// the whole branch over-limit. Require a window that keeps that budget
-		// positive; larger windows slice their own budget and stay bounded.
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages));
+	if (!conversationText.trim()) {
+		// No wire request is issued. Keep the budget positive so a model at the
+		// reserve cannot undo the slice: prepareBranchEntries treats a
+		// non-positive budget as unlimited.
 		return reserveTokens + 1;
 	}
-	const promptText = buildBranchSummaryPrompt(
-		serializeConversationWithoutThinking(convertToLlm(messages)),
-		customInstructions,
-		replaceInstructions,
-	);
+	const promptText = buildBranchSummaryPrompt(conversationText, customInstructions, replaceInstructions);
 	const promptTokens = Math.ceil(promptText.length / 4);
 	// The completion budget and the input slice reserve are separate draws on the
 	// same window, so the larger of the two decides whether the model fits.
