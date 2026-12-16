@@ -126,7 +126,7 @@ import {
 	estimateSummaryRequestTokens,
 	generateBranchSummary,
 	prepareCompaction,
-	serializeConversation,
+	serializeConversationWithoutThinking,
 	shouldCompact,
 } from "./compaction/index.js";
 import {
@@ -11226,7 +11226,7 @@ export class AgentSession {
 					scope: requestedScope,
 					planningState,
 					history,
-					conversationText: serializeConversation(
+					conversationText: serializeConversationWithoutThinking(
 						convertToLlm(this._maskToolResultMessages(this.agent.state.messages)),
 					).slice(-80_000),
 				},

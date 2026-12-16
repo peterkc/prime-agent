@@ -6,7 +6,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../../config.js";
 import { realpathIfPresentSync, writeFileAtomicSync } from "../../utils/atomic-file.js";
-import { serializeConversation } from "../compaction/utils.js";
+import { serializeConversationWithoutThinking } from "../compaction/utils.js";
 import { convertToLlm } from "../messages.js";
 import { completeWithProviderRetry, type ProviderRetryPolicy } from "../provider-retry.js";
 import type { CustomEntry } from "../session-manager.js";
@@ -1255,7 +1255,7 @@ export async function planRefinement(
 		};
 	}
 
-	const conversationText = serializeConversation(convertToLlm(messages)).slice(-80_000);
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages)).slice(-80_000);
 	const scopeInstruction = options.global
 		? "Requested refinement scope: global. Only propose stable cross-session continual harness edits, durable user preferences, reusable skills/subagents, or explicitly project-qualified facts that should affect future Prime Agent sessions. Do not persist session-only progress, temporary blockers, or current-run coordination globally."
 		: "Requested refinement scope: local. Prefer local continual harness edits for current task progress, temporary blockers, current-run coordination, and project facts that are not clearly reusable across Prime Agent sessions. Global entries in the overview are read-only context: do not propose update or delete edits for them; create a local entry instead if an override is needed.";
@@ -1341,7 +1341,7 @@ export async function reviewAutoRefine(
 	retry?: ProviderRetryPolicy,
 	sessionId?: string,
 ): Promise<AutoRefineReview> {
-	const conversationText = serializeConversation(convertToLlm(messages)).slice(-40_000);
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages)).slice(-40_000);
 	const buildPrompt = (conversation: string): string =>
 		[
 			`<trigger>

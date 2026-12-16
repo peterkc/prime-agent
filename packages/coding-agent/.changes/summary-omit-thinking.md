@@ -1,0 +1,1 @@
+- Fixed branch summarization and refinement failures caused by sending assistant thinking text to providers that reject it.

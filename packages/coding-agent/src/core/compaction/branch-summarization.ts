@@ -25,7 +25,7 @@ import {
 	type FileOperations,
 	formatFileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
-	serializeConversation,
+	serializeConversationWithoutThinking,
 } from "./utils.js";
 export interface BranchSummaryResult {
 	summary?: string;
@@ -303,7 +303,7 @@ export async function generateBranchSummary(
 		return { summary: "No content to summarize" };
 	}
 	// Serialize before the LLM call so it summarizes rather than continues this branch.
-	const conversationText = serializeConversation(convertToLlm(messages));
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages));
 	const promptText = buildBranchSummaryPrompt(conversationText, customInstructions, replaceInstructions);
 
 	const summarizationMessages = [
@@ -388,7 +388,7 @@ export function estimateBranchSummaryRequestTokens(
 		return reserveTokens + 1;
 	}
 	const promptText = buildBranchSummaryPrompt(
-		serializeConversation(convertToLlm(messages)),
+		serializeConversationWithoutThinking(convertToLlm(messages)),
 		customInstructions,
 		replaceInstructions,
 	);

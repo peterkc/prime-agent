@@ -1,8 +1,9 @@
 import type * as PiAi from "@earendil-works/pi-ai";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import { estimateBranchSummaryRequestTokens } from "../../src/core/compaction/branch-summarization.js";
 import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.js";
-import { createHarness } from "./harness.js";
+import { createHarness, getMessageText } from "./harness.js";
 
 const { completeSimpleMock } = vi.hoisted(() => ({ completeSimpleMock: vi.fn() }));
 vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
@@ -53,5 +54,73 @@ describe("AgentSession branch summary auxiliary model", () => {
 			: [];
 		expect(warnSpy.mock.calls.map(([message]) => String(message))).toStrictEqual(expectedWarnings);
 		harness.cleanup();
+	});
+
+	it("summarizes the visible branch with a provider that refuses thinking (#241)", async () => {
+		const thinking = fauxThinking("Synthetic reasoning marker");
+		const call = fauxToolCall("echo", { value: "ping" });
+		const harness = await createHarness({ persistSession: true });
+		try {
+			const { sessionManager } = harness;
+			const targetId = sessionManager.appendMessage({ role: "user", content: "Earlier", timestamp: 0 });
+			sessionManager.appendMessage({ role: "user", content: "[Assistant thinking]: visible quote", timestamp: 1 });
+			sessionManager.appendMessage(fauxAssistantMessage([fauxText("Before tool"), thinking, call]));
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [fauxText("pong")],
+				isError: false,
+				timestamp: 2,
+			});
+			sessionManager.appendMessage(fauxAssistantMessage(thinking));
+			sessionManager.appendMessage(fauxAssistantMessage("After tool"));
+
+			let prompt = "";
+			completeSimpleMock
+				.mockReset()
+				.mockImplementation(async (_model: PiAi.Model<string>, context: PiAi.Context) => {
+					prompt = getMessageText(context.messages[0]);
+					return prompt.includes(thinking.thinking)
+						? {
+								...fauxAssistantMessage("", {
+									stopReason: "error",
+									errorMessage: "Synthetic refusal of thinking text",
+								}),
+								diagnostics: [
+									{ type: "provider_stream_failure", timestamp: Date.now(), details: { kind: "refusal" } },
+								],
+							}
+						: fauxAssistantMessage("Branch summary accepted");
+				});
+
+			const result = await harness.session.navigateTree(targetId, { summarize: true });
+			expect(result.summaryEntry?.summary).toContain("Branch summary accepted");
+			// Branch summaries already omit tool-result lines. A thinking-only message adds no output.
+			expect(prompt).toContain(
+				"<conversation>\n[User]: [Assistant thinking]: visible quote\n\n" +
+					'[Assistant]: Before tool\n\n[Assistant tool calls]: #1 echo(value="ping")\n\n' +
+					"[Assistant]: After tool\n</conversation>",
+			);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("estimates the branch summary request without budgeting for thinking (#241)", async () => {
+		const harness = await createHarness();
+		try {
+			const visible = fauxAssistantMessage([fauxText("Visible reply"), fauxToolCall("echo", { value: "ping" })]);
+			harness.sessionManager.appendMessage(visible);
+			const entries = harness.sessionManager.getBranch();
+			const withThinking = entries.map((entry) =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? { ...entry, message: { ...visible, content: [fauxThinking("x".repeat(40_000)), ...visible.content] } }
+					: entry,
+			);
+			expect(estimateBranchSummaryRequestTokens(withThinking)).toBe(estimateBranchSummaryRequestTokens(entries));
+		} finally {
+			harness.cleanup();
+		}
 	});
 });
