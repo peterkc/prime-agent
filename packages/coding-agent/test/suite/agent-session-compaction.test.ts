@@ -37,7 +37,14 @@ import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } f
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
 import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { assistantMsg, userMsg } from "../utilities.js";
-import { createHarness, getMessageText, type Harness, type HarnessOptions, rotateFixture } from "./harness.js";
+import {
+	createHarness,
+	getMessageText,
+	type Harness,
+	type HarnessOptions,
+	readSavedSessionBranch,
+	rotateFixture,
+} from "./harness.js";
 import { createDeferred } from "./scheduling.js";
 
 type SessionCompactionInternals = {
@@ -1917,6 +1924,47 @@ describe("AgentSession compaction", () => {
 		expect(h.faux.state.callCount).toBe(3);
 	});
 
+	it.each(["direct user", "extension"] as const)(
+		"#268: %s compaction respects the goal pause boundary",
+		async (origin) => {
+			const h = await createHarness({
+				persistSession: true,
+				settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+				extensionFactories: [
+					extensionCompaction("checkpoint summary"),
+					(pi) =>
+						pi.registerCommand("extension-compact", {
+							description: "Compact using the extension context.",
+							handler: async (_args, ctx) => {
+								await new Promise<void>((resolve, reject) =>
+									ctx.compact({ onComplete: () => resolve(), onError: reject }),
+								);
+							},
+						}),
+				],
+			});
+			harnesses.push(h);
+			h.session.setMeshFollowUpPending(true);
+			h.setResponses([goalDraftResponse(), fauxAssistantMessage("Initial progress.")]);
+			await confirmCompactionGoal(h, "finish the artifact", 4);
+			await h.session.waitForSessionInputIdle();
+			expect(readSavedGoal(h)).toMatchObject({ status: "active", turnsUsed: 1 });
+
+			if (origin === "extension") await h.session.prompt("/extension-compact");
+			else await h.session.compact();
+			await h.session.waitForSessionInputIdle();
+			expect(h.eventsOfType("compaction_end")).toContainEqual(
+				expect.objectContaining({ reason: "manual", aborted: false, result: expect.any(Object) }),
+			);
+			expect(readSavedGoal(h)).toMatchObject(
+				origin === "extension"
+					? { status: "active", turnsUsed: 1 }
+					: { status: "paused", turnsUsed: 1, lastReason: "Paused by /compact. Use /goal resume." },
+			);
+			expect(h.faux.state.callCount).toBe(2);
+		},
+	);
+
 	it("#268: requested compaction counts the queued follow-up instead of an automatic continuation", async () => {
 		const sessionRef: { current?: AgentSession } = {};
 		const compacting = createDeferred();
@@ -2077,8 +2125,8 @@ describe("AgentSession compaction", () => {
 		await h.session.waitForHeadlessIdle();
 
 		expect(h.eventsOfType("compaction_end")).toMatchObject([{ reason: "requested", aborted: false }]);
-		expect(markers).toEqual([[], [expect.objectContaining({ revision: h.session.goalState.contract?.revision })]]);
-		const branch = SessionManager.inspectBranch(h.session.sessionFile!);
+		expect(markers).toEqual([[], [expect.objectContaining({ goalId: h.session.goalState.goalId })]]);
+		const branch = readSavedSessionBranch(h.session.sessionFile!);
 		const compaction = branch.map((entry) => entry.type).lastIndexOf("compaction");
 		expect(
 			branch
@@ -2091,7 +2139,11 @@ describe("AgentSession compaction", () => {
 		const [first, second] = requests;
 		expect.soft(continuationReminders({ messages: first })).toEqual([expect.stringContaining("finish the artifact")]);
 		expect.soft(continuationReminders({ messages: second })).toEqual(continuationReminders({ messages: first }));
-		expect(second.slice(0, first.length)).toEqual(first);
+		const firstWithoutReminder = first.filter((message) => !getMessageText(message).startsWith("[goal: "));
+		expect(second.slice(0, firstWithoutReminder.length)).toEqual(firstWithoutReminder);
+		expect(getMessageText(second.filter((message) => message.role === "user").at(-1))).toBe(
+			continuationReminders({ messages: first })[0],
+		);
 	});
 
 	it("#268: a new goal continuation leaves the previous reminder byte-identical", async () => {
@@ -2129,7 +2181,9 @@ describe("AgentSession compaction", () => {
 		expect(requests).toHaveLength(2);
 		expect(initialUsage).toBeGreaterThan(0);
 		expect(requests[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
-		expect(requests[1]).toEqual(requests[0]);
+		expect(requests[1]).toHaveLength(1);
+		expect(requests[1][0]).toContain(requests[0][0]);
+		expect(requests[1][0]).toContain("This is the final admitted goal turn");
 		expect(originalId).toBeDefined();
 		expect(JSON.stringify(h.sessionManager.getBranch().find((entry) => entry.id === originalId))).toBe(originalBytes);
 		expect(h.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });

@@ -105,7 +105,7 @@ import {
 
 import { type PrivateFrame, PrivateFrameDecoder } from "../src/modes/session-worker/private-framing.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
-import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
+import { createHarness, getMessageText, type Harness, readSavedSessionBranch } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
 import { userMsg } from "./utilities.js";
 
@@ -6700,7 +6700,7 @@ describe("mesh worker persistence", () => {
 			const seen: { turnsUsed?: number; input: string }[] = [];
 			const answer = (context: Context) => {
 				seen.push({
-					turnsUsed: restoreGoalState(SessionManager.inspectBranch(session.sessionFile!)).turnsUsed,
+					turnsUsed: restoreGoalState(readSavedSessionBranch(session.sessionFile!)).turnsUsed,
 					input: context.messages.map(getMessageText).join("\n"),
 				});
 				return fauxAssistantMessage("Progress, remaining work and next step.");
@@ -6912,7 +6912,7 @@ describe("mesh worker persistence", () => {
 			expect(job).toMatchObject({ source: "rlm_heartbeat", prompt: instruction });
 			const attempts: Array<{ reminder: boolean; turns: number | undefined; input: string }> = [];
 			const answer = (retry: boolean) => (context: Context) => {
-				const saved = restoreGoalState(SessionManager.inspectBranch(live.session.sessionFile!));
+				const saved = restoreGoalState(readSavedSessionBranch(live.session.sessionFile!));
 				const input = context.messages.map(getMessageText).join("\n");
 				attempts.push({ reminder: input.includes(objective), turns: saved.turnsUsed, input });
 				return retry

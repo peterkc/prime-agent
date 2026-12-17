@@ -37,11 +37,13 @@ async function confirmGoal(h: Harness, objective: string, responses: FauxRespons
 }
 
 describe("goal continuation delivery-time refresh", () => {
-	it("review: two goal requests preserve the sent prefix and share one stable reminder", async () => {
+	it("#268: kickoff and continuation end provider input with the single current reminder", async () => {
 		const h = await goalSession();
 		const requests: string[][] = [];
+		h.setResponses([fauxAssistantMessage("Earlier answer.")]);
+		await h.session.prompt("Earlier question.");
 		const record = (context: Context) => {
-			requests.push(context.messages.map(getMessageText));
+			requests.push(context.messages.filter((message) => message.role === "user").map(getMessageText));
 			return fauxAssistantMessage("Keep going.");
 		};
 		h.session.setMeshFollowUpPending(false);
@@ -55,10 +57,10 @@ describe("goal continuation delivery-time refresh", () => {
 		]);
 		expect(requests).toHaveLength(2);
 		const [first, second] = requests;
-		expect(second.slice(0, first.length)).toEqual(first);
-		expect(second.filter((text) => text.startsWith("[goal: "))).toEqual([
-			expect.stringContaining("<objective>\nship the artifact\n</objective>"),
-		]);
+		const reminder = expect.stringContaining("<objective>\nship the artifact\n</objective>");
+		expect(first.slice(-2)).toEqual(["Earlier question.", reminder]);
+		expect(first.filter((text) => text.startsWith("[goal: "))).toHaveLength(1);
+		expect(second).toEqual([...first.slice(0, -1), "[earlier goal turn]", first.at(-1)]);
 	});
 
 	it("review: projects the same fallback across successive compacted requests", async () => {
@@ -98,7 +100,7 @@ describe("goal continuation delivery-time refresh", () => {
 			},
 		]);
 		await h.session.prompt("ordinary question");
-		const received: Array<{ text: string[]; tokensUsed: number; hasImage: boolean }> = [];
+		const received: Array<{ text: string[]; tokensUsed: number; lastUser: Context["messages"][number] }> = [];
 		const queued: number[] = [];
 		await confirmGoal(h, "ship the artifact", [
 			async () => {
@@ -110,11 +112,7 @@ describe("goal continuation delivery-time refresh", () => {
 				received.push({
 					text: context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")),
 					tokensUsed: h.session.goalState.tokensUsed,
-					hasImage: context.messages.some(
-						(message) =>
-							Array.isArray(message.content) &&
-							message.content.some((block) => block.type === "image" && block.data === image.data),
-					),
+					lastUser: context.messages.filter((message) => message.role === "user").at(-1)!,
 				});
 				return fauxAssistantMessage("stop the fixture", { stopReason: "aborted" });
 			},
@@ -122,10 +120,10 @@ describe("goal continuation delivery-time refresh", () => {
 		expect(ordinary).toEqual([[]]);
 		expect(queued).toHaveLength(1);
 		expect(received).toHaveLength(1);
-		const [{ text, tokensUsed, hasImage }] = received;
+		const [{ text, tokensUsed, lastUser }] = received;
 		expect(tokensUsed).toBeGreaterThan(queued[0]);
 		expect(text).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
-		expect(hasImage).toBe(true);
+		expect(lastUser.content).toEqual([{ type: "text", text: "Inspect the attachment" }, image]);
 	});
 
 	it.each(["pause", "stop"] as const)("#268: does not project new goal context after %s", async (action) => {
@@ -206,7 +204,8 @@ describe("goal continuation delivery-time refresh", () => {
 						matches ? state : { ...state, goalId: "old-goal", objective: "obsolete task" },
 						kind,
 					);
-					observed.push((await h.session.agent.convertToLlm([summary, historical])).map(getMessageText));
+					const ordinary = { role: "user", content: "Continue with the retained work.", timestamp: 1 } as const;
+					observed.push((await h.session.agent.convertToLlm([summary, historical, ordinary])).map(getMessageText));
 					return fauxAssistantMessage("one step after compaction");
 				},
 			]);
@@ -215,6 +214,7 @@ describe("goal continuation delivery-time refresh", () => {
 					expect.stringContaining("compacted history"),
 					expect.stringContaining("<objective>\nship the artifact\n</objective>"),
 					"[earlier goal turn]",
+					"Continue with the retained work.",
 				],
 			]);
 		},

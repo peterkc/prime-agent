@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import { type CustomMessage, STATE_PLACEHOLDER_CUSTOM_TYPE } from "./messages.js";
+import { type CustomMessage, convertToLlm, STATE_PLACEHOLDER_CUSTOM_TYPE } from "./messages.js";
 import type { SessionEntry } from "./session-manager.js";
 import { parseSessionSlashCommand } from "./slash-commands.js";
 
@@ -93,9 +93,7 @@ export type GoalHostResponse = {
 
 export interface GoalContextDetails {
 	kind: GoalContextKind;
-	reminderId?: string;
 	goalId?: string;
-	revision?: string;
 	objective: string;
 	status: GoalStatus;
 	continuationsUsed: number;
@@ -250,6 +248,23 @@ export function parseGoalIntake(text: string): GoalIntakeFields {
 	};
 }
 
+function projectProposalCriterion(value: unknown): unknown {
+	if (!isRecord(value)) return undefined;
+	const id = typeof value.id === "number" && Number.isFinite(value.id) ? String(value.id) : value.id;
+	const { kind } = value;
+	switch (kind) {
+		case "command":
+			return { id, kind, command: value.command };
+		case "artifact":
+			return { id, kind, path: value.path };
+		case "prose":
+		case "unsupported":
+			return { id, kind, text: value.text };
+		default:
+			return undefined;
+	}
+}
+
 export function parseGoalProposal(
 	text: string,
 	fields: GoalIntakeFields,
@@ -258,20 +273,27 @@ export function parseGoalProposal(
 ): GoalContract {
 	let proposal: unknown;
 	try {
-		let body = text;
-		if (source === "model") {
-			const fenced = /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/im.exec(text);
-			const start = text.indexOf("{");
-			const end = text.lastIndexOf("}");
-			body = fenced?.[1] ?? (start >= 0 && end > start ? text.slice(start, end + 1) : text);
-		}
-		proposal = JSON.parse(body);
+		proposal = JSON.parse(text);
 	} catch (error) {
 		if (source === "editor") throw error;
-		throw new Error("The model did not return a goal proposal. Clarify and resubmit /goal.");
+		const fenced = /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/im.exec(text);
+		const start = text.indexOf("{");
+		const end = text.lastIndexOf("}");
+		try {
+			proposal = JSON.parse(fenced?.[1] ?? (start >= 0 && end > start ? text.slice(start, end + 1) : text));
+		} catch {
+			throw new Error("The model did not return a goal proposal. Clarify and resubmit /goal.");
+		}
 	}
 	if (!isRecord(proposal)) throw new Error("The model did not return a goal proposal. Clarify and resubmit /goal.");
-	const contract = { ...proposal, revision, doneCondition: fields.doneCondition };
+	const contract = {
+		revision,
+		doneCondition: fields.doneCondition,
+		criteria: Array.isArray(proposal.criteria) ? proposal.criteria.map(projectProposalCriterion) : undefined,
+		exclusions: proposal.exclusions,
+		stopAndAsk: proposal.stopAndAsk,
+		...(proposal.tracker === undefined || proposal.tracker === null ? {} : { tracker: proposal.tracker }),
+	};
 	if (!isContract(contract))
 		throw new Error("The model returned an invalid goal proposal. Clarify and resubmit /goal.");
 	return contract;
@@ -380,7 +402,6 @@ export function goalBlocksTools(goal: GoalState, turn: GoalTurn, branch: number)
 }
 
 export function debitGoalTurn(goal: GoalState, turnId: string): GoalState {
-	if (goal.lastLogicalTurnId === turnId) return goal;
 	if (
 		goal.status !== "active" ||
 		goal.maxTurns === undefined ||
@@ -463,14 +484,14 @@ export function extendGoal(goal: GoalState, turns: number): GoalState {
 	};
 }
 
-export function goalReportMessage(goal: GoalState): CustomMessage {
+export function goalReportMessage(goal: GoalState) {
 	return {
 		role: "custom",
 		customType: GOAL_CONTEXT_CUSTOM_TYPE,
 		display: false,
 		timestamp: 0,
 		content: `This is the final admitted goal turn (${goal.turnsUsed} / ${goal.maxTurns}). Do not use tools or start work. Report progress, remaining work and a next step.`,
-	};
+	} satisfies CustomMessage;
 }
 
 export function goalCompatibilityMirror(goal: GoalState, firstSave: boolean): GoalState | undefined {
@@ -621,9 +642,7 @@ export function createGoalContextMessage(
 		display: true,
 		details: {
 			kind,
-			reminderId: randomUUID(),
 			goalId: goal.goalId,
-			revision: goal.contract?.revision,
 			objective: goal.objective,
 			status: goal.status,
 			continuationsUsed: goal.continuationsUsed,
@@ -634,6 +653,29 @@ export function createGoalContextMessage(
 
 /** Project the current contract separately from historical goal markers. */
 export function projectGoalContext(messages: AgentMessage[], goal: GoalState | undefined): AgentMessage[] {
+	let latestInput = -1;
+	for (let i = messages.length - 1; goal && i >= 0; i--) {
+		const message = messages[i];
+		if (message.role === "assistant" || message.role === "toolResult") continue;
+		const isGoalCue = message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE;
+		const isCurrent = isGoalCue
+			? isRecord(message.details) &&
+				message.details.kind === "continuation" &&
+				message.details.goalId === goal.goalId &&
+				message.details.objective === goal.objective
+			: convertToLlm([message])[0]?.role === "user";
+		if (isCurrent) {
+			latestInput = i;
+			break;
+		}
+	}
+	const cue = messages[latestInput];
+	const liveCue = cue?.role === "custom" && cue.customType === GOAL_CONTEXT_CUSTOM_TYPE;
+	const reminder = goal ? goalContextText(goal, "continuation") : undefined;
+	const report = goal?.status === "limit_reached" ? goalReportMessage(goal) : undefined;
+	// Keep the sent cue unchanged in tool follow-ups. Only a fresh cue carries its report inline.
+	const inlineReport =
+		report && liveCue && !messages.slice(latestInput + 1).some((message) => message.role === "assistant");
 	let projected: AgentMessage[] | undefined;
 	for (const [index, message] of messages.entries()) {
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
@@ -641,29 +683,28 @@ export function projectGoalContext(messages: AgentMessage[], goal: GoalState | u
 			? message.content.filter((part): part is ImageContent => part.type === "image")
 			: [];
 		projected ??= messages.slice();
+		const current = liveCue && index === latestInput && reminder !== undefined;
+		const text = current ? (inlineReport ? `${reminder}\n\n${report.content}` : reminder) : GOAL_HISTORY_PLACEHOLDER;
 		projected[index] = {
 			role: "custom",
-			customType: STATE_PLACEHOLDER_CUSTOM_TYPE,
-			content: images.length
-				? [{ type: "text", text: GOAL_HISTORY_PLACEHOLDER }, ...images]
-				: GOAL_HISTORY_PLACEHOLDER,
+			customType: current ? GOAL_CONTEXT_CUSTOM_TYPE : STATE_PLACEHOLDER_CUSTOM_TYPE,
+			content: images.length ? [{ type: "text", text }, ...images] : text,
 			display: false,
-			timestamp: message.timestamp,
+			timestamp: current ? 0 : message.timestamp,
 		};
 	}
-	if (goal) {
+	if (reminder !== undefined && !liveCue) {
 		projected ??= messages.slice();
-		// An appended history marker must not move a reminder the provider already saw.
 		const summary = messages.findIndex((message) => message.role === "compactionSummary");
 		projected.splice(summary + 1, 0, {
 			role: "custom",
 			customType: GOAL_CONTEXT_CUSTOM_TYPE,
-			content: goalContextText(goal, "continuation"),
+			content: reminder,
 			display: false,
 			timestamp: 0,
 		});
-		if (goal.status === "limit_reached") projected.push(goalReportMessage(goal));
 	}
+	if (report && !inlineReport) projected?.push(report);
 	return projected ?? messages;
 }
 

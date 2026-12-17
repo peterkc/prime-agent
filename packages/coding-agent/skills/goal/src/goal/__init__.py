@@ -24,14 +24,7 @@ async def get() -> dict[str, Any]:
 
 async def create(objective: str, token_budget: int | None = None) -> dict[str, Any]:
     """Legacy control refused by the host. Use the interactive `/goal` editor."""
-    if not isinstance(objective, str):
-        raise TypeError(f"objective must be str, got {type(objective).__name__}")
-    if token_budget is not None and not isinstance(token_budget, int):
-        raise TypeError(f"token_budget must be int or None, got {type(token_budget).__name__}")
-    payload: dict[str, Any] = {"objective": objective}
-    if token_budget is not None:
-        payload["token_budget"] = token_budget
-    return await host_request("goal.create", payload)
+    return await host_request("goal.create")
 
 
 async def complete() -> dict[str, Any]:

@@ -3794,14 +3794,6 @@ export class SessionManager {
 		return new SessionManager(cwd, dir, undefined, true);
 	}
 
-	/** Inspect a saved branch without repairing or rewriting its file. */
-	static inspectBranch(path: string): readonly SessionEntry[] {
-		const entries = loadEntriesFromFile(path);
-		const header = entries[0];
-		if (header?.type !== "session") return [];
-		return new SessionManager(header.cwd, dirname(path), path, false, entries).getBranch();
-	}
-
 	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
 		requireNormalSessionPath(path);
 		// Only the header's cwd is needed to construct the manager; the constructor

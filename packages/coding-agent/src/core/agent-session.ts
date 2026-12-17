@@ -210,6 +210,7 @@ import {
 	goalForTurn,
 	goalHostResponse,
 	goalTokenDeltaForUsage,
+	isGoalStatusCommand,
 	normalizeGoalState,
 	ownsGoal,
 	parseGoalIntake,
@@ -2620,28 +2621,49 @@ export class AgentSession {
 		return true;
 	}
 
-	private _reloadGoalStateFromBranch(options: { monotonicTokens?: boolean } = {}): void {
+	private _reloadGoalStateFromBranch(hasSummary: boolean): void {
+		this._goalBranchVersion++;
 		this._retireGoalDraft();
-		const previous = this._goalState;
+		const previous = this._goalWithCurrentWallClock();
 		const reloaded = this._loadPersistedGoalState();
-		if (options.monotonicTokens && reloaded.goalId !== undefined && reloaded.goalId === previous.goalId) {
-			// A context rebuild continues the same timeline, but the rebuilt branch's
-			// last persisted goal entry can lag the in-memory state (queue/flush
-			// races; child-usage attribution landing late). Neither the accounting
-			// counters nor an already-fired gate (budget limit, pause, completion)
-			// for the same logical goal may regress across the cold boundary. Tree
-			// navigation keeps faithful branch semantics by calling without the flag.
-			this._goalState = {
-				...previous,
-				tokensUsed: Math.max(previous.tokensUsed, reloaded.tokensUsed),
-				continuationsUsed: Math.max(previous.continuationsUsed, reloaded.continuationsUsed),
-				timeUsedSeconds: Math.max(previous.timeUsedSeconds, reloaded.timeUsedSeconds),
-			};
-		} else {
-			this._goalState = reloaded;
+		const sameRevision =
+			previous.goalId === reloaded.goalId && previous.contract?.revision === reloaded.contract?.revision;
+		let next = reloaded;
+		if (reloaded.contract) {
+			// Branch history chooses the contract, not a fresh allowance for that revision.
+			// The latest write for it may be on the branch just left, even after reopening.
+			if (sameRevision) {
+				next = previous;
+			} else {
+				for (const entry of this.sessionManager.getEntries().reverse()) {
+					if (entry.type !== "custom" || entry.customType !== GOAL_STATE_CUSTOM_TYPE) continue;
+					const parent = entry.parentId ? this.sessionManager.getEntry(entry.parentId) : undefined;
+					const saved = restoreGoalState(parent ? [parent, entry] : [entry]);
+					if (saved.goalId === reloaded.goalId && saved.contract?.revision === reloaded.contract.revision) {
+						next = saved;
+						break;
+					}
+				}
+			}
+			if (!hasSummary || !sameRevision) {
+				next = pauseGoal(next, "Changed branches. Use /goal resume to continue.");
+			}
 		}
-		this._goalAccountingStartedAt = this._goalState.status === "active" ? Date.now() : undefined;
-		this._emitGoalUpdate();
+		if ((!hasSummary || next.status !== "active") && (previous.contract || next.contract)) {
+			this._clearQueuedGoalContexts();
+		}
+		this._goalState = reloaded;
+		this._goalAccountingStartedAt = reloaded.status === "active" ? Date.now() : undefined;
+		if (isDeepStrictEqual(reloaded, next)) {
+			this._emitGoalUpdate();
+			return;
+		}
+		try {
+			this._setGoalState(next);
+		} catch (error) {
+			this._setGoalState(failGoalDebit(next), { persist: false });
+			this._surfaceSessionInputError(error);
+		}
 	}
 
 	private _reloadRlmMaxDepthFromBranch(): void {
@@ -2688,7 +2710,12 @@ export class AgentSession {
 	}
 
 	private _goalBlocksTools(): boolean {
-		return !!this._goalTurn && goalBlocksTools(this._goalState, this._goalTurn, this._goalBranchVersion);
+		const turn = this._goalTurn;
+		return (
+			!!turn &&
+			(goalBlocksTools(this._goalState, turn, this._goalBranchVersion) ||
+				(this._goalState.status === "error" && ownsGoal(this._goalState, turn.owner, this._goalBranchVersion)))
+		);
 	}
 
 	private _setGoalState(next: GoalState, options: { persist?: boolean } = {}): void {
@@ -3722,7 +3749,6 @@ export class AgentSession {
 
 	private async _shouldStopAfterTurn(context: ShouldStopAfterTurnContext): Promise<boolean> {
 		if (this._goalBlocksTools()) return true;
-		if (context.message.stopReason === "error" || context.message.stopReason === "aborted") return true;
 		// Serialized refine checkpoint: in print/headless mode, run refinement
 		// planning+apply synchronously here — the quiescent boundary between
 		// turns — so it never overlaps the primary model request.
@@ -4736,7 +4762,6 @@ export class AgentSession {
 	}
 
 	private _getGoalContinuationMessages(context: GetContinuationMessagesContext, signal?: AbortSignal): AgentMessage[] {
-		if (context.message.stopReason === "error" || context.message.stopReason === "aborted") return [];
 		if (signal?.aborted || !canContinueGoal(this._goalState)) return [];
 		// Delegating and ending the turn is correct behavior; hold the
 		// continuation until descendants settle or the background bash
@@ -4947,7 +4972,19 @@ export class AgentSession {
 			this._goalTurn &&
 			ownsGoal(this._goalState, this._goalTurn.owner, this._goalBranchVersion)
 		) {
-			this._setGoalState(chargeGoalResponse(this._goalWithAccountedWallClock(), event.message.usage));
+			const charged = chargeGoalResponse(this._goalWithAccountedWallClock(), event.message.usage);
+			try {
+				this._setGoalState(charged);
+			} catch (error) {
+				// Keep the response on the normal transcript path and fail closed for goal work.
+				const failed = failGoalDebit(charged);
+				try {
+					this._setGoalState(failed);
+				} catch {
+					this._setGoalState(failed, { persist: false });
+				}
+				this._surfaceSessionInputError(error);
+			}
 		}
 		if (event.type === "agent_end" || event.type === "agent_start") {
 			this._guardedStage = undefined;
@@ -6642,10 +6679,6 @@ export class AgentSession {
 	}
 
 	async promptAndWait(text: string, options?: PromptOptions): Promise<void> {
-		return this._promptAndWait(text, options);
-	}
-
-	private async _promptAndWait(text: string, options?: InternalPromptOptions): Promise<void> {
 		const agentMessageId = options?.agentMessageId ?? `prompt-wait:${randomUUID()}`;
 		if (this._agentMessageOutcomes.get(agentMessageId)?.completion?.deferred) {
 			throw new Error(`Prompt completion id is already in use: ${agentMessageId}`);
@@ -7082,7 +7115,7 @@ export class AgentSession {
 				const wasRuntimeBusy = this.isStreaming || this.isCompacting || this.isRetrying || this.isBashRunning;
 				const wasBusy = wasRuntimeBusy || pendingOwnedWork;
 				if (normalized.kind === "sessionCommand") {
-					if (normalized.command.name === "goal" && normalized.command.args.toLowerCase() === "status") {
+					if (isGoalStatusCommand(normalized.text)) {
 						try {
 							this._appendDurableSessionCommandMessage(normalized.text, normalized.command, false);
 							this._emitGoalUpdate();
@@ -8039,6 +8072,29 @@ export class AgentSession {
 					blocked = true;
 					this._notifySessionInputCheckpointChange();
 					return;
+				}
+				// A previous turn may have ended the goal after this continuation was queued.
+				// Remove it before batching inputs or running a command that can resume the goal.
+				if (!canContinueGoal(this._goalState)) {
+					this.agent.removeQueuedMessages(
+						(message) => message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE,
+					);
+					const stale = this._actionStore
+						.clearableActions()
+						.filter(
+							(action) =>
+								action.payload.kind === "turn" &&
+								action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE,
+						);
+					if (stale.length > 0) {
+						this._cancelSessionActions(
+							() => true,
+							new Error("Queued goal context was cleared before delivery."),
+							stale,
+						);
+						this._emitQueueUpdate();
+						continue;
+					}
 				}
 				const first = preselected ?? this._actionStore.selectFirst();
 				if (!first) return;
@@ -9189,7 +9245,7 @@ export class AgentSession {
 				if (signal?.aborted) throw new Error("Update restart preparation cancelled");
 				await waitForPromiseOrAbort(this._agentEventQueue, signal, "Update restart preparation cancelled");
 				if (signal?.aborted) throw new Error("Update restart preparation cancelled");
-				if (this._queuedWorkPauses.size > 0 && this._goalState.status === "active" && this._goalState.contract) {
+				if (this._queuedWorkPauses.size > 0) {
 					this._pauseGoal("Interrupted by restart. Use /goal resume to continue.");
 				}
 				this.sessionManager.flushNow();
@@ -9524,7 +9580,7 @@ export class AgentSession {
 		this._refineAbortController?.abort();
 		this.agent.abort();
 		this._goalContinuationAwaitsMesh = false;
-		if (userStop && this._goalState.status === "active") {
+		if (userStop) {
 			try {
 				this._pauseGoal(GOAL_USER_STOP_PAUSE_REASON);
 			} catch (error) {
@@ -10140,13 +10196,16 @@ export class AgentSession {
 		this.settingsManager.setFollowUpMode(mode);
 	}
 
-	async compact(customInstructions?: string, options: { skipAbort?: boolean } = {}): Promise<CompactionResult> {
+	async compact(
+		customInstructions?: string,
+		options: { skipAbort?: boolean; source?: "extension" } = {},
+	): Promise<CompactionResult> {
 		if (options.skipAbort && this.isStreaming) {
 			throw new Error("Cannot compact without aborting while the agent is running.");
 		}
 		const { continueAfterSessionInput, retryTurn } = this._postCompactionContinuationSettlement ?? {};
 		const hadPostCompactionContinue = this._postCompactionContinuationScheduled;
-		this._pauseGoal("Paused by /compact. Use /goal resume.");
+		if (options.source !== "extension") this._pauseGoal("Paused by /compact. Use /goal resume.");
 		this._disconnectFromAgent();
 		if (!options.skipAbort) await this.abort({ userStop: false });
 		let didCompact = false;
@@ -12141,7 +12200,7 @@ export class AgentSession {
 				compact: (options) => {
 					void (async () => {
 						try {
-							const result = await this.compact(options?.customInstructions);
+							const result = await this.compact(options?.customInstructions, { source: "extension" });
 							options?.onComplete?.(result);
 						} catch (error) {
 							const err = error instanceof Error ? error : new Error(String(error));
@@ -16541,11 +16600,8 @@ export class AgentSession {
 			this._maskToolResultMessagesInPlace(this.agent.state.messages);
 			this._restoreLateIpythonSentAgentMessages();
 			// Context rebuild = cold boundary: refresh the digest like resume.
-			// Summary navigation continues the same timeline (compaction), so the
-			// same goal's accounting must never regress; a plain branch move is
-			// time travel and keeps faithful branch semantics.
 			this._ensureHarnessDigestContext();
-			this._reloadGoalStateFromBranch({ monotonicTokens: Boolean(summaryText) });
+			this._reloadGoalStateFromBranch(Boolean(summaryText));
 			this._reloadRlmMaxDepthFromBranch();
 			await this._reloadQuotaParkFromBranch();
 			this._invalidateQueuedPromptPreparation();
