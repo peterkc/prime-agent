@@ -1,8 +1,6 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type Context, type FauxResponseFactory, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { AgentSession } from "../src/core/agent-session.js";
-import { createGoalContextMessage, type GoalContextKind, type GoalState } from "../src/core/goals.js";
+import { createGoalContextMessage } from "../src/core/goals.js";
 import { createCompactionSummaryMessage } from "../src/core/messages.js";
 import { createHarness, getMessageText, type Harness } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -38,56 +36,12 @@ async function confirmGoal(h: Harness, objective: string, responses: FauxRespons
 	await h.session.waitForSessionInputIdle();
 }
 
-describe("goal continuation queued-delivery guards", () => {
-	const refresh = Reflect.get(AgentSession.prototype, "_refreshGoalContextMessageAtDelivery") as (
-		this: { _goalState: GoalState },
-		message: AgentMessage,
-	) => void;
-	const active: GoalState = {
-		active: true,
-		status: "active",
-		goalId: "goal-1",
-		objective: "ship the artifact",
-		tokensUsed: 800,
-		timeUsedSeconds: 0,
-		continuationsUsed: 1,
-	};
-
-	it.each<{
-		readonly name: string;
-		readonly state?: GoalState;
-		readonly kind?: GoalContextKind;
-		readonly customType?: string;
-	}>([
-		{ name: "another goal id", state: { ...active, goalId: "goal-2" } },
-		{ name: "inactive goal", state: { ...active, active: false, status: "paused" } },
-		{ name: "budget_limit kind", kind: "budget_limit" },
-		{ name: "objective_updated kind", kind: "objective_updated" },
-		{ name: "non-goal custom message", customType: "unrelated_type" },
-	])("leaves $name unchanged", ({ state = active, kind = "continuation", customType }) => {
-		const reminder = createGoalContextMessage({ ...active, tokensUsed: 100 }, kind);
-		const message = { ...reminder, customType: customType ?? reminder.customType };
-		const before = structuredClone(message);
-
-		refresh.call({ _goalState: state }, message);
-
-		expect(message).toEqual(before);
-	});
-});
-
 describe("goal continuation delivery-time refresh", () => {
-	it("review: two goal requests preserve the sent prefix and refresh only the new reminder", async () => {
+	it("review: two goal requests preserve the sent prefix and share one stable reminder", async () => {
 		const h = await goalSession();
 		const requests: string[][] = [];
 		const record = (context: Context) => {
-			const goal = h.session.goalState;
 			requests.push(context.messages.map(getMessageText));
-			expect(
-				requests
-					.at(-1)!
-					.filter((text) => text.startsWith("[goal: "))
-					.at(-1),
-			).toContain(`turns used: ${goal.turnsUsed} / 4`);
 			return fauxAssistantMessage("Keep going.");
 		};
 		h.session.setMeshFollowUpPending(false);
@@ -102,12 +56,12 @@ describe("goal continuation delivery-time refresh", () => {
 		expect(requests).toHaveLength(2);
 		const [first, second] = requests;
 		expect(second.slice(0, first.length)).toEqual(first);
-		const [earlier, newest] = second.filter((text) => text.startsWith("[goal: "));
-		expect(earlier).toContain("turns used: 1 / 4");
-		expect(newest).toContain("turns used: 2 / 4");
+		expect(second.filter((text) => text.startsWith("[goal: "))).toEqual([
+			expect.stringContaining("<objective>\nship the artifact\n</objective>"),
+		]);
 	});
 
-	it("review: freezes the fallback across requests until the native compaction ID changes", async () => {
+	it("review: projects the same fallback across successive compacted requests", async () => {
 		const h = await goalSession();
 		const seen: string[] = [];
 		const project = async () => {
@@ -130,13 +84,11 @@ describe("goal continuation delivery-time refresh", () => {
 				return fauxAssistantMessage("Second step.");
 			},
 		]);
-		expect(seen).toHaveLength(3);
-		expect(seen[0]).toContain("turns used: 1 / 4");
-		expect(seen[1]).toBe(seen[0]);
-		expect(seen[2]).toContain("turns used: 2 / 4");
+		expect(seen).toEqual(Array(3).fill(expect.stringContaining("<objective>\nship the artifact\n</objective>")));
+		expect(new Set(seen).size).toBe(1);
 	});
 
-	it("#268: refreshes queued accounting once at delivery and preserves the image", async () => {
+	it("#268: keeps one reminder and preserves an image from a queued goal turn", async () => {
 		const h = await goalSession();
 		const ordinary: string[][] = [];
 		h.setResponses([
@@ -146,15 +98,12 @@ describe("goal continuation delivery-time refresh", () => {
 			},
 		]);
 		await h.session.prompt("ordinary question");
-		const queue = Reflect.get(h.session, "_runOrQueueGoalContext") as (images: [typeof image]) => void;
 		const received: Array<{ text: string[]; tokensUsed: number; hasImage: boolean }> = [];
-		const queued: Array<{ text: string; tokensUsed: number }> = [];
+		const queued: number[] = [];
 		await confirmGoal(h, "ship the artifact", [
-			() => {
-				const { tokensUsed } = h.session.goalState;
-				const reminder = createGoalContextMessage(h.session.goalState, "continuation", [image]);
-				queued.push({ text: getMessageText(reminder), tokensUsed });
-				queue.call(h.session, [image]);
+			async () => {
+				queued.push(h.session.goalState.tokensUsed);
+				await h.session.followUp("Inspect the attachment", [image], { resumeIfIdle: true });
 				return fauxAssistantMessage("charge usage before the queued continuation is delivered");
 			},
 			(context) => {
@@ -174,13 +123,9 @@ describe("goal continuation delivery-time refresh", () => {
 		expect(queued).toHaveLength(1);
 		expect(received).toHaveLength(1);
 		const [{ text, tokensUsed, hasImage }] = received;
-		expect(tokensUsed).toBeGreaterThan(queued[0].tokensUsed);
-		expect(text).toEqual([
-			expect.stringContaining("turns used: 1 / 4"),
-			expect.stringContaining(`tokens used: ${tokensUsed}\n`),
-		]);
+		expect(tokensUsed).toBeGreaterThan(queued[0]);
+		expect(text).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
 		expect(hasImage).toBe(true);
-		expect(queued[0].text).toContain(`tokens used: ${queued[0].tokensUsed}\n`);
 	});
 
 	it.each(["pause", "stop"] as const)("#268: does not project new goal context after %s", async (action) => {
@@ -230,18 +175,18 @@ describe("goal continuation delivery-time refresh", () => {
 				const current = createGoalContextMessage({ ...state, tokensUsed: 123 }, "objective_updated");
 				const request = await h.session.agent.convertToLlm([stale, current]);
 				observed.push(request);
-				expect(getMessageText(request[1])).toContain(`tokens used: ${state.tokensUsed}\n`);
 				return fauxAssistantMessage("replacement step");
 			},
 		]);
 		expect(observed).toHaveLength(1);
 		const [request] = observed;
 		expect(request.map(getMessageText)).toEqual([
-			"[earlier goal turn]",
 			expect.stringContaining("<objective>\nwrite the release notes\n</objective>"),
+			"[earlier goal turn]",
+			"[earlier goal turn]",
 		]);
-		expect(request[0].content).toContainEqual(image);
-		expect(getMessageText(request[1])).not.toContain("tokens used: 123\n");
+		expect(request[1].content).toContainEqual(image);
+		expect(getMessageText(request[0])).not.toContain("tokens used: 123\n");
 	});
 
 	it.each([
@@ -269,7 +214,7 @@ describe("goal continuation delivery-time refresh", () => {
 				[
 					expect.stringContaining("compacted history"),
 					expect.stringContaining("<objective>\nship the artifact\n</objective>"),
-					...(matches ? [] : ["[earlier goal turn]"]),
+					"[earlier goal turn]",
 				],
 			]);
 		},

@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
-import type { GoalOwner } from "../src/core/goals.js";
+import type { GoalState } from "../src/core/goals.js";
 
 type Harness = {
-	_goalState: { status: string; objective?: string; continuationsUsed: number };
-	_canContinueGoal(owner: GoalOwner | undefined): boolean;
+	_goalState: GoalState;
 	_goalContinuationAwaitsRlmWork: boolean;
 	_meshFollowUpPending: boolean;
 	_goalContinuationAwaitsMesh: boolean;
@@ -21,14 +20,12 @@ type Harness = {
 	_sessionInputPumpSuspended: boolean;
 	_hasUnsettledRlmQuiescenceWork: () => boolean;
 	_hasLiveBackgroundBashHandles: () => boolean;
-	_stopGoalContinuationForTerminalMessage: () => boolean;
 	_ensureGoalRuntimeActive: () => void;
-	_setGoalState: (goal: unknown) => void;
+	_surfaceSessionInputError: ReturnType<typeof vi.fn>;
 	_createPreparedTurnAction: ReturnType<typeof vi.fn>;
 	_admitSessionInput: ReturnType<typeof vi.fn>;
 };
 
-const canContinueGoal = Reflect.get(AgentSession.prototype, "_canContinueGoal") as Harness["_canContinueGoal"];
 const getGoalContinuation = Reflect.get(AgentSession.prototype, "_getGoalContinuationMessages") as (
 	this: Harness,
 	context: { message: unknown; context: unknown },
@@ -45,8 +42,18 @@ const setMeshPending = Reflect.get(AgentSession.prototype, "setMeshFollowUpPendi
 
 function harness(overrides: Partial<Harness> = {}): Harness {
 	return {
-		_goalState: { status: "active", objective: "ship it", continuationsUsed: 0 },
-		_canContinueGoal: canContinueGoal,
+		_goalState: {
+			status: "active",
+			active: true,
+			goalId: "goal",
+			objective: "ship it",
+			contract: { revision: "1", doneCondition: "shipped", criteria: [], exclusions: [], stopAndAsk: [] },
+			maxTurns: 3,
+			turnsUsed: 0,
+			continuationsUsed: 0,
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+		},
 		_goalContinuationAwaitsRlmWork: false,
 		_meshFollowUpPending: false,
 		_goalContinuationAwaitsMesh: false,
@@ -66,11 +73,8 @@ function harness(overrides: Partial<Harness> = {}): Harness {
 		_sessionInputPumpSuspended: false,
 		_hasUnsettledRlmQuiescenceWork: () => false,
 		_hasLiveBackgroundBashHandles: () => false,
-		_stopGoalContinuationForTerminalMessage: () => false,
 		_ensureGoalRuntimeActive: () => {},
-		_setGoalState: function (this: Harness, goal: unknown) {
-			this._goalState = goal as Harness["_goalState"];
-		},
+		_surfaceSessionInputError: vi.fn(),
 		_createPreparedTurnAction: vi.fn((schedule: string, _text: string, _images: unknown, options: unknown) => ({
 			schedule,
 			options,
@@ -120,12 +124,12 @@ describe("goal continuation vs unsettled subagent work", () => {
 			await mode._meshGoalResume;
 			expect(mode._sessionInputAdmissionPauses.size).toBe(1);
 			expect(mode._admitSessionInput).not.toHaveBeenCalled();
-			expect(mode._goalState.continuationsUsed).toBe(0);
+			expect(mode._goalState.turnsUsed).toBe(0);
 			closed();
 			await closing;
 			expect(mode._sessionInputAdmissionPauses.size).toBe(0);
 			expect(mode._admitSessionInput).toHaveBeenCalledTimes(1);
-			expect(mode._goalState.continuationsUsed).toBe(1);
+			expect(mode._goalState.turnsUsed).toBe(0);
 			maybeResume.call(mode);
 			expect(mode._admitSessionInput).toHaveBeenCalledTimes(1);
 		} finally {
@@ -143,12 +147,12 @@ describe("goal continuation vs unsettled subagent work", () => {
 		resumeMesh.call(mode);
 		await mode._meshGoalResume;
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
-		expect(mode._goalState.continuationsUsed).toBe(0);
+		expect(mode._goalState.turnsUsed).toBe(0);
 		expect(mode._finishGoalWithError).not.toHaveBeenCalled();
 		maybeResume.call(mode);
 		maybeResume.call(mode);
 		expect(mode._admitSessionInput).toHaveBeenCalledTimes(2);
-		expect(mode._goalState.continuationsUsed).toBe(1);
+		expect(mode._goalState.turnsUsed).toBe(0);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(false);
 	});
 
@@ -162,7 +166,7 @@ describe("goal continuation vs unsettled subagent work", () => {
 		setMeshPending.call(mode, false);
 		await mode._meshGoalResume;
 		expect(mode._admitSessionInput).not.toHaveBeenCalled();
-		expect(mode._goalState.continuationsUsed).toBe(0);
+		expect(mode._goalState.turnsUsed).toBe(0);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
 		mode[work] = () => false;
 		if (newMail) setMeshPending.call(mode, true);
@@ -173,14 +177,14 @@ describe("goal continuation vs unsettled subagent work", () => {
 			await mode._meshGoalResume;
 		}
 		expect(mode._admitSessionInput).toHaveBeenCalledTimes(1);
-		expect(mode._goalState.continuationsUsed).toBe(1);
+		expect(mode._goalState.turnsUsed).toBe(0);
 	});
 
 	it("defers the continuation while descendant work is unsettled", () => {
 		const mode = harness({ _hasUnsettledRlmQuiescenceWork: () => true });
 		expect(getGoalContinuation.call(mode, context)).toEqual([]);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
-		expect(mode._goalState.continuationsUsed).toBe(0);
+		expect(mode._goalState.turnsUsed).toBe(0);
 	});
 
 	it("continues normally when no descendant work is pending", () => {
@@ -188,19 +192,19 @@ describe("goal continuation vs unsettled subagent work", () => {
 		const messages = getGoalContinuation.call(mode, context);
 		expect(messages).toHaveLength(1);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(false);
-		expect(mode._goalState.continuationsUsed).toBe(1);
+		expect(mode._goalState.turnsUsed).toBe(0);
 	});
 
 	it("defers the continuation while a background bash handle runs and keeps the deferral on resume", () => {
 		const mode = harness({ _hasLiveBackgroundBashHandles: () => true });
 		expect(getGoalContinuation.call(mode, context)).toEqual([]);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
-		expect(mode._goalState.continuationsUsed).toBe(0);
+		expect(mode._goalState.turnsUsed).toBe(0);
 		maybeResume.call(mode);
 		expect(mode._admitSessionInput).not.toHaveBeenCalled();
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
 	});
-	it("resumes a deferred continuation exactly once, unqueued, idle-waking, and counted", () => {
+	it("resumes a deferred continuation exactly once with an idle wake and no early debit", () => {
 		const mode = harness({ _goalContinuationAwaitsRlmWork: true });
 		maybeResume.call(mode);
 		maybeResume.call(mode);
@@ -208,7 +212,7 @@ describe("goal continuation vs unsettled subagent work", () => {
 		const [action, options] = mode._admitSessionInput.mock.calls[0]!;
 		expect((action as { options: { resumeIfIdle: boolean } }).options.resumeIfIdle).toBe(true);
 		expect(options).toBeUndefined();
-		expect(mode._goalState.continuationsUsed).toBe(1);
+		expect(mode._goalState.turnsUsed).toBe(0);
 	});
 
 	it("keeps the deferral while admission is paused and retries after release", () => {
@@ -233,7 +237,7 @@ describe("goal continuation vs unsettled subagent work", () => {
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
 	});
 
-	it("keeps the deferral and rolls back the count when admission throws", () => {
+	it("keeps the deferral without a debit when admission throws", () => {
 		const mode = harness({
 			_goalContinuationAwaitsRlmWork: true,
 			_admitSessionInput: vi.fn(() => {
@@ -242,7 +246,7 @@ describe("goal continuation vs unsettled subagent work", () => {
 		});
 		maybeResume.call(mode);
 		expect(mode._goalContinuationAwaitsRlmWork).toBe(true);
-		expect(mode._goalState.continuationsUsed).toBe(0);
+		expect(mode._goalState.turnsUsed).toBe(0);
 	});
 
 	it("stays deferred while work remains and drops the deferral for inactive goals", () => {
@@ -252,7 +256,7 @@ describe("goal continuation vs unsettled subagent work", () => {
 		expect(busy._goalContinuationAwaitsRlmWork).toBe(true);
 
 		const inactive = harness({ _goalContinuationAwaitsRlmWork: true });
-		inactive._goalState = { status: "paused", objective: "ship it", continuationsUsed: 0 };
+		inactive._goalState = { ...inactive._goalState, status: "paused", active: false };
 		maybeResume.call(inactive);
 		expect(inactive._admitSessionInput).not.toHaveBeenCalled();
 		expect(inactive._goalContinuationAwaitsRlmWork).toBe(false);

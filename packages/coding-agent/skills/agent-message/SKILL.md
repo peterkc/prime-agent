@@ -59,11 +59,10 @@ if child is not None:
   session. `homeSocket` is copied from the directory row; for example, the agy
   bridge writes `"external:agy"`. Requires `agentMessageTransport: "cotal"`.
   A listing does not prove liveness or delivery.
-- A successful send through the Cotal broker returns `deliveryStatus: "stored"`, `sequence`
+- On Cotal, every successful send returns `deliveryStatus: "stored"`, `sequence`
   and `cotalId`. This proves broker storage, not delivery to the target. It carries
   neither `deliveredAt` nor `queuedAt`. A storage-outcome-unknown error must not be
   retried automatically: a resend can show the message twice.
-  A goal worker’s report to its lead in the same daemon is admitted locally and returns `queued`, with no `cotalId` or broker sequence.
 
 ## Wait-safe messages and replies
 

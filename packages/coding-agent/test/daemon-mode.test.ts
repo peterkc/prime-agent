@@ -30,14 +30,12 @@ import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
 	AGENT_MESSAGE_CUSTOM_TYPE,
-	AGENT_MESSAGE_SOURCE,
 	type AgentFamilyCatalogEntry,
 	type AgentSessionMessage,
 	type AgentSessionMessageAgentSummary,
 	type AgentSessionMessageController,
 	type AgentSessionMessageReceipt,
 	createAgentMessageHostHandlers,
-	createAgentSessionMessage,
 } from "../src/core/agent-messages.js";
 import { type AgentObserveController, createAgentObserveHostHandlers } from "../src/core/agent-observe.js";
 import { AgentSession } from "../src/core/agent-session.js";
@@ -49,7 +47,7 @@ import {
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
-import { GOAL_STATE_CUSTOM_TYPE, GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
+import { GOAL_STATE_CUSTOM_TYPE, GOAL_USER_STOP_PAUSE_REASON, restoreGoalState } from "../src/core/goals.js";
 import {
 	convertToLlm,
 	createRlmChildTerminalNoticeMessage,
@@ -3769,7 +3767,6 @@ describe("pi-hpdal worker restart readiness", () => {
 					},
 					getSessionActionRecoverySnapshot: () => ({ actions: [] }),
 					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
-					getGoalResultRestartSnapshot: () => [],
 				});
 				await worker.handleWorkerCommand(client, {
 					type: "worker_prepare_update",
@@ -5161,9 +5158,9 @@ describe("mesh worker persistence", () => {
 			});
 			await (
 				source.live.session as unknown as {
-					_deferRlmTerminalNotice(message: typeof notice, ordinaryRun: { id: string }): Promise<void>;
+					_deferRlmTerminalNotice(message: typeof notice): Promise<void>;
 				}
-			)._deferRlmTerminalNotice(notice, { id: "child" });
+			)._deferRlmTerminalNotice(notice);
 			expect(source.live.session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
 			const internals = source.h.internals as unknown as {
 				createUpdateRestartSession(state: ActiveSessionState): {
@@ -6689,71 +6686,76 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["drained", "deleted", "explicit-start", "resume-error"] as const)(
-		"gives held follow-ups the goal boundary and resumes after %s state",
-		async (outcome) => {
+	it.each([
+		{ outcome: "drained", turns: [1, 2] },
+		{ outcome: "deleted", turns: [1, 2] },
+		{ outcome: "explicit-start", turns: [1, 2, 2] },
+		{ outcome: "resume-error", turns: [1, 2] },
+	] as const)(
+		"#268 gives held follow-ups the goal boundary and resumes after $outcome state",
+		async ({ outcome, turns }) => {
 			const { live, receive } = await liveFixture();
+			const { session } = live;
 			const deliver = outcome === "drained" || outcome === "explicit-start";
-			const savedTurns: Array<number | undefined> = [];
-			const answer = (text: string) => () => {
-				savedTurns.push(live.session.goalState.turnsUsed);
-				return fauxAssistantMessage(text);
-			};
-			live.session.setMeshFollowUpPending(true);
-			live.setResponses([
-				fauxAssistantMessage(
-					JSON.stringify({
-						criteria: [{ id: "verify", kind: "artifact", path: "result" }],
-						exclusions: [],
-						stopAndAsk: [],
-					}),
-				),
-				answer("original final"),
-				...(outcome === "explicit-start" ? [answer("explicit user final")] : []),
-				...(deliver ? [answer("FYI final")] : []),
-				answer("Progress, remaining work and next step."),
-			]);
-			try {
-				const confirmed = createDeferred();
-				await live.session.promptFromGoalEditor("/goal bounded fixture goal", undefined, {
-					editor: async () =>
-						JSON.stringify({ objective: "bounded fixture goal", doneCondition: "result exists", maxTurns: 2 }),
-					confirm: async () => true,
-					notify: () => {},
-					settled: confirmed.resolve,
+			const seen: { turnsUsed?: number; input: string }[] = [];
+			const answer = (context: Context) => {
+				seen.push({
+					turnsUsed: restoreGoalState(SessionManager.inspectBranch(session.sessionFile!)).turnsUsed,
+					input: context.messages.map(getMessageText).join("\n"),
 				});
-				await confirmed.promise;
-				await live.session.waitForSessionInputIdle();
+				return fauxAssistantMessage("Progress, remaining work and next step.");
+			};
+			const errors: string[] = [];
+			const unsubscribe = session.extensionRunner.onError(({ event, error }) => {
+				if (event === "session_input") errors.push(error);
+			});
+			session.setMeshFollowUpPending(true);
+			try {
+				await startDaemonFixtureGoal(
+					live,
+					"bounded fixture goal",
+					turns.map(() => answer),
+				);
+				await session.waitForSessionInputIdle();
 				expect(live.eventsOfType("agent_end")).toHaveLength(1);
-				expect(live.session.goalState.continuationsUsed).toBe(0);
-				if (outcome === "explicit-start") await live.session.prompt("explicit user start");
-				if (outcome === "resume-error")
-					vi.spyOn(
-						live.session as unknown as { _ensureGoalRuntimeActive(): void },
-						"_ensureGoalRuntimeActive",
-					).mockImplementationOnce(() => {
-						throw new Error("fixture continuation failed");
-					});
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1]);
+				if (outcome === "explicit-start") await session.prompt("explicit user start");
 				if (deliver) {
 					await receive({
 						message: "held FYI",
 						canWait: true,
 						cotal: { id: "goal-held", deliveryCount: 1, attemptToken: "goal-attempt" },
 					});
+					await session.waitForSessionInputIdle();
 				}
-				live.session.setMeshFollowUpPending(false);
-				await (live.session as unknown as { _meshGoalResume?: Promise<void> })._meshGoalResume;
+				const refusal = "fixture continuation admission refused";
 				if (outcome === "resume-error") {
-					expect(live.session.goalState).toMatchObject({ status: "active", continuationsUsed: 0 });
-					live.session.resumeQueuedWork();
+					vi.spyOn(
+						session as unknown as { _admitSessionInput(): unknown },
+						"_admitSessionInput",
+					).mockImplementationOnce(() => {
+						throw new Error(refusal);
+					});
 				}
-				await live.session.waitForSessionInputIdle();
-				expect(live.session.goalState.status).toBe("limit_reached");
-				expect(savedTurns).toEqual([1, ...(outcome === "explicit-start" ? [1] : []), ...(deliver ? [1] : []), 2]);
+				session.setMeshFollowUpPending(false);
+				await (session as unknown as { _meshGoalResume?: Promise<void> })._meshGoalResume;
+				if (outcome === "resume-error") {
+					expect(errors).toEqual([refusal]);
+					expect(session.goalState).toMatchObject({ status: "active", turnsUsed: 1 });
+					expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1]);
+					session.resumeQueuedWork();
+				}
+				await session.waitForSessionInputIdle();
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual(turns);
+				expect(seen.map(({ input }) => input.split("held FYI").length - 1)).toEqual(
+					outcome === "explicit-start" ? [0, 0, 1] : deliver ? [0, 1] : [0, 0],
+				);
+				if (outcome === "explicit-start") expect(seen[1].input).toContain("explicit user start");
+				expect(errors).toEqual(outcome === "resume-error" ? [refusal] : []);
+				expect(session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 				expect(live.getPendingResponseCount()).toBe(0);
-				expect(live.eventsOfType("agent_end").length).toBeGreaterThan(1);
-				if (outcome === "resume-error") expect(live.session.goalState.continuationsUsed).toBe(1);
 			} finally {
+				unsubscribe();
 				live.cleanup();
 			}
 		},
@@ -6825,6 +6827,7 @@ describe("mesh worker persistence", () => {
 		live: Harness,
 		objective: string,
 		responses: Parameters<Harness["setResponses"]>[0],
+		maxTurns = 2,
 	): Promise<void> {
 		const settled = createDeferred();
 		let failure: string | undefined;
@@ -6839,7 +6842,7 @@ describe("mesh worker persistence", () => {
 			...responses,
 		]);
 		await live.session.promptFromGoalEditor(`/goal ${objective}`, undefined, {
-			editor: async () => JSON.stringify({ objective, doneCondition: "result exists", maxTurns: 2 }),
+			editor: async () => JSON.stringify({ objective, doneCondition: "result exists", maxTurns }),
 			confirm: async () => true,
 			notify: (message: string) => {
 				failure = message;
@@ -6850,341 +6853,169 @@ describe("mesh worker persistence", () => {
 		if (failure) throw new Error(failure);
 	}
 
-	const d29Cases = [
-		{ transport: "native", ordinaryCase: false },
-		{ transport: "cotal", ordinaryCase: false },
-		{ transport: "native", ordinaryCase: "later parent task" },
-		{ transport: "cotal", ordinaryCase: "mesh relationship claim" },
-	] as const;
-	it.each(d29Cases)("#268 D29: $transport / $ordinaryCase", async ({ transport, ordinaryCase }) => {
-		let parent: ActiveSessionState;
-		let child: AgentSession | undefined;
-		let laterReplyId: string | undefined;
-		let workerStarts = 0;
-		const leadSteer = "lead steer in original task";
-		const siblingFyi = "sibling FYI in original task";
-		const lead = await createHarness({
-			persistSession: true,
-			agentMessageController: daemonMessageController(),
-			tools: [
-				{
-					name: "ipython",
-					label: "Spawn",
-					description: "Run a native RLM child",
-					parameters: Type.Object({}),
-					execute: async () => {
-						await expect(heartbeat(lead.session)).rejects.toThrow("Goal work cannot create an RLM heartbeat");
-						const handle = await lead.session.runRlmChild("original worker task", { name: "fixture-worker" });
-						// Wait for native terminal publication before the next lead request.
-						const session = lead.session as unknown as {
-							_activeRlmChildRuns: Map<string, { settlement: { promise: Promise<void> } }>;
-						};
-						await session._activeRlmChildRuns.get(handle.rlm_child_id)!.settlement.promise;
-						return { content: [], details: {} };
-					},
-				},
-			],
+	it.each(["active", "paused"] as const)("#268 AC-30: native heartbeat firing while %s", async (status) => {
+		const { live, h, state } = await liveFixture({
+			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
 		});
-		function daemonMessageController(): AgentSessionMessageController {
-			return {
-				listAgents: () => daemon.createAgentMessageController(() => parent).listAgents(),
-				sendAgentMessage: (input) => daemon.createAgentMessageController(() => parent).sendAgentMessage(input),
-			};
-		}
-		const heartbeat = (session: AgentSession) =>
-			session.handleRlmHeartbeatHostRequest("rlm_heartbeat.create", {
-				instruction: "check ordinary worker",
+		const daemon = h.internals as typeof h.internals & {
+			cronStore: AgentCronJobStore;
+			createRlmHeartbeatForState(
+				state: ActiveSessionState,
+				input: { instruction: string; interval?: string },
+			): Promise<AgentCronJob>;
+			runCronJob(job: AgentCronJob): Promise<"skipped" | undefined>;
+		};
+		expect(
+			daemon.cronStore.registerSessionArtifact(live.session.sessionId, live.sessionManager.getSessionArtifactDir()!),
+		).toBe(true);
+		const objective = "verify the release artifact";
+		const instruction = "inspect the published artifact";
+		const createHeartbeat = () =>
+			live.session.handleRlmHeartbeatHostRequest("rlm_heartbeat.create", {
+				instruction,
 				interval: "1h",
 			});
-		const sendFailures: unknown[] = [];
-		const send = (message: string, byName = false) =>
-			child!
-				.handleAgentMessageHostRequest("agent_message.send", {
-					target: byName ? "fixture-lead" : parent.runtime.session.sessionId,
-					...(byName ? { targetKind: "name" } : {}),
-					message,
-				})
-				.catch((error: unknown) => {
-					sendFailures.push(error);
-					throw error;
-				});
-		const receivedViaMesh: string[] = [];
-		const meshClient = { socket: new EventEmitter() } as unknown as DaemonSocketClient;
-		const services = makeRuntimeServices(lead.tempDir, lead.tempDir);
-		const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager, sessionOptions }) => {
-			child = new AgentSession({
-				agent: new Agent({
-					getApiKey: () => "faux-key",
-					initialState: { model: lead.getModel() },
-					convertToLlm,
-				}),
-				sessionManager,
-				settingsManager: lead.settingsManager,
-				cwd: lead.tempDir,
-				modelRegistry: lead.session.modelRegistry,
-				resourceLoader: lead.session.resourceLoader,
-				...sessionOptions,
-				baseToolsOverride: {
-					ipython: {
-						name: "ipython",
-						label: "Report",
-						description: "Send native messages to the lead",
-						parameters: Type.Object({
-							task: Type.Union([
-								Type.Literal("steer"),
-								Type.Literal("original"),
-								Type.Literal("completion"),
-								Type.Literal("later"),
-							]),
-						}),
-						execute: async (_id, params) => {
-							const { task } = params as { task: "steer" | "original" | "completion" | "later" };
-							if (task === "steer") {
-								// Drive the agent-core merge, not the daemon's separate queued steer action.
-								child!.agent.steer(
-									(["parent", "sibling"] as const).map((relationship) =>
-										createAgentSessionMessage({
-											id: `fixture-${relationship}-steer`,
-											source: AGENT_MESSAGE_SOURCE,
-											message: relationship === "parent" ? leadSteer : siblingFyi,
-											from: {
-												sessionId: relationship === "parent" ? lead.session.sessionId : "fixture-sibling",
-											},
-											fromRelationship: relationship,
-											target: { sessionId: child!.sessionId, activeSessionId: child!.sessionId },
-											deliveryMode: "steer",
-										}),
-									),
-								);
-							} else if (task === "later") {
-								const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
-								try {
-									laterReplyId = (await send("later ordinary reply")).id;
-								} finally {
-									clock.mockRestore();
-								}
-							} else if (task === "completion") {
-								await send("report from Bash completion");
-							} else {
-								await expect(
-									child!.handleAgentMessageHostRequest("agent_message.send", {
-										target: child!.sessionId,
-										message: "self is not a goal report",
-									}),
-								).rejects.toThrow(
-									transport === "native" ? "cannot target the sending session" : "unknown family target",
-								);
-								await send("progress from original task");
-								await send("report from original task", transport === "cotal");
-								await heartbeat(child!);
-							}
-							return { content: [], details: {} };
-						},
-					},
-				},
-			});
-			const worker = child;
-			worker.registerDisposeCallback(
-				worker.subscribe((event) => {
-					if (event.type === "agent_start") workerStarts++;
-				}),
-			);
-			const wait = worker.waitForRlmQuiescence.bind(worker);
-			vi.spyOn(worker, "waitForRlmQuiescence").mockImplementationOnce(async (signal) => {
-				// Release a real host completion at the boundary after the spawn prompt returns.
-				const { _createKernelHostHandlers } = worker as unknown as {
-					_createKernelHostHandlers(): Record<string, (payload: Record<string, unknown>) => Promise<unknown>>;
-				};
-				await _createKernelHostHandlers.call(worker)["bash.completed"]!({
-					pid: 1,
-					command: "fixture",
-					exitCode: 0,
-				});
-				await wait(signal);
-				if (ordinaryCase === "later parent task") {
-					const { id } = await daemonMessageController().sendAgentMessage({
-						target: worker.sessionId,
-						message: "later parent task",
-					});
-					await worker.waitForAgentMessagePromptCompletion(id);
-					await wait(signal);
-				} else if (ordinaryCase === "mesh relationship claim") {
-					await daemon.receiveMeshMessage(meshClient, {
-						type: "worker_deliver_message",
-						targetActiveSessionId: parent.activeSessionId,
-						message: "mesh relationship claim",
-						sender: { sessionId: worker.sessionId, clientId: "remote-fixture" },
-						fromRelationship: "child",
-						cotal: { id: "remote", deliveryCount: 1, attemptToken: "fixture" },
-					});
-				}
-			});
-			return {
-				session: child,
-				services,
-				diagnostics: [],
-				extensionsResult: child.resourceLoader.getExtensions(),
-			};
-		};
-		const daemon = new AgentDaemon(join(lead.tempDir, "d.sock"), {
-			defaultSessionConfig: { agentDir: lead.tempDir, cwd: lead.tempDir },
-			createRuntime: factory,
-		}) as unknown as {
-			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
-			closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
-			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
-			createRlmHeartbeatForState(state: ActiveSessionState, input: { instruction: string }): Promise<AgentCronJob>;
-			cronStore: AgentCronJobStore;
-			agentMessageTransport: "native" | "cotal";
-			receiveMeshMessage(
-				client: DaemonSocketClient,
-				command: Extract<DaemonWorkerCommand, { type: "worker_deliver_message" }>,
-			): Promise<void>;
-			supervisorLink(): unknown;
-			supervisorSocketPathFromEnv(): string | undefined;
-			writeWorkerSuccess(
-				client: DaemonSocketClient,
-				command: DaemonWorkerCommand,
-				receipt: AgentSessionMessageReceipt,
-			): void;
-		};
-		daemon.agentMessageTransport = transport;
-		if (transport === "cotal") {
-			const meshRoot = join(lead.tempDir, "mesh");
-			const homeSocket = join(lead.tempDir, "fixture-supervisor.sock");
-			daemon.supervisorSocketPathFromEnv = () => homeSocket;
-			mkdirSync(join(meshRoot, "directory"), { recursive: true });
-			writeFileSync(join(meshRoot, "mesh.json"), JSON.stringify({ space: "fixture", server: "fixture" }));
-			writeFileSync(
-				join(meshRoot, "directory", `${lead.session.sessionId}.json`),
-				JSON.stringify({
-					sessionId: lead.session.sessionId,
-					name: "fixture-lead",
-					principal: "fixture.lead",
-					homeSocket,
-				}),
-			);
-			let receipt: AgentSessionMessageReceipt;
-			daemon.writeWorkerSuccess = (_client, _command, admitted) => {
-				receipt = admitted;
-			};
-			daemon.supervisorLink = () => ({
-				ensureConnected: async () => undefined,
-				request: async ({ targetSessionId, message }: { targetSessionId: string; message: string }) => {
-					expect([lead.session.sessionId, "fixture-lead"]).toContain(targetSessionId);
-					receivedViaMesh.push(message);
-					if (!child) throw new Error("Mesh sender has not bound");
-					await daemon.receiveMeshMessage(meshClient, {
-						type: "worker_deliver_message",
-						targetActiveSessionId: parent.activeSessionId,
-						message,
-						sender: { sessionId: child!.sessionId },
-						fromRelationship: "child",
-						cotal: { id: `test-${receivedViaMesh.length}`, deliveryCount: 1, attemptToken: "fixture" },
-					});
-					return { success: true, data: receipt };
-				},
-			});
-		}
+		live.session.setRlmHeartbeatController({
+			listRlmHeartbeats: () => daemon.cronStore.listRlmHeartbeats(state.activeSessionId),
+			createRlmHeartbeat: (input) => daemon.createRlmHeartbeatForState(state, input),
+			updateRlmHeartbeat: async () => undefined,
+			deleteRlmHeartbeat: async () => undefined,
+		});
+		// The normal mesh-wait boundary holds the automatic successor until delivery.
+		live.session.setMeshFollowUpPending(true);
 		try {
-			parent = await daemon.addRuntime(new AgentSessionRuntime(lead.session, services, factory));
-			lead.session.setRlmHeartbeatController({
-				listRlmHeartbeats: () => [],
-				createRlmHeartbeat: (input) => daemon.createRlmHeartbeatForState(parent, input),
-				updateRlmHeartbeat: async () => undefined,
-				deleteRlmHeartbeat: async () => undefined,
-			});
-			const observed: string[][] = [];
-			const observe = (context: Context) => {
-				observed.push(context.messages.map(getMessageText));
-				return fauxAssistantMessage("settled");
+			const created = createDeferred();
+			let creation: unknown;
+			await startDaemonFixtureGoal(live, objective, [
+				async () => {
+					if (status === "active") {
+						try {
+							await createHeartbeat();
+						} catch (error) {
+							creation = error;
+						}
+					}
+					created.resolve();
+					return fauxAssistantMessage("initial progress");
+				},
+			]);
+			await created.promise;
+			await live.session.waitForSessionInputIdle();
+			if (status === "paused") {
+				await live.session.promptFromGoalEditor("/goal pause");
+				expect(live.session.goalState.status).toBe("paused");
+				await createHeartbeat();
+			} else if (creation) {
+				throw creation;
+			}
+			const [job] = daemon.cronStore.listRlmHeartbeats(state.activeSessionId);
+			expect(job).toMatchObject({ source: "rlm_heartbeat", prompt: instruction });
+			const attempts: Array<{ reminder: boolean; turns: number | undefined; input: string }> = [];
+			const answer = (retry: boolean) => (context: Context) => {
+				const saved = restoreGoalState(SessionManager.inspectBranch(live.session.sessionFile!));
+				const input = context.messages.map(getMessageText).join("\n");
+				attempts.push({ reminder: input.includes(objective), turns: saved.turnsUsed, input });
+				return retry
+					? fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })
+					: fauxAssistantMessage("artifact inspected");
 			};
-			const mergedInputs: { starts: number; messages: string[] }[] = [];
-			await startDaemonFixtureGoal(lead, "lead goal", [
-				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
-				...(!ordinaryCase
-					? [fauxAssistantMessage(fauxToolCall("ipython", { task: "steer" }), { stopReason: "toolUse" })]
-					: []),
-				(context) => {
-					mergedInputs.push({ starts: workerStarts, messages: context.messages.map(getMessageText) });
-					return fauxAssistantMessage(fauxToolCall("ipython", { task: "original" }), { stopReason: "toolUse" });
-				},
-				fauxAssistantMessage("worker waiting for completion"),
-				fauxAssistantMessage(fauxToolCall("ipython", { task: "completion" }), { stopReason: "toolUse" }),
-				fauxAssistantMessage("worker finished"),
-				...(ordinaryCase === "later parent task"
-					? [
-							fauxAssistantMessage(fauxToolCall("ipython", { task: "later" }), { stopReason: "toolUse" }),
-							fauxAssistantMessage("later worker task finished"),
-						]
-					: []),
-				observe,
-			]);
-			await lead.session.waitForSessionInputIdle();
-			if (!child) throw new Error("Native worker was not created");
-			expect(sendFailures).toEqual([]);
-			expect(daemon.cronStore.list()).toMatchObject([
-				{ sessionId: child.sessionId, prompt: "check ordinary worker" },
-			]);
-			if (ordinaryCase) {
-				const ordinary = ordinaryCase === "later parent task" ? "later ordinary reply" : ordinaryCase;
-				expect(lead.session.goalState.turnsUsed).toBe(1);
-				expect(observed).toHaveLength(1);
-				expect(observed[0]?.filter((text) => text.includes(ordinary))).toHaveLength(1);
-				expect(observed[0]?.some((text) => text.includes("report from Bash completion"))).toBe(false);
-				return;
-			}
-			expect(mergedInputs).toEqual([
-				{
-					starts: 1,
-					messages: expect.arrayContaining([
-						expect.stringContaining("original worker task"),
-						expect.stringContaining(leadSteer),
-						expect.stringContaining(siblingFyi),
-					]),
-				},
-			]);
-			expect(lead.session.goalState.turnsUsed).toBe(2);
-			expect(lead.faux.state.callCount).toBe(8); // Draft, two lead calls, and five worker calls.
-			expect(observed).toHaveLength(1);
-			const tagged = observed[0]?.find((text) => text.includes("progress from original task"));
-			expect(tagged).toContain("report from original task");
-			expect(tagged).toContain("report from Bash completion");
-			expect(tagged).toContain("[child-exited: no-reply child:fixture-worker]");
-			lead.appendResponses([
-				fauxAssistantMessage(fauxToolCall("ipython", { task: "later" }), { stopReason: "toolUse" }),
-				observe,
-				observe,
-			]);
-			await child.promptAndWait("later task");
-			expect(sendFailures).toEqual([]);
-			if (!laterReplyId) throw new Error("Resident worker did not send its later reply");
-			await lead.session.waitForSessionInputIdle();
-			expect(lead.session.goalState.turnsUsed).toBe(2);
-			expect(child.goalState.status).toBe("idle");
-			lead.sessionManager.flushNow();
-			const saved = SessionManager.open(lead.session.sessionFile!).getEntries();
-			const reports = saved.filter(
-				(e) => e.type === "custom_message" && e.customType === "rlm_child_terminal_notice",
+			live.setResponses(status === "active" ? [answer(true), answer(false)] : [answer(false)]);
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date(job.nextRunAt!));
+			await expect(daemon.runCronJob(job)).resolves.toBeUndefined();
+			await live.session.waitForSessionInputIdle();
+			expect(attempts).toEqual(
+				status === "active"
+					? Array.from({ length: 2 }, () => ({
+							reminder: true,
+							turns: 2,
+							input: expect.stringContaining(instruction),
+						}))
+					: [{ reminder: false, turns: 1, input: expect.stringContaining(instruction) }],
 			);
-			expect(reports).toMatchObject([
-				{ details: { resultIds: Array.from({ length: 4 }, () => expect.any(String)) } },
-			]);
-			const carrier = reports[0];
-			if (carrier?.type !== "custom_message") throw new Error("No saved goal report carrier");
-			expect(new Set((carrier.details as { resultIds: string[] }).resultIds).size).toBe(4);
-			expect(receivedViaMesh).toEqual(transport === "cotal" ? ["later ordinary reply"] : []);
-			expect(
-				saved.filter((e) => e.type === "custom_message" && e.customType === AGENT_MESSAGE_CUSTOM_TYPE),
-			).toMatchObject([{ details: { message: "later ordinary reply", from: { sessionId: child.sessionId } } }]);
+			expect(live.session.goalState.status).toBe(status === "active" ? "limit_reached" : "paused");
 		} finally {
-			try {
-				if (parent!) await daemon.closeSession(parent, "shutdown");
-			} finally {
-				lead.cleanup();
-			}
+			vi.useRealTimers();
+			live.cleanup();
 		}
 	});
+
+	it.each(["native", "cotal"] as const)(
+		"#268 AC-9 counts %s input only while the goal is active",
+		async (transport) => {
+			const { live, h, receive } = await liveFixture();
+			const sender = await createHarness({
+				persistSession: true,
+				rlmDepth: 1,
+				api: "ac9-worker",
+				provider: "ac9-worker",
+			});
+			const state = makeState("sender", "target");
+			state.runtime = {
+				...state.runtime,
+				session: sender.session,
+				metadata: { ...state.runtime.metadata, parentSessionId: live.session.sessionId },
+			} as ActiveSessionState["runtime"];
+			h.internals.sessions.set("sender", state);
+			h.internals.agentMessageTransport = transport;
+			const daemon = h.internals as unknown as {
+				createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+			};
+			const idle = () => live.session.waitForSessionInputIdle();
+			const send = async (id: string, message: string) => {
+				if (transport === "native") {
+					const receipt = await daemon
+						.createAgentMessageController(() => state)
+						.sendAgentMessage({ target: "target", message });
+					expect(receipt).toMatchObject({ deliveryStatus: "delivered", message });
+				} else {
+					await receive({
+						message,
+						fromRelationship: "child",
+						cotal: { id, deliveryCount: 1, attemptToken: id },
+					});
+				}
+				await idle();
+			};
+			const seen: { turnsUsed?: number; messages: string[] }[] = [];
+			const observe = (context: Context) => {
+				const entries = SessionManager.open(live.session.sessionFile!).getEntries();
+				seen.push({
+					turnsUsed: restoreGoalState(entries).turnsUsed,
+					messages: context.messages.map(getMessageText),
+				});
+				return fauxAssistantMessage("Ordinary message handled.");
+			};
+			try {
+				// Keep the native idle goal continuation behind the existing mesh boundary.
+				live.session.setMeshFollowUpPending(true);
+				await startDaemonFixtureGoal(live, "delivery goal", [observe, observe, observe], 4);
+				await idle();
+				await send("delivery-active", "delivery while active");
+				await live.session.promptFromGoalEditor("/goal pause");
+				await send("delivery-paused", "delivery while paused");
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1, 2, 2]);
+				const marker = "Continue working toward the active thread goal.";
+				const reminders = seen.map(({ messages }) => messages.filter((text) => text.includes(marker)));
+				expect(reminders.map((messages) => messages.length)).toEqual([1, 1, 0]);
+				expect(reminders[1]).toEqual(reminders[0]);
+				expect(seen[1].messages.join("\n").split("delivery while active")).toHaveLength(2);
+				expect(seen[2].messages.join("\n").split("delivery while paused")).toHaveLength(2);
+				expect(live.session.goalState).toMatchObject({ status: "paused", turnsUsed: 2 });
+				expect(
+					live.sessionManager
+						.getEntries()
+						.filter((entry) => entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE),
+				).toMatchObject([
+					{ details: { fromRelationship: "child", message: "delivery while active" } },
+					{ details: { fromRelationship: "child", message: "delivery while paused" } },
+				]);
+			} finally {
+				sender.cleanup();
+				live.cleanup();
+			}
+		},
+	);
 
 	async function stoppedFixture(
 		options: Parameters<typeof createHarness>[0] = {},

@@ -1,11 +1,8 @@
-- Added interactive goal confirmation and a saved turn cap that counts only goal turns.
+- Added interactive goal confirmation and a saved cap on new model requests while a goal is active. Heartbeats, peer messages, and job completions use turns if they start a request while the goal is active. Retries do not use another turn.
 - Changed the final allowed turn to report progress without running tools.
 - Changed unfinished goals from older versions to require confirmation before resuming.
 - Added `/goal extend <turns>` to add turns at the cap without resuming work.
-- Changed pause, Esc, `/compact`, and restart preparation to hold new goal turns without cancelling admitted workers.
-- Added explicit `/goal resume` to restart a held goal and deliver its waiting reports on the next counted turn.
+- Added `/goal pause` and `/goal resume`. Esc, manual `/compact`, and restart preparation also pause the goal. While paused, incoming work follows the usual rules and does not spend goal turns.
 - Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
 - Removed agent authority to start goals or mark them complete.
-- Removed heartbeat creation from lead goal turns without changing worker or user heartbeats.
 - Changed `--goal <objective>` to show an interactive setup hint instead of starting work.
-- Added restart recovery of captured waiting reports as ordinary input while the goal stays paused.

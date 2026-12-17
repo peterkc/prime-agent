@@ -6,6 +6,7 @@ import {
 	DEFAULT_AUTONOMOUS_LIMITS,
 	DEFAULT_AUTONOMOUS_SUBAGENT_KEEP_ALIVE_MS,
 } from "../src/core/autonomous.js";
+import { emptyGoalState, type GoalState } from "../src/core/goals.js";
 import { ActionStore } from "../src/core/session-action-store.js";
 
 type FakeAssistantMessage = { role: "assistant"; stopReason: string };
@@ -25,7 +26,7 @@ type FakeSession = {
 	_cwd: string | undefined;
 	queuedActionCount: number;
 	_actionStore: ActionStore;
-	_goalState: { status: string; objective?: string };
+	_goalState: GoalState;
 	_goalAccountingStartedAt: number | undefined;
 	_getGoalContinuationMessages: () => unknown[];
 	_autonomousContinuationSuppressionDepth: number;
@@ -82,7 +83,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_cwd: undefined,
 		queuedActionCount: 0,
 		_actionStore: new ActionStore(),
-		_goalState: { status: "idle" },
+		_goalState: emptyGoalState(),
 		_goalAccountingStartedAt: undefined,
 		_getGoalContinuationMessages: () => [],
 		_autonomousContinuationSuppressionDepth: 0,
@@ -109,6 +110,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		"_maybeResumeAutonomousContinuationAfterRlmWork",
 		"_resumeOwedAutonomousContinuation",
 		"_goalOwnsContinuationWakeup",
+		"_goalBlocksTools",
 		"_deliverAutonomousSubagentKeepAlive",
 		"_admitOwedAutonomousContinuation",
 		"_findLastAssistantInMessages",
@@ -126,6 +128,17 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 	session._restoreAutonomousRuntimeSnapshot = (snapshot: unknown) => restoreRuntimeSnapshot.call(session, snapshot);
 	return session;
 }
+
+const confirmedActiveGoal: GoalState = {
+	...emptyGoalState(),
+	status: "active",
+	active: true,
+	goalId: "goal",
+	objective: "ship it",
+	contract: { revision: "1", doneCondition: "shipped", criteria: [], exclusions: [], stopAndAsk: [] },
+	maxTurns: 4,
+	turnsUsed: 1,
+};
 
 const stoppedTurn = { role: "assistant", stopReason: "stop" } as FakeAssistantMessage;
 const context = { message: stoppedTurn, newMessages: [] };
@@ -178,7 +191,7 @@ describe("autonomous continuation vs active subagents", () => {
 			_hasUnsettledRlmQuiescenceWork: () => true,
 		});
 		session._autonomousContinuationAwaitsRlmWork = true;
-		session._goalState = { status: "active", objective: "ship it" };
+		session._goalState = confirmedActiveGoal;
 		expect(holdForRlmWork.call(session, stoppedTurn)).toBe(true);
 		// The goal's own continuation loop takes over the owed continuation.
 		expect(session._autonomousContinuationAwaitsRlmWork).toBe(false);
@@ -188,7 +201,7 @@ describe("autonomous continuation vs active subagents", () => {
 
 	it("drops a held continuation when a goal takes over at settlement", () => {
 		const session = fakeSession({ _autonomousContinuationAwaitsRlmWork: true });
-		session._goalState = { status: "active", objective: "ship it" };
+		session._goalState = confirmedActiveGoal;
 		maybeResume.call(session);
 		expect(session._admitSessionInput).not.toHaveBeenCalled();
 		expect(session._autonomousContinuationAwaitsRlmWork).toBe(false);
@@ -202,7 +215,7 @@ describe("autonomous continuation vs active subagents", () => {
 			_autonomousState: createAutonomousRuntimeState({ enabled: true, subagentKeepAliveMs: 1_000 }),
 		});
 		expect(holdForRlmWork.call(session, stoppedTurn)).toBe(true);
-		session._goalState = { status: "active", objective: "ship it" };
+		session._goalState = confirmedActiveGoal;
 		vi.advanceTimersByTime(1_000);
 		expect(session._admitSessionInput).not.toHaveBeenCalled();
 		expect(session._autonomousContinuationAwaitsRlmWork).toBe(false);

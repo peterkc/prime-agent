@@ -200,7 +200,7 @@ Use the bundled `goal` Python skill to inspect a confirmed goal:
 state = await goal.get()
 ```
 
-Start, confirm, and control goals with `/goal` in an interactive editor. `goal.create()` and `goal.complete()` are refused. This release does not verify completion. `AgentSession` saves the goal, counts model turns and usage, and controls continuation. When goals are disabled, the skill and `goal.*` host handlers are not registered.
+Start, confirm, and control goals with `/goal` in an interactive editor. `goal.create()` and `goal.complete()` are refused. This release does not verify completion. `AgentSession` saves the goal and counts each new model request while it is active, including requests started by heartbeats, peer messages, and job completions. A retry of the same request does not spend another turn. When goals are disabled, the skill and `goal.*` host handlers are not registered.
 
 ## Session Artifacts
 

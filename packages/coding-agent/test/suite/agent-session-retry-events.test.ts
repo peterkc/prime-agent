@@ -15,7 +15,7 @@ import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
 import { restoreGoalState } from "../../src/core/goals.js";
 import { SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
-import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
+import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./harness.js";
 import { createDeferred } from "./scheduling.js";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
@@ -1148,81 +1148,58 @@ describe("AgentSession retry and event characterization", () => {
 		await confirmed.promise;
 	}
 
-	it("#268: holds an owned quota failure for explicit resume without scheduling an ordinary wake", async () => {
-		const h = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
-		const jobs = new AgentCronJobStore(join(h.sessionManager.getSessionArtifactDir()!, "scheduled-jobs.json"));
-		const requests: Array<{ saved: ReturnType<typeof savedGoal>; context: string[] }> = [];
-		h.setResponses([
-			goalDraftResponse(),
-			(context) => {
-				requests.push({ saved: savedGoal(h), context: context.messages.map(getMessageText) });
-				return farReset();
-			},
-			(context) => {
-				requests.push({ saved: savedGoal(h), context: context.messages.map(getMessageText) });
-				return fauxAssistantMessage("Progress, remaining work and next step.");
-			},
-		]);
+	it.each(["rate limit", "status-less connection loss"] as const)(
+		"#268 v10: retries an active turn without a second saved debit (%s)",
+		(kind) => checkActiveGoalRetry(kind),
+	);
 
-		await confirmRetryGoal(h);
-		await h.session.waitForHeadlessIdle();
-		expect.soft(h.session.isQuotaParked).toBe(false);
-		expect.soft(jobs.listForRestartReadiness()).toEqual([]);
-		expect.soft(h.faux.state.callCount).toBe(2);
-		expect(requests).toHaveLength(1);
-		const [failed] = requests;
-		expect(failed.context.filter((text) => text.startsWith("[goal: "))).toEqual([
-			expect.stringContaining("finish the task"),
-		]);
-		expect(failed.saved).toMatchObject({ status: "active", turnsUsed: 1, lastLogicalTurnId: expect.any(String) });
-		expect(savedGoal(h)).toMatchObject({
-			status: "paused",
-			lastReason: expect.stringContaining("/goal resume"),
-			turnsUsed: 1,
-			lastLogicalTurnId: failed.saved.lastLogicalTurnId,
-		});
-
-		await h.session.promptFromGoalEditor("/goal resume");
-		await h.session.waitForHeadlessIdle();
-		expect(h.faux.state.callCount).toBe(3);
-		expect(requests).toHaveLength(2);
-		expect(requests[1].saved).toMatchObject({
-			status: "limit_reached",
-			turnsUsed: 2,
-			lastLogicalTurnId: expect.any(String),
-		});
-		expect(requests[1].saved.lastLogicalTurnId).not.toBe(failed.saved.lastLogicalTurnId);
-		expect(jobs.listForRestartReadiness()).toEqual([]);
-	});
-
-	it("#268: does not automatically replay an owned request after a connection loss with no refusal status", async () => {
+	async function checkActiveGoalRetry(kind: "rate limit" | "status-less connection loss"): Promise<void> {
 		const h = await parkHarness({ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } }, true);
-		const retryEnded = createDeferred();
+		const failure =
+			kind === "rate limit"
+				? { ...rateLimitedFailure(1), content: [] }
+				: fauxAssistantMessage([], { stopReason: "error", errorMessage: "Network connection lost." });
+		const requests: Array<ReturnType<typeof savedGoal>> = [];
+		const deltas: string[][] = [];
+		const streamed: string[] = [];
 		onTestFinished(
 			h.session.subscribe((event) => {
-				if (event.type === "auto_retry_end") retryEnded.resolve();
+				if (event.type === "message_update") streamed.push(event.assistantMessageEvent.type);
+				if (event.type === "message_end" && event.message.role === "assistant") deltas.push(streamed.splice(0));
 			}),
 		);
-		const requests: Array<ReturnType<typeof savedGoal>> = [];
 		h.setResponses([
 			goalDraftResponse(),
 			() => {
 				requests.push(savedGoal(h));
-				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "Network connection lost." });
+				return failure;
 			},
-			fauxAssistantMessage("Unexpected replay."),
+			() => {
+				requests.push(savedGoal(h));
+				return fauxAssistantMessage("Recovered after retry.");
+			},
+			() => {
+				requests.push(savedGoal(h));
+				return fauxAssistantMessage("Final report from a fresh turn.");
+			},
 		]);
-
 		await confirmRetryGoal(h);
-		await h.session.waitForHeadlessIdle();
-		if (h.session.isRetrying) await retryEnded.promise;
+		await h.session.waitForSessionInputIdle();
 		await h.session.waitForHeadlessIdle();
 
-		expect(requests).toMatchObject([{ status: "active", turnsUsed: 1, lastLogicalTurnId: expect.any(String) }]);
-		expect.soft(h.faux.state.callCount).toBe(2);
-		expect.soft(h.eventsOfType("auto_retry_start")).toEqual([]);
-		expect(savedGoal(h)).toMatchObject({ turnsUsed: 1, lastLogicalTurnId: requests[0].lastLogicalTurnId });
-	});
+		expect(deltas[0]).toEqual([]);
+		expect(h.eventsOfType("auto_retry_start").map((event) => event.errorMessage)).toEqual([failure.errorMessage]);
+		expect(h.eventsOfType("auto_retry_end").map((event) => event.success)).toEqual([true]);
+		expect(getAssistantTexts(h).filter(Boolean)).toEqual([
+			"Recovered after retry.",
+			"Final report from a fresh turn.",
+		]);
+		expect(requests.map((state) => state.turnsUsed)).toEqual([1, 1, 2]);
+		expect(requests[0].lastLogicalTurnId).toEqual(expect.any(String));
+		expect(requests[1].lastLogicalTurnId).toBe(requests[0].lastLogicalTurnId);
+		expect(requests[2].lastLogicalTurnId).not.toBe(requests[0].lastLogicalTurnId);
+		expect(savedGoal(h)).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
+	}
 
 	it("does not park while a backup model is configured and available", async () => {
 		const harness = await createHarness({

@@ -168,8 +168,6 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
-import { resolveDirectoryAddress } from "./cotal/address.js";
-import { loadMeshConfiguration } from "./cotal/enrollment.js";
 import { scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
@@ -3635,24 +3633,17 @@ export class AgentDaemon {
 			family: () => this.createAgentFamily(requireCurrentState()),
 			assertSessionNameAvailable: (input) => this.assertFamilySessionNameAvailable(input),
 			setSessionName: (name) => this.setStateSessionNameViaSupervisor(requireCurrentState(), name),
-			sendAgentMessage: (input) => {
-				const fromState = requireCurrentState();
-				return this.sendAgentSessionMessage({
+			sendAgentMessage: (input) =>
+				this.sendAgentSessionMessage({
 					targetSelector: input.target,
 					message: input.message,
 					...(input.canWait !== undefined ? { canWait: input.canWait } : {}),
 					...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
 					targetKind: input.targetKind,
 					receiverRole: input.receiverRole,
-					fromState,
-					reporter:
-						this.sessions.get(fromState.activeSessionId) === fromState &&
-						!this.closingSessions.has(fromState.activeSessionId)
-							? fromState.runtime.session.captureRlmGoalReporter?.(fromState.runtime.metadata.rlmChildId)
-							: undefined,
+					fromState: requireCurrentState(),
 					origin: "agent",
-				});
-			},
+				}),
 		};
 	}
 
@@ -5272,7 +5263,6 @@ export class AgentDaemon {
 					},
 					command.previousTurns,
 					providerRetryPolicy(state.runtime.session.settingsManager),
-					{ transformContext: state.runtime.session.getSideQuestionTransformContext() },
 				);
 				this.sideQuestionRuns.set(command.sideQuestionId, {
 					run,
@@ -6836,7 +6826,6 @@ export class AgentDaemon {
 		targetKind?: "name";
 		receiverRole?: AgentFamilyRelationship;
 		fromState?: ActiveSessionState;
-		reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>;
 		sender?: AgentSessionMessageSender;
 		clientId?: string;
 		senderKey?: string;
@@ -6859,7 +6848,6 @@ export class AgentDaemon {
 				options.targetKind,
 				options.receiverRole,
 				scheduling,
-				options.reporter,
 			);
 		}
 		if (options.targetKind === "name")
@@ -6913,22 +6901,6 @@ export class AgentDaemon {
 		if (options.origin === "agent" && options.fromState) {
 			this.assertAgentFamilyReachable(options.fromState, targetState);
 		}
-		return this.deliverLocalAgentSessionMessage(targetState, message, scheduling, options);
-	}
-
-	private async deliverLocalAgentSessionMessage(
-		targetState: ActiveSessionState,
-		message: string,
-		scheduling: AgentMessageSchedulingOptions,
-		options: {
-			fromState?: ActiveSessionState;
-			reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>;
-			sender?: AgentSessionMessageSender;
-			clientId?: string;
-			senderKey?: string;
-			origin: "agent" | "cli";
-		},
-	): Promise<AgentSessionMessageReceipt> {
 		const senderKey =
 			options.senderKey ?? options.fromState?.activeSessionId ?? `client:${options.clientId ?? "unknown"}`;
 		const rateLimitKey = `${senderKey}->${targetState.activeSessionId}`;
@@ -6948,18 +6920,7 @@ export class AgentDaemon {
 			target: this.createAgentSessionMessageEndpoint(targetState),
 		};
 		try {
-			const reporter = options.reporter;
-			const isParentReport =
-				reporter !== undefined &&
-				reporter.childSessionId === options.fromState?.runtime.session.sessionId &&
-				reporter.ownerSessionId === targetState.runtime.session.sessionId &&
-				reporter.ownerActiveSessionId === targetState.activeSessionId;
-			const { status } = await this.acceptAgentSessionMessage(
-				targetState,
-				payload,
-				undefined,
-				isParentReport ? reporter : undefined,
-			);
+			const { status } = await this.acceptAgentSessionMessage(targetState, payload);
 			return createAgentSessionMessageReceipt(payload, status);
 		} catch (error) {
 			this.agentMessageRateLimiter.refund(rateLimitKey);
@@ -6971,14 +6932,12 @@ export class AgentDaemon {
 		fromState: ActiveSessionState,
 		selector: string,
 		message: string,
-		targetKind: "name" | undefined,
-		receiverRole: AgentFamilyRelationship | undefined,
-		scheduling: AgentMessageSchedulingOptions,
-		reporter: ReturnType<AgentSession["captureRlmGoalReporter"]>,
+		targetKind?: "name",
+		receiverRole?: AgentFamilyRelationship,
+		scheduling: AgentMessageSchedulingOptions = {},
 	): Promise<AgentSessionMessageReceipt> {
 		if (!fromState.runtime.session.sessionFile) throw new Error("Message was not stored: sender has no session file");
 		let targetSessionId = selector;
-		let targetActiveSessionId: string | undefined;
 		if (targetKind !== "name") {
 			const family = await this.createAgentFamily(fromState);
 			const matches = family.filter(
@@ -6996,43 +6955,6 @@ export class AgentDaemon {
 			const target = matches[0]!.entry;
 			if (!target.sessionPath) throw new Error(`Message was not stored: target ${target.id} has no session file`);
 			targetSessionId = target.id;
-			targetActiveSessionId = target.activeSessionId;
-		}
-		// Mesh handoff lacks the sender's active endpoint and waits for per-message
-		// persistence. Goal reports instead use the local lead's bundled result carrier.
-		const owner = reporter?.ownerActiveSessionId ? this.sessions.get(reporter.ownerActiveSessionId) : undefined;
-		if (
-			reporter &&
-			owner &&
-			owner !== fromState &&
-			reporter.childSessionId === fromState.runtime.session.sessionId &&
-			owner.runtime.session.sessionId === reporter.ownerSessionId &&
-			(!targetActiveSessionId || targetActiveSessionId === owner.activeSessionId) &&
-			!this.bindingSessions.has(owner.activeSessionId) &&
-			!this.closingSessions.has(owner.activeSessionId)
-		) {
-			let resolved = targetSessionId;
-			if (targetKind === "name") {
-				const meshRoot = join(fromState.runtime.services.agentDir, "mesh");
-				try {
-					const { space } = loadMeshConfiguration(meshRoot);
-					const address = await resolveDirectoryAddress(meshRoot, space, selector, () => {});
-					resolved =
-						address.ok && address.entry.homeSocket === this.supervisorSocketPathFromEnv()
-							? address.entry.sessionId
-							: "";
-				} catch {
-					// Leave lookup failures to the supervisor's normal mesh error path.
-					resolved = "";
-				}
-			}
-			if (resolved === reporter.ownerSessionId) {
-				return this.deliverLocalAgentSessionMessage(owner, message, scheduling, {
-					fromState,
-					reporter,
-					origin: "agent",
-				});
-			}
 		}
 		const link = this.supervisorLink();
 		if (!link) throw new Error("Message was not stored: supervisor link is unavailable");
@@ -7634,49 +7556,43 @@ export class AgentDaemon {
 		targetState: ActiveSessionState,
 		payload: AgentSessionMessagePayload,
 		startTracking?: () => void,
-		reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>,
 	): Promise<{ status: AgentSessionMessageDeliveryStatus }> {
 		const message = createAgentSessionMessage(payload);
 		const recipientSession = targetState.runtime.session;
 		let preflightFailed = false;
 		let preflightQueued = false;
-		await recipientSession.acceptAgentMessagePrompt(
-			message.content,
-			{
-				expandPromptTemplates: false,
-				streamingBehavior: payload.deliveryMode === "follow_up" ? "followUp" : "steer",
-				queueIfBusy: true,
-				customMessage: message,
-				admissionCommitted: () => {
-					if (this.unsafeMeshSessions.has(recipientSession))
-						throw new Error("Mesh session is held for replacement");
-					if (this.agentMessagesPaused) {
-						throw new Error("Agent messaging is paused");
-					}
-					if (
-						!this.sessions.has(targetState.activeSessionId) ||
-						this.closingSessions.has(targetState.activeSessionId)
-					) {
-						throw new Error("Target session is closing before agent message delivery");
-					}
-					if (
-						targetState.runtime.session !== recipientSession ||
-						this.sessions.get(targetState.activeSessionId) !== targetState ||
-						targetState.runtime.session.sessionId !== payload.target.sessionId
-					) {
-						throw new Error("Target session changed before agent message delivery");
-					}
-					if (!reporter && payload.deliveryMode === "follow_up" && this.meshRecipientBusy(recipientSession))
-						throw new AgentMessageRunActiveError("run_active");
-					startTracking?.();
-				},
-				preflightResult: (didSucceed, didQueue) => {
-					preflightFailed = !didSucceed;
-					preflightQueued = didSucceed && didQueue === true;
-				},
+		await recipientSession.acceptAgentMessagePrompt(message.content, {
+			expandPromptTemplates: false,
+			streamingBehavior: payload.deliveryMode === "follow_up" ? "followUp" : "steer",
+			queueIfBusy: true,
+			customMessage: message,
+			admissionCommitted: () => {
+				if (this.unsafeMeshSessions.has(recipientSession)) throw new Error("Mesh session is held for replacement");
+				if (this.agentMessagesPaused) {
+					throw new Error("Agent messaging is paused");
+				}
+				if (
+					!this.sessions.has(targetState.activeSessionId) ||
+					this.closingSessions.has(targetState.activeSessionId)
+				) {
+					throw new Error("Target session is closing before agent message delivery");
+				}
+				if (
+					targetState.runtime.session !== recipientSession ||
+					this.sessions.get(targetState.activeSessionId) !== targetState ||
+					targetState.runtime.session.sessionId !== payload.target.sessionId
+				) {
+					throw new Error("Target session changed before agent message delivery");
+				}
+				if (payload.deliveryMode === "follow_up" && this.meshRecipientBusy(recipientSession))
+					throw new AgentMessageRunActiveError("run_active");
+				startTracking?.();
 			},
-			...(reporter ? ([reporter] as const) : []),
-		);
+			preflightResult: (didSucceed, didQueue) => {
+				preflightFailed = !didSucceed;
+				preflightQueued = didSucceed && didQueue === true;
+			},
+		});
 		if (preflightFailed) {
 			throw new Error("Agent message was not accepted");
 		}
@@ -7774,7 +7690,7 @@ export class AgentDaemon {
 		const { ordinary, recovered } = session.getNextTurnRecoverySnapshot();
 		const queue = {
 			actions: session.getSessionActionRecoverySnapshot(),
-			nextTurn: [...recovered, ...session.getGoalResultRestartSnapshot()],
+			nextTurn: recovered,
 			ordinaryNextTurn: ordinary,
 		};
 		const hasQueuedMessages = queue.actions.actions.length > 0 || queue.nextTurn.length > 0 || ordinary.length > 0;

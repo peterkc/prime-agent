@@ -433,7 +433,6 @@ export class InProcessAgentConnection implements AgentConnection {
 			(event) => this.emit({ type: "side_question_event", event }),
 			previousTurns,
 			providerRetryPolicy(this.session.settingsManager),
-			{ transformContext: this.session.getSideQuestionTransformContext() },
 		);
 		this.sideQuestionRuns.set(id, run);
 		const removeRun = () => {

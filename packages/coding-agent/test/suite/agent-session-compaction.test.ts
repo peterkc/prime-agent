@@ -1917,7 +1917,7 @@ describe("AgentSession compaction", () => {
 		expect(h.faux.state.callCount).toBe(3);
 	});
 
-	it("#268: requested compaction drops the owned continuation when unrelated follow-up wins", async () => {
+	it("#268: requested compaction counts the queued follow-up instead of an automatic continuation", async () => {
 		const sessionRef: { current?: AgentSession } = {};
 		const compacting = createDeferred();
 		const releaseCompaction = createDeferred();
@@ -1944,14 +1944,15 @@ describe("AgentSession compaction", () => {
 		});
 		harnesses.push(h);
 		sessionRef.current = h.session;
-		const continueAgent = vi.spyOn(h.session.agent, "continue");
 		const followUpRequests: Array<{ user: string; reminders: string[]; turnsUsed: number | undefined }> = [];
 		h.setResponses([
 			goalDraftResponse(),
 			fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }),
 			(context) => {
 				followUpRequests.push({
-					user: getMessageText(context.messages.filter((message) => message.role === "user").at(-1)),
+					user: getMessageText(
+						context.messages.find((message) => getMessageText(message) === "unrelated question"),
+					),
 					reminders: continuationReminders(context),
 					turnsUsed: readSavedGoal(h).turnsUsed,
 				});
@@ -1960,7 +1961,7 @@ describe("AgentSession compaction", () => {
 		]);
 
 		try {
-			await confirmCompactionGoal(h, "finish the artifact", 4);
+			await confirmCompactionGoal(h, "finish the artifact", 2);
 			await compacting.promise;
 			expect(await h.session.followUp("unrelated question", undefined, { resumeIfIdle: true })).toBe(true);
 		} finally {
@@ -1971,9 +1972,10 @@ describe("AgentSession compaction", () => {
 		expect(h.eventsOfType("compaction_end")).toMatchObject([
 			{ reason: "requested", aborted: false, result: { summary: "checkpoint summary" } },
 		]);
-		expect(followUpRequests).toEqual([{ user: "unrelated question", reminders: [], turnsUsed: 1 }]);
-		expect.soft(continueAgent).not.toHaveBeenCalled();
-		expect.soft(h.session.goalState).toMatchObject({ status: "paused", turnsUsed: 1 });
+		expect(followUpRequests).toEqual([
+			{ user: "unrelated question", reminders: [expect.stringContaining("finish the artifact")], turnsUsed: 2 },
+		]);
+		expect.soft(h.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 		expect(h.faux.state.callCount).toBe(3);
 	});
 
@@ -2034,7 +2036,62 @@ describe("AgentSession compaction", () => {
 		expect(rebuiltHasReminders).toEqual([false, false]);
 		expect(h.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 3 });
 		expect(tokensAtCompaction[1]).toBeGreaterThan(tokensAtCompaction[0]);
-		expect(requests.map(([text]) => text.match(/tokens used: (\d+)/)?.[1])).toEqual(tokensAtCompaction.map(String));
+		expect(requests[1]).toEqual(requests[0]);
+	});
+
+	it("#268: keeps the sent reminder anchor when a new marker follows compaction", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const h = await createHarness({
+			persistSession: true,
+			tools: [requestedCompactionTool(sessionRef), createFauxIpythonTool(sessionRef)],
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction("checkpoint summary")],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const requests: Context["messages"][] = [];
+		const markers: unknown[][] = [];
+		const capture = (context: Context) => {
+			requests.push(structuredClone(context.messages));
+			markers.push(
+				h.session.messages.flatMap((message) =>
+					message.role === "custom" && message.customType === "goal_context" ? [message.details] : [],
+				),
+			);
+		};
+		h.setResponses([
+			goalDraftResponse(),
+			fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }),
+			(context) => {
+				capture(context);
+				return fauxAssistantMessage("First step after compaction.");
+			},
+			(context) => {
+				capture(context);
+				h.session.setMeshFollowUpPending(true);
+				return fauxAssistantMessage("Second step after compaction.");
+			},
+		]);
+
+		await confirmCompactionGoal(h, "finish the artifact", 4);
+		await h.session.waitForHeadlessIdle();
+
+		expect(h.eventsOfType("compaction_end")).toMatchObject([{ reason: "requested", aborted: false }]);
+		expect(markers).toEqual([[], [expect.objectContaining({ revision: h.session.goalState.contract?.revision })]]);
+		const branch = SessionManager.inspectBranch(h.session.sessionFile!);
+		const compaction = branch.map((entry) => entry.type).lastIndexOf("compaction");
+		expect(
+			branch
+				.slice(compaction + 1)
+				.flatMap((entry) =>
+					entry.type === "custom_message" && entry.customType === "goal_context" ? [entry.details] : [],
+				),
+		).toEqual(markers[1]);
+		expect(requests).toHaveLength(2);
+		const [first, second] = requests;
+		expect.soft(continuationReminders({ messages: first })).toEqual([expect.stringContaining("finish the artifact")]);
+		expect.soft(continuationReminders({ messages: second })).toEqual(continuationReminders({ messages: first }));
+		expect(second.slice(0, first.length)).toEqual(first);
 	});
 
 	it("#268: a new goal continuation leaves the previous reminder byte-identical", async () => {
@@ -2071,12 +2128,8 @@ describe("AgentSession compaction", () => {
 		await h.session.waitForHeadlessIdle();
 		expect(requests).toHaveLength(2);
 		expect(initialUsage).toBeGreaterThan(0);
-		expect(requests[0]).toEqual([expect.stringContaining(`tokens used: ${initialUsage}\n`)]);
-		expect(requests[1]).toEqual([
-			requests[0][0],
-			expect.stringContaining("<objective>\nship the artifact\n</objective>"),
-		]);
-		expect(requests[1][1]).toContain("turns used: 2 / 2");
+		expect(requests[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
+		expect(requests[1]).toEqual(requests[0]);
 		expect(originalId).toBeDefined();
 		expect(JSON.stringify(h.sessionManager.getBranch().find((entry) => entry.id === originalId))).toBe(originalBytes);
 		expect(h.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
@@ -2121,7 +2174,7 @@ describe("AgentSession compaction", () => {
 					{
 						...goal,
 						contract: { ...goal.contract!, revision: "obsolete-revision" },
-						tokensUsed: 987_654,
+						objective: "obsolete goal",
 					},
 					"continuation",
 				);
@@ -2135,9 +2188,8 @@ describe("AgentSession compaction", () => {
 		expect(usage).toHaveLength(2);
 		expect(usage[1]).toBeGreaterThan(usage[0]);
 		expect(reminders[0]).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
-		expect(reminders[0][0]).toContain(`tokens used: ${usage[0]}\n`);
 		expect(reminders[1]).toEqual(reminders[0]);
-		expect(getMessageText(stale!)).toContain("tokens used: 987654");
+		expect(getMessageText(stale!)).toContain("obsolete goal");
 		expect(prefixes[1]).toEqual(prefixes[0]);
 		expect(prefixes[0].slice(0, 2)).toEqual(["extension prefix", expect.stringContaining("auto compacted")]);
 		expect(prefixes[0].at(-1)).toBe(reminders[0][0]);
@@ -2200,7 +2252,6 @@ describe("AgentSession compaction", () => {
 			await restored.session.promptFromGoalEditor("/goal resume");
 			await restored.session.waitForHeadlessIdle();
 			expect(reminders).toEqual([[], [expect.stringContaining("<objective>\nship the artifact\n</objective>")]]);
-			expect(reminders[1].at(-1)).toContain("turns used: 2 / 2");
 			expect(restored.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 			if (mode === "compacted") expect(visibleGoalReminder).toBeUndefined();
 			else expect(visibleGoalReminder).toMatchObject({ display: true });
@@ -2296,7 +2347,7 @@ describe("AgentSession compaction", () => {
 		expect(harness.session.goalState.status).toBe("limit_reached");
 	});
 
-	it("#268: aborting a threshold successor after direct compaction continue pauses without spending it", async () => {
+	it("#268: aborting an automatic threshold compaction does not spend the pending turn", async () => {
 		const sessionRef: { current?: AgentSession } = {};
 		const beforeAbort: Array<{ queued: number; continuations: number }> = [];
 		let compactionCount = 0;
@@ -2359,8 +2410,7 @@ describe("AgentSession compaction", () => {
 		const saved = readSavedGoal(h);
 		expect.soft(beforeAbort).toEqual([{ queued: 1, continuations: started.continuationsUsed }]);
 		expect.soft(saved).toMatchObject({
-			status: "paused",
-			lastReason: expect.stringContaining("/goal resume"),
+			status: "active",
 			lastLogicalTurnId: started.lastLogicalTurnId,
 			continuationsUsed: started.continuationsUsed,
 			turnsUsed: 2,

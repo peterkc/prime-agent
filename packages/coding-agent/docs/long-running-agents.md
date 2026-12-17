@@ -111,7 +111,6 @@ Set `"agentMessageCanWait": false` in the daemon's global `settings.json` to mak
 
 With native messaging, a receipt is `delivered` when the message reached an idle target's context, or `queued` when accepted for later steering delivery.
 A successful send through the Cotal broker returns `stored`, a stream sequence and a Cotal ID. This proves broker storage, not delivery to the target.
-A goal worker’s report to its lead in the same daemon is admitted locally and returns `queued`, with no `cotalId` or broker sequence.
 `agent_message.send("all", message)` broadcasts only within the family roster. The daemon derives sender identity and enforces message-size, rate, and pending-queue limits.
 
 ## Heartbeats and Scheduled Prompts
@@ -195,15 +194,13 @@ Enter the objective, done condition, and turn cap. Review the proposed checks, e
 /goal clear
 ```
 
-Esc, `/goal pause`, `/compact`, and update-restart preparation pause goal turns. Workers already started by the goal can finish while it is paused. Their reports wait for the next counted goal turn; `/goal clear` or `/goal stop` keeps waiting reports visible without sending them to the model. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session.
+While the goal is active, each new model request uses one turn. That includes requests after tool results and requests started by heartbeats, peer messages, or job completions. Retrying the same request does not use another turn.
 
-At the turn cap, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same goal but does not restart it. Only `/goal resume` in the interactive editor restarts a held goal with budget available. Cancelling a restart does not resume the goal. Pause active goals before downgrading. After a committed restart, captured reports return as ordinary input while the goal stays paused.
+`/goal pause` pauses the goal without cancelling work. Esc keeps its normal interruption behavior and also pauses the goal. Manual `/compact` and update-restart preparation also pause it. While paused, incoming work follows the usual delivery rules and does not use goal turns. Only `/goal resume` in the interactive editor resumes the goal.
 
-The TUI tray, ACP status, and daemon CLI show the goal state and turn counts. This release does not verify or mark a goal complete. The agent may inspect the goal with `await goal.get()`.
+The last allowed turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns but does not resume the goal. The TUI tray, ACP status, and daemon CLI show the goal state and turn count. The agent can inspect the goal with `await goal.get()` but cannot mark it complete.
 
-Goal-owned work cannot create an RLM heartbeat. Ordinary RLM tasks and the user’s `/heartbeat` command still work.
-
-A cold restart pauses a confirmed goal. The usual restart recovery can still run queued input or send an ordinary Continue. It does not resume the goal. A background Bash command can still start an ordinary, uncounted turn after pause or cutoff. The goal status warns when commands remain live.
+A cold restart pauses a confirmed goal. The usual restart recovery can still run queued input or send an ordinary Continue. Neither recovery nor cancelling restart preparation resumes the goal.
 
 **Before a manual rollback:** Pause active goals. Verify no active dispatch or restart manifest remains. Do not downgrade while a goal is active. Automatic recovery across versions is not supported.
 
@@ -281,6 +278,6 @@ await compact.status()
 await compact.run("Preserve the failing tests and remaining migration steps")
 ```
 
-Compaction is not a completion signal. It does not stop goals, autonomous continuations, heartbeats, or existing child sessions; later parent turns continue from the compacted context.
+Compaction is not a completion signal. Manual `/compact` pauses an active goal. Compaction does not cancel heartbeats or existing child sessions.
 
 For lower-level process and recovery behavior, see [Daemon Architecture](daemon.md). For recursive child lifecycle details, see [RLM Programming Model](rlm.md) and [RLM Runtime Architecture](rlm-runtime.md).

@@ -52,12 +52,7 @@ import type { DaemonSocketClient } from "../src/modes/daemon/active-session-stat
 import { AgentRoster } from "../src/modes/daemon/agent-roster.js";
 import { claimEnrollment } from "../src/modes/daemon/cotal/enrollment.js";
 import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/daemon-client.js";
-import type {
-	DaemonCommand,
-	DaemonOutbound,
-	DaemonPeerTransportTicket,
-	DaemonUpdateRestartManifest,
-} from "../src/modes/daemon/daemon-protocol.js";
+import type { DaemonCommand, DaemonOutbound, DaemonPeerTransportTicket } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { acquireDaemonSocketPathLease } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
@@ -433,7 +428,7 @@ async function goalFormAfter(
 	}
 }
 
-function goalProcessFixture(root: string, oldWorker: boolean) {
+function goalProcessFixture(root: string, oldWorker: boolean, holdFirstTurn = false) {
 	const agentDir = join(root, "agent");
 	const socketPath = join(root, "d.sock");
 	const extensionPath = join(root, "goal-faux.mts");
@@ -441,16 +436,32 @@ function goalProcessFixture(root: string, oldWorker: boolean) {
 	const fileUrl = (path: string) => JSON.stringify(pathToFileURL(resolve(__dirname, path)).href);
 	writeFileSync(
 		extensionPath,
-		`import { writeFileSync } from "node:fs";
+		`import { existsSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerFauxProvider } from ${fileUrl("../../ai/src/index.ts")};
 export default (pi) => {
  const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux" }] });
  const draft = fauxAssistantMessage(JSON.stringify({ criteria: [{ id: "artifact", kind: "artifact", path: "result" }], exclusions: [], stopAndAsk: [] }));
  let runs = 0;
- const complete = (context) => {
+ const complete = async (context, options) => {
   if (context.systemPrompt?.startsWith("Propose a goal contract")) return draft;
-  writeFileSync(join(${JSON.stringify(root)}, "goal-run-" + ++runs), "");
+  const root = ${JSON.stringify(root)};
+  writeFileSync(join(root, "goal-run-" + ++runs), JSON.stringify(context.messages));
+  if (${holdFirstTurn} && runs === 1) {
+   await new Promise((resolve, reject) => {
+    const signal = options?.signal;
+    const release = () => { if (existsSync(join(root, "release-goal-run"))) finish(); };
+    const abort = () => finish(signal.reason);
+    const watcher = watch(root, release);
+    const finish = (error) => {
+     watcher.close();
+     signal?.removeEventListener("abort", abort);
+     if (error) reject(error); else resolve();
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort(); else release();
+   });
+  }
   return fauxAssistantMessage("Final report.");
  };
  faux.setResponses(Array(5).fill(complete));
@@ -499,385 +510,82 @@ await main(args[0] === "--mode" ? [...args, "--offline"] : ["--mode", "daemon", 
 	return { agentDir, socketPath, extensionPath, supervisor };
 }
 
-function restartReportFixture(root: string, ending: "commit" | "cancel" | "live") {
-	const agentDir = join(root, "agent");
-	const socketPath = join(root, "d.sock");
-	const extensionPath = join(root, "report-faux.mts");
-	const entrypoint = join(root, "report-daemon.mts");
-	const requests = join(root, "requests.jsonl");
-	const checkpoint = join(root, "checkpoint.json");
-	const statusPath = join(root, "restart-status.json");
-	const fileUrl = (path: string) => JSON.stringify(pathToFileURL(resolve(__dirname, path)).href);
-	writeFileSync(
-		extensionPath,
-		`import { appendFileSync, existsSync, watch, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fauxAssistantMessage, getApiProvider, registerFauxProvider } from ${fileUrl("../../ai/src/index.ts")};
-export default (pi) => {
- const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux" }] });
- let runs = 0;
- const root = ${JSON.stringify(root)};
- const reply = async (context, options) => {
-  const worker = globalThis.restartReportWorker;
-  if (${ending === "live"} && worker && context.messages.some(message => JSON.stringify(message.content).includes("[task from parent]"))) {
-   const report = (message) => worker.handleAgentMessageHostRequest("agent_message.send", { target: worker._rlmSpawnRun.ownerActiveSessionId, receiverRole: "parent", message });
-   const first = await report("native report before prepare");
-   writeFileSync(join(root, "first-report"), JSON.stringify(first));
-   await new Promise((resolve, reject) => {
-    const signal = options?.signal;
-    const release = () => { if (existsSync(join(root, "release-report"))) finish(); };
-    const abort = () => finish(signal.reason);
-    const watcher = watch(root, release);
-    const finish = (error) => {
-     watcher.close();
-     signal?.removeEventListener("abort", abort);
-     if (error) reject(error); else resolve();
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort(); else release();
-   });
-   const second = await report("native report after cancel");
-   writeFileSync(join(root, "second-report"), JSON.stringify(second));
-   return fauxAssistantMessage("Worker finished.");
-  }
-  appendFileSync(${JSON.stringify(requests)}, JSON.stringify(context.messages) + "\\n");
-  if (++runs === (${ending === "live"} ? 4 : 3)) writeFileSync(join(root, "resumed"), "");
-  return fauxAssistantMessage("Fixture response.");
- };
- faux.setResponses(Array(5).fill(reply));
- const model = faux.getModel();
- pi.registerProvider(model.provider, { api: faux.api, apiKey: "faux-key", baseUrl: model.baseUrl, streamSimple: getApiProvider(faux.api).streamSimple, models: faux.models });
-};`,
-	);
-	writeFileSync(
-		entrypoint,
-		`import { writeFileSync } from "node:fs";
-import { AgentSession } from ${fileUrl("../src/core/agent-session.ts")};
-import { createRlmChildTerminalNoticeMessage } from ${fileUrl("../src/core/messages.ts")};
-import { AgentDaemon } from ${fileUrl("../src/modes/daemon/daemon-mode.ts")};
-import { isDaemonWorkerProcess } from ${fileUrl("../src/modes/daemon/daemon-worker-protocol.ts")};
-import { main } from ${fileUrl("../src/main.ts")};
-import { runDaemonUpdateRestartCoordinator } from ${fileUrl("../src/package-manager-cli.ts")};
-const args = process.argv.slice(2);
-if (isDaemonWorkerProcess() && ${ending === "live"}) {
- const commit = AgentSession.prototype._commitGoalResultCarrier;
- let spawned = false;
- AgentSession.prototype._commitGoalResultCarrier = async function (...args) {
-  if (this.sessionName === "restart-worker") {
-   globalThis.restartReportWorker = this;
-  } else if (this.goalState.status === "idle") {
-   this._setGoalState({ active: false, status: "paused", goalId: "restart-goal", objective: "Keep this contract",
-    contract: { revision: "restart-rev", doneCondition: "artifact exists", criteria: [{ id: "artifact", kind: "artifact", path: "result" }], exclusions: [], stopAndAsk: [] },
-    turnsUsed: 0, maxTurns: 2, tokensUsed: 0, timeUsedSeconds: 0, continuationsUsed: 0 });
-  } else if (!spawned && this._runningGoal) {
-   spawned = true;
-   await this.runRlmChild("Send two reports during this native task", { name: "restart-worker", model: "faux/faux" });
-  }
-  return commit.apply(this, args);
- };
-} else if (isDaemonWorkerProcess()) {
- const wait = AgentSession.prototype.waitForSessionInputCheckpoint;
- AgentSession.prototype.waitForSessionInputCheckpoint = async function (signal) {
-  this._setGoalState({ active: true, status: "active", goalId: "restart-goal", objective: "Keep this contract",
-   contract: { revision: "restart-rev", doneCondition: "artifact exists", criteria: [{ id: "artifact", kind: "artifact", path: "result" }], exclusions: [], stopAndAsk: [] },
-   turnsUsed: 1, maxTurns: 2, tokensUsed: 20, timeUsedSeconds: 0, continuationsUsed: 0 });
-  await wait.call(this, signal);
-  // Seed at the checkpoint, before serialization. Do not replace serialization or recovery.
-  const binding = this._goalRunOwner ??= { id: "restart-goal", revision: "restart-rev", branch: this._goalBranchVersion };
-  const producer = { status: "completed" };
-  const report = (id, message) => ({ id, binding, producer, message });
-  const pending = report("pending-id", { role: "custom", customType: "agent_message", display: true, timestamp: 1,
-   content: "waiting worker progress", details: { id: "native-progress", message: "waiting worker progress" } });
-  const inFlight = report("reserved-id", createRlmChildTerminalNoticeMessage({ kind: "completed_without_reply", childId: "worker-run", sessionName: "report-fixture" }));
-  this._pendingGoalResults.push(pending);
-  if (${ending === "commit"}) this._pendingGoalResults.push(inFlight);
-  this._goalResultReservation = { binding, turn: {}, results: [inFlight], inFlight: true };
-  const carrier = { role: "custom", customType: "rlm_child_terminal_notice", content: "already committed report", display: true, details: { resultIds: ["committed-id"] }, timestamp: 1 };
-  this.sessionManager.appendCustomMessageEntryWithRollback(carrier.customType, carrier.content, carrier.display, carrier.details);
-  this.agent.state.messages.push(carrier);
- };
- const capture = AgentDaemon.prototype.createUpdateRestartSession;
- AgentDaemon.prototype.createUpdateRestartSession = function (state) {
-  const session = state.runtime.session;
-  const live = () => ({ pending: session._pendingGoalResults.map(result => result.id),
-   reserved: session._goalResultReservation.results.map(result => result.id), queue: session.getNextTurnRecoverySnapshot() });
-  const before = live();
-  const snapshot = capture.call(this, state);
-  writeFileSync(${JSON.stringify(checkpoint)}, JSON.stringify({ before, after: live(), snapshot }));
-  return snapshot;
- };
-}
-if (args[0] === "recover") {
- const status = await runDaemonUpdateRestartCoordinator({ socketPath: ${JSON.stringify(socketPath)}, agentDir: ${JSON.stringify(agentDir)}, statusPath: ${JSON.stringify(statusPath)} });
- if (status.phase !== "complete") throw new Error(JSON.stringify(status));
-} else {
- await main(args[0] === "--mode" ? [...args, "--offline"] : ["--mode", "daemon", "--daemon-socket", args[0], "--offline"]);
-}`,
-	);
-	const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {}, entrypoint);
-	return { agentDir, socketPath, extensionPath, supervisor, entrypoint, requests, checkpoint, statusPath };
-}
+it("#268 AC-7 keeps the live worker and saved goal pause when restart publication fails", async () => {
+	const root = tempDir();
+	const { agentDir, socketPath, extensionPath, supervisor } = goalProcessFixture(root, false, true);
+	const client = new DaemonClient(socketPath);
+	const releasePath = join(root, "release-goal-run");
+	const request = async (command: DaemonCommand) => {
+		const response = await client.request(command);
+		if (!response.success) throw new Error(response.error);
+		return response.data;
+	};
+	let connection: DaemonAgentConnection | undefined;
+	try {
+		await waitForSupervisorReady(supervisor, socketPath);
+		await client.connect();
+		await client.waitForHello();
+		const summary = requireSummary(
+			await request({
+				type: "create",
+				config: {
+					cwd: root,
+					agentDir,
+					sessionDir: join(root, "sessions"),
+					noSkills: true,
+					extensions: [extensionPath],
+					model: "faux/faux",
+				},
+			}),
+		);
+		const { activeSessionId, sessionFile, workerPid } = summary;
+		if (!activeSessionId || !sessionFile || !workerPid) throw new Error("Missing resident worker session");
+		workerPids.add(workerPid);
+		const savedGoal = () =>
+			restoreGoalState(loadEntriesFromFile(sessionFile).filter((entry) => entry.type !== "session"));
+		const editor = await DaemonAgentConnection.attach(client, activeSessionId, { directTransport: false });
+		connection = editor;
+		const control = await goalFormAfter(editor, () => editor.promptFromEditor("/goal goal at restart"));
+		const intake = await goalFormAfter(editor, () =>
+			editor.respondToExtensionUiRequest(control.id, { confirmed: true }),
+		);
+		const confirm = await goalFormAfter(editor, () =>
+			editor.respondToExtensionUiRequest(intake.id, {
+				value: JSON.stringify({ objective: "goal at restart", doneCondition: "result exists", maxTurns: 4 }),
+			}),
+		);
+		await editor.respondToExtensionUiRequest(confirm.id, { confirmed: true });
+		await meshPath(join(root, "goal-run-1"), AbortSignal.timeout(5000));
+		expect(savedGoal()).toMatchObject({ status: "active", turnsUsed: 1 });
 
-describe("goal report restart", () => {
-	it.each(["commit", "cancel"] as const)("AC-7 copies waiting goal reports without a wake on %s", async (ending) => {
-		const root = tempDir();
-		const f = restartReportFixture(root, ending);
-		let client = new DaemonClient(f.socketPath);
-		const request = async (command: DaemonCommand) => {
-			const response = await client.request(command);
-			if (!response.success) throw new Error(response.error);
-			return response.data;
-		};
-		const connect = async () => {
-			await client.connect();
-			await client.waitForHello();
-		};
-		try {
-			await waitForSupervisorReady(f.supervisor, f.socketPath);
-			await connect();
-			const initial = requireSummary(
-				await request({
-					type: "create",
-					config: {
-						cwd: root,
-						agentDir: f.agentDir,
-						sessionDir: join(root, "sessions"),
-						extensions: [f.extensionPath],
-						noSkills: true,
-						model: "faux/faux",
-					},
-				}),
-			);
-			let activeSessionId = initial.activeSessionId ?? initial.id;
-			if (initial.workerPid) workerPids.add(initial.workerPid);
-			await request({ type: "prompt", activeSessionId, message: "seed history" });
-			await request({ type: "wait_for_idle", activeSessionId });
-			writeFileSync(f.requests, "");
-			const manifestPath = getDaemonUpdateRestartManifestPath(f.socketPath, f.agentDir);
-			// A publication failure cancels the worker's already prepared checkpoint.
-			if (ending === "cancel") mkdirSync(manifestPath, { recursive: true });
-			const prepared = await client.request({ type: "prepare_update_restart" });
-			if (ending === "commit" && !prepared.success) throw new Error(prepared.error);
-			if (ending === "cancel")
-				expect(prepared).toMatchObject({ success: false, error: expect.stringMatching(/EISDIR|ENOTEMPTY/) });
-			const captured = JSON.parse(readFileSync(f.checkpoint, "utf8")) as {
-				before: unknown;
-				after: unknown;
-				snapshot: DaemonUpdateRestartManifest["sessions"][number];
-			};
-			expect(captured.before).toEqual({
-				pending: ending === "commit" ? ["pending-id", "reserved-id"] : ["pending-id"],
-				reserved: ["reserved-id"],
-				queue: { ordinary: [], recovered: [] },
-			});
-			expect(captured.after).toEqual(captured.before);
-			const { queue, shouldResume, sessionFile } = captured.snapshot;
-			expect(shouldResume).toBe(false);
-			expect(queue.ordinaryNextTurn).toEqual([]);
-			expect(queue.actions.actions).toEqual([]);
-			expect(queue.nextTurn.map(({ details }) => details)).toEqual([
-				expect.objectContaining({ resultIds: ["reserved-id"] }),
-				expect.objectContaining({ resultIds: ["pending-id"] }),
-			]);
-			const goalState = () =>
-				loadEntriesFromFile(sessionFile)
-					.flatMap((entry) =>
-						entry.type === "custom" && entry.customType === "thread_goal_state"
-							? [(entry.data as { state?: GoalState })?.state]
-							: [],
-					)
-					.filter(Boolean)
-					.at(-1);
-			expect(goalState()).toMatchObject({
-				status: "paused",
-				turnsUsed: 1,
-				lastReason: expect.stringContaining("/goal resume"),
-			});
-			if (ending === "commit") {
-				const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as DaemonUpdateRestartManifest;
-				expect(manifest.sessions).toEqual([captured.snapshot]);
-				await request({ type: "shutdown", force: true });
-				client.close();
-				await waitForExit(f.supervisor);
-				const coordinator = spawn(
-					process.execPath,
-					["--import", resolve(__dirname, "../../../node_modules/tsx/dist/loader.mjs"), f.entrypoint, "recover"],
-					{
-						cwd: root,
-						env: {
-							...process.env,
-							[ENV_AGENT_DIR]: f.agentDir,
-							PI_OFFLINE: "1",
-							TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
-						},
-						stdio: ["ignore", "ignore", "inherit"],
-					},
-				);
-				children.add(coordinator);
-				await waitForExit(coordinator);
-				expect(coordinator.exitCode).toBe(0);
-				expect(JSON.parse(readFileSync(f.statusPath, "utf8"))).toMatchObject({
-					phase: "complete",
-					counts: { restored: 1, resumed: 0 },
-				});
-				expect(existsSync(manifestPath)).toBe(false);
-				client = new DaemonClient(f.socketPath);
-				await connect();
-				const [restored] = requireSessionList(await request({ type: "list" }));
-				if (restored.workerPid) workerPids.add(restored.workerPid);
-				activeSessionId = restored.activeSessionId ?? restored.id;
-			}
-			await request({ type: "wait_for_idle", activeSessionId });
-			expect(readFileSync(f.requests, "utf8")).toBe("");
-			await request({ type: "prompt", activeSessionId, message: "ordinary prompt" });
-			await request({ type: "wait_for_idle", activeSessionId });
-			const providerInput = readFileSync(f.requests, "utf8").trim().split("\n");
-			expect(providerInput).toHaveLength(1);
-			expect(providerInput[0].split("already committed report")).toHaveLength(2);
-			for (const mark of ["waiting worker progress", "[child-exited: no-reply child:report-fixture]"]) {
-				expect(providerInput[0].split(mark)).toHaveLength(ending === "commit" ? 2 : 1);
-			}
-			expect(goalState()).toMatchObject({ status: "paused", turnsUsed: 1 });
-			if (ending === "cancel") {
-				const connection = await DaemonAgentConnection.attach(client, activeSessionId, { directTransport: false });
-				try {
-					const form = await goalFormAfter(connection, () => connection.promptFromEditor("/goal resume"));
-					expect(form).toMatchObject({ method: "confirm", payload: { message: "/goal resume" } });
-					await connection.respondToExtensionUiRequest(form.id, { confirmed: true });
-					await meshPath(join(root, "resumed"), AbortSignal.timeout(5000));
-					await request({ type: "wait_for_idle", activeSessionId });
-					const resumedInputs = readFileSync(f.requests, "utf8").trim().split("\n");
-					expect(resumedInputs).toHaveLength(2);
-					for (const mark of ["waiting worker progress", "[child-exited: no-reply child:report-fixture]"]) {
-						expect(resumedInputs[1].split(mark)).toHaveLength(2);
-					}
-					expect(goalState()).toMatchObject({ turnsUsed: 2, status: "limit_reached" });
-					const resultIds = loadEntriesFromFile(sessionFile).flatMap((entry) =>
-						entry.type === "custom_message" && entry.customType === "rlm_child_terminal_notice"
-							? [(entry.details as { resultIds: string[] }).resultIds]
-							: [],
-					);
-					expect(resultIds).toEqual([["committed-id"], ["reserved-id", "pending-id"]]);
-				} finally {
-					await connection.dispose();
-				}
-			}
-		} finally {
-			client.close();
-		}
-	});
-
-	it("AC-7 keeps the original native worker and both reports after prepare cancellation", async () => {
-		const root = tempDir();
-		const f = restartReportFixture(root, "live");
-		const client = new DaemonClient(f.socketPath);
-		const request = async (command: DaemonCommand) => {
-			const response = await client.request(command);
-			if (!response.success) throw new Error(response.error);
-			return response.data;
-		};
-		try {
-			await waitForSupervisorReady(f.supervisor, f.socketPath);
-			await client.connect();
-			await client.waitForHello();
-			const summary = requireSummary(
-				await request({
-					type: "create",
-					config: {
-						cwd: root,
-						agentDir: f.agentDir,
-						sessionDir: join(root, "sessions"),
-						extensions: [f.extensionPath],
-						noSkills: true,
-						model: "faux/faux",
-					},
-				}),
-			);
-			const activeSessionId = summary.activeSessionId ?? summary.id;
-			if (summary.workerPid) workerPids.add(summary.workerPid);
-			const sessionFile = summary.sessionFile;
-			if (!sessionFile) throw new Error("Missing restart lead session file");
-			const savedGoal = () =>
-				restoreGoalState(loadEntriesFromFile(sessionFile).filter((entry) => entry.type !== "session"));
-			const idle = () => request({ type: "wait_for_idle", activeSessionId });
-			const reports = () => readFileSync(f.requests, "utf8").trim().split("\n");
-			const roster = () => request({ type: "get_rlm_children", activeSessionId });
-			const connection = await DaemonAgentConnection.attach(client, activeSessionId, { directTransport: false });
-			try {
-				const resume = async () => {
-					const form = await goalFormAfter(connection, () => connection.promptFromEditor("/goal resume"));
-					expect(form).toMatchObject({ method: "confirm", payload: { message: "/goal resume" } });
-					await connection.respondToExtensionUiRequest(form.id, { confirmed: true });
-				};
-				await request({ type: "prompt", activeSessionId, message: "seed history" });
-				await idle();
-				await resume();
-				const firstPath = join(root, "first-report");
-				await meshPath(firstPath, AbortSignal.timeout(5000)).catch(async (error) => {
-					throw new Error(
-						`First native report did not arrive: ${JSON.stringify(await roster())} ${readDaemonLogs(f.agentDir)}`,
-						{ cause: error },
-					);
-				});
-				await idle();
-				const first = JSON.parse(readFileSync(firstPath, "utf8"));
-				const children = (
-					(await roster()) as { children: { id: string; activeSessionId: string; status: string }[] }
-				).children;
-				expect(children).toEqual([
-					expect.objectContaining({ status: "running", activeSessionId: first.from.activeSessionId }),
-				]);
-				expect(first.target).toMatchObject({ sessionId: summary.sessionId, activeSessionId });
-				expect(reports()).toHaveLength(2);
-				expect(reports().join("\n")).not.toContain("native report before prepare");
-				expect(savedGoal()).toMatchObject({ status: "active", turnsUsed: 1 });
-				const manifestPath = getDaemonUpdateRestartManifestPath(f.socketPath, f.agentDir);
-				mkdirSync(manifestPath, { recursive: true });
-				expect(await client.request({ type: "prepare_update_restart" })).toMatchObject({
-					success: false,
-					error: expect.stringMatching(/EISDIR|ENOTEMPTY/),
-				});
-				expect(await roster()).toMatchObject({
-					children: [
-						expect.objectContaining({
-							id: children[0].id,
-							activeSessionId: children[0].activeSessionId,
-							status: "running",
-						}),
-					],
-				});
-				expect(savedGoal()).toMatchObject({
-					status: "paused",
-					turnsUsed: 1,
-					lastReason: expect.stringContaining("/goal resume"),
-				});
-				writeFileSync(join(root, "release-report"), "");
-				const secondPath = join(root, "second-report");
-				await meshPath(secondPath, AbortSignal.timeout(5000));
-				const second = JSON.parse(readFileSync(secondPath, "utf8"));
-				expect(second.from).toEqual(first.from);
-				expect(second.target).toEqual(first.target);
-				await idle();
-				expect(reports()).toHaveLength(2);
-				await request({ type: "prompt", activeSessionId, message: "ordinary prompt" });
-				await idle();
-				expect(reports()).toHaveLength(3);
-				const markers = ["native report before prepare", "native report after cancel"];
-				for (const marker of markers) expect(reports()[2]).not.toContain(marker);
-				await resume();
-				await meshPath(join(root, "resumed"), AbortSignal.timeout(5000));
-				await idle();
-				expect(reports()).toHaveLength(4);
-				for (const marker of markers) expect(reports()[3].split(marker)).toHaveLength(2);
-				expect(savedGoal()).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
-			} finally {
-				writeFileSync(join(root, "release-report"), "");
-				await connection.dispose();
-			}
-		} finally {
-			client.close();
-		}
-	});
+		// The manifest write fails after the worker reaches its checkpoint.
+		mkdirSync(getDaemonUpdateRestartManifestPath(socketPath, agentDir), { recursive: true });
+		expect(await client.request({ type: "prepare_update_restart" })).toMatchObject({
+			success: false,
+			error: expect.stringMatching(/EISDIR|ENOTEMPTY/),
+		});
+		expect(requireSessionList(await request({ type: "list" }))).toEqual([
+			expect.objectContaining({ activeSessionId, workerPid }),
+		]);
+		expect(savedGoal()).toMatchObject({
+			status: "paused",
+			turnsUsed: 1,
+			lastReason: expect.stringContaining("/goal resume"),
+		});
+		writeFileSync(releasePath, "");
+		await request({ type: "wait_for_idle", activeSessionId });
+		expect(existsSync(join(root, "goal-run-2"))).toBe(false);
+		await request({ type: "prompt", activeSessionId, message: "ordinary work after failed restart" });
+		await request({ type: "wait_for_idle", activeSessionId });
+		const messages = readFileSync(join(root, "goal-run-2"), "utf8");
+		expect(messages.split("ordinary work after failed restart")).toHaveLength(2);
+		expect(messages).not.toContain("Continue working toward the active thread goal.");
+		expect(savedGoal()).toMatchObject({ status: "paused", turnsUsed: 1 });
+	} finally {
+		writeFileSync(releasePath, "");
+		await connection?.dispose();
+		client.close();
+	}
 });
 
 describe("daemon supervisor resident workers", () => {

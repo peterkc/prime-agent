@@ -632,12 +632,11 @@ To recover:
 
 Prime does not repair, truncate, move or restore ledgers during diagnosis.
 
-A successful send through the broker returns `deliveryStatus: "stored"`, a stream sequence and a Cotal ID.
+A successful send returns `deliveryStatus: "stored"`, a stream sequence and a Cotal ID.
 This means the broker stored the message, not that the target wrote it. A delivery is
 acknowledged only after its own entry is written, or after an explicit cleared/closed drop.
 Crashes and other drops leave it unacknowledged for redelivery. A delivery above the first
 marks its text as possibly repeated. Already-held IDs are not added again.
-A goal worker’s report to its lead in the same daemon is admitted locally and returns `queued`, with no `cotalId` or broker sequence.
 
 The broker can lose recently stored messages on a power loss or OS crash before
 it syncs them to disk.
