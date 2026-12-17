@@ -762,7 +762,7 @@ describe("AgentSession goals", () => {
 		expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 	});
 
-	it.each(["pause", "Esc", "cap", "/compact"] as const)(
+	it.each(["pause", "Esc", "cap", "/compact", "Esc with early resume"] as const)(
 		"v9 D28: %s holds reports without cancelling their worker",
 		async (hold) => {
 			const child = await createHarness({ api: "goal-pause-worker", provider: "goal-pause-worker", rlmDepth: 1 });
@@ -831,10 +831,15 @@ describe("AgentSession goals", () => {
 			};
 			if (hold === "pause") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 			try {
-				await startConfirmedGoal(h, "Finish the suspended fixture", hold === "cap" ? 2 : 3, [
-					fauxAssistantMessage(fauxToolCall("start_held_worker", {}), { stopReason: "toolUse" }),
-					fauxAssistantMessage("The original worker is still running."),
-				]);
+				await startConfirmedGoal(
+					h,
+					"Finish the suspended fixture",
+					hold === "cap" ? 2 : hold === "Esc with early resume" ? 4 : 3,
+					[
+						fauxAssistantMessage(fauxToolCall("start_held_worker", {}), { stopReason: "toolUse" }),
+						fauxAssistantMessage("The original worker is still running."),
+					],
+				);
 				await h.session.waitForSessionInputIdle();
 				const worker = await entered.promise;
 				if (hold === "pause") {
@@ -846,7 +851,7 @@ describe("AgentSession goals", () => {
 					// Ordinary autonomous continuation is not subject to a goal hold.
 					await h.session.prompt("/autonomous off");
 				}
-				if (hold === "Esc") await h.session.abort({ userStop: true });
+				if (hold === "Esc" || hold === "Esc with early resume") await h.session.abort({ userStop: true });
 				if (hold === "/compact") {
 					await h.session.compact();
 					expect(restoreGoalState(h.sessionManager.getBranch()).lastReason).toBe(
@@ -859,6 +864,36 @@ describe("AgentSession goals", () => {
 				});
 				expect(worker.aborted).toBe(false);
 				expect(h.session.getRlmChildRunStatus(childId!)).toBe("running");
+				if (hold === "Esc with early resume") {
+					let resumedInput: string | undefined;
+					let reportInput: string | undefined;
+					h.setResponses([
+						(context) => {
+							resumedInput = JSON.stringify(context.messages);
+							return fauxAssistantMessage("Still waiting for the worker.");
+						},
+						(context) => {
+							reportInput = JSON.stringify(context.messages);
+							return fauxAssistantMessage("Read the worker report.");
+						},
+					]);
+					await control("/goal resume");
+					expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({ status: "active", turnsUsed: 3 });
+					expect(resumedInput).toBeDefined();
+					expect(resumedInput).not.toContain(report);
+					expect(reportInput).toBeUndefined();
+					expect(worker.aborted).toBe(false);
+					expect(h.session.getRlmChildRunStatus(childId!)).toBe("running");
+					release.resolve();
+					await h.session.waitForRlmQuiescence();
+					await h.session.waitForSessionInputIdle();
+					expect(reportInput?.split(report)).toHaveLength(2);
+					expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({
+						status: "limit_reached",
+						turnsUsed: 4,
+					});
+					return;
+				}
 				release.resolve();
 				await h.session.waitForRlmQuiescence();
 				expect(h.faux.state.callCount).toBe(3);

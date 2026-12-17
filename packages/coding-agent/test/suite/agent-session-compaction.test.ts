@@ -1866,6 +1866,57 @@ describe("AgentSession compaction", () => {
 		expect(h.getPendingResponseCount()).toBe(0);
 	});
 
+	it("#268 Y2: typed /compact holds an active goal before its next turn", async () => {
+		const entered = createDeferred();
+		const release = createDeferred();
+		const lead: { current?: AgentSession } = {};
+		const h = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction()],
+			tools: [
+				createFauxIpythonTool(lead),
+				{
+					name: "wait_for_compact",
+					label: "Wait for compact",
+					description: "Wait until the user queues a command.",
+					parameters: Type.Object({}),
+					async execute() {
+						entered.resolve();
+						await release.promise;
+						return { content: [{ type: "text", text: "Tool finished." }], details: {} };
+					},
+				},
+			],
+		});
+		harnesses.push(h);
+		lead.current = h.session;
+		h.setResponses([fauxAssistantMessage("Older reply.")]);
+		await h.session.prompt("Older prompt.");
+		h.setResponses([
+			goalDraftResponse(),
+			fauxAssistantMessage(fauxToolCall("wait_for_compact", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("This goal turn must not run."),
+		]);
+		try {
+			await confirmCompactionGoal(h, "finish the artifact", 4);
+			await entered.promise;
+			await h.session.prompt("/compact");
+		} finally {
+			release.resolve();
+		}
+		await h.session.waitForHeadlessIdle();
+		expect(h.eventsOfType("compaction_end")).toContainEqual(
+			expect.objectContaining({ reason: "manual", aborted: false, result: expect.any(Object) }),
+		);
+		expect(readSavedGoal(h)).toMatchObject({
+			status: "paused",
+			turnsUsed: 1,
+			lastReason: "Paused by /compact. Use /goal resume.",
+		});
+		expect(h.faux.state.callCount).toBe(3);
+	});
+
 	it("#268: requested compaction drops the owned continuation when unrelated follow-up wins", async () => {
 		const sessionRef: { current?: AgentSession } = {};
 		const compacting = createDeferred();

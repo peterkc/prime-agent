@@ -379,7 +379,7 @@ export function debitGoalTurn(goal: GoalState, turnId: string): GoalState {
 	};
 }
 
-const GOAL_UNOWNED_PAUSE_REASON = "No goal-owned work remains. Use /goal resume in the interactive editor.";
+export const GOAL_UNOWNED_PAUSE_REASON = "No goal-owned work remains. Use /goal resume in the interactive editor.";
 
 export function pauseGoal(goal: GoalState, reason: string): GoalState {
 	if (

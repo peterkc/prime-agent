@@ -201,6 +201,7 @@ import {
 	GOAL_INTAKE_REQUIRED_REASON,
 	GOAL_SKILL_NAME,
 	GOAL_STATE_CUSTOM_TYPE,
+	GOAL_UNOWNED_PAUSE_REASON,
 	GOAL_USER_STOP_PAUSE_REASON,
 	type GoalContextDetails,
 	type GoalHostResponse,
@@ -3887,9 +3888,10 @@ export class AgentSession {
 			const input = action.payload;
 			return (
 				input.kind === "session_command" &&
-				input.command.name === "goal" &&
-				/^(pause|clear|stop)$/i.test(input.command.args) &&
-				this._isCurrentGoalEditorStamp(this._goalEditorStamps.get(action), input.text)
+				(input.command.name === "compact" ||
+					(input.command.name === "goal" &&
+						/^(pause|clear|stop)$/i.test(input.command.args) &&
+						this._isCurrentGoalEditorStamp(this._goalEditorStamps.get(action), input.text)))
 			);
 		};
 		return (
@@ -6979,7 +6981,9 @@ export class AgentSession {
 			.activeActions()
 			.some(
 				(action) =>
-					action.payload.kind === "turn" && this._isLaterRlmTaskInput(run, primaryDeliveryRecord(action).message),
+					action.payload.kind === "turn" &&
+					(action.lifecycle.state === "committing" || action.lifecycle.state === "running") &&
+					this._isLaterRlmTaskInput(run, primaryDeliveryRecord(action).message),
 			);
 		return laterTask ? undefined : run;
 	}
@@ -10740,9 +10744,15 @@ export class AgentSession {
 		const pendingContinue = this._postCompactionContinuationScheduled
 			? this._postCompactionContinuationSettlement
 			: undefined;
+		const goalPauseReason = "Paused by /compact. Use /goal resume.";
+		if (
+			options.skipAbort &&
+			(this._goalState.status === "active" || this._goalState.lastReason === GOAL_UNOWNED_PAUSE_REASON)
+		) {
+			this._pauseGoal(goalPauseReason);
+		}
 		this._disconnectFromAgent();
-		if (!options.skipAbort)
-			await this.abort({ userStop: false, goalPauseReason: "Paused by /compact. Use /goal resume." });
+		if (!options.skipAbort) await this.abort({ userStop: false, goalPauseReason });
 		let didCompact = false;
 		const compactionAbort = new AbortController();
 		this._compactionAbortController = compactionAbort;
@@ -15297,10 +15307,17 @@ export class AgentSession {
 						this._emit(event);
 						return;
 					}
+					// A steer merged into the running action does not start a later task.
 					if (
 						event.type === "message_start" &&
 						run.originalTaskMessage &&
-						child._isLaterRlmTaskInput(run, event.message)
+						child._isLaterRlmTaskInput(run, event.message) &&
+						child._actionStore
+							.activeActions()
+							.some(
+								(action) =>
+									action.payload.kind === "turn" && primaryDeliveryRecord(action).message === event.message,
+							)
 					) {
 						run.originalTaskMessage = undefined;
 					}

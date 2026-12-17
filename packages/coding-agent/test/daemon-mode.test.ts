@@ -30,12 +30,14 @@ import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
 	AGENT_MESSAGE_CUSTOM_TYPE,
+	AGENT_MESSAGE_SOURCE,
 	type AgentFamilyCatalogEntry,
 	type AgentSessionMessage,
 	type AgentSessionMessageAgentSummary,
 	type AgentSessionMessageController,
 	type AgentSessionMessageReceipt,
 	createAgentMessageHostHandlers,
+	createAgentSessionMessage,
 } from "../src/core/agent-messages.js";
 import { type AgentObserveController, createAgentObserveHostHandlers } from "../src/core/agent-observe.js";
 import { AgentSession } from "../src/core/agent-session.js";
@@ -6858,6 +6860,9 @@ describe("mesh worker persistence", () => {
 		let parent: ActiveSessionState;
 		let child: AgentSession | undefined;
 		let laterReplyId: string | undefined;
+		let workerStarts = 0;
+		const leadSteer = "lead steer in original task";
+		const siblingFyi = "sibling FYI in original task";
 		const lead = await createHarness({
 			persistSession: true,
 			agentMessageController: daemonMessageController(),
@@ -6925,11 +6930,33 @@ describe("mesh worker persistence", () => {
 						label: "Report",
 						description: "Send native messages to the lead",
 						parameters: Type.Object({
-							task: Type.Union([Type.Literal("original"), Type.Literal("completion"), Type.Literal("later")]),
+							task: Type.Union([
+								Type.Literal("steer"),
+								Type.Literal("original"),
+								Type.Literal("completion"),
+								Type.Literal("later"),
+							]),
 						}),
 						execute: async (_id, params) => {
-							const { task } = params as { task: "original" | "completion" | "later" };
-							if (task === "later") {
+							const { task } = params as { task: "steer" | "original" | "completion" | "later" };
+							if (task === "steer") {
+								// Drive the agent-core merge, not the daemon's separate queued steer action.
+								child!.agent.steer(
+									(["parent", "sibling"] as const).map((relationship) =>
+										createAgentSessionMessage({
+											id: `fixture-${relationship}-steer`,
+											source: AGENT_MESSAGE_SOURCE,
+											message: relationship === "parent" ? leadSteer : siblingFyi,
+											from: {
+												sessionId: relationship === "parent" ? lead.session.sessionId : "fixture-sibling",
+											},
+											fromRelationship: relationship,
+											target: { sessionId: child!.sessionId, activeSessionId: child!.sessionId },
+											deliveryMode: "steer",
+										}),
+									),
+								);
+							} else if (task === "later") {
 								const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
 								try {
 									laterReplyId = (await send("later ordinary reply")).id;
@@ -6957,6 +6984,11 @@ describe("mesh worker persistence", () => {
 				},
 			});
 			const worker = child;
+			worker.registerDisposeCallback(
+				worker.subscribe((event) => {
+					if (event.type === "agent_start") workerStarts++;
+				}),
+			);
 			const wait = worker.waitForRlmQuiescence.bind(worker);
 			vi.spyOn(worker, "waitForRlmQuiescence").mockImplementationOnce(async (signal) => {
 				// Release a real host completion at the boundary after the spawn prompt returns.
@@ -7067,9 +7099,16 @@ describe("mesh worker persistence", () => {
 				observed.push(context.messages.map(getMessageText));
 				return fauxAssistantMessage("settled");
 			};
+			const mergedInputs: { starts: number; messages: string[] }[] = [];
 			await startDaemonFixtureGoal(lead, "lead goal", [
 				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
-				fauxAssistantMessage(fauxToolCall("ipython", { task: "original" }), { stopReason: "toolUse" }),
+				...(!ordinaryCase
+					? [fauxAssistantMessage(fauxToolCall("ipython", { task: "steer" }), { stopReason: "toolUse" })]
+					: []),
+				(context) => {
+					mergedInputs.push({ starts: workerStarts, messages: context.messages.map(getMessageText) });
+					return fauxAssistantMessage(fauxToolCall("ipython", { task: "original" }), { stopReason: "toolUse" });
+				},
 				fauxAssistantMessage("worker waiting for completion"),
 				fauxAssistantMessage(fauxToolCall("ipython", { task: "completion" }), { stopReason: "toolUse" }),
 				fauxAssistantMessage("worker finished"),
@@ -7095,8 +7134,18 @@ describe("mesh worker persistence", () => {
 				expect(observed[0]?.some((text) => text.includes("report from Bash completion"))).toBe(false);
 				return;
 			}
+			expect(mergedInputs).toEqual([
+				{
+					starts: 1,
+					messages: expect.arrayContaining([
+						expect.stringContaining("original worker task"),
+						expect.stringContaining(leadSteer),
+						expect.stringContaining(siblingFyi),
+					]),
+				},
+			]);
 			expect(lead.session.goalState.turnsUsed).toBe(2);
-			expect(lead.faux.state.callCount).toBe(7); // Draft, two lead calls, and four worker calls.
+			expect(lead.faux.state.callCount).toBe(8); // Draft, two lead calls, and five worker calls.
 			expect(observed).toHaveLength(1);
 			const tagged = observed[0]?.find((text) => text.includes("progress from original task"));
 			expect(tagged).toContain("report from original task");
