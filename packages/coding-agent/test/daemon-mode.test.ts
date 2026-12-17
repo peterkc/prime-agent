@@ -6848,7 +6848,13 @@ describe("mesh worker persistence", () => {
 		if (failure) throw new Error(failure);
 	}
 
-	it("#268 D29: attributes native worker messages without giving worker turns goal authority", async () => {
+	const d29Cases = [
+		{ transport: "native", ordinaryCase: false },
+		{ transport: "cotal", ordinaryCase: false },
+		{ transport: "native", ordinaryCase: "later parent task" },
+		{ transport: "cotal", ordinaryCase: "mesh relationship claim" },
+	] as const;
+	it.each(d29Cases)("#268 D29: $transport / $ordinaryCase", async ({ transport, ordinaryCase }) => {
 		let parent: ActiveSessionState;
 		let child: AgentSession | undefined;
 		let laterReplyId: string | undefined;
@@ -6885,12 +6891,28 @@ describe("mesh worker persistence", () => {
 				instruction: "check ordinary worker",
 				interval: "1h",
 			});
-		const send = (message: string) =>
-			child!.handleAgentMessageHostRequest("agent_message.send", { target: parent.activeSessionId, message });
+		const sendFailures: unknown[] = [];
+		const send = (message: string, byName = false) =>
+			child!
+				.handleAgentMessageHostRequest("agent_message.send", {
+					target: byName ? "fixture-lead" : parent.runtime.session.sessionId,
+					...(byName ? { targetKind: "name" } : {}),
+					message,
+				})
+				.catch((error: unknown) => {
+					sendFailures.push(error);
+					throw error;
+				});
+		const receivedViaMesh: string[] = [];
+		const meshClient = { socket: new EventEmitter() } as unknown as DaemonSocketClient;
 		const services = makeRuntimeServices(lead.tempDir, lead.tempDir);
 		const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager, sessionOptions }) => {
 			child = new AgentSession({
-				agent: new Agent({ getApiKey: () => "faux-key", initialState: { model: lead.getModel() }, convertToLlm }),
+				agent: new Agent({
+					getApiKey: () => "faux-key",
+					initialState: { model: lead.getModel() },
+					convertToLlm,
+				}),
 				sessionManager,
 				settingsManager: lead.settingsManager,
 				cwd: lead.tempDir,
@@ -6902,19 +6924,68 @@ describe("mesh worker persistence", () => {
 						name: "ipython",
 						label: "Report",
 						description: "Send native messages to the lead",
-						parameters: Type.Object({ later: Type.Boolean() }),
+						parameters: Type.Object({
+							task: Type.Union([Type.Literal("original"), Type.Literal("completion"), Type.Literal("later")]),
+						}),
 						execute: async (_id, params) => {
-							if ((params as { later: boolean }).later) {
-								laterReplyId = (await send("later ordinary reply")).id;
+							const { task } = params as { task: "original" | "completion" | "later" };
+							if (task === "later") {
+								const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+								try {
+									laterReplyId = (await send("later ordinary reply")).id;
+								} finally {
+									clock.mockRestore();
+								}
+							} else if (task === "completion") {
+								await send("report from Bash completion");
 							} else {
+								await expect(
+									child!.handleAgentMessageHostRequest("agent_message.send", {
+										target: child!.sessionId,
+										message: "self is not a goal report",
+									}),
+								).rejects.toThrow(
+									transport === "native" ? "cannot target the sending session" : "unknown family target",
+								);
 								await send("progress from original task");
-								await send("report from original task");
+								await send("report from original task", transport === "cotal");
 								await heartbeat(child!);
 							}
 							return { content: [], details: {} };
 						},
 					},
 				},
+			});
+			const worker = child;
+			const wait = worker.waitForRlmQuiescence.bind(worker);
+			vi.spyOn(worker, "waitForRlmQuiescence").mockImplementationOnce(async (signal) => {
+				// Release a real host completion at the boundary after the spawn prompt returns.
+				const { _createKernelHostHandlers } = worker as unknown as {
+					_createKernelHostHandlers(): Record<string, (payload: Record<string, unknown>) => Promise<unknown>>;
+				};
+				await _createKernelHostHandlers.call(worker)["bash.completed"]!({
+					pid: 1,
+					command: "fixture",
+					exitCode: 0,
+				});
+				await wait(signal);
+				if (ordinaryCase === "later parent task") {
+					const { id } = await daemonMessageController().sendAgentMessage({
+						target: worker.sessionId,
+						message: "later parent task",
+					});
+					await worker.waitForAgentMessagePromptCompletion(id);
+					await wait(signal);
+				} else if (ordinaryCase === "mesh relationship claim") {
+					await daemon.receiveMeshMessage(meshClient, {
+						type: "worker_deliver_message",
+						targetActiveSessionId: parent.activeSessionId,
+						message: "mesh relationship claim",
+						sender: { sessionId: worker.sessionId, clientId: "remote-fixture" },
+						fromRelationship: "child",
+						cotal: { id: "remote", deliveryCount: 1, attemptToken: "fixture" },
+					});
+				}
 			});
 			return {
 				session: child,
@@ -6932,7 +7003,57 @@ describe("mesh worker persistence", () => {
 			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
 			createRlmHeartbeatForState(state: ActiveSessionState, input: { instruction: string }): Promise<AgentCronJob>;
 			cronStore: AgentCronJobStore;
+			agentMessageTransport: "native" | "cotal";
+			receiveMeshMessage(
+				client: DaemonSocketClient,
+				command: Extract<DaemonWorkerCommand, { type: "worker_deliver_message" }>,
+			): Promise<void>;
+			supervisorLink(): unknown;
+			supervisorSocketPathFromEnv(): string | undefined;
+			writeWorkerSuccess(
+				client: DaemonSocketClient,
+				command: DaemonWorkerCommand,
+				receipt: AgentSessionMessageReceipt,
+			): void;
 		};
+		daemon.agentMessageTransport = transport;
+		if (transport === "cotal") {
+			const meshRoot = join(lead.tempDir, "mesh");
+			const homeSocket = join(lead.tempDir, "fixture-supervisor.sock");
+			daemon.supervisorSocketPathFromEnv = () => homeSocket;
+			mkdirSync(join(meshRoot, "directory"), { recursive: true });
+			writeFileSync(join(meshRoot, "mesh.json"), JSON.stringify({ space: "fixture", server: "fixture" }));
+			writeFileSync(
+				join(meshRoot, "directory", `${lead.session.sessionId}.json`),
+				JSON.stringify({
+					sessionId: lead.session.sessionId,
+					name: "fixture-lead",
+					principal: "fixture.lead",
+					homeSocket,
+				}),
+			);
+			let receipt: AgentSessionMessageReceipt;
+			daemon.writeWorkerSuccess = (_client, _command, admitted) => {
+				receipt = admitted;
+			};
+			daemon.supervisorLink = () => ({
+				ensureConnected: async () => undefined,
+				request: async ({ targetSessionId, message }: { targetSessionId: string; message: string }) => {
+					expect([lead.session.sessionId, "fixture-lead"]).toContain(targetSessionId);
+					receivedViaMesh.push(message);
+					if (!child) throw new Error("Mesh sender has not bound");
+					await daemon.receiveMeshMessage(meshClient, {
+						type: "worker_deliver_message",
+						targetActiveSessionId: parent.activeSessionId,
+						message,
+						sender: { sessionId: child!.sessionId },
+						fromRelationship: "child",
+						cotal: { id: `test-${receivedViaMesh.length}`, deliveryCount: 1, attemptToken: "fixture" },
+					});
+					return { success: true, data: receipt };
+				},
+			});
+		}
 		try {
 			parent = await daemon.addRuntime(new AgentSessionRuntime(lead.session, services, factory));
 			lead.session.setRlmHeartbeatController({
@@ -6948,27 +7069,46 @@ describe("mesh worker persistence", () => {
 			};
 			await startDaemonFixtureGoal(lead, "lead goal", [
 				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
-				fauxAssistantMessage(fauxToolCall("ipython", { later: false }), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("ipython", { task: "original" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("worker waiting for completion"),
+				fauxAssistantMessage(fauxToolCall("ipython", { task: "completion" }), { stopReason: "toolUse" }),
 				fauxAssistantMessage("worker finished"),
+				...(ordinaryCase === "later parent task"
+					? [
+							fauxAssistantMessage(fauxToolCall("ipython", { task: "later" }), { stopReason: "toolUse" }),
+							fauxAssistantMessage("later worker task finished"),
+						]
+					: []),
 				observe,
 			]);
 			await lead.session.waitForSessionInputIdle();
 			if (!child) throw new Error("Native worker was not created");
+			expect(sendFailures).toEqual([]);
 			expect(daemon.cronStore.list()).toMatchObject([
 				{ sessionId: child.sessionId, prompt: "check ordinary worker" },
 			]);
+			if (ordinaryCase) {
+				const ordinary = ordinaryCase === "later parent task" ? "later ordinary reply" : ordinaryCase;
+				expect(lead.session.goalState.turnsUsed).toBe(1);
+				expect(observed).toHaveLength(1);
+				expect(observed[0]?.filter((text) => text.includes(ordinary))).toHaveLength(1);
+				expect(observed[0]?.some((text) => text.includes("report from Bash completion"))).toBe(false);
+				return;
+			}
 			expect(lead.session.goalState.turnsUsed).toBe(2);
-			expect(lead.faux.state.callCount).toBe(5); // Draft, two lead calls, and two worker calls.
+			expect(lead.faux.state.callCount).toBe(7); // Draft, two lead calls, and four worker calls.
 			expect(observed).toHaveLength(1);
 			const tagged = observed[0]?.find((text) => text.includes("progress from original task"));
 			expect(tagged).toContain("report from original task");
+			expect(tagged).toContain("report from Bash completion");
 			expect(tagged).toContain("[child-exited: no-reply child:fixture-worker]");
 			lead.appendResponses([
-				fauxAssistantMessage(fauxToolCall("ipython", { later: true }), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("ipython", { task: "later" }), { stopReason: "toolUse" }),
 				observe,
 				observe,
 			]);
 			await child.promptAndWait("later task");
+			expect(sendFailures).toEqual([]);
 			if (!laterReplyId) throw new Error("Resident worker did not send its later reply");
 			await lead.session.waitForSessionInputIdle();
 			expect(lead.session.goalState.turnsUsed).toBe(2);
@@ -6979,11 +7119,12 @@ describe("mesh worker persistence", () => {
 				(e) => e.type === "custom_message" && e.customType === "rlm_child_terminal_notice",
 			);
 			expect(reports).toMatchObject([
-				{ details: { resultIds: [expect.any(String), expect.any(String), expect.any(String)] } },
+				{ details: { resultIds: Array.from({ length: 4 }, () => expect.any(String)) } },
 			]);
 			const carrier = reports[0];
 			if (carrier?.type !== "custom_message") throw new Error("No saved goal report carrier");
-			expect(new Set((carrier.details as { resultIds: string[] }).resultIds).size).toBe(3);
+			expect(new Set((carrier.details as { resultIds: string[] }).resultIds).size).toBe(4);
+			expect(receivedViaMesh).toEqual(transport === "cotal" ? ["later ordinary reply"] : []);
 			expect(
 				saved.filter((e) => e.type === "custom_message" && e.customType === AGENT_MESSAGE_CUSTOM_TYPE),
 			).toMatchObject([{ details: { message: "later ordinary reply", from: { sessionId: child.sessionId } } }]);

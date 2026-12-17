@@ -1310,10 +1310,12 @@ export class DaemonAgentConnection implements AgentConnection {
 
 	async promptFromEditor(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
 		const text = message.trim();
-		if (parseSessionSlashCommand(text)?.name !== "goal" || isGoalStatusCommand(text)) {
+		const command = parseSessionSlashCommand(text);
+		if (command?.name !== "goal" || isGoalStatusCommand(text)) {
 			return this.prompt(message, options);
 		}
 		if (this.options.supportsExtensionUi === false || !this.client.supportsServerCapability("goal_ui")) {
+			if (/^(?:pause|clear|stop)$/i.test(command.args)) return this.prompt(message, options);
 			throw new Error("This daemon cannot open goal forms. Use an in-process interactive editor.");
 		}
 		await this.requestData<unknown>({ type: "goal_dialog", activeSessionId: this.activeSessionId, text }, undefined, {

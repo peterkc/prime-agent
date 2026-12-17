@@ -56,7 +56,7 @@ import {
 	type Harness,
 	type HarnessOptions,
 } from "./harness.js";
-import { createDeferred, withStreaming } from "./scheduling.js";
+import { createDeferred, type Deferred, withStreaming } from "./scheduling.js";
 
 function goalContextMessages(harness: Harness) {
 	return harness.session.messages.filter(
@@ -714,11 +714,8 @@ describe("AgentSession goals", () => {
 		expect(first.messages.join("\n")).not.toContain(ordinary);
 		expect(interjection.messages.join("\n").split(ordinary)).toHaveLength(2);
 		expect(goalReminderBytes(first.messages)).toEqual([expect.stringContaining(`turns used: 1 / ${cap}`)]);
-		// The report-only instruction at the cap is a suffix, not a transcript message.
-		const prefix = cap === 1 ? first.messages.slice(0, -1) : first.messages;
 		if (cap === 1) expect(first.messages.at(-1)).toContain("final admitted goal turn");
-		expect(interjection.messages.slice(0, prefix.length)).toEqual(prefix);
-		expect(goalReminderBytes(interjection.messages)).toEqual(goalReminderBytes(first.messages));
+		expect(goalReminderBytes(interjection.messages)).toEqual([]);
 		expect(h.session.goalState.status).toBe(cap === 1 ? "limit_reached" : "paused");
 		if (cap > 1) {
 			expect(h.session.goalState.lastReason).toContain("/goal resume");
@@ -727,11 +724,7 @@ describe("AgentSession goals", () => {
 			await h.session.promptFromGoalEditor("/goal resume");
 			await h.session.waitForSessionInputIdle();
 			expect(requests.map(({ turns }) => turns)).toEqual([1, 1, 2]);
-			expect(requests[2].messages.slice(0, interjection.messages.length)).toEqual(interjection.messages);
-			expect(goalReminderBytes(requests[2].messages)).toEqual([
-				...goalReminderBytes(first.messages),
-				expect.stringContaining(`turns used: 2 / ${cap}`),
-			]);
+			expect(goalReminderBytes(requests[2].messages)).toEqual([expect.stringContaining(`turns used: 2 / ${cap}`)]);
 		}
 		expect(
 			h.session.messages.filter((message) => message.role === "user" && getMessageText(message) === ordinary),
@@ -769,7 +762,7 @@ describe("AgentSession goals", () => {
 		expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 	});
 
-	it.each(["pause", "Esc", "cap"] as const)(
+	it.each(["pause", "Esc", "cap", "/compact"] as const)(
 		"v9 D28: %s holds reports without cancelling their worker",
 		async (hold) => {
 			const child = await createHarness({ api: "goal-pause-worker", provider: "goal-pause-worker", rlmDepth: 1 });
@@ -790,6 +783,18 @@ describe("AgentSession goals", () => {
 			const h = await createHarness({
 				persistSession: true,
 				autonomous: hold === "pause" ? { enabled: true, subagentKeepAliveMs: 25, maxContinuations: 1 } : undefined,
+				settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", async ({ preparation }) => ({
+							compaction: {
+								summary: "Worker still running.",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						}));
+					},
+				],
 				subagentRuntimeHost: {
 					async createRlmSubagentRuntime() {
 						return { session: child.session };
@@ -842,6 +847,12 @@ describe("AgentSession goals", () => {
 					await h.session.prompt("/autonomous off");
 				}
 				if (hold === "Esc") await h.session.abort({ userStop: true });
+				if (hold === "/compact") {
+					await h.session.compact();
+					expect(restoreGoalState(h.sessionManager.getBranch()).lastReason).toBe(
+						"Paused by /compact. Use /goal resume.",
+					);
+				}
 				expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({
 					status: hold === "cap" ? "limit_reached" : "paused",
 					turnsUsed: 2,
@@ -1000,13 +1011,15 @@ describe("AgentSession goals", () => {
 		{ cap: 2, boundary: "after commit" },
 		{ cap: 2, boundary: "write failure" },
 		{ cap: 2, boundary: "proven 503" },
+		{ cap: 2, boundary: "proven 502" },
 		{ cap: 2, boundary: "uncertain send" },
 	] as const)("#268 FR-19 inline history commit (cap $cap, boundary $boundary)", async ({ cap, boundary }) => {
 		const child = await createHarness({ api: "u1-child", provider: "u1-child", rlmDepth: 1 });
 		harnesses.push(child);
 		const parent: { current?: AgentSession } = {};
 		let precommitAborted = false;
-		const retry = boundary === "proven 503" || boundary === "uncertain send";
+		const unavailable = boundary === "proven 503" || boundary === "proven 502";
+		const retry = unavailable || boundary === "uncertain send";
 		const terminalText = "Result returned before the root tool loop advances.";
 		child.setResponses([fauxAssistantMessage(terminalText)]);
 		const h = await createHarness({
@@ -1134,7 +1147,10 @@ describe("AgentSession goals", () => {
 							{
 								type: "provider_stream_failure",
 								timestamp: Date.now(),
-								details: { kind: "overloaded", status: 503 },
+								details:
+									boundary === "proven 502"
+										? { kind: "server_error", status: 502 }
+										: { kind: "overloaded", status: 503 },
 							},
 						],
 					};
@@ -1150,7 +1166,7 @@ describe("AgentSession goals", () => {
 		await h.session.waitForRlmQuiescence();
 		expect(h.session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: cap });
 		if (retry) {
-			const attempts = boundary === "proven 503" ? 2 : 1;
+			const attempts = unavailable ? 2 : 1;
 			expect(carrierReceipts).toHaveLength(attempts);
 			expect(carrierReceipts[0]).toMatchObject({
 				id: expect.any(String),
@@ -1228,6 +1244,33 @@ describe("AgentSession goals", () => {
 			boundary === "before commit" || boundary === "write failure" ? 1 : 2,
 		);
 		expect(h.session.messages.filter((message) => getMessageText(message).includes(terminalText))).toHaveLength(1);
+	});
+
+	it("#268 X1: an uncertain provider send holds the goal for an explicit fresh turn", async () => {
+		const h = await createGoalHarness();
+		h.session.settingsManager.setRetryEnabled(true);
+		await startConfirmedGoal(h, "finish the task", 2, [
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "Provider connection lost." }),
+		]);
+		await h.session.waitForSessionInputIdle();
+		const held = restoreGoalState(h.sessionManager.getBranch());
+		expect(held).toMatchObject({
+			status: "paused",
+			turnsUsed: 1,
+			lastReason: expect.stringContaining("/goal resume"),
+		});
+		expect(h.faux.state.callCount).toBe(2);
+		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+		h.setResponses([fauxAssistantMessage("Finish after explicit resume.")]);
+		await h.session.promptFromGoalEditor("/goal resume");
+		await h.session.waitForSessionInputIdle();
+		expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({
+			goalId: held.goalId,
+			contract: held.contract,
+			turnsUsed: 2,
+			status: "limit_reached",
+		});
+		expect(h.faux.state.callCount).toBe(3);
 	});
 
 	it.each(["pause", "cutoff"] as const)(
@@ -1469,6 +1512,222 @@ describe("AgentSession goals", () => {
 		},
 	);
 
+	async function startGoalWithHeldWorkers(extensionFactories?: HarnessOptions["extensionFactories"]) {
+		const reports = ["First worker found a pear.", "Second worker found a fig."];
+		const workers: { child: Harness; started: Deferred; release: Deferred }[] = [];
+		const releaseWorkers = () => {
+			for (const { release } of workers) release.resolve();
+		};
+		for (const [index, report] of reports.entries()) {
+			const provider = `held-worker-${index}`;
+			const child = await createHarness({ api: provider, provider, rlmDepth: 1 });
+			harnesses.push(child);
+			const started = createDeferred();
+			const release = createDeferred();
+			child.setResponses([
+				async () => {
+					started.resolve();
+					await release.promise;
+					return fauxAssistantMessage(report);
+				},
+			]);
+			workers.push({ child, started, release });
+		}
+		const ids: string[] = [];
+		const parent: { current?: AgentSession } = {};
+		let allocation = 0;
+		const h = await createHarness({
+			persistSession: true,
+			extensionFactories,
+			subagentRuntimeHost: {
+				async createRlmSubagentRuntime() {
+					return { session: workers[allocation++]!.child.session };
+				},
+				async deleteRlmSubagentRuntime() {},
+			},
+			tools: [
+				createFauxIpythonTool(parent),
+				{
+					name: "start_workers",
+					label: "Start workers",
+					description: "Obtain two reports",
+					parameters: Type.Object({}),
+					async execute() {
+						for (const report of reports) ids.push((await h.session.runRlmChild(`Find: ${report}`)).rlm_child_id);
+						return { content: [{ type: "text", text: "Workers started." }], details: {} };
+					},
+				},
+			],
+		});
+		harnesses.push(h);
+		try {
+			parent.current = h.session;
+			h.setResponses([fauxAssistantMessage("A common ancestor.")]);
+			await h.session.prompt("Begin the conversation.");
+			const target = h.sessionManager.getLeafId()!;
+			await startConfirmedGoal(h, "collect the two reports", 3, [
+				fauxAssistantMessage(fauxToolCall("start_workers", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("Waiting for the workers."),
+			]);
+			await h.session.waitForSessionInputIdle();
+			expect(ids).toHaveLength(reports.length);
+			await Promise.all(workers.map(({ started }) => started.promise));
+			const finishWorker = async (index: number) => {
+				workers[index].release.resolve();
+				expect((await h.session.collectRlmChildren([ids[index]], 3_000)).results).toMatchObject([
+					{ settled: true },
+				]);
+			};
+			return { h, target, ids, reports, finishWorker, releaseWorkers };
+		} catch (error) {
+			releaseWorkers();
+			throw error;
+		}
+	}
+
+	it.each(["extension cancel", "summary abort", "branch exit"] as const)(
+		"#268 goal retirement: %s preserves reports until the leaf moves",
+		async (outcome) => {
+			const { h, target, reports, finishWorker, releaseWorkers } = await startGoalWithHeldWorkers([
+				(pi) => {
+					pi.on("session_before_tree", () => (outcome === "extension cancel" ? { cancel: true } : undefined));
+				},
+			]);
+			const { session, sessionManager } = h;
+			try {
+				await finishWorker(0);
+				const oldLeaf = sessionManager.getLeafId();
+				const goal = session.goalState;
+				expect(goal).toMatchObject({ status: "active", turnsUsed: 2 });
+				if (outcome === "summary abort") {
+					h.setResponses([
+						() => {
+							session.abortBranchSummary();
+							return fauxAssistantMessage("Discard this summary.");
+						},
+					]);
+				}
+				const result = await session.navigateTree(target, { summarize: outcome === "summary abort" });
+				const evidence = SessionManager.open(session.sessionFile!)
+					.getEntries()
+					.filter(
+						(entry) => entry.type === "custom_message" && entry.customType === "recovered_goal_child_notice",
+					);
+				if (outcome === "branch exit") {
+					expect(result.cancelled).toBe(false);
+					expect(sessionManager.getLeafId()).toBe(target);
+					expect(evidence).toMatchObject([
+						{ parentId: oldLeaf, display: true, content: expect.stringContaining(reports[0]) },
+					]);
+					expect(session.messages.map(getMessageText).join("\n")).not.toContain(reports[0]);
+					return;
+				}
+				expect(result).toEqual(
+					outcome === "summary abort" ? { cancelled: true, aborted: true } : { cancelled: true },
+				);
+				expect.soft(sessionManager.getLeafId()).toBe(oldLeaf);
+				expect.soft(evidence).toEqual([]);
+				expect(session.goalState).toMatchObject({ goalId: goal.goalId, status: "active", turnsUsed: 2 });
+				const inputs: string[] = [];
+				h.setResponses([
+					(context) => {
+						inputs.push(JSON.stringify(context.messages));
+						return fauxAssistantMessage("Both reports received.");
+					},
+				]);
+				await finishWorker(1);
+				await session.waitForRlmQuiescence();
+				expect(inputs).toHaveLength(1);
+				for (const report of reports) expect(inputs[0].split(report)).toHaveLength(2);
+				expect(restoreGoalState(sessionManager.getBranch())).toMatchObject({ goalId: goal.goalId, turnsUsed: 3 });
+			} finally {
+				releaseWorkers();
+				await session.waitForRlmQuiescence();
+			}
+		},
+	);
+
+	it.each(["cleared", "replaced", "held"] as const)(
+		"#268 goal retirement: abort respects %s worker ownership",
+		async (ownership) => {
+			const { h, ids, releaseWorkers } = await startGoalWithHeldWorkers();
+			const { session } = h;
+			try {
+				if (ownership === "replaced") {
+					const previousId = session.goalState.goalId;
+					await startConfirmedGoal(h, "write a new report", 2, [fauxAssistantMessage("Replacement task.")]);
+					await session.waitForSessionInputIdle();
+					expect(session.goalState.goalId).not.toBe(previousId);
+				} else if (ownership === "cleared") {
+					await session.promptFromGoalEditor("/goal clear");
+					await session.waitForSessionInputIdle();
+					expect(session.goalState.status).toBe("idle");
+				}
+				expect(ids.map((id) => session.getRlmChildRunStatus(id))).toEqual(["running", "running"]);
+				await session.abort({ userStop: true });
+				const expected = ownership === "held" ? "running" : "cancelled";
+				expect(ids.map((id) => session.getRlmChildRunStatus(id))).toEqual([expected, expected]);
+			} finally {
+				releaseWorkers();
+				await session.waitForRlmQuiescence();
+			}
+		},
+	);
+
+	it("#268 goal retirement: a failed evidence write still shows both reports and clears the goal", async () => {
+		const { h, reports, finishWorker, releaseWorkers } = await startGoalWithHeldWorkers();
+		const { session, sessionManager } = h;
+		try {
+			await session.promptFromGoalEditor("/goal pause");
+			await session.waitForSessionInputIdle();
+			await finishWorker(0);
+			await finishWorker(1);
+			const warning = vi.spyOn(console, "warn");
+			const append = sessionManager.appendCustomMessageEntryWithRollback.bind(sessionManager);
+			const file = session.sessionFile!;
+			const backup = `${file}.unobstructed`;
+			const failFirstReport = vi
+				.spyOn(sessionManager, "appendCustomMessageEntryWithRollback")
+				.mockImplementation((type, content, display, details) => {
+					if (type !== "recovered_goal_child_notice" || !JSON.stringify(content).includes(reports[0])) {
+						return append(type, content, display, details);
+					}
+					renameSync(file, backup);
+					mkdirSync(file);
+					try {
+						return append(type, content, display, details);
+					} finally {
+						rmdirSync(file);
+						renameSync(backup, file);
+					}
+				});
+			try {
+				await session.promptFromGoalEditor("/goal clear");
+				await session.waitForSessionInputIdle();
+				expect.soft(h.eventsOfType("goal_update").at(-1)?.goal.status).toBe("idle");
+				expect.soft(warning).toHaveBeenCalledWith(expect.stringMatching(/persist.*goal.*EISDIR/i));
+			} finally {
+				failFirstReport.mockRestore();
+				warning.mockRestore();
+			}
+			const evidence = h
+				.eventsOfType("message_end")
+				.filter(({ message }) => message.role === "custom" && message.customType === "recovered_goal_child_notice")
+				.map(({ message }) => getMessageText(message));
+			expect(evidence).toEqual(reports.map((report) => expect.stringContaining(report)));
+			await session.promptFromGoalEditor("/goal clear");
+			await session.waitForSessionInputIdle();
+			const persisted = SessionManager.open(file)
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "recovered_goal_child_notice")
+				.map(getMessageText);
+			expect(persisted).toEqual([expect.stringContaining(reports[1])]);
+		} finally {
+			releaseWorkers();
+			await session.waitForRlmQuiescence();
+		}
+	});
+
 	it("#268 V1/V4: /compact holds a report and /goal stop persists it as evidence only", async () => {
 		const child = await createHarness({ api: "compact-child", provider: "compact-child", rlmDepth: 1 });
 		harnesses.push(child);
@@ -1685,8 +1944,8 @@ describe("AgentSession goals", () => {
 			expect(ownedRequests).toHaveLength(1);
 			const [first] = ownedRequests;
 			expect(goalReminderBytes(first)).toEqual([expect.stringContaining("turns used: 1 / 3")]);
-			expect(seen[0].slice(0, first.length)).toEqual(first);
-			expect(goalReminderBytes(seen[0])).toEqual(goalReminderBytes(first));
+			expect(seen[0][0]).toBe(first[0]);
+			expect(goalReminderBytes(seen[0])).toEqual([]);
 			expect(notices).toMatchObject([{ details: { command, exitCode: 0 } }]);
 			expect(after).toEqual(held);
 			expect(session.goalState.status).toBe("paused");
@@ -2868,7 +3127,7 @@ except RuntimeError as error:
 	});
 
 	it.each(["transcript", "compaction fallback"] as const)(
-		"#268 P2: ordinary input preserves the sent goal prefix without adding a reminder or debit (%s)",
+		"#268 P2: ordinary input hides sent goal reminders and explicit resume projects one current reminder (%s)",
 		async (history) => {
 			const h = await createGoalHarness();
 			const { agent } = h.session;
@@ -2925,15 +3184,10 @@ except RuntimeError as error:
 				expect(first.messages[1]).toBe(goalReminderBytes(first.messages)[0]);
 			}
 			expect(ordinary.goal).toEqual(held);
-			expect(ordinary.messages.slice(0, first.messages.length)).toEqual(first.messages);
-			expect(goalReminderBytes(ordinary.messages)).toEqual(goalReminderBytes(first.messages));
+			expect(goalReminderBytes(ordinary.messages)).toEqual([]);
 			expect(ordinary.messages.join("\n").split(question)).toHaveLength(2);
 			expect(resumed.goal).toMatchObject({ status: "active", turnsUsed: 2, contract: held.contract });
-			expect(resumed.messages.slice(0, ordinary.messages.length)).toEqual(ordinary.messages);
-			expect(goalReminderBytes(resumed.messages)).toEqual([
-				...goalReminderBytes(first.messages),
-				expect.stringContaining("turns used: 2 / 4"),
-			]);
+			expect(goalReminderBytes(resumed.messages)).toEqual([expect.stringContaining("turns used: 2 / 4")]);
 			expect(restoreGoalState(SessionManager.open(file).getBranch()).lastLogicalTurnId).toBe(
 				resumed.goal.lastLogicalTurnId,
 			);
@@ -3122,8 +3376,8 @@ except RuntimeError as error:
 					const [first] = ownedRequests;
 					expect(goalReminderBytes(first)).toEqual([expect.stringContaining("turns used: 1 / 3")]);
 					expect(seen[0].messages.join("\n").split(ordinary)).toHaveLength(2);
-					expect(seen[0].messages.slice(0, first.length)).toEqual(first);
-					expect(goalReminderBytes(seen[0].messages)).toEqual(goalReminderBytes(first));
+					expect(seen[0].messages[0]).toBe(first[0]);
+					expect(goalReminderBytes(seen[0].messages)).toEqual([]);
 					const paused = restoreGoalState(harness.sessionManager.getBranch());
 					expect(paused).toMatchObject({
 						status: "paused",

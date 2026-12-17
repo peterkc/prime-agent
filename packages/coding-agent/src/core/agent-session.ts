@@ -2936,12 +2936,12 @@ export class AgentSession {
 		this._commitGoalPause(next);
 	}
 
-	private _settleUnownedGoal(reason?: string): void {
+	private _settleUnownedGoal(): void {
 		const goal = this._goalWithCurrentWallClock();
 		const next = settleUnownedGoal(goal, this._hasPendingOwnedGoalWork());
 		if (next === goal) return;
 		try {
-			this._commitGoalPause(reason ? { ...next, lastReason: reason } : next);
+			this._commitGoalPause(next);
 		} catch (error) {
 			this._surfaceSessionInputError(error);
 		}
@@ -2973,7 +2973,11 @@ export class AgentSession {
 		}
 		if (next.active) this._ensureGoalRuntimeActive();
 		this._setGoalState(next);
-		if (next.active) this._runOrQueueGoalContext();
+		if (next.active) {
+			this._sentGoalReminders.clear();
+			this._compactionGoalReminder = undefined;
+			this._runOrQueueGoalContext();
+		}
 	}
 
 	private _finishGoalWithError(errorMessage: string): void {
@@ -3004,7 +3008,11 @@ export class AgentSession {
 			if (this._quotaPark !== undefined) {
 				return;
 			}
-			this._finishGoalWithError(message.errorMessage || "Assistant response failed");
+			if (this._isRetryableError(message) && !isLikelyAuthenticationError(message.errorMessage ?? "")) {
+				this._pauseGoal("Provider request failed. Use /goal resume to continue.");
+			} else {
+				this._finishGoalWithError(message.errorMessage || "Assistant response failed");
+			}
 		}
 	}
 
@@ -5318,7 +5326,7 @@ export class AgentSession {
 
 		const lastAssistant = this._findLastAssistantInMessages(event.messages);
 		const concreteAuthFailure = lastAssistant ? this._isConcreteProviderAuthFailure(lastAssistant) : false;
-		if (!lastAssistant || (!this._isRetryableError(lastAssistant) && !concreteAuthFailure)) {
+		if (!lastAssistant || (!this._canReplayProviderError(lastAssistant) && !concreteAuthFailure)) {
 			return;
 		}
 		if (concreteAuthFailure) {
@@ -5562,7 +5570,7 @@ export class AgentSession {
 			const concreteAuthFailure = this._isConcreteProviderAuthFailure(msg);
 			const retryConcreteAuthFailure =
 				concreteAuthFailure && !this._isStructuredPermanentProviderRetryExhausted(msg);
-			if (this._isRetryableError(msg) || retryConcreteAuthFailure) {
+			if (this._canReplayProviderError(msg) || retryConcreteAuthFailure) {
 				if (retryConcreteAuthFailure) {
 					this._captureRetryAuthFailureSource(msg);
 				}
@@ -6957,19 +6965,27 @@ export class AgentSession {
 	/** Called by the native sender controller before routing can wait. */
 	captureRlmGoalReporter(childId: string | undefined): RlmChildRun | undefined {
 		const run = this._rlmSpawnRun;
-		if (!run?.goalOwner || run.id !== childId || run.childSessionId !== this.sessionId || run.status !== "running") {
+		if (
+			!run?.goalOwner ||
+			!run.originalTaskMessage ||
+			run.id !== childId ||
+			run.childSessionId !== this.sessionId ||
+			run.status !== "running"
+		) {
 			return undefined;
 		}
-		// Use the host-created message object, not caller-supplied spawn details.
-		const taskActive = this._actionStore
+		// A later input may already own dispatch before its message event is published.
+		const laterTask = this._actionStore
 			.activeActions()
 			.some(
 				(action) =>
-					action.payload.kind === "turn" &&
-					action.lifecycle.state === "running" &&
-					primaryDeliveryRecord(action).message === run.originalTaskMessage,
+					action.payload.kind === "turn" && this._isLaterRlmTaskInput(run, primaryDeliveryRecord(action).message),
 			);
-		return taskActive ? run : undefined;
+		return laterTask ? undefined : run;
+	}
+
+	private _isLaterRlmTaskInput(run: RlmChildRun, message: AgentMessage): boolean {
+		return message !== run.originalTaskMessage && (message.role === "user" || isAgentSessionMessage(message));
 	}
 
 	async acceptAgentMessagePrompt(text: string, options?: PromptOptions, reporter?: RlmChildRun): Promise<void> {
@@ -7123,12 +7139,16 @@ export class AgentSession {
 	private _showRetiredGoalResults(results: PendingGoalResult[]): void {
 		for (const { message } of results) {
 			const evidence = { ...message, customType: RECOVERED_GOAL_CHILD_NOTICE, display: true };
-			this.sessionManager.appendCustomMessageEntryWithRollback(
-				evidence.customType,
-				evidence.content,
-				evidence.display,
-				evidence.details,
-			);
+			try {
+				this.sessionManager.appendCustomMessageEntryWithRollback(
+					evidence.customType,
+					evidence.content,
+					evidence.display,
+					evidence.details,
+				);
+			} catch (error) {
+				console.warn(`Warning: Could not persist retired goal report: ${this._asError(error).message}`);
+			}
 			this.agent.state.messages.push(evidence);
 			this._emit({ type: "message_start", message: evidence });
 			this._emit({ type: "message_end", message: evidence });
@@ -10091,14 +10111,18 @@ export class AgentSession {
 		this._refineAbortController?.abort();
 		this.agent.abort();
 		this._goalContinuationAwaitsMesh = false;
-		if (pauseOnStop) {
+		if (pauseOnStop || (options.goalPauseReason && this._goalState.status === "active")) {
 			try {
-				this._pauseGoal(GOAL_USER_STOP_PAUSE_REASON);
+				this._pauseGoal(options.goalPauseReason ?? GOAL_USER_STOP_PAUSE_REASON);
 			} catch (error) {
-				console.warn(`Warning: Could not persist user stop goal pause: ${this._asError(error).message}`);
+				if (pauseOnStop) {
+					console.warn(`Warning: Could not persist user stop goal pause: ${this._asError(error).message}`);
+				} else {
+					this._surfaceSessionInputError(error);
+				}
 			}
 		} else {
-			this._settleUnownedGoal(options.goalPauseReason);
+			this._settleUnownedGoal();
 		}
 		if (userStop && !this._pendingStopNote) {
 			this._pendingStopNote = this.agent
@@ -11048,9 +11072,6 @@ export class AgentSession {
 	}
 
 	private async _invalidatePendingAutoRefineForBranchChange(): Promise<void> {
-		this._retireGoalResults();
-		this._goalBranchVersion++;
-		this._goalRunOwner = undefined;
 		this._autoRefineReviewAbort?.abort();
 		this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 		this._assistantTurnsSinceAutoRefine = 0;
@@ -13674,7 +13695,9 @@ export class AgentSession {
 
 	private _cancelActiveRlmChildRuns(reason: string, keepGoalWorkers = false): void {
 		for (const run of this._activeRlmChildRuns.values()) {
-			if (!keepGoalWorkers || !run.goalOwner) this._cancelRlmChildRun(run, reason);
+			if (!keepGoalWorkers || !run.goalOwner || !this._isLiveResultBinding(run.goalOwner)) {
+				this._cancelRlmChildRun(run, reason);
+			}
 		}
 	}
 
@@ -15274,6 +15297,13 @@ export class AgentSession {
 						this._emit(event);
 						return;
 					}
+					if (
+						event.type === "message_start" &&
+						run.originalTaskMessage &&
+						child._isLaterRlmTaskInput(run, event.message)
+					) {
+						run.originalTaskMessage = undefined;
+					}
 					if (event.type === "agent_start") {
 						run.activity = { kind: "waiting" };
 						touchRlmChildActivity(run);
@@ -15390,10 +15420,10 @@ export class AgentSession {
 						source: "extension",
 						customMessage: spawnMessage,
 					});
+					await child.waitForRlmQuiescence();
 				} finally {
 					run.originalTaskMessage = undefined;
 				}
-				await child.waitForRlmQuiescence();
 				throwIfCancelled();
 				if (run.error) throw new Error(run.error);
 				run.status = "done";
@@ -15642,18 +15672,21 @@ export class AgentSession {
 		if (this._isStructuredPermanentProviderRetryExhausted(message)) {
 			return false;
 		}
-		if (this._runningGoal) {
-			// A missing or ambiguous provider disposition cannot authorize replay of owned work.
-			const kind = this._getProviderStreamFailureKind(message);
-			const status = providerStreamFailureStatus(message);
-			return (
-				(kind === "rate_limit" && status === 429) ||
-				(kind === "overloaded" && (status === 503 || status === 529)) ||
-				(kind === "auth" && status === 401)
-			);
-		}
-
 		return true;
+	}
+
+	private _canReplayProviderError(message: AssistantMessage): boolean {
+		if (!this._isRetryableError(message)) return false;
+		if (!this._runningGoal) return true;
+		// A provider rejection before any response can retry the saved turn. A
+		// dropped or partially received response instead needs explicit resume.
+		const status = providerStreamFailureStatus(message);
+		return (
+			status !== undefined &&
+			status >= 400 &&
+			status < 600 &&
+			message.content.every((block) => block.type === "text" && block.text.length === 0)
+		);
 	}
 
 	private _isFauxProviderQueueExhausted(message: AssistantMessage): boolean {
@@ -17174,6 +17207,16 @@ export class AgentSession {
 								.join("");
 			} else {
 				newLeafId = targetId;
+			}
+
+			if (this._branchSummaryAbortController.signal.aborted) {
+				return { cancelled: true, aborted: true };
+			}
+			if (summaryText || newLeafId !== this.sessionManager.getLeafId()) {
+				// Persist the evidence on the branch being left, after all cancellation points.
+				this._goalBranchVersion++;
+				this._goalRunOwner = undefined;
+				this._retireGoalResults();
 			}
 
 			let summaryEntry: BranchSummaryEntry | undefined;

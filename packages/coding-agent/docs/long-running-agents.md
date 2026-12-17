@@ -194,9 +194,9 @@ Enter the objective, done condition, and turn cap. Review the proposed checks, e
 /goal clear
 ```
 
-Esc, `/goal pause`, and update-restart preparation pause goal turns. Workers already started by the goal can finish while it is paused. Their reports wait for the next counted goal turn; `/goal clear` or `/goal stop` keeps waiting reports visible without sending them to the model. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session.
+Esc, `/goal pause`, `/compact`, and update-restart preparation pause goal turns. Workers already started by the goal can finish while it is paused. Their reports wait for the next counted goal turn; `/goal clear` or `/goal stop` keeps waiting reports visible without sending them to the model. A confirmed goal also pauses when no goal-owned work remains, for example after unrelated input or reopening the session.
 
-At the turn cap, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same goal but does not restart it. Only `/goal resume` in the interactive editor restarts a held goal with budget available. Cancelling a restart does not resume the goal. After a committed restart, captured reports return as ordinary input while the goal stays paused.
+At the turn cap, the last turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns to the same goal but does not restart it. Only `/goal resume` in the interactive editor restarts a held goal with budget available. Cancelling a restart does not resume the goal. Pause active goals before downgrading. After a committed restart, captured reports return as ordinary input while the goal stays paused.
 
 The TUI tray, ACP status, and daemon CLI show the goal state and turn counts. This release does not verify or mark a goal complete. The agent may inspect the goal with `await goal.get()`.
 

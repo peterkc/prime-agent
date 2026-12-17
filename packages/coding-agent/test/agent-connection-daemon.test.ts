@@ -945,10 +945,16 @@ describe("DaemonAgentConnection", () => {
 				"Use an in-process interactive editor.",
 			);
 			await connection.promptFromEditor("/goal status");
+			await connection.promptFromEditor("/goal pause");
+			await connection.promptFromEditor("/goal clear");
+			await connection.promptFromEditor("/goal stop");
 			await connection.promptFromEditor("ordinary editor input");
 			await connection.promptFromEditor("/goal notes\nTreat the rest as ordinary input.");
 			expect(direct.requests.filter(({ type }) => type === "prompt")).toMatchObject([
 				{ message: "/goal status" },
+				{ message: "/goal pause" },
+				{ message: "/goal clear" },
+				{ message: "/goal stop" },
 				{ message: "ordinary editor input" },
 				{ message: "/goal notes\nTreat the rest as ordinary input." },
 			]);

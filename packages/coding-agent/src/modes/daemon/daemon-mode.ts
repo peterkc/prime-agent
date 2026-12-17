@@ -168,6 +168,8 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
+import { resolveDirectoryAddress } from "./cotal/address.js";
+import { loadMeshConfiguration } from "./cotal/enrollment.js";
 import { scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
@@ -6857,6 +6859,7 @@ export class AgentDaemon {
 				options.targetKind,
 				options.receiverRole,
 				scheduling,
+				options.reporter,
 			);
 		}
 		if (options.targetKind === "name")
@@ -6910,6 +6913,22 @@ export class AgentDaemon {
 		if (options.origin === "agent" && options.fromState) {
 			this.assertAgentFamilyReachable(options.fromState, targetState);
 		}
+		return this.deliverLocalAgentSessionMessage(targetState, message, scheduling, options);
+	}
+
+	private async deliverLocalAgentSessionMessage(
+		targetState: ActiveSessionState,
+		message: string,
+		scheduling: AgentMessageSchedulingOptions,
+		options: {
+			fromState?: ActiveSessionState;
+			reporter?: ReturnType<AgentSession["captureRlmGoalReporter"]>;
+			sender?: AgentSessionMessageSender;
+			clientId?: string;
+			senderKey?: string;
+			origin: "agent" | "cli";
+		},
+	): Promise<AgentSessionMessageReceipt> {
 		const senderKey =
 			options.senderKey ?? options.fromState?.activeSessionId ?? `client:${options.clientId ?? "unknown"}`;
 		const rateLimitKey = `${senderKey}->${targetState.activeSessionId}`;
@@ -6952,12 +6971,14 @@ export class AgentDaemon {
 		fromState: ActiveSessionState,
 		selector: string,
 		message: string,
-		targetKind?: "name",
-		receiverRole?: AgentFamilyRelationship,
-		scheduling: AgentMessageSchedulingOptions = {},
+		targetKind: "name" | undefined,
+		receiverRole: AgentFamilyRelationship | undefined,
+		scheduling: AgentMessageSchedulingOptions,
+		reporter: ReturnType<AgentSession["captureRlmGoalReporter"]>,
 	): Promise<AgentSessionMessageReceipt> {
 		if (!fromState.runtime.session.sessionFile) throw new Error("Message was not stored: sender has no session file");
 		let targetSessionId = selector;
+		let targetActiveSessionId: string | undefined;
 		if (targetKind !== "name") {
 			const family = await this.createAgentFamily(fromState);
 			const matches = family.filter(
@@ -6975,6 +6996,43 @@ export class AgentDaemon {
 			const target = matches[0]!.entry;
 			if (!target.sessionPath) throw new Error(`Message was not stored: target ${target.id} has no session file`);
 			targetSessionId = target.id;
+			targetActiveSessionId = target.activeSessionId;
+		}
+		// Mesh handoff lacks the sender's active endpoint and waits for per-message
+		// persistence. Goal reports instead use the local lead's bundled result carrier.
+		const owner = reporter?.ownerActiveSessionId ? this.sessions.get(reporter.ownerActiveSessionId) : undefined;
+		if (
+			reporter &&
+			owner &&
+			owner !== fromState &&
+			reporter.childSessionId === fromState.runtime.session.sessionId &&
+			owner.runtime.session.sessionId === reporter.ownerSessionId &&
+			(!targetActiveSessionId || targetActiveSessionId === owner.activeSessionId) &&
+			!this.bindingSessions.has(owner.activeSessionId) &&
+			!this.closingSessions.has(owner.activeSessionId)
+		) {
+			let resolved = targetSessionId;
+			if (targetKind === "name") {
+				const meshRoot = join(fromState.runtime.services.agentDir, "mesh");
+				try {
+					const { space } = loadMeshConfiguration(meshRoot);
+					const address = await resolveDirectoryAddress(meshRoot, space, selector, () => {});
+					resolved =
+						address.ok && address.entry.homeSocket === this.supervisorSocketPathFromEnv()
+							? address.entry.sessionId
+							: "";
+				} catch {
+					// Leave lookup failures to the supervisor's normal mesh error path.
+					resolved = "";
+				}
+			}
+			if (resolved === reporter.ownerSessionId) {
+				return this.deliverLocalAgentSessionMessage(owner, message, scheduling, {
+					fromState,
+					reporter,
+					origin: "agent",
+				});
+			}
 		}
 		const link = this.supervisorLink();
 		if (!link) throw new Error("Message was not stored: supervisor link is unavailable");

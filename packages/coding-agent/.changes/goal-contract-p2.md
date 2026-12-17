@@ -1,7 +1,11 @@
-- Added interactive confirmation and a saved turn cap for `/goal`. Only goal-owned turns count. The last allowed turn reports progress without running tools.
-- Existing unfinished goals need confirmation before resuming after upgrade. Use `/goal extend <turns>` to add turns at the cap, then `/goal resume` to restart. An exhausted token budget still stops work.
-- Paused goal turns without cancelling their workers. Waiting reports return on the next counted turn after `/goal resume`. The TUI tray, ACP status, and daemon CLI show goal state and counts.
-- Agent calls no longer start or mark goals complete. This release does not verify goal completion.
-- A lead’s goal turn cannot create an RLM heartbeat. Worker and user heartbeats are unchanged. Pause active goals before downgrading.
-- `--goal <objective>` no longer starts work. It shows a notice to use `/goal` in an interactive editor.
-- Paused goals at restart preparation, even if the restart is cancelled. A completed restart restores captured waiting reports as ordinary input. Ordinary restart and background Bash behavior are unchanged.
+- Added interactive goal confirmation and a saved turn cap that counts only goal turns.
+- Changed the final allowed turn to report progress without running tools.
+- Changed unfinished goals from older versions to require confirmation before resuming.
+- Added `/goal extend <turns>` to add turns at the cap without resuming work.
+- Changed pause, Esc, `/compact`, and restart preparation to hold new goal turns without cancelling admitted workers.
+- Added explicit `/goal resume` to restart a held goal and deliver its waiting reports on the next counted turn.
+- Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
+- Removed agent authority to start goals or mark them complete.
+- Removed heartbeat creation from lead goal turns without changing worker or user heartbeats.
+- Changed `--goal <objective>` to show an interactive setup hint instead of starting work.
+- Added restart recovery of captured waiting reports as ordinary input while the goal stays paused.

@@ -645,9 +645,7 @@ export function projectGoalContext(
 		if (message.role !== "custom" || message.customType !== GOAL_CONTEXT_CUSTOM_TYPE) continue;
 		const details = message.details as GoalContextDetails | undefined;
 		const id =
-			details?.goalId === goal.goalId && details?.revision === goal.contract?.revision
-				? details?.reminderId
-				: undefined;
+			owned && details?.goalId === owner.id && details.revision === owner.revision ? details.reminderId : undefined;
 		let replacement = id ? sent.get(id) : undefined;
 		if (!replacement) {
 			const images = Array.isArray(message.content)
@@ -671,12 +669,13 @@ export function projectGoalContext(
 		projected[index] = replacement;
 	}
 	const needsReminder = !!owned && newest === -1;
-	const reminder =
-		summary !== -1
+	const reminder = owned
+		? summary !== -1
 			? compactionReminder(needsReminder)
 			: needsReminder
 				? createGoalContextMessage(goal, "continuation")
-				: undefined;
+				: undefined
+		: undefined;
 	if (reminder) {
 		projected ??= messages.slice();
 		projected.splice(summary === -1 ? messages.length : summary + 1, 0, reminder);
