@@ -106,8 +106,12 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Convert to LLM format and serialize
-			const llmMessages = convertToLlm(messages);
+			// Filter thinking without changing the original messages
+			const llmMessages = convertToLlm(messages).map((message) =>
+				message.role === "assistant"
+					? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+					: message,
+			);
 			const conversationText = serializeConversation(llmMessages);
 			const currentSessionFile = ctx.sessionManager.getSessionFile();
 

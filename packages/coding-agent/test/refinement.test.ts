@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type * as PiAi from "@earendil-works/pi-ai";
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
+import { fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	appendGlobalRefinement,
@@ -38,6 +39,7 @@ import {
 	type RefinementProposal,
 	type RefinementResult,
 	refineHarness,
+	reviewAutoRefine,
 	saveHarnessState,
 	scoreHarnessEntryForQuery,
 } from "../src/core/refinement/index.js";
@@ -584,6 +586,70 @@ describe("harness refinement", () => {
 			]),
 		).toEqual([result]);
 	});
+
+	it.each(["refinement planner", "auto-refine reviewer"] as const)(
+		"sends visible conversation to the %s even when the provider refuses thinking (#241)",
+		async (caller) => {
+			const thinking = fauxThinking("Synthetic reasoning marker");
+			const call = fauxToolCall("echo", { value: "ping" });
+			const messages: AgentMessage[] = [
+				{ role: "user", content: "Check this", timestamp: 0 },
+				{ ...assistantText("Before tool"), content: [thinking, fauxText("Before tool"), call] },
+				{
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [fauxText("pong")],
+					isError: false,
+					timestamp: 1,
+				},
+				assistantText("After tool"),
+			];
+			const isReview = caller === "auto-refine reviewer";
+			const review = { shouldRefine: true, rationale: "Test review" };
+			const plan = proposal("Test plan", []);
+			let prompt = "";
+			completeSimpleMock.mockImplementation(async (_model: Model<string>, context: Context) => {
+				const message = context.messages[0];
+				if (
+					message?.role !== "user" ||
+					typeof message.content === "string" ||
+					message.content[0]?.type !== "text"
+				) {
+					throw new Error("Expected a refinement prompt");
+				}
+				prompt = message.content[0].text;
+				return prompt.includes(thinking.thinking)
+					? {
+							...assistantText(""),
+							stopReason: "error",
+							errorMessage: "Synthetic refusal of thinking text",
+							diagnostics: [
+								{ type: "provider_stream_failure", timestamp: Date.now(), details: { kind: "refusal" } },
+							],
+						}
+					: assistantText(JSON.stringify(isReview ? review : plan));
+			});
+
+			const state = loadHarnessState(makeTempDir());
+			const model = createRefineModel(false);
+			if (isReview) {
+				const result = await reviewAutoRefine(messages, state, [], model, "test-key", {
+					reason: "turn_interval",
+					turnsSinceLastReview: 1,
+				});
+				expect(result).toMatchObject(review);
+			} else {
+				const result = await planRefinement(messages, state, [], model, "test-key");
+				expect(result.proposal).toEqual(plan);
+			}
+			expect(prompt).toContain(
+				"<conversation>\n[User]: Check this\n\n[Assistant]: Before tool\n\n" +
+					'[Assistant tool calls]: #1 echo(value="ping")\n\n[Tool result (echo) #1]: pong\n\n' +
+					"[Assistant]: After tool\n</conversation>",
+			);
+		},
+	);
 
 	it("requests a JSON refinement within the model's own output budget and applies it", async () => {
 		const state = loadHarnessState(makeTempDir());

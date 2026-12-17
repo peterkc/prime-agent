@@ -3,7 +3,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 export interface FileOperations {
 	read: Set<string>;
 	written: Set<string>;
@@ -263,6 +263,18 @@ export function serializeConversation(messages: Message[]): string {
 
 	return parts.join("\n\n");
 }
+
+export function omitAssistantThinking(message: AssistantMessage): AssistantMessage {
+	return { ...message, content: message.content.filter((block) => block.type !== "thinking") };
+}
+
+// Omit thinking from summary and refinement inputs without changing the session messages.
+export function serializeConversationWithoutThinking(messages: Message[]): string {
+	return serializeConversation(
+		messages.map((message) => (message.role === "assistant" ? omitAssistantThinking(message) : message)),
+	);
+}
+
 export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI coding assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;

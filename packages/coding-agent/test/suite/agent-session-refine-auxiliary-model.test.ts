@@ -1,5 +1,7 @@
 import type * as PiAi from "@earendil-works/pi-ai";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { completeSimpleMock } = vi.hoisted(() => ({
@@ -14,6 +16,7 @@ vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
 	};
 });
 
+import { SessionManager } from "../../src/core/session-manager.js";
 import { createHarness, type Harness } from "./harness.js";
 
 function assistantText(text: string): AssistantMessage {
@@ -66,6 +69,63 @@ describe("AgentSession refinement auxiliary model", () => {
 		harnesses.push(harness);
 		return harness;
 	}
+
+	it("omits thinking from the refine event but keeps it on disk and in the next model turn (#241)", async () => {
+		const thinking = fauxThinking("Synthetic reasoning marker");
+		const conversationTexts: string[] = [];
+		const harness = await createHarness({
+			persistSession: true,
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_refine", (event) => {
+						conversationTexts.push(event.preparation.conversationText);
+					});
+				},
+			],
+			tools: [
+				{
+					name: "echo",
+					label: "Echo",
+					description: "Return a tool result",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [fauxText("pong")], details: {} }),
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([thinking, fauxText("Before tool"), fauxToolCall("echo", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("After tool"),
+		]);
+		await harness.session.prompt("Check this");
+		await harness.session.refine({ instructions: "record a note" });
+
+		expect(conversationTexts).toEqual([
+			expect.stringContaining(
+				"[User]: Check this\n\n[Assistant]: Before tool\n\n[Assistant tool calls]: #1 echo()\n\n" +
+					"[Tool result (echo) #1]: pong\n\n[Assistant]: After tool",
+			),
+		]);
+		expect(conversationTexts[0]).not.toContain(thinking.thinking);
+
+		const sessionFile = harness.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session");
+		const assistantWithThinking = expect.objectContaining({
+			role: "assistant",
+			content: expect.arrayContaining([thinking]),
+		});
+		expect(SessionManager.open(sessionFile).buildSessionContext().messages).toContainEqual(assistantWithThinking);
+
+		let nextRequest: Message[] = [];
+		harness.setResponses([
+			(context) => {
+				nextRequest = context.messages;
+				return fauxAssistantMessage("Next reply");
+			},
+		]);
+		await harness.session.prompt("Continue");
+		expect(nextRequest).toContainEqual(assistantWithThinking);
+	});
 
 	it("routes refinement planning to the configured auxiliary model", async () => {
 		const harness = await createRefineHarness({ auxiliaryModel: "faux/aux-model" });

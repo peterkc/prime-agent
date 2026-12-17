@@ -24,8 +24,9 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	omitAssistantThinking,
 	SUMMARIZATION_SYSTEM_PROMPT,
-	serializeConversation,
+	serializeConversationWithoutThinking,
 } from "./utils.js";
 export interface BranchSummaryResult {
 	summary?: string;
@@ -49,7 +50,7 @@ export interface BranchPreparation {
 	messages: AgentMessage[];
 	/** File operations extracted from tool calls */
 	fileOps: FileOperations;
-	/** Total estimated tokens in messages */
+	/** Total estimated tokens in messages, excluding assistant thinking blocks */
 	totalTokens: number;
 }
 
@@ -153,6 +154,9 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
  *
  * Walks entries from NEWEST to OLDEST, adding messages until we hit the token budget.
  * This ensures we keep the most recent context when the branch is too long.
+ * Token counts leave out assistant thinking blocks, because branch summary
+ * requests omit them. Filter thinking before serializing these messages to
+ * stay within the budget.
  *
  * Also collects file operations from:
  * - Tool calls in assistant messages
@@ -188,7 +192,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 		if (!message) continue;
 		extractFileOpsFromMessage(message, fileOps);
 
-		const tokens = estimateTokens(message);
+		const tokens = estimateTokens(message.role === "assistant" ? omitAssistantThinking(message) : message);
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
@@ -298,12 +302,11 @@ export async function generateBranchSummary(
 
 	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget);
 
-	// Nothing model-visible remains after filtering.
-	if (messages.length === 0) {
+	// Serialize before the LLM call so it summarizes rather than continues this branch.
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages));
+	if (!conversationText.trim()) {
 		return { summary: "No content to summarize" };
 	}
-	// Serialize before the LLM call so it summarizes rather than continues this branch.
-	const conversationText = serializeConversation(convertToLlm(messages));
 	const promptText = buildBranchSummaryPrompt(conversationText, customInstructions, replaceInstructions);
 
 	const summarizationMessages = [
@@ -379,19 +382,14 @@ export function estimateBranchSummaryRequestTokens(
 	// Mirrors generateBranchSummary: the same budget decides which entries fit.
 	const tokenBudget = branchSummaryTokenBudget(contextWindow, reserveTokens);
 	const { messages } = prepareBranchEntries(entries, tokenBudget);
-	if (messages.length === 0) {
-		// No wire request is issued for this shape, but a resolved model whose
-		// window is at or below the reserve would slice with a non-positive
-		// budget, which prepareBranchEntries treats as unlimited and would send
-		// the whole branch over-limit. Require a window that keeps that budget
-		// positive; larger windows slice their own budget and stay bounded.
+	const conversationText = serializeConversationWithoutThinking(convertToLlm(messages));
+	if (!conversationText.trim()) {
+		// No wire request is issued. Keep the budget positive so a model at the
+		// reserve cannot undo the slice: prepareBranchEntries treats a
+		// non-positive budget as unlimited.
 		return reserveTokens + 1;
 	}
-	const promptText = buildBranchSummaryPrompt(
-		serializeConversation(convertToLlm(messages)),
-		customInstructions,
-		replaceInstructions,
-	);
+	const promptText = buildBranchSummaryPrompt(conversationText, customInstructions, replaceInstructions);
 	const promptTokens = Math.ceil(promptText.length / 4);
 	// The completion budget and the input slice reserve are separate draws on the
 	// same window, so the larger of the two decides whether the model fits.
