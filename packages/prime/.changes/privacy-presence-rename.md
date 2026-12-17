@@ -1,0 +1,1 @@
+- Changed the privacy documentation to describe the Cotal presence update sent when a daemon session is renamed or wakes with a different name.
