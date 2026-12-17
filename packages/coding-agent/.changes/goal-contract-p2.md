@@ -2,7 +2,7 @@
 - Changed the final allowed turn to report progress without running tools.
 - Changed unfinished goals from older versions to require confirmation before resuming.
 - Added `/goal extend <turns>` to add turns at the cap without resuming work.
-- Added `/goal pause` and `/goal resume`. Esc, manual `/compact`, and restart preparation also pause the goal. While paused, incoming work follows the usual rules and does not spend goal turns.
+- Added `/goal pause` and `/goal resume`. Esc, manual `/compact`, restart preparation, and `/tree` navigation to another branch also pause the goal. While paused, incoming work follows the usual rules and does not spend goal turns.
 - Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
 - Removed agent authority to start goals or mark them complete.
 - Changed `--goal <objective>` to show an interactive setup hint instead of starting work.

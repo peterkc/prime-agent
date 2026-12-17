@@ -982,6 +982,14 @@ function sessionActionPriorityFor(
 	return message === undefined || message.role === "user" ? "user" : "background";
 }
 
+function isGoalContextMessage(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE;
+}
+
+function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
+	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
+}
+
 function primaryDeliveryRecord(action: QueuedSessionAction): DeliveryRecord {
 	if (action.payload.kind !== "turn") throw new Error(`Session action ${action.id} is not a turn`);
 	const record = action.payload.records.find((candidate) => candidate.role === "primary");
@@ -2645,6 +2653,7 @@ export class AgentSession {
 					}
 				}
 			}
+			// A summary of the same goal preserves its timeline and active state.
 			if (!hasSummary || !sameRevision) {
 				next = pauseGoal(next, "Changed branches. Use /goal resume to continue.");
 			}
@@ -2710,12 +2719,7 @@ export class AgentSession {
 	}
 
 	private _goalBlocksTools(): boolean {
-		const turn = this._goalTurn;
-		return (
-			!!turn &&
-			(goalBlocksTools(this._goalState, turn, this._goalBranchVersion) ||
-				(this._goalState.status === "error" && ownsGoal(this._goalState, turn.owner, this._goalBranchVersion)))
-		);
+		return !!this._goalTurn && goalBlocksTools(this._goalState, this._goalTurn, this._goalBranchVersion);
 	}
 
 	private _setGoalState(next: GoalState, options: { persist?: boolean } = {}): void {
@@ -2848,12 +2852,9 @@ export class AgentSession {
 			staged.ordinary = staged.ordinary.filter((message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE);
 			staged.recovered = staged.recovered.filter((message) => message.customType !== GOAL_CONTEXT_CUSTOM_TYPE);
 		}
-		this.agent.removeQueuedMessages(
-			(message) => message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE,
-		);
+		this.agent.removeQueuedMessages(isGoalContextMessage);
 		this._cancelSessionActions(
-			(action) =>
-				action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE,
+			isQueuedGoalContextTurn,
 			new Error("Queued goal context was cleared before delivery."),
 		);
 		this._emitQueueUpdate();
@@ -3594,7 +3595,7 @@ export class AgentSession {
 		attempt: GoalDraftAttempt,
 		command: Extract<GoalSlashCommand, { kind: "start" }>,
 		report: () => void,
-		ui = this._extensionUIContext as GoalEditorUi | undefined,
+		ui: GoalEditorUi | undefined = this._extensionUIContext,
 		boundSignal?: AbortSignal,
 	): Promise<void> {
 		const retire = () => {
@@ -3605,6 +3606,12 @@ export class AgentSession {
 		if (boundSignal?.aborted) retire();
 		try {
 			if (!ui || !this._isGoalDraftCurrent(attempt)) return;
+			const options = { signal: attempt.controller.signal };
+			const isCurrentForm = () => {
+				if (this._isGoalDraftCurrent(attempt)) return true;
+				ui.notify("This goal form is no longer current. Run /goal to start again.", "warning");
+				return false;
+			};
 			const previous = this._goalState;
 			const legacy = previous.lastReason === GOAL_INTAKE_REQUIRED_REASON ? previous : undefined;
 			const prefill = {
@@ -3618,9 +3625,9 @@ export class AgentSession {
 			const input = await ui.editor(
 				"Goal intake: enter an objective, a done condition and a turn cap",
 				JSON.stringify(prefill, null, 2),
-				{ signal: attempt.controller.signal },
+				options,
 			);
-			if (input === undefined || !this._isGoalDraftCurrent(attempt)) return;
+			if (!isCurrentForm() || input === undefined) return;
 			const fields = parseGoalIntake(input);
 			if (
 				legacy?.objective === fields.objective &&
@@ -3684,10 +3691,8 @@ export class AgentSession {
 				});
 				if (!this._isGoalDraftCurrent(attempt)) return;
 				if (choice === "Edit proposal") {
-					const edited = await ui.editor("Edit goal proposal", JSON.stringify(contract, null, 2), {
-						signal: attempt.controller.signal,
-					});
-					if (edited === undefined || !this._isGoalDraftCurrent(attempt)) return;
+					const edited = await ui.editor("Edit goal proposal", JSON.stringify(contract, null, 2), options);
+					if (!isCurrentForm() || edited === undefined) return;
 					contract = parseGoalProposal(edited, fields, attempt.id, "editor");
 				} else if (choice !== "Review and confirm") {
 					return;
@@ -6690,7 +6695,7 @@ export class AgentSession {
 		const signal = options?.signal;
 		let cancelQueuedPrompt: (() => void) | undefined;
 		try {
-			await this._prompt(text, { ...options, agentMessageId, returnAfterAccepted: true });
+			await this.promptUntilAccepted(text, { ...options, agentMessageId });
 			if (signal) {
 				cancelQueuedPrompt = () => {
 					const error = new Error("Prompt was cancelled before it started.");
@@ -8076,22 +8081,12 @@ export class AgentSession {
 				// A previous turn may have ended the goal after this continuation was queued.
 				// Remove it before batching inputs or running a command that can resume the goal.
 				if (!canContinueGoal(this._goalState)) {
-					this.agent.removeQueuedMessages(
-						(message) => message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE,
+					this.agent.removeQueuedMessages(isGoalContextMessage);
+					const cancelled = this._cancelSessionActions(
+						isQueuedGoalContextTurn,
+						new Error("Queued goal context was cleared before delivery."),
 					);
-					const stale = this._actionStore
-						.clearableActions()
-						.filter(
-							(action) =>
-								action.payload.kind === "turn" &&
-								action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE,
-						);
-					if (stale.length > 0) {
-						this._cancelSessionActions(
-							() => true,
-							new Error("Queued goal context was cleared before delivery."),
-							stale,
-						);
+					if (cancelled.length > 0) {
 						this._emitQueueUpdate();
 						continue;
 					}
@@ -10275,7 +10270,13 @@ export class AgentSession {
 			this._scheduleSessionInputPump();
 			if (didCompact) {
 				this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
-				if (hadPostCompactionContinue) {
+				let resumeAgentQueue = false;
+				if (options.source === "extension" && canContinueGoal(this._goalState) && !compactionAbort.signal.aborted) {
+					this._goalContinuationAwaitsRlmWork ||= !this.agent.hasQueuedMessages();
+					this.resumeQueuedWork();
+					resumeAgentQueue = this.agent.hasQueuedMessages();
+				}
+				if (hadPostCompactionContinue || resumeAgentQueue) {
 					this._schedulePostCompactionContinue(continueAfterSessionInput, retryTurn);
 				}
 				// Queued agent or session-owned inputs resume the loop; defer refine

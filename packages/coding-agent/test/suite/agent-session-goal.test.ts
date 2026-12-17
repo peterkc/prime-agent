@@ -10,6 +10,7 @@ import {
 	fauxText,
 	fauxToolCall,
 } from "@earendil-works/pi-ai";
+import type { Container } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getBundledSkillsDir } from "../../src/config.js";
@@ -39,7 +40,10 @@ import { SettingsManager } from "../../src/core/settings-manager.js";
 import { createIpythonTool, IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
-import { createInteractiveModeUiServices } from "../../src/modes/interactive/interactive-mode-services.js";
+import {
+	createInteractiveModeLocalSessionHost,
+	createInteractiveModeUiServices,
+} from "../../src/modes/interactive/interactive-mode-services.js";
 import { initTheme, stopThemeWatcher } from "../../src/modes/interactive/theme/theme.js";
 import { createTestResourceLoader } from "../utilities.js";
 import {
@@ -348,6 +352,50 @@ describe("AgentSession goals", () => {
 		expect(h.session.goalState.status).toBe("idle");
 	});
 
+	it("#268: closes the bound local goal editor when the draft is aborted", async () => {
+		const h = await createGoalHarness();
+		const runtime = {
+			session: h.session,
+			setRebindSession() {},
+			async dispose() {},
+		} as unknown as AgentSessionRuntime;
+		const connection = new InProcessAgentConnection(runtime);
+		initTheme("dark");
+		const mode = new InteractiveMode({
+			agentConnection: connection,
+			localSessionHost: createInteractiveModeLocalSessionHost(runtime),
+		});
+		const tui = mode as unknown as {
+			bindCurrentSessionExtensions(): Promise<void>;
+			editorContainer: Container;
+			chatContainer: Container;
+			editor: Container;
+		};
+		const warningRendered = createDeferred();
+		vi.spyOn(mode, "showWarning").mockImplementation((message) => {
+			InteractiveMode.prototype.showWarning.call(mode, message);
+			warningRendered.resolve();
+		});
+		try {
+			await tui.bindCurrentSessionExtensions();
+			await connection.promptFromEditor("/goal ship the artifact");
+			await h.session.waitForSessionInputIdle();
+			const form = tui.editorContainer.children[0]!;
+			expect(form.render(120).join("\n")).toContain("ship the artifact");
+			await connection.abort();
+			expect(tui.editorContainer.children[0] === tui.editor).toBe(true);
+			form.handleInput!("\r");
+			await warningRendered.promise;
+			expect(tui.chatContainer.render(120).join("\n")).toMatch(/goal form.*\/goal/i);
+			expect(h.faux.state.callCount).toBe(0);
+			expect(restoreGoalState(readSavedSessionBranch(h.session.sessionFile!)).status).toBe("idle");
+		} finally {
+			mode.stop();
+			stopThemeWatcher();
+			await connection.dispose();
+		}
+	});
+
 	it.each(["edit", "resubmit"] as const)("#268: requires fresh confirmation to %s a drafted goal", async (path) => {
 		const h = await createHarness({ persistSession: true });
 		harnesses.push(h);
@@ -591,6 +639,7 @@ describe("AgentSession goals", () => {
 				}),
 			);
 			const confirm = vi.fn(async () => false);
+			const notify = vi.fn();
 			const draft = vi.fn<FauxResponseFactory>(async (_context, opts) => {
 				providerSignal.resolve(opts?.signal);
 				if (held === "provider") entered.resolve();
@@ -607,7 +656,7 @@ describe("AgentSession goals", () => {
 					return answer;
 				},
 				confirm,
-				notify: () => {},
+				notify,
 				settled: settled.resolve,
 			};
 			await h.session.promptFromGoalEditor("/goal", undefined, ui);
@@ -621,6 +670,9 @@ describe("AgentSession goals", () => {
 				await settled.promise;
 			}
 			expect(confirm).not.toHaveBeenCalled();
+			if (held === "form")
+				expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/goal form.*\/goal/i), "warning");
+			else expect(notify).not.toHaveBeenCalled();
 			expect(draft).toHaveBeenCalledTimes(held === "provider" ? 1 : 0);
 			expect(restoreGoalState(h.sessionManager.getBranch()).status).toBe("idle");
 		},
@@ -2352,7 +2404,8 @@ except RuntimeError as error:
 			expect(goalReminderBytes(first.messages)).toEqual([expect.stringContaining("finish the task")]);
 			if (history === "compaction fallback") {
 				expect(first.messages[0]).toContain("Archived work");
-				expect(first.messages[1]).toBe(goalReminderBytes(first.messages)[0]);
+				expect(first.messages[1]).toContain("Retained work");
+				expect(first.messages.at(-1)).toBe(goalReminderBytes(first.messages)[0]);
 			}
 			expect(ordinary.goal).toEqual(held);
 			expect(goalReminderBytes(ordinary.messages)).toEqual([]);

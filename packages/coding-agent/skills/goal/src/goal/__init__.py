@@ -16,8 +16,8 @@ async def get() -> dict[str, Any]:
     """Read the current thread goal.
 
     Returns a dict with `goal` (None when no goal is set), `remaining_tokens`,
-    and `completion_budget_report`. The `goal` dict carries the objective,
-    status, token budget, and token/elapsed-time usage.
+    and `completion_budget_report` (always None in this release). The `goal` dict
+    carries the objective, status, token budget, and token/elapsed-time usage.
     """
     return await host_request("goal.get")
 

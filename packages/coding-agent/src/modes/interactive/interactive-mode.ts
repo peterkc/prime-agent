@@ -78,6 +78,7 @@ import {
 	isAgentSessionMessage,
 	startsAgentRun,
 } from "../../core/agent-messages.js";
+import type { GoalEditorUi } from "../../core/agent-session.js";
 import {
 	type AgentTracePreviewResult,
 	type AgentTraceUploadAllResult,
@@ -3832,17 +3833,7 @@ export class InteractiveMode {
 			},
 			getContextUsage: () => this.getConnectionContextUsage(),
 			getChildStatus: () => extensionRunner.createContext(ownerPath).getChildStatus(),
-			compact: (options) => {
-				void (async () => {
-					try {
-						const result = await this.agentConnection.compact(options?.customInstructions);
-						options?.onComplete?.(result);
-					} catch (error) {
-						const err = error instanceof Error ? error : new Error(String(error));
-						options?.onError?.(err);
-					}
-				})();
-			},
+			compact: (options) => extensionRunner.createContext(ownerPath).compact(options),
 			getSystemPrompt: () => localSessionHost.getSystemPrompt(),
 		});
 
@@ -4422,6 +4413,8 @@ export class InteractiveMode {
 	}
 
 	private createExtensionUIContext(): ExtensionUIContext {
+		const editor: GoalEditorUi["editor"] = (title, prefill, opts) =>
+			this.showExtensionEditor(title, prefill, opts?.signal);
 		return {
 			questionnaire: (form, opts) => this.showQuestionnaire(form, opts?.signal),
 			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
@@ -4447,7 +4440,7 @@ export class InteractiveMode {
 			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
 			setEditorText: (text) => this.editor.setText(text),
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
-			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
+			editor,
 			addAutocompleteProvider: (factory) => {
 				this.autocompleteProviderWrappers.push(factory);
 				this.setupAutocompleteProvider();
@@ -4593,12 +4586,15 @@ export class InteractiveMode {
 		return this.whileDialogOpen(title, answer);
 	}
 
-	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+	private showExtensionEditor(title: string, prefill?: string, signal?: AbortSignal): Promise<string | undefined> {
+		if (signal?.aborted) return Promise.resolve(undefined);
 		const answer = new Promise<string | undefined>((resolve) => {
-			const finish = (value: string | undefined) => {
-				if (!this.removeExtensionDialog(editor)) return;
+			const finish = (value: string | undefined, aborted = false) => {
+				if (!this.removeExtensionDialog(editor) && !aborted) return;
+				signal?.removeEventListener("abort", onAbort);
 				resolve(value);
 			};
+			const onAbort = () => finish(undefined, true);
 			const editor = new ExtensionEditorComponent(
 				this.ui,
 				this.keybindings,
@@ -4607,6 +4603,7 @@ export class InteractiveMode {
 				(value) => finish(value),
 				() => finish(undefined),
 			);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(editor);
 		});
 		return this.whileDialogOpen(title, answer);

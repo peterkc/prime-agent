@@ -398,7 +398,10 @@ export function goalForTurn(goal: GoalState, turn: GoalTurn, branch: number): Go
 }
 
 export function goalBlocksTools(goal: GoalState, turn: GoalTurn, branch: number): boolean {
-	return turn.reportOnly || (ownsGoal(goal, turn.owner, branch) && goal.status === "budget_limited");
+	return (
+		turn.reportOnly ||
+		(ownsGoal(goal, turn.owner, branch) && (goal.status === "budget_limited" || goal.status === "error"))
+	);
 }
 
 export function debitGoalTurn(goal: GoalState, turnId: string): GoalState {
@@ -695,8 +698,7 @@ export function projectGoalContext(messages: AgentMessage[], goal: GoalState | u
 	}
 	if (reminder !== undefined && !liveCue) {
 		projected ??= messages.slice();
-		const summary = messages.findIndex((message) => message.role === "compactionSummary");
-		projected.splice(summary + 1, 0, {
+		projected.splice(latestInput < 0 ? messages.length : latestInput + 1, 0, {
 			role: "custom",
 			customType: GOAL_CONTEXT_CUSTOM_TYPE,
 			content: reminder,

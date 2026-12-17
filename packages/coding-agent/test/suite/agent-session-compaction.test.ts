@@ -13,6 +13,7 @@ import {
 	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import { getKeybindings, setKeybindings } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../src/config.js";
@@ -36,6 +37,10 @@ import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
 import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
+import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
+import { createInteractiveModeLocalSessionHost } from "../../src/modes/interactive/interactive-mode-services.js";
+import { initTheme, stopThemeWatcher } from "../../src/modes/interactive/theme/theme.js";
 import { assistantMsg, userMsg } from "../utilities.js";
 import {
 	createHarness,
@@ -1924,15 +1929,22 @@ describe("AgentSession compaction", () => {
 		expect(h.faux.state.callCount).toBe(3);
 	});
 
-	it.each(["direct user", "extension"] as const)(
+	it.each(["direct user", "extension command", "extension shortcut"] as const)(
 		"#268: %s compaction respects the goal pause boundary",
 		async (origin) => {
+			const extension = origin !== "direct user";
+			const shortcutComplete = createDeferred();
 			const h = await createHarness({
 				persistSession: true,
 				settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
 				extensionFactories: [
 					extensionCompaction("checkpoint summary"),
-					(pi) =>
+					(pi) => {
+						pi.registerShortcut("f12", {
+							description: "Compact using a shortcut.",
+							handler: (ctx) =>
+								ctx.compact({ onComplete: () => shortcutComplete.resolve(), onError: shortcutComplete.reject }),
+						});
 						pi.registerCommand("extension-compact", {
 							description: "Compact using the extension context.",
 							handler: async (_args, ctx) => {
@@ -1940,28 +1952,64 @@ describe("AgentSession compaction", () => {
 									ctx.compact({ onComplete: () => resolve(), onError: reject }),
 								);
 							},
-						}),
+						});
+					},
 				],
 			});
 			harnesses.push(h);
 			h.session.setMeshFollowUpPending(true);
-			h.setResponses([goalDraftResponse(), fauxAssistantMessage("Initial progress.")]);
-			await confirmCompactionGoal(h, "finish the artifact", 4);
+			h.setResponses([
+				goalDraftResponse(),
+				fauxAssistantMessage("Initial progress."),
+				fauxAssistantMessage("Resumed after compaction."),
+			]);
+			await confirmCompactionGoal(h, "finish the artifact", 2);
 			await h.session.waitForSessionInputIdle();
 			expect(readSavedGoal(h)).toMatchObject({ status: "active", turnsUsed: 1 });
 
-			if (origin === "extension") await h.session.prompt("/extension-compact");
+			if (origin === "extension shortcut") {
+				const runtime = {
+					session: h.session,
+					setRebindSession() {},
+					async dispose() {},
+				} as unknown as AgentSessionRuntime;
+				const connection = new InProcessAgentConnection(runtime);
+				onTestFinished(() => connection.dispose());
+				initTheme("dark");
+				onTestFinished(stopThemeWatcher);
+				const keybindings = getKeybindings();
+				onTestFinished(() => setKeybindings(keybindings));
+				const mode = new InteractiveMode({
+					agentConnection: connection,
+					localSessionHost: createInteractiveModeLocalSessionHost(runtime),
+				});
+				onTestFinished(() => mode.stop());
+				const controls = mode as unknown as {
+					setupExtensionShortcuts(runner: AgentSession["extensionRunner"]): void;
+					defaultEditor: { onExtensionShortcut(data: string): boolean };
+				};
+				controls.setupExtensionShortcuts(h.session.extensionRunner);
+				expect(controls.defaultEditor.onExtensionShortcut("\x1b[24~")).toBe(true);
+				await shortcutComplete.promise;
+			} else if (extension) await h.session.prompt("/extension-compact");
 			else await h.session.compact();
 			await h.session.waitForSessionInputIdle();
 			expect(h.eventsOfType("compaction_end")).toContainEqual(
 				expect.objectContaining({ reason: "manual", aborted: false, result: expect.any(Object) }),
 			);
 			expect(readSavedGoal(h)).toMatchObject(
-				origin === "extension"
+				extension
 					? { status: "active", turnsUsed: 1 }
 					: { status: "paused", turnsUsed: 1, lastReason: "Paused by /compact. Use /goal resume." },
 			);
 			expect(h.faux.state.callCount).toBe(2);
+
+			h.session.setMeshFollowUpPending(false);
+			await h.session.waitForHeadlessIdle();
+			expect(h.faux.state.callCount).toBe(extension ? 3 : 2);
+			expect(readSavedGoal(h)).toMatchObject(
+				extension ? { status: "limit_reached", turnsUsed: 2 } : { status: "paused", turnsUsed: 1 },
+			);
 		},
 	);
 

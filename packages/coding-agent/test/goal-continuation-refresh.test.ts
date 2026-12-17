@@ -90,40 +90,60 @@ describe("goal continuation delivery-time refresh", () => {
 		expect(new Set(seen).size).toBe(1);
 	});
 
-	it("#268: keeps one reminder and preserves an image from a queued goal turn", async () => {
+	it("#268: puts one current reminder next to the latest input across cue, image follow-up and cue", async () => {
 		const h = await goalSession();
-		const ordinary: string[][] = [];
+		const requests: Context["messages"][] = [];
 		h.setResponses([
 			(context) => {
-				ordinary.push(context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")));
-				return fauxAssistantMessage("ordinary reply");
+				requests.push(context.messages);
+				return fauxAssistantMessage("Earlier answer.");
 			},
 		]);
-		await h.session.prompt("ordinary question");
-		const received: Array<{ text: string[]; tokensUsed: number; lastUser: Context["messages"][number] }> = [];
-		const queued: number[] = [];
+		await h.session.prompt("Earlier question.");
+		const usage: number[] = [];
+		const record = (context: Context) => {
+			requests.push(context.messages);
+			usage.push(h.session.goalState.tokensUsed);
+		};
+		const ordinaryInput = "Inspect the attachment";
 		await confirmGoal(h, "ship the artifact", [
-			async () => {
-				queued.push(h.session.goalState.tokensUsed);
-				await h.session.followUp("Inspect the attachment", [image], { resumeIfIdle: true });
-				return fauxAssistantMessage("charge usage before the queued continuation is delivered");
+			async (context) => {
+				record(context);
+				await h.session.followUp(ordinaryInput, [image], { resumeIfIdle: true });
+				return fauxAssistantMessage("First goal step.");
 			},
 			(context) => {
-				received.push({
-					text: context.messages.map(getMessageText).filter((text) => text.startsWith("[goal: ")),
-					tokensUsed: h.session.goalState.tokensUsed,
-					lastUser: context.messages.filter((message) => message.role === "user").at(-1)!,
-				});
-				return fauxAssistantMessage("stop the fixture", { stopReason: "aborted" });
+				record(context);
+				h.session.setMeshFollowUpPending(false);
+				return fauxAssistantMessage("Image inspected.");
+			},
+			(context) => {
+				record(context);
+				h.session.setMeshFollowUpPending(true);
+				return fauxAssistantMessage("Second goal step.");
 			},
 		]);
-		expect(ordinary).toEqual([[]]);
-		expect(queued).toHaveLength(1);
-		expect(received).toHaveLength(1);
-		const [{ text, tokensUsed, lastUser }] = received;
-		expect(tokensUsed).toBeGreaterThan(queued[0]);
-		expect(text).toEqual([expect.stringContaining("<objective>\nship the artifact\n</objective>")]);
-		expect(lastUser.content).toEqual([{ type: "text", text: "Inspect the attachment" }, image]);
+		expect(requests).toHaveLength(4);
+		expect(usage[1]).toBeGreaterThan(usage[0]);
+		const [noGoal, first, ordinary, last] = requests;
+		const reminders = (request: Context["messages"]) =>
+			request.map(getMessageText).filter((text) => text.startsWith("[goal: "));
+		const bytes = (request: Context["messages"]) => request.map((message) => JSON.stringify(message));
+		const history = first.slice(0, -1);
+		const reminder = getMessageText(first.at(-1));
+		expect(reminders(noGoal)).toEqual([]);
+		expect(history.slice(-2).map(getMessageText)).toEqual(["Earlier question.", "Earlier answer."]);
+		expect(reminder).toContain("<objective>\nship the artifact\n</objective>");
+		expect(reminders(first)).toEqual([reminder]);
+		for (const request of [ordinary, last]) {
+			expect(bytes(request.slice(0, history.length))).toEqual(bytes(history));
+			expect(reminders(request)).toEqual([reminder]);
+		}
+		expect(ordinary.slice(-2).map(getMessageText)).toEqual([ordinaryInput, reminder]);
+		expect(ordinary.at(-2)?.content).toEqual([{ type: "text", text: ordinaryInput }, image]);
+		expect(getMessageText(ordinary[history.length])).toBe("[earlier goal turn]");
+		expect(getMessageText(last.at(-1))).toBe(reminder);
+		expect(bytes(last.slice(0, -2))).toEqual(bytes(ordinary.slice(0, -1)));
 	});
 
 	it.each(["pause", "stop"] as const)("#268: does not project new goal context after %s", async (action) => {
@@ -179,12 +199,12 @@ describe("goal continuation delivery-time refresh", () => {
 		expect(observed).toHaveLength(1);
 		const [request] = observed;
 		expect(request.map(getMessageText)).toEqual([
+			"[earlier goal turn]",
+			"[earlier goal turn]",
 			expect.stringContaining("<objective>\nwrite the release notes\n</objective>"),
-			"[earlier goal turn]",
-			"[earlier goal turn]",
 		]);
-		expect(request[1].content).toContainEqual(image);
-		expect(getMessageText(request[0])).not.toContain("tokens used: 123\n");
+		expect(request[0].content).toContainEqual(image);
+		expect(getMessageText(request[2])).not.toContain("tokens used: 123\n");
 	});
 
 	it.each([
@@ -212,9 +232,9 @@ describe("goal continuation delivery-time refresh", () => {
 			expect(observed).toEqual([
 				[
 					expect.stringContaining("compacted history"),
-					expect.stringContaining("<objective>\nship the artifact\n</objective>"),
 					"[earlier goal turn]",
 					"Continue with the retained work.",
+					expect.stringContaining("<objective>\nship the artifact\n</objective>"),
 				],
 			]);
 		},
