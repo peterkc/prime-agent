@@ -1,0 +1,57 @@
+name: ael
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install AEL 0.1.0
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir ael
+          cd ael
+          curl -fsSL https://registry.npmjs.org/@0xff-ai/ael/-/ael-0.1.0.tgz -o ael.tgz
+          curl -fsSL https://registry.npmjs.org/@0xff-ai/ael-linux-x64-gnu/-/ael-linux-x64-gnu-0.1.0.tgz -o ael-linux-x64-gnu.tgz
+          sha512sum --check --strict <<'SHA512'
+          7072af91e8914abcc30457f3840ff547ce5911a359950d6f943eb8676e2cf0a83983dde8ad97171a7e51161413a3aa86c0ebcbb2161db586c76c0de30c9b9715  ael.tgz
+          bbb8c3a2a4db2e5ad8a281067b0298d31503cb476018bf279316665cb2e7436f9b2a5beec11c6071722440a2c6bc9075ec8027b79d9b60ffb9f3e8da1cc8d304  ael-linux-x64-gnu.tgz
+          SHA512
+          # Install only the verified local tarballs, not other platform packages.
+          npm install --prefix "$RUNNER_TEMP/ael" --offline --ignore-scripts --omit=optional --no-audit --no-fund ./ael.tgz ./ael-linux-x64-gnu.tgz
+      - name: Check PR head against its merge base
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AEL_NO_DAEMON: '1'
+          AEL_NO_CACHE: '1'
+        run: |
+          checked_out=$(git rev-parse --verify HEAD)
+          printf 'Checked-out OID: %s\nEvent base SHA: %s\nEvent head SHA: %s\n' "$checked_out" "$BASE_SHA" "$HEAD_SHA"
+          if [[ "$checked_out" != "$HEAD_SHA" ]]; then
+            echo 'Checked-out HEAD does not match the pull request head SHA.' >&2
+            exit 1
+          fi
+          if ! merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA"); then
+            echo 'Could not compute a merge base for the pull request event SHAs.' >&2
+            exit 1
+          fi
+          printf 'Merge base: %s\n' "$merge_base"
+          "$RUNNER_TEMP/ael/node_modules/.bin/ael" check --yes --strict --json --base="$merge_base"
