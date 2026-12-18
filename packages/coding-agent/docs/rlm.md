@@ -147,10 +147,10 @@ See [Long-Running and Background Agents](long-running-agents.md) for these lifec
 
 Python skills use typed host requests for capabilities whose authoritative state belongs outside the kernel. For example, the `goal`, `agent_message`, `rlm_heartbeat`, and `compact` skills call `rlm.host_request(...)`; the TypeScript host validates the request and owns the state transition.
 
-This keeps credentials, provider execution, transcript writes, worker routing, and scheduling out of Python while retaining a programmatic model interface.
+This keeps provider credential resolution, provider execution, transcript writes, worker routing, and scheduling out of Python while retaining a programmatic model interface.
 
 ## Trust Model
 
-The Python kernel runs model-generated Python and project commands with the worker's operating-system permissions. It is a durable control environment, not a security sandbox. Review third-party Python skills and use an external sandbox or restricted environment for untrusted repositories and instructions.
+The Python kernel and `bash()` run with [host execution permissions](daemon.md#host-execution-and-isolation). Review third-party Python skills and use an external sandbox or restricted environment for untrusted repositories and instructions.
 
 For implementation details, see [RLM Runtime Architecture](rlm-runtime.md).

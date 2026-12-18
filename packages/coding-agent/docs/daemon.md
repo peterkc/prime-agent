@@ -1,6 +1,6 @@
 # Daemon Architecture
 
-Prime Agent isolates each active root session tree in its own process. The daemon is internal infrastructure: interactive, print, JSON, RPC, piped-stdin, and `--no-session` describe client behavior and retain their public I/O contracts.
+Prime Agent runs each active root session tree in its own process. The daemon is internal infrastructure: interactive, print, JSON, RPC, piped-stdin, and `--no-session` describe client behavior and retain their public I/O contracts.
 
 ## Repository daemons
 
@@ -173,6 +173,20 @@ The supervisor owns public sockets, client attachments, routing, global agent-me
 The catalog subprocess owns saved-session scans and inactive-session file operations. A catalog failure can fail a catalog request without interrupting active workers.
 
 Each worker owns one root `AgentSessionRuntime`, its root `AgentSession`, scheduler, kernels, and every RLM descendant below that root. New, switch, fork, and import operations replace the root runtime inside the worker while preserving the public active-session ID.
+
+## Host execution and isolation
+
+Prime Agent does not register a built-in `bash` tool by default. The model runs shell commands with REPL `bash()` in the Python kernel. The kernel and its shell commands run as your OS user, with access to that user's files, network, and credentials. The same permissions apply in detached workers, subagent sessions, and turns started by scheduled prompts or heartbeats.
+
+The daemon manages session ownership and worker lifetime. A resident worker can keep running after its client disconnects. The daemon and its worker processes are not a security boundary. Prime Agent has no built-in sandbox for the Python kernel or any of these shell execution paths.
+
+The opt-in [sandbox extension example](../examples/extensions/sandbox/) adds a `bash` tool with filesystem and network restrictions on macOS and Linux. It also applies those restrictions to interactive `!` and `!!` commands through the `user_bash` event. The tool and interactive commands use the local shell without the example's restrictions if sandboxing is disabled (`--no-sandbox` or `"enabled": false`), the platform is unsupported, or initialization fails.
+
+The example does not restrict RPC `bash` or REPL `bash()`. RPC `bash` runs in the local shell without emitting `user_bash`, both in-process and in daemon mode. REPL `bash()` starts the local shell directly from the Python kernel.
+
+To restrict shell and kernel execution, run the client and its daemon inside an external sandbox. If a compatible daemon already listens on the selected socket outside the sandbox, the client reuses it. That daemon starts new workers outside the sandbox too. Stop the daemon on that socket first with `prime-agent shutdown --socket <path>` (a bare `prime-agent shutdown` stops every daemon and all their workers), or give the sandboxed client its own unused socket with `--daemon-socket <path>`. Attaching to an existing worker does not move it into the sandbox.
+
+[Monty](monty.md) is a separate, opt-in tool for sandboxed Python scripts. It does not sandbox the kernel or the host tools it calls.
 
 ## Resident Workers
 
@@ -656,6 +670,8 @@ is enabled again.
 They are neither lost nor sent natively. `prime-agent mesh status` reports how many remain.
 
 ## Scheduling
+
+Scheduled turns use the session's [host execution permissions](#host-execution-and-isolation).
 
 Each worker runs one scheduler for its root and descendants. Jobs are persisted per session in `session-artifacts/<session-id>/scheduled-jobs.json`; workers do not share a global cron file.
 

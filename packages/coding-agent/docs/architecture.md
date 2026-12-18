@@ -46,7 +46,7 @@ flowchart LR
 - `AgentSession` owns provider calls, queues, tools, compaction, goals, child lifecycles, and transcript writes.
 - The Python REPL is the model-facing control environment. Typed host requests return authoritative operations to the TypeScript session.
 
-Workers and kernels are separate processes for lifecycle and failure containment, not security sandboxes. They normally run with the same operating-system permissions as the client.
+Workers and kernels are separate processes for lifecycle and failure containment. See [Host execution and isolation](daemon.md#host-execution-and-isolation) for their permissions.
 
 ## Prompt Execution Flow
 

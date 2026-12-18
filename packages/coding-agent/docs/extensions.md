@@ -1989,9 +1989,9 @@ Use `promptGuidelines` to add tool-specific bullets to the default system prompt
 
 Note: Some models are idiots and include the @ prefix in tool path arguments. Built-in tools strip a leading @ before resolving paths. If your custom tool accepts a path, normalize a leading @ as well.
 
-If your custom tool mutates files, use `withFileMutationQueue()` so it participates in the same per-file queue as built-in `edit`. This matters because tool calls run in parallel by default. Without the queue, two tools can read the same old file contents, compute different updates, and then whichever write lands last overwrites the other.
+If your custom tool mutates files, use `withFileMutationQueue()` so it participates in the same per-file queue as the `edit` tool. This matters because tool calls run in parallel by default. Without the queue, two tools can read the same old file contents, compute different updates, and then whichever write lands last overwrites the other.
 
-Example failure case: your custom tool edits `foo.ts` while built-in `edit` also changes `foo.ts` in the same assistant turn. If your tool does not participate in the queue, both can read the original `foo.ts`, apply separate changes, and one of those changes is lost.
+Example failure case: your custom tool edits `foo.ts` while the `edit` tool also changes `foo.ts` in the same assistant turn. If your tool does not participate in the queue, both can read the original `foo.ts`, apply separate changes, and one of those changes is lost.
 
 Pass the real target file path to `withFileMutationQueue()`, not the raw user argument. Resolve it to an absolute path first, relative to `ctx.cwd` or your tool's working directory. For existing files, the helper canonicalizes through `realpath()`, so symlink aliases for the same file share one queue. For new files, it falls back to the resolved absolute path because there is nothing to `realpath()` yet.
 
@@ -2157,7 +2157,7 @@ pi.registerTool({
 
 ### Overriding Built-in Tools
 
-Extensions can override built-in tools (`ipython`, `bash`, `edit`) by registering a tool with the same name. Interactive mode displays a warning when this happens.
+Extensions can override a built-in tool such as `ipython` by registering a tool with the same name. Interactive mode displays a warning when this happens. Registering `bash` or `edit` adds a tool rather than replacing a built-in.
 
 ```bash
 # Extension's ipython tool replaces built-in ipython
@@ -2178,14 +2178,16 @@ See [examples/extensions/tool-override.ts](../examples/extensions/tool-override.
 
 **Your implementation must match the exact result shape**, including the `details` type. The UI and session logic depend on these shapes for rendering and state tracking.
 
-Built-in tool implementations:
+Tool implementations:
 - [ipython.ts](https://github.com/PrimeIntellect-ai/prime-agent/blob/main/packages/coding-agent/src/core/tools/ipython.ts) - `IpythonToolDetails`
 - [bash.ts](../src/core/tools/bash.ts) - `BashToolDetails`
 - [edit.ts](../src/core/tools/edit.ts)
 
 ### Remote Execution
 
-The `bash` and `edit` tools support pluggable operations for delegating to remote systems (SSH, containers, etc.):
+If an extension registers a tool using `createBashTool()` without custom operations, that tool uses the [local host shell](daemon.md#host-execution-and-isolation).
+
+The `createBashTool()` and `createEditTool()` factories support custom operations for delegating execution to SSH hosts or containers:
 
 ```typescript
 import { createBashTool, type BashOperations } from "@earendil-works/pi-coding-agent";

@@ -481,6 +481,8 @@ const { session } = await createAgentSession({
 
 #### Tools with Custom cwd
 
+A custom `cwd` does not change [host execution permissions](daemon.md#host-execution-and-isolation).
+
 **Important:** Use tool factory functions only when registering custom tool definitions yourself. Built-in tool names passed through `tools` resolve against the session `cwd`.
 
 ```typescript
