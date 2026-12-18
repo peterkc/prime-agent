@@ -69,7 +69,7 @@ prime-agent shutdown [--force | --socket <path>] [--json]  # Stop all background
 
 Workers persist transcripts as JSONL and store feature-specific state under the session artifact directory. A worker or supervisor restart can recover session state and schedules and rehydrate retained completed RLM children without treating a terminal client as the owner of the work.
 
-Daemon workers are process-isolated for lifecycle and failure containment, not security-sandboxed. They normally run with the same operating-system permissions as the client.
+Workers and scheduled turns follow the same [host execution rules](daemon.md#host-execution-and-isolation) as interactive turns.
 
 ## Agent-to-Agent Communication
 

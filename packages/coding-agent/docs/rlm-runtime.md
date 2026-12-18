@@ -228,7 +228,7 @@ Exact artifact files are created only when their features are used. Non-persiste
 
 ## Trust Boundary
 
-The REPL runtime process executes model-generated Python and `bash()` commands with the worker's OS permissions. The process boundary isolates protocol and lifecycle concerns; it is not a security sandbox. Installed Python packages, skills, and extensions are trusted code. Use an external sandbox or restricted execution environment when the workspace or generated code is untrusted.
+The REPL runtime and `bash()` run with [host execution permissions](daemon.md#host-execution-and-isolation). The process boundary separates protocol and lifecycle concerns. Installed Python packages, skills, and extensions are trusted code. Use an external sandbox or restricted execution environment when the workspace or generated code is untrusted.
 
 Provider credentials are resolved by the TypeScript host. The bounded model catalog crosses into Python as metadata; the full auth store does not.
 

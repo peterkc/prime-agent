@@ -1,6 +1,6 @@
 # Daemon Architecture
 
-Prime Agent isolates each active root session tree in its own process. The daemon is internal infrastructure: interactive, print, JSON, RPC, piped-stdin, and `--no-session` describe client behavior and retain their public I/O contracts.
+Prime Agent runs each active root session tree in its own process. The daemon is internal infrastructure: interactive, print, JSON, RPC, piped-stdin, and `--no-session` describe client behavior and retain their public I/O contracts.
 
 ## Repository daemons
 
@@ -173,6 +173,29 @@ The supervisor owns public sockets, client attachments, routing, global agent-me
 The catalog subprocess owns saved-session scans and inactive-session file operations. A catalog failure can fail a catalog request without interrupting active workers.
 
 Each worker owns one root `AgentSessionRuntime`, its root `AgentSession`, scheduler, kernels, and every RLM descendant below that root. New, switch, fork, and import operations replace the root runtime inside the worker while preserving the public active-session ID.
+
+## Host execution and isolation
+
+By default, the `bash` tool and the Python kernel (including REPL `bash()` calls)
+run on the host as your OS user. They can access the files, network, and
+credentials available to that user. This also applies in detached daemon workers,
+child (subagent) sessions, and turns started by scheduled prompts or heartbeats.
+
+The daemon manages session ownership and worker lifetime. A resident worker can
+keep running after its client disconnects. Neither is a security boundary.
+An eval sandbox applies only to the eval run that uses it.
+
+Isolation for shell or kernel execution requires explicit setup. There is no
+built-in sandbox option for a scheduled job or the Python kernel.
+
+- The opt-in [sandbox extension example](../examples/extensions/sandbox/) wraps
+  the `bash` tool with filesystem and network restrictions on macOS and Linux.
+  It does not wrap REPL `bash()`. If initialization fails, it uses the local shell.
+- To restrict both paths, run Prime Agent and its daemon inside an external
+  sandbox you configure. Attaching to an existing worker does not move it there.
+
+[Monty](monty.md) is a separate, opt-in tool for sandboxed Python scripts.
+It does not sandbox the kernel or the host tools it calls.
 
 ## Resident Workers
 
@@ -656,6 +679,8 @@ is enabled again.
 They are neither lost nor sent natively. `prime-agent mesh status` reports how many remain.
 
 ## Scheduling
+
+Scheduled turns use the session's [host execution permissions](#host-execution-and-isolation).
 
 Each worker runs one scheduler for its root and descendants. Jobs are persisted per session in `session-artifacts/<session-id>/scheduled-jobs.json`; workers do not share a global cron file.
 

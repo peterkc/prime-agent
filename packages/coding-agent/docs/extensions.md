@@ -2185,6 +2185,8 @@ Built-in tool implementations:
 
 ### Remote Execution
 
+Without custom operations, `bash` uses the [local host shell](daemon.md#host-execution-and-isolation).
+
 The `bash` and `edit` tools support pluggable operations for delegating to remote systems (SSH, containers, etc.):
 
 ```typescript

@@ -474,7 +474,7 @@ Response:
 
 #### bash
 
-Execute a shell command and add output to conversation context.
+Execute a shell command and add output to conversation context. See [Host execution and isolation](daemon.md#host-execution-and-isolation).
 
 ```json
 {"type": "bash", "command": "ls -la"}

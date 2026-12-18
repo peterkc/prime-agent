@@ -1,0 +1,1 @@
+- Added documentation on host execution and opt-in isolation for shell commands and Python cells ([#355](https://github.com/peterkc/prime-agent/issues/355)).
