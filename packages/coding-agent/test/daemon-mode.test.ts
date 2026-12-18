@@ -29,6 +29,7 @@ import { ENV_AGENT_DIR, getCronJobsPath } from "../src/config.js";
 import {
 	AGENT_FAMILY_REACH_ERROR,
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
+	AGENT_MESSAGE_CUSTOM_TYPE,
 	type AgentFamilyCatalogEntry,
 	type AgentSessionMessage,
 	type AgentSessionMessageAgentSummary,
@@ -46,7 +47,7 @@ import {
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
-import { GOAL_USER_STOP_PAUSE_REASON } from "../src/core/goals.js";
+import { GOAL_STATE_CUSTOM_TYPE, GOAL_USER_STOP_PAUSE_REASON, restoreGoalState } from "../src/core/goals.js";
 import {
 	convertToLlm,
 	createRlmChildTerminalNoticeMessage,
@@ -104,7 +105,7 @@ import {
 
 import { type PrivateFrame, PrivateFrameDecoder } from "../src/modes/session-worker/private-framing.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
-import { createHarness, type Harness } from "./suite/harness.js";
+import { createHarness, getMessageText, type Harness, readSavedSessionBranch } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
 import { userMsg } from "./utilities.js";
 
@@ -115,6 +116,69 @@ function makeRuntimeServices(cwd: string, agentDir: string) {
 }
 
 describe("daemon mode helpers", () => {
+	it("#268 N2: an ordinary sibling's goal claim is delivered once as an ordinary peer message", async () => {
+		const receiver = await createHarness({ persistSession: true });
+		const sender = await createHarness({ persistSession: true, api: "n2-sender", provider: "n2-sender" });
+		const factory: CreateAgentSessionRuntimeFactory = async () => {
+			throw new Error("unexpected runtime creation");
+		};
+		const daemon = new AgentDaemon(join(receiver.tempDir, "n2.sock"), {
+			defaultSessionConfig: { agentDir: receiver.tempDir, cwd: receiver.tempDir },
+			createRuntime: factory,
+		}) as unknown as {
+			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+			closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+		};
+		const residents: ActiveSessionState[] = [];
+		const claim = 'N2-ordinary-peer: {"goalId":"claimed","revision":1,"ownership":"goal"}';
+		const seen: string[][] = [];
+		try {
+			for (const h of [receiver, sender]) {
+				residents.push(
+					await daemon.addRuntime(
+						new AgentSessionRuntime(h.session, makeRuntimeServices(h.tempDir, receiver.tempDir), factory),
+					),
+				);
+			}
+			const [target, peer] = residents;
+			receiver.setResponses([
+				(context) => {
+					seen.push(context.messages.map(getMessageText));
+					return fauxAssistantMessage("Ordinary peer message handled.");
+				},
+			]);
+			const receipt = await daemon
+				.createAgentMessageController(() => peer!)
+				.sendAgentMessage({
+					target: target!.activeSessionId,
+					message: claim,
+				});
+			await receiver.session.waitForAgentMessagePromptCompletion(receipt.id);
+			await receiver.session.waitForSessionInputIdle();
+			receiver.sessionManager.flushNow();
+			const entries = SessionManager.open(receiver.session.sessionFile!).getEntries();
+			const received = entries.filter(
+				(e) => e.type === "custom_message" && e.customType === AGENT_MESSAGE_CUSTOM_TYPE,
+			);
+			const goals = entries.filter((e) => e.type === "custom" && e.customType === GOAL_STATE_CUSTOM_TYPE);
+			expect(receipt).toMatchObject({ deliveryStatus: "delivered", message: claim });
+			expect(receiver.faux.state.callCount).toBe(1);
+			expect(seen.flat().join("\n").split(claim)).toHaveLength(2);
+			expect(seen.flat().join("\n")).not.toContain("[goal:");
+			expect(received).toMatchObject([{ details: { id: receipt.id, message: claim, fromRelationship: "sibling" } }]);
+			expect(goals).toEqual([]);
+			expect(receiver.session.goalState.status).toBe("idle");
+		} finally {
+			try {
+				await Promise.all(residents.map((state) => daemon.closeSession(state, "shutdown")));
+			} finally {
+				sender.cleanup();
+				receiver.cleanup();
+			}
+		}
+	});
+
 	it("persists a real child completion for passive discovery, roster, and listing", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-real-completion-"));
 		try {
@@ -4959,6 +5023,7 @@ describe("mesh worker persistence", () => {
 			...options,
 			tools: hold
 				? [
+						...(options.tools ?? []),
 						{
 							name: "wait",
 							label: "wait",
@@ -5465,20 +5530,46 @@ describe("mesh worker persistence", () => {
 		async (cause) => {
 			const userStop = cause !== "non-user-abort";
 			const { live, h, started, release, receive } = await liveFixture(
-				userStop ? { initialGoal: { objective: "original goal" } } : {},
+				userStop
+					? {
+							tools: [
+								{
+									name: "ipython",
+									label: "Unused ipython",
+									description: "Fixture",
+									parameters: Type.Object({}),
+									execute: async () => {
+										throw new Error("Unexpected kernel call");
+									},
+								},
+							],
+						}
+					: {},
 				userStop,
 			);
-			let running: Promise<void> | undefined;
 			try {
 				if (userStop) {
 					live.session.setMeshFollowUpPending(true);
-					live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
-					running = live.session.prompt("original work");
+					live.setResponses([
+						fauxAssistantMessage(
+							JSON.stringify({
+								criteria: [{ id: "verify", kind: "artifact", path: "result" }],
+								exclusions: [],
+								stopAndAsk: [],
+							}),
+						),
+						fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+					]);
+					await live.session.promptFromGoalEditor("/goal original goal", undefined, {
+						editor: async () =>
+							JSON.stringify({ objective: "original goal", doneCondition: "result exists", maxTurns: 2 }),
+						confirm: async () => true,
+						notify: () => {},
+					});
 					await started.promise;
 					const stopping = live.session.abort({ userStop: true });
 					release.resolve();
 					await stopping;
-					await running;
 					live.session.setMeshFollowUpPending(false);
 				} else await live.session.abort({ userStop: false });
 				if (cause === "user-stop-then-non-user-abort") await live.session.abort({ userStop: false });
@@ -5506,7 +5597,7 @@ describe("mesh worker persistence", () => {
 						continuationsUsed: 0,
 					});
 					expect(live.session.hasQueuedAgentMessage("agentmsg_stop-held")).toBe(true);
-					await live.session.prompt("/goal clear");
+					await live.session.promptFromGoalEditor("/goal clear");
 				}
 				await live.session.waitForAgentMessagePromptCompletion("agentmsg_stop-held");
 				await live.session.waitForSessionInputIdle();
@@ -5529,7 +5620,6 @@ describe("mesh worker persistence", () => {
 				}
 			} finally {
 				release.resolve();
-				await running;
 				live.cleanup();
 			}
 		},
@@ -6596,72 +6686,76 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["drained", "deleted", "explicit-start", "resume-error"] as const)(
-		"gives held follow-ups the goal boundary and resumes after %s state",
-		async (outcome) => {
-			let live: Awaited<ReturnType<typeof createHarness>>;
-			const fixture = await liveFixture({
-				tools: [
-					{
-						name: "ipython",
-						label: "ipython",
-						description: "faux completion",
-						parameters: Type.Object({}),
-						execute: async () => {
-							live.session.handleGoalHostRequest("goal.complete");
-							return { content: [{ type: "text", text: "complete" }], details: {} };
-						},
-					},
-				],
-			});
-			live = fixture.live;
-			const { receive } = fixture;
-			const complete = createDeferred();
+	it.each([
+		{ outcome: "drained", turns: [1, 2] },
+		{ outcome: "deleted", turns: [1, 2] },
+		{ outcome: "explicit-start", turns: [1, 2, 2] },
+		{ outcome: "resume-error", turns: [1, 2] },
+	] as const)(
+		"#268 gives held follow-ups the goal boundary and resumes after $outcome state",
+		async ({ outcome, turns }) => {
+			const { live, receive } = await liveFixture();
+			const { session } = live;
 			const deliver = outcome === "drained" || outcome === "explicit-start";
-			live.session.subscribe((event) => {
-				if (event.type === "goal_update" && (event.goal.status === "complete" || event.goal.status === "error"))
-					complete.resolve();
+			const seen: { turnsUsed?: number; input: string }[] = [];
+			const answer = (context: Context) => {
+				seen.push({
+					turnsUsed: restoreGoalState(readSavedSessionBranch(session.sessionFile!)).turnsUsed,
+					input: context.messages.map(getMessageText).join("\n"),
+				});
+				return fauxAssistantMessage("Progress, remaining work and next step.");
+			};
+			const errors: string[] = [];
+			const unsubscribe = session.extensionRunner.onError(({ event, error }) => {
+				if (event === "session_input") errors.push(error);
 			});
-			live.session.setMeshFollowUpPending(true);
-			live.setResponses([
-				fauxAssistantMessage("original final"),
-				...(outcome === "explicit-start" ? [fauxAssistantMessage("explicit user final")] : []),
-				...(deliver ? [fauxAssistantMessage("FYI final")] : []),
-				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
-				fauxAssistantMessage("goal complete"),
-			]);
+			session.setMeshFollowUpPending(true);
 			try {
-				await live.session.prompt("/goal bounded fixture goal");
+				await startDaemonFixtureGoal(
+					live,
+					"bounded fixture goal",
+					turns.map(() => answer),
+				);
+				await session.waitForSessionInputIdle();
 				expect(live.eventsOfType("agent_end")).toHaveLength(1);
-				expect(live.session.goalState.continuationsUsed).toBe(0);
-				if (outcome === "explicit-start") await live.session.prompt("explicit user start");
-				if (outcome === "resume-error")
-					vi.spyOn(
-						live.session as unknown as { _ensureGoalRuntimeActive(): void },
-						"_ensureGoalRuntimeActive",
-					).mockImplementationOnce(() => {
-						throw new Error("fixture continuation failed");
-					});
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1]);
+				if (outcome === "explicit-start") await session.prompt("explicit user start");
 				if (deliver) {
 					await receive({
 						message: "held FYI",
 						canWait: true,
 						cotal: { id: "goal-held", deliveryCount: 1, attemptToken: "goal-attempt" },
 					});
+					await session.waitForSessionInputIdle();
 				}
-				live.session.setMeshFollowUpPending(false);
+				const refusal = "fixture continuation admission refused";
 				if (outcome === "resume-error") {
-					await (live.session as unknown as { _meshGoalResume?: Promise<void> })._meshGoalResume;
-					expect(live.session.goalState).toMatchObject({ status: "active", continuationsUsed: 0 });
-					live.session.resumeQueuedWork();
+					vi.spyOn(
+						session as unknown as { _admitSessionInput(): unknown },
+						"_admitSessionInput",
+					).mockImplementationOnce(() => {
+						throw new Error(refusal);
+					});
 				}
-				await complete.promise;
-				await live.session.waitForSessionInputIdle();
-				expect(live.session.goalState.status).toBe("complete");
+				session.setMeshFollowUpPending(false);
+				await (session as unknown as { _meshGoalResume?: Promise<void> })._meshGoalResume;
+				if (outcome === "resume-error") {
+					expect(errors).toEqual([refusal]);
+					expect(session.goalState).toMatchObject({ status: "active", turnsUsed: 1 });
+					expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1]);
+					session.resumeQueuedWork();
+				}
+				await session.waitForSessionInputIdle();
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual(turns);
+				expect(seen.map(({ input }) => input.split("held FYI").length - 1)).toEqual(
+					outcome === "explicit-start" ? [0, 0, 1] : deliver ? [0, 1] : [0, 0],
+				);
+				if (outcome === "explicit-start") expect(seen[1].input).toContain("explicit user start");
+				expect(errors).toEqual(outcome === "resume-error" ? [refusal] : []);
+				expect(session.goalState).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 				expect(live.getPendingResponseCount()).toBe(0);
-				expect(live.eventsOfType("agent_end").length).toBeGreaterThan(1);
-				if (outcome === "resume-error") expect(live.session.goalState.continuationsUsed).toBe(1);
 			} finally {
+				unsubscribe();
 				live.cleanup();
 			}
 		},
@@ -6729,13 +6823,223 @@ describe("mesh worker persistence", () => {
 		}
 	}
 
-	async function stoppedFixture(options: Parameters<typeof createHarness>[0] = {}): Promise<StopFixture> {
+	async function startDaemonFixtureGoal(
+		live: Harness,
+		objective: string,
+		responses: Parameters<Harness["setResponses"]>[0],
+		maxTurns = 2,
+	): Promise<void> {
+		const settled = createDeferred();
+		let failure: string | undefined;
+		live.setResponses([
+			fauxAssistantMessage(
+				JSON.stringify({
+					criteria: [{ id: "file", kind: "artifact", path: "result" }],
+					exclusions: [],
+					stopAndAsk: [],
+				}),
+			),
+			...responses,
+		]);
+		await live.session.promptFromGoalEditor(`/goal ${objective}`, undefined, {
+			editor: async () => JSON.stringify({ objective, doneCondition: "result exists", maxTurns }),
+			confirm: async () => true,
+			notify: (message: string) => {
+				failure = message;
+			},
+			settled: settled.resolve,
+		});
+		await settled.promise;
+		if (failure) throw new Error(failure);
+	}
+
+	it.each(["active", "paused"] as const)("#268 AC-30: native heartbeat firing while %s", async (status) => {
+		const { live, h, state } = await liveFixture({
+			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
+		});
+		const daemon = h.internals as typeof h.internals & {
+			cronStore: AgentCronJobStore;
+			createRlmHeartbeatForState(
+				state: ActiveSessionState,
+				input: { instruction: string; interval?: string },
+			): Promise<AgentCronJob>;
+			runCronJob(job: AgentCronJob): Promise<"skipped" | undefined>;
+		};
+		expect(
+			daemon.cronStore.registerSessionArtifact(live.session.sessionId, live.sessionManager.getSessionArtifactDir()!),
+		).toBe(true);
+		const objective = "verify the release artifact";
+		const instruction = "inspect the published artifact";
+		const createHeartbeat = () =>
+			live.session.handleRlmHeartbeatHostRequest("rlm_heartbeat.create", {
+				instruction,
+				interval: "1h",
+			});
+		live.session.setRlmHeartbeatController({
+			listRlmHeartbeats: () => daemon.cronStore.listRlmHeartbeats(state.activeSessionId),
+			createRlmHeartbeat: (input) => daemon.createRlmHeartbeatForState(state, input),
+			updateRlmHeartbeat: async () => undefined,
+			deleteRlmHeartbeat: async () => undefined,
+		});
+		// The normal mesh-wait boundary holds the automatic successor until delivery.
+		live.session.setMeshFollowUpPending(true);
+		try {
+			const created = createDeferred();
+			let creation: unknown;
+			await startDaemonFixtureGoal(live, objective, [
+				async () => {
+					if (status === "active") {
+						try {
+							await createHeartbeat();
+						} catch (error) {
+							creation = error;
+						}
+					}
+					created.resolve();
+					return fauxAssistantMessage("initial progress");
+				},
+			]);
+			await created.promise;
+			await live.session.waitForSessionInputIdle();
+			if (status === "paused") {
+				await live.session.promptFromGoalEditor("/goal pause");
+				expect(live.session.goalState.status).toBe("paused");
+				await createHeartbeat();
+			} else if (creation) {
+				throw creation;
+			}
+			const [job] = daemon.cronStore.listRlmHeartbeats(state.activeSessionId);
+			expect(job).toMatchObject({ source: "rlm_heartbeat", prompt: instruction });
+			const attempts: Array<{ reminder: boolean; turns: number | undefined; input: string }> = [];
+			const answer = (retry: boolean) => (context: Context) => {
+				const saved = restoreGoalState(readSavedSessionBranch(live.session.sessionFile!));
+				const input = context.messages.map(getMessageText).join("\n");
+				attempts.push({ reminder: input.includes(objective), turns: saved.turnsUsed, input });
+				return retry
+					? fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })
+					: fauxAssistantMessage("artifact inspected");
+			};
+			live.setResponses(status === "active" ? [answer(true), answer(false)] : [answer(false)]);
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date(job.nextRunAt!));
+			await expect(daemon.runCronJob(job)).resolves.toBeUndefined();
+			await live.session.waitForSessionInputIdle();
+			expect(attempts).toEqual(
+				status === "active"
+					? Array.from({ length: 2 }, () => ({
+							reminder: true,
+							turns: 2,
+							input: expect.stringContaining(instruction),
+						}))
+					: [{ reminder: false, turns: 1, input: expect.stringContaining(instruction) }],
+			);
+			expect(live.session.goalState.status).toBe(status === "active" ? "limit_reached" : "paused");
+		} finally {
+			vi.useRealTimers();
+			live.cleanup();
+		}
+	});
+
+	it.each(["native", "cotal"] as const)(
+		"#268 AC-9 counts %s input only while the goal is active",
+		async (transport) => {
+			const { live, h, receive } = await liveFixture();
+			const sender = await createHarness({
+				persistSession: true,
+				rlmDepth: 1,
+				api: "ac9-worker",
+				provider: "ac9-worker",
+			});
+			const state = makeState("sender", "target");
+			state.runtime = {
+				...state.runtime,
+				session: sender.session,
+				metadata: { ...state.runtime.metadata, parentSessionId: live.session.sessionId },
+			} as ActiveSessionState["runtime"];
+			h.internals.sessions.set("sender", state);
+			h.internals.agentMessageTransport = transport;
+			const daemon = h.internals as unknown as {
+				createAgentMessageController(getState: () => ActiveSessionState): AgentSessionMessageController;
+			};
+			const idle = () => live.session.waitForSessionInputIdle();
+			const send = async (id: string, message: string) => {
+				if (transport === "native") {
+					const receipt = await daemon
+						.createAgentMessageController(() => state)
+						.sendAgentMessage({ target: "target", message });
+					expect(receipt).toMatchObject({ deliveryStatus: "delivered", message });
+				} else {
+					await receive({
+						message,
+						fromRelationship: "child",
+						cotal: { id, deliveryCount: 1, attemptToken: id },
+					});
+				}
+				await idle();
+			};
+			const seen: { turnsUsed?: number; messages: string[] }[] = [];
+			const observe = (context: Context) => {
+				const entries = SessionManager.open(live.session.sessionFile!).getEntries();
+				seen.push({
+					turnsUsed: restoreGoalState(entries).turnsUsed,
+					messages: context.messages.map(getMessageText),
+				});
+				return fauxAssistantMessage("Ordinary message handled.");
+			};
+			try {
+				// Keep the native idle goal continuation behind the existing mesh boundary.
+				live.session.setMeshFollowUpPending(true);
+				await startDaemonFixtureGoal(live, "delivery goal", [observe, observe, observe], 4);
+				await idle();
+				await send("delivery-active", "delivery while active");
+				await live.session.promptFromGoalEditor("/goal pause");
+				await send("delivery-paused", "delivery while paused");
+				expect(seen.map(({ turnsUsed }) => turnsUsed)).toEqual([1, 2, 2]);
+				const marker = "Continue working toward the active thread goal.";
+				const reminders = seen.map(({ messages }) => messages.filter((text) => text.includes(marker)));
+				expect(reminders.map((messages) => messages.length)).toEqual([1, 1, 0]);
+				expect(reminders[1]).toEqual(reminders[0]);
+				expect(seen[1].messages.join("\n").split("delivery while active")).toHaveLength(2);
+				expect(seen[2].messages.join("\n").split("delivery while paused")).toHaveLength(2);
+				expect(live.session.goalState).toMatchObject({ status: "paused", turnsUsed: 2 });
+				expect(
+					live.sessionManager
+						.getEntries()
+						.filter((entry) => entry.type === "custom_message" && entry.customType === AGENT_MESSAGE_CUSTOM_TYPE),
+				).toMatchObject([
+					{ details: { fromRelationship: "child", message: "delivery while active" } },
+					{ details: { fromRelationship: "child", message: "delivery while paused" } },
+				]);
+			} finally {
+				sender.cleanup();
+				live.cleanup();
+			}
+		},
+	);
+
+	async function stoppedFixture(
+		options: Parameters<typeof createHarness>[0] = {},
+		goalObjective?: string,
+	): Promise<StopFixture> {
 		const fixture = await liveFixture(options, true);
 		const { live, started, release } = fixture;
 		try {
-			live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
-			const running = live.session.prompt("work to stop");
-			await started.promise;
+			const blocked = fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" });
+			const running = (async () => {
+				if (goalObjective !== undefined) {
+					await startDaemonFixtureGoal(live, goalObjective, [blocked]);
+					await live.session.waitForSessionInputIdle();
+				} else {
+					live.setResponses([blocked]);
+					await live.session.prompt("work to stop");
+				}
+			})();
+			await Promise.race([
+				started.promise,
+				running.then(() => {
+					throw new Error("The wait tool was not reached.");
+				}),
+			]);
 			const stopping = live.session.abort({ userStop: true });
 			release.resolve();
 			await stopping;
@@ -6931,20 +7235,33 @@ describe("mesh worker persistence", () => {
 	});
 
 	function compactingStoppedFixture() {
-		return stoppedFixture({
-			initialGoal: { objective: "finish after compacting" },
-			settings: { compaction: { keepRecentTokens: 1 } },
-			extensionFactories: [
-				(pi) =>
-					pi.on("session_before_compact", async (event) => ({
-						compaction: {
-							summary: "compacted work",
-							firstKeptEntryId: event.preparation.firstKeptEntryId,
-							tokensBefore: event.preparation.tokensBefore,
+		return stoppedFixture(
+			{
+				tools: [
+					{
+						name: "ipython",
+						label: "Unused ipython",
+						description: "Fixture",
+						parameters: Type.Object({}),
+						execute: async () => {
+							throw new Error("Unexpected kernel call");
 						},
-					})),
-			],
-		});
+					},
+				],
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) =>
+						pi.on("session_before_compact", async (event) => ({
+							compaction: {
+								summary: "compacted work",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						})),
+				],
+			},
+			"finish after compacting",
+		);
 	}
 
 	it("AC-13 compaction keeps the user-stop wait while the stopped goal is paused", async () => {
@@ -7123,21 +7440,8 @@ describe("mesh worker persistence", () => {
 		]);
 		let bashWork: Promise<unknown> | undefined;
 		const { live } = await liveFixture({
-			initialGoal: { objective: "stopped goal" },
 			rlmDepth: 0,
 			rlmMaxDepth: 1,
-			tools: [
-				{
-					name: "ipython",
-					label: "ipython",
-					description: "faux goal completion",
-					parameters: Type.Object({}),
-					execute: async () => {
-						live.session.handleGoalHostRequest("goal.complete");
-						return { content: [{ type: "text", text: "complete" }], details: {} };
-					},
-				},
-			],
 			subagentRuntimeHost: {
 				createRlmSubagentRuntime: async () => ({ session: child.session }),
 				deleteRlmSubagentRuntime: async () => {},
@@ -7146,12 +7450,12 @@ describe("mesh worker persistence", () => {
 		try {
 			await live.session.runRlmChild("child work", { name: "stop-fixture-child" });
 			await entered.promise;
-			live.setResponses([
+			await startDaemonFixtureGoal(live, "stopped goal", [
 				fauxAssistantMessage("waiting for child"),
-				fauxAssistantMessage(fauxToolCall("ipython", {}), { stopReason: "toolUse" }),
-				fauxAssistantMessage("goal complete"),
+				fauxAssistantMessage("Unexpected goal continuation"),
+				fauxAssistantMessage("Unexpected follow-up"),
 			]);
-			await live.session.prompt("work with a child");
+			await live.session.waitForSessionInputIdle();
 			expect(live.session.hasRunningRlmChildren()).toBe(true);
 			expect(live.session.goalState.continuationsUsed).toBe(0);
 			const bashEntered = createDeferred();

@@ -12,6 +12,7 @@ import {
 import type { AgentSessionEvent } from "../core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../core/agent-session-config.js";
 import { type AgentCronJob, formatAgentCronJob } from "../core/cron-jobs.js";
+import type { GoalState } from "../core/goals.js";
 import { sessionArtifactFiles } from "../core/session-file-actions.js";
 import { canonicalSessionPath } from "../core/session-lease.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../core/session-manager.js";
@@ -367,7 +368,7 @@ async function runDaemonClientCommand(parsed: ParsedDaemonClientCommand): Promis
 		return;
 	}
 	const client = new DaemonClient(parsed.socketPath);
-	await client.connect();
+	if (parsed.command !== "create") await client.connect();
 
 	try {
 		switch (parsed.command) {
@@ -618,10 +619,6 @@ function parseSessionArgs(args: string[]): ParsedSessionArgs {
 	}
 
 	const name = nameParts.join(" ").trim();
-	// Validate: --goal-token-budget without --goal is an error.
-	if (config.initialGoal?.tokenBudget !== undefined && !config.initialGoal.objective) {
-		throw new Error("--goal-token-budget requires --goal");
-	}
 	return {
 		daemonArgs,
 		name: name || undefined,
@@ -648,6 +645,11 @@ function parseSessionOption(
 	const arg = args[index];
 	if (!arg?.startsWith("-")) {
 		return undefined;
+	}
+
+	const option = arg.split("=", 1)[0];
+	if (option === "--goal" || option === "--goal-token-budget") {
+		throw new Error(`${option} requires an interactive terminal. Use /goal in the interactive editor.`);
 	}
 
 	const readValue = (optionName = arg): string => requireOptionValue(args, index, optionName);
@@ -769,30 +771,6 @@ function parseSessionOption(
 		case "-nc":
 			config.noContextFiles = true;
 			return boolean(arg);
-		case "--goal": {
-			const value = readValue(arg);
-			if (!value.trim()) {
-				throw new Error("--goal requires a non-empty objective");
-			}
-			config.initialGoal = { objective: value, tokenBudget: config.initialGoal?.tokenBudget };
-			// Session-specific flag: do NOT propagate to daemon startup args.
-			// The goal is sent per-create via the config in the daemon request,
-			// so a later no-goal create is not contaminated.
-			return { consumed: 1 };
-		}
-		case "--goal-token-budget": {
-			const value = readValue(arg);
-			const budget = Number(value);
-			if (!Number.isInteger(budget) || budget <= 0) {
-				throw new Error("--goal-token-budget must be a positive integer");
-			}
-			config.initialGoal = {
-				objective: config.initialGoal?.objective ?? "",
-				tokenBudget: budget,
-			};
-			// Session-specific flag: do NOT propagate to daemon startup args.
-			return { consumed: 1 };
-		}
 		case "--foreground":
 		case "--no-detach":
 		case "--background":
@@ -898,6 +876,7 @@ export async function runStart(
 	parsed: ParsedDaemonClientCommand,
 	options: { readonly quiet?: boolean } = {},
 ): Promise<void> {
+	const sessionArgs = parseSessionArgs(parsed.positionals);
 	ensureSharedDefaultDaemonSocketDir(parsed.socketPath);
 	if (await canConnectToDaemon(new DaemonClient(parsed.socketPath), 250)) {
 		if (!options.quiet) console.log(`Daemon already running on ${parsed.socketPath}`);
@@ -909,7 +888,6 @@ export async function runStart(
 		throw new Error("Cannot determine current CLI entrypoint for daemon launch");
 	}
 
-	const sessionArgs = parseSessionArgs(parsed.positionals);
 	const daemonArgs = [
 		...process.execArgv,
 		entrypoint,
@@ -1093,6 +1071,7 @@ async function runDelete(client: DaemonClient, parsed: ParsedDaemonClientCommand
 
 async function runCreate(client: DaemonClient, args: string[], json: boolean): Promise<void> {
 	const sessionArgs = parseSessionArgs(args);
+	await client.connect();
 	const response = await client.request({
 		type: "create",
 		name: sessionArgs.name,
@@ -1672,7 +1651,7 @@ class DaemonAttachTerminal {
 		switch (message.type) {
 			case "daemon_hello":
 				return;
-			case "session_attached":
+			case "session_attached": {
 				this.isStreaming = message.state.isStreaming;
 				this.writeLine(chalk.bold(`Attached to ${message.state.sessionName ?? message.activeSessionId}`));
 				if (message.state.model) {
@@ -1681,6 +1660,8 @@ class DaemonAttachTerminal {
 				if (message.state.sessionFile) {
 					this.writeLine(chalk.dim(`Session: ${message.state.sessionFile}`));
 				}
+				const goal = message.snapshot?.state.goal;
+				if (goal && goal.status !== "idle") this.printGoalStatus(goal);
 				this.printHelp();
 				if (message.messages.length > 0) {
 					this.writeLine(chalk.bold("Transcript"));
@@ -1688,6 +1669,7 @@ class DaemonAttachTerminal {
 				}
 				this.rl?.prompt();
 				return;
+			}
 			case "session_event":
 				if (message.event.type !== "refine_complete") {
 					this.handleSessionEvent(message.event);
@@ -1702,17 +1684,20 @@ class DaemonAttachTerminal {
 				}
 				this.rl?.prompt();
 				return;
-			case "session_resynced":
+			case "session_resynced": {
 				this.isStreaming = message.snapshot.state.isStreaming;
 				this.writeLine(
 					chalk.dim(`Session resynchronized: ${message.snapshot.state.sessionName ?? message.activeSessionId}`),
 				);
+				const resyncedGoal = message.snapshot.state.goal;
+				if (resyncedGoal && resyncedGoal.status !== "idle") this.printGoalStatus(resyncedGoal);
 				if (message.snapshot.messages.length > 0) {
 					this.writeLine(chalk.bold("Transcript"));
 					this.printTranscript(message.snapshot.messages);
 				}
 				this.rl?.prompt();
 				return;
+			}
 			case "session_detached":
 				return;
 			case "session_closed":
@@ -1788,7 +1773,7 @@ class DaemonAttachTerminal {
 				this.writeLine(chalk.dim(`Subagent ${event.child.label}: ${event.child.status}`));
 				return;
 			case "goal_update":
-				this.writeLine(chalk.dim(`Goal: ${event.goal.status}`));
+				this.printGoalStatus(event.goal);
 				return;
 			case "refine_failed":
 				this.writeLine(chalk.red(`Refinement failed: ${event.error}`));
@@ -1815,6 +1800,51 @@ class DaemonAttachTerminal {
 		const body = getMessageText(message).trim();
 		const label = formatRole(role);
 		this.writeLine(body ? `${label}\n${indent(body)}` : `${label} ${chalk.dim("[no text content]")}`);
+	}
+
+	private printGoalStatus(goal: GoalState): void {
+		if (goal.status === "active" || goal.status === "paused") {
+			const turns =
+				goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+					? `${goal.turnsUsed}/${goal.maxTurns}${goal.status === "active" ? " turns" : ""}`
+					: "turns unavailable";
+			const parts = [`Goal ${goal.status}`, turns];
+			if (
+				goal.status === "paused" &&
+				goal.contract &&
+				goal.turnsUsed !== undefined &&
+				goal.maxTurns !== undefined &&
+				goal.turnsUsed < goal.maxTurns
+			) {
+				parts.push("/goal resume in the TUI");
+			}
+			const reason = goal.lastReason ?? goal.lastError;
+			if (reason) parts.push(reason);
+			else if (goal.status === "paused" && !goal.contract)
+				parts.push("Use /goal in the TUI to review and confirm it.");
+			if (goal.tokenBudget !== undefined) parts.push(`${goal.tokensUsed} / ${goal.tokenBudget} tokens`);
+			this.writeLine(chalk.dim(parts.join(" · ")));
+			return;
+		}
+		if (goal.status !== "limit_reached" && goal.status !== "budget_limited") {
+			this.writeLine(chalk.dim(`Goal: ${goal.status}`));
+			return;
+		}
+		const parts: string[] = [goal.status];
+		const reason = goal.lastReason ?? goal.lastError;
+		if (reason) parts.push(reason);
+		parts.push(
+			goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+				? `${goal.turnsUsed} / ${goal.maxTurns} turns`
+				: "turns unavailable",
+		);
+		if (goal.tokenBudget !== undefined) parts.push(`${goal.tokensUsed} / ${goal.tokenBudget} tokens`);
+		if (goal.status === "limit_reached") {
+			parts.push("Not verified. Use /goal extend <turns> in the TUI to add turns.");
+		} else {
+			parts.push("Not verified. Use the TUI to review the goal.");
+		}
+		this.writeLine(chalk.dim(`Goal: ${parts.join(" — ")}`));
 	}
 
 	private printHelp(): void {

@@ -8,14 +8,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../src/config.js";
 import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import type { ExtensionToolContext, ToolDefinition } from "../../src/core/extensions/types.js";
+import { emptyGoalState, GOAL_INTAKE_REQUIRED_REASON, type GoalState } from "../../src/core/goals.js";
 import type { ExecuteResult } from "../../src/core/kernel/index.js";
 import { McpManager } from "../../src/core/mcp/mcp-manager.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "../../src/core/tools/acp-mcp.js";
 import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
-import { PRIME_AGENT_META_NAMESPACE } from "../../src/modes/acp/acp-meta.js";
+import { PRIME_AGENT_META_NAMESPACE, type PrimeAgentSessionMeta } from "../../src/modes/acp/acp-meta.js";
 import { runAcpModeWithConnection } from "../../src/modes/acp/index.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { createHarness, type Harness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 /**
  * Feature-preservation suite for ACP mode.
@@ -56,7 +58,11 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<vo
 	throw new Error("timed out waiting for the expected ACP updates");
 }
 
-async function connectAcp(harness: Harness, existing?: InProcessAgentConnection): Promise<AcpFixture> {
+async function connectAcp(
+	harness: Harness,
+	existing?: InProcessAgentConnection,
+	onUpdate?: (update: acp.SessionUpdate) => void,
+): Promise<AcpFixture> {
 	const connection = existing ?? new InProcessAgentConnection(runtimeHostFor(harness.session));
 	const toAgent = new TransformStream<Uint8Array, Uint8Array>();
 	const toClient = new TransformStream<Uint8Array, Uint8Array>();
@@ -70,6 +76,7 @@ async function connectAcp(harness: Harness, existing?: InProcessAgentConnection)
 		.client({ name: "feature-client" })
 		.onNotification("session/update", (ctx: any) => {
 			updates.push(ctx.params);
+			onUpdate?.(ctx.params.update);
 		})
 		.connect(acp.ndJsonStream(toAgent.writable, toClient.readable));
 
@@ -395,24 +402,113 @@ describe("ACP mode preserves prime-agent features", () => {
 	}, 60_000);
 
 	it("surfaces real goal state transitions to the ACP client", async () => {
-		const harness = await createHarness({ initialGoal: { objective: "ship ACP mode" } });
-		harness.setResponses([fauxAssistantMessage("working on it")]);
-		const fixture = await connectAcp(harness);
+		const harness = await createHarness({ persistSession: true });
+		try {
+			harness.setResponses([
+				fauxAssistantMessage(
+					JSON.stringify({
+						criteria: [{ id: "file", kind: "artifact", path: "marker" }],
+						exclusions: [],
+						stopAndAsk: [],
+					}),
+				),
+				fauxAssistantMessage("Progress, remaining work and next step."),
+			]);
+			const reachedLimit = createDeferred();
+			const fixture = await connectAcp(harness, undefined, (update) => {
+				const meta = update._meta?.[PRIME_AGENT_META_NAMESPACE] as PrimeAgentSessionMeta | undefined;
+				if (meta?.goal?.status === "limit_reached") reachedLimit.resolve();
+			});
+			const preview = createDeferred();
+			await harness.session.promptFromGoalEditor("/goal ship ACP mode", undefined, {
+				editor: async () =>
+					JSON.stringify({ objective: "ship ACP mode", doneCondition: "marker exists", maxTurns: 1 }),
+				confirm: async () => true,
+				notify: () => {},
+				settled: preview.resolve,
+			});
+			await preview.promise;
+			await harness.session.waitForSessionInputIdle();
+			expect(harness.session.goalState.status).toBe("limit_reached");
+			await reachedLimit.promise;
+			const goals = fixture.metaOf("goal");
+			expect(goals).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ status: "active", objective: "ship ACP mode", turnsUsed: 0, maxTurns: 1 }),
+				]),
+			);
+			expect(goals.at(-1)).toMatchObject({
+				status: "limit_reached",
+				objective: "ship ACP mode",
+				turnsUsed: 1,
+				maxTurns: 1,
+				reason: expect.stringContaining("Not verified"),
+				nextAction: expect.stringContaining("interactive editor"),
+			});
+			expect(harness.getPendingResponseCount()).toBe(0);
 
-		// A seeded goal keeps requesting continuations, so this turn eventually
-		// exhausts the faux queue and fails. The assertion is that goal state
-		// reaches the client, which happens on the first turn either way.
-		const turn = fixture.agent
-			.request("session/prompt", { sessionId: fixture.sessionId, prompt: [{ type: "text", text: "start" }] })
-			.catch(() => undefined);
-		await waitFor(() => fixture.metaOf("goal").length > 0);
-		await turn;
-
-		const goals = fixture.metaOf("goal");
-		expect(goals.length, "goal state must reach the ACP client").toBeGreaterThan(0);
-		expect(goals.at(-1)).toMatchObject({ objective: "ship ACP mode" });
-		harness.cleanup();
+			const exhausted = harness.session.goalState;
+			harness.setResponses([fauxAssistantMessage("must not be used")]);
+			await expect(
+				fixture.agent.request("session/prompt", {
+					sessionId: fixture.sessionId,
+					prompt: [{ type: "text", text: "/goal extend 2" }],
+				}),
+			).rejects.toMatchObject({
+				data: {
+					details: expect.stringContaining("Use /goal in the interactive editor to authorize goal controls"),
+				},
+			});
+			expect(harness.session.goalState).toEqual(exhausted);
+			expect(harness.getPendingResponseCount()).toBe(1);
+		} finally {
+			harness.cleanup();
+		}
 	}, 60_000);
+
+	it("review: points a paused confirmed ACP goal to the resume command", async () => {
+		const harness = await createHarness({ persistSession: true });
+		try {
+			harness.session.setMeshFollowUpPending(true);
+			const paused = createDeferred();
+			const fixture = await connectAcp(harness, undefined, (update) => {
+				const meta = update._meta?.[PRIME_AGENT_META_NAMESPACE] as PrimeAgentSessionMeta | undefined;
+				if (meta?.goal?.status === "paused") paused.resolve();
+			});
+			harness.setResponses([
+				fauxAssistantMessage(
+					JSON.stringify({
+						criteria: [{ id: "file", kind: "artifact", path: "result" }],
+						exclusions: [],
+						stopAndAsk: [],
+					}),
+				),
+				fauxAssistantMessage("One step."),
+			]);
+			const installed = createDeferred();
+			await harness.session.promptFromGoalEditor("/goal ship ACP mode", undefined, {
+				editor: async () =>
+					JSON.stringify({ objective: "ship ACP mode", doneCondition: "result exists", maxTurns: 3 }),
+				confirm: async () => true,
+				notify: () => {},
+				settled: installed.resolve,
+			});
+			await installed.promise;
+			await harness.session.waitForSessionInputIdle();
+			await harness.session.promptFromGoalEditor("/goal pause");
+			await harness.session.waitForSessionInputIdle();
+			expect(harness.session.goalState.status).toBe("paused");
+			await paused.promise;
+			expect(fixture.metaOf("goal").at(-1)).toMatchObject({
+				status: "paused",
+				turnsUsed: 1,
+				maxTurns: 3,
+				nextAction: expect.stringContaining("/goal resume"),
+			});
+		} finally {
+			harness.cleanup();
+		}
+	});
 
 	it("surfaces a real /refine outcome to the ACP client", async () => {
 		// Global refinement writes under the agent dir. Use the real env var name
@@ -753,29 +849,88 @@ describe("ACP mode preserves prime-agent features", () => {
 		harness.cleanup();
 	}, 30_000);
 
-	it("advertises prime-agent capabilities without polluting the ACP object root", async () => {
+	const goalAtInitialize = {
+		...emptyGoalState(),
+		objective: "Ship ACP mode",
+		contract: { revision: "r1", doneCondition: "marker exists", criteria: [], exclusions: [], stopAndAsk: [] },
+		turnsUsed: 1,
+		maxTurns: 3,
+	} satisfies GoalState;
+
+	it.each([
+		{ name: "unavailable", goal: undefined, expected: undefined },
+		{
+			name: "active",
+			goal: { ...goalAtInitialize, active: true, status: "active" as const },
+			expected: { status: "active", turnsUsed: 1, maxTurns: 3 },
+		},
+		{
+			name: "confirmed pause",
+			goal: { ...goalAtInitialize, status: "paused" as const, lastReason: "No goal-owned work remains." },
+			expected: { status: "paused", turnsUsed: 1, maxTurns: 3, nextAction: expect.stringContaining("/goal resume") },
+		},
+		{
+			name: "legacy pause",
+			goal: { ...emptyGoalState(), status: "paused" as const, lastReason: GOAL_INTAKE_REQUIRED_REASON },
+			expected: { status: "paused", nextAction: expect.stringContaining("review the goal") },
+		},
+		{
+			name: "turn limit",
+			goal: { ...goalAtInitialize, status: "limit_reached" as const, turnsUsed: 3, lastReason: "Not verified." },
+			expected: {
+				status: "limit_reached",
+				turnsUsed: 3,
+				maxTurns: 3,
+				reason: "Not verified.",
+				nextAction: expect.stringContaining("/goal extend"),
+			},
+		},
+	])("reports $name goal on initialize without a session request or event", async ({ goal, expected }) => {
 		const harness = await createHarness();
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
+		const state = await connection.getState();
+		const getState = vi.spyOn(connection, "getState");
+		if (goal) getState.mockResolvedValue({ ...state, goal });
+		else getState.mockRejectedValue(new Error("State unavailable"));
 		const toAgent = new TransformStream<Uint8Array, Uint8Array>();
 		const toClient = new TransformStream<Uint8Array, Uint8Array>();
-		void runAcpModeWithConnection(connection, {
+		const modeDone = runAcpModeWithConnection(connection, {
 			stream: acp.ndJsonStream(toClient.writable, toAgent.readable),
-		} as any);
-		const handle = acp.client({ name: "caps" }).connect(acp.ndJsonStream(toAgent.writable, toClient.readable));
-		const init = await handle.agent.request("initialize", {
-			protocolVersion: acp.PROTOCOL_VERSION,
-			clientCapabilities: {},
 		});
-
-		expect(init.agentInfo).toMatchObject({ name: "prime-agent" });
-		expect(typeof init.agentInfo?.version).toBe("string");
-		// Namespaced only: unknown root keys are reserved for future ACP fields.
-		expect(init._meta).toHaveProperty(PRIME_AGENT_META_NAMESPACE);
-		expect(Object.keys(init.agentCapabilities ?? {})).not.toContain("subagents");
-		// close is advertised, so a client knows it may release the session slot.
-		expect(init.agentCapabilities?.sessionCapabilities?.close).toBeDefined();
-		harness.cleanup();
-	}, 30_000);
+		const onUpdate = vi.fn();
+		const handle = acp
+			.client({ name: "caps" })
+			.onNotification("session/update", onUpdate)
+			.connect(acp.ndJsonStream(toAgent.writable, toClient.readable));
+		try {
+			const init = await handle.agent.request("initialize", {
+				protocolVersion: acp.PROTOCOL_VERSION,
+				clientCapabilities: {},
+			});
+			expect(init.agentInfo).toMatchObject({ name: "prime-agent", version: expect.any(String) });
+			expect(init.agentCapabilities?.loadSession).toBe(false);
+			expect(init.agentCapabilities?.sessionCapabilities?.close).toBeDefined();
+			expect(init.agentCapabilities).not.toHaveProperty("subagents");
+			expect(init).not.toHaveProperty("goal");
+			expect(init._meta).toHaveProperty(PRIME_AGENT_META_NAMESPACE);
+			const status = (init._meta?.[PRIME_AGENT_META_NAMESPACE] as { goal?: unknown } | undefined)?.goal;
+			if (expected) {
+				expect(status).toMatchObject(expected);
+				if (!("turnsUsed" in expected)) {
+					expect(status).not.toHaveProperty("turnsUsed");
+					expect(status).not.toHaveProperty("maxTurns");
+				}
+			} else {
+				expect(status).toBeUndefined();
+			}
+			expect(onUpdate).not.toHaveBeenCalled();
+		} finally {
+			handle.close();
+			await toAgent.writable.close().catch(() => undefined);
+			await modeDone;
+			harness.cleanup();
+		}
+	});
 });
 
 /** ACP `session/new` against an arbitrary cwd, which `connectAcp` pins to the harness temp dir. */

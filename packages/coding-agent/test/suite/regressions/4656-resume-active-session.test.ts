@@ -269,6 +269,7 @@ describe("ENG-4656 active session resume", () => {
 		});
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			clients: new Set([movingClient, sourcePeer, targetPeer]),
+			goalUiFlows: new Map(),
 			findWorker: vi.fn(async () => ({ worker: targetWorker, summary: targetSummary })),
 			reserveSnapshotStream: vi.fn(() => {
 				operations.push("reserve");

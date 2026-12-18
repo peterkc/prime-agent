@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { findAgentTraceFiles } from "../../src/core/agent-traces.js";
 import { computeOwnAndTotalUsage, loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
+import { GOAL_INTAKE_REQUIRED_REASON } from "../../src/core/goals.js";
 import { acquireSessionDeleteLeases, deleteSessionFile } from "../../src/core/session-file-actions.js";
 import {
 	acquireSessionLease,
@@ -637,10 +638,22 @@ describe("rotation state", () => {
 			});
 			onTestFinished(() => coldNative.cleanup());
 			expect(coldNative.session.goalState).toEqual(warmNative.session.goalState);
+			// D9 and FR-14 pause retained legacy goals for fresh intake without losing accounting.
 			expect(coldNative.session.goalState).toMatchObject({
-				status: goalStatus === "cleared" ? "idle" : goalStatus,
+				active: false,
+				status: goalStatus === "cleared" ? "idle" : "paused",
 				tokensUsed: goalStatus === "cleared" ? 0 : 21,
 			});
+			if (goalStatus !== "cleared") {
+				expect(coldNative.session.goalState).toMatchObject({
+					goalId: "fixture-goal",
+					objective: "preserve the goal",
+					tokenBudget: 100,
+					timeUsedSeconds: 3,
+					continuationsUsed: 2,
+					lastReason: GOAL_INTAKE_REQUIRED_REASON,
+				});
+			}
 			for (const view of [coldNative, warmNative]) expect(view.session.rlmMaxDepth).toBe(4);
 			expect(coldNative.session.getOwnUsageSummary()).toEqual(warmNative.session.getOwnUsageSummary());
 			expect(coldNative.faux.state.callCount).toBe(0);

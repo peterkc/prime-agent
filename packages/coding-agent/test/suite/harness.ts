@@ -28,7 +28,7 @@ import {
 	bindSessionWriterLease,
 	SESSION_LEASES_ENABLED_ENV,
 } from "../../src/core/session-lease.js";
-import { SessionManager } from "../../src/core/session-manager.js";
+import { loadEntriesFromFile, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import type { ExtensionFactory, ResourceLoader } from "../../src/index.js";
@@ -123,6 +123,21 @@ function createTempDir(): string {
 	const tempDir = join(tmpdir(), `pi-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
 	return tempDir;
+}
+
+/** Read the saved leaf branch without repairing or rewriting the test session. */
+export function readSavedSessionBranch(path: string): SessionEntry[] {
+	const [header, ...entries] = loadEntriesFromFile(path);
+	if (header?.type !== "session") return [];
+	const sessionEntries = entries.filter((entry) => entry.type !== "session");
+	const byId = new Map(sessionEntries.map((entry) => [entry.id, entry]));
+	const branch: SessionEntry[] = [];
+	let entry = sessionEntries.at(-1);
+	while (entry) {
+		branch.push(entry);
+		entry = entry.parentId ? byId.get(entry.parentId) : undefined;
+	}
+	return branch.reverse();
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {

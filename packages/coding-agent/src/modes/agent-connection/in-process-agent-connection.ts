@@ -359,7 +359,19 @@ export class InProcessAgentConnection implements AgentConnection {
 		// In-process extension UI requests are handled directly by InteractiveMode.
 	}
 
+	async promptFromEditor(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
+		return this.submitPrompt(message, options, true);
+	}
+
 	async prompt(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
+		return this.submitPrompt(message, options, false);
+	}
+
+	private async submitPrompt(
+		message: string,
+		options: AgentConnectionPromptOptions | undefined,
+		editor: boolean,
+	): Promise<void> {
 		await new Promise<void>((resolve, reject) => {
 			let settled = false;
 			let accepted = false;
@@ -375,7 +387,8 @@ export class InProcessAgentConnection implements AgentConnection {
 					reject(error);
 				}
 			};
-			const prompt = this.session.prompt(message, {
+			const submit = editor ? this.session.promptFromGoalEditor : this.session.prompt;
+			const prompt = submit.call(this.session, message, {
 				...(options?.images ? { images: options.images } : {}),
 				...(options?.streamingBehavior ? { streamingBehavior: options.streamingBehavior, resumeIfIdle: true } : {}),
 				...(options?.queueIfBusy !== undefined ? { queueIfBusy: options.queueIfBusy } : {}),

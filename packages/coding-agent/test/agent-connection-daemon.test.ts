@@ -445,6 +445,7 @@ class FakeDaemonClient {
 			case "set_scoped_models":
 			case "rename_saved_session":
 			case "extension_ui_response":
+			case "goal_dialog":
 			case "detach":
 				return { type: "response", command: command.type, success: true };
 			case "cancel_rlm_child":
@@ -932,6 +933,165 @@ describe("DaemonAgentConnection", () => {
 			await connection.dispose();
 		}
 	});
+
+	it("checks goal capability on the selected worker without changing ordinary editor input", async () => {
+		const supervisor = new FakeDaemonClient();
+		supervisor.serverCapabilities.add("goal_ui");
+		const direct = new FakeDaemonClient();
+		const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+		const connection = await DaemonAgentConnection.attach(routed, "active-1");
+		try {
+			await expect(connection.promptFromEditor("/goal Ship the release")).rejects.toThrow(
+				"Use an in-process interactive editor.",
+			);
+			await connection.promptFromEditor("/goal status");
+			await connection.promptFromEditor("/goal pause");
+			await connection.promptFromEditor("/goal clear");
+			await connection.promptFromEditor("/goal stop");
+			await connection.promptFromEditor("ordinary editor input");
+			await connection.promptFromEditor("/goal notes\nTreat the rest as ordinary input.");
+			expect(direct.requests.filter(({ type }) => type === "prompt")).toMatchObject([
+				{ message: "/goal status" },
+				{ message: "/goal pause" },
+				{ message: "/goal clear" },
+				{ message: "/goal stop" },
+				{ message: "ordinary editor input" },
+				{ message: "/goal notes\nTreat the rest as ordinary input." },
+			]);
+			expect([...supervisor.requests, ...direct.requests].some(({ type }) => type === "goal_dialog")).toBe(false);
+		} finally {
+			await connection.dispose();
+			routed.close();
+		}
+	});
+
+	it("#268: warns once when daemon /goal intake drops attached images", async () => {
+		const client = new FakeDaemonClient();
+		client.serverCapabilities.add("goal_ui");
+		const connection = await DaemonAgentConnection.attach(asDaemonClient(client), "active-1");
+		const notices: AgentConnectionEvent[] = [];
+		const unsubscribe = connection.subscribe((event) => {
+			if (event.type === "extension_ui_request" && event.request.method === "notify") notices.push(event);
+		});
+		try {
+			const images = [
+				{
+					type: "image" as const,
+					mimeType: "image/png",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII=",
+				},
+			];
+			await connection.promptFromEditor("/goal Ship the release", { images: [...images, ...images] });
+			await connection.promptFromEditor("/goal Ship without images");
+			await connection.promptFromEditor("Inspect this image", { images });
+			expect(client.requests.filter(({ type }) => type === "goal_dialog")).toEqual([
+				{ type: "goal_dialog", activeSessionId: "active-1", text: "/goal Ship the release" },
+				{ type: "goal_dialog", activeSessionId: "active-1", text: "/goal Ship without images" },
+			]);
+			expect(client.requests.filter(({ type }) => type === "prompt")).toMatchObject([
+				{ message: "Inspect this image", images },
+			]);
+			expect(notices).toMatchObject([
+				{
+					request: {
+						method: "notify",
+						payload: {
+							message: expect.stringMatching(/images.*not used.*after the goal starts/i),
+							notifyType: "warning",
+						},
+					},
+				},
+			]);
+		} finally {
+			unsubscribe();
+			await connection.dispose();
+		}
+	});
+
+	it("does not move a pending worker goal reply to the public socket", async () => {
+		const supervisor = new FakeDaemonClient();
+		supervisor.serverCapabilities.add("goal_ui");
+		const direct = new FakeDaemonClient();
+		direct.serverCapabilities.add("goal_ui");
+		const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+		const connection = await DaemonAgentConnection.attach(routed, "active-1");
+		const requests: AgentConnectionEvent[] = [];
+		const unsubscribe = connection.subscribe((event) => {
+			if (event.type === "extension_ui_request") requests.push(event);
+		});
+		try {
+			expect(direct.requests.find(({ type }) => type === "attach")).toMatchObject({
+				capabilities: expect.arrayContaining(["goal_ui"]),
+			});
+			await connection.promptFromEditor("/goal Ship the release");
+			expect(direct.requests.filter(({ type }) => type === "goal_dialog")).toHaveLength(1);
+			const form = {
+				type: "extension_ui_request",
+				id: "goal:direct-flow:request",
+				activeSessionId: "active-1",
+				method: "confirm",
+				payload: {},
+			} as const;
+			direct.emitMessage(form);
+			expect(requests).toHaveLength(1);
+			routed.fallbackToSupervisor();
+			await expect(connection.respondToExtensionUiRequest(form.id, { confirmed: true })).rejects.toThrow(
+				"Open a new goal form.",
+			);
+			expect([...supervisor.requests, ...direct.requests].some(({ type }) => type === "extension_ui_response")).toBe(
+				false,
+			);
+		} finally {
+			unsubscribe();
+			await connection.dispose();
+			routed.close();
+		}
+	});
+
+	it.each(["failed", "rejected"] as const)(
+		"#268: forgets a %s goal reply without dropping other forms",
+		async (outcome) => {
+			const supervisor = new FakeDaemonClient();
+			const direct = new FakeDaemonClient();
+			const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+			const directRequests = vi.spyOn(direct, "request");
+			const formId = "goal:direct-flow:request";
+			const otherId = "goal:other-flow:request";
+			const reply = (requestId: string) => ({
+				type: "extension_ui_response" as const,
+				activeSessionId: "active-1",
+				requestId,
+				response: { confirmed: true },
+			});
+			try {
+				for (const id of [formId, otherId]) {
+					direct.emitMessage({
+						type: "extension_ui_request",
+						id,
+						activeSessionId: "active-1",
+						method: "confirm",
+						payload: {},
+					});
+				}
+				const reason = new Error("Worker did not accept the goal reply");
+				if (outcome === "failed") {
+					const failed = failure(undefined, "extension_ui_response", reason);
+					directRequests.mockResolvedValueOnce(failed);
+					await expect(routed.request(reply(formId))).resolves.toBe(failed);
+				} else {
+					directRequests.mockRejectedValueOnce(reason);
+					await expect(routed.request(reply(formId))).rejects.toBe(reason);
+				}
+				await expect(routed.request(reply(formId))).rejects.toThrow("Open a new goal form.");
+				await expect(routed.request(reply(otherId))).resolves.toMatchObject({ success: true });
+				expect(directRequests.mock.calls.map(([command]) => command)).toEqual([reply(formId), reply(otherId)]);
+				expect(supervisor.requests).toEqual([]);
+			} finally {
+				directRequests.mockRestore();
+				routed.close();
+			}
+		},
+	);
 
 	it("falls back to the supervisor when the direct socket closes during initial attach", async () => {
 		const supervisor = new FakeDaemonClient();

@@ -10,10 +10,13 @@ import {
 	type ServiceTier,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
+import { restoreGoalState } from "../../src/core/goals.js";
+import { SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
 	const normalized: string[] = [];
@@ -944,17 +947,14 @@ describe("AgentSession retry and event characterization", () => {
 	it("re-parks at the wake with the newly reported reset and stops at the park bound", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000, maxParks: 2 }));
 		harness.setResponses([farReset(), farReset(), farReset()]);
-		await promptParked(harness, "/goal finish the task");
+		await promptParked(harness, "finish the task");
 		const reparked = waitForRetryEnds(harness, 2);
 		await fireQuotaWake(harness);
 		await reparked;
 		expect([harness.session.isQuotaParked, quotaPark(harness)?.parkCount]).toEqual([true, 2]);
-		expect(harness.session.goalState.status).toBe("active");
 		const spent = waitForRetryEnds(harness, 3);
-		const goalErrored = waitFor(harness, () => harness.session.goalState.status === "error");
 		await fireQuotaWake(harness);
 		await spent;
-		await goalErrored;
 		expect(harness.session.isQuotaParked).toBe(false);
 		expect(harness.eventsOfType("auto_retry_end").at(-1)?.finalError).toContain("maxWaitMs");
 	});
@@ -1122,22 +1122,84 @@ describe("AgentSession retry and event characterization", () => {
 		expect(quotaEntries(harness, "provider_quota_resume")[0]?.outcome).toBe("wake");
 	});
 
-	it("preserves an active goal across a quota park and resumes its continuation", async () => {
-		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }));
-		const completeGoal = (): AssistantMessage => {
-			harness.session.handleGoalHostRequest("goal.complete", {});
-			return fauxAssistantMessage("Goal complete.");
-		};
-		harness.setResponses([farReset(), fauxAssistantMessage("recovered"), completeGoal]);
-		await promptParked(harness, "/goal finish the task");
-		// The parked turn is the park's pause, not the goal's death.
-		expect([harness.session.isQuotaParked, harness.session.goalState.status]).toEqual([true, "active"]);
-		const goalTurns = assistantTurns(harness);
-		await fireQuotaWake(harness);
-		await goalTurns(); // the wake's resume probe
-		await goalTurns(); // the resumed goal-driven continuation completes the goal
-		expect([harness.session.isQuotaParked, harness.session.goalState.status]).toEqual([false, "complete"]);
-	});
+	function savedGoal(h: Harness) {
+		return restoreGoalState(SessionManager.open(h.session.sessionFile!).getBranch());
+	}
+
+	function goalDraftResponse(): AssistantMessage {
+		return fauxAssistantMessage(
+			JSON.stringify({
+				criteria: [{ id: "verify", kind: "artifact", path: "result" }],
+				exclusions: [],
+				stopAndAsk: [],
+			}),
+		);
+	}
+
+	async function confirmRetryGoal(h: Harness): Promise<void> {
+		const confirmed = createDeferred();
+		await h.session.promptFromGoalEditor("/goal finish the task", undefined, {
+			editor: async () =>
+				JSON.stringify({ objective: "finish the task", doneCondition: "result exists", maxTurns: 2 }),
+			confirm: async () => true,
+			notify: () => {},
+			settled: confirmed.resolve,
+		});
+		await confirmed.promise;
+	}
+
+	it.each(["rate limit", "status-less connection loss"] as const)(
+		"#268 v10: retries an active turn without a second saved debit (%s)",
+		(kind) => checkActiveGoalRetry(kind),
+	);
+
+	async function checkActiveGoalRetry(kind: "rate limit" | "status-less connection loss"): Promise<void> {
+		const h = await parkHarness({ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } }, true);
+		const failure =
+			kind === "rate limit"
+				? { ...rateLimitedFailure(1), content: [] }
+				: fauxAssistantMessage([], { stopReason: "error", errorMessage: "Network connection lost." });
+		const requests: Array<ReturnType<typeof savedGoal>> = [];
+		const deltas: string[][] = [];
+		const streamed: string[] = [];
+		onTestFinished(
+			h.session.subscribe((event) => {
+				if (event.type === "message_update") streamed.push(event.assistantMessageEvent.type);
+				if (event.type === "message_end" && event.message.role === "assistant") deltas.push(streamed.splice(0));
+			}),
+		);
+		h.setResponses([
+			goalDraftResponse(),
+			() => {
+				requests.push(savedGoal(h));
+				return failure;
+			},
+			() => {
+				requests.push(savedGoal(h));
+				return fauxAssistantMessage("Recovered after retry.");
+			},
+			() => {
+				requests.push(savedGoal(h));
+				return fauxAssistantMessage("Final report from a fresh turn.");
+			},
+		]);
+		await confirmRetryGoal(h);
+		await h.session.waitForSessionInputIdle();
+		await h.session.waitForHeadlessIdle();
+
+		expect(deltas[0]).toEqual([]);
+		expect(h.eventsOfType("auto_retry_start").map((event) => event.errorMessage)).toEqual([failure.errorMessage]);
+		expect(h.eventsOfType("auto_retry_end").map((event) => event.success)).toEqual([true]);
+		expect(getAssistantTexts(h).filter(Boolean)).toEqual([
+			"Recovered after retry.",
+			"Final report from a fresh turn.",
+		]);
+		expect(requests.map((state) => state.turnsUsed)).toEqual([1, 1, 2]);
+		expect(requests[0].lastLogicalTurnId).toEqual(expect.any(String));
+		expect(requests[1].lastLogicalTurnId).toBe(requests[0].lastLogicalTurnId);
+		expect(requests[2].lastLogicalTurnId).not.toBe(requests[0].lastLogicalTurnId);
+		expect(savedGoal(h)).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
+	}
 
 	it("does not park while a backup model is configured and available", async () => {
 		const harness = await createHarness({

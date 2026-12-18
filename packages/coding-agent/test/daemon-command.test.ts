@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { repositoryDaemon } from "../src/cli/repository-daemon.js";
 import type * as SessionHosts from "../src/cli/session-hosts.js";
 import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
+import { emptyGoalState } from "../src/core/goals.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
 import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
@@ -343,15 +344,6 @@ describe("daemon command", () => {
 			{ type: "create", sessionPath: "abc123" },
 		],
 		[
-			"passes --goal and --goal-token-budget to the create config",
-			["create", "--goal", "Write tests", "--goal-token-budget", "50000", "my-session"],
-			{
-				type: "create",
-				name: "my-session",
-				config: { initialGoal: { objective: "Write tests", tokenBudget: 50000 } },
-			},
-		],
-		[
 			"supports the send separator after the target for flag-like message text",
 			["send", "worker", "--", "--from", "literal", "--steer"],
 			{
@@ -396,15 +388,29 @@ describe("daemon command", () => {
 		},
 	);
 
+	it.each([
+		["create", "--goal", "Write tests"],
+		["open", "--goal", "Write tests", "--json"],
+		["create", "--goal-token-budget", "100", "--json"],
+		["open", "--goal-token-budget=100"],
+		["start", "--goal=Write tests"],
+	])("#268: daemon %s rejects %s before starting work", async (command, option, ...args) => {
+		const connect = vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect");
+		await expect(
+			handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", command, option, ...args]),
+		).resolves.toBe(true);
+		expect(process.exitCode).toBe(1);
+		expect(console.error).toHaveBeenCalledWith(
+			expect.stringContaining(`${option.split("=")[0]} requires an interactive terminal`),
+		);
+		expect(console.log).not.toHaveBeenCalled();
+		expect(connect).not.toHaveBeenCalled();
+	});
+
 	// Rejected argv must never reach the daemon: a half-parsed command would run the wrong thing.
 	it.each([
 		["rejects unknown send options instead of folding them into the message", ["send", "worker", "--bogus", "hello"]],
 		["rejects extra agent-messages status arguments", ["agent-messages", "pause", "active-1"]],
-		["rejects an empty --goal in daemon create", ["create", "--goal", "  ", "my-session"]],
-		[
-			"rejects --goal-token-budget without --goal in daemon create",
-			["create", "--goal-token-budget", "50000", "my-session"],
-		],
 	])("%s", async (_name, argv) => {
 		await handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", ...argv]);
 
@@ -896,6 +902,97 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		expect(client?.closeListenerCountAtClose).toBe(0);
 	});
 
+	it.each([
+		["attach snapshot", "limit_reached"],
+		["live update", "limit_reached"],
+		["resync snapshot", "limit_reached"],
+		["legacy attach", "idle"],
+		["attach snapshot", "active"],
+		["live update", "paused"],
+		["resync snapshot", "paused"],
+		["attach snapshot", "legacy"],
+	] as const)("prints daemon attach goal status: %s (%s)", async (kind, status) => {
+		const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+		const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const activeSessionId = "active-1";
+		const goal = {
+			...emptyGoalState(),
+			status: status === "legacy" ? ("paused" as const) : status,
+			...(status === "legacy"
+				? { lastReason: "Saved goal needs confirmation. Use /goal." }
+				: { turnsUsed: 2, maxTurns: status === "limit_reached" ? 2 : 3 }),
+			...(status === "limit_reached" ? { lastReason: "Turn cap reached." } : {}),
+			...(status === "paused" || status === "active"
+				? {
+						contract: {
+							revision: "fixture",
+							doneCondition: "ready",
+							criteria: [],
+							exclusions: [],
+							stopAndAsk: [],
+						},
+					}
+				: {}),
+		};
+		const state = makeSessionSummary(activeSessionId, "saved-1", "my-goal");
+		const command = handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", "attach", activeSessionId]);
+		try {
+			await flushPromises();
+			const client = daemonClientMock.instances[0];
+			expect(client?.requests.map((request) => request.type)).toEqual(["attach"]);
+			const attached = {
+				type: "session_attached",
+				activeSessionId,
+				state,
+				messages: [],
+				...(kind === "attach snapshot" ? { snapshot: { state: { goal } } } : {}),
+			};
+			client?.emitMessage(attached);
+			if (kind === "live update") {
+				const event = { type: "goal_update", goal };
+				client?.emitMessage({ type: "session_event", activeSessionId, event });
+			} else if (kind === "resync snapshot") {
+				const resynced = {
+					type: "session_resynced",
+					activeSessionId,
+					snapshot: { state: { ...state, goal }, messages: [] },
+				};
+				client?.emitMessage(resynced);
+			}
+			const text = stripAnsi(output.mock.calls.map(([chunk]) => String(chunk)).join(""));
+			expect(text).toContain("Attached to my-goal");
+			if (kind === "legacy attach") {
+				expect(text).not.toContain("Goal:");
+			} else if (status === "limit_reached") {
+				expect(text).toContain("2 / 2 turns");
+				expect(text).toContain("Turn cap reached.");
+				expect(text).toContain("Not verified");
+				expect(text).toContain("TUI");
+			} else if (status === "legacy") {
+				expect(text).toContain("Goal paused · turns unavailable");
+				expect(text).toContain("needs confirmation");
+				expect(text).not.toContain("/goal resume");
+			} else {
+				expect(text).toContain(`Goal ${status} · 2/3`);
+				if (status === "paused") expect(text).toContain("/goal resume");
+				else expect(text).not.toContain("/goal resume");
+			}
+		} finally {
+			const closed = { type: "session_closed", activeSessionId, reason: "Test complete" };
+			daemonClientMock.instances[0]?.emitMessage(closed);
+			try {
+				await command;
+			} finally {
+				output.mockRestore();
+				if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+				else Reflect.deleteProperty(process.stdin, "isTTY");
+			}
+		}
+		expect(process.exitCode).toBeUndefined();
+		expect(daemonClientMock.instances[0]?.requests.map((request) => request.type)).toEqual(["attach", "detach"]);
+	});
+
 	it("ends json attach when the session closes", async () => {
 		const command = handleDaemonCommand([
 			"daemon",
@@ -1203,54 +1300,6 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 			delay.mockImplementation(original);
 			vi.useRealTimers();
 		}
-	});
-
-	it("does not leak --goal/--goal-token-budget into daemon startup args", async () => {
-		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect").mockRejectedValueOnce(new Error("not started"));
-		spawnMock.calls.length = 0;
-
-		await handleDaemonCommand([
-			"daemon",
-			"--socket",
-			"/tmp/prime-agent-goal-leak-test.sock",
-			"start",
-			"--goal",
-			"Leak test goal",
-			"--goal-token-budget",
-			"100",
-		]);
-
-		expect(spawnMock.calls.length).toBe(1);
-		const spawnArgs = spawnMock.calls[0]!;
-		// The goal flags must NOT appear in the daemon startup args.
-		expect(spawnArgs).not.toContain("--goal");
-		expect(spawnArgs).not.toContain("Leak test goal");
-		expect(spawnArgs).not.toContain("--goal-token-budget");
-		expect(spawnArgs).not.toContain("100");
-	});
-
-	it("does not leak goal into default config for a subsequent no-goal create", async () => {
-		// First create with goal — config has initialGoal.
-		await handleDaemonCommand([
-			"daemon",
-			"--socket",
-			"/tmp/prime-agent.sock",
-			"create",
-			"--goal",
-			"Write tests",
-			"--goal-token-budget",
-			"50000",
-			"first",
-		]);
-		expect(daemonClientMock.instances.at(-1)?.requests[0]).toMatchObject({
-			type: "create",
-			config: { initialGoal: { objective: "Write tests", tokenBudget: 50000 } },
-		});
-
-		// Second create without goal — config must NOT have initialGoal.
-		await handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", "create", "second"]);
-		const secondConfig = daemonClientMock.instances.at(-1)?.requests[0]?.config;
-		expect(secondConfig?.initialGoal).toBeUndefined();
 	});
 
 	it("prints the created session for non-interactive --json open instead of attaching", async () => {

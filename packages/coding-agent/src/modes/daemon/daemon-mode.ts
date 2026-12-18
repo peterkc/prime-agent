@@ -99,6 +99,7 @@ import {
 	resolveHeartbeatStreamingBehavior,
 	shouldDeferHeartbeatCronJob,
 } from "../../core/cron-jobs.js";
+import { type GoalEditorUi, isGoalStatusCommand } from "../../core/goals.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
 import { providerRetryPolicy } from "../../core/provider-retry.js";
@@ -137,6 +138,7 @@ import { resolveSessionPath } from "../../core/session-resolver.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import { SettingsManager } from "../../core/settings-manager.js";
 import { type SideQuestionRun, startSideQuestion } from "../../core/side-question.js";
+import { parseSessionSlashCommand } from "../../core/slash-commands.js";
 import { isProcessAlive, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import { tryAcquireDirLock } from "../../utils/dir-lock.js";
 import { killTrackedDetachedChildren } from "../../utils/shell.js";
@@ -194,6 +196,7 @@ import {
 	type DaemonClientCapability,
 	type DaemonClosingReason,
 	type DaemonCommand,
+	type DaemonExtensionUIResponse,
 	type DaemonOutbound,
 	type DaemonResponse,
 	type DaemonSessionClosedReason,
@@ -201,10 +204,13 @@ import {
 	type DaemonUpdateRestartManifest,
 	type DaemonUpdateRestartSession,
 	failure,
+	type GoalUiReplyMethod,
+	goalUiFlowId,
 	isDaemonCommandEnvelope,
 	isDaemonDialogExtensionUiRequest,
 	isDaemonMutatingCommand,
 	isSessionPlaneDaemonCommand,
+	parseGoalUiReply,
 	salvageDaemonCommandId,
 	success,
 	UPDATE_RESTART_DRAIN_COMMANDS,
@@ -512,6 +518,19 @@ interface MeshMessageObserverGroup {
 	dropped(error: unknown): void;
 }
 
+interface GoalUiFlow {
+	readonly client: DaemonSocketClient;
+	readonly state: ActiveSessionState;
+	readonly isAttached: () => boolean;
+	readonly retire: () => void;
+	pending?: {
+		readonly id: string;
+		readonly method: GoalUiReplyMethod;
+		readonly isCurrent: () => boolean;
+		readonly resolve: (response: DaemonExtensionUIResponse) => void;
+	};
+}
+
 export class AgentDaemon {
 	private server?: Server;
 	private shuttingDown = false;
@@ -543,6 +562,7 @@ export class AgentDaemon {
 	private ownsSocketPath = false;
 	private socketIdentity?: DaemonSocketIdentity;
 	private readonly clients = new Set<DaemonSocketClient>();
+	private readonly goalUiFlows = new Map<string, GoalUiFlow>();
 	private readonly sessions = new Map<string, ActiveSessionState>();
 	private readonly openingSessions = new Map<string, Promise<ActiveSessionState>>();
 	/** Covers path resolution through publication in openingSessions, before the runtime promise exists. */
@@ -947,6 +967,9 @@ export class AgentDaemon {
 	private revokeSupervisorClaim(client: DaemonSocketClient, expected?: BoundSupervisorGenerationClaim): boolean {
 		if (expected && this.supervisorClaims.get(client) !== expected) return false;
 		if (!this.supervisorClaims.delete(client)) return false;
+		for (const flow of this.goalUiFlows.values()) {
+			if (flow.client === client) flow.retire();
+		}
 		if (this.options.worker && this.updateRestart?.owner === client) {
 			this.cancelPreparedUpdateRestart(this.updateRestart.id);
 		}
@@ -1929,6 +1952,7 @@ export class AgentDaemon {
 	}
 
 	private async refreshReplacedSessionState(state: ActiveSessionState): Promise<void> {
+		this.retireGoalUiForSession(state);
 		this.acpMcpOwners?.delete(state.activeSessionId);
 		for (const client of state.clients) {
 			this.abortSideQuestionsFor(client, state.activeSessionId);
@@ -4454,6 +4478,136 @@ export class AgentDaemon {
 		}
 	}
 
+	private retireGoalUiForSession(state: ActiveSessionState, client?: DaemonSocketClient): void {
+		for (const flow of this.goalUiFlows.values()) {
+			if (flow.state === state && (client === undefined || flow.client === client)) flow.retire();
+		}
+	}
+
+	private async openGoalUi(
+		client: DaemonSocketClient,
+		command: Extract<DaemonCommand, { type: "goal_dialog" }>,
+	): Promise<void> {
+		const state = this.sessions.get(command.activeSessionId);
+		const throughSupervisor = this.options.worker !== undefined && this.supervisorClaims.has(client);
+		const internalId = command.flowId;
+		if (
+			throughSupervisor
+				? typeof internalId !== "string" || !internalId || internalId.includes(":")
+				: internalId !== undefined || command.retire !== undefined
+		) {
+			throw new Error("Goal form needs a capable live attachment.");
+		}
+		if (command.retire === true && internalId !== undefined) {
+			const flow = this.goalUiFlows.get(internalId);
+			if (flow?.client === client && flow.state === state) flow.retire();
+			return;
+		}
+		if (!state || typeof command.text !== "string" || parseSessionSlashCommand(command.text)?.name !== "goal") {
+			throw new Error("Goal form needs a live session and a /goal control.");
+		}
+		const isAttached = () => {
+			if (
+				!client.socket.writable ||
+				!this.clients.has(client) ||
+				this.sessions.get(state.activeSessionId) !== state ||
+				this.closingSessions.has(state.activeSessionId) ||
+				!state.clients.has(client)
+			) {
+				return false;
+			}
+			if (throughSupervisor) return this.supervisorClaims.has(client);
+			const capabilities = client.capabilitiesByActiveSessionId?.get(state.activeSessionId);
+			return capabilities?.has("goal_ui") === true && capabilities.has("extension_ui");
+		};
+		if (!isAttached()) throw new Error("Goal form needs a capable live attachment. Use the interactive editor.");
+		const id = internalId ?? randomUUID();
+		if (this.goalUiFlows.has(id)) throw new Error("Goal form is already pending.");
+		const abort = new AbortController();
+		const emit = (requestId: string, method: string, payload: Record<string, unknown>) => {
+			this.write(client, {
+				type: "extension_ui_request",
+				activeSessionId: state.activeSessionId,
+				id: requestId,
+				method,
+				payload,
+			});
+		};
+		const settled = () => {
+			if (this.goalUiFlows.get(id) !== flow) return;
+			this.goalUiFlows.delete(id);
+			abort.abort();
+			if (throughSupervisor && client.socket.writable && this.supervisorClaims.has(client)) {
+				emit(`goal:${id}:done`, "goal_dialog_finished", {});
+			}
+		};
+		const flow: GoalUiFlow = { client, state, isAttached, retire: settled };
+		const dialog = (
+			method: GoalUiReplyMethod,
+			payload: Record<string, unknown>,
+			attempt?: AbortSignal,
+			isControlCurrent?: () => boolean,
+		): Promise<DaemonExtensionUIResponse> => {
+			const signal = attempt ? AbortSignal.any([abort.signal, attempt]) : abort.signal;
+			const isCurrent = () => !signal.aborted && (isControlCurrent?.() ?? true);
+			if (!isCurrent() || !isAttached()) return Promise.resolve({ cancelled: true });
+			const requestId = `goal:${id}:${randomUUID()}`;
+			return new Promise((resolve) => {
+				const finish = (response: DaemonExtensionUIResponse) => {
+					flow.pending = undefined;
+					signal.removeEventListener("abort", cancel);
+					resolve(response);
+				};
+				const cancel = () => finish({ cancelled: true });
+				flow.pending = { id: requestId, method, isCurrent, resolve: finish };
+				signal.addEventListener("abort", cancel, { once: true });
+				emit(requestId, method, payload);
+			});
+		};
+		const confirm: GoalEditorUi["confirm"] = async (title, message, opts) => {
+			const response = await dialog("confirm", { title, message }, opts?.signal);
+			return "confirmed" in response && response.confirmed === true;
+		};
+		const editor: GoalEditorUi["editor"] = async (title, prefill, opts) => {
+			const response = await dialog("editor", { title, prefill }, opts?.signal);
+			return "value" in response ? response.value : undefined;
+		};
+		const notify: GoalEditorUi["notify"] = (message, notifyType = "info") => {
+			if (!abort.signal.aborted && isAttached()) emit(`goal:${id}:notice`, "notify", { message, notifyType });
+		};
+		const submit = state.runtime.session.prepareGoalEditorPrompt(
+			command.text,
+			{ signal: abort.signal },
+			{ editor, confirm, notify, settled },
+		);
+		this.goalUiFlows.set(id, flow);
+		const start = async () => {
+			try {
+				if (isGoalStatusCommand(command.text)) {
+					await submit();
+					settled();
+					return;
+				}
+				const response = await dialog(
+					"confirm",
+					{ title: "Goal control", message: command.text },
+					undefined,
+					submit.isCurrent,
+				);
+				if (!("confirmed" in response && response.confirmed) || abort.signal.aborted || !isAttached()) {
+					settled();
+					return;
+				}
+				await submit();
+			} catch (error) {
+				notify(error instanceof Error ? error.message : String(error), "warning");
+				settled();
+			}
+		};
+		if (isGoalStatusCommand(command.text)) await start();
+		else void start();
+	}
+
 	private async handleCommand(
 		client: DaemonSocketClient,
 		command: DaemonCommand,
@@ -5800,7 +5954,34 @@ export class AgentDaemon {
 				return success(command.id, command.type);
 			}
 
+			case "goal_dialog": {
+				await this.openGoalUi(client, command);
+				return success(command.id, command.type);
+			}
+
 			case "extension_ui_response": {
+				const flowId = goalUiFlowId(command.requestId);
+				if (flowId !== undefined) {
+					const flow = this.goalUiFlows.get(flowId);
+					const pending = flow?.pending;
+					if (
+						!flow ||
+						flow.client !== client ||
+						flow.state.activeSessionId !== command.activeSessionId ||
+						!flow.isAttached() ||
+						pending?.id !== command.requestId
+					) {
+						throw new Error("Goal reply does not match this live attachment.");
+					}
+					if (!pending.isCurrent()) {
+						flow.retire();
+						throw new Error("Goal form expired. Open a fresh form in the interactive editor.");
+					}
+					const reply = parseGoalUiReply(pending.method, command.response);
+					if (!reply) throw new Error("Invalid goal form reply.");
+					pending.resolve(reply);
+					return success(command.id, command.type);
+				}
 				const state = this.getSessionState(command.activeSessionId);
 				const pending = state.extensionUiRequests.get(command.requestId);
 				if (!pending) {
@@ -7419,6 +7600,7 @@ export class AgentDaemon {
 	}
 
 	private detachClientFromSession(client: DaemonSocketClient, state: ActiveSessionState): void {
+		this.retireGoalUiForSession(state, client);
 		const acpMcpOwner = this.acpMcpOwners.get(state.activeSessionId);
 		if (acpMcpOwner?.client === client && !acpMcpOwner.release) {
 			const release = state.runtime.session.releaseAcpMcpServers(acpMcpOwner.ownerId, acpMcpOwner.serverNames);
@@ -7968,6 +8150,7 @@ export class AgentDaemon {
 		if (!this.sessions.has(state.activeSessionId)) {
 			return;
 		}
+		this.retireGoalUiForSession(state);
 		if (reason === "killed") {
 			await this.cancelScheduledJobsForSession(state);
 		} else if (reason !== "shutdown" && reason !== "update") {

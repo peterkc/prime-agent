@@ -1,0 +1,9 @@
+- Added interactive goal confirmation and a saved cap on new model requests while a goal is active. Heartbeats, peer messages, and job completions use turns if they start a request while the goal is active. Retries do not use another turn.
+- Changed the final allowed turn to report progress without running tools.
+- Changed unfinished goals from older versions to require confirmation before resuming.
+- Added `/goal extend <turns>` to add turns at the cap without resuming work.
+- Added `/goal pause` and `/goal resume`. Esc, manual `/compact`, restart preparation, and `/tree` navigation to another branch also pause the goal. While paused, incoming work follows the usual rules and does not spend goal turns.
+- Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
+- Removed agent authority to start goals or mark them complete.
+- Changed `--goal <objective>` to show a setup hint in interactive mode. Non-interactive runs with `--goal` now exit with an error before starting work.
+- Added a warning when `/goal` drops attached images, with guidance to resend them after the goal starts.

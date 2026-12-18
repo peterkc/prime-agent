@@ -285,6 +285,7 @@ function createExistingLaunchWorker(root: string, descriptorDir: string) {
 function createSupervisorSnapshotState() {
 	return {
 		clients: new Set<object>(),
+		goalUiFlows: new Map(),
 		sessionInputPauses: new Map(),
 		pendingReplacementSnapshots: new WeakMap<object, Map<string, unknown>>(),
 		pendingRosterChanged: new Set<string>(),
@@ -592,6 +593,7 @@ describe("daemon worker supervisor monitoring", () => {
 			options: { worker: { authenticationToken: "token" } },
 			supervisorClaims: new Map(),
 			peerClaims: new Map(),
+			goalUiFlows: new Map(),
 			clients: new Set(),
 			sessions: new Map(),
 			cronStore: { list: () => [] },
@@ -4651,6 +4653,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const client = {
 			id: "client-1",
 			capabilities: new Set<string>(),
+			socket: { writable: true },
 			supportsExtensionUi: false,
 			attachedActiveSessionIds: new Set<string>(),
 		};
@@ -4658,6 +4661,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			workers: new Map([[worker.descriptor.workerId, worker]]),
 			clients: new Set([client]),
+			goalUiFlows: new Map(),
 			streamReconstructor: { seed },
 			syncWorkerExtensionUi: vi.fn(async () => {}),
 		}) as {
@@ -4665,6 +4669,7 @@ describe("daemon worker supervisor monitoring", () => {
 				client: {
 					id: string;
 					capabilities: Set<string>;
+					socket: { writable: boolean };
 					supportsExtensionUi: boolean;
 					attachedActiveSessionIds: Set<string>;
 				},
@@ -4963,6 +4968,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const newcomer = { id: "newcomer", attachedActiveSessionIds: new Set<string>() };
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
 			clients: new Set(clients),
+			goalUiFlows: new Map(),
 			workers: new Map([[worker.descriptor.workerId, worker]]),
 			getOrCreateTranscriptCache: () => ({ retain: () => () => undefined }),
 			// Observe delivery before the worker subscription can be restored.

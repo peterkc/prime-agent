@@ -32,6 +32,7 @@ import {
 	isDaemonMutatingCommand,
 	isSessionPlaneDaemonCommand,
 	isSessionSummary,
+	isSocketBoundGoalUiCommand,
 	salvageDaemonCommandId,
 	success,
 	WORKER_DAEMON_COMMAND_TYPES,
@@ -198,9 +199,42 @@ describe("daemon protocol helpers", () => {
 		);
 	});
 
+	it.each([false, true])(
+		"negotiates goal forms separately from ordinary extension UI (supported=%s)",
+		async (supported) => {
+			const client = new DaemonClient("unused");
+			const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
+			Object.assign(client, {
+				socket: { destroyed: false },
+				requestWire: wire,
+				helloMessage: {
+					protocol: DAEMON_PROTOCOL_INFO,
+					schemaRevision: supported ? 47 : 46,
+					serverCapabilities: supported ? ["goal_ui"] : [],
+				},
+			});
+			const open = { type: "goal_dialog", activeSessionId: "session", text: "/goal the release" } as const;
+			const reply = {
+				type: "extension_ui_response",
+				activeSessionId: "session",
+				requestId: "goal:flow:step",
+				response: { confirmed: true },
+			} as const;
+			const ordinary = { ...reply, requestId: "ordinary-form" };
+			expect([open, reply, ordinary].map(isSocketBoundGoalUiCommand)).toEqual([true, true, false]);
+			expect(isSessionPlaneDaemonCommand(open.type)).toBe(true);
+			for (const bound of [open, reply]) {
+				if (supported) await expect(client.request(bound)).resolves.toMatchObject({ success: true });
+				else await expect(client.request(bound)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+			}
+			await expect(client.request(ordinary)).resolves.toMatchObject({ success: true });
+			expect(wire.mock.calls.map(([command]) => command)).toEqual(supported ? [open, reply, ordinary] : [ordinary]);
+		},
+	);
+
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(46);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-46-staged-next-turn");
+		expect(DAEMON_SCHEMA_REVISION).toBe(47);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-47-goal-ui");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [

@@ -73,6 +73,7 @@ function makeWorkerReporter(connected = true): WorkerReporterFixture {
 	const daemon = Object.assign(Object.create(AgentDaemon.prototype), {
 		options: { worker: { authenticationToken: "token" } },
 		sessions: new Map<string, ActiveSessionState>(),
+		goalUiFlows: new Map(),
 		cronStore: { list: () => [], cancelJobsForSession: () => [] },
 		summarizer: { forget: () => {} },
 		acpMcpOwners: new Map(),
@@ -725,6 +726,7 @@ function makeSupervisor(workers: WorkerFixture[], extra: Record<string, unknown>
 	return Object.assign(Object.create(DaemonSupervisor.prototype), {
 		workers: new Map(workers.map((worker) => [worker.descriptor.workerId, worker])),
 		clients: new Set(),
+		goalUiFlows: new Map(),
 		defaultSessionConfig: { agentDir, cwd: "/tmp" },
 		catalog: { list: vi.fn(async () => []) },
 		pendingRosterChanged: new Set(),

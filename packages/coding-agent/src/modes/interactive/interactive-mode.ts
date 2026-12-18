@@ -108,7 +108,13 @@ import type {
 	ExtensionWidgetOptions,
 } from "../../core/extensions/index.js";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.js";
-import { emptyGoalState, formatGoalUsage, GOAL_CONTEXT_PREVIEW_LABEL, type GoalState } from "../../core/goals.js";
+import {
+	emptyGoalState,
+	formatGoalUsage,
+	GOAL_CONTEXT_PREVIEW_LABEL,
+	type GoalEditorUi,
+	type GoalState,
+} from "../../core/goals.js";
 import type { KernelSentAgentMessage } from "../../core/kernel/index.js";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.js";
 import {
@@ -3832,17 +3838,7 @@ export class InteractiveMode {
 			},
 			getContextUsage: () => this.getConnectionContextUsage(),
 			getChildStatus: () => extensionRunner.createContext(ownerPath).getChildStatus(),
-			compact: (options) => {
-				void (async () => {
-					try {
-						const result = await this.agentConnection.compact(options?.customInstructions);
-						options?.onComplete?.(result);
-					} catch (error) {
-						const err = error instanceof Error ? error : new Error(String(error));
-						options?.onError?.(err);
-					}
-				})();
-			},
+			compact: (options) => extensionRunner.createContext(ownerPath).compact(options),
 			getSystemPrompt: () => localSessionHost.getSystemPrompt(),
 		});
 
@@ -4422,6 +4418,8 @@ export class InteractiveMode {
 	}
 
 	private createExtensionUIContext(): ExtensionUIContext {
+		const editor: GoalEditorUi["editor"] = (title, prefill, opts) =>
+			this.showExtensionEditor(title, prefill, opts?.signal);
 		return {
 			questionnaire: (form, opts) => this.showQuestionnaire(form, opts?.signal),
 			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
@@ -4447,7 +4445,7 @@ export class InteractiveMode {
 			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
 			setEditorText: (text) => this.editor.setText(text),
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
-			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
+			editor,
 			addAutocompleteProvider: (factory) => {
 				this.autocompleteProviderWrappers.push(factory);
 				this.setupAutocompleteProvider();
@@ -4593,12 +4591,15 @@ export class InteractiveMode {
 		return this.whileDialogOpen(title, answer);
 	}
 
-	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+	private showExtensionEditor(title: string, prefill?: string, signal?: AbortSignal): Promise<string | undefined> {
+		if (signal?.aborted) return Promise.resolve(undefined);
 		const answer = new Promise<string | undefined>((resolve) => {
-			const finish = (value: string | undefined) => {
-				if (!this.removeExtensionDialog(editor)) return;
+			const finish = (value: string | undefined, aborted = false) => {
+				if (!this.removeExtensionDialog(editor) && !aborted) return;
+				signal?.removeEventListener("abort", onAbort);
 				resolve(value);
 			};
+			const onAbort = () => finish(undefined, true);
 			const editor = new ExtensionEditorComponent(
 				this.ui,
 				this.keybindings,
@@ -4607,6 +4608,7 @@ export class InteractiveMode {
 				(value) => finish(value),
 				() => finish(undefined),
 			);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(editor);
 		});
 		return this.whileDialogOpen(title, answer);
@@ -5955,11 +5957,12 @@ export class InteractiveMode {
 					return;
 				}
 				try {
-					await this.agentConnection.prompt(text, {
-						streamingBehavior,
-						queueIfBusy: true,
-						images,
-					});
+					const options = { streamingBehavior, queueIfBusy: true, images };
+					if (this.agentConnection.promptFromEditor) {
+						await this.agentConnection.promptFromEditor(text, options);
+					} else {
+						await this.agentConnection.prompt(text, options);
+					}
 				} catch (error) {
 					// Generation guards editor ownership, not draft durability: a stale
 					// rejection must be retained rather than overwrite newer input or vanish.
@@ -6877,7 +6880,7 @@ export class InteractiveMode {
 	}
 
 	private updateGoalTrayTimer(goal: GoalState): void {
-		if (goal.status === "active") {
+		if (goal.status === "active" && (goal.turnsUsed === undefined || goal.maxTurns === undefined)) {
 			if (!this.goalTrayTimer) {
 				this.goalTrayTimer = setInterval(() => {
 					this.subagentSummaryLine.invalidate();
@@ -6930,6 +6933,7 @@ export class InteractiveMode {
 				return false;
 			case "paused":
 			case "budget_limited":
+			case "limit_reached":
 			case "complete":
 				return previous.lastReason !== next.lastReason;
 			case "error":
@@ -6953,10 +6957,17 @@ export class InteractiveMode {
 				return goal.objective
 					? `Goal${this.formatGoalDetailSuffix(goal.objective, visibleWidth("Goal"))}`
 					: "Pursuing goal";
-			case "paused":
-				return goal.lastReason
-					? `Goal paused${this.formatGoalDetailSuffix(goal.lastReason, visibleWidth("Goal paused"))}`
-					: "Goal paused (/goal resume)";
+			case "paused": {
+				const reason = goal.lastReason ?? (goal.contract ? "/goal resume" : "Use /goal to review and confirm it.");
+				return `Goal paused${this.formatGoalDetailSuffix(reason, visibleWidth("Goal paused"))}`;
+			}
+			case "limit_reached": {
+				const turns =
+					goal.turnsUsed !== undefined && goal.maxTurns !== undefined
+						? `${goal.turnsUsed} / ${goal.maxTurns} turns`
+						: "turns unavailable";
+				return `Goal turn limit: ${turns} · ${goal.lastReason ?? "Not verified. Use /goal extend <turns>."}`;
+			}
 			case "budget_limited":
 				if (goal.lastReason) {
 					const prefix = `Goal budget limited${usageText}`;
@@ -7305,13 +7316,25 @@ export class InteractiveMode {
 
 	private getTrayGoalLabel(): string | undefined {
 		const goal = this.getGoalState();
+		const counts =
+			goal.turnsUsed !== undefined && goal.maxTurns !== undefined ? `${goal.turnsUsed}/${goal.maxTurns}` : undefined;
 		switch (goal.status) {
 			case "active":
-				return `Pursuing goal (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
-			case "paused":
-				return `Goal paused (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+				return counts
+					? `Goal active · ${counts} turns`
+					: `Pursuing goal (${this.formatGoalElapsed(goal.timeUsedSeconds)}) · turns unavailable`;
+			case "paused": {
+				const nextAction = goal.contract
+					? "/goal resume"
+					: (goal.lastReason ?? "Use /goal to review and confirm it.");
+				return `Goal paused · ${counts ?? "turns unavailable"} · ${nextAction}`;
+			}
 			case "budget_limited":
-				return `Goal budget limited (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+				return counts
+					? `Goal budget limited · ${counts} turns · Not verified. Use /goal to review.`
+					: `Goal budget limited (${this.formatGoalElapsed(goal.timeUsedSeconds)})`;
+			case "limit_reached":
+				return this.formatGoalStatus(goal);
 			case "idle":
 			case "complete":
 			case "error":

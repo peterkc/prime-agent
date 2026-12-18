@@ -117,6 +117,7 @@ function createHarness(
 		},
 		workers: new Map(),
 		clients: new Set(),
+		goalUiFlows: new Map(),
 		connectionIds: new WeakMap(),
 		sessionInputPauseEpochs: new WeakMap(),
 		detachingInputPauseSessions: new WeakMap(),

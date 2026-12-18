@@ -175,32 +175,34 @@ Scheduled jobs are persisted per session and continue while the UI is detached. 
 
 ## Persistent Goals
 
-A goal is a durable objective that the harness continues to present across turns until it is complete, paused, budget-limited, errored, or cleared. Start one explicitly from the TUI:
+A goal is a saved objective with a done condition and a turn cap. Open the goal form in an interactive editor:
 
 ```text
+/goal
 /goal Ship the release and verify every published artifact
-/goal --budget 200000 Complete the repository migration
 ```
 
-Manage its state with:
+Enter the objective, done condition, and turn cap. Review the proposed checks, exclusions, and reasons to stop and ask. Work starts only after you confirm. An optional token cap limits spending in addition to the turn cap. In interactive mode, `--goal <objective>` shows a notice to use the editor. In non-interactive modes, `--goal` exits with an error before any model request.
 
 ```text
 /goal status
+/goal cancel
 /goal pause
+/goal resume
+/goal extend 3
 /goal resume
 /goal clear
 ```
 
-The model uses the kernel-side `goal` skill to inspect or finish the objective:
+While the goal is active, each new model request uses one turn. That includes requests after tool results and requests started by heartbeats, peer messages, or job completions. Retrying the same request does not use another turn.
 
-```python
-state = await goal.get()
-await goal.complete()
-```
+`/goal pause` pauses the goal without cancelling work. Esc keeps its normal interruption behavior and also pauses the goal. Manual `/compact`, update-restart preparation, and `/tree` navigation to another branch also pause it. A summarized move that keeps the same confirmed goal leaves it active. While paused, incoming work follows the usual delivery rules and does not use goal turns. Only `/goal resume` in the interactive editor resumes the goal.
 
-Stopping active work pauses an active goal with the reason "Paused by user stop until the next user prompt". Agent messages, background-command notices, heartbeats, scheduled prompts, and extension messages do not resume it. The next user prompt resumes it before that prompt runs, with no goal continuation ahead of the prompt. An interrupt that sends queued user steering redirects the goal instead, so the goal stays active. This pause survives restart. `/goal resume` and `/goal clear` still work; a goal paused with `/goal pause` does not resume automatically.
+The last allowed turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns but does not resume the goal. The TUI tray, ACP status, and daemon CLI show the goal state and turn count. The agent can inspect the goal with `await goal.get()` but cannot mark it complete.
 
-Goal state records token usage, elapsed time, continuation count, and an optional explicit token budget. The harness keeps prompting an active goal after ordinary assistant turns; only `goal.complete()` marks successful completion. Creating a persistent goal is an explicit user or host action, not something the agent should infer from every task.
+A cold restart pauses a confirmed goal. The usual restart recovery can still run queued input or send an ordinary Continue. Neither recovery nor cancelling restart preparation resumes the goal.
+
+**Before a manual rollback:** Pause active goals. Verify no active dispatch or restart manifest remains. Do not downgrade while a goal is active. Automatic recovery across versions is not supported.
 
 ## Autonomous Mode
 
@@ -276,6 +278,6 @@ await compact.status()
 await compact.run("Preserve the failing tests and remaining migration steps")
 ```
 
-Compaction is not a completion signal. It does not stop goals, autonomous continuations, heartbeats, or existing child sessions; later parent turns continue from the compacted context.
+Compaction is not a completion signal. Manual `/compact` pauses an active goal. Compaction does not cancel heartbeats or existing child sessions.
 
 For lower-level process and recovery behavior, see [Daemon Architecture](daemon.md). For recursive child lifecycle details, see [RLM Programming Model](rlm.md) and [RLM Runtime Architecture](rlm-runtime.md).

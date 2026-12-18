@@ -1,6 +1,7 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
+import type { GoalState } from "../../core/goals.js";
 import type { AgentConnectionSessionEvent } from "../agent-connection/types.js";
-import type { PrimeAgentIpythonMeta, PrimeAgentSessionMeta } from "./acp-meta.js";
+import type { PrimeAgentGoalMeta, PrimeAgentIpythonMeta, PrimeAgentSessionMeta } from "./acp-meta.js";
 import { primeAgentMeta } from "./acp-meta.js";
 
 /**
@@ -13,6 +14,29 @@ import { primeAgentMeta } from "./acp-meta.js";
 
 export type AcpToolKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "other";
 export type AcpToolStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export function acpGoalMeta(goal: GoalState): PrimeAgentGoalMeta {
+	return {
+		status: goal.status,
+		objective: goal.objective,
+		tokenBudget: goal.tokenBudget,
+		tokensUsed: goal.tokensUsed,
+		reason:
+			goal.lastReason ??
+			goal.lastError ??
+			(goal.status === "limit_reached" || goal.status === "budget_limited" ? "Not verified." : undefined),
+		turnsUsed: goal.turnsUsed,
+		maxTurns: goal.maxTurns,
+		nextAction:
+			goal.status === "limit_reached"
+				? "Use /goal extend <turns> in the interactive editor."
+				: goal.status === "paused" && goal.contract
+					? "Use /goal resume in the interactive editor."
+					: goal.status === "paused" || goal.status === "budget_limited"
+						? "Use /goal in the interactive editor to review the goal."
+						: undefined,
+	};
+}
 
 export interface AcpSessionUpdate {
 	sessionUpdate: string;
@@ -261,12 +285,7 @@ export function acpUpdatesForSessionEvent(
 				{
 					sessionUpdate: "session_info_update",
 					_meta: primeAgentMeta({
-						goal: {
-							status: event.goal.status,
-							objective: event.goal.objective,
-							tokenBudget: event.goal.tokenBudget,
-							tokensUsed: event.goal.tokensUsed,
-						},
+						goal: acpGoalMeta(event.goal),
 					}),
 				},
 			];

@@ -308,7 +308,7 @@ prime-agent -p \
 
 `--offline` disables startup network operations; it does not supply model credentials or make provider inference offline. Choose a model already configured for the local environment.
 
-Goals are separate from autonomous mode: `--goal <objective>` starts a persistent goal only for a new root session with no existing goal state, while autonomous mode decides whether the host should inject another continuation. `--goal-token-budget <n>` is a positive-integer token budget for that initial goal and requires `--goal`.
+Goals are separate from autonomous mode. Use `/goal` in an interactive editor to submit the objective, done condition and limits for confirmation. The legacy `--goal <objective>` and `--goal-token-budget <n>` flags do not authorize goal work. After confirmation, each new model request uses one turn while the goal is active. Requests started by heartbeats, peer messages, or job completions count too. Use `/goal status` to check the count and `/goal pause` to stop counting until you explicitly resume.
 
 ### Other Options
 
