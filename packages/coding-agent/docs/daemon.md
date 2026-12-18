@@ -176,14 +176,15 @@ Each worker owns one root `AgentSessionRuntime`, its root `AgentSession`, schedu
 
 ## Host execution and isolation
 
-By default, the `bash` tool and the Python kernel (including REPL `bash()` calls) run on the host as your OS user. They can access the files, network, and credentials available to that user. This also applies in detached daemon workers, child (subagent) sessions, and turns started by scheduled prompts or heartbeats.
+Prime Agent does not register a built-in `bash` tool by default. The model runs shell commands with REPL `bash()` in the Python kernel. The kernel and its shell commands run as your OS user, with access to that user's files, network, and credentials. The same permissions apply in detached workers, subagent sessions, and turns started by scheduled prompts or heartbeats.
 
-The daemon manages session ownership and worker lifetime. A resident worker can keep running after its client disconnects. Neither is a security boundary. An eval sandbox applies only to the eval run that uses it.
+The daemon manages session ownership and worker lifetime. A resident worker can keep running after its client disconnects. The daemon and its worker processes are not a security boundary. Prime Agent has no built-in sandbox for the Python kernel or any of these shell execution paths.
 
-Isolation for shell or kernel execution requires explicit setup. There is no built-in sandbox option for a scheduled job or the Python kernel.
+The opt-in [sandbox extension example](../examples/extensions/sandbox/) adds a `bash` tool with filesystem and network restrictions on macOS and Linux. It also applies those restrictions to interactive `!` and `!!` commands through the `user_bash` event. The tool and interactive commands use the local shell without the example's restrictions if sandboxing is disabled (`--no-sandbox` or `"enabled": false`), the platform is unsupported, or initialization fails.
 
-- The opt-in [sandbox extension example](../examples/extensions/sandbox/) wraps the `bash` tool with filesystem and network restrictions on macOS and Linux. It does not wrap REPL `bash()`. If initialization fails, it uses the local shell.
-- To restrict both paths, run Prime Agent and its daemon inside an external sandbox you configure. Attaching to an existing worker does not move it there.
+The example does not restrict RPC `bash` or REPL `bash()`. RPC `bash` runs in the local shell without emitting `user_bash`, both in-process and in daemon mode. REPL `bash()` starts the local shell directly from the Python kernel.
+
+To restrict shell and kernel execution, run the client and its daemon inside an external sandbox. If a compatible daemon already listens on the selected socket outside the sandbox, the client reuses it. That daemon starts new workers outside the sandbox too. Stop the existing daemon first with `prime-agent shutdown`, or give the sandboxed client its own unused socket with `--daemon-socket <path>`. Attaching to an existing worker does not move it into the sandbox.
 
 [Monty](monty.md) is a separate, opt-in tool for sandboxed Python scripts. It does not sandbox the kernel or the host tools it calls.
 

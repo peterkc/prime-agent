@@ -2157,7 +2157,7 @@ pi.registerTool({
 
 ### Overriding Built-in Tools
 
-Extensions can override built-in tools (`ipython`, `bash`, `edit`) by registering a tool with the same name. Interactive mode displays a warning when this happens.
+Extensions can override a built-in tool such as `ipython` by registering a tool with the same name. Interactive mode displays a warning when this happens. Registering `bash` or `edit` adds a tool rather than replacing a built-in.
 
 ```bash
 # Extension's ipython tool replaces built-in ipython
@@ -2178,16 +2178,16 @@ See [examples/extensions/tool-override.ts](../examples/extensions/tool-override.
 
 **Your implementation must match the exact result shape**, including the `details` type. The UI and session logic depend on these shapes for rendering and state tracking.
 
-Built-in tool implementations:
+Tool implementations:
 - [ipython.ts](https://github.com/PrimeIntellect-ai/prime-agent/blob/main/packages/coding-agent/src/core/tools/ipython.ts) - `IpythonToolDetails`
 - [bash.ts](../src/core/tools/bash.ts) - `BashToolDetails`
 - [edit.ts](../src/core/tools/edit.ts)
 
 ### Remote Execution
 
-Without custom operations, `bash` uses the [local host shell](daemon.md#host-execution-and-isolation).
+If an extension registers a tool using `createBashTool()` without custom operations, that tool uses the [local host shell](daemon.md#host-execution-and-isolation).
 
-The `bash` and `edit` tools support pluggable operations for delegating to remote systems (SSH, containers, etc.):
+The `createBashTool()` and `createEditTool()` factories support custom operations for delegating execution to SSH hosts or containers:
 
 ```typescript
 import { createBashTool, type BashOperations } from "@earendil-works/pi-coding-agent";
