@@ -2750,6 +2750,47 @@ except RuntimeError as error:
 		},
 	);
 
+	it("#268: drafts with the resolved request model and auth", async () => {
+		const h = await createGoalHarness();
+		const requestModel = { ...h.getModel(), baseUrl: "https://goal-draft.test.invalid" };
+		const apiKey = "faux-draft-key";
+		const headers = { "x-goal-draft-test": "resolved" };
+		vi.spyOn(h.session.modelRegistry, "getApiKeyAndHeaders").mockResolvedValueOnce({
+			ok: true,
+			apiKey,
+			headers,
+			requestModel,
+		});
+		const drafts = vi.fn<FauxResponseFactory>(() =>
+			fauxAssistantMessage(
+				JSON.stringify({
+					criteria: [{ id: "file", kind: "artifact", path: "result" }],
+					exclusions: [],
+					stopAndAsk: [],
+				}),
+			),
+		);
+		h.setResponses([drafts]);
+		const settled = createDeferred();
+		const confirm = vi.fn(async () => false);
+		await h.session.promptFromGoalEditor("/goal do task", undefined, {
+			editor: async () => JSON.stringify({ objective: "do task", doneCondition: "result exists", maxTurns: 2 }),
+			confirm,
+			notify: vi.fn(),
+			settled: settled.resolve,
+		});
+		await settled.promise;
+		await h.session.waitForSessionInputIdle();
+		expect(confirm).toHaveBeenCalledOnce();
+		expect(drafts).toHaveBeenCalledExactlyOnceWith(
+			expect.any(Object),
+			expect.objectContaining({ apiKey, headers: expect.objectContaining(headers) }),
+			expect.any(Object),
+			requestModel,
+		);
+		expect(h.session.goalState.status).toBe("idle");
+	});
+
 	it("#268: does not persist a goal when the authorized draft request is unavailable", async () => {
 		const harness = await createHarness({ persistSession: true });
 		harnesses.push(harness);

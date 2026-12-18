@@ -3650,7 +3650,7 @@ export class AgentSession {
 			let result: AssistantMessage | undefined;
 			try {
 				result = await completeSimple(
-					model,
+					auth.requestModel ?? model,
 					{
 						systemPrompt:
 							"Propose a goal contract as JSON with criteria, exclusions, stopAndAsk, and optional tracker. Criteria have an id, kind (command, artifact, prose, or unsupported), and command, path, or text as appropriate. Do not run any checks.",
