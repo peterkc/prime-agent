@@ -184,7 +184,7 @@ The opt-in [sandbox extension example](../examples/extensions/sandbox/) adds a `
 
 The example does not restrict RPC `bash` or REPL `bash()`. RPC `bash` runs in the local shell without emitting `user_bash`, both in-process and in daemon mode. REPL `bash()` starts the local shell directly from the Python kernel.
 
-To restrict shell and kernel execution, run the client and its daemon inside an external sandbox. If a compatible daemon already listens on the selected socket outside the sandbox, the client reuses it. That daemon starts new workers outside the sandbox too. Stop the existing daemon first with `prime-agent shutdown`, or give the sandboxed client its own unused socket with `--daemon-socket <path>`. Attaching to an existing worker does not move it into the sandbox.
+To restrict shell and kernel execution, run the client and its daemon inside an external sandbox. If a compatible daemon already listens on the selected socket outside the sandbox, the client reuses it. That daemon starts new workers outside the sandbox too. Stop the daemon on that socket first with `prime-agent shutdown --socket <path>` (a bare `prime-agent shutdown` stops every daemon and all their workers), or give the sandboxed client its own unused socket with `--daemon-socket <path>`. Attaching to an existing worker does not move it into the sandbox.
 
 [Monty](monty.md) is a separate, opt-in tool for sandboxed Python scripts. It does not sandbox the kernel or the host tools it calls.
 
