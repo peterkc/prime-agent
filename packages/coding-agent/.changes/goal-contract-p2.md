@@ -5,4 +5,4 @@
 - Added `/goal pause` and `/goal resume`. Esc, manual `/compact`, restart preparation, and `/tree` navigation to another branch also pause the goal. While paused, incoming work follows the usual rules and does not spend goal turns.
 - Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
 - Removed agent authority to start goals or mark them complete.
-- Changed `--goal <objective>` to show an interactive setup hint instead of starting work.
+- Changed `--goal <objective>` to show a setup hint in interactive mode. Non-interactive runs with `--goal` now exit with an error before starting work.

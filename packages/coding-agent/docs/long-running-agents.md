@@ -182,7 +182,7 @@ A goal is a saved objective with a done condition and a turn cap. Open the goal 
 /goal Ship the release and verify every published artifact
 ```
 
-Enter the objective, done condition, and turn cap. Review the proposed checks, exclusions, and reasons to stop and ask. Work starts only after you confirm. An optional token cap limits spending in addition to the turn cap. `--goal <objective>` prints a notice to use the editor; it does not start work.
+Enter the objective, done condition, and turn cap. Review the proposed checks, exclusions, and reasons to stop and ask. Work starts only after you confirm. An optional token cap limits spending in addition to the turn cap. In interactive mode, `--goal <objective>` shows a notice to use the editor. In non-interactive modes, `--goal` exits with an error before any model request.
 
 ```text
 /goal status

@@ -18,10 +18,6 @@
  *     worker before the agent loop terminates.
  *   - The exact model ("faux/faux") supplied via --model arrives at the
  *     worker extension context.
- *   - A bootstrap --goal does not start unconfirmed work. The ordinary
- *     request still runs with positive usage and goal status explains how
- *     to use the interactive editor.
- *     not auto-continue.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -153,6 +149,50 @@ function writeAutoRefineSettings(agentDir: string): void {
 	);
 }
 
+describe("Real-process --goal mode validation", () => {
+	it.each([
+		{ mode: "print", flags: ["-p"] },
+		{ mode: "piped input", flags: [] },
+		{ mode: "JSON", flags: ["--mode", "json"] },
+		{ mode: "RPC", flags: ["--mode", "rpc"] },
+	])("#268: rejects --goal in $mode before starting work", async ({ mode, flags }) => {
+		const root = mkdtempSync(join(tmpdir(), "prime-agent-process-goal-mode-"));
+		tempRoots.add(root);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir);
+		const socketPath = join(root, "daemon.sock");
+		daemonSockets.add(socketPath);
+		const eventLogPath = join(root, "events.jsonl");
+		const result = await runCli(
+			[
+				...flags,
+				"--daemon-socket",
+				socketPath,
+				"--model",
+				"faux/faux",
+				"--extension",
+				fauxRefineExtensionPath,
+				"--extension",
+				eventOrderExtensionPath,
+				"--no-tools",
+				"--goal",
+				"Process proof goal",
+				...(mode === "RPC" ? [] : ["Say hello"]),
+			],
+			{
+				agentDir,
+				stdin: mode === "RPC" ? '{"id":"goal-proof","type":"prompt","message":"Say hello"}\n' : undefined,
+				environment: { PRIME_AGENT_TEST_EVENT_LOG: eventLogPath },
+			},
+		);
+
+		expect(result, result.stderr).toMatchObject({ code: 1, signal: null, stdout: "" });
+		expect(result.stderr).toContain("--goal requires an interactive terminal");
+		expect(readEventLog(eventLogPath)).toEqual([]);
+		expect(existsSync(socketPath)).toBe(false);
+	});
+});
+
 describe("Real-process serializedRefine — JSON mode", () => {
 	it("daemon supervisor scrubs inherited worker env, checkpoint applies refine_complete before agent_end", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-agent-process-json-refine-"));
@@ -186,10 +226,6 @@ describe("Real-process serializedRefine — JSON mode", () => {
 				"--no-prompt-templates",
 				"--no-themes",
 				"--no-context-files",
-				"--goal",
-				"Process proof goal",
-				"--goal-token-budget",
-				"1",
 				"Say hello",
 			],
 			{
@@ -241,8 +277,6 @@ describe("Real-process serializedRefine — JSON mode", () => {
 		interface JsonlEntry {
 			type: string;
 			customType?: string;
-			content?: string;
-			display?: boolean;
 			message?: { role: string; usage?: { input?: number; output?: number } };
 		}
 
@@ -299,13 +333,5 @@ describe("Real-process serializedRefine — JSON mode", () => {
 		const firstAssistant = assistantMessages[0]!;
 		expect(firstAssistant.message!.usage!.input!).toBeGreaterThan(0);
 		expect(firstAssistant.message!.usage!.output!).toBeGreaterThan(0);
-
-		expect(jsonlEntries).toContainEqual(
-			expect.objectContaining({
-				type: "custom_message",
-				display: true,
-				content: expect.stringContaining("Use /goal in an interactive editor"),
-			}),
-		);
 	}, 120_000);
 });

@@ -1258,6 +1258,10 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	time("parseArgs");
 	const appMode = resolveAppMode(parsed, process.stdin.isTTY);
+	if (parsed.goal && appMode !== "interactive") {
+		console.error(chalk.red("Error: --goal requires an interactive terminal. Use /goal in the interactive editor."));
+		process.exit(1);
+	}
 
 	if (shouldRejectNonInteractiveAttach(publicCommand.attachAgent, appMode)) {
 		console.error(chalk.red("Error: attach requires an interactive terminal"));
