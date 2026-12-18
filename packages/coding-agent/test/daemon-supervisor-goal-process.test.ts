@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR, getDaemonUpdateRestartManifestPath } from "../src/config.js";
 import { type GoalState, restoreGoalState } from "../src/core/goals.js";
+import { SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE } from "../src/core/messages.js";
 import { loadEntriesFromFile } from "../src/core/session-manager.js";
 import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
 import type { AgentConnectionExtensionUiRequest } from "../src/modes/agent-connection/types.js";
@@ -265,7 +266,7 @@ async function goalFormAfter(
 	}
 }
 
-function goalProcessFixture(root: string, oldWorker: boolean, holdFirstTurn = false) {
+function goalProcessFixture(root: string, oldWorker: boolean, holdFirstTurn = false, rejectForward = false) {
 	const agentDir = join(root, "agent");
 	const socketPath = join(root, "d.sock");
 	const extensionPath = join(root, "goal-faux.mts");
@@ -313,6 +314,7 @@ import { join } from "node:path";
 import { AgentSession } from ${fileUrl("../src/core/agent-session.ts")};
 import { AgentDaemon } from ${fileUrl("../src/modes/daemon/daemon-mode.ts")};
 import { isDaemonWorkerProcess } from ${fileUrl("../src/modes/daemon/daemon-worker-protocol.ts")};
+import { DaemonWorkerClient } from ${fileUrl("../src/modes/daemon/daemon-worker-client.ts")};
 import { main } from ${fileUrl("../src/main.ts")};
 const args = process.argv.slice(2);
 function record(name, value) {
@@ -340,6 +342,29 @@ if (isDaemonWorkerProcess()) {
    return confirmed;
   } });
  };
+}
+if (${rejectForward}) {
+ if (isDaemonWorkerProcess()) {
+  const write = AgentDaemon.prototype.write;
+  let staleForm;
+  AgentDaemon.prototype.write = function(client, message) {
+   if (message.type === "extension_ui_request" && message.method === "confirm") {
+    if (message.payload.message.includes("Objective: retire on close")) staleForm = message;
+    if (message.payload.message === "/goal fresh after failure" && staleForm) write.call(this, client, staleForm);
+   }
+   return write.call(this, client, message);
+  };
+ } else {
+  const request = DaemonWorkerClient.prototype.request;
+  let rejectNextDecline = true;
+  DaemonWorkerClient.prototype.request = async function(command, ...args) {
+   if (rejectNextDecline && command.type === "extension_ui_response" && command.response.confirmed === false) {
+    rejectNextDecline = false;
+    throw new Error("Injected worker reply transport failure");
+   }
+   return request.call(this, command, ...args);
+  };
+ }
 }
 await main(args[0] === "--mode" ? [...args, "--offline"] : ["--mode", "daemon", "--daemon-socket", args[0], "--offline"]);`,
 	);
@@ -426,7 +451,7 @@ it("#268 AC-7 keeps the live worker and saved goal pause when restart publicatio
 });
 
 describe("daemon supervisor resident workers", () => {
-	it.each(["direct", "public supervisor", "old worker"] as const)(
+	it.each(["direct", "public supervisor", "old worker", "legacy client"] as const)(
 		"#268 AC-33: binds goal forms to the requesting socket (%s)",
 		async (route) => {
 			const root = tempDir();
@@ -472,6 +497,59 @@ describe("daemon supervisor resident workers", () => {
 				const activeSessionId = summary.activeSessionId ?? summary.id;
 				const sessionFile = summary.sessionFile;
 				if (!sessionFile) throw new Error("Worker did not expose its session file");
+				if (route === "legacy client") {
+					expect(client.hello?.serverCapabilities).toContain("goal_ui");
+					const deliveries: string[] = [];
+					client.onMessage((message) => {
+						if (message.type === "extension_ui_request") deliveries.push(message.id);
+					});
+					expect(
+						await client.request({ type: "attach", activeSessionId, capabilities: ["extension_ui"] }),
+					).toMatchObject({ success: true });
+					const text = "/goal check fixture output";
+					expect(await client.request({ type: "prompt", activeSessionId, message: text })).toMatchObject({
+						success: true,
+					});
+					expect(await client.request({ type: "goal_dialog", activeSessionId, text })).toMatchObject({
+						success: false,
+						error: expect.stringMatching(/capable live attachment.*interactive editor/i),
+					});
+					const message = "ordinary work from the legacy client";
+					expect(await client.request({ type: "prompt", activeSessionId, message })).toMatchObject({
+						success: true,
+					});
+					expect(await client.request({ type: "wait_for_idle", activeSessionId })).toMatchObject({
+						success: true,
+					});
+					expect(readFileSync(join(root, "goal-run-1"), "utf8")).toContain(message);
+					expect(deliveries).toEqual([]);
+					const entries = loadEntriesFromFile(sessionFile);
+					expect(entries).toContainEqual(
+						expect.objectContaining({
+							type: "message",
+							message: expect.objectContaining({
+								role: "assistant",
+								content: [{ type: "text", text: "Final report." }],
+							}),
+						}),
+					);
+					expect(
+						entries.filter(
+							(entry) =>
+								entry.type === "custom_message" &&
+								entry.customType === SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
+						),
+					).toEqual([
+						expect.objectContaining({
+							details: expect.objectContaining({
+								command: expect.objectContaining({ name: "goal", text }),
+								success: false,
+								error: expect.stringMatching(/interactive editor.*authorize/i),
+							}),
+						}),
+					]);
+					return;
+				}
 				const descriptor = readWorkerDescriptor(agentDir);
 				const attach = async (control: DaemonClient, directTransport: boolean) => {
 					const start = requests.mock.calls.length;
@@ -629,4 +707,65 @@ describe("daemon supervisor resident workers", () => {
 			}
 		},
 	);
+});
+
+it("#268: retires a public goal form when forwarding its reply throws", async () => {
+	const root = tempDir();
+	const { agentDir, socketPath, extensionPath, supervisor } = goalProcessFixture(root, false, false, true);
+	const client = new DaemonClient(socketPath);
+	try {
+		await waitForSupervisorReady(supervisor, socketPath);
+		await client.connect();
+		await client.waitForHello();
+		const created = await client.request({
+			type: "create",
+			config: {
+				cwd: root,
+				agentDir,
+				sessionDir: join(root, "sessions"),
+				noSkills: true,
+				extensions: [extensionPath],
+				model: "faux/faux",
+			},
+		});
+		if (!created.success) throw new Error(created.error);
+		const summary = requireSummary(created.data);
+		const activeSessionId = summary.activeSessionId ?? summary.id;
+		const connection = await DaemonAgentConnection.attach(client, activeSessionId, { directTransport: false });
+		try {
+			const proof = await goalFormAfter(connection, () => connection.promptFromEditor("/goal retire on close"));
+			const editor = await goalFormAfter(connection, () =>
+				connection.respondToExtensionUiRequest(proof.id, { confirmed: true }),
+			);
+			const contract = await goalFormAfter(connection, () =>
+				connection.respondToExtensionUiRequest(editor.id, {
+					value: JSON.stringify({ objective: "retire on close", doneCondition: "result exists", maxTurns: 1 }),
+				}),
+			);
+			expect(contract).toMatchObject({
+				method: "confirm",
+				payload: { message: expect.stringContaining("Objective: retire on close") },
+			});
+			await expect(connection.respondToExtensionUiRequest(contract.id, { confirmed: false })).rejects.toThrow(
+				"Injected worker reply transport failure",
+			);
+			await expect(connection.respondToExtensionUiRequest(contract.id, { confirmed: true })).rejects.toThrow(
+				"Goal reply does not match this live attachment.",
+			);
+			const fresh = await goalFormAfter(connection, () => connection.promptFromEditor("/goal fresh after failure"));
+			expect(fresh).toMatchObject({ method: "confirm", payload: { message: "/goal fresh after failure" } });
+			await connection.respondToExtensionUiRequest(fresh.id, { confirmed: false });
+			const retired = join(root, "pending-retired");
+			await meshPath(retired, AbortSignal.timeout(5000));
+			expect(JSON.parse(readFileSync(retired, "utf8"))).toEqual({ confirmed: false, aborted: true });
+			await connection.promptFromEditor("Ordinary prompt after failed goal reply");
+			const ordinaryRun = join(root, "goal-run-1");
+			await meshPath(ordinaryRun, AbortSignal.timeout(5000));
+			expect(readFileSync(ordinaryRun, "utf8")).toContain("Ordinary prompt after failed goal reply");
+		} finally {
+			await connection.dispose();
+		}
+	} finally {
+		client.close();
+	}
 });

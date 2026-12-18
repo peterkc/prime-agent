@@ -725,6 +725,42 @@ describe("AgentSession goals", () => {
 		},
 	);
 
+	it("#268: dispose aborts a held goal draft without writing a receipt", async () => {
+		const h = await createGoalHarness();
+		const entered = createDeferred<AbortSignal>();
+		const release = createDeferred();
+		const settled = createDeferred();
+		const confirm = vi.fn(async () => false);
+		h.setResponses([
+			async (_context, options) => {
+				if (!options?.signal) throw new Error("Missing draft signal");
+				entered.resolve(options.signal);
+				await release.promise;
+				return fauxAssistantMessage("Late draft.");
+			},
+		]);
+		await h.session.promptFromGoalEditor("/goal ship", undefined, {
+			editor: async () => JSON.stringify({ objective: "ship", doneCondition: "result exists", maxTurns: 1 }),
+			confirm,
+			notify: () => {},
+			settled: settled.resolve,
+		});
+		const signal = await entered.promise;
+		const file = h.sessionManager.getSessionFile()!;
+		try {
+			h.session.dispose();
+			expect.soft(signal.aborted).toBe(true);
+		} finally {
+			release.resolve();
+			await settled.promise;
+		}
+		const saved = SessionManager.open(file);
+		expect(
+			saved.getEntries().some((entry) => entry.type === "custom" && entry.customType === "goal_draft_usage"),
+		).toBe(false);
+		expect(confirm).not.toHaveBeenCalled();
+	});
+
 	it.each(["bound link abort", "branch exit"] as const)(
 		"#268: a %s retires a held draft before settlement",
 		async (action) => {
@@ -1260,6 +1296,31 @@ describe("AgentSession goals", () => {
 			expect(savedGoal()).toMatchObject({ status: "limit_reached", turnsUsed: 3, maxTurns: 3 });
 			expect(goalContextMessages(h)).toHaveLength(2);
 		}
+	});
+
+	it("#268: a failed goal clear stops live goal work and reports the write failure", async () => {
+		const h = await createGoalHarness();
+		h.session.setMeshFollowUpPending(true);
+		await startConfirmedGoal(h, "ship the result", 3, [fauxAssistantMessage("Waiting.")]);
+		await h.session.waitForSessionInputIdle();
+		const file = h.sessionManager.getSessionFile()!;
+		const saved = restoreGoalState(readSavedSessionBranch(file));
+		expect(saved).toMatchObject({ status: "active", turnsUsed: 1 });
+		const writer = vi.spyOn(h.sessionManager, "appendPairedCustomEntries").mockImplementationOnce(() => {
+			throw new Error("Fixture clear persistence failed");
+		});
+		try {
+			await h.session.promptFromGoalEditor("/goal clear");
+			await h.session.waitForSessionInputIdle();
+			expect(writer).toHaveBeenCalledOnce();
+		} finally {
+			writer.mockRestore();
+		}
+		expect(h.session.messages.map(getMessageText)).toContainEqual(
+			expect.stringContaining("Command failed: Fixture clear persistence failed"),
+		);
+		expect(h.session.goalState).toMatchObject({ status: "idle", active: false });
+		expect(restoreGoalState(readSavedSessionBranch(file))).toEqual(saved);
 	});
 
 	it("review: a failed goal resume is reported without an unhandled rejection", async () => {
@@ -2714,6 +2775,40 @@ except RuntimeError as error:
 		expect(harness.session.goalState).toMatchObject({ active: false, status, ...expected });
 		expect(harness.getPendingResponseCount()).toBe(1);
 	});
+
+	it.each(["extensionCommand", "handled"] as const)(
+		"#268: an editor submission settled by %s releases its host flow",
+		async (kind) => {
+			const handled = vi.fn();
+			const h = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						if (kind === "extensionCommand") {
+							pi.registerCommand("consume-editor", { handler: async () => handled() });
+						} else {
+							pi.on("input", () => {
+								handled();
+								return { action: "handled" };
+							});
+						}
+					},
+				],
+			});
+			harnesses.push(h);
+			const settled = vi.fn();
+			const editor = vi.fn(async () => undefined);
+			const submit = h.session.prepareGoalEditorPrompt(
+				kind === "extensionCommand" ? "/consume-editor" : "handled editor submission",
+				undefined,
+				{ editor, confirm: async () => false, notify: () => {}, settled },
+			);
+			await submit();
+			expect(handled).toHaveBeenCalledOnce();
+			expect(settled).toHaveBeenCalledOnce();
+			expect(editor).not.toHaveBeenCalled();
+			expect(h.faux.state.callCount).toBe(0);
+		},
+	);
 
 	it.each(["/goal clear", "/goal status"])("runs %s without consuming a provider response", async (command) => {
 		const harness = await createHarness();

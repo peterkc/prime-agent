@@ -1048,6 +1048,51 @@ describe("DaemonAgentConnection", () => {
 		}
 	});
 
+	it.each(["failed", "rejected"] as const)(
+		"#268: forgets a %s goal reply without dropping other forms",
+		async (outcome) => {
+			const supervisor = new FakeDaemonClient();
+			const direct = new FakeDaemonClient();
+			const routed = new DaemonRoutedClient(asDaemonClient(supervisor), direct as unknown as DaemonWorkerClient);
+			const directRequests = vi.spyOn(direct, "request");
+			const formId = "goal:direct-flow:request";
+			const otherId = "goal:other-flow:request";
+			const reply = (requestId: string) => ({
+				type: "extension_ui_response" as const,
+				activeSessionId: "active-1",
+				requestId,
+				response: { confirmed: true },
+			});
+			try {
+				for (const id of [formId, otherId]) {
+					direct.emitMessage({
+						type: "extension_ui_request",
+						id,
+						activeSessionId: "active-1",
+						method: "confirm",
+						payload: {},
+					});
+				}
+				const reason = new Error("Worker did not accept the goal reply");
+				if (outcome === "failed") {
+					const failed = failure(undefined, "extension_ui_response", reason);
+					directRequests.mockResolvedValueOnce(failed);
+					await expect(routed.request(reply(formId))).resolves.toBe(failed);
+				} else {
+					directRequests.mockRejectedValueOnce(reason);
+					await expect(routed.request(reply(formId))).rejects.toBe(reason);
+				}
+				await expect(routed.request(reply(formId))).rejects.toThrow("Open a new goal form.");
+				await expect(routed.request(reply(otherId))).resolves.toMatchObject({ success: true });
+				expect(directRequests.mock.calls.map(([command]) => command)).toEqual([reply(formId), reply(otherId)]);
+				expect(supervisor.requests).toEqual([]);
+			} finally {
+				directRequests.mockRestore();
+				routed.close();
+			}
+		},
+	);
+
 	it("falls back to the supervisor when the direct socket closes during initial attach", async () => {
 		const supervisor = new FakeDaemonClient();
 		const closeListeners = new Set<(error: Error) => void>();

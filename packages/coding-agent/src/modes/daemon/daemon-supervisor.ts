@@ -2771,13 +2771,16 @@ export class DaemonSupervisor {
 				const response = parseGoalUiReply(pending.method, command.response);
 				if (!response) throw new Error("Invalid goal form reply.");
 				flow.pending = undefined;
-				return responseWithId(
-					await flow.link.request(
+				try {
+					const forwarded = await flow.link.request(
 						{ type: command.type, activeSessionId: flow.session, requestId: pending.id, response },
 						5000,
-					),
-					command.id,
-				);
+					);
+					return responseWithId(forwarded, command.id);
+				} catch (error) {
+					this.retireGoalUiFlow(id, flow);
+					throw error;
+				}
 			}
 		}
 		if (HEARTBEAT_TRACKING_COMMANDS.has(command.type)) {

@@ -2858,7 +2858,13 @@ export class AgentSession {
 
 	private _clearGoal(): void {
 		this._clearQueuedGoalContexts();
-		this._setGoalState(emptyGoalState());
+		const next = emptyGoalState();
+		try {
+			this._setGoalState(next);
+		} catch (error) {
+			this._setGoalState(next, { persist: false });
+			throw error;
+		}
 	}
 
 	private _pauseGoal(reason = "Paused by user. Use /goal resume."): void {
@@ -3660,7 +3666,7 @@ export class AgentSession {
 					{ apiKey: auth.apiKey, headers: auth.headers, signal, timeoutMs: GOAL_DRAFT_TIMEOUT_MS },
 				);
 			} finally {
-				if (this.sessionId === attempt.sessionId) {
+				if (!this._disposed && this.sessionId === attempt.sessionId) {
 					// The attempt receipt is audit-only. Only the confirmed revision can charge a goal.
 					const direct = result?.usage;
 					const usage =
@@ -5781,6 +5787,7 @@ export class AgentSession {
 			this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 			this._autoRefineBranchVersion++;
 			this._goalBranchVersion++;
+			this._retireGoalDraft();
 			this._cancelActiveRlmChildRuns("Parent session disposed");
 			for (const unsubscribe of this._rlmChildUnsubscribes.values()) {
 				unsubscribe();
@@ -7100,6 +7107,7 @@ export class AgentSession {
 				if (normalized.kind === "extensionCommand") {
 					commitFence?.release();
 					reportPreflight(true);
+					options?.goalEditorStamp?.ui?.settled?.();
 					void normalized.completion.then(
 						() => this._settleAgentMessage(options?.agentMessageId, "completion"),
 						(error) => this._settleAgentMessage(options?.agentMessageId, "completion", error),
@@ -7111,6 +7119,7 @@ export class AgentSession {
 				if (normalized.kind === "handled") {
 					commitFence?.release();
 					reportPreflight(true);
+					options?.goalEditorStamp?.ui?.settled?.();
 					this._settleAgentMessage(options?.agentMessageId, "completion");
 					return;
 				}

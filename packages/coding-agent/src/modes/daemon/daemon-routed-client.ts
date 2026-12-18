@@ -160,9 +160,8 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 			if (!origin?.isConnected || origin !== (this.direct ?? this.supervisor)) {
 				return Promise.reject(new Error("The goal form is no longer on this connection. Open a new goal form."));
 			}
-			return origin.request(command, timeoutMs, { ...options, recoverable: false }).then((response) => {
-				if (response.success) this.goalResponseTransports.delete(command.requestId);
-				return response;
+			return origin.request(command, timeoutMs, { ...options, recoverable: false }).finally(() => {
+				this.goalResponseTransports.delete(command.requestId);
 			});
 		}
 		const direct = this.direct;
