@@ -1,0 +1,1 @@
+- Fixed two intermittent Chord watcher test failures ([#345](https://github.com/peterkc/prime-agent/issues/345)).
