@@ -6,3 +6,4 @@
 - Added goal state and turn counts to the TUI tray, ACP status, and daemon CLI.
 - Removed agent authority to start goals or mark them complete.
 - Changed `--goal <objective>` to show a setup hint in interactive mode. Non-interactive runs with `--goal` now exit with an error before starting work.
+- Added a warning when `/goal` drops attached images, with guidance to resend them after the goal starts.

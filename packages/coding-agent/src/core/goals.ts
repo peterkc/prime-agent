@@ -13,6 +13,8 @@ export function isGoalStatusCommand(text: string): boolean {
 
 export const GOAL_USER_STOP_PAUSE_REASON = "Paused by user stop. Use /goal resume in an eligible editor.";
 export const GOAL_INTAKE_REQUIRED_REASON = "Saved goal needs confirmation. Use /goal to review and confirm it.";
+export const GOAL_IMAGES_NOT_USED_NOTICE =
+	"Attached images were not used by /goal. Send them in a prompt after the goal starts.";
 export const GOAL_STATE_CUSTOM_TYPE = "thread_goal_state";
 export const GOAL_DRAFT_USAGE_CUSTOM_TYPE = "goal_draft_usage";
 export const GOAL_CONTEXT_CUSTOM_TYPE = "goal_context";

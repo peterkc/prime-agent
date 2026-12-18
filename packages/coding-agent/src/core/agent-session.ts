@@ -197,6 +197,7 @@ import {
 	GOAL_CONTEXT_PREVIEW_LABEL,
 	GOAL_DRAFT_TIMEOUT_MS,
 	GOAL_DRAFT_USAGE_CUSTOM_TYPE,
+	GOAL_IMAGES_NOT_USED_NOTICE,
 	GOAL_INTAKE_REFUSAL,
 	GOAL_INTAKE_REQUIRED_REASON,
 	GOAL_SKILL_NAME,
@@ -3579,8 +3580,9 @@ export class AgentSession {
 						controller: new AbortController(),
 					};
 					this._pendingGoalDraft = attempt;
+					const hasImages = action.payload.kind === "session_command" && !!action.payload.images?.length;
 					this._goalWorkAfterCommit.set(action, () =>
-						this._collectGoalDraft(attempt, command, report, stamp.ui, stamp.signal),
+						this._collectGoalDraft(attempt, command, report, hasImages, stamp.ui, stamp.signal),
 					);
 					drafting = true;
 					return;
@@ -3595,6 +3597,7 @@ export class AgentSession {
 		attempt: GoalDraftAttempt,
 		command: Extract<GoalSlashCommand, { kind: "start" }>,
 		report: () => void,
+		hasImages: boolean,
 		ui: GoalEditorUi | undefined = this._extensionUIContext,
 		boundSignal?: AbortSignal,
 	): Promise<void> {
@@ -3606,6 +3609,7 @@ export class AgentSession {
 		if (boundSignal?.aborted) retire();
 		try {
 			if (!ui || !this._isGoalDraftCurrent(attempt)) return;
+			if (hasImages) ui.notify(GOAL_IMAGES_NOT_USED_NOTICE, "warning");
 			const options = { signal: attempt.controller.signal };
 			const isCurrentForm = () => {
 				if (this._isGoalDraftCurrent(attempt)) return true;

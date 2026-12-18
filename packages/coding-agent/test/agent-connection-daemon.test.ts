@@ -965,6 +965,49 @@ describe("DaemonAgentConnection", () => {
 		}
 	});
 
+	it("#268: warns once when daemon /goal intake drops attached images", async () => {
+		const client = new FakeDaemonClient();
+		client.serverCapabilities.add("goal_ui");
+		const connection = await DaemonAgentConnection.attach(asDaemonClient(client), "active-1");
+		const notices: AgentConnectionEvent[] = [];
+		const unsubscribe = connection.subscribe((event) => {
+			if (event.type === "extension_ui_request" && event.request.method === "notify") notices.push(event);
+		});
+		try {
+			const images = [
+				{
+					type: "image" as const,
+					mimeType: "image/png",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII=",
+				},
+			];
+			await connection.promptFromEditor("/goal Ship the release", { images: [...images, ...images] });
+			await connection.promptFromEditor("/goal Ship without images");
+			await connection.promptFromEditor("Inspect this image", { images });
+			expect(client.requests.filter(({ type }) => type === "goal_dialog")).toEqual([
+				{ type: "goal_dialog", activeSessionId: "active-1", text: "/goal Ship the release" },
+				{ type: "goal_dialog", activeSessionId: "active-1", text: "/goal Ship without images" },
+			]);
+			expect(client.requests.filter(({ type }) => type === "prompt")).toMatchObject([
+				{ message: "Inspect this image", images },
+			]);
+			expect(notices).toMatchObject([
+				{
+					request: {
+						method: "notify",
+						payload: {
+							message: expect.stringMatching(/images.*not used.*after the goal starts/i),
+							notifyType: "warning",
+						},
+					},
+				},
+			]);
+		} finally {
+			unsubscribe();
+			await connection.dispose();
+		}
+	});
+
 	it("does not move a pending worker goal reply to the public socket", async () => {
 		const supervisor = new FakeDaemonClient();
 		supervisor.serverCapabilities.add("goal_ui");

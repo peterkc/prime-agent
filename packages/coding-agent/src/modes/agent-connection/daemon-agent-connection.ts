@@ -18,7 +18,7 @@ import type {
 	AgentHeartbeatManagementAction,
 	AgentHeartbeatUpdateAction,
 } from "../../core/cron-jobs.js";
-import { isGoalStatusCommand } from "../../core/goals.js";
+import { GOAL_IMAGES_NOT_USED_NOTICE, isGoalStatusCommand } from "../../core/goals.js";
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
@@ -1321,6 +1321,16 @@ export class DaemonAgentConnection implements AgentConnection {
 		await this.requestData<unknown>({ type: "goal_dialog", activeSessionId: this.activeSessionId, text }, undefined, {
 			recoverable: false,
 		});
+		if (options?.images?.length) {
+			void this.emit({
+				type: "extension_ui_request",
+				request: {
+					id: randomUUID(),
+					method: "notify",
+					payload: { message: GOAL_IMAGES_NOT_USED_NOTICE, notifyType: "warning" },
+				},
+			});
+		}
 	}
 
 	async prompt(message: string, options?: AgentConnectionPromptOptions): Promise<void> {

@@ -345,11 +345,58 @@ describe("AgentSession goals", () => {
 			completeForm(prefill ? JSON.parse(prefill) : undefined);
 			return undefined;
 		});
-		await h.session.bindExtensions({ uiContext: { editor } as unknown as ExtensionUIContext });
+		const notify = vi.fn();
+		await h.session.bindExtensions({ uiContext: { editor, notify } as unknown as ExtensionUIContext });
 		await h.session.promptFromGoalEditor(`/goal ${objective}`.trim());
+		expect(notify).not.toHaveBeenCalled();
 		expect(editor).toHaveBeenCalledTimes(1);
 		expect(await form).toMatchObject({ objective, doneCondition: "", maxTurns: 100 });
 		expect(h.session.goalState.status).toBe("idle");
+	});
+
+	it("#268: warns once when /goal intake drops attached images", async () => {
+		const h = await createGoalHarness();
+		const images = [
+			{
+				type: "image" as const,
+				mimeType: "image/png",
+				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII=",
+			},
+		];
+		const settled = createDeferred();
+		const editor = vi.fn(async (_title: string, _prefill?: string) => undefined);
+		const notify = vi.fn();
+		await h.session.promptFromGoalEditor(
+			"/goal Ship the artifact",
+			{ images: [...images, ...images] },
+			{
+				editor,
+				confirm: async () => false,
+				notify,
+				settled: settled.resolve,
+			},
+		);
+		await settled.promise;
+		expect(editor).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(editor.mock.lastCall?.[1] ?? "null")).toEqual({
+			objective: "Ship the artifact",
+			doneCondition: "",
+			maxTurns: 100,
+		});
+		expect(h.faux.state.callCount).toBe(0);
+		expect(h.session.goalState.status).toBe("idle");
+		expect(notify).toHaveBeenCalledExactlyOnceWith(
+			expect.stringMatching(/images.*not used.*after the goal starts/i),
+			"warning",
+		);
+
+		h.setResponses([fauxAssistantMessage("Image received.")]);
+		await h.session.promptFromGoalEditor("Inspect this image", { images });
+		expect(conversationMessages(h.session).find((message) => message.role === "user")?.content).toEqual([
+			{ type: "text", text: "Inspect this image" },
+			...images,
+		]);
+		expect(notify).toHaveBeenCalledTimes(1);
 	});
 
 	it("#268: closes the bound local goal editor when the draft is aborted", async () => {

@@ -344,15 +344,6 @@ describe("daemon command", () => {
 			{ type: "create", sessionPath: "abc123" },
 		],
 		[
-			"passes --goal and --goal-token-budget to the create config",
-			["create", "--goal", "Write tests", "--goal-token-budget", "50000", "my-session"],
-			{
-				type: "create",
-				name: "my-session",
-				config: { initialGoal: { objective: "Write tests", tokenBudget: 50000 } },
-			},
-		],
-		[
 			"supports the send separator after the target for flag-like message text",
 			["send", "worker", "--", "--from", "literal", "--steer"],
 			{
@@ -397,15 +388,29 @@ describe("daemon command", () => {
 		},
 	);
 
+	it.each([
+		["create", "--goal", "Write tests"],
+		["open", "--goal", "Write tests", "--json"],
+		["create", "--goal-token-budget", "100", "--json"],
+		["open", "--goal-token-budget=100"],
+		["start", "--goal=Write tests"],
+	])("#268: daemon %s rejects %s before starting work", async (command, option, ...args) => {
+		const connect = vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect");
+		await expect(
+			handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", command, option, ...args]),
+		).resolves.toBe(true);
+		expect(process.exitCode).toBe(1);
+		expect(console.error).toHaveBeenCalledWith(
+			expect.stringContaining(`${option.split("=")[0]} requires an interactive terminal`),
+		);
+		expect(console.log).not.toHaveBeenCalled();
+		expect(connect).not.toHaveBeenCalled();
+	});
+
 	// Rejected argv must never reach the daemon: a half-parsed command would run the wrong thing.
 	it.each([
 		["rejects unknown send options instead of folding them into the message", ["send", "worker", "--bogus", "hello"]],
 		["rejects extra agent-messages status arguments", ["agent-messages", "pause", "active-1"]],
-		["rejects an empty --goal in daemon create", ["create", "--goal", "  ", "my-session"]],
-		[
-			"rejects --goal-token-budget without --goal in daemon create",
-			["create", "--goal-token-budget", "50000", "my-session"],
-		],
 	])("%s", async (_name, argv) => {
 		await handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", ...argv]);
 
@@ -1295,54 +1300,6 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 			delay.mockImplementation(original);
 			vi.useRealTimers();
 		}
-	});
-
-	it("does not leak --goal/--goal-token-budget into daemon startup args", async () => {
-		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "connect").mockRejectedValueOnce(new Error("not started"));
-		spawnMock.calls.length = 0;
-
-		await handleDaemonCommand([
-			"daemon",
-			"--socket",
-			"/tmp/prime-agent-goal-leak-test.sock",
-			"start",
-			"--goal",
-			"Leak test goal",
-			"--goal-token-budget",
-			"100",
-		]);
-
-		expect(spawnMock.calls.length).toBe(1);
-		const spawnArgs = spawnMock.calls[0]!;
-		// The goal flags must NOT appear in the daemon startup args.
-		expect(spawnArgs).not.toContain("--goal");
-		expect(spawnArgs).not.toContain("Leak test goal");
-		expect(spawnArgs).not.toContain("--goal-token-budget");
-		expect(spawnArgs).not.toContain("100");
-	});
-
-	it("does not leak goal into default config for a subsequent no-goal create", async () => {
-		// First create with goal — config has initialGoal.
-		await handleDaemonCommand([
-			"daemon",
-			"--socket",
-			"/tmp/prime-agent.sock",
-			"create",
-			"--goal",
-			"Write tests",
-			"--goal-token-budget",
-			"50000",
-			"first",
-		]);
-		expect(daemonClientMock.instances.at(-1)?.requests[0]).toMatchObject({
-			type: "create",
-			config: { initialGoal: { objective: "Write tests", tokenBudget: 50000 } },
-		});
-
-		// Second create without goal — config must NOT have initialGoal.
-		await handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", "create", "second"]);
-		const secondConfig = daemonClientMock.instances.at(-1)?.requests[0]?.config;
-		expect(secondConfig?.initialGoal).toBeUndefined();
 	});
 
 	it("prints the created session for non-interactive --json open instead of attaching", async () => {
