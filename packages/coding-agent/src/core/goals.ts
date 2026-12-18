@@ -2,9 +2,16 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { ExtensionUIContext } from "./extensions/types.js";
 import { type CustomMessage, convertToLlm, STATE_PLACEHOLDER_CUSTOM_TYPE } from "./messages.js";
 import type { SessionEntry } from "./session-manager.js";
 import { parseSessionSlashCommand } from "./slash-commands.js";
+
+export type GoalEditorUi = Pick<ExtensionUIContext, "confirm" | "notify"> &
+	Partial<Pick<ExtensionUIContext, "select">> & {
+		editor(title: string, prefill?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
+		settled?(): void;
+	};
 
 export function isGoalStatusCommand(text: string): boolean {
 	const command = parseSessionSlashCommand(text);

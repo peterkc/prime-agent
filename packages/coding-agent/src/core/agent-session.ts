@@ -203,6 +203,7 @@ import {
 	GOAL_SKILL_NAME,
 	GOAL_STATE_CUSTOM_TYPE,
 	GOAL_USER_STOP_PAUSE_REASON,
+	type GoalEditorUi,
 	type GoalHostResponse,
 	type GoalState,
 	type GoalTurn,
@@ -1185,12 +1186,6 @@ interface ToolDefinitionEntry {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
 }
-
-export type GoalEditorUi = Pick<ExtensionUIContext, "confirm" | "notify"> &
-	Partial<Pick<ExtensionUIContext, "select">> & {
-		editor(title: string, prefill?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
-		settled?(): void;
-	};
 
 interface GoalEditorStamp {
 	readonly text: string;

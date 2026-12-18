@@ -78,7 +78,6 @@ import {
 	isAgentSessionMessage,
 	startsAgentRun,
 } from "../../core/agent-messages.js";
-import type { GoalEditorUi } from "../../core/agent-session.js";
 import {
 	type AgentTracePreviewResult,
 	type AgentTraceUploadAllResult,
@@ -109,7 +108,13 @@ import type {
 	ExtensionWidgetOptions,
 } from "../../core/extensions/index.js";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.js";
-import { emptyGoalState, formatGoalUsage, GOAL_CONTEXT_PREVIEW_LABEL, type GoalState } from "../../core/goals.js";
+import {
+	emptyGoalState,
+	formatGoalUsage,
+	GOAL_CONTEXT_PREVIEW_LABEL,
+	type GoalEditorUi,
+	type GoalState,
+} from "../../core/goals.js";
 import type { KernelSentAgentMessage } from "../../core/kernel/index.js";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.js";
 import {
