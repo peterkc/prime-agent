@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 const script = new URL("./check-test-policy.mjs", import.meta.url);
+const policyBaseScript = new URL("./fork-policy-base.mjs", import.meta.url);
 
 function git(root, ...args) {
 	return execFileSync(
@@ -21,6 +22,7 @@ async function fixture(t) {
 	await mkdir(join(root, "scripts"));
 	await mkdir(join(root, "packages/example/test"), { recursive: true });
 	await copyFile(script, join(root, "scripts/check-test-policy.mjs"));
+	await copyFile(policyBaseScript, join(root, "scripts/fork-policy-base.mjs"));
 	await writeFile(join(root, "packages/example/test/policy.test.ts"), 'it("existing test", () => {});\n');
 	git(root, "init", "--initial-branch=policy");
 	git(root, "add", "scripts/check-test-policy.mjs", "packages/example/test/policy.test.ts");

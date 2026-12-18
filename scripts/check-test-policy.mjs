@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { resolvePolicyBase } from "./fork-policy-base.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const testFilePattern =
@@ -21,9 +22,11 @@ function git(args, allowFailure = false) {
 	}
 }
 
-function resolveBase() {
-	if (process.env.TEST_POLICY_BASE && git(["rev-parse", "--verify", process.env.TEST_POLICY_BASE], true)) {
-		return process.env.TEST_POLICY_BASE;
+function resolveOrdinaryBase() {
+	if (process.env.TEST_POLICY_BASE) {
+		const explicit = git(["rev-parse", "--verify", `${process.env.TEST_POLICY_BASE}^{commit}`], true);
+		if (explicit) return explicit;
+		throw new Error(`Invalid TEST_POLICY_BASE: ${process.env.TEST_POLICY_BASE}`);
 	}
 	if (process.env.GITHUB_BASE_REF) {
 		const remote = `origin/${process.env.GITHUB_BASE_REF}`;
@@ -34,6 +37,10 @@ function resolveBase() {
 		if (base) return base;
 	}
 	throw new Error("No test-policy base: neither fork/next nor origin/next has a merge base with HEAD.");
+}
+
+function resolveBase() {
+	return resolvePolicyBase(root, resolveOrdinaryBase());
 }
 
 function maskJsSyntax(content) {

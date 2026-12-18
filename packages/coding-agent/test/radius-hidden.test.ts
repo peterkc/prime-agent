@@ -127,3 +127,49 @@ describe("interactive Radius MCP server plan", () => {
 		expect(planRadiusMcpServer("radius", dir, dir)).toBeUndefined();
 	});
 });
+
+describe("Google AI Ultra omission", () => {
+	it("omits built-in Google AI Ultra from login, hidden lookup, model lists, and default selection", async () => {
+		const modelRuntime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		expect(modelRuntime.getProviders().map((p) => p.id)).not.toContain("google-ai-ultra");
+		expect(modelRuntime.getProvider("google-ai-ultra")).toBeUndefined();
+		expect(modelRuntime.getHiddenLoginProvider("google-ai-ultra")).toBeUndefined();
+		expect(modelRuntime.getAllModels().map((m) => m.provider)).not.toContain("google-ai-ultra");
+		expect(modelRuntime.getAvailableSnapshot().map((m) => m.provider)).not.toContain("google-ai-ultra");
+		const initial = await findInitialModel({ modelRuntime, scopedModels: [], isContinuing: false });
+		expect(initial.model?.provider).not.toBe("google-ai-ultra");
+	});
+
+	it("refuses explicit Google AI Ultra login without starting OAuth or writing credentials", async () => {
+		const agentDir = agentFolder();
+		const credentials = AuthStorage.inMemory();
+		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null });
+		const loginSpy = vi.spyOn(modelRuntime, "login").mockRejectedValue(new Error("unexpected OAuth login"));
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
+		onTestFinished(() => {
+			loginSpy.mockRestore();
+			fetchSpy.mockRestore();
+		});
+		const error = vi.fn();
+		const openUrl = vi.fn();
+		const code = await runAuthLogin(["google-ai-ultra"], {
+			modelRuntime,
+			agentDir,
+			cwd: agentDir,
+			signal: new AbortController().signal,
+			getDeviceId: () => "device",
+			terminal: { interactive: true, write: vi.fn(), error, openUrl, secret: vi.fn(), question: vi.fn() },
+		});
+		expect(code).toBe(1);
+		expect(loginSpy).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(openUrl).not.toHaveBeenCalled();
+		expect(error).toHaveBeenCalledWith('Unknown provider "google-ai-ultra".');
+		const providerListLine = error.mock.calls
+			.map(([msg]) => String(msg))
+			.find((line) => line.startsWith("Providers: "));
+		expect(providerListLine).toBeDefined();
+		expect(providerListLine).not.toContain("google-ai-ultra");
+		expect(await credentials.read("google-ai-ultra")).toBeUndefined();
+	});
+});

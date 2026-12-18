@@ -7,6 +7,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { resolvePolicyBase } from "./fork-policy-base.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 // Keep in step with testFilePattern in scripts/check-test-policy.mjs.
@@ -29,15 +30,23 @@ function countLines(text) {
 	return text.split("\n").length - (text === "" || text.endsWith("\n") ? 1 : 0);
 }
 
-function resolveBase() {
+function resolveOrdinaryBase() {
 	const index = process.argv.indexOf("--base");
-	if (index !== -1) return git(["merge-base", "HEAD", process.argv[index + 1]]);
+	if (index !== -1) {
+		const ref = process.argv[index + 1];
+		if (!ref) throw new Error("--base requires a git revision.");
+		return git(["merge-base", "HEAD", ref]);
+	}
 	for (const ref of ["fork/next", "origin/next"]) {
 		try {
 			return git(["merge-base", "HEAD", ref]);
 		} catch {}
 	}
 	throw new Error("Neither fork/next nor origin/next exists; pass --base <ref>.");
+}
+
+function resolveBase() {
+	return resolvePolicyBase(root, resolveOrdinaryBase());
 }
 
 function kindOf(path) {
