@@ -117,11 +117,11 @@ export function resolvePolicyBase(root, ordinaryBaseRef, pinnedTag = PINNED_UPST
 				`Pinned upstream tag ${pinnedTag} is referenced by ${tagMerges[0].label} but is missing from the Git object store.`,
 			);
 		}
-		return ordinaryBase;
+		return ordinaryBaseRef;
 	}
 
 	if (isAncestor(root, pinnedTag, ordinaryBase)) {
-		return ordinaryBase;
+		return ordinaryBaseRef;
 	}
 
 	if (tagMerges.length === 0) {
@@ -132,7 +132,7 @@ export function resolvePolicyBase(root, ordinaryBaseRef, pinnedTag = PINNED_UPST
 				`Ambiguous integration history: pinned tag ${pinnedTag} is reachable from HEAD/MERGE_HEAD without a direct integration merge after ${ordinaryBase}.`,
 			);
 		}
-		return ordinaryBase;
+		return ordinaryBaseRef;
 	}
 
 	if (tagMerges.length > 1) {

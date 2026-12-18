@@ -101,9 +101,30 @@ for (const [name, env] of [
 		git(root, "update-ref", "refs/remotes/origin/review", name === "explicit base" ? base : "HEAD");
 		const result = check(root, env);
 		assert.equal(result.status, 0, result.stderr);
-		assert.match(result.stdout, /Test policy check passed against/);
+		assert.match(
+			result.stdout,
+			name === "explicit base" ? /Test policy check passed against HEAD\./ : /Test policy check passed against/,
+		);
 	});
 }
+
+test("falls through when TEST_POLICY_BASE does not resolve, preserving GITHUB_BASE_REF and next fallback order", async (t) => {
+	const { root, base } = await fixture(t);
+	git(root, "update-ref", "refs/remotes/fork/next", base);
+	await writeFile(join(root, "packages/example/test/policy.test.ts"), 'it.skip("baseline skip", () => {});\n');
+	git(root, "add", "packages/example/test/policy.test.ts");
+	git(root, "commit", "-m", "Commit after base");
+	const head = git(root, "rev-parse", "HEAD");
+	git(root, "update-ref", "refs/remotes/origin/review", head);
+
+	const viaGithubRef = check(root, { TEST_POLICY_BASE: "nonexistent-ref", GITHUB_BASE_REF: "review" });
+	assert.equal(viaGithubRef.status, 0, viaGithubRef.stderr);
+	assert.match(viaGithubRef.stdout, new RegExp(`Test policy check passed against ${head}\\.`));
+
+	const viaNext = check(root, { TEST_POLICY_BASE: "nonexistent-ref" });
+	assert.equal(viaNext.status, 1, "must fall through to fork/next and reject the new skip");
+	assert.match(viaNext.stderr, /packages\/example\/test\/policy\.test\.ts:1.*baseline skip: \.skip/);
+});
 
 for (const [rules, reason, expected] of [
 	["test-retry, explicit-test-timeout", "Upstream test options are unchanged", []],

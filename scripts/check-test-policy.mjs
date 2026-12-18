@@ -23,10 +23,8 @@ function git(args, allowFailure = false) {
 }
 
 function resolveOrdinaryBase() {
-	if (process.env.TEST_POLICY_BASE) {
-		const explicit = git(["rev-parse", "--verify", `${process.env.TEST_POLICY_BASE}^{commit}`], true);
-		if (explicit) return explicit;
-		throw new Error(`Invalid TEST_POLICY_BASE: ${process.env.TEST_POLICY_BASE}`);
+	if (process.env.TEST_POLICY_BASE && git(["rev-parse", "--verify", process.env.TEST_POLICY_BASE], true)) {
+		return process.env.TEST_POLICY_BASE;
 	}
 	if (process.env.GITHUB_BASE_REF) {
 		const remote = `origin/${process.env.GITHUB_BASE_REF}`;

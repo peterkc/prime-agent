@@ -212,6 +212,8 @@ New fork-only files are not changes to pi-owned files.
     - `should skip project npm update when installed version matches latest`
     - `should skip npm updates when the installed version is newer than the registry version`
     - `should batch npm updates per scope and run git updates in parallel while skipping pinned npm and current packages`
+    - `should not install or check autoload-disabled project deltas over user packages`
+    - `should update autoload-disabled project packages without a user package`
     - `should not run npm view during resolve for installed unpinned packages`
     - `should reinstall pinned npm packages when installed version does not match`
     - `should report updates for installed unpinned npm packages`
@@ -466,6 +468,7 @@ New fork-only files are not changes to pi-owned files.
 ## Radius sign-up, visibility, and Google AI Ultra omission
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
+  - `packages/coding-agent/docs/subscriptions.md` (1 added + 19 deleted = 20): Remove the Google AI Ultra row from the Supported subscriptions table and replace its sign-in section with a concise note explaining that Prime omits pi's Google AI Ultra provider because pi's Google OAuth client is approved for pi only.
   - `packages/coding-agent/src/cli/auth-login.ts` (3 added + 23 deleted = 26): Allow first-time CLI login by Radius id without changing MCP configuration.
   - `packages/coding-agent/src/core/model-runtime.ts` (58 added + 10 deleted = 68): Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
   - `packages/coding-agent/test/auth-login.test.ts` (12 added + 57 deleted = 69): Remove tests for the automatic MCP setup that Prime no longer performs and follow `APP_NAME`.

@@ -288,6 +288,52 @@ test("ordinary non-merge PR and unrelated merge keep ordinary comparison base un
 	assert.match(unrelatedPr.stdout, new RegExp(`Base ${ordinaryNext.slice(0, 9)}`));
 });
 
+test("ordinary non-merge PR and unrelated merge with fetched pinned tag commit present keep ordinary base unchanged", async (t) => {
+	const { root, upstreamTag, oldNext } = await createMoveFixture(t);
+	// Pinned tag commit exists in the object store, is not in oldNext, and is not merged into HEAD.
+	assert.equal(resolvePolicyBase(root, oldNext, upstreamTag), oldNext);
+
+	// 1. Normal non-merge PR on top of oldNext.
+	git(root, "checkout", "-b", "normal-pr-with-tag-present", oldNext);
+	await writeFile(join(root, "packages/example/src/normal-present.mjs"), "export const p = 1;\n");
+	git(root, "add", ".");
+	git(root, "commit", "-m", "Normal PR with tag fetched");
+	assert.equal(resolvePolicyBase(root, oldNext, upstreamTag), oldNext);
+
+	const normalPolicy = runScript(root, "scripts/check-test-policy.mjs");
+	assert.equal(normalPolicy.status, 0, normalPolicy.stderr);
+	assert.match(normalPolicy.stdout, new RegExp(`Test policy check passed against ${oldNext}\\.`));
+
+	const normalPr = runScript(root, "scripts/fork-pr-check.mjs", ["--base", "fork/next", "--no-run"]);
+	assert.equal(normalPr.status, 0, normalPr.stderr);
+	assert.match(normalPr.stdout, new RegExp(`Base ${oldNext.slice(0, 9)}`));
+	assert.match(normalPr.stdout, /Source lines \+1 -0/);
+	assert.match(normalPr.stdout, /Test lines\s+\+0 -0/);
+
+	// 2. Unrelated merge bringing in a timer test while pinned tag exists in the repo.
+	git(root, "checkout", "-b", "unrelated-branch-with-tag-present", oldNext);
+	await writeFile(
+		join(root, "packages/example/test/unrelated-present.test.mjs"),
+		'import test from "node:test";\ntest("unrelated timer", () => { setTimeout(() => {}, 1); });\n',
+	);
+	git(root, "add", ".");
+	git(root, "commit", "-m", "Unrelated branch with timer");
+	const unrelatedTip = git(root, "rev-parse", "HEAD");
+
+	git(root, "checkout", "normal-pr-with-tag-present");
+	git(root, "merge", "--no-ff", "-m", "Merge unrelated branch", unrelatedTip);
+	assert.equal(resolvePolicyBase(root, oldNext, upstreamTag), oldNext);
+
+	const unrelatedPolicy = runScript(root, "scripts/check-test-policy.mjs");
+	assert.equal(unrelatedPolicy.status, 1, "unrelated merge timer test must still fail policy");
+	assert.match(unrelatedPolicy.stderr, /unrelated-present\.test\.mjs:2 \[wall-clock-timer\]/);
+
+	const unrelatedPr = runScript(root, "scripts/fork-pr-check.mjs", ["--base", "fork/next", "--no-run"]);
+	assert.equal(unrelatedPr.status, 0, unrelatedPr.stderr);
+	assert.match(unrelatedPr.stdout, new RegExp(`Base ${oldNext.slice(0, 9)}`));
+	assert.match(unrelatedPr.stdout, /Test lines\s+\+2 -0/);
+});
+
 test("ambiguous, reversed, octopus, diverged, fast-forwarded, and corrupt histories fail visibly", async (t) => {
 	// 1. Reversed parents: tag is first parent, oldNext is second parent.
 	{

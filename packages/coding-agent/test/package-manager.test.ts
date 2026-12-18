@@ -3232,7 +3232,7 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			await packageManager.update("npm:pi-tools");
 
 			// A stale project copy from earlier versions must not trigger an update notice.
-			const projectPath = join(tempDir, ".pi", "npm", "node_modules", "pi-tools");
+			const projectPath = join(tempDir, CONFIG_DIR_NAME, "npm", "node_modules", "pi-tools");
 			mkdirSync(projectPath, { recursive: true });
 			writeFileSync(join(projectPath, "package.json"), JSON.stringify({ name: "pi-tools", version: "1.0.0" }));
 			expect(await packageManager.checkForAvailableUpdates()).toEqual([]);
@@ -3246,7 +3246,7 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 
 			expect(runCommandSpy).toHaveBeenCalledWith(
 				"npm",
-				expect.arrayContaining(["pi-tools@latest", realpathSync(join(tempDir, ".pi", "npm"))]),
+				expect.arrayContaining(["pi-tools@latest", realpathSync(join(tempDir, CONFIG_DIR_NAME, "npm"))]),
 				undefined,
 			);
 		});
