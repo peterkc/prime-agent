@@ -44,7 +44,6 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/suite/regressions/2781-skill-collision-precedence.test.ts`
   - `packages/coding-agent/test/suite/regressions/2791-fswatch-error-crash.test.ts`
   - `packages/coding-agent/test/suite/regressions/8337-utf8-bom-parsing.test.ts`
-  - `packages/coding-agent/test/fixtures/subagent-child.mjs`
   - `packages/coding-agent/test/suite/regressions/8261-subagent-project-trust.test.ts`
   - `packages/coding-agent/test/utilities.ts`
   - `packages/coding-agent/test/theme-export.test.ts`
@@ -67,10 +66,7 @@ New fork-only files are not changes to pi-owned files.
   official setup, OAuth and managed-update branch coverage; separate rows assert
   Prime's existing setup and OAuth safeguards. The managed npm fixture creates the
   executable from the real package bin manifest (`pi`), not from `APP_NAME`.
-  These test mocks change no production setup, OAuth or managed-update code. The
-  subagent fixture publishes its PID
-  only after installing its SIGTERM handler and emitting its partial message, so
-  the lifecycle test's readiness signal means both are ready. Identity regression
+  These test mocks change no production setup, OAuth or managed-update code. Identity regression
   rows use exact variable names to check the public contract, including the old
   name's absence of effect. The eval harness, container bootstrap and smoke/profile
   scripts follow the configured identity too. Plain-Node scripts derive the same
@@ -216,6 +212,8 @@ New fork-only files are not changes to pi-owned files.
     - `should skip project npm update when installed version matches latest`
     - `should skip npm updates when the installed version is newer than the registry version`
     - `should batch npm updates per scope and run git updates in parallel while skipping pinned npm and current packages`
+    - `should not install or check autoload-disabled project deltas over user packages`
+    - `should update autoload-disabled project packages without a user package`
     - `should not run npm view during resolve for installed unpinned packages`
     - `should reinstall pinned npm packages when installed version does not match`
     - `should report updates for installed unpinned npm packages`
@@ -391,7 +389,7 @@ New fork-only files are not changes to pi-owned files.
 - **Files:** `packages/coding-agent/src/core/package-manager.ts`,
   `packages/coding-agent/test/package-manager.test.ts`,
   `packages/coding-agent/test/git-update.test.ts`
-- **Reason:** Carry fork #91 (`845596f927`) onto pi v1.7.0. Refuse Git package
+- **Reason:** Carry fork #91 (`845596f927`) onto pi v1.9.0. Refuse Git package
   operations on an enclosing or external checkout. Keep unowned folders in
   place, remove only the link for a symlinked package folder, and keep refs
   separate from Git options and paths.
@@ -435,11 +433,11 @@ New fork-only files are not changes to pi-owned files.
 
 ## Host input controller
 
-- **Files** (line counts from `next` at `71298115`):
+- **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (472 added + 66 deleted = 538): Offer model input to the host and report actual outcomes, delivery and session boundaries.
+  - `packages/coding-agent/src/core/agent-session.ts` (456 added + 45 deleted = 501): Offer model input to the host and report actual outcomes, delivery and session boundaries, while preserving upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (79 added + 0 deleted = 79): New fork-only file. Define the controller, session port and ticket.
-  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
+  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1848 added + 2 deleted = 1850): Check admission, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
@@ -453,45 +451,57 @@ New fork-only files are not changes to pi-owned files.
 
 ## Host storage backend
 
-- **Files** (line counts from `next` at `71298115`):
+- **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/sdk.ts` (20 added + 2 deleted = 22): Pass host input and storage into the session without creating its session directory.
-  - `packages/coding-agent/src/core/session-manager.ts` (202 added + 41 deleted = 243): Route persistent operations and entry IDs through the optional backend.
-  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
+  - `packages/coding-agent/src/core/session-manager.ts` (197 added + 39 deleted = 236): Route persistent operations and entry IDs through the optional backend while preserving upstream #12702 lazy native directory creation.
+  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/fixtures/host-storage-backend.ts` (358 added + 0 deleted = 358): New fork-only test fixture. Supply file-backed and virtual storage hosts.
   - `packages/coding-agent/test/sdk-host-hooks.test.ts` (94 added + 0 deleted = 94): Check SDK hook routing, directory creation and side-effect-free refusal of replacement.
   - `packages/coding-agent/test/session-manager/header-fields.test.ts` (26 added + 0 deleted = 26): Check host header fields and bytes after open and reopen.
   - `packages/coding-agent/test/session-manager/storage-backend.test.ts` (560 added + 0 deleted = 560): Exercise ordered state, refusals, crash recovery, ID allocation and the integrated storage trace.
 - **Reason:** Let a host persist sessions and own crash recovery without copying pi's session manager.
+- **Directory assumptions (plan 2c input):** Upstream v1.9.0 (#12702) separates `customSessionDir` from the cwd's default directory and defers native `mkdirSync` until first write. Hosted `SessionManager.open` retains the session file's parent directory when no explicit `sessionDir` is supplied, and the constructor still calls `storage.prepareDirectory(this.sessionDir)` eagerly for hosted sessions while performing no native `mkdirSync`. Any custom-directory redesign for hosted sessions belongs in plan 2c.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi offers an equivalent per-session storage backend and safe runtime replacement.
 
-## Radius sign-up and visibility
+## Radius sign-up, visibility, and Google AI Ultra omission
 
-- **Files** (line counts from `next` at `71298115`):
+- **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
+  - `packages/coding-agent/docs/subscriptions.md` (1 added + 19 deleted = 20): Remove the Google AI Ultra row from the Supported subscriptions table and replace its sign-in section with a concise note explaining that Prime omits pi's Google AI Ultra provider because pi's Google OAuth client is approved for pi only.
   - `packages/coding-agent/src/cli/auth-login.ts` (3 added + 23 deleted = 26): Allow first-time CLI login by Radius id without changing MCP configuration.
-  - `packages/coding-agent/src/core/model-runtime.ts` (57 added + 5 deleted = 62): Offer Radius only for a credential, an environment key, or a models.json entry.
-  - `packages/coding-agent/test/auth-login.test.ts` (3 added + 51 deleted = 54): Remove tests for the automatic MCP setup that Prime no longer performs.
-  - `packages/coding-agent/test/auth-logout.test.ts` (2 added + 2 deleted = 4): Use a default provider to test logout without a stored credential.
-  - `packages/coding-agent/test/radius-hidden.test.ts` (129 added + 0 deleted = 129): New fork-only file. Verify Radius login, visibility, recovery, and interactive MCP planning.
-- **Reason:** Keep Radius and its MCP server opt-in.
-- **Kind:** required integration
-- **Removal condition:** Remove when pi leaves MCP configuration unchanged after CLI login and offers Radius only when explicitly configured.
+  - `packages/coding-agent/src/core/model-runtime.ts` (58 added + 10 deleted = 68): Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
+  - `packages/coding-agent/test/auth-login.test.ts` (12 added + 57 deleted = 69): Remove tests for the automatic MCP setup that Prime no longer performs and follow `APP_NAME`.
+  - `packages/coding-agent/test/auth-logout.test.ts` (4 added + 3 deleted = 7): Use a default provider to test logout without a stored credential and follow `APP_NAME`.
+  - `packages/coding-agent/test/radius-hidden.test.ts` (175 added + 0 deleted = 175): New fork-only file. Verify Radius login, visibility, recovery, interactive MCP planning, and Google AI Ultra absence and pre-OAuth login refusal.
+- **Reason:** Keep Radius and its MCP server opt-in, and do not register pi's Google AI Ultra OAuth client because it is approved by Google for pi only.
+- **Kind:** required integration (Radius) / intentional difference (Google AI Ultra omission)
+- **Removal condition:** Remove the Radius difference when pi leaves MCP configuration unchanged after CLI login and offers Radius only when explicitly configured. Remove the Google AI Ultra omission only if Prime registers its own Google-approved OAuth client or pi removes the built-in client registration.
 
 ## Python MCP SDK exports
 
-- **Files** (line counts from `next` at `71298115`):
-  - `packages/coding-agent/src/index.ts` (5 added + 0 deleted = 5): Export the host controller, storage backend, and MCP configuration and OAuth APIs.
+- **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
+  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
 - **Reason:** Let Prime resolve MCP configurations and refresh endpoint-bound OAuth through pi's store.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi exports the same APIs.
 
+## Scoped pi v1.9.0 integration policy-base selector (FR-9)
+
+- **Files:**
+  - `scripts/fork-policy-base.mjs` (fork-only): Resolve the immutable pi v1.9.0 tag commit (`1a6ac0bd5f435e21e35f1f9314ac24765664820d`) as the effective comparison base only when checking the scoped two-parent v1.9.0 integration merge (committed in `ordinaryBase..HEAD` or in progress via `MERGE_HEAD`).
+  - `scripts/fork-policy-base.test.mjs` (fork-only): Real-script fixture suite covering pending merge, committed merge, GitHub PR merge checkout, post-merge `next` push, later ordinary PR, normal non-merge PR, unrelated merge, non-compliant new fork test rejection, and ambiguous/corrupt history failures.
+  - `scripts/check-test-policy.mjs` (fork-only) and `scripts/check-test-policy.test.mjs` (fork-only): Use the shared policy-base selector.
+  - `scripts/fork-pr-check.mjs` (fork-only): Use the shared policy-base selector for line counts and seeded test selection.
+- **Reason:** Keep both fork policy scripts focused on fork-side changes (including newly added non-compliant fork tests) during the pi v1.9.0 integration merge without flagging or counting upstream-only test additions, without weakening rules or editing Fork CI workflows. Normal PRs, unrelated merges, and post-v1.9.0 ranges behave identically to before, and ambiguous or unreadable histories fail visibly.
+- **Kind:** required integration
+- **Removal condition:** Remove once the pi v1.9.0 integration merge has landed on `next` and no open PR or push check compares across a pre-v1.9.0 base (or replace with a generalized upstream-merge selector if a later upstream move requires one).
+
 ## Cotal message transport
 
-- **Files:** `package-lock.json` (2505 added + 9 deleted = 2514 from `next` at `71298115`). After the Cotal upgrade, peterkc/prime-agent#245 added 41 lines for the Prime workspace’s `fast-check` test dependency.
-- **Reason:** Pin the Cotal client and the test-only Cotal CLI with bundled broker.
-- **0.202.8 upgrade:** 275 added + 133 deleted = 408 lock lines in this upgrade alone. Cotal 0.202.8 was published on 2026-12-10, so its packages were younger than the seven-day minimum release age that `next` applies to npm installs. For this one lock refresh only, the cooldown was skipped for 12 exact package names: `cotal-ai`, `@cotal-ai/auth`, `@cotal-ai/cli`, `@cotal-ai/connector-core`, `@cotal-ai/delivery`, `@cotal-ai/lang`, `@cotal-ai/manager`, `@cotal-ai/owner-session`, `@cotal-ai/registry`, `@cotal-ai/runtime`, `@cotal-ai/seat` and `@cotal-ai/workspace` (`@cotal-ai/core` was already exempt). The reason: move to the current Cotal release now, instead of waiting a week, because the gap from 0.79.0 kept growing. The names are not kept in `.npmrc`, and the other cooldown rules are unchanged. Both the lock refresh and the subsequent install ran with lifecycle scripts disabled.
-- **Dependency moves in this upgrade:** `@cotal-ai/core` pins its NATS client exactly, so the production NATS packages move down: `@nats-io/nats-core`, `@nats-io/jetstream`, `@nats-io/kv`, `@nats-io/obj` and `@nats-io/transport-node` from 3.5.0 to 3.4.0, `@nats-io/nkeys` from 2.1.0 to 2.0.3 and `@nats-io/nuid` from 3.1.0 to 3.0.0. The lock also adds a new `json-schema-library` dependency tree.
+- **Files:** `package-lock.json` (2527 added + 9 deleted = 2536 against pi `v1.9.0` at `1a6ac0bd`). Regenerated once from the exact `v1.9.0` tag lock after 2026-12-17 under the seven-day cooldown (`npm install --package-lock-only --ignore-scripts`, no plan 2b D22 exemption) with `@cotal-ai/core@0.202.8`, `cotal-ai@0.202.8`, `fast-check@4.11.0`, and all `@earendil-works/pi-*` workspace links at `1.9.0`.
+- **Reason:** Pin the Cotal client and the test-only Cotal CLI with bundled broker, plus `packages/prime` test dependencies.
+- **Historical 0.202.8 upgrade note (plan 2b):** When Cotal `0.202.8` was originally added on `2026-12-10`, plan 2b D22 temporarily exempted its 12 packages from the 7-day cooldown. For the `v1.9.0` move on `2026-12-18`, all Cotal `0.202.8` packages and newly resolved transitive versions were already older than 7 days, so no D22 exemption was used.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
 - **Delivery renewal:** `packages/prime/src/daemon/cotal.ts` catches and reports renewal errors while Cotal reconnects. `packages/prime/test/daemon/cotal.test.ts` checks that only persistence confirmation triggers acknowledgment. Remove the catch when Cotal guarantees that `working()` cannot throw during a connection loss or consumer rebind.

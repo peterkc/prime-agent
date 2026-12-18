@@ -26,7 +26,7 @@ import {
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
-import { basename, join, resolve } from "path";
+import { basename, dirname, join } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -1027,6 +1027,7 @@ export class SessionManager {
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
 	private sessionDir: string;
+	private customSessionDir: string | undefined;
 	private cwd: string;
 	private persist: boolean;
 	readonly storage: SessionStorageBackend | undefined;
@@ -1037,9 +1038,13 @@ export class SessionManager {
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 
+	/**
+	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
+	 *   The directory is created when the first session file is written.
+	 */
 	private constructor(
 		cwd: string,
-		sessionDir: string,
+		customSessionDir: string | undefined,
 		sessionFile: string | undefined,
 		persist: boolean,
 		newSessionOptions?: NewSessionOptions,
@@ -1048,12 +1053,16 @@ export class SessionManager {
 	) {
 		this.storage = persist ? (storage ?? newSessionOptions?.storage) : undefined;
 		this.cwd = resolvePath(cwd);
-		this.sessionDir = normalizePath(sessionDir);
+		const defaultSessionDir = getDefaultSessionDirPath(this.cwd);
+		// The cwd's own default directory counts as default storage, as in list() and continueRecent().
+		this.customSessionDir =
+			customSessionDir && !pathsEqual(customSessionDir, defaultSessionDir)
+				? normalizePath(customSessionDir)
+				: undefined;
+		this.sessionDir = persist ? (this.customSessionDir ?? defaultSessionDir) : "";
 		this.persist = persist;
 		if (this.storage) {
 			this.storage.prepareDirectory(this.sessionDir);
-		} else if (persist && this.sessionDir && !existsSync(this.sessionDir)) {
-			mkdirSync(this.sessionDir, { recursive: true });
 		}
 
 		if (sessionFile) {
@@ -1192,6 +1201,7 @@ export class SessionManager {
 			this.storage.rewrite(this.sessionFile, this.fileEntries, mode);
 			return;
 		}
+		mkdirSync(dirname(this.sessionFile), { recursive: true });
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
@@ -1210,12 +1220,19 @@ export class SessionManager {
 		return this.cwd;
 	}
 
+	/** Directory where /new, /fork and /clone create session files: the custom directory or the cwd's default. */
 	getSessionDir(): string {
 		return this.sessionDir;
 	}
 
+	/** The custom session directory (--session-dir, env or setting), or undefined when using the cwd's default. */
+	getCustomSessionDir(): string | undefined {
+		return this.customSessionDir;
+	}
+
+	/** True when sessions use the cwd's default directory rather than a custom session directory. */
 	usesDefaultSessionDir(): boolean {
-		return pathsEqual(this.sessionDir, getDefaultSessionDirPath(this.cwd));
+		return this.customSessionDir === undefined;
 	}
 
 	getSessionId(): string {
@@ -1251,6 +1268,7 @@ export class SessionManager {
 		}
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
+			mkdirSync(dirname(this.sessionFile), { recursive: true });
 			const fd = openSync(this.sessionFile, "wx");
 			try {
 				for (const e of this.fileEntries) {
@@ -1874,18 +1892,14 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
-		const dir = sessionDir
-			? normalizePath(sessionDir)
-			: options?.storage
-				? getDefaultSessionDirPath(cwd)
-				: getDefaultSessionDir(cwd);
-		return new SessionManager(cwd, dir, undefined, true, options);
+		return new SessionManager(cwd, sessionDir, undefined, true, options);
 	}
 
 	/**
 	 * Open a specific session file.
 	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
+	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
+	 *   session's cwd (~/.pi/agent/sessions/<encoded-cwd>/), wherever the file itself is.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(
@@ -1900,7 +1914,7 @@ export class SessionManager {
 			const header = entries?.[0];
 			const cwd =
 				cwdOverride ?? (header?.type === "session" ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-			const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
+			const dir = sessionDir ? normalizePath(sessionDir) : dirname(resolvedPath);
 			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries ?? null, storage);
 		}
 		let header: SessionHeader | null = null;
@@ -1918,9 +1932,7 @@ export class SessionManager {
 			}
 		}
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-		// If no sessionDir provided, derive from file's parent directory
-		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
-		return new SessionManager(cwd, dir, resolvedPath, true, undefined, preloadedFileEntries);
+		return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
 	}
 
 	/**
@@ -1938,14 +1950,14 @@ export class SessionManager {
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
 		if (mostRecent) {
-			return new SessionManager(cwd, dir, mostRecent, true);
+			return new SessionManager(cwd, sessionDir, mostRecent, true);
 		}
-		return new SessionManager(cwd, dir, undefined, true);
+		return new SessionManager(cwd, sessionDir, undefined, true);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
 	static inMemory(cwd: string = process.cwd(), options?: NewSessionOptions, entries?: FileEntry[]): SessionManager {
-		return new SessionManager(cwd, "", undefined, false, options, entries);
+		return new SessionManager(cwd, undefined, undefined, false, options, entries);
 	}
 
 	/**
@@ -2026,7 +2038,7 @@ export class SessionManager {
 			closeSync(fd);
 		}
 
-		return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true);
+		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
 	}
 
 	/**

@@ -1,0 +1,1 @@
+- Removed the built-in Google AI Ultra provider registration because pi's OAuth client is approved for pi only.

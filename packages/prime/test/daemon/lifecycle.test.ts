@@ -415,18 +415,18 @@ describe("hosted roots", () => {
 				{ activeSessionId: b.activeSessionId, name: "SHARED", state: "running", error: conflict(a) },
 			],
 		};
-		expect(await f.cli("list")).toMatchObject(duplicates);
+		expect(await request({ type: "list" })).toMatchObject(duplicates);
 		await request({ type: "shutdown" });
 		await f.start();
 		await Promise.all([wait(a.activeSessionId), wait(b.activeSessionId)]);
-		expect(await f.cli("list")).toMatchObject(duplicates);
+		expect(await request({ type: "list" })).toMatchObject(duplicates);
 		await expect(request({ type: "restart", activeSessionId: a.activeSessionId })).resolves.toMatchObject({
 			state: "running",
 			error: conflict(b),
 		});
 		await request({ type: "prompt", activeSessionId: b.activeSessionId, message: "unique" });
 		await wait(b.activeSessionId);
-		const listed = (await f.cli("list")) as { sessions: Root[] };
+		const listed = (await request({ type: "list" })) as { sessions: Root[] };
 		expect(listed.sessions.map(({ activeSessionId, name }) => [activeSessionId, name])).toEqual([
 			[a.activeSessionId, "shared"],
 			[b.activeSessionId, "unique"],
@@ -435,9 +435,9 @@ describe("hosted roots", () => {
 
 		await request({ type: "prompt", activeSessionId: b.activeSessionId, message: "SHARED" });
 		await wait(b.activeSessionId);
-		expect(await f.cli("list")).toMatchObject(duplicates);
+		expect(await request({ type: "list" })).toMatchObject(duplicates);
 		await request({ type: "kill", activeSessionId: a.activeSessionId });
-		const surviving = (await f.cli("list")) as { sessions: Root[] };
+		const surviving = (await request({ type: "list" })) as { sessions: Root[] };
 		expect(surviving.sessions).toMatchObject([{ activeSessionId: b.activeSessionId, name: "SHARED" }]);
 		expect(surviving.sessions[0]).not.toHaveProperty("error");
 	});
