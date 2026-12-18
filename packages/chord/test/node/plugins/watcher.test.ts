@@ -305,6 +305,7 @@ describe("the watcher's marks", () => {
 			"stats/server.ts": "",
 		});
 		await writeFiles(join(root, "nested"), { "src/server.ts": "", "src/own.ts": "" });
+		// Deaf: this row asserts explicit marks only. A late native event for the writes above could dirty "nested" (peterkc/prime-agent#345).
 		const watcher = await deaf(
 			async () =>
 				new PluginWatcher(
@@ -564,6 +565,7 @@ describe("what a build used, and what a discovery makes stale (ERNDL-1292, ERNDL
 
 describe("the watcher and single-file plugins (slice 12 §4)", () => {
 	it("dirties a single-file plugin for a change of its file; a file appearing or disappearing at a root's top sets set", async () => {
+		// Deaf: this row asserts explicit marks only. A native event landing during discovery could raise `set` again (peterkc/prime-agent#345).
 		const { root, watcher } = await deaf(watched);
 		await writeFiles(root, { "hello.server.ts": "" });
 		watcher.mark(join(root, "hello.server.ts"));
