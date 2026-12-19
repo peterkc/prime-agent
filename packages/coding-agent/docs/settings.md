@@ -427,6 +427,8 @@ See [automatic runtime reload](daemon.md#automatic-runtime-reload) for timing an
 
 `kernelIdleShutdownMinutes` is also read only from global settings. It applies to persistent sessions on macOS and Linux when the kernel runtime can verify that no work or child processes are still running. If the idle check or save fails, the kernel keeps running. At the save deadline, Prime Agent sends an interrupt and stops waiting. If a save hook ignores the interrupt, later cells can remain queued until it returns. It only forces the kernel to exit if the runtime has saved its state and committed to stopping but does not exit on its own. A cell already sent to a kernel that commits late gets a retry message. The next cell wakes the kernel and includes a restore notice that names values that could not be saved or restored. The setting is read when the session runtime is built. Changes apply after resuming the session or running `/reload`.
 
+The global `ipythonOutputSpill` trial is off by default. Set `{"ipythonOutputSpill":{"enabled":true,"maxChars":6144,"sessions":["my-session"]}}` to try it in named persistent sessions. Omit `sessions` to include all persistent sessions. Text over `maxChars` Unicode code points is saved as UTF-8 under the session's artifacts directory before the first model request. The saved tool result contains a head and tail preview plus a path to open in another Python cell. Registered secrets are redacted before archiving. If the archive cannot be written, the usual 65,536-character limit per stream or expression still applies. Limits within the Python runtime and on unattributed background output do not change.
+
 ### Sessions
 
 | Setting | Type | Default | Description |

@@ -141,6 +141,7 @@ interface ActiveExecution {
 	stderr: string;
 	stdoutTruncated: boolean;
 	stderrTruncated: boolean;
+	fullStreams?: { stdout: string[]; stderr: string[] };
 	result?: string;
 	diffs: KernelDiffDisplay[];
 	attachments: KernelAttachment[];
@@ -1003,6 +1004,7 @@ export class ReplKernelManager {
 		}
 		if (type === "stdout" || type === "stderr") {
 			const text = typeof event.text === "string" ? event.text : "";
+			execution.fullStreams?.[type].push(text);
 			if (type === "stdout") {
 				if (execution.stdout.length < execution.maxChars) {
 					execution.stdout += text;
@@ -1034,7 +1036,9 @@ export class ReplKernelManager {
 			if (diff) execution.diffs.push(diff);
 			const attachment = parseAttachmentDisplay(data[ATTACHMENT_DISPLAY_MIME]);
 			if (attachment === "oversized") {
-				execution.stderr += `${execution.stderr ? "\n" : ""}attachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`;
+				const message = `${execution.stderr ? "\n" : ""}attachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`;
+				execution.stderr += message;
+				execution.fullStreams?.stderr.push(message);
 				execution.status = "error";
 			} else if (attachment) {
 				execution.attachments.push(attachment);
@@ -1209,6 +1213,7 @@ export class ReplKernelManager {
 			stderr: "",
 			stdoutTruncated: false,
 			stderrTruncated: false,
+			fullStreams: opts.captureFullOutput ? { stdout: [], stderr: [] } : undefined,
 			diffs: [],
 			attachments: [],
 			sentAgentMessages: [],
@@ -1333,13 +1338,19 @@ export class ReplKernelManager {
 
 			let stdout = execution.stdout;
 			let stderr = execution.stderr;
-			let result = execution.result;
+			const rawResult = execution.result;
 			let status = execution.status;
 			if (execution.stdoutTruncated) stdout += `\n[... output truncated at ${execution.maxChars} chars ...]`;
 			if (execution.stderrTruncated) stderr += `\n[... output truncated at ${execution.maxChars} chars ...]`;
-			if (result !== undefined && result.length > execution.maxChars) {
-				result = `${result.slice(0, execution.maxChars)}\n[... output truncated at ${execution.maxChars} chars ...]`;
-			}
+			const truncatesResult = rawResult !== undefined && rawResult.length > execution.maxChars;
+			const result = truncatesResult
+				? `${rawResult.slice(0, execution.maxChars)}\n[... output truncated at ${execution.maxChars} chars ...]`
+				: rawResult;
+			const fullStreams = execution.fullStreams;
+			const fullOutput =
+				fullStreams && (execution.stdoutTruncated || execution.stderrTruncated || truncatesResult)
+					? { stdout: fullStreams.stdout.join(""), stderr: fullStreams.stderr.join(""), result: rawResult }
+					: undefined;
 
 			if (execution.opts.signal?.aborted) status = "aborted";
 
@@ -1353,6 +1364,7 @@ export class ReplKernelManager {
 				stdout,
 				stderr,
 				result,
+				...(fullOutput ? { fullOutput } : {}),
 				diffs: execution.diffs.length > 0 ? execution.diffs : undefined,
 				attachments: execution.attachments.length > 0 ? execution.attachments : undefined,
 				sentAgentMessages: execution.sentAgentMessages.length > 0 ? execution.sentAgentMessages : undefined,

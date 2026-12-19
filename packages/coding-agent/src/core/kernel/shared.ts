@@ -93,6 +93,8 @@ export interface ExecuteOptions {
 	onLateSentAgentMessage?: (message: KernelSentAgentMessage) => void;
 	/** Cap stdout / stderr / result at this many characters. Default 65536. */
 	maxOutputChars?: number;
+	/** Also retain the cell text before the host cap, for an opted-in archive. */
+	captureFullOutput?: true;
 	/** Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution. */
 	internal?: boolean;
 	/** The protocol repair's own restore; exempt from waiting on the repair it belongs to. */
@@ -155,6 +157,8 @@ export interface ExecuteResult {
 	stderr: string;
 	/** Text of the cell's trailing expression value, if the cell produced one. */
 	result?: string;
+	/** Uncapped host-side text when captureFullOutput was requested and the host cap clipped it. */
+	fullOutput?: Readonly<Pick<ExecuteResult, "stdout" | "stderr" | "result">>;
 	/** Diffs emitted via display events, in order. */
 	diffs?: KernelDiffDisplay[];
 	/** Media attachments emitted via display events, in order. */

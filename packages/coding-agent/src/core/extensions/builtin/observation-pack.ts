@@ -202,6 +202,7 @@ function onContext(state: State, event: ContextEvent, ctx: ExtensionContext) {
 		const message = event.messages[index];
 		if (message.role !== "toolResult" || message.isError || !message.content.every((block) => block.type === "text"))
 			continue;
+		if (message.toolName === "ipython" && message.details?.outputSpilled === true) continue;
 		const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 		const bytes = Buffer.byteLength(text, "utf8");
 		if (bytes <= THRESHOLD_BYTES) continue;
