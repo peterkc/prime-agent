@@ -51,6 +51,7 @@ import {
 	type KernelShutdownOptions,
 	type KernelStartOptions,
 	liveKernels,
+	MAX_ARCHIVE_STREAM_CHARS,
 	MAX_ATTACHMENT_DATA_CHARS,
 	MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
 	parseAttachmentDisplay,
@@ -127,6 +128,28 @@ interface InternalExecuteResult extends ExecuteResult {
 	doneFields?: Record<string, unknown>;
 }
 
+interface ArchiveStream {
+	readonly chunks: string[];
+	chars: number;
+	cut: boolean;
+}
+
+function archivePrefix(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	// Keep the archive's UTF-8 valid if the limit falls inside a surrogate pair.
+	const splitsPair = (text.codePointAt(maxChars - 1) ?? 0) > 0xffff;
+	return text.slice(0, splitsPair ? maxChars - 1 : maxChars);
+}
+
+function captureArchiveText(stream: ArchiveStream | undefined, text: string): void {
+	if (!stream || stream.cut || !text) return;
+	const available = MAX_ARCHIVE_STREAM_CHARS - stream.chars;
+	const chunk = archivePrefix(text, available);
+	if (chunk) stream.chunks.push(chunk);
+	stream.chars += chunk.length;
+	stream.cut = chunk.length < text.length;
+}
+
 interface ActiveExecution {
 	requestId: string;
 	/** Source of the cell currently executing; surfaced to rlm.run spawns. */
@@ -141,6 +164,7 @@ interface ActiveExecution {
 	stderr: string;
 	stdoutTruncated: boolean;
 	stderrTruncated: boolean;
+	fullStreams?: { readonly stdout: ArchiveStream; readonly stderr: ArchiveStream };
 	result?: string;
 	diffs: KernelDiffDisplay[];
 	attachments: KernelAttachment[];
@@ -1003,6 +1027,7 @@ export class ReplKernelManager {
 		}
 		if (type === "stdout" || type === "stderr") {
 			const text = typeof event.text === "string" ? event.text : "";
+			captureArchiveText(execution.fullStreams?.[type], text);
 			if (type === "stdout") {
 				if (execution.stdout.length < execution.maxChars) {
 					execution.stdout += text;
@@ -1034,7 +1059,9 @@ export class ReplKernelManager {
 			if (diff) execution.diffs.push(diff);
 			const attachment = parseAttachmentDisplay(data[ATTACHMENT_DISPLAY_MIME]);
 			if (attachment === "oversized") {
-				execution.stderr += `${execution.stderr ? "\n" : ""}attachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`;
+				const message = `${execution.stderr ? "\n" : ""}attachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`;
+				execution.stderr += message;
+				captureArchiveText(execution.fullStreams?.stderr, message);
 				execution.status = "error";
 			} else if (attachment) {
 				execution.attachments.push(attachment);
@@ -1209,6 +1236,9 @@ export class ReplKernelManager {
 			stderr: "",
 			stdoutTruncated: false,
 			stderrTruncated: false,
+			fullStreams: opts.captureFullOutput
+				? { stdout: { chunks: [], chars: 0, cut: false }, stderr: { chunks: [], chars: 0, cut: false } }
+				: undefined,
 			diffs: [],
 			attachments: [],
 			sentAgentMessages: [],
@@ -1333,13 +1363,34 @@ export class ReplKernelManager {
 
 			let stdout = execution.stdout;
 			let stderr = execution.stderr;
-			let result = execution.result;
+			const rawResult = execution.result;
 			let status = execution.status;
 			if (execution.stdoutTruncated) stdout += `\n[... output truncated at ${execution.maxChars} chars ...]`;
 			if (execution.stderrTruncated) stderr += `\n[... output truncated at ${execution.maxChars} chars ...]`;
-			if (result !== undefined && result.length > execution.maxChars) {
-				result = `${result.slice(0, execution.maxChars)}\n[... output truncated at ${execution.maxChars} chars ...]`;
-			}
+			const truncatesResult = rawResult !== undefined && rawResult.length > execution.maxChars;
+			const result = truncatesResult
+				? `${rawResult.slice(0, execution.maxChars)}\n[... output truncated at ${execution.maxChars} chars ...]`
+				: rawResult;
+			const fullStreams = execution.fullStreams;
+			// Hand off the captured chunks once; they must not change after a forced abort resolves.
+			execution.fullStreams = undefined;
+			const fullOutput =
+				fullStreams && (execution.stdoutTruncated || execution.stderrTruncated || truncatesResult)
+					? () => {
+							const cutStreams: string[] = [];
+							if (fullStreams.stdout.cut) cutStreams.push("stdout");
+							if (fullStreams.stderr.cut) cutStreams.push("stderr");
+							if (rawResult !== undefined && rawResult.length > MAX_ARCHIVE_STREAM_CHARS)
+								cutStreams.push("result");
+							return {
+								stdout: fullStreams.stdout.chunks.join(""),
+								stderr: fullStreams.stderr.chunks.join(""),
+								result:
+									rawResult === undefined ? undefined : archivePrefix(rawResult, MAX_ARCHIVE_STREAM_CHARS),
+								cutStreams,
+							};
+						}
+					: undefined;
 
 			if (execution.opts.signal?.aborted) status = "aborted";
 
@@ -1353,6 +1404,7 @@ export class ReplKernelManager {
 				stdout,
 				stderr,
 				result,
+				...(fullOutput ? { fullOutput } : {}),
 				diffs: execution.diffs.length > 0 ? execution.diffs : undefined,
 				attachments: execution.attachments.length > 0 ? execution.attachments : undefined,
 				sentAgentMessages: execution.sentAgentMessages.length > 0 ? execution.sentAgentMessages : undefined,

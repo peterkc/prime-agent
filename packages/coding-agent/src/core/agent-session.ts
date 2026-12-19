@@ -12406,6 +12406,13 @@ export class AgentSession {
 				},
 				ipython: {
 					provisioner: this._ipythonKernelProvisioner,
+					outputSpill: () => {
+						const session = this.sessionManager;
+						const maxChars = this.settingsManager.getIpythonOutputSpillCap(() => session.getSessionName());
+						const directory = maxChars === undefined ? undefined : session.getSessionArtifactDir();
+						if (maxChars === undefined || directory === undefined) return undefined;
+						return { maxChars, directory, session, redact: (text) => redactText(text, this._secretMatcher) };
+					},
 					commandPrefix: this.settingsManager.getShellCommandPrefix(),
 					shellPath: this.settingsManager.getShellPath(),
 					onLateSentAgentMessage: (toolCallId, message) =>

@@ -76,6 +76,17 @@ describe("SettingsManager", () => {
 		}
 	});
 
+	it.each([
+		["defaults invalid maxChars", { maxChars: "6144" }, 6144],
+		["clamps maxChars above the host cap", { maxChars: 100_000 }, 65_536],
+		["rejects non-array sessions", { sessions: "fixture-session" }, undefined],
+	])("ipython spill %s", (_case, trial, expected) => {
+		writeSettings(globalPath, { ipythonOutputSpill: { enabled: true, ...trial } });
+		expect(SettingsManager.create(projectDir, agentDir).getIpythonOutputSpillCap(() => "fixture-session")).toBe(
+			expected,
+		);
+	});
+
 	it("can-wait switch stays off when a later settings edit cannot be parsed", async () => {
 		writeSettings(globalPath, { agentMessageCanWait: false });
 		const manager = SettingsManager.create(projectDir, agentDir);

@@ -2,6 +2,8 @@ import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { isProcessAlive } from "../utils/child-process.js";
 
+export const IPYTHON_OUTPUT_DIRECTORY = "ipython-output";
+
 /** Resolve missing descendants too, without replacing or creating a symlink. */
 export function canonicalStoragePath(path: string, seen = new Set<string>()): string {
 	const absolute = resolve(path);

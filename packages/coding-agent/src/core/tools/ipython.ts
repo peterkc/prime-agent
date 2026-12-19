@@ -1,8 +1,10 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
+import { ensureArchiveDirectory, writeArchiveFile } from "../../utils/archive-file.js";
 import { IMAGE_MIME_TYPES } from "../../utils/mime.js";
 import { resolveKernelBashShell } from "../../utils/shell.js";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.js";
@@ -11,11 +13,13 @@ import type { KernelBootstrapProgressHandler } from "../kernel/bootstrap.js";
 import {
 	type ExecuteResult,
 	type HostRequestHandlers,
+	isRecord,
 	type KernelAttachment,
 	KernelBusyAfterInterruptError,
 	type KernelClient,
 	type KernelDiffDisplay,
 	type KernelSentAgentMessage,
+	MAX_ARCHIVE_STREAM_CHARS,
 	ReplKernelManager,
 	type ScratchIndex,
 } from "../kernel/index.js";
@@ -27,6 +31,8 @@ import {
 	snapshotPathIn,
 } from "../kernel/state-snapshot.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
+import type { SessionManager } from "../session-manager.js";
+import { IPYTHON_OUTPUT_DIRECTORY } from "../session-storage-paths.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 import type { CodemodeNestedCall } from "./codemode.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
@@ -316,6 +322,8 @@ export interface IpythonToolDetails {
 	attachments?: KernelAttachment[];
 	/** Agent messages sent from this cell. */
 	sentAgentMessages?: KernelSentAgentMessage[];
+	/** The text is already a stable archive preview; do not archive it again. */
+	outputSpilled?: true;
 	/** True when this result came after killing and restarting a busy kernel. */
 	kernelRestarted?: boolean;
 	error?: {
@@ -323,6 +331,13 @@ export interface IpythonToolDetails {
 		evalue: string;
 		traceback: string[];
 	};
+}
+
+interface OutputSpill {
+	readonly directory: string;
+	readonly maxChars: number;
+	readonly session: Pick<SessionManager, "getEntries" | "appendCustomEntryWithRollback">;
+	readonly redact: (text: string) => string;
 }
 
 export interface IpythonToolOptions {
@@ -357,7 +372,12 @@ export interface IpythonToolOptions {
 	/** Fires when the kernel's last live background bash() handle settles, so owed continuations can resume. */
 	onBackgroundWorkSettled?: () => void;
 	onLateSentAgentMessage?: (toolCallId: string, message: KernelSentAgentMessage) => void;
-	/** Shared provisioner owning the kernel lifecycle. When provided, the remaining options are ignored. */
+	/** Archive large completed tool text for the current session when the trial is enabled. */
+	outputSpill?: () => OutputSpill | undefined;
+	/**
+	 * Shared provisioner owning the kernel lifecycle.
+	 * When provided, kernel start options are ignored; per-call hooks still apply.
+	 */
 	provisioner?: IpythonKernelProvisioner;
 }
 
@@ -655,6 +675,7 @@ async function executeWithBusyKernelChoice(
 	onWorkingMessage: (message?: string) => void,
 	onLateSentAgentMessage: ((toolCallId: string, message: KernelSentAgentMessage) => void) | undefined,
 	ctx: ExtensionContext | undefined,
+	captureFullOutput: true | undefined,
 ): Promise<{ result: ExecuteResult; kernelRestarted: boolean }> {
 	let kernelRestarted = false;
 	while (true) {
@@ -665,6 +686,7 @@ async function executeWithBusyKernelChoice(
 					toolCallId,
 					signal,
 					onStream,
+					...(captureFullOutput ? { captureFullOutput } : {}),
 					onLateSentAgentMessage: onLateSentAgentMessage
 						? (message) => onLateSentAgentMessage(toolCallId, message)
 						: undefined,
@@ -735,6 +757,125 @@ export const IPYTHON_WITH_MONTY_GUIDELINES = [
 	PROJECT_ENVIRONMENT_GUIDELINE,
 ];
 
+function formatCellText(
+	result: ExecuteResult,
+	kernelRestarted: boolean,
+	notice: string | undefined,
+	streams: Pick<ExecuteResult, "stdout" | "stderr" | "result"> = result,
+): string {
+	let text = streams.stdout;
+	if (streams.stderr) text += (text ? "\n" : "") + streams.stderr;
+	if (streams.result) text += (text ? "\n" : "") + streams.result;
+	if (result.status === "error" && result.error) {
+		text += (text ? "\n" : "") + result.error.traceback.join("\n");
+	}
+	if (result.backgroundOutput) {
+		text += `${text ? "\n" : ""}[background output (unattributed)]\n${result.backgroundOutput}`;
+	}
+	if (result.status === "aborted") {
+		text += `${text ? "\n" : ""}Cell interrupted; any tool calls it made are not undone.`;
+	}
+	if (kernelRestarted) text = text ? `${KERNEL_RESTART_NOTICE}\n\n${text}` : KERNEL_RESTART_NOTICE;
+	if (notice) text = text ? `${notice}\n\n${text}` : notice;
+	return text;
+}
+
+function previewSlices(
+	text: string,
+	cap: number,
+	force: boolean,
+): { chars: number; head: string; tail: string } | undefined {
+	if (text.length <= cap && !force) return undefined;
+	const headChars = Math.ceil(cap * 0.75);
+	let chars = 0;
+	let headEnd = 0;
+	for (const point of text) {
+		if (++chars <= headChars) headEnd += point.length;
+	}
+	if (chars <= cap) return force ? { chars, head: text, tail: "" } : undefined;
+	let tailStart = text.length;
+	for (let i = headChars; i < cap; i++) {
+		tailStart -= (text.codePointAt(tailStart - 2) ?? 0) > 0xffff ? 2 : 1;
+	}
+	return { chars, head: text.slice(0, headEnd), tail: text.slice(tailStart) };
+}
+
+function recordSpillError(spill: OutputSpill, id: string, error: unknown): void {
+	try {
+		const message = error instanceof Error ? error.message : String(error);
+		spill.session.appendCustomEntryWithRollback("ipython-output-error", { id, message: spill.redact(message) });
+	} catch {
+		// A session log failure must not replace the legacy cell result.
+	}
+}
+
+function recordReread(spill: OutputSpill, id: string, code: string): void {
+	try {
+		const paths = new Set<string>();
+		for (const entry of spill.session.getEntries()) {
+			if (entry.type !== "custom" || entry.customType !== "ipython-output-spill") continue;
+			const path = isRecord(entry.data) ? entry.data.path : undefined;
+			if (
+				typeof path === "string" &&
+				path &&
+				(code.includes(path) || code.includes(JSON.stringify(path).slice(1, -1)))
+			) {
+				paths.add(path);
+			}
+		}
+		if (paths.size > 0)
+			spill.session.appendCustomEntryWithRollback("ipython-output-reread", { id, paths: [...paths] });
+	} catch (error) {
+		recordSpillError(spill, id, error);
+	}
+}
+
+function spillCellText(
+	spill: OutputSpill,
+	id: string,
+	text: string,
+	result: ExecuteResult,
+	kernelRestarted: boolean,
+	notice: string | undefined,
+): string | undefined {
+	let writtenPath: string | undefined;
+	try {
+		const source = result.fullOutput?.();
+		if (!source && text.length <= spill.maxChars) return undefined;
+		const full = spill.redact(source ? formatCellText(result, kernelRestarted, notice, source) : text);
+		const excerpt = previewSlices(full, spill.maxChars, source !== undefined);
+		if (!excerpt) return undefined;
+		const { chars, head, tail } = excerpt;
+		const dir = resolve(spill.directory, IPYTHON_OUTPUT_DIRECTORY);
+		const label = "Python output archive";
+		ensureArchiveDirectory(dirname(spill.directory), label);
+		ensureArchiveDirectory(spill.directory, label);
+		ensureArchiveDirectory(dir, label);
+		const name = randomUUID();
+		const path = join(dir, `${name}.txt`);
+		const cut = source?.cutStreams.length ? source.cutStreams.join(", ") : undefined;
+		const archiveText = cut ? `${full}\n[Archive cut at ${MAX_ARCHIVE_STREAM_CHARS} chars per stream: ${cut}]` : full;
+		const heading = cut
+			? `Python output archive (${chars} chars, cut: ${cut})`
+			: `Full Python output (${chars} chars)`;
+		const preview = `${head}\n[${heading}: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
+		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
+		writtenPath = path;
+		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
+		return preview;
+	} catch (error) {
+		if (writtenPath !== undefined) {
+			try {
+				unlinkSync(writtenPath);
+			} catch {
+				// Keep the original spill error if cleanup also fails.
+			}
+		}
+		recordSpillError(spill, id, error);
+		return undefined;
+	}
+}
+
 export function createIpythonToolDefinition(
 	cwd: string,
 	options?: IpythonToolOptions,
@@ -773,6 +914,8 @@ export function createIpythonToolDefinition(
 			};
 
 			try {
+				const spill = options?.outputSpill?.();
+				if (spill) recordReread(spill, toolCallId, params.code);
 				const { result: r, kernelRestarted } = await executeWithBusyKernelChoice(
 					provisioner,
 					reportStartupProgress,
@@ -788,29 +931,14 @@ export function createIpythonToolDefinition(
 					setToolWorkingMessage,
 					options?.onLateSentAgentMessage,
 					ctx,
+					spill ? true : undefined,
 				);
 
-				let text = r.stdout;
-				if (r.stderr) text += (text ? "\n" : "") + r.stderr;
-				if (r.result) text += (text ? "\n" : "") + r.result;
-				if (r.status === "error" && r.error) {
-					text += (text ? "\n" : "") + r.error.traceback.join("\n");
-				}
-				if (r.backgroundOutput) {
-					text += `${text ? "\n" : ""}[background output (unattributed)]\n${r.backgroundOutput}`;
-				}
-				if (r.status === "aborted") {
-					text += `${text ? "\n" : ""}Cell interrupted; any tool calls it made are not undone.`;
-				}
-				if (kernelRestarted) {
-					text = text ? `${KERNEL_RESTART_NOTICE}\n\n${text}` : KERNEL_RESTART_NOTICE;
-				}
-
 				const notice = provisioner.manager?.takeIdleRestoreNotice();
-				if (notice) text = text ? `${notice}\n\n${text}` : notice;
-
+				const text = formatCellText(r, kernelRestarted, notice);
+				const preview = spill ? spillCellText(spill, toolCallId, text, r, kernelRestarted, notice) : undefined;
 				const imageBlocks = imageBlocksFromAttachments(r.attachments);
-				const content: (TextContent | ImageContent)[] = [{ type: "text", text: text || "" }, ...imageBlocks];
+				const content: (TextContent | ImageContent)[] = [{ type: "text", text: preview ?? text }, ...imageBlocks];
 
 				return {
 					content,
@@ -819,6 +947,7 @@ export function createIpythonToolDefinition(
 						durationMs: r.durationMs,
 						status: r.status,
 						errorEname: r.error?.ename,
+						...(preview === undefined ? {} : { outputSpilled: true as const }),
 						stdout: r.stdout,
 						stderr: r.stderr,
 						result: r.result,

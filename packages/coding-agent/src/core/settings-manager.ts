@@ -5,6 +5,7 @@ import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.js";
 import { writeFileAtomicSync } from "../utils/atomic-file.js";
+import { DEFAULT_MAX_OUTPUT_CHARS } from "./kernel/shared.js";
 import { MAX_PROVIDER_PAUSE_MS, type ProviderWaitPolicy } from "./provider-retry.js";
 import type { CodemodeOpenAPIEntry, CodemodeOpenAPISettings } from "./tools/codemode-openapi.js";
 
@@ -227,6 +228,11 @@ export interface Settings {
 	rlmMaxDepth?: number; // default for new sessions; unset falls through to RLM_MAX_DEPTH, then 2
 	idleEvictionMinutes?: number | "off"; // global daemon policy; default: 90
 	kernelIdleShutdownMinutes?: number | "off"; // global; default: off
+	ipythonOutputSpill?: {
+		readonly enabled?: boolean;
+		readonly maxChars?: number;
+		readonly sessions?: readonly string[];
+	}; // global; default: off
 	autoReload?: "off" | "idle"; // global daemon policy; default: off
 	agentMessageTransport?: "native" | "cotal"; // global daemon policy; default: native
 	agentMessageCanWait?: boolean; // global daemon policy for new marked messages; default: true
@@ -976,6 +982,20 @@ export class SettingsManager {
 	getKernelIdleShutdownMinutes(): number | "off" {
 		const value: unknown = this.globalSettings.kernelIdleShutdownMinutes;
 		return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : "off";
+	}
+
+	getIpythonOutputSpillCap(getSessionName: () => string | undefined): number | undefined {
+		const trial = this.globalSettings.ipythonOutputSpill;
+		if (trial?.enabled !== true) return undefined;
+		const sessions: unknown = trial.sessions;
+		if (sessions !== undefined) {
+			const name = getSessionName();
+			if (!Array.isArray(sessions) || !name || !sessions.includes(name)) return undefined;
+		}
+		const cap = trial.maxChars;
+		return typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0
+			? Math.min(cap, DEFAULT_MAX_OUTPUT_CHARS)
+			: 6144;
 	}
 
 	getIdleEvictionMinutes(): number | "off" {

@@ -414,6 +414,7 @@ missing-file behavior, locked replay cost and safe ledger recovery.
 |---------|------|---------|-------------|
 | `idleEvictionMinutes` | number or `"off"` | `90` | Idle threshold in minutes for whole-tree worker eviction and individual idle-child passivation; `"off"` disables both. |
 | `kernelIdleShutdownMinutes` | positive number or `"off"` | `"off"` | Minutes before an idle Python kernel can save its state and stop. The next Python cell restores it. |
+| `ipythonOutputSpill` | object | off | Global-only trial that saves large Python cell output in session artifacts. |
 | `autoReload` | `"off"` or `"idle"` | `"off"` | Reload changed runtime files when daemon sessions are idle. |
 | `agentMessageTransport` | `"native"` or `"cotal"` | `"native"` | Global-only agent message transport. Run `prime-agent restart` after changing it. |
 | `agentMessageCanWait` | boolean | `true` | Global-only. Any value other than `true` makes new marked (`can_wait`) messages steer. Applies on the next settings re-read, normally in 1 to 5 minutes; no restart. |
@@ -426,6 +427,12 @@ See [automatic runtime reload](daemon.md#automatic-runtime-reload) for timing an
 `idleEvictionMinutes` is a global daemon policy and is read only from `~/.prime/agent/settings.json`. Set it to a positive number to configure the idle threshold.
 
 `kernelIdleShutdownMinutes` is also read only from global settings. It applies to persistent sessions on macOS and Linux when the kernel runtime can verify that no work or child processes are still running. If the idle check or save fails, the kernel keeps running. At the save deadline, Prime Agent sends an interrupt and stops waiting. If a save hook ignores the interrupt, later cells can remain queued until it returns. It only forces the kernel to exit if the runtime has saved its state and committed to stopping but does not exit on its own. A cell already sent to a kernel that commits late gets a retry message. The next cell wakes the kernel and includes a restore notice that names values that could not be saved or restored. The setting is read when the session runtime is built. Changes apply after resuming the session or running `/reload`.
+
+The global `ipythonOutputSpill` trial is off by default. Set `{"ipythonOutputSpill":{"enabled":true,"maxChars":6144,"sessions":["my-session"]}}` to try it in named persistent sessions. Omit `sessions` to include all persistent sessions. A non-array `sessions` value turns the trial off. `maxChars` must be a positive safe integer. Invalid values fall back to 6,144, and valid values above 65,536 are clamped to 65,536. Each cell reads the current settings, so changes apply to the next cell after settings reload.
+
+If the text exceeds `maxChars` Unicode code points or hits the host truncation limit, Prime Agent saves it as UTF-8 under the session's artifacts directory before the first model request. The tool result includes a head and tail preview plus a path to open in another Python cell. Prime Agent redacts registered secrets before archiving. Prime Agent does not prune spill files. They stay with the session until you delete it.
+
+The trial buffers up to 4,000,000 UTF-16 code units each for stdout and stderr. That is up to about 8 MB of text per stream per cell, plus memory for chunks and temporary copies during formatting and writes. The same archive limit applies to the trailing expression. The archive and the preview's path line name any streams cut at this limit. If the archive fails, the usual 65,536-character host limit per stream or expression still applies. The trial does not change limits within the Python runtime or on unattributed background output.
 
 ### Sessions
 

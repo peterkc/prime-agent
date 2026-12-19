@@ -1,17 +1,48 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { dirname, join } from "node:path";
+import {
+	cleanupSessionResources,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type ImageContent,
+	type TextContent,
+} from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionToolContext } from "../src/core/extensions/types.js";
+import observationPack from "../src/core/extensions/builtin/observation-pack.js";
+import type { ExtensionFactory, ExtensionToolContext } from "../src/core/extensions/types.js";
 import type { KernelBootstrapProgressHandler } from "../src/core/kernel/bootstrap.js";
 import {
+	ATTACHMENT_DISPLAY_MIME,
 	type ExecuteResult,
+	isRecord,
 	KernelBusyAfterInterruptError,
 	type KernelClient,
+	MAX_ATTACHMENT_DATA_CHARS,
 	ReplKernelManager,
 } from "../src/core/kernel/index.js";
+import type * as KernelShared from "../src/core/kernel/shared.js";
+import { loadEntriesFromFile } from "../src/core/session-manager.js";
+import type { Settings } from "../src/core/settings-manager.js";
 import { createIpythonToolDefinition, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
+
+import { createHarness, type Harness } from "./suite/harness.js";
+
+const archiveCap = vi.hoisted(() => 70_000);
+vi.mock("../src/core/kernel/shared.js", async (importOriginal) => ({
+	...(await importOriginal<typeof KernelShared>()),
+	MAX_ARCHIVE_STREAM_CHARS: archiveCap,
+}));
 
 let tempDir = "";
 
@@ -503,5 +534,332 @@ describe("ReplKernelManager session cleanup during startup", () => {
 		} finally {
 			await manager.shutdown({ snapshot: true, drainHostRequests: true });
 		}
+	});
+});
+
+describe("ipython output spill trial", () => {
+	const legacyPreview = `${"a".repeat(65_536)}\n[... output truncated at 65536 chars ...]`;
+	const largeCell = 'print("a" * 66000 + "TAIL", end="")';
+	type TrialSettings = Settings["ipythonOutputSpill"];
+
+	async function runCell(h: Harness, id: string, code: string, observe?: () => void) {
+		h.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code }, { id }), { stopReason: "toolUse" }),
+			(ctx) => {
+				const result = ctx.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+				if (result?.role === "toolResult") sent = result.content;
+				observe?.();
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		let sent: (TextContent | ImageContent)[] | undefined;
+		await h.session.prompt("Run the Python cell.");
+		if (!sent) throw new Error(`Missing model-facing result for ${id}`);
+		return sent;
+	}
+
+	function trialEntries(h: Harness, customType?: string) {
+		const file = h.sessionManager.getSessionFile();
+		if (!file) throw new Error("Missing session file");
+		return loadEntriesFromFile(file).filter(
+			(entry) =>
+				entry.type === "custom" &&
+				(customType ? entry.customType === customType : entry.customType.startsWith("ipython-output-")),
+		);
+	}
+
+	function spillPath(h: Harness, index = 0): string {
+		const entry = trialEntries(h, "ipython-output-spill")[index];
+		if (entry?.type !== "custom" || !isRecord(entry.data) || typeof entry.data.path !== "string") {
+			throw new Error("Missing spill entry");
+		}
+		return entry.data.path;
+	}
+
+	async function withTrial(
+		settings: TrialSettings | undefined,
+		scenario: (h: Harness, artifactDir: string) => Promise<void>,
+		extensions: ExtensionFactory[] = [],
+	) {
+		const h = await createHarness({
+			persistSession: true,
+			settings: { ipythonOutputSpill: settings, compaction: { enabled: false }, autoRefine: { enabled: false } },
+			extensionFactories: [observationPack, ...extensions],
+			models: [{ id: "trial-model", name: "Trial Model", input: ["text", "image"] }],
+		});
+		try {
+			h.sessionManager.appendSessionInfo("fixture-session");
+			const dir = h.sessionManager.getSessionArtifactDir();
+			if (!dir) throw new Error("Missing session artifact dir");
+			await scenario(h, dir);
+		} finally {
+			try {
+				await h.session.disposeAsync({ kernelSnapshot: false });
+			} finally {
+				h.cleanup();
+			}
+		}
+	}
+
+	it.each([
+		["defaults to the legacy result", undefined],
+		["keeps the legacy result outside the session list", { enabled: true, sessions: ["other-session"] }],
+	])("%s without a file or entry", async (_name, settings) => {
+		await withTrial(settings, async (h, dir) => {
+			const sent = await runCell(h, "legacy", largeCell);
+			expect(JSON.stringify(sent) === JSON.stringify([{ type: "text", text: legacyPreview }])).toBe(true);
+			expect(trialEntries(h)).toEqual([]);
+			expect(existsSync(join(dir, "ipython-output"))).toBe(false);
+		});
+	});
+
+	it("leaves output below and at the default cap unchanged", async () => {
+		await withTrial({ enabled: true }, async (h, dir) => {
+			for (const size of [6143, 6144]) {
+				const sent = await runCell(h, `cap-${size}`, `print("x" * ${size}, end="")`);
+				expect(sent).toEqual([{ type: "text", text: "x".repeat(size) }]);
+			}
+			expect(trialEntries(h)).toEqual([]);
+			expect(existsSync(join(dir, "ipython-output"))).toBe(false);
+		});
+	});
+
+	it("spills full text before the first request and replays the stored preview", async () => {
+		await withTrial({ enabled: true, sessions: ["fixture-session"] }, async (h, dir) => {
+			const stderr = "e".repeat(66_000);
+			const repr = `'${"r".repeat(66_000)}'`;
+			const code = `import sys\nprint("\u6f22" * 66000, end="")\n_ = sys.stderr.write("e" * 66000)\n"r" * 66000`;
+			let bytesAtFirstSend: Buffer | undefined;
+			const sent = await runCell(h, "spill", code, () => {
+				if (trialEntries(h, "ipython-output-spill").length) bytesAtFirstSend = readFileSync(spillPath(h));
+			});
+			const path = spillPath(h);
+			const full = `${"\u6f22".repeat(66_000)}\n${stderr}\n${repr}`;
+			expect(dirname(path)).toBe(join(dir, "ipython-output"));
+			expect(bytesAtFirstSend?.equals(Buffer.from(full))).toBe(true);
+			expect(sent).toEqual([
+				{
+					type: "text",
+					text: `${full.slice(0, 4608)}\n[Full Python output (${full.length} chars): ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${full.slice(-1536)}`,
+				},
+			]);
+			expect(trialEntries(h)).toMatchObject([
+				{ customType: "ipython-output-spill", data: { id: "spill", path, chars: full.length } },
+			]);
+			const file = h.sessionManager.getSessionFile();
+			if (!file) throw new Error("Missing session file");
+			const stored = loadEntriesFromFile(file).find(
+				(entry) => entry.type === "message" && entry.message.role === "toolResult",
+			);
+			expect(stored).toMatchObject({ message: { role: "toolResult", content: sent } });
+			const firstKept = h.sessionManager.getBranch().find((entry) => entry.type === "message");
+			if (!firstKept) throw new Error("Missing branch message");
+			h.sessionManager.appendCompaction("Keep the spilled result", firstKept.id, 30_000);
+			let replayed: unknown;
+			h.setResponses([
+				(ctx) => {
+					replayed = ctx.messages.find(
+						(message) => message.role === "toolResult" && message.toolCallId === "spill",
+					);
+					return fauxAssistantMessage("Replay done.");
+				},
+			]);
+			await h.session.prompt("Continue without a cell.");
+			expect(replayed).toMatchObject({ content: sent });
+		});
+	});
+
+	it.each([
+		["stdout", 'print("x" * 66000, end="")', "x".repeat(66_000)],
+		["stderr", 'import sys\n_ = sys.stderr.write("x" * 66000)', "x".repeat(66_000)],
+		["result", '"x" * 66000', `'${"x".repeat(66_000)}'`],
+	])("archives all of %s when only that stream exceeds the host cap", async (stream, code, expected) => {
+		await withTrial({ enabled: true }, async (h) => {
+			await runCell(h, stream, code);
+			expect(readFileSync(spillPath(h), "utf8") === expected).toBe(true);
+		});
+	});
+
+	it("archives host-clipped Unicode output that fits the preview cap in code points", async () => {
+		await withTrial({ enabled: true, maxChars: 65_536 }, async (h) => {
+			await runCell(h, "unicode-host-cap", 'print(chr(0x1f642) * 33000, end="")');
+			expect(readFileSync(spillPath(h), "utf8") === "🙂".repeat(33_000)).toBe(true);
+		});
+	});
+
+	it("bounds each archive stream, names the cut in the preview and settles the cell", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			const code = [
+				"import sys",
+				`print("a" * ${archiveCap - 1} + chr(0x1f642) + "OUT", end="")`,
+				'print("later frame", end="")',
+				`_ = sys.stderr.write("b" * ${archiveCap})`,
+				'_ = sys.stderr.write("ERR")',
+				`"r" * ${archiveCap}`,
+			].join("\n");
+			const sent = await runCell(h, "cut", code);
+			const path = spillPath(h);
+			expect(sent).toMatchObject([{ type: "text", text: expect.stringContaining("cut: stdout, stderr, result") }]);
+			expect(sent).toMatchObject([{ text: expect.stringContaining(JSON.stringify(path)) }]);
+			const body = `${"a".repeat(archiveCap - 1)}\n${"b".repeat(archiveCap)}\n'${"r".repeat(archiveCap - 1)}`;
+			const marker = `[Archive cut at ${archiveCap} chars per stream: stdout, stderr, result]`;
+			expect(readFileSync(path, "utf8") === `${body}\n${marker}`).toBe(true);
+			expect(await runCell(h, "after-cut", 'print("ready", end="")')).toEqual([{ type: "text", text: "ready" }]);
+		});
+	});
+
+	it("falls back and records an error when the full output source throws", async () => {
+		const execute = ReplKernelManager.prototype.execute;
+		const spy = vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementation(async function (
+			this: ReplKernelManager,
+			code,
+			opts,
+		) {
+			const result = await execute.call(this, code, opts);
+			if (!result.fullOutput || opts?.toolCallId !== "format-error") return result;
+			return {
+				...result,
+				fullOutput: () => {
+					throw new RangeError("archive source failed");
+				},
+			};
+		});
+		try {
+			await withTrial({ enabled: true }, async (h, dir) => {
+				const sent = await runCell(h, "format-error", largeCell);
+				expect(JSON.stringify(sent) === JSON.stringify([{ type: "text", text: legacyPreview }])).toBe(true);
+				expect(trialEntries(h)).toMatchObject([
+					{ customType: "ipython-output-error", data: { id: "format-error", message: "archive source failed" } },
+				]);
+				expect(existsSync(join(dir, "ipython-output"))).toBe(false);
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("removes the archive and keeps the fallback when the spill entry cannot be saved", async () => {
+		await withTrial({ enabled: true }, async (h, dir) => {
+			const append = h.sessionManager.appendCustomEntryWithRollback.bind(h.sessionManager);
+			const spy = vi.spyOn(h.sessionManager, "appendCustomEntryWithRollback").mockImplementation((type, data) => {
+				if (type === "ipython-output-spill") throw new Error("injected spill entry failure");
+				return append(type, data);
+			});
+			try {
+				const sent = await runCell(h, "entry-error", largeCell);
+				expect(sent).toEqual([{ type: "text", text: legacyPreview }]);
+				expect(trialEntries(h)).toMatchObject([
+					{
+						customType: "ipython-output-error",
+						data: { id: "entry-error", message: "injected spill entry failure" },
+					},
+				]);
+				expect(readdirSync(join(dir, "ipython-output"))).toEqual([]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	});
+
+	it("preserves the oversized attachment diagnostic in the archive", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			const code = [
+				"from rlm import emit",
+				`emit({"${ATTACHMENT_DISPLAY_MIME}": {"mime_type": "image/png", "data": "AAAA" * ${Math.floor(MAX_ATTACHMENT_DATA_CHARS / 4) + 1}}})`,
+				largeCell,
+			].join("\n");
+			const sent = await runCell(h, "oversized", code);
+			expect(sent).toHaveLength(1);
+			const archive = readFileSync(spillPath(h), "utf8");
+			expect(archive.endsWith(`TAIL\nattachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`)).toBe(
+				true,
+			);
+		});
+	});
+
+	it("keeps emoji and CJK intact at both cuts", async () => {
+		await withTrial({ enabled: true, maxChars: 8 }, async (h) => {
+			const full = "abcde\u{1f642}\u6f22hidden\u5b57\u{1f643}z";
+			const sent = await runCell(h, "unicode", `print(${JSON.stringify(full)}, end="")`);
+			expect(sent).toMatchObject([
+				{ type: "text", text: expect.stringMatching(/^abcde\u{1f642}\n[^\n]+\n\u{1f643}z$/u) },
+			]);
+			expect(readFileSync(spillPath(h)).equals(Buffer.from(full))).toBe(true);
+			expect(trialEntries(h)).toMatchObject([{ data: { chars: 16 } }]);
+		});
+	});
+
+	it("falls back to the legacy result and records an error for a symlink directory", async () => {
+		await withTrial({ enabled: true }, async (h, dir) => {
+			const outside = join(h.tempDir, "other-output");
+			mkdirSync(outside);
+			symlinkSync(outside, join(dir, "ipython-output"), "junction");
+			const sent = await runCell(h, "refused", largeCell);
+			expect(readdirSync(outside)).toEqual([]);
+			expect(JSON.stringify(sent) === JSON.stringify([{ type: "text", text: legacyPreview }])).toBe(true);
+			expect(trialEntries(h)).toMatchObject([
+				{
+					customType: "ipython-output-error",
+					data: { id: "refused", message: expect.stringContaining("not a regular directory") },
+				},
+			]);
+		});
+	});
+
+	it("writes separate files and entries for two large cells", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			await runCell(h, "first", 'print("one" * 3000, end="")');
+			await runCell(h, "second", 'print("two" * 3000, end="")');
+			const first = spillPath(h);
+			const second = spillPath(h, 1);
+			expect(first).not.toBe(second);
+			expect(readFileSync(first, "utf8")).toBe("one".repeat(3000));
+			expect(readFileSync(second, "utf8")).toBe("two".repeat(3000));
+			expect(trialEntries(h)).toMatchObject([
+				{ data: { id: "first", path: first } },
+				{ data: { id: "second", path: second } },
+			]);
+		});
+	});
+
+	it("records one re-read per later cell containing a spill path", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			await runCell(h, "original", largeCell);
+			const path = spillPath(h);
+			const quoted = JSON.stringify(path);
+			const sent = await runCell(
+				h,
+				"read",
+				`print(open(${quoted}, encoding="utf-8").read()[-4:], end="")\n# ${quoted}`,
+			);
+			expect(sent).toEqual([{ type: "text", text: "TAIL" }]);
+			await runCell(h, "unrelated", 'print("ok")');
+			expect(trialEntries(h, "ipython-output-reread")).toMatchObject([{ data: { id: "read", paths: [path] } }]);
+		});
+	});
+
+	it("redacts registered secrets before preview cuts and disk writes", async () => {
+		await withTrial(
+			{ enabled: true, maxChars: 12 },
+			async (h) => {
+				const sent = await runCell(h, "redacted", `print("abc" + "test-only" + "-marker" + "z" * 20, end="")`);
+				expect(JSON.stringify(sent)).not.toContain("abctest-o");
+				expect(readFileSync(spillPath(h), "utf8")).toBe(`abc[fixture]${"z".repeat(20)}`);
+			},
+			[(pi) => pi.registerSecretValues([{ label: "fixture", value: "test-only-marker" }])],
+		);
+	});
+
+	it("keeps image blocks unchanged when spilling accompanying text", async () => {
+		await withTrial({ enabled: true, maxChars: 8 }, async (h) => {
+			const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+			const emit = `from rlm import emit\nemit({"${ATTACHMENT_DISPLAY_MIME}": {"mime_type": "${image.mimeType}", "data": "${image.data}"}})`;
+			const pure = await runCell(h, "image", emit);
+			expect(pure.filter((block) => block.type === "image")).toEqual([image]);
+			expect(trialEntries(h)).toEqual([]);
+			const mixed = await runCell(h, "mixed", `${emit}\nprint("long text here", end="")`);
+			expect(mixed.filter((block) => block.type === "image")).toEqual([image]);
+			expect(readFileSync(spillPath(h), "utf8")).toBe("long text here");
+		});
 	});
 });
