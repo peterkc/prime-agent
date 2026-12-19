@@ -28,13 +28,21 @@ import {
 	isRecord,
 	KernelBusyAfterInterruptError,
 	type KernelClient,
+	MAX_ATTACHMENT_DATA_CHARS,
 	ReplKernelManager,
 } from "../src/core/kernel/index.js";
+import type * as KernelShared from "../src/core/kernel/shared.js";
 import { loadEntriesFromFile } from "../src/core/session-manager.js";
 import type { Settings } from "../src/core/settings-manager.js";
 import { createIpythonToolDefinition, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 
 import { createHarness, type Harness } from "./suite/harness.js";
+
+const archiveCap = vi.hoisted(() => 70_000);
+vi.mock("../src/core/kernel/shared.js", async (importOriginal) => ({
+	...(await importOriginal<typeof KernelShared>()),
+	MAX_ARCHIVE_STREAM_CHARS: archiveCap,
+}));
 
 let tempDir = "";
 
@@ -661,6 +669,91 @@ describe("ipython output spill trial", () => {
 		});
 	});
 
+	it.each([
+		["stdout", 'print("x" * 66000, end="")', "x".repeat(66_000)],
+		["stderr", 'import sys\n_ = sys.stderr.write("x" * 66000)', "x".repeat(66_000)],
+		["result", '"x" * 66000', `'${"x".repeat(66_000)}'`],
+	])("archives all of %s when only that stream exceeds the host cap", async (stream, code, expected) => {
+		await withTrial({ enabled: true }, async (h) => {
+			await runCell(h, stream, code);
+			expect(readFileSync(spillPath(h), "utf8") === expected).toBe(true);
+		});
+	});
+
+	it("archives host-clipped Unicode output that fits the preview cap in code points", async () => {
+		await withTrial({ enabled: true, maxChars: 65_536 }, async (h) => {
+			await runCell(h, "unicode-host-cap", 'print(chr(0x1f642) * 33000, end="")');
+			expect(readFileSync(spillPath(h), "utf8") === "🙂".repeat(33_000)).toBe(true);
+		});
+	});
+
+	it("bounds each archive stream, names the cut in the preview and settles the cell", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			const code = [
+				"import sys",
+				`print("a" * ${archiveCap - 1} + chr(0x1f642) + "OUT", end="")`,
+				'print("later frame", end="")',
+				`_ = sys.stderr.write("b" * ${archiveCap})`,
+				'_ = sys.stderr.write("ERR")',
+				`"r" * ${archiveCap}`,
+			].join("\n");
+			const sent = await runCell(h, "cut", code);
+			const path = spillPath(h);
+			expect(sent).toMatchObject([{ type: "text", text: expect.stringContaining("cut: stdout, stderr, result") }]);
+			expect(sent).toMatchObject([{ text: expect.stringContaining(JSON.stringify(path)) }]);
+			const body = `${"a".repeat(archiveCap - 1)}\n${"b".repeat(archiveCap)}\n'${"r".repeat(archiveCap - 1)}`;
+			const marker = `[Archive cut at ${archiveCap} chars per stream: stdout, stderr, result]`;
+			expect(readFileSync(path, "utf8") === `${body}\n${marker}`).toBe(true);
+			expect(await runCell(h, "after-cut", 'print("ready", end="")')).toEqual([{ type: "text", text: "ready" }]);
+		});
+	});
+
+	it("falls back and records an error when the full output source throws", async () => {
+		const execute = ReplKernelManager.prototype.execute;
+		const spy = vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementation(async function (
+			this: ReplKernelManager,
+			code,
+			opts,
+		) {
+			const result = await execute.call(this, code, opts);
+			if (!result.fullOutput || opts?.toolCallId !== "format-error") return result;
+			return {
+				...result,
+				fullOutput: () => {
+					throw new RangeError("archive source failed");
+				},
+			};
+		});
+		try {
+			await withTrial({ enabled: true }, async (h, dir) => {
+				const sent = await runCell(h, "format-error", largeCell);
+				expect(JSON.stringify(sent) === JSON.stringify([{ type: "text", text: legacyPreview }])).toBe(true);
+				expect(trialEntries(h)).toMatchObject([
+					{ customType: "ipython-output-error", data: { id: "format-error", message: "archive source failed" } },
+				]);
+				expect(existsSync(join(dir, "ipython-output"))).toBe(false);
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("preserves the oversized attachment diagnostic in the archive", async () => {
+		await withTrial({ enabled: true }, async (h) => {
+			const code = [
+				"from rlm import emit",
+				`emit({"${ATTACHMENT_DISPLAY_MIME}": {"mime_type": "image/png", "data": "AAAA" * ${Math.floor(MAX_ATTACHMENT_DATA_CHARS / 4) + 1}}})`,
+				largeCell,
+			].join("\n");
+			const sent = await runCell(h, "oversized", code);
+			expect(sent).toHaveLength(1);
+			const archive = readFileSync(spillPath(h), "utf8");
+			expect(archive.endsWith(`TAIL\nattachment dropped: exceeds ${MAX_ATTACHMENT_DATA_CHARS} base64 chars`)).toBe(
+				true,
+			);
+		});
+	});
+
 	it("keeps emoji and CJK intact at both cuts", async () => {
 		await withTrial({ enabled: true, maxChars: 8 }, async (h) => {
 			const full = "abcde\u{1f642}\u6f22hidden\u5b57\u{1f643}z";
@@ -679,8 +772,8 @@ describe("ipython output spill trial", () => {
 			mkdirSync(outside);
 			symlinkSync(outside, join(dir, "ipython-output"), "junction");
 			const sent = await runCell(h, "refused", largeCell);
+			expect(readdirSync(outside)).toEqual([]);
 			expect(JSON.stringify(sent) === JSON.stringify([{ type: "text", text: legacyPreview }])).toBe(true);
-			expect(readdirSync(outside)).not.toContain("ipython-output");
 			expect(trialEntries(h)).toMatchObject([
 				{
 					customType: "ipython-output-error",

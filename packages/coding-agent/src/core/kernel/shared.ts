@@ -4,6 +4,7 @@ import type { KernelBootstrapProgressHandler, KernelPythonSkill } from "./bootst
 import type { RestoreResult, SnapshotResult } from "./state-snapshot.js";
 
 export const DEFAULT_MAX_OUTPUT_CHARS = 65536;
+export const MAX_ARCHIVE_STREAM_CHARS = 4_000_000;
 export const HOST_REQUEST_SHUTDOWN_TIMEOUT_MS = 5000;
 export const KERNEL_SHUTDOWN_TIMEOUT_MS = 5000;
 export const DEFAULT_SNAPSHOT_DEBOUNCE_MS = 1500;
@@ -93,7 +94,7 @@ export interface ExecuteOptions {
 	onLateSentAgentMessage?: (message: KernelSentAgentMessage) => void;
 	/** Cap stdout / stderr / result at this many characters. Default 65536. */
 	maxOutputChars?: number;
-	/** Also retain the cell text before the host cap, for an opted-in archive. */
+	/** Also retain bounded cell text beyond the host cap for an opted-in archive. */
 	captureFullOutput?: true;
 	/** Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution. */
 	internal?: boolean;
@@ -157,8 +158,10 @@ export interface ExecuteResult {
 	stderr: string;
 	/** Text of the cell's trailing expression value, if the cell produced one. */
 	result?: string;
-	/** Uncapped host-side text when captureFullOutput was requested and the host cap clipped it. */
-	fullOutput?: Readonly<Pick<ExecuteResult, "stdout" | "stderr" | "result">>;
+	/** Lazily assemble archive text when captureFullOutput was requested and the host cap clipped it. */
+	fullOutput?: () => Readonly<Pick<ExecuteResult, "stdout" | "stderr" | "result">> & {
+		readonly cutStreams: readonly string[];
+	};
 	/** Diffs emitted via display events, in order. */
 	diffs?: KernelDiffDisplay[];
 	/** Media attachments emitted via display events, in order. */

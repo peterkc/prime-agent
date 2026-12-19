@@ -19,6 +19,7 @@ import {
 	type KernelClient,
 	type KernelDiffDisplay,
 	type KernelSentAgentMessage,
+	MAX_ARCHIVE_STREAM_CHARS,
 	ReplKernelManager,
 	type ScratchIndex,
 } from "../kernel/index.js";
@@ -775,15 +776,19 @@ function formatCellText(
 	return text;
 }
 
-function previewSlices(text: string, cap: number): { chars: number; head: string; tail: string } | undefined {
-	if (text.length <= cap) return undefined;
+function previewSlices(
+	text: string,
+	cap: number,
+	force: boolean,
+): { chars: number; head: string; tail: string } | undefined {
+	if (text.length <= cap && !force) return undefined;
 	const headChars = Math.ceil(cap * 0.75);
 	let chars = 0;
 	let headEnd = 0;
 	for (const point of text) {
 		if (++chars <= headChars) headEnd += point.length;
 	}
-	if (chars <= cap) return undefined;
+	if (chars <= cap) return force ? { chars, head: text, tail: "" } : undefined;
 	let tailStart = text.length;
 	for (let i = headChars; i < cap; i++) {
 		tailStart -= (text.codePointAt(tailStart - 2) ?? 0) > 0xffff ? 2 : 1;
@@ -821,11 +826,19 @@ function recordReread(spill: OutputSpill, id: string, code: string): void {
 	}
 }
 
-function spillCellText(spill: OutputSpill, id: string, text: string): string | undefined {
-	if (text.length <= spill.maxChars) return undefined;
+function spillCellText(
+	spill: OutputSpill,
+	id: string,
+	text: string,
+	result: ExecuteResult,
+	kernelRestarted: boolean,
+	notice: string | undefined,
+): string | undefined {
 	try {
-		const full = spill.redact(text);
-		const excerpt = previewSlices(full, spill.maxChars);
+		const source = result.fullOutput?.();
+		if (!source && text.length <= spill.maxChars) return undefined;
+		const full = spill.redact(source ? formatCellText(result, kernelRestarted, notice, source) : text);
+		const excerpt = previewSlices(full, spill.maxChars, source !== undefined);
 		if (!excerpt) return undefined;
 		const { chars, head, tail } = excerpt;
 		const dir = resolve(spill.directory, "ipython-output");
@@ -835,9 +848,14 @@ function spillCellText(spill: OutputSpill, id: string, text: string): string | u
 		ensureArchiveDirectory(dir, label);
 		const name = randomUUID();
 		const path = join(dir, `${name}.txt`);
-		writeArchiveFile(path, join(dir, `.${name}.tmp`), full);
+		const cut = source?.cutStreams.length ? source.cutStreams.join(", ") : undefined;
+		const archiveText = cut ? `${full}\n[Archive cut at ${MAX_ARCHIVE_STREAM_CHARS} chars per stream: ${cut}]` : full;
+		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
 		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
-		return `${head}\n[Full Python output (${chars} chars): ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
+		const heading = cut
+			? `Python output archive (${chars} chars, cut: ${cut})`
+			: `Full Python output (${chars} chars)`;
+		return `${head}\n[${heading}: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
 	} catch (error) {
 		recordSpillError(spill, id, error);
 		return undefined;
@@ -904,13 +922,7 @@ export function createIpythonToolDefinition(
 
 				const notice = provisioner.manager?.takeIdleRestoreNotice();
 				const text = formatCellText(r, kernelRestarted, notice);
-				const preview = spill
-					? spillCellText(
-							spill,
-							toolCallId,
-							r.fullOutput ? formatCellText(r, kernelRestarted, notice, r.fullOutput) : text,
-						)
-					: undefined;
+				const preview = spill ? spillCellText(spill, toolCallId, text, r, kernelRestarted, notice) : undefined;
 				const imageBlocks = imageBlocksFromAttachments(r.attachments);
 				const content: (TextContent | ImageContent)[] = [{ type: "text", text: preview ?? text }, ...imageBlocks];
 

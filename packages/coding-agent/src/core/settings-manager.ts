@@ -5,6 +5,7 @@ import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.js";
 import { writeFileAtomicSync } from "../utils/atomic-file.js";
+import { DEFAULT_MAX_OUTPUT_CHARS } from "./kernel/shared.js";
 import { MAX_PROVIDER_PAUSE_MS, type ProviderWaitPolicy } from "./provider-retry.js";
 import type { CodemodeOpenAPIEntry, CodemodeOpenAPISettings } from "./tools/codemode-openapi.js";
 
@@ -992,7 +993,9 @@ export class SettingsManager {
 			if (!Array.isArray(sessions) || !name || !sessions.includes(name)) return undefined;
 		}
 		const cap = trial.maxChars;
-		return typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0 ? cap : 6144;
+		return typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0
+			? Math.min(cap, DEFAULT_MAX_OUTPUT_CHARS)
+			: 6144;
 	}
 
 	getIdleEvictionMinutes(): number | "off" {
