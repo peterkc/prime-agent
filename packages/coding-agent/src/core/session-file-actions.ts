@@ -14,6 +14,7 @@ import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotati
 import {
 	assertSessionArchiveOwnerAvailable,
 	canonicalStoragePath,
+	IPYTHON_OUTPUT_DIRECTORY,
 	isDisposableSessionArchiveFile,
 	isSessionArchivePath,
 	sessionArchiveOwnerId,
@@ -51,7 +52,7 @@ export function* sessionArtifactFiles(
 		for (const entry of entries) {
 			const path = join(directory, entry.name);
 			if (entry.isDirectory()) {
-				directories.push(path);
+				if (entry.name !== IPYTHON_OUTPUT_DIRECTORY) directories.push(path);
 				continue;
 			}
 			if (!agentDir || !hasSessionLease(path, agentDir)) {

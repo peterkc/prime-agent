@@ -738,6 +738,29 @@ describe("ipython output spill trial", () => {
 		}
 	});
 
+	it("removes the archive and keeps the fallback when the spill entry cannot be saved", async () => {
+		await withTrial({ enabled: true }, async (h, dir) => {
+			const append = h.sessionManager.appendCustomEntryWithRollback.bind(h.sessionManager);
+			const spy = vi.spyOn(h.sessionManager, "appendCustomEntryWithRollback").mockImplementation((type, data) => {
+				if (type === "ipython-output-spill") throw new Error("injected spill entry failure");
+				return append(type, data);
+			});
+			try {
+				const sent = await runCell(h, "entry-error", largeCell);
+				expect(sent).toEqual([{ type: "text", text: legacyPreview }]);
+				expect(trialEntries(h)).toMatchObject([
+					{
+						customType: "ipython-output-error",
+						data: { id: "entry-error", message: "injected spill entry failure" },
+					},
+				]);
+				expect(readdirSync(join(dir, "ipython-output"))).toEqual([]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	});
+
 	it("preserves the oversized attachment diagnostic in the archive", async () => {
 		await withTrial({ enabled: true }, async (h) => {
 			const code = [

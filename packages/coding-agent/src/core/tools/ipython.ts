@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
@@ -32,6 +32,7 @@ import {
 } from "../kernel/state-snapshot.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import type { SessionManager } from "../session-manager.js";
+import { IPYTHON_OUTPUT_DIRECTORY } from "../session-storage-paths.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 import type { CodemodeNestedCall } from "./codemode.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
@@ -373,7 +374,10 @@ export interface IpythonToolOptions {
 	onLateSentAgentMessage?: (toolCallId: string, message: KernelSentAgentMessage) => void;
 	/** Archive large completed tool text for the current session when the trial is enabled. */
 	outputSpill?: () => OutputSpill | undefined;
-	/** Shared provisioner owning the kernel lifecycle. */
+	/**
+	 * Shared provisioner owning the kernel lifecycle.
+	 * When provided, kernel start options are ignored; per-call hooks still apply.
+	 */
 	provisioner?: IpythonKernelProvisioner;
 }
 
@@ -834,6 +838,7 @@ function spillCellText(
 	kernelRestarted: boolean,
 	notice: string | undefined,
 ): string | undefined {
+	let writtenPath: string | undefined;
 	try {
 		const source = result.fullOutput?.();
 		if (!source && text.length <= spill.maxChars) return undefined;
@@ -841,7 +846,7 @@ function spillCellText(
 		const excerpt = previewSlices(full, spill.maxChars, source !== undefined);
 		if (!excerpt) return undefined;
 		const { chars, head, tail } = excerpt;
-		const dir = resolve(spill.directory, "ipython-output");
+		const dir = resolve(spill.directory, IPYTHON_OUTPUT_DIRECTORY);
 		const label = "Python output archive";
 		ensureArchiveDirectory(dirname(spill.directory), label);
 		ensureArchiveDirectory(spill.directory, label);
@@ -850,13 +855,22 @@ function spillCellText(
 		const path = join(dir, `${name}.txt`);
 		const cut = source?.cutStreams.length ? source.cutStreams.join(", ") : undefined;
 		const archiveText = cut ? `${full}\n[Archive cut at ${MAX_ARCHIVE_STREAM_CHARS} chars per stream: ${cut}]` : full;
-		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
-		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
 		const heading = cut
 			? `Python output archive (${chars} chars, cut: ${cut})`
 			: `Full Python output (${chars} chars)`;
-		return `${head}\n[${heading}: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
+		const preview = `${head}\n[${heading}: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
+		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
+		writtenPath = path;
+		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
+		return preview;
 	} catch (error) {
+		if (writtenPath !== undefined) {
+			try {
+				unlinkSync(writtenPath);
+			} catch {
+				// Keep the original spill error if cleanup also fails.
+			}
+		}
 		recordSpillError(spill, id, error);
 		return undefined;
 	}

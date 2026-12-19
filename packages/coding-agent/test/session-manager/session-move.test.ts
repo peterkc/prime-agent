@@ -354,6 +354,26 @@ describe("session relocation", () => {
 		expect(readFileSync(join(f.paths.targetArtifacts, "nested", "file.bin"))).toEqual(Buffer.from([1, 2, 3, 4]));
 		expect(f.events).toEqual(["suspend", "mesh", "release claim", "release leases"]);
 	});
+	it("moves and deletes a Python spill with a session header as an ordinary artifact", async () => {
+		const f = fixture();
+		noTrash();
+		const spillPath = join("ipython-output", "cell.txt");
+		const source = join(f.paths.sourceArtifacts, spillPath);
+		const spilledText = `${JSON.stringify(f.entries[0])}\n${"output ".repeat(1000)}`;
+		mkdirSync(dirname(source));
+		writeFileSync(source, spilledText);
+
+		expect((await move(f)).status).toBe("moved");
+		expect(readFileSync(join(f.paths.targetArtifacts, spillPath), "utf8")).toBe(spilledText);
+		expect([...sessionArtifactFiles(f.paths.targetArtifacts, undefined, { strict: true })]).toEqual([]);
+		const leases = acquireSessionDeleteLeases(f.paths.targetFile, f.paths.agentDir);
+		try {
+			expect(await deleteSessionFile(f.paths.targetFile)).toEqual({ ok: true, method: "unlink" });
+		} finally {
+			leases.release();
+		}
+		expect(existsSync(f.paths.targetArtifacts)).toBe(false);
+	});
 	it.each(["entry", "artifact"] as const)("AC-2 rejects changed target %s bytes before any commit", (kind) => {
 		const f = fixture();
 		const j = journalState(f, "copying", "artifacts");
