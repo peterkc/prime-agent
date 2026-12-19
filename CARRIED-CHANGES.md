@@ -505,3 +505,12 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
 - **Delivery renewal:** `packages/prime/src/daemon/cotal.ts` catches and reports renewal errors while Cotal reconnects. `packages/prime/test/daemon/cotal.test.ts` checks that only persistence confirmation triggers acknowledgment. Remove the catch when Cotal guarantees that `working()` cannot throw during a connection loss or consumer rebind.
+
+## Chord watcher test races
+
+- **Files:** `packages/chord/test/node/plugins/watcher.test.ts`
+- **Reason:** Fix two races in pi v1.9.0's Chord tests. Keep native file events
+  out of two rows that assert on explicit marks. No runtime code changes.
+- **Kind:** intentional difference
+- **Removal condition:** Remove when `next` moves to a pi release whose Chord
+  tests replace these rows, as upstream `main` did in `9f793c0398`.

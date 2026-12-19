@@ -155,11 +155,11 @@ function statGate(path: string): { readonly entered: Promise<void>; release(): v
 	};
 }
 
-/** Runs `test` with `fs.watch` delivering nothing: only the sweep sees changes. */
-async function deaf(test: () => Promise<void>): Promise<void> {
+/** Runs `test` with `fs.watch` delivering nothing. */
+async function deaf<T>(test: () => Promise<T>): Promise<T> {
 	io.deaf = true;
 	try {
-		await test();
+		return await test();
 	} finally {
 		io.deaf = false;
 	}
@@ -196,7 +196,7 @@ async function watched() {
 	const base = await realpath(await tempRoot());
 	await writePlugin(root, "a", { "worker.ts": "", "own.ts": "" });
 	await writePlugin(root, "b", { "server.ts": "" });
-	await settleFileEvents();
+	if (!io.deaf) await settleFileEvents();
 	const failures: unknown[] = [];
 	const watcher = new PluginWatcher(
 		{ roots: [root], base: [base], kinds: KINDS, failed: (error) => failures.push(error), compareFailed: () => {} },
@@ -219,7 +219,7 @@ async function watched() {
 	});
 	watcher.built(used("a", "worker", [join(root, "a", "worker.ts"), contract]), watcher.building());
 	watcher.built(used("b", "server", [join(root, "b", "server.ts"), contract]), watcher.building());
-	await settleFileEvents();
+	if (!io.deaf) await settleFileEvents();
 	return { root, base, watcher, failures };
 }
 
@@ -305,9 +305,13 @@ describe("the watcher's marks", () => {
 			"stats/server.ts": "",
 		});
 		await writeFiles(join(root, "nested"), { "src/server.ts": "", "src/own.ts": "" });
-		const watcher = new PluginWatcher(
-			{ roots: [root], base: [], kinds: KINDS, failed: () => {}, compareFailed: () => {} },
-			new Batch(() => {}, undefined),
+		// Deaf: this row asserts explicit marks only. A late native event for the writes above could dirty "nested" (peterkc/prime-agent#345).
+		const watcher = await deaf(
+			async () =>
+				new PluginWatcher(
+					{ roots: [root], base: [], kinds: KINDS, failed: () => {}, compareFailed: () => {} },
+					new Batch(() => {}, undefined),
+				),
 		);
 		watcher.know(await discoverPlugins([root], { kinds: KINDS }, context), watcher.discoverySnapshot());
 		// Its repository's metadata: discovery reads it again too.
@@ -561,11 +565,9 @@ describe("what a build used, and what a discovery makes stale (ERNDL-1292, ERNDL
 
 describe("the watcher and single-file plugins (slice 12 §4)", () => {
 	it("dirties a single-file plugin for a change of its file; a file appearing or disappearing at a root's top sets set", async () => {
-		const { root, watcher } = await watched();
+		// Deaf: this row asserts explicit marks only. A native event landing during discovery could raise `set` again (peterkc/prime-agent#345).
+		const { root, watcher } = await deaf(watched);
 		await writeFiles(root, { "hello.server.ts": "" });
-		// The write's own event is taken before the snapshot (under load it could come during the discovery below and
-		// mark `set` after it, as a later change would).
-		await waitFor(() => expect(watcher.value).toMatchObject({ set: true }));
 		watcher.mark(join(root, "hello.server.ts"));
 		expect(watcher.value).toMatchObject({ set: true, dirty: [] });
 		const seen = watcher.discoverySnapshot();
