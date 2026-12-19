@@ -6,26 +6,14 @@
 /** Archives large text tool results and projects stable, readable placeholders without editing history. */
 
 import { createHash, randomBytes } from "node:crypto";
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	type Stats,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, type Stats } from "node:fs";
 import { join, resolve } from "node:path";
+import { ensureArchiveDirectory, hasCode, writeArchiveFile } from "../../../utils/archive-file.js";
 import type { SessionEntry } from "../../session-manager.js";
 import type { ContextEvent, ExtensionAPI, ExtensionContext } from "../types.js";
 
 const THRESHOLD_BYTES = 10240;
 const EXCERPT_BYTES = 512;
-const CREATE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 
 interface Observation {
 	id: string;
@@ -94,26 +82,6 @@ function placeholderFor(observation: Observation): string {
 	].join("\n");
 }
 
-function hasCode(error: unknown, code: string): boolean {
-	return error instanceof Error && "code" in error && error.code === code;
-}
-
-function requireDirectory(path: string): void {
-	const stats = lstatSync(path);
-	if (!stats.isDirectory() || stats.isSymbolicLink()) {
-		throw new Error(`Observation archive directory is not a regular directory: ${path}`);
-	}
-}
-
-function ensureDirectory(path: string): void {
-	try {
-		mkdirSync(path, { mode: 0o700 });
-	} catch (error) {
-		if (!hasCode(error, "EEXIST")) throw error;
-	}
-	requireDirectory(path);
-}
-
 function reuseStored(observation: Observation): boolean {
 	let stats: Stats;
 	try {
@@ -140,25 +108,13 @@ function reuseStored(observation: Observation): boolean {
 function ensureStored(observation: Observation, sessionDir: string, sessionId: string): void {
 	// Check each archive directory before touching its children; recursive mkdir would follow a symlink.
 	const archiveRoot = join(sessionDir, "observation-pack");
-	ensureDirectory(archiveRoot);
+	ensureArchiveDirectory(archiveRoot, "Observation archive");
 	const directory = join(archiveRoot, sessionId);
-	ensureDirectory(directory);
+	ensureArchiveDirectory(directory, "Observation archive");
 	if (reuseStored(observation)) return;
 
 	const tempPath = join(directory, `.${observation.id}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
-	const fd = openSync(tempPath, CREATE_FLAGS, 0o600);
-	let tempExists = true;
-	try {
-		try {
-			writeFileSync(fd, observation.text, { encoding: "utf8" });
-		} finally {
-			closeSync(fd);
-		}
-		renameSync(tempPath, observation.filePath);
-		tempExists = false;
-	} finally {
-		if (tempExists) unlinkSync(tempPath);
-	}
+	writeArchiveFile(observation.filePath, tempPath, observation.text);
 }
 
 function warnFailure(state: State, ctx: ExtensionContext, sessionKey: string): void {
