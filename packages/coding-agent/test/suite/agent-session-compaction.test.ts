@@ -576,6 +576,10 @@ describe("AgentSession compaction characterization", () => {
 		"abort between cutoff snapshot and steering poll",
 		"ordinary Esc abort",
 		"local custom and held note",
+		"pending cutoff custom command",
+		"pending cutoff user command",
+		"typed command before cutoff",
+		"callback command before cutoff",
 		"extension turn_start",
 		"extension agent_end",
 		"extension agent_before_settle",
@@ -597,7 +601,15 @@ describe("AgentSession compaction characterization", () => {
 			const abortBeforePoll = scenario === "abort between cutoff snapshot and steering poll";
 			const aborting = abortAtProjection || abortAtCompactionEnd || abortBeforePoll;
 			const ordinaryAbort = scenario === "ordinary Esc abort";
-			const localNote = scenario === "local custom and held note";
+			const pendingCustom = scenario === "pending cutoff custom command";
+			const pendingUser = scenario === "pending cutoff user command";
+			const pendingCommand = pendingCustom || pendingUser;
+			const localNote = scenario === "local custom and held note" || pendingCommand;
+			const typedCommand = scenario === "typed command before cutoff";
+			const callbackCommand = scenario === "callback command before cutoff";
+			const beforeCutoff = typedCommand || callbackCommand;
+			const postRunTrigger = "forwarded local trigger";
+			let forwardedFromCallback = false;
 			const extensionSubmission = scenario.startsWith("extension ");
 			let extensionSends = 0;
 			let attempts = 0;
@@ -608,6 +620,21 @@ describe("AgentSession compaction characterization", () => {
 				initialActiveToolNames: ["read", "write"],
 				extensionFactories: [
 					(pi) => {
+						if (pendingCommand || beforeCutoff) {
+							pi.registerCommand("forward372", {
+								handler: async (text) => {
+									if (pendingCustom) {
+										pi.sendMessage(
+											{ customType: "live", content: text, display: true },
+											{ triggerTurn: true },
+										);
+									} else {
+										// Use the local extension send path directly so the fixture can await delivery or queuing.
+										await harness.session.sendUserMessage(text, { deliverAs: "steer" });
+									}
+								},
+							});
+						}
 						if (routed) {
 							pi.registerVirtualModel({
 								provider: "router",
@@ -631,7 +658,21 @@ describe("AgentSession compaction characterization", () => {
 							}
 							return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
 						});
-						pi.on("agent_before_settle", () => {
+						pi.on("agent_before_settle", async () => {
+							if (!forwardedFromCallback && (pendingUser || callbackCommand)) {
+								forwardedFromCallback = true;
+								if (pendingUser) {
+									await harness.session.sendCustomMessage(
+										{ customType: "held", content: "local note", display: true },
+										{ deliverAs: "nextTurn" },
+									);
+									await harness.session.prompt(`/forward372 ${postRunTrigger}`);
+								} else {
+									await harness.session.sendUserMessage("/forward372 extension callback input", {
+										expandPromptTemplates: true,
+									});
+								}
+							}
 							if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
 						});
 						pi.on("context", async (event) => {
@@ -692,6 +733,10 @@ describe("AgentSession compaction characterization", () => {
 				seenAtRequest.push(visible);
 				const users = context.messages.filter((message) => message.role === "user").map(getMessageText);
 				usersAtRequest.push(users);
+				if (beforeCutoff && compactionsAtRequest.length === 5)
+					return fauxAssistantMessage("seed complete", { timestamp });
+				if (beforeCutoff && compactionsAtRequest.at(-1) === 6)
+					return fauxAssistantMessage("fresh command answer", { timestamp });
 				if (localNote && compactionsAtRequest.length === 6)
 					return fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, { timestamp: Number.MAX_SAFE_INTEGER });
 				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
@@ -734,6 +779,17 @@ describe("AgentSession compaction characterization", () => {
 					return snapshot;
 				};
 			}
+			let pendingSubmission: Promise<void> | undefined;
+			if (pendingCustom) {
+				harness.session.subscribe((event) => {
+					if (event.type !== "compaction_end" || !event.result || attempts !== 4) return;
+					void harness.session.sendCustomMessage(
+						{ customType: "held", content: "local note", display: true },
+						{ deliverAs: "nextTurn" },
+					);
+					pendingSubmission = harness.session.prompt(`/forward372 ${postRunTrigger}`);
+				});
+			}
 			const initial = "Read alpha, beta and gamma before writing the answer.";
 			const run = harness.session.prompt(initial);
 			if (queued || aborting) {
@@ -769,6 +825,23 @@ describe("AgentSession compaction characterization", () => {
 			}
 			await run;
 			await abort;
+			await pendingSubmission;
+			if (typedCommand) {
+				expect(harness.session.getLastAssistantText()).toBe("seed complete");
+				expect(notices()).toHaveLength(0);
+				await harness.session.prompt("/forward372 new command input");
+				expect(usersAtRequest[5]).toContain("new command input");
+				expect(harness.session.getLastAssistantText()).toBe("fresh command answer");
+				expect(harness.eventsOfType("agent_settled")).toHaveLength(2);
+				expect(notices()).toHaveLength(0);
+				return;
+			}
+			if (callbackCommand) {
+				expect(usersAtRequest[5]).toContain("extension callback input");
+				expect(harness.session.getLastAssistantText()).not.toBe("fresh command answer");
+				expect(notices()).toHaveLength(1);
+				return;
+			}
 			if (ordinaryAbort) {
 				expect(abort).toBeDefined();
 				const [steer, stopped] = harness.sessionManager.getEntries().slice(-2);
@@ -808,18 +881,27 @@ describe("AgentSession compaction characterization", () => {
 			if (localNote) {
 				expect(harness.faux.state.callCount).toBe(6);
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
-				await harness.session.sendCustomMessage(
-					{ customType: "held", content: "local note", display: true },
-					{ deliverAs: "nextTurn" },
-				);
-				await harness.session.sendCustomMessage(
-					{ customType: "live", content: "local trigger", display: true },
-					{ triggerTurn: true },
-				);
+				if (!pendingCommand) {
+					await harness.session.sendCustomMessage(
+						{ customType: "held", content: "local note", display: true },
+						{ deliverAs: "nextTurn" },
+					);
+					await harness.session.sendCustomMessage(
+						{ customType: "live", content: "local trigger", display: true },
+						{ triggerTurn: true },
+					);
+				}
 				const entries = () => harness.sessionManager.getEntries();
+				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
 				expect(harness.eventsOfType("turn_start")).toHaveLength(6);
 				expect(
-					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "live"),
+					entries().filter((entry) =>
+						pendingUser
+							? entry.type === "message" &&
+								entry.message.role === "user" &&
+								getMessageText(entry.message) === postRunTrigger
+							: entry.type === "custom_message" && entry.customType === "live",
+					),
 				).toHaveLength(1);
 				expect(
 					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "held"),
@@ -835,6 +917,8 @@ describe("AgentSession compaction characterization", () => {
 				await harness.session.prompt("real user work");
 				expect(harness.session.getLastAssistantText()).toBe("local user answer");
 				expect(served?.filter((text) => text === "local note")).toHaveLength(1);
+				expect(served?.filter((text) => text === "real user work")).toHaveLength(1);
+				expect(harness.faux.state.callCount).toBe(7);
 				return;
 			}
 

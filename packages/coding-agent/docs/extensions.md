@@ -1757,7 +1757,7 @@ Labels persist in the session and survive restarts. Use them to mark important p
 
 ### pi.registerCommand(name, options)
 
-Register a command.
+Register a command. A command the user types resets the compaction budget before cutoff. At cutoff, its forwarded messages stay in context without starting a turn.
 
 If multiple extensions register the same command name, Pi keeps them all and assigns numeric invocation suffixes in load order, for example `/review:1` and `/review:2`.
 

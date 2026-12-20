@@ -1043,6 +1043,12 @@ export class AgentSession {
 		return this._refuseCompactionContinuation(false);
 	}
 
+	private _refuseLocalExtensionTrigger(): boolean {
+		// The session stays busy after the low-level run ends. Only then can a pending
+		// cutoff be resolved without an active request's model-aware projection.
+		return this._reportedCompactionCutoff || (!this.agent.state.isStreaming && this._refuseExtensionOnlyRun());
+	}
+
 	private _refuseCompactionContinuation(outsideInputDelivered: boolean): boolean {
 		if (this._unproductiveThresholdCompactions < MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS) return false;
 		if (outsideInputDelivered) {
@@ -2724,7 +2730,7 @@ export class AgentSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(text);
+			const handled = await this._tryExecuteExtensionCommand(text, options?.source);
 			if (handled) {
 				// Extension command executed, no prompt to send
 				preflightResult?.("handled");
@@ -2881,7 +2887,7 @@ export class AgentSession {
 			);
 		}
 		const extension = options.source === "extension";
-		if (extension && this._reportedCompactionCutoff) {
+		if (extension && this._refuseLocalExtensionTrigger()) {
 			await this._keepExtensionPromptAsContext({ messageType: "user", prompt: text, images });
 			options.preflightResult?.("handled");
 			return;
@@ -2897,7 +2903,7 @@ export class AgentSession {
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
-	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
+	private async _tryExecuteExtensionCommand(text: string, source: InputSource | undefined): Promise<boolean> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
@@ -2905,6 +2911,9 @@ export class AgentSession {
 
 		const command = this._extensionRunner.getCommand(commandName);
 		if (!command) return false;
+		if (source !== "extension" && !this._reportedCompactionCutoff && !this._compactionCutoffPending()) {
+			this._resetCompactionProgress();
+		}
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();
@@ -3127,12 +3136,12 @@ export class AgentSession {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
 		const controller = this._inputController;
-		const triggerTurn = !this._reportedCompactionCutoff && (options?.triggerTurn ?? this.isStreaming);
+		const triggerTurn = options?.triggerTurn ?? this.isStreaming;
 		if (controller) {
 			const input = {
 				type: "custom",
 				message,
-				triggerTurn,
+				triggerTurn: !this._reportedCompactionCutoff && triggerTurn,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
 			const submit = async (admitted?: () => void) => {
@@ -3146,18 +3155,15 @@ export class AgentSession {
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
-		} else if (this.isStreaming && triggerTurn) {
-			if (options?.deliverAs === "followUp") {
-				this.agent.followUp(appMessage);
-			} else {
-				this.agent.steer(appMessage);
-			}
-		} else if (triggerTurn && !this._refuseExtensionOnlyRun()) {
-			if (this._isEmittingAgentSettled) {
+		} else if (triggerTurn && !this._refuseLocalExtensionTrigger()) {
+			if (this.isStreaming) {
+				if (options?.deliverAs === "followUp") this.agent.followUp(appMessage);
+				else this.agent.steer(appMessage);
+			} else if (this._isEmittingAgentSettled) {
 				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
-				return;
+			} else {
+				await this._startRun([{ messageType: "custom", message: appMessage }]);
 			}
-			await this._startRun([{ messageType: "custom", message: appMessage }]);
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
 			// result, which providers that validate message order reject on replay. Defer
@@ -3309,13 +3315,14 @@ export class AgentSession {
 			images,
 			source: "extension",
 		} satisfies PromptOptions;
-		return deferredEvent
-			? this._submitOrDefer(
-					(admitted) => this._submitPrompt(text, promptOptions, admitted),
-					undefined,
-					deferredEvent,
-				)
-			: this.prompt(text, promptOptions);
+		if (deferredEvent) {
+			return this._submitOrDefer(
+				(admitted) => this._submitPrompt(text, promptOptions, admitted),
+				undefined,
+				deferredEvent,
+			);
+		}
+		await this.prompt(text, promptOptions);
 	}
 
 	/**
