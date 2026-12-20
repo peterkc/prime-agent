@@ -485,7 +485,7 @@ export class AgentSession {
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
-	private _isAgentRunActive = false;
+	private _agentRunPhase: "idle" | "preparing" | "running" | "post-run" = "idle";
 	private _promptPreflightCount = 0;
 	private _pendingManualCompactions = 0;
 	private _agentRunAbortRequested = false;
@@ -1043,10 +1043,18 @@ export class AgentSession {
 		return this._refuseCompactionContinuation(false);
 	}
 
-	private _refuseLocalExtensionTrigger(): boolean {
-		// The session stays busy after the low-level run ends. Only then can a pending
-		// cutoff be resolved without an active request's model-aware projection.
-		return this._reportedCompactionCutoff || (!this.agent.state.isStreaming && this._refuseExtensionOnlyRun());
+	private _refuseLocalExtensionAdmission(): boolean {
+		// A trigger sent during preparation belongs to the starting run. Only finish
+		// a pending cutoff when there is no live request to decide projected progress.
+		switch (this._agentRunPhase) {
+			case "preparing":
+				return false;
+			case "running":
+				return this._reportedCompactionCutoff;
+			case "idle":
+			case "post-run":
+				return this._refuseExtensionOnlyRun();
+		}
 	}
 
 	private _refuseCompactionContinuation(outsideInputDelivered: boolean): boolean {
@@ -1418,7 +1426,7 @@ export class AgentSession {
 
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
-		this._isAgentRunActive = false;
+		this._agentRunPhase = "idle";
 		this._isEmittingAgentSettled = true;
 		try {
 			const aborted = this._agentRunAbortRequested;
@@ -1850,12 +1858,12 @@ export class AgentSession {
 
 	/** Whether the session is currently processing an agent run or post-run continuation. */
 	get isStreaming(): boolean {
-		return this._isAgentRunActive;
+		return this._agentRunPhase !== "idle";
 	}
 
 	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
-		return !this._isAgentRunActive && !this.isCompacting;
+		return this._agentRunPhase === "idle" && !this.isCompacting;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -2266,14 +2274,14 @@ export class AgentSession {
 		controlled?: { inputs: readonly SessionInput[]; valid: () => boolean },
 		localSource?: InputSource,
 	): Promise<boolean> {
-		this._isAgentRunActive = true;
+		this._agentRunPhase = "preparing";
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
 			const prepared = await this._prepareRun(triggers, controlled?.inputs, localSource);
 			messages = prepared.messages;
 			if (controlled && !controlled.valid()) {
-				this._isAgentRunActive = false;
+				this._agentRunPhase = "idle";
 				this._runSystemPromptOptions = undefined;
 				prepared.rollback?.();
 				this._flushPendingBashMessages();
@@ -2282,7 +2290,7 @@ export class AgentSession {
 				return false;
 			}
 		} catch (error) {
-			this._isAgentRunActive = false;
+			this._agentRunPhase = "idle";
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2301,15 +2309,14 @@ export class AgentSession {
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
 		try {
+			this._agentRunPhase = "running";
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
-					continue;
-				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				this._agentRunPhase = "post-run";
+				const continueRun = await this._handlePostAgentRun();
+				if (this._agentRunAbortRequested || (!continueRun && !(await this._runBeforeSettleBoundary()))) break;
 				if (this._agentRunAbortRequested) break;
+				this._agentRunPhase = "running";
 				await this.agent.continue();
 			}
 		} finally {
@@ -2730,7 +2737,7 @@ export class AgentSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(text, options?.source);
+			const handled = await this._tryExecuteExtensionCommand(text);
 			if (handled) {
 				// Extension command executed, no prompt to send
 				preflightResult?.("handled");
@@ -2803,7 +2810,7 @@ export class AgentSession {
 		}
 		const trigger = { messageType: "user", prompt: prepared.text, images: prepared.images } as const;
 		const extension = options?.source === "extension";
-		if (extension && this._refuseExtensionOnlyRun()) {
+		if (extension && this._refuseLocalExtensionAdmission()) {
 			await this._keepExtensionPromptAsContext(trigger);
 			preflightResult?.("handled");
 			return;
@@ -2887,7 +2894,7 @@ export class AgentSession {
 			);
 		}
 		const extension = options.source === "extension";
-		if (extension && this._refuseLocalExtensionTrigger()) {
+		if (extension && this._refuseLocalExtensionAdmission()) {
 			await this._keepExtensionPromptAsContext({ messageType: "user", prompt: text, images });
 			options.preflightResult?.("handled");
 			return;
@@ -2903,7 +2910,7 @@ export class AgentSession {
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
-	private async _tryExecuteExtensionCommand(text: string, source: InputSource | undefined): Promise<boolean> {
+	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
@@ -2911,9 +2918,6 @@ export class AgentSession {
 
 		const command = this._extensionRunner.getCommand(commandName);
 		if (!command) return false;
-		if (source !== "extension" && !this._reportedCompactionCutoff && !this._compactionCutoffPending()) {
-			this._resetCompactionProgress();
-		}
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();
@@ -2996,6 +3000,14 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
+		if (source === "extension" && this._refuseLocalExtensionAdmission()) {
+			await this._keepExtensionPromptAsContext({
+				messageType: "user",
+				prompt: expandedText,
+				images: processedInput.images,
+			});
+			return "handled";
+		}
 		if (behavior === "steer") {
 			await this._queueSteer(expandedText, processedInput.images, source);
 		} else {
@@ -3155,7 +3167,7 @@ export class AgentSession {
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
-		} else if (triggerTurn && !this._refuseLocalExtensionTrigger()) {
+		} else if (triggerTurn && !this._refuseLocalExtensionAdmission()) {
 			if (this.isStreaming) {
 				if (options?.deliverAs === "followUp") this.agent.followUp(appMessage);
 				else this.agent.steer(appMessage);
@@ -3368,7 +3380,7 @@ export class AgentSession {
 		} catch (error) {
 			this._reportControllerError("suspend", error);
 		}
-		if (this._isAgentRunActive) {
+		if (this.isStreaming) {
 			this._agentRunAbortRequested = true;
 			this._requestInputs.clear();
 		}
@@ -4121,6 +4133,7 @@ export class AgentSession {
 				| CompactionEntry
 				| undefined;
 
+			if (reason === "threshold") this._pendingThresholdCompactions++;
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
 					type: "session_compact",
@@ -4139,7 +4152,6 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			if (reason === "threshold") this._pendingThresholdCompactions++;
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 
 			if (willRetry) return true;

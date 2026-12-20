@@ -613,8 +613,13 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/extensions/types.ts` and
     `packages/coding-agent/docs/extensions.md` describe the cutoff behavior:
     extension-forwarded input, including from commands, stays in context
-    without restarting the stopped chain. Text the user enters, including a
-    skill or template expanded by the session, remains user input.
+    without restarting the stopped chain. A run started by a command shares the
+    earlier count of consecutive compactions without progress. Text the user
+    enters, including a skill or template expanded by the session, resets the
+    count on delivery. Local extension submissions share one admission check:
+    report a pending cutoff when idle or after the Agent loop, not while
+    preparing a new run. Count a successful threshold epoch before notifying
+    `session_compact` handlers.
   - `packages/coding-agent/src/core/messages.ts` applies image blocking during
     `convertToLlm`; `packages/coding-agent/src/core/sdk.ts` uses it instead of a
     separate wrapper.

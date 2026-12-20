@@ -578,6 +578,10 @@ describe("AgentSession compaction characterization", () => {
 		"local custom and held note",
 		"pending cutoff custom command",
 		"pending cutoff user command",
+		"pending cutoff public steer",
+		"pending cutoff public follow-up",
+		"pending cutoff session_compact",
+		"fresh prompt pre-run trigger",
 		"typed command before cutoff",
 		"callback command before cutoff",
 		"extension turn_start",
@@ -604,12 +608,22 @@ describe("AgentSession compaction characterization", () => {
 			const pendingCustom = scenario === "pending cutoff custom command";
 			const pendingUser = scenario === "pending cutoff user command";
 			const pendingCommand = pendingCustom || pendingUser;
-			const localNote = scenario === "local custom and held note" || pendingCommand;
+			const publicQueue =
+				scenario === "pending cutoff public steer"
+					? "steer"
+					: scenario === "pending cutoff public follow-up"
+						? "followUp"
+						: undefined;
+			const compactHook = scenario === "pending cutoff session_compact";
+			const pendingExtension = pendingCommand || publicQueue !== undefined || compactHook;
+			const preRunTrigger = scenario === "fresh prompt pre-run trigger";
+			const localNote = scenario === "local custom and held note" || pendingExtension || preRunTrigger;
 			const typedCommand = scenario === "typed command before cutoff";
 			const callbackCommand = scenario === "callback command before cutoff";
 			const beforeCutoff = typedCommand || callbackCommand;
 			const postRunTrigger = "forwarded local trigger";
 			let forwardedFromCallback = false;
+			let localDisposition: string | undefined;
 			const extensionSubmission = scenario.startsWith("extension ");
 			let extensionSends = 0;
 			let attempts = 0;
@@ -620,10 +634,10 @@ describe("AgentSession compaction characterization", () => {
 				initialActiveToolNames: ["read", "write"],
 				extensionFactories: [
 					(pi) => {
-						if (pendingCommand || beforeCutoff) {
+						if (pendingCommand || compactHook || beforeCutoff) {
 							pi.registerCommand("forward372", {
 								handler: async (text) => {
-									if (pendingCustom) {
+									if (pendingCustom || compactHook) {
 										pi.sendMessage(
 											{ customType: "live", content: text, display: true },
 											{ triggerTurn: true },
@@ -658,10 +672,36 @@ describe("AgentSession compaction characterization", () => {
 							}
 							return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
 						});
+						if (preRunTrigger)
+							pi.on("before_agent_start", (event) => {
+								if (event.messageType === "user" && event.prompt === "real user work") {
+									pi.sendMessage(
+										{ customType: "pre-run", content: "queued at startup", display: true },
+										{ triggerTurn: true },
+									);
+								}
+							});
+						if (compactHook)
+							pi.on("session_compact", async ({ reason }) => {
+								if (reason !== "threshold" || attempts !== 4) return;
+								pi.sendMessage(
+									{ customType: "held", content: "local note", display: true },
+									{ deliverAs: "nextTurn" },
+								);
+								await harness.session.prompt(`/forward372 ${postRunTrigger}`);
+							});
 						pi.on("agent_before_settle", async () => {
-							if (!forwardedFromCallback && (pendingUser || callbackCommand)) {
+							if (!forwardedFromCallback && (pendingUser || callbackCommand || publicQueue)) {
 								forwardedFromCallback = true;
-								if (pendingUser) {
+								if (publicQueue) {
+									pi.sendMessage(
+										{ customType: "held", content: "local note", display: true },
+										{ deliverAs: "nextTurn" },
+									);
+									localDisposition = await harness.session[publicQueue](postRunTrigger, undefined, {
+										source: "extension",
+									});
+								} else if (pendingUser) {
 									await harness.session.sendCustomMessage(
 										{ customType: "held", content: "local note", display: true },
 										{ deliverAs: "nextTurn" },
@@ -826,18 +866,13 @@ describe("AgentSession compaction characterization", () => {
 			await run;
 			await abort;
 			await pendingSubmission;
-			if (typedCommand) {
-				expect(harness.session.getLastAssistantText()).toBe("seed complete");
-				expect(notices()).toHaveLength(0);
-				await harness.session.prompt("/forward372 new command input");
-				expect(usersAtRequest[5]).toContain("new command input");
-				expect(harness.session.getLastAssistantText()).toBe("fresh command answer");
-				expect(harness.eventsOfType("agent_settled")).toHaveLength(2);
-				expect(notices()).toHaveLength(0);
-				return;
-			}
-			if (callbackCommand) {
-				expect(usersAtRequest[5]).toContain("extension callback input");
+			if (beforeCutoff) {
+				if (typedCommand) {
+					expect(harness.session.getLastAssistantText()).toBe("seed complete");
+					expect(notices()).toHaveLength(0);
+					await harness.session.prompt("/forward372 new command input");
+					expect(usersAtRequest[5]).toContain("new command input");
+				} else expect(usersAtRequest[5]).toContain("extension callback input");
 				expect(harness.session.getLastAssistantText()).not.toBe("fresh command answer");
 				expect(notices()).toHaveLength(1);
 				return;
@@ -881,32 +916,34 @@ describe("AgentSession compaction characterization", () => {
 			if (localNote) {
 				expect(harness.faux.state.callCount).toBe(6);
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
-				if (!pendingCommand) {
+				if (!pendingExtension) {
 					await harness.session.sendCustomMessage(
 						{ customType: "held", content: "local note", display: true },
 						{ deliverAs: "nextTurn" },
 					);
-					await harness.session.sendCustomMessage(
-						{ customType: "live", content: "local trigger", display: true },
-						{ triggerTurn: true },
-					);
+					if (!preRunTrigger)
+						await harness.session.sendCustomMessage(
+							{ customType: "live", content: "local trigger", display: true },
+							{ triggerTurn: true },
+						);
 				}
 				const entries = () => harness.sessionManager.getEntries();
 				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
 				expect(harness.eventsOfType("turn_start")).toHaveLength(6);
 				expect(
 					entries().filter((entry) =>
-						pendingUser
+						pendingUser || publicQueue
 							? entry.type === "message" &&
 								entry.message.role === "user" &&
 								getMessageText(entry.message) === postRunTrigger
 							: entry.type === "custom_message" && entry.customType === "live",
 					),
-				).toHaveLength(1);
+				).toHaveLength(preRunTrigger ? 0 : 1);
+				if (publicQueue) expect(localDisposition).toBe("handled");
 				expect(
 					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "held"),
 				).toHaveLength(0);
-				expect(notices()).toHaveLength(1);
+				expect(notices()).toHaveLength(preRunTrigger ? 0 : 1);
 				let served: string[] | undefined;
 				harness.setResponses([
 					(context) => {
@@ -919,6 +956,11 @@ describe("AgentSession compaction characterization", () => {
 				expect(served?.filter((text) => text === "local note")).toHaveLength(1);
 				expect(served?.filter((text) => text === "real user work")).toHaveLength(1);
 				expect(harness.faux.state.callCount).toBe(7);
+				if (preRunTrigger) {
+					expect(notices()).toHaveLength(0);
+					const input = served!.indexOf("real user work");
+					expect(served!.indexOf("queued at startup")).toBeGreaterThan(input);
+				}
 				return;
 			}
 

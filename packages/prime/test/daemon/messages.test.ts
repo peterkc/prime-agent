@@ -457,7 +457,7 @@ it.each([false, true])("#372 keeps a live extension lookalike without a wake (us
 	expect(starts).toBe(queued ? 12 : 7);
 });
 
-it.each(["custom", "user"] as const)(
+it.each(["custom", "user", "custom in session_compact"] as const)(
 	"#372 keeps a note queued when the third unproductive compaction occurs after agent_end (%s extension input)",
 	async (origin) => {
 		const { faux, runtime } = await models(cutoffModel);
@@ -485,8 +485,7 @@ it.each(["custom", "user"] as const)(
 			if (type === "turn_start") turns++;
 			if (type === "agent_end") endedRuns++;
 		});
-		beforeFourthCompaction(fixture, async () => {
-			compactionAfterEnd = endedRuns === 1;
+		const emitAfterRun = () => {
 			if (origin === "user")
 				fixture.hooks.extension!.sendUserMessage("extension context", { deliverAs: "followUp" });
 			else
@@ -498,7 +497,15 @@ it.each(["custom", "user"] as const)(
 				{ customType: "held-note", content: "held until real input", display: true },
 				{ deliverAs: "nextTurn" },
 			);
+		};
+		beforeFourthCompaction(fixture, async () => {
+			compactionAfterEnd = endedRuns === 1;
+			if (origin !== "custom in session_compact") emitAfterRun();
 		});
+		if (origin === "custom in session_compact")
+			fixture.hooks.extension!.on("session_compact", ({ reason }) => {
+				if (reason === "threshold" && compactionAfterEnd && endedRuns === 1) emitAfterRun();
+			});
 		await host.session.prompt("Read the pages before settling.");
 		await host.inputController.waitForIdle();
 		expect(
@@ -520,12 +527,13 @@ it.each(["custom", "user"] as const)(
 		expect(faux.state.callCount).toBe(6);
 		expect(turns).toBe(6);
 		fixture.assertCutoff();
+		expect(endedRuns).toBe(1);
 		const persisted = (type: string) =>
 			host.session.sessionManager
 				.getEntries()
 				.filter((entry) => entry.type === "custom_message" && entry.customType === type);
 		const extensionEntries =
-			origin === "custom"
+			origin !== "user"
 				? persisted("extension-trigger")
 				: host.session.sessionManager
 						.getEntries()

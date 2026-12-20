@@ -1757,7 +1757,7 @@ Labels persist in the session and survive restarts. Use them to mark important p
 
 ### pi.registerCommand(name, options)
 
-Register a command. A command the user types resets the compaction budget before cutoff. At cutoff, its forwarded messages stay in context without starting a turn.
+Register a command. The no-progress count is the number of consecutive automatic compactions without new tool output or a confirmed file write. A run started by an extension command shares the earlier count, even when the user typed the command. A typed prompt resets the count when delivered. At cutoff, input forwarded by extension commands stays in context without starting a turn.
 
 If multiple extensions register the same command name, Pi keeps them all and assigns numeric invocation suffixes in load order, for example `/review:1` and `/review:2`.
 
