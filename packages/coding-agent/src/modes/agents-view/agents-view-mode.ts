@@ -2387,13 +2387,13 @@ export class AgentsViewMode implements Component, Focusable {
 				telemetryDisabled: true,
 			});
 			try {
-				await connection.prompt(message, streamingBehavior === undefined ? undefined : { streamingBehavior });
+				await connection.prompt(message, { streamingBehavior, source: "interactive" });
 			} finally {
 				await connection.dispose();
 			}
 			return;
 		}
-		const command: PromptCommand = { type: "prompt", activeSessionId, message };
+		const command: PromptCommand = { type: "prompt", activeSessionId, message, source: "interactive" };
 		if (streamingBehavior) command.streamingBehavior = streamingBehavior;
 		const response = await this.requireClient().request(command);
 		requireDaemonData(response);

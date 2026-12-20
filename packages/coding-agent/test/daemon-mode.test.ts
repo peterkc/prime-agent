@@ -7162,6 +7162,56 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each([
+		["interactive", true],
+		[undefined, false],
+	] as const)("#376 reopens a stopped session and handles a direct prompt (source=%s)", async (source, admitted) => {
+		const fixture = await liveFixture();
+		const { live, h, state } = fixture;
+		let reopened: Harness | undefined;
+		try {
+			live.sessionManager.flushNow();
+			const marker = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+			await stopThrough(fixture, "abort");
+			await live.session.disposeAsync({ kernelSnapshot: false });
+			reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+			state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+			reopened.setResponses([fauxAssistantMessage("reply handled")]);
+			expect(reopened.session.isQueuedWorkSuspended).toBe(true);
+			const responseWritten = createDeferred();
+			const write = h.socket.write;
+			h.socket.write = (data) => {
+				const written = write(data);
+				if (h.frames().at(-1)?.id === "reopened-prompt") responseWritten.resolve();
+				return written;
+			};
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({
+					id: "reopened-prompt",
+					type: "prompt",
+					activeSessionId: "target",
+					message: "reply",
+					source,
+				}),
+			);
+			await responseWritten.promise;
+			await reopened.session.waitForSessionInputIdle();
+			const response = h.frames().find((frame) => frame.id === "reopened-prompt");
+			expect(response).toMatchObject(
+				admitted
+					? { success: true }
+					: { success: false, error: expect.stringContaining("queued session input is suspended") },
+			);
+			expect(reopened.eventsOfType("agent_start")).toHaveLength(admitted ? 1 : 0);
+			expect(reopened.session.isQueuedWorkSuspended).toBe(!admitted);
+			expect(existsSync(marker)).toBe(!admitted);
+		} finally {
+			reopened?.cleanup();
+			live.cleanup();
+		}
+	});
+
+	it.each([
 		{ storage: "saved", stopped: false },
 		{ storage: "saved", stopped: true },
 		{ storage: "no-session", stopped: false },

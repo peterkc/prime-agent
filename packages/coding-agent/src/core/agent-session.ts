@@ -8808,10 +8808,12 @@ export class AgentSession {
 				},
 			);
 		} else if (options?.triggerTurn) {
-			const admissionEpoch = this._sessionInputAdmissionEpoch;
+			const abortEpoch = this._sessionInputAbortEpoch;
 			const admissionFence = await this._acquireDirectTurnAdmissionFence(undefined, true);
 			try {
-				this._assertSessionInputAdmissionUnchanged(admissionEpoch);
+				if (abortEpoch !== this._sessionInputAbortEpoch) {
+					throw new Error("Session input was invalidated before admission");
+				}
 				this._assertSessionActionAdmissionAvailable(true);
 				const normalized = normalizeMessageContent(message.content);
 				const immediatelyEligible = this._canStartSessionActionImmediately(true);
@@ -9505,12 +9507,6 @@ export class AgentSession {
 	private _invalidateSessionInputAdmission(): void {
 		this._sessionInputPumpEpoch++;
 		this._sessionInputAdmissionEpoch++;
-	}
-
-	private _assertSessionInputAdmissionUnchanged(admissionEpoch: number): void {
-		if (admissionEpoch !== this._sessionInputAdmissionEpoch) {
-			throw new Error("Session input was invalidated before admission");
-		}
 	}
 
 	private _commitSessionInputAdmission(resumeSuspendedInput: boolean, userStopEpoch: number): void {

@@ -5028,7 +5028,7 @@ export class AgentDaemon {
 					images: command.images,
 					streamingBehavior: command.streamingBehavior,
 					queueIfBusy: command.queueIfBusy ?? command.streamingBehavior !== undefined,
-					resumeIfIdle: command.streamingBehavior !== undefined,
+					resumeIfIdle: command.streamingBehavior !== undefined || command.source === "interactive",
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,

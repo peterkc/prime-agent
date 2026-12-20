@@ -850,6 +850,40 @@ describe("AgentSession queue characterization", () => {
 		},
 	);
 
+	it.each(["pause", "tree navigation"] as const)("#376 admits a waiting extension turn after %s", async (change) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		harness.setResponses([
+			fauxAssistantMessage("first"),
+			fauxAssistantMessage("second"),
+			fauxAssistantMessage("triggered"),
+		]);
+		await session.prompt("start");
+		const target = sessionManager.getLeafId();
+		await session.prompt("another turn");
+		const pause = session.acquireQueuedWorkPause();
+		const submission = session.sendCustomMessage(
+			{ customType: "trigger", content: "waiting trigger", display: false },
+			{ triggerTurn: true },
+		);
+		try {
+			expect(session.hasPendingAdmissionWaiters).toBe(true);
+			if (change === "tree navigation") {
+				await expect(session.navigateTree(target!)).resolves.toMatchObject({ cancelled: false });
+			} else {
+				session.acquireSessionInputPause().release();
+			}
+		} finally {
+			pause.release();
+			await submission;
+		}
+		expect(getAssistantTexts(harness)).toEqual(
+			change === "pause" ? ["first", "second", "triggered"] : ["first", "triggered"],
+		);
+		expect(session.messages).toContainEqual(expect.objectContaining({ role: "custom", content: "waiting trigger" }));
+	});
+
 	it.each(["prompt", "extension turn"] as const)(
 		"#376 refuses a waiting %s when a new user stop arrives",
 		async (input) => {
@@ -2477,30 +2511,43 @@ describe("AgentSession queue regressions", () => {
 		},
 	);
 
-	it("#376 admits a waiting typed prompt when clearQueue cancels a preparing turn", async () => {
-		const hook = gatedHook({ prompt: "preparing follow-up" });
-		const harness = await createHarness({ extensionFactories: [hook.factory] });
-		harnesses.push(harness);
-		const { session } = harness;
-		harness.setResponses([fauxAssistantMessage("typed reply")]);
-		try {
-			await session.followUp("preparing follow-up", undefined, { resumeIfIdle: true });
-			await hook.reached;
-			const prompt = session.promptUntilAccepted("waiting typed prompt");
+	it.each(["typed prompt", "extension turn"] as const)(
+		"#376 admits a waiting %s when clearQueue cancels a preparing turn",
+		async (kind) => {
+			const hook = gatedHook({ prompt: "preparing follow-up" });
+			const harness = await createHarness({ extensionFactories: [hook.factory] });
+			harnesses.push(harness);
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage("typed reply")]);
 			try {
-				expect(session.hasPendingAdmissionWaiters).toBe(true);
-				expect(session.clearQueue().followUp).toEqual(["preparing follow-up"]);
+				await session.followUp("preparing follow-up", undefined, { resumeIfIdle: true });
+				await hook.reached;
+				const prompt =
+					kind === "typed prompt"
+						? session.promptUntilAccepted("waiting typed prompt")
+						: session.sendCustomMessage(
+								{ customType: "trigger", content: "waiting trigger", display: false },
+								{ triggerTurn: true },
+							);
+				try {
+					expect(session.hasPendingAdmissionWaiters).toBe(true);
+					expect(session.clearQueue().followUp).toEqual(["preparing follow-up"]);
+				} finally {
+					hook.release();
+					await Promise.allSettled([prompt]);
+				}
+				await prompt;
+				await session.waitForSessionInputIdle();
+				if (kind === "typed prompt") expect(getUserTexts(harness)).toEqual(["waiting typed prompt"]);
+				else
+					expect(session.messages).toContainEqual(
+						expect.objectContaining({ role: "custom", content: "waiting trigger" }),
+					);
 			} finally {
 				hook.release();
-				await Promise.allSettled([prompt]);
 			}
-			await prompt;
-			await session.waitForSessionInputIdle();
-			expect(getUserTexts(harness)).toEqual(["waiting typed prompt"]);
-		} finally {
-			hook.release();
-		}
-	});
+		},
+	);
 
 	it("#376 admits a typed steer when input admission is paused during its input handler", async () => {
 		const inputReached = createDeferred();

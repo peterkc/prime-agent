@@ -1315,42 +1315,51 @@ describe("agents view reply delivery on inactive sessions", () => {
 		},
 	);
 
-	it("resumes a saved session before delivering the reply", async () => {
-		const request = vi.fn(async (command: { type: string }) => {
-			if (command.type === "create") {
-				return {
-					success: true,
-					data: { ...savedSummary, lifecycle: "live", activeSessionId: "active-9", isStreaming: true },
-				};
-			}
-			return { success: true, data: {} };
-		});
-		const target = { key: "saved-1", summary: savedSummary };
-		const self: Record<string, unknown> = {
-			options: { config: { cwd: process.cwd() } },
-			requireClient: () => ({ request }),
-			replyTarget: target,
-			// Stale pre-resume rows do not know the resumed session; scheduling must
-			// come from the resume response instead.
-			findSummaryByActiveSessionId: () => undefined,
-			inactiveAgentIdentities: new Set(["file:/tmp/sessions/saved-1.jsonl"]),
-			setStatusMessage: vi.fn(),
-			setReplyTarget: vi.fn(),
-			refreshSessions: vi.fn(async () => true),
-			selectSummary: vi.fn(),
-			sendPrompt: vi.fn(async () => {}),
-		};
+	it.each([false, true])(
+		"#376 resumes a saved session before delivering the reply (streaming=%s)",
+		async (isStreaming) => {
+			const request = vi.fn(async (command: { type: string }) => {
+				if (command.type === "create") {
+					return {
+						success: true,
+						data: { ...savedSummary, lifecycle: "live", activeSessionId: "active-9", isStreaming },
+					};
+				}
+				return { success: true, data: {} };
+			});
+			const target = { key: "saved-1", summary: savedSummary };
+			const self: Record<string, unknown> = {
+				options: { config: { cwd: process.cwd() } },
+				requireClient: () => ({ request }),
+				replyTarget: target,
+				// Stale pre-resume rows do not know the resumed session; scheduling must
+				// come from the resume response instead.
+				findSummaryByActiveSessionId: () => undefined,
+				inactiveAgentIdentities: new Set(["file:/tmp/sessions/saved-1.jsonl"]),
+				setStatusMessage: vi.fn(),
+				setReplyTarget: vi.fn(),
+				refreshSessions: vi.fn(async () => true),
+				selectSummary: vi.fn(),
+				sendPrompt: (...args: unknown[]) => invoke("sendPrompt", self, ...args),
+			};
 
-		await invoke("sendReply", self, target, "wake up");
+			await invoke("sendReply", self, target, "wake up");
 
-		expect(request).toHaveBeenCalledWith(
-			expect.objectContaining({ type: "create", sessionPath: savedSummary.sessionFile }),
-		);
-		expect(self.sendPrompt).toHaveBeenCalledWith("active-9", "wake up", "steer");
-		expect(self.selectSummary).toHaveBeenCalledWith(expect.objectContaining({ activeSessionId: "active-9" }));
-		expect(self.inactiveAgentIdentities).not.toContain("file:/tmp/sessions/saved-1.jsonl");
-		expect(self.setReplyTarget).not.toHaveBeenCalled();
-	});
+			expect(request).toHaveBeenCalledWith(
+				expect.objectContaining({ type: "create", sessionPath: savedSummary.sessionFile }),
+			);
+			expect(request).toHaveBeenNthCalledWith(2, {
+				type: "prompt",
+				activeSessionId: "active-9",
+				message: "wake up",
+				source: "interactive",
+				...(isStreaming ? { streamingBehavior: "steer" } : {}),
+			});
+			expect(self.selectSummary).toHaveBeenCalledWith(expect.objectContaining({ activeSessionId: "active-9" }));
+			expect(self.inactiveAgentIdentities).not.toContain("file:/tmp/sessions/saved-1.jsonl");
+			expect(self.setReplyTarget).not.toHaveBeenCalled();
+		},
+	);
 
 	it("does not select a resumed session after its reply target is cancelled", async () => {
 		let finishResume: ((result: { success: true; data: SessionSummary }) => void) | undefined;
