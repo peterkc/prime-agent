@@ -1,1 +1,1 @@
-- Fixed held mesh follow-ups starting after a worker reopened a user-stopped session.
+- Fixed user stops so they persist across any session reopen, including an update relaunch. Stopped sessions stay stopped until the user resumes them. After a rollback and resume on an older build, a later update may reopen the session stopped once; any user input resumes it.

@@ -8,12 +8,12 @@ type UserStopRecord = { status: "missing" } | { status: "stopped" } | { status: 
 
 export function readUserStop(artifactDir: string | undefined): UserStopRecord {
 	if (!artifactDir) return { status: "missing" };
+	const path = join(artifactDir, filename);
 	try {
-		const path = join(artifactDir, filename);
 		const entry = lstatSync(path, { throwIfNoEntry: false });
 		if (!entry) return { status: "missing" };
 		if (!entry.isFile() || readFileSync(path, "utf8") !== contents) {
-			return { status: "unreadable", error: new Error("Incomplete or invalid stop record") };
+			return { status: "unreadable", error: new Error(`Incomplete or invalid stop record at ${path}`) };
 		}
 		return { status: "stopped" };
 	} catch (error) {
@@ -32,6 +32,12 @@ export function persistUserStop(artifactDir: string | undefined): void {
 	}
 }
 
-export function clearUserStop(artifactDir: string | undefined): void {
-	if (artifactDir) rmSync(join(artifactDir, filename), { force: true });
+export function clearUserStop(artifactDir: string | undefined): { path: string; error: unknown } | undefined {
+	if (!artifactDir) return;
+	const path = join(artifactDir, filename);
+	try {
+		rmSync(path, { force: true });
+	} catch (error) {
+		return { path, error };
+	}
 }

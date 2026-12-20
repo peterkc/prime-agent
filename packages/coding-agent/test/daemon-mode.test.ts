@@ -7288,7 +7288,7 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each(["prompt", "steer", "follow-up", "resume_queue", "delete", "update-restart"] as const)(
-		"AC-13 clears the user-stop wait through %s",
+		"AC-13 releases held follow-ups on user action (%s)",
 		async (input) => {
 			const fixture = await stoppedFixture();
 			const { live, h, state, receive } = fixture;
@@ -7725,6 +7725,15 @@ describe("mesh worker persistence", () => {
 					offerRetained(holder.endpoint);
 				}
 				await holder.handoff;
+				expect(
+					h
+						.frames()
+						.filter((frame) => frame.command === "worker_deliver_message")
+						.at(-1),
+				).toMatchObject({
+					success: true,
+					data: { deliveryStatus: "queued" },
+				});
 				await target.session.waitForSessionInputIdle();
 				expect(target.eventsOfType("agent_start")).toHaveLength(0);
 				expect(target.session.getSessionActionSnapshot().followUps).toEqual([
@@ -7765,40 +7774,70 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
-	it.each(["partial", "unreadable"] as const)(
-		"holds an idle follow-up after reopen when the user stop record is %s",
-		async (damage) => {
+	it.each(["partial", "resume_queue", "prompt"] as const)(
+		"holds an idle follow-up after a damaged user stop record and handles %s",
+		async (input) => {
 			const { live, h, state, receive } = await liveFixture();
-			const warn = vi.spyOn(console, "warn");
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 			let reopened: Harness | undefined;
+			let reopenedAgain: Harness | undefined;
 			try {
 				live.sessionManager.flushNow();
 				const artifactDir = live.sessionManager.getSessionArtifactDir()!;
 				mkdirSync(artifactDir, { recursive: true });
 				const marker = join(artifactDir, "user-stop");
-				if (damage === "partial") writeFileSync(marker, "");
+				if (input === "partial") writeFileSync(marker, "");
 				else mkdirSync(marker);
 				await live.session.disposeAsync({ kernelSnapshot: false });
 				reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
 				state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
-				reopened.setResponses([fauxAssistantMessage("must wait")]);
+				reopened.setResponses([
+					...(input === "prompt" ? [fauxAssistantMessage("prompt handled")] : []),
+					fauxAssistantMessage("follow-up handled"),
+				]);
 				await receive(heldOffer());
 				await reopened.session.waitForSessionInputIdle();
 				expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
 				expect(reopened.session.isQueuedWorkSuspended).toBe(true);
-				expect(warn).toHaveBeenCalledWith(expect.stringContaining("Session remains stopped"));
-				if (damage === "unreadable") {
+				const readWarning = expect.stringContaining(`Incomplete or invalid stop record at ${marker}`);
+				if (input === "partial") {
+					expect(warn).toHaveBeenCalledWith(readWarning);
+					return;
+				}
+				if (input === "resume_queue") {
 					await h.internals.handleLine(
 						h.client,
 						JSON.stringify({ type: "resume_queue", activeSessionId: "target" }),
 					);
-					expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: false });
-					await reopened.session.waitForSessionInputIdle();
-					expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
-					expect(reopened.session.isQueuedWorkSuspended).toBe(true);
+					expect(h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
+				} else {
+					await expect(reopened.session.prompt("new user input")).resolves.toBeUndefined();
 				}
+				await reopened.session.waitForSessionInputIdle();
+				expect(reopened.eventsOfType("agent_start")).toHaveLength(input === "prompt" ? 2 : 1);
+				expect(reopened.session.isQueuedWorkSuspended).toBe(false);
+				expect(warn).toHaveBeenCalledWith(readWarning);
+				expect(warn).toHaveBeenCalledWith(
+					expect.stringContaining(
+						`Could not clear user stop record at ${marker}. A later reopen may start stopped.`,
+					),
+				);
+				expect(existsSync(marker)).toBe(true);
+
+				await reopened.session.disposeAsync({ kernelSnapshot: false });
+				reopenedAgain = await createHarness({
+					existingSessionFile: live.session.sessionFile!,
+					persistSession: true,
+				});
+				state.runtime = { ...state.runtime, session: reopenedAgain.session } as ActiveSessionState["runtime"];
+				reopenedAgain.setResponses([fauxAssistantMessage("must wait after reopening")]);
+				await receive(heldOffer("after-failed-clear"));
+				await reopenedAgain.session.waitForSessionInputIdle();
+				expect(reopenedAgain.eventsOfType("agent_start")).toHaveLength(0);
+				expect(reopenedAgain.session.hasQueuedAgentMessage("agentmsg_after-failed-clear")).toBe(true);
 			} finally {
 				warn.mockRestore();
+				reopenedAgain?.cleanup();
 				reopened?.cleanup();
 				live.cleanup();
 			}

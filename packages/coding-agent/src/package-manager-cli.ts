@@ -1214,13 +1214,18 @@ async function restoreDaemonUpdateRestartSession(
 			failureMessage: `${progress.inFlight}: previous outcome unknown; inspect session before replay`,
 		};
 	}
+	const metadata = session.runtimeMetadata;
+	const config =
+		metadata?.kind === "subagent"
+			? { ...session.config, sessionDir: metadata.sessionDir ?? dirname(session.sessionFile) }
+			: session.config;
 	if (!progress.activeSessionId) {
 		const runtimeMetadata = remapDaemonUpdateRestartRuntimeMetadata(session, restoredActiveSessionIds);
 		const createResponse = await client.request(
 			{
 				type: "create",
 				sessionPath: session.sessionFile,
-				config: session.config,
+				config,
 				...(runtimeMetadata ? { runtimeMetadata } : {}),
 				...(session.clientEnv ? { env: session.clientEnv } : {}),
 			},
@@ -1328,15 +1333,11 @@ async function restoreDaemonUpdateRestartSession(
 			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 		}
 	}
-	const artifactDir = getSessionArtifactPath(
-		session.config.sessionDir ?? dirname(session.sessionFile),
-		session.sessionId,
-	);
-	// Restore queued actions even when a user stop prevents their automatic resume.
+	const artifactDir = getSessionArtifactPath(config.sessionDir ?? dirname(session.sessionFile), session.sessionId);
 	const stopped = readUserStop(artifactDir).status !== "missing";
 	const actions = session.queue.actions;
 	const restoredActions =
-		(stageNextTurn || ((session.shouldResume || stopped) && actions.actions.length > 0)) &&
+		(stageNextTurn || (session.shouldResume && actions.actions.length > 0)) &&
 		(await runStep({ type: "restore_actions", activeSessionId, snapshot: actions }, 30000));
 	if (stageNextTurn && !restoredActions) {
 		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };

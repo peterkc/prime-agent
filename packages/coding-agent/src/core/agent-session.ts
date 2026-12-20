@@ -9466,10 +9466,11 @@ export class AgentSession {
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
-			try {
-				clearUserStop(this.sessionManager.getSessionArtifactDir());
-			} catch (error) {
-				throw new Error("Could not clear user stop record. Session remains stopped.", { cause: error });
+			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir());
+			if (failure) {
+				console.warn(
+					`Warning: Could not clear user stop record at ${failure.path}. A later reopen may start stopped. ${this._asError(failure.error).message}`,
+				);
 			}
 		}
 		this._sessionInputPumpSuspended = false;
