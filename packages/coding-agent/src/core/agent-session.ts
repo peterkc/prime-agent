@@ -405,7 +405,12 @@ import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-promp
 import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
-import { type BashOperations, createLocalBashOperations, withoutBashOutputPath } from "./tools/bash.js";
+import {
+	type BashOperations,
+	createLocalBashOperations,
+	withoutBashErrorOutputPath,
+	withoutBashOutputPath,
+} from "./tools/bash.js";
 import {
 	CODEMODE_WITH_MONTY_GUIDELINE,
 	codemodeCallableTools,
@@ -11833,6 +11838,7 @@ export class AgentSession {
 			switch (result.toolName) {
 				case "bash":
 					if (path) text = withoutBashOutputPath(text, path);
+					else if (result.isError) text = withoutBashErrorOutputPath(text);
 					break;
 				case "codemode":
 					if (index === 0 && isCodemodeOutputHeader(text)) return [];

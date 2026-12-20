@@ -38,7 +38,7 @@ import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
-import { createBashTool } from "../../src/core/tools/bash.js";
+import { createBashTool, createLocalBashOperations } from "../../src/core/tools/bash.js";
 import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
@@ -2465,50 +2465,63 @@ describe("AgentSession compaction", () => {
 		expect(compactionStopNotice.test(outcomes.at(-1)?.errorMessage ?? "")).toBe(compactions < 7);
 	});
 
-	it.each([false, true])("#372: bash spill paths do not count as progress (new output: %s)", async (changes) => {
+	it.each([
+		{ mode: "success", changes: false, calls: 4 },
+		{ mode: "success", changes: true, calls: 7 },
+		{ mode: "failure", changes: false, calls: 4 },
+		{ mode: "failure", changes: true, calls: 7 },
+		{ mode: "timeout", changes: false, calls: 4 },
+	])("#372: $mode bash spills (new output: $changes)", async ({ mode, changes, calls }) => {
 		vi.useFakeTimers({ toFake: ["Date"] });
-		let version = "first";
-		const bashTool = createBashTool(process.cwd(), {
-			operations: {
-				exec: async (_command, _cwd, { onData }) => {
-					onData(Buffer.from(`line\n`.repeat(3000) + version));
-					return { exitCode: 0 };
-				},
-			},
+		const directory = fs.mkdtempSync(join(tmpdir(), "pi-bash-compaction-"));
+		tempDirs.push(directory);
+		for (const key of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(key, directory);
+		const file = join(directory, "large.txt");
+		const filler = "line\n".repeat(3000);
+		writeFileSync(file, `${filler}first`);
+		const shell = createLocalBashOperations();
+		const bashTool = createBashTool(directory, {
+			operations:
+				mode === "timeout"
+					? {
+							async exec(command, cwd, options) {
+								// Exercise timeout formatting after the output arrives, without racing a timer.
+								await shell.exec(command, cwd, { ...options, timeout: undefined });
+								throw new Error(`timeout:${options.timeout}`);
+							},
+						}
+					: shell,
 		});
-		const spillPaths: string[] = [];
-		onTestFinished(() => {
-			for (const path of spillPaths) rmSync(path, { force: true });
-		});
-		const spillTool: typeof bashTool = {
-			...bashTool,
-			async execute(...args) {
-				const result = await bashTool.execute(...args);
-				const path = result.details?.fullOutputPath;
-				if (!path) throw new Error("Expected the bash tool to spill output");
-				spillPaths.push(path);
-				return result;
-			},
-		};
 		const harness = await createHarness({
 			persistSession: true,
 			settings: { compaction: { enabled: true, reserveTokens: 3000, keepRecentTokens: 1 } },
 			models: [{ id: "faux-1", contextWindow: 4500 }],
 			extensionFactories: [extensionCompaction()],
-			tools: [spillTool],
+			tools: [bashTool],
 		});
 		harnesses.push(harness);
+		const args = {
+			command: mode === "failure" ? "cat large.txt; exit 7" : "cat large.txt",
+			...(mode === "timeout" ? { timeout: 2 } : {}),
+		};
 		harness.setResponses([
 			...Array.from({ length: 8 }, (_, index) => () => {
 				vi.setSystemTime(Date.now() + 1);
-				if (changes && index === 3) version = "other";
-				return fauxAssistantMessage(fauxToolCall("bash", { command: "cat large.txt" }), { stopReason: "toolUse" });
+				if (changes && index === 3) writeFileSync(file, `${filler}other`);
+				return fauxAssistantMessage(fauxToolCall("bash", args), { stopReason: "toolUse" });
 			}),
 			fauxAssistantMessage("Stopped by the test's turn limit."),
 		]);
 		await harness.session.prompt("Read the large file.");
 		await harness.session.waitForHeadlessIdle();
-		expect(new Set(spillPaths).size).toBe(changes ? 7 : 4);
+		const results = harness.eventsOfType("tool_execution_end");
+		expect(fs.readdirSync(directory).filter((name) => /^pi-bash-[0-9a-f]{16}\.log$/.test(name))).toHaveLength(
+			results.length,
+		);
+		for (const result of results) {
+			expect(result.isError).toBe(mode !== "success");
+		}
+		expect(results).toHaveLength(calls);
 		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
 	});
 

@@ -42,6 +42,13 @@ export function withoutBashOutputPath(text: string, path: string): string {
 	return text.endsWith(suffix) ? `${text.slice(0, -suffix.length)}]` : text;
 }
 
+export function withoutBashErrorOutputPath(text: string): string {
+	return text.replace(
+		/(\n\n\[Showing (?:last|lines) [^\r\n]*?)\. Full output: [^\r\n]*[/\\]pi-bash-[0-9a-f]{16}\.log(?=\]\n\nCommand (?:exited with code -?\d+|timed out after [^\r\n]+ seconds|aborted)$)/,
+		"$1",
+	);
+}
+
 export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
