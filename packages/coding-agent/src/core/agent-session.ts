@@ -8804,7 +8804,7 @@ export class AgentSession {
 				normalized.images,
 				{
 					message: appMessage,
-					resumeIfIdle: options?.triggerTurn === true || !this._sessionInputSuspendedForUserStop,
+					resumeIfIdle: options?.triggerTurn === true || !this._sessionInputPumpSuspended,
 				},
 			);
 		} else if (options?.triggerTurn) {

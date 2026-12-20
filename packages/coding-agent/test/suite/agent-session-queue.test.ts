@@ -949,9 +949,14 @@ describe("AgentSession queue characterization", () => {
 		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 	});
 
-	it.each(["steer", "followUp"] as const)(
-		"#376 keeps a saved user stop when a custom %s arrives during abort unwind",
-		async (deliverAs) => {
+	it.each([
+		["steer", true],
+		["followUp", true],
+		["steer", false],
+		["followUp", false],
+	] as const)(
+		"#376 keeps queued work suspended when a custom %s arrives during abort unwind (user stop: %s)",
+		async (deliverAs, userStop) => {
 			const started = createDeferred();
 			const finish = createDeferred();
 			const harness = await createHarness({ persistSession: true });
@@ -969,10 +974,11 @@ describe("AgentSession queue characterization", () => {
 			const activeTurn = session.prompt("start");
 			try {
 				await Promise.race([started.promise, activeTurn]);
-				session.requestAbort({ userStop: true });
+				session.requestAbort({ userStop });
 				expect(session.isStreaming).toBe(true);
 				await session.sendCustomMessage({ customType: "notice", content: "FYI", display: false }, { deliverAs });
-				expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+				const savedStop = existsSync(marker) ? readFileSync(marker, "utf8") : undefined;
+				expect(savedStop).toBe(userStop ? "stopped\n" : undefined);
 			} finally {
 				finish.resolve();
 				await activeTurn;
