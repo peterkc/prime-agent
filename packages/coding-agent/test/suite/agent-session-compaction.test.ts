@@ -29,9 +29,9 @@ import {
 import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { AgentCronJob } from "../../src/core/cron-jobs.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
-import { createGoalContextMessage, restoreGoalState } from "../../src/core/goals.js";
+import { createGoalContextMessage, GOAL_STATE_CUSTOM_TYPE, restoreGoalState } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
-import { type HostRequestHandlers, ReplKernelManager } from "../../src/core/kernel/index.js";
+import { type HostRequestHandlers, type KernelClient, ReplKernelManager } from "../../src/core/kernel/index.js";
 import { manifestPathIn, type RestoreResult } from "../../src/core/kernel/state-snapshot.js";
 import { type CustomMessage, convertToLlm, createRlmChildTerminalNoticeMessage } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
@@ -39,7 +39,7 @@ import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
 import { createBashTool, createLocalBashOperations } from "../../src/core/tools/bash.js";
-import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { createIpythonTool, IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
 import { createInteractiveModeLocalSessionHost } from "../../src/modes/interactive/interactive-mode-services.js";
@@ -61,6 +61,8 @@ type SessionCompactionInternals = {
 	_deferRlmTerminalNotice: (message: CustomMessage) => Promise<void>;
 	_unsettledRlmChildRuns: Set<{ settlement: { promise: Promise<void> } }>;
 	_rlmPendingChildUsageBatchCount: number;
+	_hasLiveBackgroundBashHandles: () => boolean;
+	_scheduleAutoRefineAfterAgentEnd: () => void;
 	_checkCompaction: (
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck?: boolean,
@@ -1928,6 +1930,32 @@ describe("AgentSession compaction", () => {
 		expect(harness.session.messages.map(getMessageText).join("\n")).toMatch(/auto-compaction stopped/i);
 	});
 
+	it("#372: background work settling cannot resume autonomous work after the compaction stop", async () => {
+		const { harness, reads } = await compactionLivelockFixture(450, {
+			enabled: true,
+			maxContinuations: 10,
+			maxTurns: 15,
+			subagentKeepAliveMs: 100,
+		});
+		harness.settingsManager.applyOverrides({ autoRefine: { enabled: false } });
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		let settled = false;
+		vi.spyOn(internalsOf(harness), "_hasLiveBackgroundBashHandles").mockImplementation(
+			() => reads.length >= 6 && !settled,
+		);
+		await stopCompactionLoop(harness);
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
+		const callsAtStop = harness.faux.state.callCount;
+		const continuationsAtStop = harness.session.getAutonomousStatus().continuationsUsed;
+
+		settled = true;
+		await vi.advanceTimersByTimeAsync(100);
+		await harness.session.waitForHeadlessIdle();
+
+		expect(harness.faux.state.callCount).toBe(callsAtStop);
+		expect(harness.session.getAutonomousStatus().continuationsUsed).toBe(continuationsAtStop);
+	});
+
 	it("#372: manual /compact still works after the automatic stop", async () => {
 		const { harness } = await compactionLivelockFixture();
 		await harness.session.prompt("Read all three files, then write the result.");
@@ -2288,6 +2316,113 @@ describe("AgentSession compaction", () => {
 		expect(compactionsAtKickoff).toEqual([4]);
 	});
 
+	it("#372: confirming a goal reopens compaction during a repeated bash completion", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const { harness, nextReadOrWrite } = await compactionLivelockFixture(450, undefined, [
+			createFauxIpythonTool(sessionRef),
+		]);
+		const { session } = harness;
+		sessionRef.current = session;
+		const bashCompleted = (pid: number) =>
+			internalsOf(harness)._createKernelHostHandlers()["bash.completed"]!({
+				pid,
+				command: "printf done",
+				exitCode: 0,
+			});
+		harness.setResponses([
+			async (context) => {
+				await bashCompleted(42);
+				return nextReadOrWrite(context);
+			},
+			...Array.from({ length: 8 }, () => nextReadOrWrite),
+		]);
+		await stopCompactionLoop(harness);
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
+		const ended = harness.eventsOfType("compaction_end").length;
+		const started = createDeferred();
+		const finish = createDeferred();
+		const intakeSettled = createDeferred();
+		harness.setResponses([
+			goalDraftResponse(),
+			async () => {
+				started.resolve();
+				await finish.promise;
+				vi.setSystemTime(Date.now() + 1);
+				session.setMeshFollowUpPending(true);
+				return fauxAssistantMessage(fauxToolCall("read", { path: "a.txt" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("Handled the repeated completion."),
+		]);
+		await session.promptFromGoalEditor("/goal finish the artifact", undefined, {
+			editor: async () =>
+				JSON.stringify({ objective: "finish the artifact", doneCondition: "result exists", maxTurns: 10 }),
+			confirm: async () => {
+				await bashCompleted(43);
+				await started.promise;
+				return true;
+			},
+			notify: () => {},
+			settled: intakeSettled.resolve,
+		});
+		try {
+			await intakeSettled.promise;
+			expect(session.goalState.status).toBe("active");
+		} finally {
+			finish.resolve();
+		}
+		await session.waitForHeadlessIdle();
+
+		expect(harness.eventsOfType("compaction_end").slice(ended)).toContainEqual(
+			expect.objectContaining({ reason: "threshold", result: expect.anything() }),
+		);
+		expect(readSavedGoal(harness).status).toBe("active");
+	});
+
+	it("#372: a failed goal pause write does not interrupt compaction stop cleanup", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const sessionRef: { current?: AgentSession } = {};
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+			tools: [createFauxIpythonTool(sessionRef), requestedCompactionTool(sessionRef)],
+			extensionFactories: [extensionCompaction()],
+		});
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		sessionRef.current = session;
+		const append = sessionManager.appendPairedCustomEntries.bind(sessionManager);
+		let stopping = false;
+		onTestFinished(
+			session.subscribe((event) => {
+				if (event.type === "compaction_end" && compactionStopNotice.test(event.errorMessage ?? "")) stopping = true;
+			}),
+		);
+		vi.spyOn(sessionManager, "appendPairedCustomEntries").mockImplementation((...args) => {
+			if (stopping && args[0] === GOAL_STATE_CUSTOM_TYPE) throw new Error("session disk write failed");
+			return append(...args);
+		});
+		const check = vi.spyOn(internalsOf(harness), "_checkCompaction");
+		const cleanup = vi.spyOn(internalsOf(harness), "_scheduleAutoRefineAfterAgentEnd");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		harness.setResponses([
+			fauxAssistantMessage("Earlier response."),
+			goalDraftResponse(),
+			...Array.from({ length: 4 }, () => () => {
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+			}),
+		]);
+		await session.prompt("Earlier work");
+		await confirmCompactionGoal(harness, "finish the artifact", 10);
+		await expect(session.waitForHeadlessIdle()).resolves.toBeUndefined();
+
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
+		expect(session.goalState.status).toBe("paused");
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("session disk write failed"));
+		await expect(check.mock.results.at(-1)?.value).resolves.toBe("stopped");
+		expect(cleanup.mock.invocationCallOrder.at(-1)).toBeGreaterThan(warn.mock.invocationCallOrder.at(-1)!);
+	});
+
 	it.each([
 		{
 			tool: "bash",
@@ -2553,6 +2688,66 @@ describe("AgentSession compaction", () => {
 	});
 
 	it.each([
+		{ changes: false, compactions: 3 },
+		{ changes: true, compactions: 6 },
+	])(
+		"#372: archived Python BashResult compaction progress (new output: $changes)",
+		async ({ changes, compactions }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const sessionRef: { current?: AgentSession } = {};
+			const directory = fs.mkdtempSync(join(tmpdir(), "pi-python-compaction-"));
+			tempDirs.push(directory);
+			let cycle = 0;
+			const execute: KernelClient["execute"] = async () => {
+				expect(sessionRef.current!.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+				const middle = changes && cycle >= 3 ? "changed" : "initial";
+				const duration = `0.${"0".repeat(++cycle)}1`;
+				const result = `BashResult(exit_code=0, output='${"x".repeat(4000)}${middle}${"y".repeat(4000)}', duration=${duration})`;
+				return { stdout: "", stderr: "", result, status: "ok", durationMs: cycle };
+			};
+			const provisioner = { ensure: async () => ({ execute }) } as unknown as IpythonKernelProvisioner;
+			const python = createIpythonTool(directory, {
+				provisioner,
+				outputSpill: () => ({
+					directory,
+					maxChars: 6144,
+					session: sessionRef.current!.sessionManager,
+					redact: (text) => text,
+				}),
+			});
+			const harness = await createHarness({
+				persistSession: true,
+				settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+				extensionFactories: [extensionCompaction()],
+				tools: [python],
+			});
+			harnesses.push(harness);
+			sessionRef.current = harness.session;
+			harness.setResponses([fauxAssistantMessage("Earlier response.")]);
+			await harness.session.prompt("Earlier work");
+			harness.setResponses([
+				...Array.from({ length: 7 }, () => () => {
+					vi.setSystemTime(Date.now() + 1);
+					return fauxAssistantMessage(fauxToolCall("ipython", { code: "await bash('cat big')" }), {
+						stopReason: "toolUse",
+					});
+				}),
+				fauxAssistantMessage("Stopped by the test's turn limit."),
+			]);
+			await stopCompactionLoop(harness);
+
+			const results = harness.eventsOfType("tool_execution_end");
+			expect(results).toHaveLength(compactions + 1);
+			for (const { result } of results) {
+				expect(result.content[0].text).toMatch(/Full Python output .*\n.*duration=/s);
+			}
+			const outcomes = harness.eventsOfType("compaction_end");
+			expect(outcomes.filter((event) => event.result)).toHaveLength(compactions);
+			expect(outcomes.at(-1)?.errorMessage).toMatch(compactionStopNotice);
+		},
+	);
+
+	it.each([
 		{ mode: "success", changes: false, calls: 4 },
 		{ mode: "success", changes: true, calls: 7 },
 		{ mode: "failure", changes: false, calls: 4 },
@@ -2616,25 +2811,30 @@ describe("AgentSession compaction", () => {
 		{ edit: "changing", secondVersion: "second", calls: 9, compactions: 6 },
 		{ edit: "identical", secondVersion: "first", calls: 6, compactions: 3 },
 	])("#372: ipython edits with $edit diffs and identical output", async ({ secondVersion, calls, compactions }) => {
+		let first = true;
 		const { harness, nextReadOrWrite } = await compactionLivelockFixture(450, undefined, [
 			{
 				name: "ipython",
 				label: "ipython",
 				description: "Apply an edit",
-				parameters: Type.Object({ newStr: Type.String() }),
-				execute: async (_id, input) => ({
-					content: [{ type: "text", text: "Edited scratch.txt" }],
-					details: {
-						diffs: [{ path: "scratch.txt", oldStr: "old", newStr: (input as { newStr: string }).newStr }],
-					},
-				}),
+				parameters: Type.Object({ code: Type.String() }),
+				execute: async () => {
+					const newStr = first ? "first" : secondVersion;
+					first = false;
+					return {
+						content: [{ type: "text", text: "Edited scratch.txt" }],
+						details: {
+							diffs: [{ path: "scratch.txt", oldStr: "old", newStr }],
+						},
+					};
+				},
 			},
 		]);
 		harness.setResponses([
 			...Array.from({ length: 9 }, (_, index) => (context: Context) => {
 				const read = nextReadOrWrite(context);
 				if (index > 0 && index < 5) return read;
-				const edit = fauxToolCall("ipython", { newStr: index === 0 ? "first" : secondVersion });
+				const edit = fauxToolCall("ipython", { code: "edit()" });
 				return { ...read, content: [edit, ...read.content] };
 			}),
 			fauxAssistantMessage("Stopped by the test's turn limit."),

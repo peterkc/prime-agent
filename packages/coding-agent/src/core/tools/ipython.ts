@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -325,6 +325,8 @@ export interface IpythonToolDetails {
 	/** The text is already a stable archive preview; do not archive it again. */
 	outputSpilled?: true;
 	fullOutputPath?: string;
+	/** Digest of full cell text with volatile bash fields removed. */
+	outputKey?: string;
 	/** True when this result came after killing and restarting a busy kernel. */
 	kernelRestarted?: boolean;
 	error?: {
@@ -860,7 +862,7 @@ function spillCellText(
 	result: ExecuteResult,
 	kernelRestarted: boolean,
 	notice: string | undefined,
-): { text: string; fullOutputPath: string } | undefined {
+): { text: string; fullOutputPath: string; outputKey: string } | undefined {
 	let writtenPath: string | undefined;
 	try {
 		const source = result.fullOutput?.();
@@ -885,7 +887,8 @@ function spillCellText(
 		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
 		writtenPath = path;
 		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
-		return { text: preview, fullOutputPath: path };
+		const outputKey = createHash("sha256").update(withoutIpythonVolatileBashFields(full)).digest("hex");
+		return { text: preview, fullOutputPath: path, outputKey };
 	} catch (error) {
 		if (writtenPath !== undefined) {
 			try {
@@ -973,7 +976,13 @@ export function createIpythonToolDefinition(
 						durationMs: r.durationMs,
 						status: r.status,
 						errorEname: r.error?.ename,
-						...(preview ? { outputSpilled: true as const, fullOutputPath: preview.fullOutputPath } : {}),
+						...(preview
+							? {
+									outputSpilled: true as const,
+									fullOutputPath: preview.fullOutputPath,
+									outputKey: preview.outputKey,
+								}
+							: {}),
 						stdout: r.stdout,
 						stderr: r.stderr,
 						result: r.result,

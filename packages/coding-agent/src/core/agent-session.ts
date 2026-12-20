@@ -3777,6 +3777,7 @@ export class AgentSession {
 				this._setGoalState(goal);
 				this._clearQueuedGoalContexts();
 				if (goal.active) {
+					this._resetCompactionProgress();
 					this._runOrQueueGoalContext();
 					this._scheduleSessionInputPump();
 				}
@@ -11849,6 +11850,7 @@ export class AgentSession {
 					if (index === 1 && path) text = withoutCodemodeOutputPath(text, path);
 					break;
 				case "ipython":
+					if (index === 0 && typeof details?.outputKey === "string") return [["outputKey", details.outputKey]];
 					if (path) text = withoutIpythonOutputPath(text, path);
 					text = withoutIpythonVolatileBashFields(text);
 					break;
@@ -11977,6 +11979,7 @@ export class AgentSession {
 				queuedAutonomousContinuationsForThisCompaction,
 			);
 			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+			this._clearAutonomousContinuationAwait();
 			this._compactionEpochsWithoutProgress = MAX_NO_PROGRESS_COMPACTION_EPOCHS;
 			if (!this._compactionStopNoticeShown) {
 				this._compactionStopNoticeShown = true;
@@ -11985,7 +11988,11 @@ export class AgentSession {
 					stoppedForNoProgress: true,
 				});
 			}
-			this._pauseGoal("Paused because auto-compaction stopped without progress. Use /goal resume.");
+			try {
+				this._pauseGoal("Paused because auto-compaction stopped without progress. Use /goal resume.");
+			} catch (error) {
+				console.warn(`Warning: Could not persist compaction stop goal pause: ${this._asError(error).message}`);
+			}
 			return "stopped";
 		}
 
