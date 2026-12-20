@@ -7484,6 +7484,70 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
+	it.each([
+		["disposal", "Cannot resume queued work because the session is disposing or disposed."],
+		["input pause", "Cannot resume queued work while session input admission is paused."],
+		["update restart", "Cannot resume queued work while the session is preparing for an update restart."],
+		["deferred notice with queued-work pause", "Cannot resume deferred queued work while queued work is paused."],
+		["empty queue", "No queued work to resume"],
+	] as const)("#376 reports a resume_queue refusal for %s without lifting the stop", async (reason, error) => {
+		const { live, h } = await liveFixture();
+		const { session, sessionManager } = live;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		let pause: { release(): void } | undefined;
+		try {
+			session.requestAbort({ userStop: true });
+			if (reason === "deferred notice with queued-work pause") {
+				session.restorePendingNextTurnMessages([
+					createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "child", sessionName: "child" }),
+				]);
+				pause = session.acquireQueuedWorkPause();
+			} else if (reason !== "empty queue") {
+				await session.followUp("work to resume");
+			}
+			if (reason === "disposal") session.dispose();
+			if (reason === "input pause") pause = session.acquireSessionInputPause();
+			if (reason === "update restart") session.abortForUpdateRestart();
+			await h.internals.handleLine(h.client, JSON.stringify({ type: "resume_queue", activeSessionId: "target" }));
+			expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: false, error });
+			expect(session.isQueuedWorkSuspended).toBe(true);
+			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+		} finally {
+			pause?.release();
+			live.cleanup();
+		}
+	});
+
+	it("#376 acknowledges resume_queue when a new pause holds the deferred notice", async () => {
+		const { live, h } = await liveFixture();
+		const { session, sessionManager } = live;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "child", sessionName: "child" });
+		session.requestAbort({ userStop: true });
+		session.restorePendingNextTurnMessages([notice]);
+		let pause: { release(): void } | undefined;
+		const unsubscribe = session.subscribeSessionInputCheckpoint(() => {
+			pause ??= session.acquireQueuedWorkPause();
+		});
+		try {
+			await h.internals.handleLine(h.client, JSON.stringify({ type: "resume_queue", activeSessionId: "target" }));
+			expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: true });
+			expect(existsSync(marker)).toBe(false);
+			expect(session.getPendingNextTurnMessageSnapshots()).toEqual([notice]);
+			live.setResponses([fauxAssistantMessage("notice handled")]);
+			unsubscribe();
+			pause?.release();
+			await session.waitForSessionInputIdle();
+			expect(
+				session.messages.filter((message) => message.role === "custom" && message.customType === notice.customType),
+			).toEqual([notice]);
+		} finally {
+			unsubscribe();
+			pause?.release();
+			live.cleanup();
+		}
+	});
+
 	it("AC-13 same-lane reorder keeps the user-stop wait", async () => {
 		const { live, h, receive } = await stoppedFixture();
 		try {

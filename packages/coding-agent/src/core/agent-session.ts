@@ -1817,6 +1817,7 @@ export class AgentSession {
 	// Invalidates preparation when a branch pause starts and finishes before its next await resumes.
 	private _sessionInputPumpEpoch = 0;
 	private _sessionInputArrivalEpoch = 0;
+	private _userStopEpoch = 0;
 	// Persists abort/restart suspension after the initiating call returns.
 	private _sessionInputPumpSuspended = false;
 	private _sessionInputSuspendedForUserStop = false;
@@ -7040,6 +7041,7 @@ export class AgentSession {
 		options?: InternalPromptOptions & { executionPolicy?: TurnExecutionPolicy },
 	): Promise<void> {
 		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle === true;
+		const userStopEpoch = this._userStopEpoch;
 		const admissionEpoch = this._sessionInputPumpEpoch;
 		const admissionFence = await this._acquireDirectTurnAdmissionFence(options?.signal, resumeSuspendedInput).catch(
 			(error: unknown) => {
@@ -7050,11 +7052,14 @@ export class AgentSession {
 		const reportPreflight = oncePreflight(options?.preflightResult);
 		try {
 			throwIfPromptAdmissionCancelled(options?.signal);
-			if (admissionEpoch !== this._sessionInputPumpEpoch) {
+			if (
+				userStopEpoch !== this._userStopEpoch ||
+				(!resumeSuspendedInput && admissionEpoch !== this._sessionInputPumpEpoch)
+			) {
 				throw new Error("Injected session input was invalidated before admission");
 			}
-			options?.admissionCommitted?.();
 			this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
+			options?.admissionCommitted?.();
 			const queueForStreaming = this.isStreaming;
 			const queueForBusy = options?.queueIfBusy === true && this._isBusyForSessionInput("preflight");
 			const visibleQueued = queueForStreaming || queueForBusy;
@@ -7134,6 +7139,7 @@ export class AgentSession {
 
 	private async _promptInner(text: string, options?: InternalPromptOptions): Promise<void> {
 		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle !== false;
+		const userStopEpoch = this._userStopEpoch;
 		const admissionEpoch = this._sessionInputPumpEpoch;
 		const commitFence = this.isStreaming
 			? undefined
@@ -7147,6 +7153,7 @@ export class AgentSession {
 		const run = async () => {
 			try {
 				throwIfPromptAdmissionCancelled(options?.signal);
+				this._assertUserStopUnchanged(userStopEpoch);
 				if (options?.resumeIfIdle === false && admissionEpoch !== this._sessionInputPumpEpoch) {
 					throw new Error("Session input was invalidated before admission");
 				}
@@ -7179,9 +7186,10 @@ export class AgentSession {
 					throwIfPromptAdmissionCancelled(options?.signal);
 					options?.admissionCommitted?.();
 				}
+				this._assertUserStopUnchanged(userStopEpoch);
 				if (commitFence) this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 				if (normalized.kind === "extensionCommand") {
-					if (resumeSuspendedInput) this._resumeSessionInputAdmission();
+					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch);
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7194,7 +7202,7 @@ export class AgentSession {
 					return;
 				}
 				if (normalized.kind === "handled") {
-					if (resumeSuspendedInput) this._resumeSessionInputAdmission();
+					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch);
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7214,7 +7222,7 @@ export class AgentSession {
 						} finally {
 							options?.goalEditorStamp?.ui?.settled?.();
 						}
-						if (resumeSuspendedInput) this._resumeSessionInputAdmission();
+						this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch);
 						commitFence?.release();
 						reportPreflight(true);
 						this._settleAgentMessage(options?.agentMessageId, "delivery");
@@ -8044,7 +8052,7 @@ export class AgentSession {
 			disposition,
 		});
 		this._sessionInputArrivalEpoch++;
-		const admissionEpoch = this._sessionInputPumpEpoch;
+		const userStopEpoch = this._userStopEpoch;
 		this._emitQueueUpdate();
 		if (
 			!options.restore &&
@@ -8055,13 +8063,10 @@ export class AgentSession {
 				action.payload.kind === "session_command" ||
 				action.wake === "immediate")
 		) {
-			if (
-				admissionEpoch === this._sessionInputPumpEpoch &&
-				!this._sessionInputSuspendedForUpdateRestart &&
-				(options.resumeSuspendedInput || (action.payload.kind === "turn" && action.wake === "immediate"))
-			) {
-				this._resumeSessionInputAdmission();
-			}
+			this._commitSessionInputAdmission(
+				options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate"),
+				userStopEpoch,
+			);
 			this._scheduleSessionInputPump();
 		}
 		return { accepted: true, disposition, ticket: controller.ticket };
@@ -8797,8 +8802,10 @@ export class AgentSession {
 				});
 			}
 		} else if (options?.triggerTurn) {
+			const userStopEpoch = this._userStopEpoch;
 			const admissionFence = await this._acquireDirectTurnAdmissionFence(undefined, true);
 			try {
+				this._assertUserStopUnchanged(userStopEpoch);
 				this._assertSessionActionAdmissionAvailable(true);
 				const normalized = normalizeMessageContent(message.content);
 				const immediatelyEligible = this._canStartSessionActionImmediately(true);
@@ -9489,6 +9496,22 @@ export class AgentSession {
 		};
 	}
 
+	private _assertUserStopUnchanged(userStopEpoch: number): void {
+		if (userStopEpoch !== this._userStopEpoch) {
+			throw new Error("Session input was invalidated before admission");
+		}
+	}
+
+	private _commitSessionInputAdmission(resumeSuspendedInput: boolean, userStopEpoch: number): void {
+		if (
+			resumeSuspendedInput &&
+			userStopEpoch === this._userStopEpoch &&
+			!this._sessionInputSuspendedForUpdateRestart
+		) {
+			this._resumeSessionInputAdmission();
+		}
+	}
+
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
@@ -9506,25 +9529,29 @@ export class AgentSession {
 		this._notifySessionInputCheckpointChange();
 		this._flushDeferredRlmTerminalNotices();
 	}
-
 	/** Resume the scheduler after requestAbort/abortForUpdateRestart suspended it; owned pause leases are unaffected. */
-	resumeQueuedWork(options?: { requireQueuedWork?: boolean }): boolean {
-		if (
-			options?.requireQueuedWork &&
-			this._sessionInputSuspendedForUserStop &&
-			(this._disposed ||
-				this._disposing ||
-				this._sessionInputAdmissionPauses.size > 0 ||
-				this._sessionInputSuspendedForUpdateRestart ||
-				(!this._hasSelectableSessionInput() &&
-					!(this._queuedWorkPauses.size === 0 && this._hasDeferredRlmTerminalNotices())))
-		)
-			return false;
+	resumeQueuedWork(): boolean;
+	resumeQueuedWork(options: { requireQueuedWork: true }): boolean | string;
+	resumeQueuedWork(options?: { requireQueuedWork: true }): boolean | string {
+		const resumeUserStop = options?.requireQueuedWork === true && this._sessionInputSuspendedForUserStop;
+		if (resumeUserStop) {
+			if (this._disposed || this._disposing)
+				return "Cannot resume queued work because the session is disposing or disposed.";
+			if (this._sessionInputAdmissionPauses.size > 0)
+				return "Cannot resume queued work while session input admission is paused.";
+			if (this._sessionInputSuspendedForUpdateRestart)
+				return "Cannot resume queued work while the session is preparing for an update restart.";
+			if (!this._hasSelectableSessionInput()) {
+				if (!this._hasDeferredRlmTerminalNotices()) return false;
+				if (this._queuedWorkPauses.size > 0)
+					return "Cannot resume deferred queued work while queued work is paused.";
+			}
+		}
 		this._resumeSessionInputAdmission();
 		this._maybeResumeGoalContinuationAfterRlmWork();
 		this._maybeResumeAutonomousContinuationAfterRlmWork();
 		this._scheduleSessionInputPump();
-		return this._hasSelectableSessionInput();
+		return resumeUserStop || this._hasSelectableSessionInput();
 	}
 
 	async waitForSessionInputIdle(): Promise<void> {
@@ -9699,8 +9726,11 @@ export class AgentSession {
 		this._sessionInputPumpRequested = false;
 		this._sessionInputPumpEpoch++;
 		this._sessionInputPumpSuspended = true;
-		this._sessionInputSuspendedForUserStop ||= options.userStop === true;
-		if (options.userStop === true && options.persistUserStop !== false) this._persistUserStop();
+		if (options.userStop === true) {
+			this._userStopEpoch++;
+			this._sessionInputSuspendedForUserStop = true;
+			if (options.persistUserStop !== false) this._persistUserStop();
+		}
 		this._sessionInputSuspendedForUpdateRestart = false;
 		this._demoteRlmTerminalNoticeActions();
 		this._cancelSessionActions(

@@ -18,6 +18,7 @@ import {
 	ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
 	type CustomMessage,
 	createSessionSlashCommandMessage,
+	HEARTBEAT_PROMPT_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, type RefinementResult } from "../../src/core/refinement/index.js";
@@ -848,6 +849,66 @@ describe("AgentSession queue characterization", () => {
 			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
 		},
 	);
+
+	it.each(["prompt", "extension turn"] as const)(
+		"#376 refuses a waiting %s when a new user stop arrives",
+		async (input) => {
+			const harness = await createHarness({ persistSession: true });
+			harnesses.push(harness);
+			const { session, sessionManager } = harness;
+			const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+			harness.setResponses([fauxAssistantMessage("must not run")]);
+			session.requestAbort({ userStop: true });
+			const pause = session.acquireQueuedWorkPause();
+			const submission =
+				input === "prompt"
+					? session.prompt("waiting prompt")
+					: session.sendCustomMessage(
+							{ customType: "trigger", content: "waiting trigger", display: false },
+							{ triggerTurn: true },
+						);
+			const settled = Promise.allSettled([submission]);
+			try {
+				expect(session.hasPendingAdmissionWaiters).toBe(true);
+				session.requestAbort({ userStop: true });
+			} finally {
+				pause.release();
+				await settled;
+			}
+			expect(await settled).toEqual([
+				{
+					status: "rejected",
+					reason: expect.objectContaining({ message: "Session input was invalidated before admission" }),
+				},
+			]);
+			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		},
+	);
+
+	it("#376 lifts the stop when an admitted prompt encounters a new queued-work pause", async () => {
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		session.requestAbort({ userStop: true });
+		await session.followUp("already queued");
+		harness.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("later done")]);
+		let pause: { release(): void } | undefined;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type === "session_action_update") pause ??= session.acquireQueuedWorkPause();
+		});
+		try {
+			await session.promptUntilAccepted("candidate", { queueIfBusy: true, streamingBehavior: "followUp" });
+			expect(existsSync(marker)).toBe(false);
+			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		} finally {
+			unsubscribe();
+			pause?.release();
+		}
+		await session.waitForSessionInputIdle();
+		expect(getUserTexts(harness).sort()).toEqual(["already queued", "candidate"]);
+	});
 
 	it("#376 parks a steer on an empty reopened stopped session", async () => {
 		const source = await createHarness({ persistSession: true });
@@ -2330,6 +2391,61 @@ describe("AgentSession queue regressions", () => {
 		await harness.session.waitForIdle();
 
 		expect(providerOrder).toEqual(["ordinary first", HEARTBEAT_MARKED_PROMPT]);
+	});
+
+	it("#376 delivers both heartbeats waiting to resume a stopped session", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		session.requestAbort({ userStop: true });
+		harness.setResponses([fauxAssistantMessage("first done"), fauxAssistantMessage("second done")]);
+		const pause = session.acquireQueuedWorkPause();
+		const job = heartbeatJob();
+		const options = { streamingBehavior: "followUp" } as const;
+		const results = Promise.allSettled([
+			session.promptHeartbeat(job, options),
+			session.promptHeartbeat({ ...job, id: "second-job", prompt: "check the second job" }, options),
+		]);
+		pause.release();
+		expect(await results).toEqual(Array.from({ length: 2 }, () => ({ status: "fulfilled", value: undefined })));
+		await session.waitForIdle();
+		expect(
+			session.messages
+				.filter((message) => message.role === "custom" && message.customType === HEARTBEAT_PROMPT_CUSTOM_TYPE)
+				.map(getMessageText),
+		).toEqual([HEARTBEAT_MARKED_PROMPT, "[heartbeat: every 5m run#0]\n\ncheck the second job"]);
+	});
+
+	it("#376 delivers a bash completion waiting behind a prompt that resumes the session", async () => {
+		const inputReached = createDeferred();
+		const inputGate = createDeferred();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", async () => {
+						inputReached.resolve();
+						await inputGate.promise;
+					}),
+			],
+		});
+		harnesses.push(harness);
+		const { session } = harness;
+		session.requestAbort({ userStop: true });
+		harness.setResponses([fauxAssistantMessage("prompt done"), fauxAssistantMessage("notice handled")]);
+		const prompt = session.prompt("ordinary first");
+		try {
+			await Promise.race([inputReached.promise, prompt]);
+			const notice = completeShell(harness);
+			inputGate.resolve();
+			const [, outcome] = await Promise.allSettled([prompt, notice]);
+			expect(outcome).toMatchObject({ status: "fulfilled" });
+			await prompt;
+			await session.waitForIdle();
+			expect(shellMessages(harness)).toEqual([expect.objectContaining({ details: shellCompletion })]);
+		} finally {
+			inputGate.resolve();
+			await Promise.allSettled([prompt]);
+		}
 	});
 
 	it("ENG-4482: waits for a queued-work pause before admitting a streaming heartbeat", async () => {
