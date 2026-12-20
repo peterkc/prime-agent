@@ -226,13 +226,13 @@ async function runRpcModeWithConnectionInternal(
 				});
 				return success(id, command.type);
 			case "steer":
-				await connection.steer(command.message, command.images);
+				await connection.steer(command.message, command.images, "rpc");
 				return success(id, command.type);
 			case "follow_up":
-				await connection.followUp(command.message, command.images);
+				await connection.followUp(command.message, command.images, "rpc");
 				return success(id, command.type);
 			case "abort":
-				await connection.abort();
+				await connection.abort("rpc");
 				return success(id, command.type);
 			case "new_session":
 				return success(

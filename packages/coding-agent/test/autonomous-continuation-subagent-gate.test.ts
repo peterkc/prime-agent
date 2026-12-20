@@ -1,5 +1,7 @@
+import { Agent } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.js";
+import { AuthStorage } from "../src/core/auth-storage.js";
 import {
 	type AutonomousRuntimeState,
 	createAutonomousRuntimeState,
@@ -7,7 +9,11 @@ import {
 	DEFAULT_AUTONOMOUS_SUBAGENT_KEEP_ALIVE_MS,
 } from "../src/core/autonomous.js";
 import { emptyGoalState, type GoalState } from "../src/core/goals.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { ActionStore } from "../src/core/session-action-store.js";
+import { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
+import { createTestResourceLoader } from "./utilities.js";
 
 type FakeAssistantMessage = { role: "assistant"; stopReason: string };
 
@@ -23,6 +29,7 @@ type FakeSession = {
 	_sessionInputAdmissionPauses: Set<symbol>;
 	_sessionInputPumpSuspended: boolean;
 	_sessionInputArrivalEpoch: number;
+	_sessionInputAbortEpoch: number;
 	_cwd: string | undefined;
 	queuedActionCount: number;
 	_actionStore: ActionStore;
@@ -80,6 +87,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_sessionInputAdmissionPauses: new Set(),
 		_sessionInputPumpSuspended: false,
 		_sessionInputArrivalEpoch: 0,
+		_sessionInputAbortEpoch: 0,
 		_cwd: undefined,
 		queuedActionCount: 0,
 		_actionStore: new ActionStore(),
@@ -464,6 +472,42 @@ describe("autonomous continuation vs active subagents", () => {
 		// Nothing was spent on the dropped continuation.
 		expect(session._autonomousState.continuationsUsed).toBe(0);
 	});
+
+	it.each(["user stop", "RPC abort", "update restart"])(
+		"#376 does not admit a continuation after %s during the gate evaluation",
+		async (abortKind) => {
+			const session = new AgentSession({
+				agent: new Agent(),
+				sessionManager: SessionManager.inMemory(),
+				settingsManager: SettingsManager.inMemory(),
+				modelRegistry: ModelRegistry.inMemory(AuthStorage.inMemory()),
+				resourceLoader: createTestResourceLoader(),
+				cwd: process.cwd(),
+				autonomous: { enabled: true, gates: { commands: ["false"] } },
+			});
+			const admit = vi.fn();
+			const fixture = Object.assign(session, {
+				_autonomousContinuationAwaitsRlmWork: true,
+				_lastAssistantMessage: stoppedTurn,
+				_admitSessionInput: admit,
+			}) as unknown as FakeSession;
+			try {
+				maybeResume.call(fixture);
+				const gateTask = fixture._autonomousContinuationResumeTask;
+				expect(gateTask).toBeDefined();
+				if (abortKind === "update restart") {
+					session.abortForUpdateRestart();
+				} else {
+					await session.abort({ userStop: abortKind === "user stop" });
+				}
+				await gateTask;
+				expect(admit).not.toHaveBeenCalled();
+				expect(fixture._autonomousState.continuationsUsed).toBe(0);
+			} finally {
+				session.dispose();
+			}
+		},
+	);
 
 	it("delivers past sibling terminal notices admitted during the gate evaluation", async () => {
 		const session = fakeSession({

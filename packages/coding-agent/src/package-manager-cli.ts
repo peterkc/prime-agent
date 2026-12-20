@@ -57,9 +57,11 @@ import {
 	isRlmTerminalNotice,
 	SESSION_ACTION_RECOVERY_FORMAT_VERSION,
 } from "./core/agent-session.js";
-import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.js";
+import { type AgentSessionRuntimeMetadata, sessionDirectoryOverrideForOpen } from "./core/agent-session-runtime.js";
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
+import { readUserStop } from "./core/session-input-stop.js";
+import { getSessionArtifactPath } from "./core/session-manager.js";
 import { SettingsManager } from "./core/settings-manager.js";
 import {
 	DaemonCapabilityUnavailableError,
@@ -1326,6 +1328,9 @@ async function restoreDaemonUpdateRestartSession(
 			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 		}
 	}
+	const sessionDir = sessionDirectoryOverrideForOpen(session.config.sessionDir, session.runtimeMetadata);
+	const artifactDir = getSessionArtifactPath(sessionDir ?? dirname(session.sessionFile), session.sessionId);
+	const stopped = readUserStop(artifactDir).status !== "missing";
 	const actions = session.queue.actions;
 	const restoredActions =
 		(stageNextTurn || (session.shouldResume && actions.actions.length > 0)) &&
@@ -1334,7 +1339,7 @@ async function restoreDaemonUpdateRestartSession(
 		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 	}
 	const restoredTerminalNotices = stageNextTurn && recovered.some(isRlmTerminalNotice);
-	if (session.shouldResume || restoredTerminalNotices) {
+	if (!stopped && (session.shouldResume || restoredTerminalNotices)) {
 		const needsContinuationPrompt =
 			session.wasStreaming ||
 			session.wasCompacting ||

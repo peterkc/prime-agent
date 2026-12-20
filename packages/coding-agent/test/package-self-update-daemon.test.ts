@@ -1897,6 +1897,62 @@ describe("self-update daemon restart", () => {
 		).toEqual(staging ? ["stage_next_turn", "restore_actions", "resume_queue"] : ["restore_next_turn"]);
 	});
 
+	it.each([true, false])(
+		"#376 sends the update continuation only without a user stop (stopped=%s)",
+		async (stopped) => {
+			const manifest = createAcceptedRecoveryManifest();
+			const session = manifest.sessions[0];
+			session.queue.actions.actions[0].payload.acceptedBeforeCompletion = false;
+			if (stopped) {
+				const artifacts = join(dirname(projectDir), "session-artifacts", session.sessionId);
+				mkdirSync(artifacts, { recursive: true });
+				writeFileSync(join(artifacts, "user-stop"), "stopped\n");
+			}
+			mockState.prepareManifest = manifest;
+			await performUpdateAndRunCoordinator();
+			expect(mockState.lastCoordinatorStatus).toMatchObject({
+				phase: "complete",
+				counts: { total: 1, restored: 1, resumed: stopped ? 0 : 1, failed: 0 },
+			});
+			const restoreCommands = mockState.requestPayloads.map((request) => request.type);
+			expect(restoreCommands).toContain("restore_actions");
+			expect(restoreCommands.filter((type) => type === "prompt" || type === "resume_queue")).toEqual(
+				stopped ? [] : ["prompt"],
+			);
+		},
+	);
+
+	it("restores a stopped subagent from its own folder without resuming it", async () => {
+		const manifest = createAcceptedRecoveryManifest();
+		const session = manifest.sessions[0];
+		session.queue.actions.actions[0].payload.acceptedBeforeCompletion = false;
+		const parentSessionDir = join(projectDir, "custom-sessions");
+		const parentArtifacts = join(projectDir, "session-artifacts", "parent-session");
+		const childSessionDir = join(parentArtifacts, "sub-child");
+		session.config.sessionDir = parentSessionDir;
+		session.sessionFile = join(childSessionDir, "child.jsonl");
+		session.runtimeMetadata = { kind: "subagent", createdAt: 2, sessionDir: childSessionDir };
+		const artifacts = join(parentArtifacts, "session-artifacts", session.sessionId);
+		mkdirSync(artifacts, { recursive: true });
+		writeFileSync(join(artifacts, "user-stop"), "stopped\n");
+		mockState.prepareManifest = manifest;
+
+		await performUpdateAndRunCoordinator();
+
+		expect(mockState.lastCoordinatorStatus).toMatchObject({
+			phase: "complete",
+			counts: { total: 1, restored: 1, resumed: 0, failed: 0 },
+		});
+		expect(mockState.requestPayloads.find((request) => request.type === "create")).toMatchObject({
+			sessionPath: session.sessionFile,
+			config: { sessionDir: parentSessionDir },
+		});
+		const restoreCommands = mockState.requestPayloads.map((request) => request.type);
+		expect(restoreCommands).toContain("restore_actions");
+		expect(restoreCommands).not.toContain("resume_queue");
+		expect(restoreCommands).not.toContain("prompt");
+	});
+
 	it.each([false, true])("#178 pins the continuation prompt only on capable peers (%s)", async (staging) => {
 		mockState.stagedNextTurnCapability = staging;
 		const manifest = createAcceptedRecoveryManifest();

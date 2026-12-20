@@ -83,6 +83,7 @@ import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
 	rlmSubagentRuntimeSpec,
+	sessionDirectoryOverrideForOpen,
 } from "../../core/agent-session-runtime.js";
 import {
 	type AgentCronJob,
@@ -119,6 +120,7 @@ import {
 	deleteSessionArtifacts,
 	deleteSessionFile,
 } from "../../core/session-file-actions.js";
+import { assertRpcInputAllowed, readUserStop } from "../../core/session-input-stop.js";
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
@@ -2143,8 +2145,9 @@ export class AgentDaemon {
 		let sessionManager: SessionManager;
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir);
+			const openSessionDir = sessionDirectoryOverrideForOpen(config.sessionDir, command.runtimeMetadata);
 			sessionManager = sessionPath
-				? await SessionManager.openAsync(sessionPath, config.sessionDir, cwdOverride)
+				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
 				: command.noSession
 					? SessionManager.inMemory(cwd)
 					: command.continueRecent
@@ -4855,7 +4858,7 @@ export class AgentDaemon {
 
 			case "kill": {
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: true, persistUserStop: false });
 				await this.closeSession(state, "killed");
 				return success(command.id, "kill");
 			}
@@ -5016,6 +5019,7 @@ export class AgentDaemon {
 				try {
 					if (admission?.status === "cancelled") throw new PromptAdmissionCancelledError();
 					state = this.getBoundSessionState(command.activeSessionId);
+					assertRpcInputAllowed(state.runtime.session, command.source);
 				} catch (error) {
 					clearAdmission();
 					throw error;
@@ -5025,7 +5029,11 @@ export class AgentDaemon {
 					images: command.images,
 					streamingBehavior: command.streamingBehavior,
 					queueIfBusy: command.queueIfBusy ?? command.streamingBehavior !== undefined,
-					resumeIfIdle: command.streamingBehavior !== undefined,
+					// RPC input already passed the saved-stop check; it can resume a transient abort.
+					resumeIfIdle:
+						command.streamingBehavior !== undefined ||
+						command.source === "interactive" ||
+						command.source === "rpc",
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,
@@ -5096,6 +5104,7 @@ export class AgentDaemon {
 
 			case "steer": {
 				const state = this.getBoundSessionState(command.activeSessionId);
+				assertRpcInputAllowed(state.runtime.session, command.source);
 				if (command.expandPromptTemplates === false) {
 					await state.runtime.session.restoreSteeringMessage(command.message, command.images, {
 						queueKey: command.queueKey,
@@ -5117,6 +5126,7 @@ export class AgentDaemon {
 
 			case "follow_up": {
 				const state = this.getBoundSessionState(command.activeSessionId);
+				assertRpcInputAllowed(state.runtime.session, command.source);
 				let queued = true;
 				let admitted = true;
 				if (command.expandPromptTemplates === false) {
@@ -5179,9 +5189,9 @@ export class AgentDaemon {
 
 			case "resume_queue": {
 				const state = this.getSessionState(command.activeSessionId);
-				if (!state.runtime.session.resumeQueuedWork()) {
-					const error = new Error("No queued work to resume");
-					return failure(command.id, "resume_queue", error, serializeDaemonError(error));
+				const resumed = state.runtime.session.resumeQueuedWork({ requireQueuedWork: true });
+				if (!resumed.ok) {
+					return failure(command.id, "resume_queue", resumed.reason);
 				}
 				return success(command.id, "resume_queue");
 			}
@@ -5230,7 +5240,7 @@ export class AgentDaemon {
 
 			case "abort": {
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: command.source !== "rpc" });
 				return success(command.id, "abort");
 			}
 
@@ -7712,7 +7722,7 @@ export class AgentDaemon {
 		const sessionFile =
 			session.sessionFile ??
 			(hasQueuedMessages || shouldResume
-				? session.sessionManager.materializeSessionFile(
+				? session.materializeSessionFile(
 						state.runtime.runtimeConfig?.sessionDir ?? this.options.defaultSessionConfig.sessionDir,
 					)
 				: undefined);
@@ -7742,23 +7752,19 @@ export class AgentDaemon {
 	}
 
 	private appendUpdateRestartMarker(state: ActiveSessionState, restartSession: DaemonUpdateRestartSession): void {
-		if (!restartSession.shouldResume) {
+		const { sessionManager } = state.runtime.session;
+		if (!restartSession.shouldResume || readUserStop(sessionManager.getSessionArtifactDir()).status !== "missing") {
 			return;
 		}
-		state.runtime.session.sessionManager.appendCustomMessageEntry(
-			"prime-agent.update_restart",
-			UPDATE_RESTART_MARKER,
-			false,
-			{
-				activeSessionId: restartSession.activeSessionId,
-				wasStreaming: restartSession.wasStreaming,
-				wasCompacting: restartSession.wasCompacting,
-				wasBashRunning: restartSession.wasBashRunning,
-				hadRunningRlmChildren: restartSession.hadRunningRlmChildren,
-				wasRetrying: restartSession.wasRetrying,
-				hadAcceptedPromptInFlight: restartSession.hadAcceptedPromptInFlight,
-			},
-		);
+		sessionManager.appendCustomMessageEntry("prime-agent.update_restart", UPDATE_RESTART_MARKER, false, {
+			activeSessionId: restartSession.activeSessionId,
+			wasStreaming: restartSession.wasStreaming,
+			wasCompacting: restartSession.wasCompacting,
+			wasBashRunning: restartSession.wasBashRunning,
+			hadRunningRlmChildren: restartSession.hadRunningRlmChildren,
+			wasRetrying: restartSession.wasRetrying,
+			hadAcceptedPromptInFlight: restartSession.hadAcceptedPromptInFlight,
+		});
 	}
 
 	private writeUpdateRestartManifest(manifest: DaemonUpdateRestartManifest): void {

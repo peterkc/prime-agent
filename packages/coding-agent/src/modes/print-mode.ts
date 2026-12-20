@@ -130,10 +130,10 @@ async function runPrintModeWithConnectionInternal(
 		await bindHeadlessExtensions?.();
 
 		if (initialMessage) {
-			await connection.promptAndWait(initialMessage, { images: initialImages });
+			await connection.promptAndWait(initialMessage, { images: initialImages, source: "interactive" });
 		}
 		for (const message of messages) {
-			await connection.promptAndWait(message);
+			await connection.promptAndWait(message, { source: "interactive" });
 		}
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();

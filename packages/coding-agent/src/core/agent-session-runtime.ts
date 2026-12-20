@@ -64,6 +64,14 @@ export interface AgentSessionRuntimeMetadata {
 	sessionDir?: string;
 }
 
+// A restored subagent keeps the parent's lookup config but opens its own artifacts.
+export function sessionDirectoryOverrideForOpen(
+	configuredDir: string | undefined,
+	metadata: AgentSessionRuntimeMetadata | undefined,
+): string | undefined {
+	return metadata?.kind === "subagent" ? metadata.sessionDir : configuredDir;
+}
+
 /** Maps an RLM spawn request to child session options and runtime metadata. */
 export function rlmSubagentRuntimeSpec(options: CreateRlmSubagentRuntimeOptions): {
 	sessionOptions: AgentSessionCreationOptions;

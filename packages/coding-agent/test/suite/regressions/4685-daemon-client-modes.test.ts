@@ -11,6 +11,7 @@ import type { DaemonSocketClient } from "../../../src/modes/daemon/active-sessio
 import { DaemonClient } from "../../../src/modes/daemon/daemon-client.js";
 import { DaemonSupervisor } from "../../../src/modes/daemon/daemon-supervisor.js";
 import { waitForHeadlessCompletion } from "../../../src/modes/headless-completion.js";
+import { attachJsonlLineReader } from "../../../src/modes/rpc/jsonl.js";
 import { RpcClient } from "../../../src/modes/rpc/rpc-client.js";
 import { createRpcExtensionUiBridge } from "../../../src/modes/rpc/rpc-extension-ui-context.js";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "../harness.js";
@@ -33,9 +34,6 @@ afterEach(async () => {
 		}
 	}
 	children.clear();
-	while (harnesses.length > 0) {
-		harnesses.pop()?.cleanup();
-	}
 	for (const socketPath of daemonSockets) {
 		const client = new DaemonClient(socketPath);
 		try {
@@ -51,6 +49,9 @@ afterEach(async () => {
 		}
 	}
 	daemonSockets.clear();
+	while (harnesses.length > 0) {
+		harnesses.pop()?.cleanup();
+	}
 	for (const root of tempRoots) {
 		rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
@@ -66,7 +67,7 @@ interface CliResult {
 
 async function runCli(
 	args: string[],
-	options: { agentDir: string; stdin?: string; environment?: NodeJS.ProcessEnv },
+	options: { agentDir: string; stdin?: string; abortBeforeInput?: boolean; environment?: NodeJS.ProcessEnv },
 ): Promise<CliResult> {
 	const child = spawn(process.execPath, [tsxPath, cliPath, ...args], {
 		env: {
@@ -95,7 +96,17 @@ async function runCli(
 	child.stderr?.on("data", (chunk: Buffer) => {
 		stderr += chunk.toString("utf8");
 	});
-	child.stdin?.end(options.stdin ?? "");
+	if (options.abortBeforeInput) {
+		const detach = attachJsonlLineReader(child.stdout!, (line) => {
+			const response = JSON.parse(line) as { id?: string };
+			if (response.id !== "abort") return;
+			detach();
+			child.stdin?.end(options.stdin ?? "");
+		});
+		child.stdin?.write('{"id":"abort","type":"abort"}\n');
+	} else {
+		child.stdin?.end(options.stdin ?? "");
+	}
 	const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, reject) => {
 		const timeout = setTimeout(() => {
 			child.kill("SIGKILL");
@@ -278,6 +289,104 @@ describe("ENG-4685 daemon-backed client modes", () => {
 		}
 		expect(existsSync(socketPath)).toBe(true);
 	}, 90_000);
+
+	it.each([
+		{ name: "daemon print -c" },
+		{ name: "daemon print --resume with two prompts", explicitSession: true },
+		{ name: "in-process print -c", local: true },
+		{ name: "daemon RPC prompt", rpc: { type: "prompt" } },
+		{ name: "daemon RPC prompt with followUp", rpc: { type: "prompt", streamingBehavior: "followUp" } },
+		{ name: "daemon RPC steer", rpc: { type: "steer" } },
+		{ name: "daemon RPC follow_up", rpc: { type: "follow_up" } },
+		{ name: "in-process RPC prompt", rpc: { type: "prompt" }, local: true },
+		{
+			name: "in-process RPC prompt with followUp",
+			rpc: { type: "prompt", streamingBehavior: "followUp" },
+			local: true,
+		},
+		{ name: "in-process RPC steer", rpc: { type: "steer" }, local: true },
+		{ name: "in-process RPC follow_up", rpc: { type: "follow_up" }, local: true },
+		{ name: "daemon RPC abort then prompt", rpc: { type: "prompt" }, abortBeforeInput: true, stopped: false },
+		{ name: "daemon RPC abort then prompt after user stop", rpc: { type: "prompt" }, abortBeforeInput: true },
+		{
+			name: "in-process RPC abort then prompt",
+			rpc: { type: "prompt" },
+			abortBeforeInput: true,
+			local: true,
+			stopped: false,
+		},
+		{ name: "daemon RPC follow_up without a stop", rpc: { type: "follow_up" }, stopped: false },
+	])("#376 preserves or resumes a saved session in $name", async (scenario) => {
+		const { rpc, explicitSession, local, stopped = true, abortBeforeInput } = scenario;
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		harness.sessionManager.flushNow();
+		const marker = join(harness.sessionManager.getSessionArtifactDir()!, "user-stop");
+		if (stopped) harness.session.requestAbort({ userStop: true });
+		expect(existsSync(marker)).toBe(stopped);
+		await harness.session.disposeAsync({ kernelSnapshot: false });
+
+		const root = mkdtempSync(join(tmpdir(), "pi-stop-"));
+		tempRoots.add(root);
+		const socketPath = join(root, "daemon.sock");
+		daemonSockets.add(socketPath);
+		const selection = explicitSession ? ["--resume", harness.session.sessionFile!] : ["-c"];
+		const result = await runCli(
+			[
+				"--daemon-socket",
+				socketPath,
+				"--cwd",
+				harness.tempDir,
+				"--session-dir",
+				harness.sessionManager.getSessionDir(),
+				"--model",
+				"faux/faux",
+				"--extension",
+				fauxExtensionPath,
+				"--no-tools",
+				"--no-skills",
+				...(rpc
+					? ["--mode", "rpc", ...selection]
+					: ["-p", ...selection, "resume work", ...(explicitSession ? ["continue working"] : [])]),
+			],
+			{
+				agentDir: join(root, "agent"),
+				environment: {
+					PI_SKIP_VERSION_CHECK: undefined,
+					PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND: local ? "1" : "0",
+				},
+				abortBeforeInput,
+				stdin: rpc ? `${JSON.stringify({ id: "input", message: "resume work", ...rpc })}\n` : undefined,
+			},
+		);
+		expect(result, result.stderr).toMatchObject({ code: 0, signal: null });
+		expect(existsSync(socketPath)).toBe(!local);
+		if (rpc) {
+			if (abortBeforeInput) {
+				expect(result.stdout).toContain('{"id":"abort","type":"response","command":"abort","success":true}');
+			}
+			const response = result.stdout.split("\n").find((line) => line.includes('"id":"input"'));
+			expect(JSON.parse(response ?? "null"), result.stdout).toMatchObject({
+				type: "response",
+				command: rpc.type,
+				success: !stopped,
+				...(stopped
+					? {
+							error: expect.stringContaining("This session is stopped. Disconnect the RPC client"),
+						}
+					: {}),
+			});
+			if (stopped) {
+				expect(result.stdout).not.toContain('"type":"agent_start"');
+				expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			} else {
+				expect(result.stdout).toContain("upgrade response 1");
+			}
+		} else {
+			expect(result.stdout.trim()).toBe(`upgrade response ${explicitSession ? 2 : 1}`);
+		}
+		expect(existsSync(marker)).toBe(rpc !== undefined && stopped);
+	});
 
 	it("pi-5bkna: removes an auto-started custom RPC socket after it becomes idle", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-idle-"));
