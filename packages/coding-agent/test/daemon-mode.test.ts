@@ -7109,13 +7109,11 @@ describe("mesh worker persistence", () => {
 					},
 				]);
 				await receive(heldOffer("ac13-held", "next"));
-				if (!reopened) {
-					await target.session.waitForSessionInputIdle();
-					expect(target.eventsOfType("agent_start")).toHaveLength(1);
-					expect(target.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(true);
-					expect(h.frames().filter((frame) => frame.type === "agent_message_persisted")).toEqual([]);
-					target.session.resumeQueuedWork();
-				}
+				await target.session.waitForSessionInputIdle();
+				expect(target.eventsOfType("agent_start")).toHaveLength(reopened ? 0 : 1);
+				expect(target.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(true);
+				expect(h.frames().filter((frame) => frame.type === "agent_message_persisted")).toEqual([]);
+				target.session.resumeQueuedWork();
 				await target.session.waitForAgentMessagePromptCompletion("agentmsg_ac13-held");
 				expect(input.split("The user stopped the previous work.")).toHaveLength(2);
 				expect(input.indexOf("The user stopped")).toBeLessThan(input.indexOf("held FYI ac13-held"));
@@ -7171,6 +7169,10 @@ describe("mesh worker persistence", () => {
 				},
 			]);
 			await receive(heldOffer());
+			await target.session.waitForSessionInputIdle();
+			expect(target.eventsOfType("agent_start")).toHaveLength(0);
+			expect(target.session.isQueuedWorkSuspended).toBe(true);
+			target.session.resumeQueuedWork();
 			await completion;
 			expect(target.eventsOfType("agent_start")).toHaveLength(1);
 			expect(input.split("The user stopped the previous work.")).toHaveLength(2);
@@ -7285,7 +7287,7 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["prompt", "resume_queue", "delete", "update-restart"] as const)(
+	it.each(["prompt", "steer", "follow-up", "resume_queue", "delete", "update-restart"] as const)(
 		"AC-13 clears the user-stop wait through %s",
 		async (input) => {
 			const fixture = await stoppedFixture();
@@ -7311,18 +7313,25 @@ describe("mesh worker persistence", () => {
 					restarted.setResponses([fauxAssistantMessage("restored FYI")]);
 					completion = restarted.session.waitForAgentMessagePromptCompletion("agentmsg_ac13-held");
 					await restarted.session.restoreSessionActions(snapshot);
-					expect(restarted.session.isQueuedWorkSuspended).toBe(false);
+					expect(restarted.session.isQueuedWorkSuspended).toBe(true);
 					await receive(heldOffer("ac13-held", "restart"));
+					await restarted.session.waitForSessionInputIdle();
+					expect(restarted.eventsOfType("agent_start")).toHaveLength(0);
 					await h.internals.handleLine(
 						h.client,
 						JSON.stringify({ type: "resume_queue", activeSessionId: "target" }),
 					);
 				} else {
 					live.setResponses([
-						...(input === "prompt" ? [fauxAssistantMessage("ordinary work complete")] : []),
+						...(input === "prompt" || input === "steer" || input === "follow-up"
+							? [fauxAssistantMessage("ordinary work complete")]
+							: []),
 						fauxAssistantMessage("FYI handled"),
 					]);
 					if (input === "prompt") await live.session.prompt("next ordinary user prompt");
+					else if (input === "steer") await live.session.steer("user steering", undefined, { resumeIfIdle: true });
+					else if (input === "follow-up")
+						await live.session.followUp("user follow-up", undefined, { resumeIfIdle: true });
 					else if (input === "resume_queue") {
 						await h.internals.handleLine(
 							h.client,
@@ -7353,7 +7362,8 @@ describe("mesh worker persistence", () => {
 				expect(target.session.isQueuedWorkSuspended).toBe(false);
 				await completion;
 				await target.session.waitForSessionInputIdle();
-				expect(target.eventsOfType("agent_start")).toHaveLength(restarted ? 1 : input === "prompt" ? 3 : 2);
+				const startsOwnRun = input === "prompt" || input === "steer" || input === "follow-up";
+				expect(target.eventsOfType("agent_start")).toHaveLength(restarted ? 1 : startsOwnRun ? 3 : 2);
 				expect(target.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(false);
 			} finally {
 				restarted?.cleanup();
@@ -7552,8 +7562,8 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["restart", "replacement"] as const)(
-		"AC-13 retained enrollment admits after %s without a user resume",
+	it.each(["restart", "replacement", "two reopens"] as const)(
+		"retained enrollment holds across %s until the user resumes",
 		async (mode) => {
 			const fixture = await liveFixture({}, true);
 			const { live, h, state, started, release } = fixture;
@@ -7677,22 +7687,36 @@ describe("mesh worker persistence", () => {
 					await runtime.switchSession(live.session.sessionFile!);
 				} else {
 					await live.session.disposeAsync({ kernelSnapshot: false });
-					reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
-					state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+					const count = mode === "two reopens" ? 2 : 1;
+					for (let i = 0; i < count; i++) {
+						if (reopened) {
+							await reopened.session.disposeAsync({ kernelSnapshot: false });
+							reopened.cleanup();
+						}
+						reopened = await createHarness({
+							existingSessionFile: live.session.sessionFile!,
+							persistSession: true,
+						});
+						state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+						expect(reopened.session.isQueuedWorkSuspended).toBe(true);
+						expect(mesh.hasQueuedFollowUps(live.session.sessionId)).toBe(true);
+						expect(ack).not.toHaveBeenCalled();
+					}
 				}
 				if (!reopened) throw new Error("Missing reopened session");
+				const target = reopened;
 				expect(readFileSync(enrollment, "utf8")).toBe(before);
-				expect(reopened.session.sessionId).toBe(live.session.sessionId);
-				expect(reopened.session.isQueuedWorkSuspended).toBe(false);
-				const completion = reopened.session.waitForAgentMessagePromptCompletion("agentmsg_retained");
-				reopened.setResponses([
+				expect(target.session.sessionId).toBe(live.session.sessionId);
+				expect(target.session.isQueuedWorkSuspended).toBe(true);
+				const completion = target.session.waitForAgentMessagePromptCompletion("agentmsg_retained");
+				target.setResponses([
 					async (context) => {
-						input = await serializedInput(reopened!, context);
+						input = await serializedInput(target, context);
 						return fauxAssistantMessage("retained FYI handled");
 					},
 				]);
 				const holder = endpointFor();
-				if (mode === "restart") {
+				if (mode !== "replacement") {
 					expect(holder).toBe(held);
 					mesh.releaseDeferral(live.session.sessionId);
 				} else {
@@ -7701,18 +7725,34 @@ describe("mesh worker persistence", () => {
 					offerRetained(holder.endpoint);
 				}
 				await holder.handoff;
-				expect(
-					h
-						.frames()
-						.filter((frame) => frame.command === "worker_deliver_message")
-						.at(-1),
-				).toMatchObject({ data: { deliveryStatus: "delivered" } });
+				await target.session.waitForSessionInputIdle();
+				expect(target.eventsOfType("agent_start")).toHaveLength(0);
+				expect(target.session.getSessionActionSnapshot().followUps).toEqual([
+					"Agent message received: held FYI retained",
+				]);
+				expect(ack).not.toHaveBeenCalled();
+				await h.internals.handleLine(h.client, JSON.stringify({ type: "resume_queue", activeSessionId: "target" }));
+				expect(h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
 				await completion;
-				expect(reopened.eventsOfType("agent_start")).toHaveLength(1);
+				expect(target.eventsOfType("agent_start")).toHaveLength(1);
 				expect(ack).toHaveBeenCalledOnce();
-				expect(stopNotes(reopened)).toHaveLength(1);
+				expect(stopNotes(target)).toHaveLength(1);
 				expect(input.split("The user stopped the previous work.")).toHaveLength(2);
 				expect(input.indexOf("The user stopped")).toBeLessThan(input.indexOf("held FYI retained"));
+				if (mode === "restart") {
+					await target.session.disposeAsync({ kernelSnapshot: false });
+					reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+					target.cleanup();
+					state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+					expect(reopened.session.isQueuedWorkSuspended).toBe(false);
+					await fixture.receive(heldOffer("retained", "duplicate"));
+					await reopened.session.waitForSessionInputIdle();
+					expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
+					reopened.setResponses([fauxAssistantMessage("next follow-up handled")]);
+					await fixture.receive(heldOffer("after-resume"));
+					await reopened.session.waitForAgentMessagePromptCompletion("agentmsg_after-resume");
+					expect(reopened.eventsOfType("agent_start")).toHaveLength(1);
+				}
 			} finally {
 				release.resolve();
 				await running;
@@ -7721,6 +7761,46 @@ describe("mesh worker persistence", () => {
 				reopened?.cleanup();
 				live.cleanup();
 				for (const mock of brokerMocks) mock.mockRestore();
+			}
+		},
+	);
+
+	it.each(["partial", "unreadable"] as const)(
+		"holds an idle follow-up after reopen when the user stop record is %s",
+		async (damage) => {
+			const { live, h, state, receive } = await liveFixture();
+			const warn = vi.spyOn(console, "warn");
+			let reopened: Harness | undefined;
+			try {
+				live.sessionManager.flushNow();
+				const artifactDir = live.sessionManager.getSessionArtifactDir()!;
+				mkdirSync(artifactDir, { recursive: true });
+				const marker = join(artifactDir, "user-stop");
+				if (damage === "partial") writeFileSync(marker, "");
+				else mkdirSync(marker);
+				await live.session.disposeAsync({ kernelSnapshot: false });
+				reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+				state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+				reopened.setResponses([fauxAssistantMessage("must wait")]);
+				await receive(heldOffer());
+				await reopened.session.waitForSessionInputIdle();
+				expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
+				expect(reopened.session.isQueuedWorkSuspended).toBe(true);
+				expect(warn).toHaveBeenCalledWith(expect.stringContaining("Session remains stopped"));
+				if (damage === "unreadable") {
+					await h.internals.handleLine(
+						h.client,
+						JSON.stringify({ type: "resume_queue", activeSessionId: "target" }),
+					);
+					expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: false });
+					await reopened.session.waitForSessionInputIdle();
+					expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
+					expect(reopened.session.isQueuedWorkSuspended).toBe(true);
+				}
+			} finally {
+				warn.mockRestore();
+				reopened?.cleanup();
+				live.cleanup();
 			}
 		},
 	);

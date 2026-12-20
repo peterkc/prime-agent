@@ -1897,6 +1897,24 @@ describe("self-update daemon restart", () => {
 		).toEqual(staging ? ["stage_next_turn", "restore_actions", "resume_queue"] : ["restore_next_turn"]);
 	});
 
+	it("restores stopped update work without sending an automatic resume", async () => {
+		const manifest = createAcceptedRecoveryManifest();
+		const session = manifest.sessions[0];
+		const artifacts = join(dirname(projectDir), "session-artifacts", session.sessionId);
+		mkdirSync(artifacts, { recursive: true });
+		writeFileSync(join(artifacts, "user-stop"), "stopped\n");
+		mockState.prepareManifest = manifest;
+		await performUpdateAndRunCoordinator();
+		expect(mockState.lastCoordinatorStatus).toMatchObject({
+			phase: "complete",
+			counts: { total: 1, restored: 1, resumed: 0, failed: 0 },
+		});
+		const restoreCommands = mockState.requestPayloads.map((request) => request.type);
+		expect(restoreCommands).toContain("restore_actions");
+		expect(restoreCommands).not.toContain("resume_queue");
+		expect(restoreCommands).not.toContain("prompt");
+	});
+
 	it.each([false, true])("#178 pins the continuation prompt only on capable peers (%s)", async (staging) => {
 		mockState.stagedNextTurnCapability = staging;
 		const manifest = createAcceptedRecoveryManifest();

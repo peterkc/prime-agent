@@ -371,6 +371,7 @@ import {
 	transitionSessionAction,
 	type WakePolicy,
 } from "./session-action-store.js";
+import { clearUserStop, persistUserStop, readUserStop } from "./session-input-stop.js";
 import type {
 	BranchSummaryEntry,
 	ChildUsageAttributionEntry,
@@ -2139,6 +2140,14 @@ export class AgentSession {
 		this._guardedFixture = config.guardedTurnFixture;
 		if (this._guardedFixture) this.agent.localResponseSource = this._selectGuardedTurn;
 		this.sessionManager = config.sessionManager;
+		const savedStop = readUserStop(this.sessionManager.getSessionArtifactDir());
+		this._sessionInputSuspendedForUserStop = savedStop.status !== "missing";
+		this._sessionInputPumpSuspended = this._sessionInputSuspendedForUserStop;
+		if (savedStop.status === "unreadable") {
+			console.warn(
+				`Warning: Could not read user stop record: ${this._asError(savedStop.error).message}. Session remains stopped.`,
+			);
+		}
 		this.settingsManager = config.settingsManager;
 		this._serviceTierPreference = config.serviceTierPreference ?? config.agent.state.serviceTier;
 		this._scopedModels = config.scopedModels ?? [];
@@ -9456,6 +9465,13 @@ export class AgentSession {
 
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
+		if (this._sessionInputSuspendedForUserStop) {
+			try {
+				clearUserStop(this.sessionManager.getSessionArtifactDir());
+			} catch (error) {
+				throw new Error("Could not clear user stop record. Session remains stopped.", { cause: error });
+			}
+		}
 		this._sessionInputPumpSuspended = false;
 		this._sessionInputSuspendedForUserStop = false;
 		this._sessionInputSuspendedForUpdateRestart = false;
@@ -9637,7 +9653,14 @@ export class AgentSession {
 		this._sessionInputPumpRequested = false;
 		this._sessionInputPumpEpoch++;
 		this._sessionInputPumpSuspended = true;
-		this._sessionInputSuspendedForUserStop ||= options.userStop === true;
+		if (options.userStop === true) {
+			this._sessionInputSuspendedForUserStop = true;
+			try {
+				persistUserStop(this.sessionManager.getSessionArtifactDir());
+			} catch (error) {
+				console.warn(`Warning: Could not persist user stop record: ${this._asError(error).message}`);
+			}
+		}
 		this._sessionInputSuspendedForUpdateRestart = false;
 		this._demoteRlmTerminalNoticeActions();
 		this._cancelSessionActions(
@@ -9765,7 +9788,6 @@ export class AgentSession {
 		this._sessionInputPumpRequested = false;
 		this._sessionInputPumpEpoch++;
 		this._sessionInputPumpSuspended = true;
-		this._sessionInputSuspendedForUserStop = false;
 		this._sessionInputSuspendedForUpdateRestart = true;
 		this._cancelPostCompactionContinue();
 		this.abortRetry();

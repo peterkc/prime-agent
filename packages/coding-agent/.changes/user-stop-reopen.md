@@ -1,0 +1,1 @@
+- Fixed held mesh follow-ups starting after a worker reopened a user-stopped session.

@@ -60,6 +60,8 @@ import {
 import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.js";
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
+import { readUserStop } from "./core/session-input-stop.js";
+import { getSessionArtifactPath } from "./core/session-manager.js";
 import { SettingsManager } from "./core/settings-manager.js";
 import {
 	DaemonCapabilityUnavailableError,
@@ -1326,15 +1328,21 @@ async function restoreDaemonUpdateRestartSession(
 			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 		}
 	}
+	const artifactDir = getSessionArtifactPath(
+		session.config.sessionDir ?? dirname(session.sessionFile),
+		session.sessionId,
+	);
+	// Restore queued actions even when a user stop prevents their automatic resume.
+	const stopped = readUserStop(artifactDir).status !== "missing";
 	const actions = session.queue.actions;
 	const restoredActions =
-		(stageNextTurn || (session.shouldResume && actions.actions.length > 0)) &&
+		(stageNextTurn || ((session.shouldResume || stopped) && actions.actions.length > 0)) &&
 		(await runStep({ type: "restore_actions", activeSessionId, snapshot: actions }, 30000));
 	if (stageNextTurn && !restoredActions) {
 		return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 	}
 	const restoredTerminalNotices = stageNextTurn && recovered.some(isRlmTerminalNotice);
-	if (session.shouldResume || restoredTerminalNotices) {
+	if (!stopped && (session.shouldResume || restoredTerminalNotices)) {
 		const needsContinuationPrompt =
 			session.wasStreaming ||
 			session.wasCompacting ||

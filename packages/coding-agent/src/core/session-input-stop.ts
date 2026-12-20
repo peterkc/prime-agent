@@ -1,0 +1,37 @@
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const filename = "user-stop";
+const contents = "stopped\n";
+
+type UserStopRecord = { status: "missing" } | { status: "stopped" } | { status: "unreadable"; error: unknown };
+
+export function readUserStop(artifactDir: string | undefined): UserStopRecord {
+	if (!artifactDir) return { status: "missing" };
+	try {
+		const path = join(artifactDir, filename);
+		const entry = lstatSync(path, { throwIfNoEntry: false });
+		if (!entry) return { status: "missing" };
+		if (!entry.isFile() || readFileSync(path, "utf8") !== contents) {
+			return { status: "unreadable", error: new Error("Incomplete or invalid stop record") };
+		}
+		return { status: "stopped" };
+	} catch (error) {
+		return { status: "unreadable", error };
+	}
+}
+
+export function persistUserStop(artifactDir: string | undefined): void {
+	if (!artifactDir) return;
+	mkdirSync(artifactDir, { recursive: true });
+	try {
+		// Create the marker at its final path. An interrupted write must still be read as stopped.
+		writeFileSync(join(artifactDir, filename), contents, { flag: "wx", mode: 0o600, flush: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	}
+}
+
+export function clearUserStop(artifactDir: string | undefined): void {
+	if (artifactDir) rmSync(join(artifactDir, filename), { force: true });
+}
