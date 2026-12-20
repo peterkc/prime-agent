@@ -3,7 +3,7 @@
     "invariant.aborted_stop_rollback": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-monitor.test.ts": {
-          "content_hash": "4a7fa9227ea20503dd64ef5aeb317b7c1efcc91e2a95634bdfb8a21dd1a6f290"
+          "content_hash": "9e762053d0cf3cd6cac1323391bd2b7c49d8f81278e52e1ee4991f8839020fce"
         }
       }
     },
