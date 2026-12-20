@@ -11,13 +11,14 @@ import {
 	resolveLocations,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
-import { DaemonError, request } from "./daemon/protocol.ts";
+import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
 async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	const [verb, ...rest] = args;
+	const send = (command: Command) => request(command, agentDir);
 	if (verb === "start") {
 		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), agentDir === undefined ? [] : [agentDir], {
 			detached: true,
@@ -54,7 +55,7 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 			allowPositionals: true,
 			options: { name: { type: "string" }, model: { type: "string" }, session: { type: "string" } },
 		});
-		return request({
+		return send({
 			type: "create",
 			cwd: process.cwd(),
 			name: values.name,
@@ -63,10 +64,10 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 			message: positionals.join(" ") || undefined,
 		});
 	}
-	if (verb === "stop") return request({ type: "shutdown" });
+	if (verb === "stop") return send({ type: "shutdown" });
 	if (verb === "status" || verb === "list") {
 		try {
-			return await request({ type: "list", ...(verb === "status" ? { status: true } : {}) });
+			return await send({ type: "list", ...(verb === "status" ? { status: true } : {}) });
 		} catch (error) {
 			if (
 				verb === "status" &&
@@ -81,10 +82,10 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	const [activeSessionId, ...message] = rest;
 	if (activeSessionId) {
 		if (verb === "wait" || verb === "kill" || verb === "restart")
-			return request({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
+			return send({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();
 		if (verb === "prompt" && message.length)
-			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
+			return send({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
 	throw new DaemonError(
 		"usage",

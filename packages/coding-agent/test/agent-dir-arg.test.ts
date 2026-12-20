@@ -106,6 +106,18 @@ describe("applyAgentDirArg", () => {
 		expect(process.env[ENV_AGENT_DIR]).toBeUndefined();
 	});
 
+	it.each(["", "  ", "dir\0suffix"])(
+		"refuses invalid --agent-dir input %j without changing the environment",
+		(input) => {
+			process.env[ENV_AGENT_DIR] = "/fallback";
+			expect(applyAgentDirArg(["--agent-dir", input])).toEqual({
+				kind: "error",
+				message: "--agent-dir must name a directory",
+			});
+			expect(process.env[ENV_AGENT_DIR]).toBe("/fallback");
+		},
+	);
+
 	it("reports a missing directory", () => {
 		expect(applyAgentDirArg(["--agent-dir"])).toEqual({
 			kind: "error",

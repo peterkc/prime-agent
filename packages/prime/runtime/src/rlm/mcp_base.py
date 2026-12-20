@@ -55,13 +55,10 @@ class McpToolError(RuntimeError):
 
 def _agent_dir() -> Path:
     """Resolve the Prime Agent config dir the same way the rest of the runtime does."""
-    raw = (
-        os.environ.get("PI_AGENT_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
-    )
+    raw = os.environ.get("PI_AGENT_CODING_AGENT_DIR")
     # resolve() so a relative env override reads auth.json from the right place,
     # not relative to the kernel's cwd.
-    return Path(raw).expanduser().resolve()
+    return Path(raw or Path.home() / ".prime" / "agent").expanduser().resolve()
 
 
 def _read_auth(provider: str) -> dict[str, Any] | None:

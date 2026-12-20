@@ -119,7 +119,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 });
 
 it.each(["prompt", "restart", "wait_for_idle", "abort"] as const)(
-	"pi-n5ryg.69.3: a mismatched %s cannot reopen a stopped worker",
+	"a mismatched %s cannot reopen a stopped worker",
 	async (type) => {
 		const launches: ChildProcess[] = [];
 		await start(() => {
@@ -146,7 +146,7 @@ it.each(["prompt", "restart", "wait_for_idle", "abort"] as const)(
 	},
 );
 
-it("pi-n5ryg.69.3: the interpreter matches before worker creation, but listing only selects the socket", async () => {
+it("the interpreter matches before worker creation, but listing only selects the socket", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);
 	const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;

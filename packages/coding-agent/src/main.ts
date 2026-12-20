@@ -89,7 +89,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
-import { isLocalPath, pathsEqual, resolvePath } from "./utils/paths.ts";
+import { canonicalizePath, isLocalPath, pathsEqual, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -958,10 +958,11 @@ async function runMain(
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
 			? sessionCwd
 			: undefined;
+	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	function takeStartupTrust(runtimeCwd: string) {
 		const prepared = startupTrust;
 		startupTrust = undefined;
-		return pathsEqual(runtimeCwd, cwd) ? prepared : undefined;
+		return sameStartupProject(runtimeCwd) ? prepared : undefined;
 	}
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
@@ -1168,7 +1169,7 @@ async function runMain(
 	}
 
 	// Remember only after the initial session opened and passed the startup refusal checks.
-	if (startupTrustUpdates && pathsEqual(sessionCwd, cwd)) trustStore.setMany(startupTrustUpdates);
+	if (startupTrustUpdates && sameStartupProject(sessionCwd)) trustStore.setMany(startupTrustUpdates);
 
 	// RPC refreshes catalogs here in the background; interactive mode starts its refresh after TUI initialization.
 	if (!offlineMode && appMode === "rpc") {

@@ -585,15 +585,12 @@ describe("pi-agent identity", () => {
 		expect(config.getAgentDir()).toBe(join(homedir(), ".prime", "agent"));
 	});
 
-	test.each(["", " "])(
-		"pi-n5ryg.69.3: refuses a blank agent folder instead of selecting the default (%j)",
-		(value) => {
-			vi.stubEnv("HOME", identityDir);
-			vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", value);
-			expect(() => config.getAgentDir()).toThrow("PI_AGENT_CODING_AGENT_DIR must name a directory");
-			expect(existsSync(join(identityDir, ".prime"))).toBe(false);
-		},
-	);
+	test.each(["", " "])("refuses a blank agent folder instead of selecting the default (%j)", (value) => {
+		vi.stubEnv("HOME", identityDir);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", value);
+		expect(() => config.getAgentDir()).toThrow("PI_AGENT_CODING_AGENT_DIR must name a directory");
+		expect(existsSync(join(identityDir, ".prime"))).toBe(false);
+	});
 
 	test.each([
 		["prime---agent", "PRIME_AGENT"],
@@ -696,7 +693,7 @@ test("AC-22: project settings follow only the independently configured folder an
 	expect(trusted.getProjectSettings()).toMatchObject({ theme: "light", sessionDir: "marked" });
 });
 
-describe("pi-n5ryg.69.3: the location resolver", () => {
+describe("the location resolver", () => {
 	const overrides = [
 		["CODING_AGENT_DIR", "directory", (result: config.ResolvedLocations) => result.agent],
 		["HOME", "directory", (result: config.ResolvedLocations) => result.product],
@@ -780,6 +777,11 @@ describe("pi-n5ryg.69.3: the location resolver", () => {
 		const current = config.resolveLocations({ agentDir: agent, agentSource: "flag", sessionDirFlag: defaultDir });
 		expect(current.agent).toEqual({ path: agent, source: "flag" });
 		expect(current.sessionRoot).toEqual({ path: defaultDir, source: "flag", layout: "flat" });
+		expect(config.locationEnvironment(current).PI_AGENT_CODING_AGENT_SESSION_DIR).toBe(defaultDir);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", undefined);
+		expect(
+			config.locationEnvironment(config.resolveLocations({ agentDir: agent })).PI_AGENT_CODING_AGENT_SESSION_DIR,
+		).toBeUndefined();
 		expect(() => config.resolveLocations({ agentDir: agent, sessionDirFlag: wrong })).toThrow("--session-dir");
 		config.withResolvedLocations(current, () => {
 			expect(config.getAgentDir()).toBe(agent);

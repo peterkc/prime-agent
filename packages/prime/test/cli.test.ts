@@ -10,6 +10,7 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -21,10 +22,19 @@ import { delimiter, dirname, join, relative } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
-import { ENV_AGENT_DIR, ModelRuntime, main, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+	ENV_AGENT_DIR,
+	ModelRuntime,
+	main,
+	ProjectTrustStore,
+	resolveLocations,
+	SessionManager,
+	withResolvedLocations,
+} from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { workerLocationFrame } from "../src/daemon/protocol.ts";
 
 const provider = "openai-codex";
 const freshCredential: OAuthCredential = {
@@ -336,7 +346,7 @@ describe("CLI HTTP dispatcher", () => {
 	);
 });
 
-it("pi-n5ryg.69.3: the packaged entry does not inherit RLM_MAX_DEPTH", async () => {
+it("the packaged entry does not inherit RLM_MAX_DEPTH", async () => {
 	vi.stubEnv("RLM_MAX_DEPTH", "0");
 	let seen: string | undefined = "not called";
 	await run([], async () => {
@@ -345,7 +355,7 @@ it("pi-n5ryg.69.3: the packaged entry does not inherit RLM_MAX_DEPTH", async () 
 	expect(seen).toBeUndefined();
 });
 
-it("pi-n5ryg.69.3: reports the stack of a non-daemon startup error", async () => {
+it("reports the stack of a non-daemon startup error", async () => {
 	const log = vi.spyOn(console, "error").mockImplementation(() => {});
 	function failDuringStartup(): never {
 		throw new Error("fixture startup error");
@@ -360,8 +370,11 @@ it("pi-n5ryg.69.3: reports the stack of a non-daemon startup error", async () =>
 // Only stop a hung test or launch. The assertions use process results, never elapsed time.
 const LAUNCH_HANG_GUARD_MS = 90_000;
 const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
-const binEntry = fileURLToPath(new URL("../../../node_modules/.bin/pi-agent", import.meta.url));
-const buildVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+// A clean npm ci runs before build:offline and does not link bins whose targets do not exist yet.
+const primeManifest = new URL("../package.json", import.meta.url);
+const primePackage = JSON.parse(readFileSync(primeManifest, "utf8"));
+const binEntry = fileURLToPath(new URL(primePackage.bin["pi-agent"], primeManifest));
+const buildVersion = primePackage.version;
 
 function put(path: string, data: string): void {
 	mkdirSync(dirname(path), { recursive: true });
@@ -668,13 +681,15 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 	});
 
 	it("AC-22: the coding-agent entry reports a LocationError without a stack", () => {
-		const entry = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+		const manifest = new URL("../../coding-agent/package.json", import.meta.url);
+		const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+		const entry = fileURLToPath(new URL(pkg.bin.pi, manifest));
 		const result = launch(["--version"], { PI_AGENT_MODELS_FILE: join(dir, "missing.json") }, "", undefined, entry);
 		expect(result.status, result.stderr).toBe(1);
 		expect(result.stderr.trim()).toMatch(/^PI_AGENT_MODELS_FILE must name an accessible input file:[^\r\n]+$/);
 	});
 
-	it("pi-n5ryg.69.3: prints the daemon connection error on one line", () => {
+	it("prints the daemon connection error on one line", () => {
 		const result = launch(["daemon", "list"]);
 		expect(result.status, result.stderr).toBe(1);
 		expect(result.stderr.trim()).toMatch(/^Error: connect ENOENT [^\r\n]*sdk-v1\.sock$/);
@@ -803,6 +818,36 @@ export default (pi) => pi.on("session_start", () => pi.events.emit("rebrand:read
 		expect(new ProjectTrustStore(shared).get(cwd)).toBe(true);
 	});
 
+	it("AC-22: opening a transcript through a project alias keeps the startup trust decision", () => {
+		const cwd = join(dir, "project");
+		const alias = join(dir, "project-alias");
+		const shared = join(dir, ".prime", "agent");
+		const receipts = join(dir, "trust-decisions");
+		seedModel(shared);
+		mkdirSync(cwd);
+		symlinkSync(cwd, alias, "dir");
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", ({ cwd }) => {
+	appendFileSync(${JSON.stringify(receipts)}, cwd + "\\n");
+	return { trusted: "yes", remember: true };
+});`,
+		);
+		const source = SessionManager.create(alias, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(
+			readFileSync(receipts, "utf8")
+				.trim()
+				.split("\n")
+				.map((path) => realpathSync(path)),
+		).toEqual([realpathSync(cwd)]);
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(true);
+	});
+
 	it("AC-22: opening a different project does not decide trust in the startup cwd without a sessionDir", () => {
 		const start = join(dir, "project");
 		const other = join(dir, "other-project");
@@ -838,6 +883,25 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 		expect(hosted.sessionPath).toContain(`${root}/`);
 		expect(existsSync(ignored)).toBe(false);
 	});
+
+	it.each(["original-sessions", null])(
+		"keeps the bound session selector %j when forming a worker frame",
+		(snapshot) => {
+			const settings = join(dir, "selected-settings.json");
+			put(settings, snapshot === null ? "{}" : JSON.stringify({ sessionDir: snapshot }));
+			vi.stubEnv("PI_AGENT_SETTINGS_FILE", settings);
+			const locations = resolveLocations();
+			withResolvedLocations(
+				locations,
+				() => {
+					put(settings, '{"sessionDir":"edited-sessions"}');
+					expect(workerLocationFrame(locations).sessionSetting).toBe(snapshot ?? undefined);
+				},
+				snapshot,
+			);
+			expect(workerLocationFrame(locations).sessionSetting).toBe("edited-sessions");
+		},
+	);
 
 	it("AC-22: the worker keeps the accepted flat layout if selected settings change before it opens", () => {
 		const cwd = join(dir, "project");
@@ -891,6 +955,7 @@ export default (pi) => {
 	it.each([
 		["--mode", "rpc"],
 		["daemon", "start"],
+		["daemon", "create"],
 	])("AC-22: a file selected by --agent-dir refuses before startup (%j)", (...args) => {
 		const file = join(dir, "not-an-agent-folder");
 		put(file, "unchanged");
@@ -900,6 +965,20 @@ export default (pi) => {
 		expect(readFileSync(file, "utf8")).toBe("unchanged");
 		expect(existsSync(join(dir, ".pi-agent"))).toBe(false);
 		expect(existsSync(join(dir, ".prime"))).toBe(false);
+	});
+
+	it("AC-22: daemon location comparison accepts aliases for the same paths", () => {
+		const shared = join(dir, ".prime", "agent");
+		const product = join(dir, "product");
+		const alias = join(dir, "product-alias");
+		seedModel(shared);
+		mkdirSync(product);
+		symlinkSync(product, alias, "dir");
+		startDaemon({ PI_AGENT_HOME: product });
+		const session = JSON.parse(
+			successful(["daemon", "create", "--model", "fixture-model"], { PI_AGENT_HOME: alias }),
+		);
+		expect(session.sessionPath).toContain(`${join(product, "sessions")}/`);
 	});
 
 	it("AC-22: a daemon compares home-expanded settings paths before creating a worker", () => {

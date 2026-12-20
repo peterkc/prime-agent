@@ -29,13 +29,7 @@ import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
-import {
-	APP_NAME,
-	getSessionDirOverride,
-	getSessionLocation,
-	getSessionsDir,
-	type SessionLocation,
-} from "../config.ts";
+import { APP_NAME, getSessionLocation, getSessionsDir, type SessionLocation } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
 	type BashExecutionMessage,
@@ -2112,8 +2106,13 @@ export class SessionManager {
 		signal?: AbortSignal,
 		storage?: SessionStorageBackend,
 	): Promise<SessionInfo[]> {
-		const customSessionDir =
-			typeof sessionDirOrOnProgress === "string" ? normalizePath(sessionDirOrOnProgress) : getSessionDirOverride();
+		let customSessionDir: string | undefined;
+		if (typeof sessionDirOrOnProgress === "string") {
+			customSessionDir = normalizePath(sessionDirOrOnProgress);
+		} else {
+			const location = getSessionLocation(process.cwd());
+			if (location.layout === "flat") customSessionDir = location.path;
+		}
 		const progress =
 			typeof sessionDirOrOnProgress === "function"
 				? sessionDirOrOnProgress

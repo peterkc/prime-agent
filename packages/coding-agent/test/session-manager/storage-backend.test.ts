@@ -61,7 +61,7 @@ function usage(manager: SessionManager): number {
 
 describe("SessionManager host storage backend pi-n5ryg.4.12", () => {
 	it.each(["default", "off-root", "explicit default pathname"] as const)(
-		"pi-n5ryg.69.3: keeps the session directory layout when hosted storage uses %s",
+		"keeps the session directory layout when hosted storage uses %s",
 		(mode) => {
 			const cwd = mkdtempSync(join(tmpdir(), "storage-layout-"));
 			onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));

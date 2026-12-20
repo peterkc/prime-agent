@@ -1087,7 +1087,7 @@ return [...new Set(await Promise.all(names.map(async (name) => (await describeNa
 		expect(getMessageText(toolResult(harness, "tool_search"))).toBe("No matching tools found.");
 	});
 
-	it("pi-n5ryg.69.3: an empty /mcp status names the selected global and project config paths", async () => {
+	it("an empty /mcp status names the selected global and project config paths", async () => {
 		const harness = await createHarness({ extensionFactories: [createMcpExtension()] });
 		harnesses.push(harness);
 		try {

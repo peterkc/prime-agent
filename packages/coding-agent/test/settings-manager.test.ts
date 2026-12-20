@@ -769,7 +769,7 @@ describe("SettingsManager", () => {
 	});
 
 	describe("private changelog markers", () => {
-		it("pi-n5ryg.69.3: marker reads do not create a missing product home", () => {
+		it("marker reads do not create a missing product home", () => {
 			const product = join(testDir, "product");
 			vi.stubEnv("PI_AGENT_HOME", product);
 			const manager = SettingsManager.create(projectDir, agentDir);
@@ -777,7 +777,7 @@ describe("SettingsManager", () => {
 			expect(existsSync(product)).toBe(false);
 		});
 
-		it("pi-n5ryg.69.3: warns once if a marker cannot be read or written", () => {
+		it("warns once if a marker cannot be read or written", () => {
 			const product = join(testDir, "product");
 			vi.stubEnv("PI_AGENT_HOME", product);
 			mkdirSync(join(product, "changelog-versions.json"), { recursive: true });
@@ -794,7 +794,7 @@ describe("SettingsManager", () => {
 			}
 		});
 
-		it("pi-n5ryg.69.3: keeps markers in the supplied memory storage", () => {
+		it("keeps markers in the supplied memory storage", () => {
 			const product = join(testDir, "product");
 			vi.stubEnv("PI_AGENT_HOME", product);
 			const storage = new InMemorySettingsStorage();
@@ -809,25 +809,22 @@ describe("SettingsManager", () => {
 			expect(existsSync(product)).toBe(false);
 		});
 
-		it.each(["{", "null"])(
-			"pi-n5ryg.69.3: ignores and replaces a corrupt marker (%s) without changing settings",
-			(corrupt) => {
-				const product = join(testDir, "product");
-				vi.stubEnv("PI_AGENT_HOME", product);
-				mkdirSync(product);
-				const path = join(product, "changelog-versions.json");
-				const settings = join(agentDir, "settings.json");
-				const original = '{"lastChangelogVersion":"legacy"}';
-				writeFileSync(settings, original);
-				writeFileSync(path, corrupt);
-				const manager = SettingsManager.create(projectDir, agentDir);
-				expect(manager.getLastChangelogVersion()).toBeUndefined();
-				expect(readFileSync(path, "utf8")).toBe(corrupt);
-				manager.setLastChangelogVersion("1.0.0");
-				expect(SettingsManager.create(projectDir, agentDir).getLastChangelogVersion()).toBe("1.0.0");
-				expect(readFileSync(settings, "utf8")).toBe(original);
-			},
-		);
+		it.each(["{", "null"])("ignores and replaces a corrupt marker (%s) without changing settings", (corrupt) => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			mkdirSync(product);
+			const path = join(product, "changelog-versions.json");
+			const settings = join(agentDir, "settings.json");
+			const original = '{"lastChangelogVersion":"legacy"}';
+			writeFileSync(settings, original);
+			writeFileSync(path, corrupt);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLastChangelogVersion()).toBeUndefined();
+			expect(readFileSync(path, "utf8")).toBe(corrupt);
+			manager.setLastChangelogVersion("1.0.0");
+			expect(SettingsManager.create(projectDir, agentDir).getLastChangelogVersion()).toBe("1.0.0");
+			expect(readFileSync(settings, "utf8")).toBe(original);
+		});
 	});
 
 	describe("getSessionDir", () => {

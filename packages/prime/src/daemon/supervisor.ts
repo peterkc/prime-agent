@@ -620,13 +620,24 @@ export async function supervise(
 					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
 					const project = clientLocations.project;
 					const clientSessionSetting = clientLocations.sessionSetting;
-					const paths: Readonly<Record<string, string | undefined>> = selection;
+					const paths: Readonly<Record<string, string>> = selection;
 					const selectorsMatch = (left: string | undefined, right: string | undefined) =>
-						cwd && left !== undefined && right !== undefined
-							? resolve(cwd, left) === resolve(cwd, right)
-							: left === right;
+						left === right ||
+						(cwd !== undefined &&
+							left !== undefined &&
+							right !== undefined &&
+							canonicalSessionPath(resolve(cwd, left)) === canonicalSessionPath(resolve(cwd, right)));
 					const mismatch =
-						Object.keys(paths).find((key) => paths[key] !== clientLocations[key]) ??
+						Object.keys(paths).find((key) => {
+							const left = paths[key];
+							const right = clientLocations[key];
+							return (
+								left !== right &&
+								(key === "sessionLayout" ||
+									right === undefined ||
+									canonicalSessionPath(left) !== canonicalSessionPath(right))
+							);
+						}) ??
 						(!selectorsMatch(clientSessionSetting, sessionSetting) ? "sessionSetting" : undefined) ??
 						(!selectorsMatch(project, projectSelector) ? "project" : undefined);
 					if (mismatch) {

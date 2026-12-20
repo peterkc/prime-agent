@@ -17,7 +17,14 @@ import {
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { APP_NAME, ENV_AGENT_DIR, getSessionRoot, getSessionsDir, projectSessionLocation } from "../../src/config.ts";
+import {
+	APP_NAME,
+	ENV_AGENT_DIR,
+	getSessionRoot,
+	getSessionsDir,
+	LocationError,
+	projectSessionLocation,
+} from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
@@ -621,7 +628,7 @@ describe("SessionManager listing abort", () => {
 	});
 });
 
-describe("pi-n5ryg.69.3: public SessionManager location selection", () => {
+describe("public SessionManager location selection", () => {
 	let root: string;
 	beforeEach(() => {
 		root = mkdtempSync(join(tmpdir(), "pi-session-resolver-"));
@@ -667,6 +674,24 @@ describe("pi-n5ryg.69.3: public SessionManager location selection", () => {
 		writeFileSync(selected, '{"sessionDir":"./private-sessions"}');
 		vi.stubEnv("PI_AGENT_SETTINGS_FILE", selected);
 		expect(SessionManager.create(cwd).getSessionDir()).toBe(join(cwd, "private-sessions"));
+	});
+
+	it("lists all sessions from selected settings and refuses an invalid selection", async () => {
+		const home = join(root, "product");
+		const selected = join(root, "chosen.json");
+		const sessions = join(root, "transcripts");
+		vi.stubEnv("PI_AGENT_HOME", home);
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", selected);
+		writeFileSync(selected, JSON.stringify({ sessionDir: sessions }));
+		const session = SessionManager.create(process.cwd());
+		session.appendMessage(userMsg("fixture"));
+		expect((await SessionManager.listAll()).map(({ id }) => id)).toEqual([session.getSessionId()]);
+		const wrong = join(root, "file");
+		writeFileSync(wrong, "marker");
+		writeFileSync(selected, JSON.stringify({ sessionDir: wrong }));
+		await expect(SessionManager.listAll()).rejects.toBeInstanceOf(LocationError);
+		expect((await SessionManager.listAll(sessions)).map(({ id }) => id)).toEqual([session.getSessionId()]);
+		expect(existsSync(home)).toBe(false);
 	});
 
 	it("refuses a wrong-kind environment override without opening the default root", async () => {

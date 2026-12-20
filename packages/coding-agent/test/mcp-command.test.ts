@@ -46,7 +46,7 @@ describe("pi mcp", () => {
 		bad: { args: ["no command"] },
 	};
 
-	it("pi-n5ryg.69.3: shows the selected MCP paths in help", async () => {
+	it("shows the selected MCP paths in help", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-mcp-help-"));
 		dirs.push(root);
 		const global = join(root, "alternate-mcp.json");

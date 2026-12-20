@@ -29,7 +29,7 @@ describe("createAgentSession session manager defaults", () => {
 		}
 	});
 
-	it("pi-n5ryg.69.3: keeps default persisted sessions in the product home when agentDir changes", async () => {
+	it("keeps default persisted sessions in the product home when agentDir changes", async () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeTruthy();
 
@@ -51,7 +51,7 @@ describe("createAgentSession session manager defaults", () => {
 		session.dispose();
 	});
 
-	it("pi-n5ryg.69.3: honors a flat session directory override without moving the agent folder", async () => {
+	it("honors a flat session directory override without moving the agent folder", async () => {
 		const sessions = join(tempDir, "override");
 		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
 		const { session } = await createAgentSession({
@@ -67,36 +67,33 @@ describe("createAgentSession session manager defaults", () => {
 		}
 	});
 
-	it.each(["yes", "no"] as const)(
-		"pi-n5ryg.69.3: final SDK trust %s controls the session directory",
-		async (decision) => {
-			const local = join(cwd, ".prime", "agent");
-			mkdirSync(local, { recursive: true });
-			const target = join(cwd, "project-sessions");
-			writeFileSync(join(local, "settings.json"), JSON.stringify({ sessionDir: target }));
-			mkdirSync(join(agentDir, "extensions"));
-			writeFileSync(
-				join(agentDir, "extensions", "trust.ts"),
-				`export default (pi) => pi.on("project_trust", () => ({trusted: ${JSON.stringify(decision)}}));`,
-			);
-			new ProjectTrustStore(agentDir).set(cwd, decision === "no");
-			const { session } = await createAgentSession({
-				cwd,
-				agentDir,
-				model: getModel("anthropic", "claude-sonnet-4-6")!,
-			});
-			try {
-				const selected = session.sessionManager.getSessionDir();
-				if (decision === "yes") expect(selected).toBe(target);
-				else expect(selected).toContain(`${join(process.env.PI_AGENT_HOME!, "sessions")}/`);
-			} finally {
-				session.dispose();
-			}
-		},
-	);
+	it.each(["yes", "no"] as const)("final SDK trust %s controls the session directory", async (decision) => {
+		const local = join(cwd, ".prime", "agent");
+		mkdirSync(local, { recursive: true });
+		const target = join(cwd, "project-sessions");
+		writeFileSync(join(local, "settings.json"), JSON.stringify({ sessionDir: target }));
+		mkdirSync(join(agentDir, "extensions"));
+		writeFileSync(
+			join(agentDir, "extensions", "trust.ts"),
+			`export default (pi) => pi.on("project_trust", () => ({trusted: ${JSON.stringify(decision)}}));`,
+		);
+		new ProjectTrustStore(agentDir).set(cwd, decision === "no");
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getModel("anthropic", "claude-sonnet-4-6")!,
+		});
+		try {
+			const selected = session.sessionManager.getSessionDir();
+			if (decision === "yes") expect(selected).toBe(target);
+			else expect(selected).toContain(`${join(process.env.PI_AGENT_HOME!, "sessions")}/`);
+		} finally {
+			session.dispose();
+		}
+	});
 
 	it.each([true, false])(
-		"pi-n5ryg.69.3: a supplied loader still leaves SDK settings subject to saved trust (%s)",
+		"a supplied loader still leaves SDK settings subject to saved trust (%s)",
 		async (trusted) => {
 			const local = join(cwd, ".prime", "agent");
 			mkdirSync(local, { recursive: true });
@@ -131,7 +128,7 @@ describe("createAgentSession session manager defaults", () => {
 		},
 	);
 
-	it("pi-n5ryg.69.3: trust and settings resolve a relative project folder from the same symlinked cwd", async () => {
+	it("trust and settings resolve a relative project folder from the same symlinked cwd", async () => {
 		const container = join(tempDir, "alias");
 		const linkedCwd = join(container, "link");
 		const selectedProject = join(container, "local-resources");

@@ -212,7 +212,7 @@ export function locationEnvironment(locations: ResolvedLocations): NodeJS.Proces
 		[`${ENV_PREFIX}_KERNEL_PYTHON`]: locations.kernelPython,
 	};
 	for (const [variable, location] of Object.entries(overrides)) {
-		if (location.source === "environment") env[variable] = location.path;
+		if (location.source === "environment" || location.source === "flag") env[variable] = location.path;
 	}
 	for (const key of Object.keys(agentFiles) as AgentLocation[]) {
 		const location = locations.files[key];
@@ -221,8 +221,12 @@ export function locationEnvironment(locations: ResolvedLocations): NodeJS.Proces
 	return env;
 }
 
-/** Only a user-selected settings file can supply a global session root. */
+/** Only a user-selected settings file can supply a global session root. Workers keep the accepted selector. */
 export function readSelectedSettingsSessionDir(settings: SelectedLocation): string | undefined {
+	const scope = locationsScope.getStore();
+	if (scope?.locations.files.settings === settings && scope.sessionSetting !== undefined) {
+		return scope.sessionSetting ?? undefined;
+	}
 	if (settings.source !== "environment") return undefined;
 	let data: unknown;
 	try {
