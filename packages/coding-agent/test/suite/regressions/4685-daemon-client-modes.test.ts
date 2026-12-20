@@ -372,7 +372,7 @@ describe("ENG-4685 daemon-backed client modes", () => {
 				success: !stopped,
 				...(stopped
 					? {
-							error: expect.stringContaining("session is stopped"),
+							error: expect.stringContaining("This session is stopped. Disconnect the RPC client"),
 						}
 					: {}),
 			});

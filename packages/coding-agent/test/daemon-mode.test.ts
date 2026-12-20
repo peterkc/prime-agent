@@ -7162,9 +7162,11 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each([
-		["interactive", true],
-		[undefined, false],
-	] as const)("#376 reopens a stopped session and handles a direct prompt (source=%s)", async (source, admitted) => {
+		["prompt", "interactive", true],
+		["prompt", undefined, false],
+		["steer", undefined, true],
+		["follow_up", undefined, true],
+	] as const)("#376 handles %s (source=%s) after reopening a stopped session", async (type, source, admitted) => {
 		const fixture = await liveFixture();
 		const { live, h, state } = fixture;
 		let reopened: Harness | undefined;
@@ -7181,14 +7183,14 @@ describe("mesh worker persistence", () => {
 			const write = h.socket.write;
 			h.socket.write = (data) => {
 				const written = write(data);
-				if (h.frames().at(-1)?.id === "reopened-prompt") responseWritten.resolve();
+				if (h.frames().at(-1)?.id === "reopened-input") responseWritten.resolve();
 				return written;
 			};
 			await h.internals.handleLine(
 				h.client,
 				JSON.stringify({
-					id: "reopened-prompt",
-					type: "prompt",
+					id: "reopened-input",
+					type,
 					activeSessionId: "target",
 					message: "reply",
 					source,
@@ -7196,11 +7198,11 @@ describe("mesh worker persistence", () => {
 			);
 			await responseWritten.promise;
 			await reopened.session.waitForSessionInputIdle();
-			const response = h.frames().find((frame) => frame.id === "reopened-prompt");
+			const response = h.frames().find((frame) => frame.id === "reopened-input");
 			expect(response).toMatchObject(
 				admitted
-					? { success: true }
-					: { success: false, error: expect.stringContaining("queued session input is suspended") },
+					? { command: type, success: true }
+					: { command: type, success: false, error: expect.stringContaining("queued session input is suspended") },
 			);
 			expect(reopened.eventsOfType("agent_start")).toHaveLength(admitted ? 1 : 0);
 			expect(reopened.session.isQueuedWorkSuspended).toBe(!admitted);

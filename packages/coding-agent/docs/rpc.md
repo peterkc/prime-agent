@@ -39,7 +39,7 @@ In particular, Node `readline` is not protocol-compliant for RPC mode because it
 
 ### Prompting
 
-RPC `prompt`, `steer`, and `follow_up` return an error while a user stop is in effect. To lift the stop, send a prompt from the terminal UI or run `prime-agent -p --resume <session> <prompt>`.
+RPC `prompt`, `steer`, and `follow_up` return an error while a user stop is in effect. To lift the stop, disconnect the RPC client first. Then send a prompt from the terminal UI or run `prime-agent -p --resume <session> <prompt>`.
 
 #### prompt
 

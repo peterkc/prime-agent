@@ -1,6 +1,7 @@
 - Fixed interactive stops so held messages wait for new input after a worker reopen, including an update relaunch.
 - Fixed print mode so a prompt resumes a stopped session.
 - Changed RPC input to respect saved stops, except that older RPC clients can still lift them with unmarked steering and follow-up messages.
+- Documented that an abort from an older RPC client saves a user stop on a new daemon, blocking its next RPC prompt until the user resumes the session.
 - Changed RPC abort to cancel work without saving a user stop.
 - Changed ACP close and cancel to save an interactive stop.
 - Changed session termination from the CLI or agents view to preserve any earlier stop without saving a new one.
