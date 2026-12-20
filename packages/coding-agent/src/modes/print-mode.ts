@@ -9,6 +9,7 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.js";
 import { type AgentAutonomousStatus, type AutonomousLimitReason, autonomousLimitReason } from "../core/autonomous.js";
+import { isCompactionOutcomeMessage } from "../core/messages.js";
 import { flushRawStdout, writeRawStdout } from "../core/output-guard.js";
 import { killTrackedDetachedChildren } from "../utils/shell.js";
 import { InProcessAgentConnection } from "./agent-connection/in-process-agent-connection.js";
@@ -102,8 +103,17 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		unsubscribe = connection.subscribe((event) => {
-			if (mode === "json" && event.type === "session_event") {
-				writeRawStdout(`${JSON.stringify(event.event)}\n`);
+			if (event.type === "session_event") {
+				if (mode === "json") writeRawStdout(`${JSON.stringify(event.event)}\n`);
+				const sessionEvent = event.event;
+				if (
+					sessionEvent.type === "message_end" &&
+					isCompactionOutcomeMessage(sessionEvent.message) &&
+					sessionEvent.message.details.outcome === "skipped" &&
+					sessionEvent.message.details.stoppedForNoProgress === true
+				) {
+					exitCode = 1;
+				}
 			}
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
@@ -119,15 +129,8 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();
-		const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
-		if (
-			compactionOutcomes.some(
-				({ details }) => details.outcome === "skipped" && details.stoppedForNoProgress === true,
-			)
-		) {
-			exitCode = 1; // The no-progress governor halted the run, rather than just skipping a compaction.
-		}
 		if (mode === "text") {
+			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
 			if (primary?.role === "assistant") {
 				if (primary.stopReason === "error" || primary.stopReason === "aborted") {
 					console.error(primary.errorMessage || `Request ${primary.stopReason}`);

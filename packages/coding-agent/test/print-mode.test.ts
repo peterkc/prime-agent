@@ -9,7 +9,7 @@ import {
 	createRefinementOutcomeMessage,
 	createSessionSlashCommandResultMessage,
 } from "../src/core/messages.js";
-import type { SessionShutdownEvent } from "../src/index.js";
+import type { AgentSessionEventListener, SessionShutdownEvent } from "../src/index.js";
 import { selectHeadlessTerminalResult } from "../src/modes/headless-completion.js";
 import { runPrintMode } from "../src/modes/print-mode.js";
 
@@ -38,7 +38,7 @@ type FakeSession = {
 	messages: AgentMessage[];
 	extensionRunner: FakeExtensionRunner;
 	bindExtensions: ReturnType<typeof vi.fn>;
-	subscribe: ReturnType<typeof vi.fn>;
+	subscribe: ReturnType<typeof vi.fn<(listener: AgentSessionEventListener) => () => void>>;
 	prompt: ReturnType<typeof vi.fn>;
 	promptAndWait: ReturnType<typeof vi.fn>;
 	reload: ReturnType<typeof vi.fn>;
@@ -110,7 +110,7 @@ function createRuntimeHost(
 		messages: state.messages,
 		extensionRunner,
 		bindExtensions: vi.fn(async () => {}),
-		subscribe: vi.fn(() => () => {}),
+		subscribe: vi.fn((_listener: AgentSessionEventListener) => () => {}),
 		prompt: vi.fn(async () => {}),
 		promptAndWait: vi.fn(async () => {}),
 		reload: vi.fn(async () => {}),
@@ -179,6 +179,23 @@ const sessionCommandResult = (text: string, success: boolean) =>
 const compactionOutcome = (text: string, outcome: "skipped" | "failed") =>
 	createCompactionOutcomeMessage(text, { reason: "requested", outcome });
 
+const noProgressStop = (reason: "threshold" | "overflow" = "threshold") =>
+	createCompactionOutcomeMessage("Auto-compaction stopped", {
+		reason,
+		outcome: "skipped",
+		stoppedForNoProgress: true,
+	});
+
+function recordPromptMessages(session: FakeSession, messages: AgentMessage[]): void {
+	session.promptAndWait.mockImplementation(async () => {
+		const [listener] = session.subscribe.mock.calls[0];
+		for (const message of messages) {
+			session.state.messages.push(message);
+			listener({ type: "message_end", message });
+		}
+	});
+}
+
 const refinementOutcome = () =>
 	createRefinementOutcomeMessage({
 		id: "refine-1",
@@ -232,15 +249,28 @@ describe("runPrintMode exit codes", () => {
 		["json", "threshold"],
 		["json", "overflow"],
 	] as const)("#372: exits 1 in %s mode when the governor stops %s compaction", async (mode, reason) => {
-		const stop = createCompactionOutcomeMessage("Auto-compaction stopped", {
-			reason,
-			outcome: "skipped",
-			stoppedForNoProgress: true,
-		});
-		const runtimeHost = createRuntimeHost([stop]);
+		const runtimeHost = createRuntimeHost([]);
+		recordPromptMessages(runtimeHost.session, [noProgressStop(reason)]);
 		vi.spyOn(console, "error").mockImplementation(() => {});
 
-		await expect(run(runtimeHost, { mode })).resolves.toBe(1);
+		await expect(run(runtimeHost, { mode, initialMessage: "Run" })).resolves.toBe(1);
+	});
+
+	it.each([
+		["followed by a tool result", false, 1],
+		["only in saved history", true, 0],
+	] as const)("#372: handles a governor stop %s", async (_label, historical, expected) => {
+		const stop = noProgressStop();
+		const runtimeHost = createRuntimeHost(historical ? [stop] : []);
+		if (!historical) {
+			recordPromptMessages(runtimeHost.session, [
+				stop,
+				{ role: "toolResult", toolCallId: "read-1", toolName: "read", content: [], isError: false, timestamp: 0 },
+			]);
+		}
+		vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(run(runtimeHost, { mode: "text", initialMessage: "Run" })).resolves.toBe(expected);
 	});
 
 	it.each([
