@@ -4,17 +4,20 @@
  */
 
 import {
+	type Api,
 	type AssistantMessage,
 	type ClientIdentity,
 	EventStream,
 	getCurrentTools,
 	getToolStateChanges,
+	type Model,
 	mergeClientIdentity,
 	normalizeContext,
 	PI_ATTRIBUTION,
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
+	type TranscriptContext,
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
@@ -33,6 +36,10 @@ import type {
 } from "./types.ts";
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
+
+// Internal coding-agent request policy, not a provider or extension contract.
+const projectedRequestPolicy = Symbol.for("peterkc/prime-agent.projected-request-policy");
+type ProjectedRequestPolicy = (context: TranscriptContext, model: Model<Api>) => boolean;
 
 /**
  * Request identity of agent loops: pi-ai's defaults with provider attribution to pi. `AgentLoopConfig.identity`
@@ -233,15 +240,7 @@ async function runLoop(
 				},
 				signal,
 			);
-			if (requestUpdate?.action === "end") {
-				// A refusal ends the continuation, not inputs queued while preparation ran.
-				// Reuse the open turn for those inputs, without repeating preparation or turn_start.
-				lastCompletedTurn = undefined;
-				pendingMessages = (await config.getSteeringMessages?.()) || [];
-				if (pendingMessages.length > 0) continue;
-				break;
-			}
-			if (requestUpdate) {
+			if (requestUpdate && requestUpdate.action !== "end") {
 				currentContext = requestUpdate.context ?? currentContext;
 				config = {
 					...config,
@@ -255,8 +254,28 @@ async function runLoop(
 				};
 			}
 
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const transcript =
+				requestUpdate?.action === "end" ? undefined : await prepareStreamContext(currentContext, config, signal);
+			const policy = (requestUpdate as { [projectedRequestPolicy]?: ProjectedRequestPolicy } | undefined)?.[
+				projectedRequestPolicy
+			];
+			if (!transcript || policy?.(transcript, config.model) === false) {
+				// A refusal ends the continuation, not inputs queued while preparation ran.
+				// Reuse the open turn for those inputs, without repeating preparation or turn_start.
+				lastCompletedTurn = undefined;
+				pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (pendingMessages.length > 0) continue;
+				break;
+			}
+
+			const message = await streamAssistantResponse(
+				currentContext,
+				config,
+				signal,
+				emit,
+				streamFunction,
+				transcript,
+			);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -395,24 +414,25 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
+async function prepareStreamContext(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): Promise<TranscriptContext> {
+	const messages = config.transformContext
+		? await config.transformContext(context.messages, signal)
+		: context.messages;
+	return normalizeContext({ messages: await config.convertToLlm(messages) });
+}
+
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
+	llmContext: TranscriptContext,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
-
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
-
-	const llmContext = normalizeContext({ messages: llmMessages });
-
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;

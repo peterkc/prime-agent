@@ -344,43 +344,49 @@ worker = asyncio.create_task(send_later())`,
 	});
 });
 
-it.each(["idle", "routed", "injected", "before cutoff"] as const)("#372 native family message: %s", async (arrival) => {
-	const { faux, runtime } = await models(cutoffModel);
-	const fixture = cutoffFixture(dir, agent, faux, arrival === "routed", cleanups);
-	const host = await open("receiver", runtime, faux.getModel());
-	await fixture.bind(host);
-	const marker = "new family work";
-	const handlers = familyMessageHostHandlers(
-		() => saved("sender"),
-		async () => [wrap(host.current(), "sibling")],
-	);
-	const admit = async () => {
-		const receipt = await send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: marker });
-		expect(receipt).toMatchObject({ deliveryStatus: arrival === "idle" ? "delivered" : "queued" });
-	};
-	if (arrival !== "before cutoff") fixture.resumeBy(marker);
-	if (arrival === "routed") beforeFourthCompaction(fixture, admit);
-	if (arrival === "injected" || arrival === "before cutoff") {
-		fixture.hooks.turnEnd = async (request) => {
-			if (request === (arrival === "injected" ? 6 : 5)) await admit();
+it.each(["idle", "routed", "injected", "filtered", "before cutoff"] as const)(
+	"#372 native family message: %s",
+	async (arrival) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, arrival === "routed", cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		const marker = "new family work";
+		const handlers = familyMessageHostHandlers(
+			() => saved("sender"),
+			async () => [wrap(host.current(), "sibling")],
+		);
+		const admit = async () => {
+			const receipt = await send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: marker });
+			expect(receipt).toMatchObject({ deliveryStatus: arrival === "idle" ? "delivered" : "queued" });
 		};
-	}
-	await host.session.prompt("Read all three files before answering.");
-	if (arrival === "idle") {
-		fixture.assertCutoff();
-		expect(fixture.requests).toHaveLength(6);
-		await admit();
-	}
-	await host.inputController.waitForIdle();
-	if (arrival === "before cutoff") {
-		expect(fixture.requests).toHaveLength(6);
-		expect(JSON.stringify(fixture.requests[5].context.messages)).toContain(marker);
-	} else {
-		fixture.expectInput(marker);
-	}
-	fixture.assertCutoff();
-	expect(received(host.session)).toMatchObject([{ details: { message: marker } }]);
-});
+		if (arrival !== "before cutoff") fixture.resumeBy(marker);
+		if (arrival === "filtered") fixture.hooks.omit = marker;
+		if (arrival === "routed") beforeFourthCompaction(fixture, admit);
+		if (arrival === "injected" || arrival === "filtered" || arrival === "before cutoff") {
+			fixture.hooks.turnEnd = async (request) => {
+				if (request === (arrival === "before cutoff" ? 5 : 6)) await admit();
+			};
+		}
+		await host.session.prompt("Read all three files before answering.");
+		if (arrival === "idle") {
+			fixture.assertCutoff();
+			expect(fixture.requests).toHaveLength(6);
+			await admit();
+		}
+		await host.inputController.waitForIdle();
+		if (arrival === "before cutoff" || arrival === "filtered") {
+			expect(fixture.requests).toHaveLength(6);
+			const last = JSON.stringify(fixture.requests[5].context.messages);
+			if (arrival === "filtered") expect(last).not.toContain(marker);
+			else expect(last).toContain(marker);
+		} else {
+			fixture.expectInput(marker);
+		}
+		fixture.assertCutoff(arrival === "injected" ? 0 : 1);
+		expect(received(host.session)).toMatchObject([{ details: { message: marker } }]);
+	},
+);
 
 it.each([false, true])("#372 keeps a live extension lookalike without a wake (user queued: %s)", async (queued) => {
 	const { faux, runtime } = await models(cutoffModel);
@@ -407,6 +413,10 @@ it.each([false, true])("#372 keeps a live extension lookalike without a wake (us
 	};
 	if (queued)
 		beforeFourthCompaction(fixture, async () => {
+			fixture.hooks.extension!.sendMessage(
+				{ customType: "next-turn-note", content: "ready note", display: true },
+				{ deliverAs: "nextTurn" },
+			);
 			emitLookalike();
 			await host.session.prompt("ready user input", { streamingBehavior: "followUp" });
 		});
@@ -418,11 +428,85 @@ it.each([false, true])("#372 keeps a live extension lookalike without a wake (us
 	const [native, extension] = received(host.session);
 	expect(received(host.session)).toHaveLength(2);
 	expect(extension).toMatchObject({ customType: native.customType, content: native.content, details: native.details });
-	if (queued) fixture.expectInput("ready user input");
-	else expect(fixture.requests).toHaveLength(6);
+	if (queued) {
+		fixture.expectInput("ready user input");
+		expect(
+			fixture.requests[6].context.messages.filter((message) => JSON.stringify(message).includes("ready note")),
+		).toHaveLength(1);
+		expect(
+			host.session.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "next-turn-note"),
+		).toHaveLength(1);
+	} else expect(fixture.requests).toHaveLength(6);
 	// Six old requests, the refused turn start, and only the user's five fresh requests.
 	expect(starts).toBe(queued ? 12 : 7);
 });
+
+it.each([
+	{ routed: false, native: false },
+	{ routed: false, native: true },
+	{ routed: true, native: false },
+	{ routed: true, native: true },
+])(
+	"#372 preserves a trigger cut ahead of a held note (routed: $routed, native: $native)",
+	async ({ routed, native }) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, routed, cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		await host.session.prompt("Read all three files before answering.");
+		await host.inputController.waitForIdle();
+		fixture.assertCutoff();
+		expect(fixture.requests).toHaveLength(6);
+		const trigger = "unserved trigger";
+		const note = `held note ${"z".repeat(12_000)}`;
+		fixture.hooks.extension!.sendMessage(
+			{ customType: "long-note", content: note, display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		const requests: string[][] = [];
+		faux.setResponses([
+			(context) => {
+				requests.push(
+					context.messages
+						.filter((message) => message.role === "user")
+						.map((message) => JSON.stringify(message.content)),
+				);
+				return fauxAssistantMessage("answered the retained trigger");
+			},
+		]);
+		if (native) {
+			const handlers = familyMessageHostHandlers(
+				() => saved("sender"),
+				async () => [wrap(host.current(), "sibling")],
+			);
+			await expect(
+				send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: trigger }),
+			).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		} else await host.session.prompt(trigger);
+		await host.inputController.waitForIdle();
+		expect(host.session.getLastAssistantText()).toBe("answered the retained trigger");
+		expect(requests).toHaveLength(1);
+		const positions = ["Stopped after three", trigger, "held note"].map((part) => {
+			const matches = requests[0].flatMap((text, index) => (text.includes(part) ? [index] : []));
+			expect(matches, part).toHaveLength(1);
+			return matches[0];
+		});
+		expect(positions).toEqual([...positions].sort((left, right) => left - right));
+		const entries = host.session.sessionManager.getEntries();
+		const writtenNote = entries.filter(
+			(entry) => entry.type === "custom_message" && entry.customType === "long-note",
+		);
+		expect(writtenNote).toHaveLength(1);
+		expect(entries.findLast((entry) => entry.type === "compaction")).toMatchObject({
+			firstKeptEntryId: writtenNote[0].id,
+		});
+		expect(
+			entries.filter((entry) => entry.type !== "compaction" && JSON.stringify(entry).includes(trigger)),
+		).toHaveLength(1);
+	},
+);
 
 it("#372 answers the held user then a recovered custom trigger without another wake", async () => {
 	const { faux, runtime } = await models(cutoffModel);

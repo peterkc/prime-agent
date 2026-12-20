@@ -1,1 +1,1 @@
-- After the automatic compaction cutoff, a user prompt, native agent message, Cotal message, heartbeat, or RLM child notice can start a fresh turn. Live extension messages stay in context but cannot resume the stopped turn. After a restart, each held turn-triggering custom message can start a fresh turn if it reaches the cutoff.
+- Fixed daemon prompts, agent and Cotal messages, heartbeats, and RLM child-terminal notices so they can start a fresh turn after the automatic compaction cutoff.

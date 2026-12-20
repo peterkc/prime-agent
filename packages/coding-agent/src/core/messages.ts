@@ -147,7 +147,7 @@ export function createCustomMessage(
 }
 
 /** Replace blocked images with the same model-visible text, collapsing consecutive placeholders. */
-export function blockImageContent(content: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
+function blockImageContent(content: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
 	if (!content.some((part) => part.type === "image")) return content;
 	const placeholder = "Image reading is disabled.";
 	const result: TextContent[] = [];

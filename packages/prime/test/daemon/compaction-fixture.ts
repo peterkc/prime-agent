@@ -39,6 +39,17 @@ export function cutoffFixture(
 			await hooks.compact?.(attempts);
 			return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
 		});
+		pi.on("context", (event) => {
+			if (hooks.omit)
+				return {
+					messages: event.messages.filter(
+						(message) =>
+							message.role !== "custom" ||
+							typeof message.content !== "string" ||
+							!message.content.includes(hooks.omit!),
+					),
+				};
+		});
 		pi.on("turn_end", async () => {
 			await hooks.turnEnd?.(requests.length);
 		});
@@ -51,6 +62,7 @@ export function cutoffFixture(
 	writeFileSync(join(agent, "extensions", "cutoff.ts"), `export default globalThis[${JSON.stringify(key)}];`);
 	for (const file of files) writeFileSync(join(dir, `${file}.txt`), `marker-${file} ${"x".repeat(4000)}`);
 	const hooks: {
+		omit?: string;
 		compact?: (attempt: number) => void | Promise<void>;
 		turnEnd?: (request: number) => void | Promise<void>;
 		extension?: ExtensionAPI;

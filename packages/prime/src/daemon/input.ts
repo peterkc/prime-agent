@@ -454,8 +454,7 @@ export class DaemonInput implements SessionInputController {
 				);
 				if (!chargeMiss) {
 					if (this.suspended === "restart") return;
-					// At cutoff, pi can persist an extension trigger as context without starting a turn.
-					// Leave nextTurn notes untouched and continue to any ready trigger.
+					// Pi already started and appended this context-only trigger. Only the held notes remain.
 					if (isWritten(trigger)) {
 						trigger.completed.resolve();
 						this.actions.delete(trigger.input);

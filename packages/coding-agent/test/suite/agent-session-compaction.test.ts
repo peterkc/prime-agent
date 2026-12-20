@@ -10,15 +10,19 @@ import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
 	type Model,
+	normalizeContext,
 	type SimpleStreamOptions,
+	type ToolResultMessage,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
+import { TestInputController } from "./input-controller-host.ts";
 
 type SessionWithCompactionInternals = {
 	_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
@@ -857,12 +861,81 @@ describe("AgentSession compaction characterization", () => {
 		}
 	});
 
-	it.each([true, false])("#372 counts only model-visible image changes (blocked: %s)", async (blockImages) => {
-		const changingImages: string[] = [];
-		const visibleImages: string[] = [];
-		const text = "x".repeat(4000);
+	it.each([
+		{
+			scenario: "SDK blocks new pixels",
+			blockImages: true,
+			vision: true,
+			rewrite: "none",
+			rawTextChanges: false,
+			novel: false,
+		},
+		{
+			scenario: "SDK retains new pixels",
+			blockImages: false,
+			vision: true,
+			rewrite: "none",
+			rawTextChanges: false,
+			novel: true,
+		},
+		{
+			scenario: "text-only model omits changing pixels",
+			blockImages: false,
+			vision: false,
+			rewrite: "none",
+			rawTextChanges: false,
+			novel: false,
+		},
+		{
+			scenario: "text-only model keeps changing text",
+			blockImages: false,
+			vision: false,
+			rewrite: "none",
+			rawTextChanges: true,
+			novel: true,
+		},
+		{
+			scenario: "turn-end edits redact changed results",
+			blockImages: true,
+			vision: true,
+			rewrite: "edit-redact",
+			rawTextChanges: true,
+			novel: false,
+		},
+		{
+			scenario: "turn-end edits describe changed screenshots",
+			blockImages: true,
+			vision: true,
+			rewrite: "edit-reveal",
+			rawTextChanges: false,
+			novel: true,
+		},
+		{
+			scenario: "context handler redacts changed results",
+			blockImages: true,
+			vision: true,
+			rewrite: "context-redact",
+			rawTextChanges: true,
+			novel: false,
+		},
+		{
+			scenario: "context handler adds visible detail",
+			blockImages: true,
+			vision: true,
+			rewrite: "context-reveal",
+			rawTextChanges: false,
+			novel: true,
+		},
+	])("#372 final transcript progress: $scenario", async ({ blockImages, vision, rewrite, rawTextChanges, novel }) => {
+		const visible: ToolResultMessage["content"][] = [];
+		const trace: string[] = [];
+		let results = 0;
+		const block = "x".repeat(4000);
+		const rewritten = () => [
+			{ type: "text" as const, text: `${block} ${rewrite.endsWith("reveal") ? results : "redacted"}` },
+		];
 		const harness = await createHarness({
-			models: [{ id: "faux-1", input: ["text", "image"], contextWindow: 6500, maxTokens: 100 }],
+			models: [{ id: "faux-1", input: vision ? ["text", "image"] : ["text"], contextWindow: 6500, maxTokens: 100 }],
 			settings: {
 				compaction: { keepRecentTokens: 2300, reserveTokens: 3500 },
 				images: { blockImages, autoResize: false },
@@ -873,19 +946,42 @@ describe("AgentSession compaction characterization", () => {
 					pi.registerTool({
 						name: "screenshot",
 						label: "Screenshot",
-						description: "Return a screenshot and repeated text.",
+						description: "Return a screenshot with text.",
 						parameters: Type.Object({}),
 						execute: async () => {
-							const data = Buffer.from(`image ${changingImages.length}`).toString("base64");
-							changingImages.push(data);
+							results++;
 							return {
 								content: [
-									{ type: "text", text },
-									{ type: "image", mimeType: "image/png", data },
+									{ type: "text", text: rawTextChanges ? `${block} ${results}` : block },
+									{
+										type: "image",
+										mimeType: "image/png",
+										data: Buffer.from(`image ${results}`).toString("base64"),
+									},
 								],
 								details: {},
 							};
 						},
+					});
+					pi.on("turn_end", (event) => {
+						const targetId = event.toolResultEntryIds[0];
+						if (targetId && rewrite.startsWith("edit-")) {
+							return { entries: [{ type: "context_edit", targetId, replacement: { content: rewritten() } }] };
+						}
+					});
+					pi.on("context", () => {
+						trace.push("context");
+					});
+					pi.on("context_with_system", (event) => {
+						trace.push("system");
+						if (!rewrite.startsWith("context-") || event.messages.at(-1)?.role !== "toolResult") return;
+						return {
+							messages: event.messages.map((message, index) =>
+								message.role === "toolResult" && index === event.messages.length - 1
+									? { ...message, content: rewritten() }
+									: message,
+							),
+						};
 					});
 					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
 						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
@@ -894,35 +990,179 @@ describe("AgentSession compaction characterization", () => {
 			],
 		});
 		harnesses.push(harness);
-		harness.session.agent.convertToLlm = (messages) => convertToLlm(messages, blockImages);
-		const respond = (context: TranscriptContext) => {
-			const result = context.messages.findLast((message) => message.role === "toolResult");
-			if (result) {
-				const imagePart = result.content[1];
-				visibleImages.push(imagePart.type === "image" ? imagePart.data : imagePart.text);
-			}
-			const timestamp = 1000;
-			return harness.faux.state.callCount === 9
-				? fauxAssistantMessage("image script complete", { timestamp })
-				: fauxAssistantMessage(fauxToolCall("screenshot", {}), { stopReason: "toolUse", timestamp });
-		};
-		harness.setResponses(Array.from({ length: 9 }, () => respond));
+		const agent = harness.session.agent;
+		agent.convertToLlm = (messages) => convertToLlm(messages, blockImages);
+		const stream = agent.streamFunction;
+		// The faux adapter applies the same model transform as a built-in adapter.
+		agent.streamFunction = (model, context, options) =>
+			stream(model, normalizeContext({ messages: transformMessages(context.messages, model) }), options);
+		harness.setResponses(
+			Array.from({ length: 9 }, () => (context: TranscriptContext) => {
+				trace.push("provider");
+				const result = context.messages.findLast((message) => message.role === "toolResult");
+				if (result) visible.push(result.content);
+				return harness.faux.state.callCount === 9
+					? fauxAssistantMessage("projection script complete", { timestamp: 1000 })
+					: fauxAssistantMessage(fauxToolCall("screenshot", {}), { stopReason: "toolUse", timestamp: 1000 });
+			}),
+		);
 
 		await harness.session.prompt("Check the screenshots.");
 
-		const compactions = harness
-			.eventsOfType("compaction_end")
-			.filter((event) => event.reason === "threshold" && event.result);
-		if (blockImages) {
-			expect(visibleImages).toHaveLength(4);
-			expect(new Set(visibleImages).size).toBe(1);
-			expect(new Set(changingImages).size).toBe(5);
-			expect(compactions).toHaveLength(4);
+		const requests = harness.faux.state.callCount;
+		// The durable redaction removes the image before token estimation, so it compacts one request later.
+		expect(requests).toBe(novel ? 9 : rewrite === "edit-redact" ? 6 : 5);
+		expect(new Set(visible.map((content) => JSON.stringify(content))).size).toBe(novel ? 8 : 1);
+		const dispatched = Array.from({ length: requests }, () => ["context", "system", "provider"]).flat();
+		expect(trace).toEqual(novel ? dispatched : [...dispatched, "context", "system"]);
+		if (novel) expect(harness.session.getLastAssistantText()).toBe("projection script complete");
+		else
+			expect(
+				harness.eventsOfType("compaction_end").filter((event) => event.reason === "threshold" && event.result),
+			).toHaveLength(4);
+	});
+
+	it.each([false, true])("#372 counts new results only if retained by the compaction cut (cut: %s)", async (cut) => {
+		let writes = 0;
+		const visible: string[] = [];
+		const tool: AgentTool = {
+			name: "read_detail",
+			label: "Read detail",
+			description: "Return a new detail on every read",
+			parameters: Type.Object({}),
+			execute: async () => ({
+				content: [{ type: "text", text: `detail ${++writes} ${"x".repeat(4000)}` }],
+				details: {},
+			}),
+		};
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
+			tools: [tool],
+			extensionFactories: [
+				(pi) => {
+					pi.on("turn_end", (event) =>
+						cut && event.toolResultEntryIds.length
+							? {
+									entries: [
+										{
+											type: "custom_message",
+											customType: "long-context",
+											content: "z".repeat(12000),
+											display: false,
+										},
+									],
+								}
+							: undefined,
+					);
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses(
+			Array.from({ length: 9 }, () => (context: TranscriptContext) => {
+				const result = context.messages.findLast((message) => message.role === "toolResult");
+				if (result) visible.push(getMessageText(result));
+				return harness.faux.state.callCount === 9
+					? fauxAssistantMessage("read complete", { timestamp: 1000 })
+					: fauxAssistantMessage(fauxToolCall("read_detail", {}), { stopReason: "toolUse", timestamp: 1000 });
+			}),
+		);
+		await harness.session.prompt("Read the details.");
+		if (cut) {
+			expect(harness.faux.state.callCount).toBe(3);
+			expect(writes).toBe(3);
+			expect(visible).toEqual([]);
+			expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(3);
 		} else {
-			expect(visibleImages).toEqual(changingImages);
-			expect(harness.session.getLastAssistantText()).toBe("image script complete");
-			expect(compactions.length).toBeGreaterThan(3);
+			expect(harness.session.getLastAssistantText()).toBe("read complete");
+			expect(new Set(visible).size).toBe(8);
 		}
+	});
+
+	it.each([false, true])("#372 reference controller consumes live extension input once (mixed: %s)", async (mixed) => {
+		const host = new TestInputController();
+		host.followAll = true;
+		let compactions = 0;
+		let ready: ReturnType<TestInputController["pause"]> | undefined;
+		const tool: AgentTool = {
+			name: "read_repeat",
+			label: "Read repeat",
+			description: "Always return the same text",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "x".repeat(4000) }], details: {} }),
+		};
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
+			inputController: host,
+			tools: [tool],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
+						if (++compactions === 4) {
+							ready = host.pause();
+							pi.sendMessage(
+								{ customType: "live-ext", content: "kept extension", display: true },
+								{ triggerTurn: true, deliverAs: "followUp" },
+							);
+							if (mixed) {
+								host.admit({ type: "user", text: "waiting user", behavior: "followUp" });
+								pi.sendMessage(
+									{ customType: "held-note", content: "attached note", display: true },
+									{ deliverAs: "nextTurn" },
+								);
+							}
+						}
+						return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const port = host.port!;
+		let runs = 0;
+		host.bind({
+			...port,
+			run: (inputs, valid) => {
+				if (++runs > 2) throw new Error("Reference host retried the consumed input");
+				return port.run(inputs, valid);
+			},
+		});
+		harness.setResponses(
+			Array.from({ length: 9 }, () =>
+				fauxAssistantMessage(fauxToolCall("read_repeat", {}), { stopReason: "toolUse", timestamp: 1000 }),
+			),
+		);
+		await harness.session.prompt("Read until cutoff.");
+		await host.waitForIdle();
+		const stoppedCount = harness.faux.state.callCount;
+		expect(stoppedCount).toBeLessThan(9);
+		expect(ready).toBeDefined();
+		let served: string[] = [];
+		harness.setResponses([
+			(context) => {
+				served = context.messages.filter((message) => message.role === "user").map(getMessageText);
+				return fauxAssistantMessage("answered user");
+			},
+		]);
+		ready!.release();
+		await host.waitForIdle();
+		expect(runs).toBe(2);
+		expect(host.actions.every((action) => action.state === "completed" && action.delivered.settled)).toBe(true);
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "live-ext"),
+		).toHaveLength(1);
+		if (mixed) {
+			expect(harness.session.getLastAssistantText()).toBe("answered user");
+			expect(served.filter((part) => part === "waiting user")).toHaveLength(1);
+			expect(served.filter((part) => part === "attached note")).toHaveLength(1);
+		} else expect(harness.getPendingResponseCount()).toBe(1);
 	});
 
 	it("includes steering queued during compaction in the resumed assistant request", async () => {
