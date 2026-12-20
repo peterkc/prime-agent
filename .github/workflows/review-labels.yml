@@ -30,7 +30,7 @@ jobs:
       - &review_state
         name: Decide review state from live PR
         id: review-state
-        # A step timeout fails the step, so the failure report below still runs.
+        # A step timeout fails the step; the review-gate job then still reports.
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
