@@ -1155,13 +1155,7 @@ export const DAEMON_WORKER_SOURCE_AUTH = {
 
 export function getDaemonCommandCompatibilities(command: DaemonCommand): readonly DaemonCommandCompatibility[] {
 	const requirements: DaemonCommandCompatibility[] = [];
-	if (
-		(command.type === "prompt" ||
-			command.type === "prompt_and_wait" ||
-			command.type === "steer" ||
-			command.type === "follow_up") &&
-		command.source === "rpc"
-	) {
+	if ((command.type === "steer" || command.type === "follow_up") && command.source !== undefined) {
 		requirements.push({ minProtocol: 7, minSchemaRevision: 48, capability: "rpc_input_stop" });
 	}
 	if (

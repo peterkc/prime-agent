@@ -232,9 +232,18 @@ describe("daemon protocol helpers", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"#376 sends marked RPC input only to supporting daemons (supported=%s)",
-		async (supported) => {
+	it.each([
+		["prompt", 47, true],
+		["prompt_and_wait", 47, true],
+		["steer", 47, false],
+		["follow_up", 47, false],
+		["prompt", 48, true],
+		["prompt_and_wait", 48, true],
+		["steer", 48, true],
+		["follow_up", 48, true],
+	] as const)(
+		"#376 negotiates %s on schema %s (accepts RPC source=%s)",
+		async (type, schemaRevision, acceptsSource) => {
 			const client = new DaemonClient("unused");
 			const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
 			Object.assign(client, {
@@ -242,20 +251,17 @@ describe("daemon protocol helpers", () => {
 				requestWire: wire,
 				helloMessage: {
 					protocol: DAEMON_PROTOCOL_INFO,
-					schemaRevision: supported ? 48 : 47,
-					serverCapabilities: ["session_input_admission", ...(supported ? ["rpc_input_stop"] : [])],
+					schemaRevision,
+					serverCapabilities: ["session_input_admission", ...(schemaRevision === 48 ? ["rpc_input_stop"] : [])],
 				},
 			});
-			for (const type of ["prompt", "prompt_and_wait", "steer", "follow_up"] as const) {
-				const unmarked = { type, activeSessionId: "active", message: "continue" };
-				const marked = { ...unmarked, source: "rpc" } as const;
-				wire.mockClear();
-				await expect(client.request(unmarked)).resolves.toMatchObject({ command: type, success: true });
-				if (supported)
-					await expect(client.request(marked)).resolves.toMatchObject({ command: type, success: true });
-				else await expect(client.request(marked)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
-				expect(wire.mock.calls.map(([command]) => command)).toEqual(supported ? [unmarked, marked] : [unmarked]);
-			}
+			const unmarked = { type, activeSessionId: "active", message: "continue" };
+			const marked = { ...unmarked, source: "rpc" } as const;
+			await expect(client.request(unmarked)).resolves.toMatchObject({ command: type, success: true });
+			if (acceptsSource)
+				await expect(client.request(marked)).resolves.toMatchObject({ command: type, success: true });
+			else await expect(client.request(marked)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+			expect(wire.mock.calls.map(([command]) => command)).toEqual(acceptsSource ? [unmarked, marked] : [unmarked]);
 		},
 	);
 
