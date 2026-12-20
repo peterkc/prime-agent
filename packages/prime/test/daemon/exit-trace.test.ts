@@ -587,6 +587,7 @@ function daemon(agent: string, mesh: string, url: string, observe: string, fixtu
 		HOME: dirname(agent),
 		PATH: `${bin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`,
 		[ENV_AGENT_DIR]: agent,
+		PI_AGENT_HOME: agent,
 		[`${ENV_PREFIX}_KERNEL_VENV`]:
 			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
 		NODE_OPTIONS: `--import=${observe}`,
@@ -645,12 +646,15 @@ function daemon(agent: string, mesh: string, url: string, observe: string, fixtu
 	cleanups.push(stop);
 	function send(command: Command) {
 		const previous = process.env[ENV_AGENT_DIR];
+		const previousHome = process.env.PI_AGENT_HOME;
 		vi.stubEnv(ENV_AGENT_DIR, agent);
+		vi.stubEnv("PI_AGENT_HOME", agent);
 		try {
 			// request() selects and connects to the socket before its first await.
 			return whileRunning(request(command));
 		} finally {
 			vi.stubEnv(ENV_AGENT_DIR, previous);
+			vi.stubEnv("PI_AGENT_HOME", previousHome);
 		}
 	}
 	const wait = (row: SessionRow) => send({ type: "wait_for_idle", activeSessionId: row.activeSessionId });

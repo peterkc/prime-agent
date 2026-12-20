@@ -138,8 +138,8 @@ import os
 import sys
 from rlm.bash import _record_journal
 
-os.environ["PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL"] = sys.argv[1]
-os.environ["PRIME_AGENT_KERNEL_OWNER_PID"] = sys.argv[2] or str(os.getpid())
+os.environ["PI_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL"] = sys.argv[1]
+os.environ["PI_AGENT_KERNEL_OWNER_PID"] = sys.argv[2] or str(os.getpid())
 for pid in sys.argv[3:]:
     assert _record_journal(int(pid), True)
 `;

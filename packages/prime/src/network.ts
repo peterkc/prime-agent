@@ -12,13 +12,13 @@ import {
 /** Set the management network default before pi processes its arguments. */
 export function applyNetworkDefault(argv: readonly string[]): void {
 	// A child Prime process must see the user's original setting, not our parent's default.
-	const original = process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE;
+	const original = process.env.PI_AGENT_ORIGINAL_PI_OFFLINE;
 	if (original !== undefined) {
 		if (process.env.PI_OFFLINE === "1") {
 			if (original === "") delete process.env.PI_OFFLINE;
 			else process.env.PI_OFFLINE = original.slice(1);
 		}
-		delete process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE;
+		delete process.env.PI_AGENT_ORIGINAL_PI_OFFLINE;
 	}
 	// pi strips --agent-dir (and its operand) before dispatching subcommands.
 	const command: string[] = [];
@@ -36,13 +36,12 @@ export function applyNetworkDefault(argv: readonly string[]): void {
 		(first === "auth" && second === "login")
 	)
 		return;
-	if (process.env.PRIME_AGENT_NETWORK === "on") {
+	if (process.env.PI_AGENT_NETWORK === "on") {
 		if (!/^(1|true|yes)$/i.test(process.env.PI_OFFLINE ?? "")) delete process.env.PI_OFFLINE;
 		return;
 	}
 	// Empty encodes unset; the prefix distinguishes a set but empty PI_OFFLINE.
-	process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE =
-		process.env.PI_OFFLINE === undefined ? "" : `=${process.env.PI_OFFLINE}`;
+	process.env.PI_AGENT_ORIGINAL_PI_OFFLINE = process.env.PI_OFFLINE === undefined ? "" : `=${process.env.PI_OFFLINE}`;
 	process.env.PI_OFFLINE = "1";
 }
 
@@ -54,7 +53,7 @@ function onSessionStart(_event: SessionStartEvent, ctx: ExtensionContext): void 
 	const onPath = (name: string) => !spawnSync(name, ["--version"], { stdio: "ignore" }).error;
 	if ((installed("fd") || onPath("fd") || onPath("fdfind")) && (installed("rg") || onPath("rg"))) return;
 	const message =
-		"fd or ripgrep is missing. Install them, or restart with PRIME_AGENT_NETWORK=on, unset PI_OFFLINE if set explicitly, and omit --offline.";
+		"fd or ripgrep is missing. Install them, or restart with PI_AGENT_NETWORK=on, unset PI_OFFLINE if set explicitly, and omit --offline.";
 	if (ctx.hasUI) ctx.ui.notify(message, "warning");
 	else console.warn(message);
 }

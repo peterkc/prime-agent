@@ -1,8 +1,7 @@
-import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
-import { getAgentDir } from "../config.ts";
+import { getAgentDir, getAuthPath, getModelsPath } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -206,16 +205,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	}
 	let resourceLoader = options.resourceLoader;
 
-	const authPath = options.agentDir ? join(agentDir, "auth.json") : undefined;
-	const modelsPath = options.agentDir ? join(agentDir, "models.json") : undefined;
+	const authPath = getAuthPath(agentDir);
+	const modelsPath = getModelsPath(agentDir);
 	const modelRuntime = options.modelRuntime ?? (await ModelRuntime.create({ authPath, modelsPath }));
 
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	const sessionManager =
 		options.sessionManager ??
 		(options.storage
-			? SessionManager.create(cwd, getDefaultSessionDirPath(cwd, agentDir), { storage: options.storage })
-			: SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir)));
+			? SessionManager.create(cwd, getDefaultSessionDirPath(cwd), { storage: options.storage })
+			: SessionManager.create(cwd, getDefaultSessionDir(cwd)));
 
 	if (!resourceLoader) {
 		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });

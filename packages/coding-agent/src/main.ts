@@ -41,11 +41,11 @@ import { selectSession } from "./cli/session-picker.ts";
 import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
 import {
 	APP_NAME,
-	CONFIG_DIR_NAME,
-	ENV_SESSION_DIR,
-	expandTildePath,
+	checkLocationOverrides,
 	getAgentDir,
 	getPackageDir,
+	getProjectConfigDir,
+	getSessionDirOverride,
 	VERSION,
 } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
@@ -78,13 +78,12 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
-import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
-import { isLocalPath, normalizePath, pathsEqual, resolvePath } from "./utils/paths.ts";
+import { isLocalPath, pathsEqual, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -631,7 +630,7 @@ function resolveConfigFolder(path: string): string {
 }
 
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
-	if (!pathsEqual(resolveConfigFolder(join(cwd, CONFIG_DIR_NAME)), resolveConfigFolder(agentDir))) return undefined;
+	if (!pathsEqual(resolveConfigFolder(getProjectConfigDir(cwd)), resolveConfigFolder(agentDir))) return undefined;
 	return `The project configuration folder is also your user agent folder: ${agentDir}. Start in a project folder instead.`;
 }
 
@@ -670,6 +669,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		);
 		process.exit(1);
 	}
+	checkLocationOverrides(cwd);
 	const agentDir = getAgentDir();
 	const startupFolderMessage = getConfigFolderCollisionMessage(cwd, agentDir);
 	if (startupFolderMessage) {
@@ -758,11 +758,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
 
-	// Run migrations (pass cwd for project-local migrations)
-	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
-	time("runMigrations");
-
-	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
+	// Do not migrate files in a shared agent folder or project checkout on startup.
+	// Path selection precedes the runtime's trust prompt. Only an explicit trust decision
+	// can authorize project settings at this earlier boundary.
+	const startupSettingsManager = SettingsManager.create(cwd, agentDir, {
+		projectTrusted: parsed.projectTrustOverride === true,
+	});
 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
 
 	// Experimental first-time setup: analytics opt-in.
@@ -781,10 +782,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	// settings, resources, provider registrations, and models must be resolved only after
 	// the target session cwd is known. The startup-cwd settings manager is used only for
 	// sessionDir lookup during session selection.
-	const envSessionDir = process.env[ENV_SESSION_DIR];
 	const sessionDir =
-		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
-		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
+		(parsed.sessionDir ? resolvePath(parsed.sessionDir) : undefined) ??
+		getSessionDirOverride() ??
 		startupSettingsManager.getSessionDir();
 	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
@@ -1046,11 +1046,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
 
-	// Show deprecation warnings in interactive mode
-	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-		await showDeprecationWarnings(deprecationWarnings);
-	}
-
 	time("resolveModelScope");
 	if (appMode !== "interactive" || hasRuntimeErrors) {
 		writeDiagnosticsToStderr(startupDiagnostics);
@@ -1090,7 +1085,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
 		const interactiveMode = new InteractiveMode(runtime, {
-			migratedProviders,
 			startupDiagnostics,
 			// A fallback to another model is already in startupDiagnostics.
 			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,

@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, readFileSync, realpathSync } from "fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "fs";
 import { createRequire } from "module";
 import { homedir } from "os";
 import { basename, dirname, join, resolve, sep, win32 } from "path";
@@ -612,6 +612,27 @@ export const ENV_PREFIX =
 		.replace(/^_+|_+$/g, "") || "PI";
 export const ENV_AGENT_DIR = `${ENV_PREFIX}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${ENV_PREFIX}_CODING_AGENT_SESSION_DIR`;
+export const ENV_PRODUCT_HOME = `${ENV_PREFIX}_HOME`;
+
+function configuredPath(
+	variable: string,
+	fallback: string,
+	kind: "directory" | "file" | "input file",
+	cwd?: string,
+): string {
+	const raw = process.env[variable];
+	if (raw === undefined) return fallback;
+	if (!raw.trim() || raw.includes("\0")) throw new Error(`${variable} must name a ${kind}`);
+	const path = resolve(cwd ?? process.cwd(), normalizePath(raw));
+	try {
+		const stat = statSync(path);
+		if (kind === "directory" ? stat.isDirectory() : stat.isFile()) return path;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" && kind !== "input file") return path;
+		throw new Error(`${variable} must name an accessible ${kind}: ${path}`, { cause: error });
+	}
+	throw new Error(`${variable} must name a ${kind}: ${path}`);
+}
 
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
@@ -638,11 +659,7 @@ export function getShareViewerUrl(gistId: string): string {
  * reads both. Do not cache the result at module load (see above).
  */
 export function getAgentDir(): string {
-	const envDir = process.env[ENV_AGENT_DIR];
-	if (envDir) {
-		return expandTildePath(envDir);
-	}
-	return getHomeAgentDir();
+	return configuredPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory");
 }
 
 /** True unless `--agent-dir` or the agent directory environment variable moved the agent config directory away from its default */
@@ -659,19 +676,64 @@ export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");
 }
 
+/** The home for pi-agent's private state, never the shared agent folder. */
+export function getProductHome(): string {
+	return configuredPath(ENV_PRODUCT_HOME, join(homedir(), ".pi-agent"), "directory");
+}
+
+export function getProjectConfigDir(cwd: string): string {
+	return configuredPath(`${ENV_PREFIX}_PROJECT_DIR`, resolve(cwd, CONFIG_DIR_NAME), "directory", cwd);
+}
+
+export function getSkillsDir(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_SKILLS_DIR`, join(agentDir, "skills"), "directory");
+}
+
+export function getExtensionsDir(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_EXTENSIONS_DIR`, join(agentDir, "extensions"), "directory");
+}
+
+export function getMeshDir(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_MESH_DIR`, join(agentDir, "mesh"), "directory");
+}
+
+export function getMcpConfigPath(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_MCP_CONFIG`, join(agentDir, "mcp.json"), "input file");
+}
+
+export function getKernelVenv(): string {
+	return configuredPath(`${ENV_PREFIX}_KERNEL_VENV`, join(getProductHome(), "kernel-venv"), "directory");
+}
+
+/** Check explicit paths before launching a daemon or opening a session. */
+export function checkLocationOverrides(cwd: string): void {
+	const agentDir = getAgentDir();
+	getProductHome();
+	getSessionsDir();
+	getKernelVenv();
+	getSettingsPath(agentDir);
+	getAuthPath(agentDir);
+	getModelsPath(agentDir);
+	getMcpConfigPath(agentDir);
+	getMeshDir(agentDir);
+	getSkillsDir(agentDir);
+	getExtensionsDir(agentDir);
+	getProjectConfigDir(cwd);
+}
+
 /** Get path to models.json */
-export function getModelsPath(): string {
-	return join(getAgentDir(), "models.json");
+export function getModelsPath(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_MODELS_FILE`, join(agentDir, "models.json"), "input file");
 }
 
 /** Get path to auth.json */
-export function getAuthPath(): string {
-	return join(getAgentDir(), "auth.json");
+export function getAuthPath(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_AUTH_FILE`, join(agentDir, "auth.json"), "file");
 }
 
 /** Get path to settings.json */
-export function getSettingsPath(): string {
-	return join(getAgentDir(), "settings.json");
+export function getSettingsPath(agentDir = getAgentDir()): string {
+	return configuredPath(`${ENV_PREFIX}_SETTINGS_FILE`, join(agentDir, "settings.json"), "file");
 }
 
 /** Get path to tools directory */
@@ -690,8 +752,12 @@ export function getPromptsDir(): string {
 }
 
 /** Get path to sessions directory */
+export function getSessionDirOverride(): string | undefined {
+	if (process.env[ENV_SESSION_DIR] !== undefined) return configuredPath(ENV_SESSION_DIR, "", "directory");
+}
+
 export function getSessionsDir(): string {
-	return join(getAgentDir(), "sessions");
+	return getSessionDirOverride() ?? join(getProductHome(), "sessions");
 }
 
 /** Get path to debug log file */

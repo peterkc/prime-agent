@@ -5,9 +5,10 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import { getAgentDir, getProductHome, getProjectConfigDir, getSettingsPath } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import { FileAuthStorageBackend } from "./auth-storage.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
@@ -185,6 +186,29 @@ function toSettingsError(scope: SettingsScope, error: unknown, path?: string): S
 	};
 }
 
+type ChangelogVersions = Pick<Settings, "lastChangelogVersion" | "extensionChangelogVersions">;
+
+function changelogVersionPath(): string {
+	return join(getProductHome(), "changelog-versions.json");
+}
+
+function parseChangelogVersions(content: string | undefined): ChangelogVersions {
+	return content ? (JSON.parse(stripBom(content)) as ChangelogVersions) : {};
+}
+
+function readChangelogVersions(): ChangelogVersions {
+	const file = changelogVersionPath();
+	if (!existsSync(file)) return {};
+	return new FileAuthStorageBackend(file).withLock((content) => ({ result: parseChangelogVersions(content) }));
+}
+
+function updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
+	new FileAuthStorageBackend(changelogVersionPath()).withLock((content) => ({
+		result: undefined,
+		next: JSON.stringify(update(parseChangelogVersions(content))),
+	}));
+}
+
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
@@ -192,8 +216,8 @@ export class FileSettingsStorage implements SettingsStorage {
 	constructor(cwd: string, agentDir: string) {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
-		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
-		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
+		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
+		this.projectSettingsPath = join(getProjectConfigDir(resolvedCwd), "settings.json");
 	}
 
 	private acquireLockSyncWithRetry(path: string): () => void {
@@ -318,8 +342,8 @@ export class SettingsManager {
 		const resolvedAgentDir = resolvePath(agentDir);
 		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
 		return SettingsManager.fromStorageWithPaths(storage, options, {
-			global: join(resolvedAgentDir, "settings.json"),
-			project: join(resolvedCwd, CONFIG_DIR_NAME, "settings.json"),
+			global: getSettingsPath(resolvedAgentDir),
+			project: join(getProjectConfigDir(resolvedCwd), "settings.json"),
 		});
 	}
 
@@ -694,26 +718,23 @@ export class SettingsManager {
 	}
 
 	getLastChangelogVersion(): string | undefined {
-		return this.settings.lastChangelogVersion;
+		return readChangelogVersions().lastChangelogVersion;
 	}
 
 	setLastChangelogVersion(version: string): void {
-		this.globalSettings.lastChangelogVersion = version;
-		this.markModified("lastChangelogVersion");
-		this.save();
+		updateChangelogVersions((versions) => ({ ...versions, lastChangelogVersion: version }));
 	}
 
 	getExtensionChangelogVersion(key: string): string | undefined {
-		return this.settings.extensionChangelogVersions?.[key];
+		const versions = readChangelogVersions().extensionChangelogVersions;
+		return versions && Object.hasOwn(versions, key) ? versions[key] : undefined;
 	}
 
 	setExtensionChangelogVersion(key: string, version: string): void {
-		this.globalSettings.extensionChangelogVersions = {
-			...(this.globalSettings.extensionChangelogVersions ?? {}),
-			[key]: version,
-		};
-		this.markModified("extensionChangelogVersions", key);
-		this.save();
+		updateChangelogVersions((versions) => ({
+			...versions,
+			extensionChangelogVersions: { ...versions.extensionChangelogVersions, [key]: version },
+		}));
 	}
 
 	getSessionDir(): string | undefined {

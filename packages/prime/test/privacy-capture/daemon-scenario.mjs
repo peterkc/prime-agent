@@ -171,8 +171,8 @@ function cellResult(path) {
 
 async function scenario(mode, stub) {
 	assert.ok(mode === "cotal" || mode === "native", "Expected cotal or native");
-	assert.equal(process.env.PRIME_AGENT_NETWORK, undefined);
-	assert.ok(process.env.PRIME_AGENT_KERNEL_VENV, "Set PRIME_AGENT_KERNEL_VENV to the disposable, populated kernel venv");
+	assert.equal(process.env.PI_AGENT_NETWORK, undefined);
+	assert.ok(process.env.PI_AGENT_KERNEL_VENV, "Set PI_AGENT_KERNEL_VENV to the disposable, populated kernel venv");
 	const require = createRequire(import.meta.url);
 	const versions = {
 		core: readJson(join(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), "../package.json")).version,
@@ -227,7 +227,7 @@ async function scenario(mode, stub) {
 			console.log(`CAPTURE_BROKER ${JSON.stringify(broker)}`);
 		}
 		writeLocalModel(agent, stub, [{ id: "echo" }], { agentMessageTransport: mode === "native" ? "native" : undefined, cacheWarming: "off" });
-		process.env.PRIME_AGENT_CODING_AGENT_DIR = agent;
+		process.env.PI_AGENT_CODING_AGENT_DIR = agent;
 		const env = { ...process.env, PATH: [bin, "/usr/bin", "/bin"].join(delimiter), NODE_OPTIONS: `--import=${import.meta.url}` };
 		cleanups.push(stop);
 		async function start() {

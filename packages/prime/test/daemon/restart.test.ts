@@ -69,6 +69,7 @@ beforeEach(() => {
 	bodyStart = performance.now();
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-restart-")));
 	vi.stubEnv(ENV_AGENT_DIR, join(dir, "a"));
+	vi.stubEnv("PI_AGENT_HOME", join(dir, "a"));
 	vi.stubEnv(
 		kernelVenvVariable,
 		process.env[kernelVenvVariable] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),

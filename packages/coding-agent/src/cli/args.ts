@@ -4,7 +4,7 @@
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
 import { getToolListError, type TuiMode } from "../core/settings-manager.ts";
 
@@ -463,7 +463,7 @@ ${chalk.bold("Examples:")}
   ${APP_NAME} --exclude-tools ask_question
 
   # Export a session file to HTML
-  ${APP_NAME} --export ~/${CONFIG_DIR_NAME}/agent/sessions/--path--/session.jsonl
+  ${APP_NAME} --export ~/.pi-agent/sessions/--path--/session.jsonl
   ${APP_NAME} --export session.jsonl output.html
 
 ${chalk.bold("Environment Variables:")}
@@ -512,8 +512,18 @@ ${chalk.bold("Environment Variables:")}
   AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock
   AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)
   AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
-  ${ENV_AGENT_DIR.padEnd(32)} - Config directory (default: ~/${CONFIG_DIR_NAME}/agent, overridden by --agent-dir)
+  ${ENV_AGENT_DIR.padEnd(32)} - Shared agent directory (default: ~/${CONFIG_DIR_NAME}, overridden by --agent-dir)
+  ${ENV_PRODUCT_HOME.padEnd(32)} - Private product home (default: ~/.pi-agent)
   ${ENV_SESSION_DIR.padEnd(32)} - Session storage directory (overridden by --session-dir)
+  ${`${ENV_PREFIX}_KERNEL_VENV`.padEnd(32)} - Kernel virtual environment
+  ${`${ENV_PREFIX}_MESH_DIR`.padEnd(32)} - Cotal mesh directory
+  ${`${ENV_PREFIX}_SETTINGS_FILE`.padEnd(32)} - Global settings JSON file
+  ${`${ENV_PREFIX}_AUTH_FILE`.padEnd(32)} - Global auth JSON file
+  ${`${ENV_PREFIX}_MODELS_FILE`.padEnd(32)} - Global models JSON file
+  ${`${ENV_PREFIX}_MCP_CONFIG`.padEnd(32)} - Global MCP JSON file
+  ${`${ENV_PREFIX}_SKILLS_DIR`.padEnd(32)} - Global skills directory
+  ${`${ENV_PREFIX}_EXTENSIONS_DIR`.padEnd(32)} - Global extensions directory
+  ${`${ENV_PREFIX}_PROJECT_DIR`.padEnd(32)} - Native project resource directory
   PI_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   PI_OFFLINE                       - Disable startup network operations when set to 1/true/yes
   PI_SELF_UPDATE_COMMAND           - Command pi update runs to update pi itself ({packageName}, {version}, {installSpec})

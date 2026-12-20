@@ -1,0 +1,1 @@
+- Changed the executable to `pi-agent` and placed its sessions, daemon, and kernel venv under a private product home.

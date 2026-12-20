@@ -1371,7 +1371,7 @@ def _read_requests(stdin_fd: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
 
 
 def _resolve_owner_pid() -> int:
-    raw = os.environ.get("PRIME_AGENT_KERNEL_OWNER_PID", "")
+    raw = os.environ.get("PI_AGENT_KERNEL_OWNER_PID", "")
     try:
         owner = int(raw)
     except ValueError:
@@ -1505,13 +1505,13 @@ def main() -> None:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
-    if os.environ.get("PRIME_AGENT_KERNEL_FAMILY") == "1":
+    if os.environ.get("PI_AGENT_KERNEL_FAMILY") == "1":
         import agent_message
         import agent_observe
 
         user_module.__dict__.update(agent_message=agent_message, agent_observe=agent_observe)
 
-    if os.environ.get("PRIME_AGENT_KERNEL_HEARTBEATS") == "1":
+    if os.environ.get("PI_AGENT_KERNEL_HEARTBEATS") == "1":
         import rlm_heartbeat
 
         user_module.__dict__["rlm_heartbeat"] = rlm_heartbeat

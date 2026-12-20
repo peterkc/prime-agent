@@ -5,7 +5,7 @@
 	"description": "Prime entry point and persistent Python extension for pi",
 	"type": "module",
 	"bin": {
-		"prime-agent": "dist/cli.js"
+		"pi-agent": "dist/cli.js"
 	},
 	"scripts": {
 		"clean": "node ../../scripts/package-files.mjs clean dist",

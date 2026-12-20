@@ -97,7 +97,7 @@ describe("session leases", () => {
 	it("refuses another daemon's agent folder without changing owner or transcript", () => {
 		const { sessionPath, ownerFile } = fixture();
 		writeFileSync(sessionPath, "original transcript\n");
-		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", createTempDir());
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", createTempDir());
 		try {
 			const first = acquireSessionLease(sessionPath);
 			try {
@@ -106,7 +106,7 @@ describe("session leases", () => {
 					pid: process.pid,
 					processStartId: getProcessStartId(process.pid),
 				});
-				vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", createTempDir());
+				vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", createTempDir());
 				expect(() => acquireSessionLease(sessionPath)).toThrowError(
 					expect.objectContaining({
 						name: "SessionAlreadyActiveError",

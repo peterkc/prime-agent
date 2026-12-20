@@ -2,10 +2,14 @@ import { existsSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
+	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	type ExtensionAPI,
 	type ExtensionContext,
 	getAgentDir,
+	getAuthPath,
+	getKernelVenv,
+	getProductHome,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -22,7 +26,7 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import { kernelSetupHint, kernelVenv } from "./kernel-setup.ts";
+import { kernelSetupHint } from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
@@ -104,7 +108,8 @@ class IpythonKernelProvisioner {
 	private async startKernel(): Promise<ReplKernelManager> {
 		const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
 		const override = process.env[variable];
-		const python = override || join(kernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+		const python =
+			override || join(getKernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 		const signal = this.startupAbort.signal;
 		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
@@ -144,20 +149,21 @@ class IpythonKernelProvisioner {
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
-		// Both parents are in the user's agent tree, not shared/aged temp storage.
-		// Keep the parent: persisted sessions also use it for snapshots; in-memory kernels share it.
-		const orphanJournalParent = this.snapshotDir ?? join(this.agentDir, "kernel-journals");
+		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
+		const productHome = getProductHome();
 		const manager = new ReplKernelManager({
-			orphanJournalParent,
-			orphanJournalAgentDir: this.agentDir,
+			orphanJournalParent: join(productHome, "kernel-journals"),
+			orphanJournalAgentDir: productHome,
 			python,
 			cwd: this.cwd,
 			sessionId: this.sessionId,
 			env: {
 				NO_COLOR: "1",
-				PRIME_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
-				PRIME_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
-				...(shellPath ? { PRIME_AGENT_BASH_SHELL: shellPath } : {}),
+				[ENV_AGENT_DIR]: this.agentDir,
+				[`${ENV_PREFIX}_AUTH_FILE`]: getAuthPath(this.agentDir),
+				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
+				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
+				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),
 			},
 			snapshot: this.snapshotDir
 				? { path: snapshotPathIn(this.snapshotDir), manifestPath: manifestPathIn(this.snapshotDir) }

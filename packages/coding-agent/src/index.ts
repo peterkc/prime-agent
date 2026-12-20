@@ -1,18 +1,28 @@
 // Core session management
 
+export { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
+
 export { type Args, parseArgs } from "./cli/args.ts";
 
 // Config paths
 export {
 	APP_NAME,
 	CONFIG_DIR_NAME,
+	checkLocationOverrides,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
+	ENV_PRODUCT_HOME,
 	getAgentDir,
+	getAuthPath,
 	getDocsPath,
 	getExamplesPath,
+	getKernelVenv,
+	getMeshDir,
 	getPackageDir,
+	getProductHome,
 	getReadmePath,
+	getSessionDirOverride,
+	getSettingsPath,
 	VERSION,
 } from "./config.ts";
 export {
@@ -298,6 +308,7 @@ export {
 	type CustomEntry,
 	type CustomMessageEntry,
 	type FileEntry,
+	getDefaultSessionDirPath,
 	getLatestCompactionEntry,
 	type ModelChangeEntry,
 	migrateSessionEntries,

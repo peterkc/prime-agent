@@ -3,7 +3,7 @@ import { uptime } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { execFileSyncHidden, spawnSyncHidden } from "./utils/child-process.ts";
 
-export const ORPHAN_PROCESS_JOURNAL_ENV = "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL";
+export const ORPHAN_PROCESS_JOURNAL_ENV = "PI_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL";
 
 interface OrphanProcessRecord {
 	version: 1;

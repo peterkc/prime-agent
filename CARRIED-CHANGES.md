@@ -9,6 +9,48 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 **removal condition**.
 New fork-only files are not changes to pi-owned files.
 
+
+## Stage 2c: pi-agent shared resources and private state
+
+- **Files:**
+  - `packages/coding-agent/package.json`
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/cli/auth-command.ts`
+  - `packages/coding-agent/src/config.ts`
+  - `packages/coding-agent/src/core/agent-session-services.ts`
+  - `packages/coding-agent/src/core/auth-storage.ts`
+  - `packages/coding-agent/src/core/extensions/loader.ts`
+  - `packages/coding-agent/src/core/model-runtime.ts`
+  - `packages/coding-agent/src/core/package-manager.ts`
+  - `packages/coding-agent/src/core/project-trust.ts`
+  - `packages/coding-agent/src/core/prompt-templates.ts`
+  - `packages/coding-agent/src/core/radius-mcp.ts`
+  - `packages/coding-agent/src/core/resource-loader.ts`
+  - `packages/coding-agent/src/core/sdk.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
+  - `packages/coding-agent/src/core/skills.ts`
+  - `packages/coding-agent/src/core/trust-manager.ts`
+  - `packages/coding-agent/src/extensions/mcp/cli.ts`
+  - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
+  - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/test/config.test.ts`
+  - `packages/coding-agent/test/rpc.test.ts`
+- **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
+  Keep compatible resources in the selected shared agent folder. Route sessions,
+  daemon and kernel state, and changelog-notice markers to the private product
+  home. Honor explicit store paths and project trust in the native consumers.
+  Do not run pi startup migrations against shared or project files.
+- **Kind:** required integration.
+- **Removal condition:** Remove the carried path and startup changes when native
+  pi provides separate shared configuration and product-state roots, per-location
+  and trusted project selection, and migration-free and settings-preserving startup
+  under those roots. Keep the fork's distinct command and runtime prefix while both
+  products coexist.
+
 ## Change #0: Prime identity
 
 - **Files:**

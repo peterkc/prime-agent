@@ -198,7 +198,7 @@ it("parses a stored send display emitted by the Python kernel", async () => {
 		cwd: root,
 		python: join(venv, process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
 		orphanJournalParent: root,
-		env: { PRIME_AGENT_KERNEL_FAMILY: "1" },
+		env: { PI_AGENT_KERNEL_FAMILY: "1" },
 		hostHandlers: { "agent_message.send": async () => receipt },
 	});
 	cleanups.push(async () => {
@@ -400,6 +400,7 @@ describe("authenticated standalone broker", () => {
 								: "stop";
 			blockAck = mode === "ack";
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			model = await configureLocalModel();
 			const script = join(root, "worker.mjs");
@@ -565,6 +566,7 @@ describe("authenticated standalone broker", () => {
 		"redelivers after recipient supervisor SIGKILL %s (AC-36)",
 		async (boundary, { signal }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			const model = await configureLocalModel("hold active turn");
 			cleanups.push(model.release);
@@ -625,6 +627,7 @@ describe("authenticated standalone broker", () => {
 		"redelivers after first root create is interrupted %s (C13 / AC-36)",
 		async (boundary, { signal }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			await configureLocalModel();
 			const source = createMesh("root-create-sender");
@@ -708,6 +711,7 @@ describe("authenticated standalone broker", () => {
 		const config = readFileSync(join(meshRoot, "mesh.json"), "utf8");
 		rmSync(join(meshRoot, "mesh.json"));
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		await configureLocalModel();
 		let stop = await startSupervisorFixture();
@@ -763,6 +767,7 @@ describe("authenticated standalone broker", () => {
 		let model: Awaited<ReturnType<typeof configureLocalModel>>;
 		beforeEach(async () => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			model = await configureLocalModel(
 				undefined,
@@ -864,6 +869,7 @@ process.disconnect();`,
 			request({ type: "prompt", activeSessionId: target.activeSessionId, message: "send while refused" });
 		beforeEach(async ({ task, signal }) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 			const checksRenameOrder = task.name.includes("keeps the last of two parked renames");
 			await configureLocalModel(
@@ -1421,6 +1427,7 @@ process.disconnect();`,
 
 	it("holds a Cotal sibling follow-up through the active turn and acks its durable entry once", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		const turn = await configureLocalModel("hold active turn");
 		const modelRuntime = await ModelRuntime.create();
 		const path = join(root, "target.jsonl");
@@ -1628,6 +1635,7 @@ process.disconnect();`,
 		"#180 Cotal terminal handoff after %s failure (#197/#199)",
 		async (failure) => {
 			vi.stubEnv(ENV_AGENT_DIR, root);
+			vi.stubEnv("PI_AGENT_HOME", root);
 			await configureLocalModel();
 			const modelRuntime = await ModelRuntime.create();
 			const path = join(root, "terminal.jsonl");
@@ -2069,6 +2077,7 @@ process.disconnect();`,
 
 	it("uses a worker's renamed session on its next Cotal message", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		await configureLocalModel(undefined, 'await agent_message.send("renamed sender", receiver_name="target")');
 		const delivered = Promise.withResolvers<AgentMessageDelivery>();
@@ -2113,6 +2122,7 @@ export default function (pi) {
 
 	it("keeps a root rename reported while the worker is opening", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		await configureLocalModel();
 		mkdirSync(join(root, "extensions"));
@@ -2134,6 +2144,7 @@ export default function (pi) {
 
 	it("refuses a conflicting stored name on import before admitting held input or enrolling", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		const model = await configureLocalModel();
 		const stopped = session("stopped", "ALPHA");
@@ -2315,6 +2326,7 @@ export default function (pi) {
 
 	it("allows an immediate daemon import retry after worker exit during Cotal name refusal (#348)", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		await configureLocalModel();
 		const holder = createMesh("late-import-holder");
@@ -2382,6 +2394,7 @@ export default function (pi) {
 
 	it.each([{}, { name: "Shared" }])("refuses a mesh-only import name conflict (%j)", async (override) => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		const model = await configureLocalModel();
 		const remote = createMesh("remote-import-holder");
@@ -2417,6 +2430,7 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 
 	it("restores a stopped root before admitting a broker message queued while it was down", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		const model = await configureLocalModel();
 		const mesh = createMesh("reopening-worker");
 		const owner = {};
@@ -3106,6 +3120,7 @@ describe.each(["recipient SIGKILL", "controlled restart"])("native family %s", (
 	let recipientWorker: ChildProcess | undefined;
 	beforeEach(async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		model = await configureLocalModel(
 			"hold",
 			`await agent_message.send(
@@ -3188,6 +3203,7 @@ describe("refused mesh in a real worker", () => {
 	let parent: { activeSessionId: string; sessionPath: string };
 	beforeEach(async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
+		vi.stubEnv("PI_AGENT_HOME", root);
 		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 		configure(await createSpaceAuth("prime"), `nats://127.0.0.1:${await reserveLoopback()}`);
 		writeFileSync(join(meshRoot, "signer.json"), "{}", { mode: 0o600 });

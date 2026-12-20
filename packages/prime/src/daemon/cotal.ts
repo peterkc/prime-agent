@@ -15,6 +15,7 @@ import {
 	type SpaceAuth,
 	writeSecretFileCreateOnly,
 } from "@cotal-ai/core";
+import { getMeshDir, getSettingsPath } from "@earendil-works/pi-coding-agent";
 import {
 	type DirectoryEntry,
 	directoryEntries,
@@ -67,7 +68,7 @@ export interface MeshSession {
 export function selectMessageTransport(agentDir: string, path = process.env.PATH ?? ""): MessageTransport {
 	let settings: Record<string, unknown> | undefined;
 	try {
-		settings = json(join(agentDir, "settings.json"));
+		settings = json(getSettingsPath(agentDir));
 	} catch (error) {
 		return { kind: "refused", reason: meshError(error) };
 	}
@@ -87,7 +88,7 @@ export function selectMessageTransport(agentDir: string, path = process.env.PATH
 			})
 	)
 		return { kind: "native", notice: "Cotal CLI not found on PATH; using native agent messages until restart" };
-	const meshRoot = join(agentDir, "mesh");
+	const meshRoot = getMeshDir(agentDir);
 	const configPath = join(meshRoot, "mesh.json");
 	if (!existsSync(configPath))
 		return {

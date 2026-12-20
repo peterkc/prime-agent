@@ -5,7 +5,12 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync }
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	getAgentDir,
+	getDefaultSessionDirPath,
+	getSessionDirOverride,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
@@ -528,9 +533,9 @@ export async function supervise(
 			const path = command.sessionPath
 				? resolve(cwd, command.sessionPath)
 				: join(
-						getAgentDir(),
-						"sessions",
-						`--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
+						getSessionDirOverride() ??
+							SettingsManager.create(cwd, getAgentDir(), { projectTrusted: false }).getSessionDir() ??
+							getDefaultSessionDirPath(cwd),
 						`${id}.jsonl`,
 					);
 			const name = normalizeStoredSessionName(command.name);

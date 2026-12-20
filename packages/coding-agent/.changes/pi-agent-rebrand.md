@@ -1,0 +1,1 @@
+- Added independent shared-resource and private-state paths for `pi-agent`, while keeping trusted project resources in `.prime/agent` by default.

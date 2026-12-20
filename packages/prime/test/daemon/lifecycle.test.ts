@@ -79,6 +79,7 @@ function fixture() {
 	const agent = join(dir, "a");
 	mkdirSync(agent);
 	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv("PI_AGENT_HOME", agent);
 	const path = socketPath();
 	const env = { ...process.env, HOME: dir, RLM_DEPTH: "1" };
 	const worker = () =>
@@ -646,27 +647,23 @@ describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) 
 	let start: PromiseSettledResult<string>;
 	beforeEach(async () => {
 		dir = join(f.dir, "alternate");
+		mkdirSync(dir);
+		writeFileSync(join(dir, "settings.json"), '{"agentMessageTransport":"native"}');
 		const args =
 			order === "before" ? ["--agent-dir", dir, "daemon", "start"] : ["daemon", "start", "--agent-dir", dir];
 		// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
 		[start] = await Promise.allSettled([f.run(...args)]);
 	});
-	afterEach(async () => {
-		vi.stubEnv(ENV_AGENT_DIR, dir);
-		try {
-			if (existsSync(socketPath())) await request({ type: "shutdown" });
-		} finally {
-			vi.stubEnv(ENV_AGENT_DIR, f.agent);
-		}
-	});
-
-	it(`uses --agent-dir ${order} the daemon command`, async () => {
+	it(`uses --agent-dir ${order} the daemon command without moving its socket`, async () => {
 		if (start.status === "rejected") throw start.reason;
 		const { pid } = JSON.parse(start.value);
-		expect(existsSync(f.path)).toBe(false);
-		expect(statSync(join(dir, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
-		vi.stubEnv(ENV_AGENT_DIR, dir);
-		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+		expect(statSync(f.path).isSocket()).toBe(true);
+		expect(existsSync(join(dir, "daemon"))).toBe(false);
+		expect(await request({ type: "list", status: true })).toEqual({
+			pid,
+			sessions: [],
+			agentMessageTransport: "native",
+		});
 	});
 });
 

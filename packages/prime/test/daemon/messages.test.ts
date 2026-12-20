@@ -59,6 +59,7 @@ beforeEach(() => {
 	agent = join(dir, "a");
 	mkdirSync(agent);
 	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv("PI_AGENT_HOME", agent);
 	vi.stubEnv(venv, process.env[venv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
 	writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -109,7 +110,7 @@ async function kernel(handlers: HostRequestHandlers, snapshot?: KernelSnapshotCo
 	const manager = new ReplKernelManager({
 		cwd: dir,
 		python: join(process.env[venv]!, process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
-		env: { PRIME_AGENT_KERNEL_FAMILY: "1" },
+		env: { PI_AGENT_KERNEL_FAMILY: "1" },
 		snapshot,
 		hostHandlers: handlers,
 		orphanJournalParent: dir,

@@ -21,7 +21,9 @@ import {
 	detectInstallChange,
 	detectInstallMethod,
 	getAgentDir,
+	getAuthPath,
 	getConfiguredSelfUpdateArgv,
+	getModelsPath,
 	getPackageDir,
 	getSelfUpdateCommand,
 	getSelfUpdateUnavailableInstruction,
@@ -637,8 +639,8 @@ async function refreshModelCatalogs(agentDir: string): Promise<void> {
 	const timeout = setTimeout(() => controller.abort(), 15_000);
 	try {
 		const modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
+			authPath: getAuthPath(agentDir),
+			modelsPath: getModelsPath(agentDir),
 			allowModelNetwork: false,
 			signal: controller.signal,
 		});

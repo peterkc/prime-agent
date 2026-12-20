@@ -4,7 +4,7 @@
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
 	"piConfig": {
-		"name": "prime-agent",
+		"name": "pi-agent",
 		"configDir": ".prime/agent"
 	},
 	"bin": {

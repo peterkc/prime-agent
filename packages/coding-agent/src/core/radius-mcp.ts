@@ -1,5 +1,5 @@
-import path from "node:path";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
+import { getMcpConfigPath } from "../config.ts";
 import { loadMcpConfig } from "../extensions/mcp/config.ts";
 import type { McpHttpServerConfig } from "./mcp-servers.ts";
 import { RADIUS_MCP_URL } from "./radius.ts";
@@ -40,5 +40,5 @@ export function planRadiusMcpServer(
 			: { url: RADIUS_MCP_URL, auth: { provider: providerId } };
 	// `auth` replaces the MCP OAuth sign-in.
 	delete config.oauth;
-	return { mcpPath: path.join(agentDir, "mcp.json"), name, config };
+	return { mcpPath: getMcpConfigPath(agentDir), name, config };
 }

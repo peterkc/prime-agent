@@ -8,7 +8,14 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
+import {
+	APP_NAME,
+	CONFIG_DIR_NAME,
+	getAuthPath,
+	getMcpConfigPath,
+	getModelsPath,
+	getProjectConfigDir,
+} from "../../config.ts";
 import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { ModelRuntime } from "../../core/model-runtime.ts";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -152,8 +159,8 @@ function createProviderTokenReader(agentDir: string): (provider: string) => Prom
 	let runtime: Promise<ModelRuntime> | undefined;
 	return async (provider) => {
 		runtime ??= ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
+			authPath: getAuthPath(agentDir),
+			modelsPath: getModelsPath(agentDir),
 			refreshOnCreate: false,
 		});
 		try {
@@ -231,7 +238,7 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 		return 0;
 	}
 
-	const projectConfig = join(options.cwd, CONFIG_DIR_NAME, "mcp.json");
+	const projectConfig = join(getProjectConfigDir(options.cwd), "mcp.json");
 	if (command === "add" || command === "remove") {
 		return command === "add"
 			? add(rest, projectConfig, options, log, error)
@@ -446,7 +453,7 @@ function add(
 	}
 
 	const project = values.has("local");
-	const path = project ? projectConfig : join(options.agentDir, "mcp.json");
+	const path = project ? projectConfig : getMcpConfigPath(options.agentDir);
 	const scope = project ? "project" : "global";
 	let replaced: boolean;
 	try {
@@ -484,7 +491,7 @@ function remove(
 		return 1;
 	}
 	const project = parsed.values.has("local");
-	const globalConfig = join(options.agentDir, "mcp.json");
+	const globalConfig = getMcpConfigPath(options.agentDir);
 	const path = project ? projectConfig : globalConfig;
 	const scope = project ? "project" : "global";
 	let removed: boolean;
@@ -565,7 +572,7 @@ async function list(
 	}
 	if (reports.length === 0 && loaded.errors.length === 0) {
 		log(
-			`No MCP servers configured. Add them to ${join(options.agentDir, "mcp.json")} or ${CONFIG_DIR_NAME}/mcp.json.`,
+			`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)} or ${CONFIG_DIR_NAME}/mcp.json.`,
 		);
 	}
 	for (const report of reports) {

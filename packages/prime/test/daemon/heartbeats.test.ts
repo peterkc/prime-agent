@@ -46,6 +46,7 @@ beforeEach(() => {
 	agent = join(dir, "a");
 	mkdirSync(agent);
 	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv("PI_AGENT_HOME", agent);
 	vi.stubEnv(venv, process.env[venv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
 	writeFileSync(
 		join(agent, "settings.json"),

@@ -23,6 +23,7 @@ import {
 	createAgentSessionServices,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
+	ENV_PRODUCT_HOME,
 	getAgentDir,
 	ModelRuntime,
 	SessionManager,
@@ -64,6 +65,7 @@ async function host(persisted = true) {
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 	// ExtensionContext exposes no agentDir; getAgentDir reads this exported override.
 	vi.stubEnv(ENV_AGENT_DIR, join(dir, "agent"));
+	vi.stubEnv(ENV_PRODUCT_HOME, join(dir, "product"));
 	const faux = fauxProvider();
 	const modelRuntime = await ModelRuntime.create({
 		authPath: join(dir, "auth.json"),
@@ -182,7 +184,7 @@ function holdFinalSnapshot(path: string) {
 }
 
 describe("ipython extension boundary", () => {
-	it.each(["default", "override"] as const)(
+	it.each(["default", "product-home", "override"] as const)(
 		"AC-30: the next ipython cell uses the Python installed in the %s setup environment",
 		async (mode) => {
 			const { cell, dir } = await host(false);
@@ -190,7 +192,12 @@ describe("ipython extension boundary", () => {
 			mkdirSync(home);
 			vi.stubEnv("HOME", home);
 			vi.stubEnv(pythonVariable, undefined);
-			const venv = mode === "override" ? join(dir, "override") : join(dir, "agent", "kernel-venv");
+			vi.stubEnv(ENV_AGENT_DIR, undefined);
+			vi.stubEnv(ENV_PRODUCT_HOME, mode === "product-home" ? join(dir, "selected") : undefined);
+			const venv =
+				mode === "override"
+					? join(dir, "override")
+					: join(mode === "product-home" ? join(dir, "selected") : join(home, ".pi-agent"), "kernel-venv");
 			vi.stubEnv(venvVariable, mode === "override" ? venv : undefined);
 			const bin = join(dir, "bin");
 			mkdirSync(bin);
@@ -231,7 +238,15 @@ describe("ipython extension boundary", () => {
 		vi.stubEnv("HOME", home);
 		vi.stubEnv(pythonVariable, undefined);
 		vi.stubEnv(venvVariable, undefined);
-		const venv = join(dir, "agent", "kernel-venv");
+		vi.stubEnv(ENV_PRODUCT_HOME, undefined);
+		vi.stubEnv(ENV_AGENT_DIR, undefined);
+		const venv = join(home, ".pi-agent", "kernel-venv");
+		const decoy = join(home, ".prime", "agent", "kernel-venv", "bin");
+		mkdirSync(decoy, { recursive: true });
+		const decoyPython = join(decoy, "python");
+		const decoyLaunch = join(dir, "shared-venv-called");
+		const decoyScript = `#!/bin/sh\n: > '${decoyLaunch}'\nexec '${python}' "$@"\n`;
+		writeFileSync(decoyPython, decoyScript, { mode: 0o700 });
 		const bin = join(dir, "bin");
 		mkdirSync(bin);
 		const called = join(dir, "uv-called");
@@ -245,7 +260,7 @@ describe("ipython extension boundary", () => {
 		expect(result.isError).toBe(true);
 		expect(text(result)).toContain("Kernel venv interpreter");
 		expect(text(result)).not.toContain(pythonVariable);
-		expect(text(result)).toContain("prime-agent kernel setup");
+		expect(text(result)).toContain("pi-agent kernel setup");
 		expect(text(result)).toContain(`${venvVariable} set to "${venv}"`);
 		if (withUv) expect(text(result)).not.toContain("uv is missing");
 		else {
@@ -255,6 +270,8 @@ describe("ipython extension boundary", () => {
 		if (mode === "import failure") expect(text(result)).toContain("broken runtime");
 		expect(existsSync(called)).toBe(false);
 		expect(existsSync(venv)).toBe(mode !== "missing");
+		expect(existsSync(decoyLaunch)).toBe(false);
+		expect(readFileSync(decoyPython, "utf8")).toBe(decoyScript);
 	});
 
 	it("AC-31: a broken interpreter override tells the user to fix or unset it", async () => {
@@ -267,7 +284,7 @@ describe("ipython extension boundary", () => {
 		expect(result.isError).toBe(true);
 		expect(text(result)).toContain(`${pythonVariable} interpreter (${interpreter})`);
 		expect(text(result)).toContain(`fix that interpreter or unset ${pythonVariable}`);
-		expect(text(result)).not.toContain("prime-agent kernel setup");
+		expect(text(result)).not.toContain("pi-agent kernel setup");
 		expect(existsSync(venv)).toBe(false);
 	});
 
@@ -289,7 +306,7 @@ IFS= read -r request
 		const result = await cell("42");
 		expect(result.isError).toBe(true);
 		expect(text(result)).toContain("Kernel runtime speaks protocol 0");
-		expect(text(result)).toContain("prime-agent kernel setup");
+		expect(text(result)).toContain("pi-agent kernel setup");
 		expect(text(result)).toContain(`${venvVariable} set to "${venv}"`);
 		expect(text(result)).not.toContain(pythonVariable);
 	});
@@ -354,13 +371,9 @@ IFS= read -r request
 	});
 
 	it.each([true, false])("R6-A: persisted=%s journal uses its private agent tree", async (persisted) => {
-		const { runtime, cell } = await host(persisted);
-		const path = text(
-			await cell("import os\nprint(os.environ['PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])"),
-		).trim();
-		const parent = persisted
-			? join(getAgentDir(), "session-artifacts", runtime.session.sessionId)
-			: join(getAgentDir(), "kernel-journals");
+		const { dir, cell } = await host(persisted);
+		const path = text(await cell("import os\nprint(os.environ['PI_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])")).trim();
+		const parent = join(dir, "product", "kernel-journals");
 		expect(join(path, "../..")).toBe(parent);
 		expect(fs.lstatSync(parent).mode & 0o777).toBe(0o700);
 		expect(fs.lstatSync(join(path, "..")).mode & 0o777).toBe(0o700);
@@ -370,9 +383,7 @@ IFS= read -r request
 
 	it("R6-A: a request does not recreate a removed kernel journal directory", async () => {
 		const { cell } = await host(false);
-		const path = text(
-			await cell("import os\nprint(os.environ['PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])"),
-		).trim();
+		const path = text(await cell("import os\nprint(os.environ['PI_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])")).trim();
 		rmSync(join(path, ".."), { recursive: true });
 		expect(text(await cell("21 * 2")).trim()).toBe("42");
 		expect(existsSync(join(path, ".."))).toBe(false);
@@ -455,6 +466,7 @@ IFS= read -r request
 		const internal = manager as unknown as { child: childProcess.ChildProcess };
 		const path = snapshot(runtime);
 		const saved = Buffer.from("corrupt snapshot at protocol repair");
+		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, saved);
 		internal.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
 		const result = await cell("42");
@@ -1014,9 +1026,9 @@ finally:
 			const writes = vi.spyOn(ReplKernelManager.prototype as unknown as KernelWire, "writeLine");
 			expect(text(await cell("42")).trim()).toBe("42");
 			const journal = text(
-				await cell("import os\nprint(os.environ['PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])"),
+				await cell("import os\nprint(os.environ['PI_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'])"),
 			).trim();
-			expect(join(journal, "../..")).toBe(join(getAgentDir(), "kernel-journals"));
+			expect(join(journal, "../..")).toBe(join(process.env[ENV_PRODUCT_HOME]!, "kernel-journals"));
 			await runtime.dispose();
 			expect(restores).not.toHaveBeenCalled();
 			expect(
@@ -1308,7 +1320,7 @@ finally:
 			const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as {
 				bin?: Record<string, string>;
 			};
-			const binTarget = manifest.bin?.["prime-agent"];
+			const binTarget = manifest.bin?.["pi-agent"];
 			expect(binTarget).toBeTypeOf("string");
 			const bin = join(packageDir, binTarget!);
 			// The bin's main opens SettingsManager, which locks an existing settings.json: keep it off the real agent dir.

@@ -52,6 +52,7 @@ beforeEach(() => {
 	agent = join(dir, "a");
 	mkdirSync(agent);
 	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv("PI_AGENT_HOME", agent);
 	vi.stubEnv(kernelVenv, process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
 	vi.stubEnv("RLM_MAX_DEPTH", undefined);
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

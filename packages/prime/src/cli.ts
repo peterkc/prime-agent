@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { fork } from "node:child_process";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
 	APP_NAME,
+	applyAgentDirArg,
+	checkLocationOverrides,
 	configureHttpDispatcher,
-	ENV_AGENT_DIR,
 	type MainOptions,
 	main,
 } from "@earendil-works/pi-coding-agent";
@@ -86,7 +85,7 @@ async function daemon(args: string[]): Promise<unknown> {
 			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
 	throw new Error(
-		"Usage: prime-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
+		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
 	);
 }
 
@@ -98,39 +97,23 @@ export async function run(
 	process.env.PI_CODING_AGENT = "true";
 	process.env.AI_AGENT = "pi";
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
-	configureHttpDispatcher();
-	const setupExitCode = runKernelSetup(argv);
-	if (setupExitCode !== undefined) process.exitCode = setupExitCode;
-	else {
-		applyNetworkDefault(argv);
-		// Match pi's global --agent-dir before dispatch, but leave normal pi arguments untouched.
-		let i = 0;
-		while (argv[i] === "--agent-dir" && argv[i + 1]) i += 2;
-		if (argv[i] === "daemon") {
-			try {
-				const args: string[] = [];
-				for (let j = 0; j < argv.length; j++) {
-					if (j === i) continue;
-					if (argv[j] === "--") {
-						args.push(...argv.slice(j));
-						break;
-					}
-					if (argv[j] !== "--agent-dir") {
-						args.push(argv[j]);
-						continue;
-					}
-					const dir = argv[++j];
-					if (!dir) throw new Error("--agent-dir requires a directory");
-					process.env[ENV_AGENT_DIR] = resolve(
-						dir === "~" ? homedir() : dir.startsWith("~/") ? resolve(homedir(), dir.slice(2)) : dir,
-					);
-				}
-				console.log(JSON.stringify(await daemon(args)));
-			} catch (error) {
-				process.exitCode = 1;
-				console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : String(error));
-			}
-		} else await entry(argv, { extensionFactories: [ipython] });
+	try {
+		const parsed = applyAgentDirArg(argv);
+		if (parsed.kind === "error") throw new Error(parsed.message);
+		const { args } = parsed;
+		checkLocationOverrides(process.cwd());
+		configureHttpDispatcher();
+		const setupExitCode = runKernelSetup(args);
+		if (setupExitCode !== undefined) {
+			process.exitCode = setupExitCode;
+			return;
+		}
+		applyNetworkDefault(args);
+		if (args[0] === "daemon") console.log(JSON.stringify(await daemon(args.slice(1))));
+		else await entry(args, { extensionFactories: [ipython] });
+	} catch (error) {
+		process.exitCode = 1;
+		console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : String(error));
 	}
 }
 

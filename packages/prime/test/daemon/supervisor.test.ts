@@ -26,6 +26,7 @@ let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-unit-")));
 	vi.stubEnv(ENV_AGENT_DIR, dir);
+	vi.stubEnv("PI_AGENT_HOME", dir);
 });
 afterEach(async () => {
 	vi.useRealTimers();

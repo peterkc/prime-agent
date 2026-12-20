@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getProductHome } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { MeshSession } from "./cotal.ts";
@@ -23,7 +23,7 @@ const features = ["create_thinking", "list_children"] as const;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
-export const socketPath = () => join(getAgentDir(), "daemon", "sdk-v1.sock");
+export const socketPath = () => join(getProductHome(), "daemon", "sdk-v1.sock");
 const text = Type.String({ minLength: 1 });
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
