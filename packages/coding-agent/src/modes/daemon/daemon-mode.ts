@@ -5019,7 +5019,11 @@ export class AgentDaemon {
 				try {
 					if (admission?.status === "cancelled") throw new PromptAdmissionCancelledError();
 					state = this.getBoundSessionState(command.activeSessionId);
-					if (command.source === "rpc" && state.runtime.session.isUserStopped) {
+					if (
+						command.source === "rpc" &&
+						command.streamingBehavior === undefined &&
+						state.runtime.session.isUserStopped
+					) {
 						throw new Error(
 							"This session is stopped. Attach and send a prompt, or send one from the agents view to resume it.",
 						);

@@ -333,14 +333,24 @@ describe("ENG-4685 daemon-backed client modes", () => {
 		expect(existsSync(socketPath)).toBe(!local);
 		if (mode === "rpc") {
 			const response = result.stdout.split("\n").find((line) => line.includes('"id":"stopped-prompt"'));
-			expect(JSON.parse(response ?? "null")).toMatchObject({
-				type: "response",
-				command: "prompt",
-				success: false,
-				error: "This session is stopped. Attach and send a prompt, or send one from the agents view to resume it.",
-			});
-			expect(result.stdout).not.toContain('"type":"agent_start"');
-			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			if (streamingBehavior === undefined) {
+				expect(JSON.parse(response ?? "null")).toMatchObject({
+					type: "response",
+					command: "prompt",
+					success: false,
+					error: "This session is stopped. Attach and send a prompt, or send one from the agents view to resume it.",
+				});
+				expect(result.stdout).not.toContain('"type":"agent_start"');
+				expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			} else {
+				expect(JSON.parse(response ?? "null")).toMatchObject({
+					type: "response",
+					command: "prompt",
+					success: true,
+				});
+				expect(result.stdout).toContain("upgrade response 1");
+				expect(existsSync(marker)).toBe(false);
+			}
 		} else {
 			expect(result.stdout.trim()).toBe(`upgrade response ${explicitSession ? 2 : 1}`);
 			expect(existsSync(marker)).toBe(false);

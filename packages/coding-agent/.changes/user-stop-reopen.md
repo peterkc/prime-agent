@@ -1,4 +1,4 @@
 - Fixed interactive stops so held messages wait for new input after a worker reopen, including an update relaunch.
-- Fixed print mode so an explicit prompt resumes a stopped session, and added an RPC error that explains how to resume it.
+- Fixed print mode so a prompt resumes a stopped session, and clarified how to resume it when RPC refuses a prompt without a streaming behavior.
 - Changed ACP close and cancel to save an interactive stop.
 - Changed session termination from the CLI or agents view to preserve any earlier stop without saving a new one.
