@@ -1028,7 +1028,8 @@ function selfCausedCompactionProgress(message: CustomMessage | undefined): unkno
 	return [message.customType, details?.kind, details?.lastAssistantTextPreview, details?.reason, details?.error];
 }
 
-function isNewCompactionInput(action: SessionAction<PreparedTurnPayload>): boolean {
+function isNewCompactionInput(action: QueuedSessionAction): boolean {
+	if (action.payload.kind !== "turn") return false;
 	const custom = action.payload.customMessage;
 	// Explicit goal resume/kickoff is pinned; automatic goal successors are not.
 	if (custom?.customType === GOAL_CONTEXT_CUSTOM_TYPE) return action.priority === "pinned";
@@ -11953,7 +11954,20 @@ export class AgentSession {
 
 		// An epoch ends at the next automatic compaction decision. Failed and manual
 		// compactions do not advance the streak, and assistant text is not progress.
-		const epochsWithoutProgress = this._compactionEpochMadeProgress ? 0 : this._compactionEpochsWithoutProgress + 1;
+		let epochsWithoutProgress = this._compactionEpochMadeProgress ? 0 : this._compactionEpochsWithoutProgress + 1;
+		// This decision runs before the queued turn can reset the streak at dispatch.
+		if (
+			epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS &&
+			this._actionStore
+				.unfinishedActions()
+				.some(
+					(action) =>
+						(action.lifecycle.state === "queued" || action.lifecycle.state === "selected") &&
+						isNewCompactionInput(action),
+				)
+		) {
+			epochsWithoutProgress = 0;
+		}
 		if (epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
 			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
 				reason === "threshold" && shouldContinueAfterCompaction,

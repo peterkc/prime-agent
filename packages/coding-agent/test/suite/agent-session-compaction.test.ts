@@ -2118,6 +2118,64 @@ describe("AgentSession compaction", () => {
 		});
 	});
 
+	it.each([
+		{ input: "user steer", stopped: false, compactions: 4, goalStatus: "active" },
+		{ input: "bash completion", stopped: true, compactions: 3, goalStatus: "paused" },
+	])(
+		"#372: compaction at the no-progress limit with a queued $input",
+		async ({ input, stopped, compactions, goalStatus }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const sessionRef: { current?: AgentSession } = {};
+			const checkpoint = requestedCompactionTool(sessionRef);
+			let requests = 0;
+			const harness = await createHarness({
+				persistSession: true,
+				settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+				tools: [
+					createFauxIpythonTool(sessionRef),
+					{
+						...checkpoint,
+						execute: async () => {
+							if (++requests === 4) {
+								if (input === "user steer") await harness.session.steer("Change direction.");
+								else
+									await internalsOf(harness)._createKernelHostHandlers()["bash.completed"]!({
+										pid: 42,
+										command: "printf done",
+										exitCode: 0,
+									});
+							}
+							return checkpoint.execute();
+						},
+					},
+				],
+				extensionFactories: [extensionCompaction()],
+			});
+			harnesses.push(harness);
+			sessionRef.current = harness.session;
+			harness.setResponses([
+				fauxAssistantMessage("Earlier response."),
+				goalDraftResponse(),
+				...Array.from({ length: 4 }, () => () => {
+					vi.setSystemTime(Date.now() + 1);
+					return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+				}),
+				() => {
+					harness.session.setMeshFollowUpPending(true);
+					return fauxAssistantMessage("Processed the queued input.");
+				},
+			]);
+			await harness.session.prompt("Earlier work");
+			await confirmCompactionGoal(harness, "finish the artifact", 10);
+			await harness.session.waitForHeadlessIdle();
+
+			const outcomes = harness.eventsOfType("compaction_end");
+			expect(outcomes.some(({ errorMessage }) => compactionStopNotice.test(errorMessage ?? ""))).toBe(stopped);
+			expect(outcomes.filter(({ reason, result }) => reason === "requested" && result)).toHaveLength(compactions);
+			expect(readSavedGoal(harness).status).toBe(goalStatus);
+		},
+	);
+
 	it("#372: the compaction stop pauses the goal and /goal resume reopens compaction", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const sessionRef: { current?: AgentSession } = {};

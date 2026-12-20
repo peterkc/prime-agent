@@ -75,6 +75,7 @@ async function runPrintModeWithConnectionInternal(
 ): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
+	let noProgressStop: CompactionOutcomeMessage | undefined;
 	let disposed = false;
 	let unsubscribe: (() => void) | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
@@ -115,7 +116,7 @@ async function runPrintModeWithConnectionInternal(
 				if (mode === "json") writeRawStdout(`${JSON.stringify(event.event)}\n`);
 				const sessionEvent = event.event;
 				if (sessionEvent.type === "message_end" && isNoProgressStop(sessionEvent.message)) {
-					exitCode = 1;
+					noProgressStop ??= sessionEvent.message;
 				}
 			}
 			if (event.type === "extension_error") {
@@ -137,9 +138,8 @@ async function runPrintModeWithConnectionInternal(
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();
 		const finalMessages = await connection.getMessages();
-		if (finalMessages.some((message) => isNoProgressStop(message) && !savedStops.has(message.timestamp))) {
-			exitCode = 1;
-		}
+		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));
+		if (noProgressStop) exitCode = 1;
 		if (mode === "text") {
 			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(finalMessages);
 			if (primary?.role === "assistant") {
@@ -159,9 +159,12 @@ async function runPrintModeWithConnectionInternal(
 			}
 			for (const outcome of compactionOutcomes) {
 				console.error(outcome.content);
+				if (isNoProgressStop(outcome) && !savedStops.has(outcome.timestamp)) noProgressStop = undefined;
 				if (outcome.details.outcome === "failed") exitCode = 1;
 			}
 		}
+
+		if (noProgressStop) console.error(noProgressStop.content);
 
 		const autonomousLimit = autonomousLimitReason(autonomousStatus);
 		if (autonomousStatus.enabled && autonomousStatus.gates.commands.length > 0 && autonomousStatus.lastGateFailure) {

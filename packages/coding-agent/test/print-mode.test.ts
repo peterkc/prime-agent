@@ -251,9 +251,10 @@ describe("runPrintMode exit codes", () => {
 	] as const)("#372: exits 1 in %s mode when the governor stops %s compaction", async (mode, reason) => {
 		const runtimeHost = createRuntimeHost([]);
 		recordPromptMessages(runtimeHost.session, [noProgressStop(reason)]);
-		vi.spyOn(console, "error").mockImplementation(() => {});
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
 		await expect(run(runtimeHost, { mode, initialMessage: "Run" })).resolves.toBe(1);
+		expect(error.mock.calls).toEqual([[expect.stringMatching(/auto-compaction stopped/i)]]);
 	});
 
 	it.each([
@@ -263,14 +264,21 @@ describe("runPrintMode exit codes", () => {
 		const stop = noProgressStop();
 		const runtimeHost = createRuntimeHost(historical ? [stop] : []);
 		if (!historical) {
-			recordPromptMessages(runtimeHost.session, [
-				stop,
-				{ role: "toolResult", toolCallId: "read-1", toolName: "read", content: [], isError: false, timestamp: 0 },
-			]);
+			runtimeHost.session.promptAndWait.mockImplementationOnce(async () => {
+				runtimeHost.session.state.messages.push(stop, {
+					role: "toolResult",
+					toolCallId: "read-1",
+					toolName: "read",
+					content: [],
+					isError: false,
+					timestamp: 0,
+				});
+			});
 		}
-		vi.spyOn(console, "error").mockImplementation(() => {});
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
 		await expect(run(runtimeHost, { mode: "text", initialMessage: "Run" })).resolves.toBe(expected);
+		expect(error.mock.calls).toEqual([[expect.stringMatching(/auto-compaction stopped/i)]]);
 	});
 
 	it("#372: preserves a live governor stop removed from the final context by a later prompt", async () => {
@@ -281,7 +289,9 @@ describe("runPrintMode exit codes", () => {
 			session.state.messages = [createAssistantMessage({ text: "done" })];
 		});
 
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
 		await expect(run(runtimeHost, { mode: "text", initialMessage: "Run", messages: ["Continue"] })).resolves.toBe(1);
+		expect(error.mock.calls).toEqual([[expect.stringMatching(/auto-compaction stopped/i)]]);
 	});
 
 	it.each([
