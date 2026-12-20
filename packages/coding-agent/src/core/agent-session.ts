@@ -1875,6 +1875,7 @@ export class AgentSession {
 	private readonly _compactionProgressKeys = new Set<string>();
 	private _compactionEpochMadeProgress = true;
 	private _compactionEpochsWithoutProgress = 0;
+	private _compactionStopNoticeShown = false;
 	private _continueAfterThresholdCompaction = false;
 	private _pendingRequestedCompaction: { customInstructions?: string } | undefined;
 	private _pendingRequestedRefine: { instructions?: string; global?: boolean } | undefined;
@@ -4978,7 +4979,6 @@ export class AgentSession {
 	}
 
 	private _handleAgentEvent = (event: AgentEvent): void => {
-		let humanPromptDelivered = false;
 		if (event.type === "turn_start") {
 			this._startGoalTurn();
 		} else if (
@@ -5055,9 +5055,6 @@ export class AgentSession {
 						? action.payload.records.find((candidate) => candidate.message === event.message)
 						: undefined;
 				if (record) record.durable = true;
-				if (record?.role === "primary" && event.message.role === "user" && isHumanInputSource(action.source)) {
-					humanPromptDelivered = true;
-				}
 				if (record?.role === "primary" && action.lifecycle.state === "committing") {
 					transitionSessionAction(action, {
 						state: "running",
@@ -5070,7 +5067,7 @@ export class AgentSession {
 		}
 		// Agent-core stores event.message itself, so this also protects synchronous state snapshots.
 		this._maskAgentEventOutput(event);
-		this._enqueueAgentEvent(() => this._processAgentEvent(event, humanPromptDelivered));
+		this._enqueueAgentEvent(() => this._processAgentEvent(event));
 	};
 
 	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
@@ -5201,7 +5198,7 @@ export class AgentSession {
 		}
 	}
 
-	private async _processAgentEvent(event: AgentEvent, humanPromptDelivered: boolean): Promise<void> {
+	private async _processAgentEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 		let clearedDispatchEnded = false;
 		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
@@ -5275,7 +5272,6 @@ export class AgentSession {
 				event.message.role === "toolResult"
 			) {
 				const entryId = this.sessionManager.appendMessage(event.message);
-				if (humanPromptDelivered) this._resetCompactionProgress();
 				if (event.message.role === "toolResult") this._recordCompactionProgress(event.message);
 				if (event.message.role === "assistant") this._rlmAssistantEntryIds.set(event.message, entryId);
 				if (
@@ -5362,15 +5358,16 @@ export class AgentSession {
 				if (didRetry) return; // Retry was initiated, don't proceed to compaction
 			}
 
-			const compactionWillRetry = await this._checkCompaction(msg);
-			if (compactionWillRetry && this._retryAttempt > 0) {
+			const compaction = await this._checkCompaction(msg);
+			this._compactionStopNoticeShown = false;
+			if (compaction === true && this._retryAttempt > 0) {
 				return;
 			}
 			this._finishActiveRetryWithFailure(msg);
 			this._resolveRetry();
-			if (!compactionWillRetry) {
+			if (compaction !== true) {
 				await this._handleErroredQuotaParkProbe(msg);
-				this._finishGoalForTerminalAssistantMessage(msg);
+				if (compaction !== "stopped") this._finishGoalForTerminalAssistantMessage(msg);
 				// In serialized mode, agent-callable refine.run is serviced
 				// at the shouldStopAfterTurn boundary, not here at agent_end.
 				if (!this._serializedRefine) {
@@ -8400,7 +8397,10 @@ export class AgentSession {
 					// turn's override. Retries and post-compaction continuations of a routed
 					// turn re-read the override, so they keep serving it; the next dispatch
 					// overwrites it with its fresh decision.
-					this.agent.modelOverride = this._imageModelOverrideForTurns(activeTurns());
+					const turns = activeTurns();
+					this.agent.modelOverride = this._imageModelOverrideForTurns(turns);
+					this._compactionStopNoticeShown = false;
+					if (turns.some((action) => action.priority === "user")) this._resetCompactionProgress();
 				},
 				prepare: async () => {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
@@ -11647,7 +11647,7 @@ export class AgentSession {
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck = true,
 		queueAutonomousContinuation = true,
-	): Promise<boolean> {
+	): Promise<boolean | "stopped"> {
 		// An abort drops any compaction the model requested this turn, even on the
 		// pre-prompt path (skipAbortedCheck=false) which continues to threshold checks.
 		if (assistantMessage.stopReason === "aborted") {
@@ -11720,11 +11720,13 @@ export class AgentSession {
 			if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
 				this.agent.state.messages = messages.slice(0, -1);
 			}
-			return await this._runAutoCompaction(
+			const result = await this._runAutoCompaction(
 				"overflow",
 				true,
 				queueAutonomousContinuation ? (this._goalTurn ?? null) : undefined,
 			);
+			if (result === "stopped") this._overflowRecovery = "idle";
+			return result;
 		}
 
 		if (this._pendingRequestedCompaction !== undefined) {
@@ -11853,7 +11855,7 @@ export class AgentSession {
 		reason: "overflow" | "threshold" | "requested",
 		willRetry: boolean,
 		retryTurn?: TurnRetry,
-	): Promise<boolean> {
+	): Promise<boolean | "stopped"> {
 		// Any compaction consumes a pending model request and honors its instructions
 		// (overflow recovery can fire first and take the request with it).
 		const pending = this._pendingRequestedCompaction;
@@ -11878,14 +11880,15 @@ export class AgentSession {
 				queuedAutonomousContinuationsForThisCompaction,
 			);
 			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
-			if (this._compactionEpochsWithoutProgress < MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
-				this._compactionEpochsWithoutProgress = epochsWithoutProgress;
+			this._compactionEpochsWithoutProgress = MAX_NO_PROGRESS_COMPACTION_EPOCHS;
+			if (!this._compactionStopNoticeShown) {
+				this._compactionStopNoticeShown = true;
 				this._endCompactionUnsuccessfully(reason, "skipped", COMPACTION_NO_PROGRESS_NOTICE, {
 					errorSeverity: "warning",
 					includeInContext: true,
 				});
 			}
-			return false;
+			return "stopped";
 		}
 
 		// Requested/threshold stop the loop on purpose, so a failed or skipped compaction must not stall it.

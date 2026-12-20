@@ -1732,7 +1732,11 @@ describe("AgentSession compaction", () => {
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
-	async function compactionLivelockFixture(reserveTokens = 450, autonomous?: HarnessOptions["autonomous"]) {
+	async function compactionLivelockFixture(
+		reserveTokens = 450,
+		autonomous?: HarnessOptions["autonomous"],
+		extraTools: HarnessOptions["tools"] = [],
+	) {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const files = ["a.txt", "b.txt", "c.txt"];
 		let directory: string;
@@ -1764,6 +1768,7 @@ describe("AgentSession compaction", () => {
 						return { content: [{ type: "text", text: `Wrote ${path}` }], details: {} };
 					},
 				},
+				...extraTools,
 			],
 			settings: { compaction: { enabled: true, reserveTokens, keepRecentTokens: 2_350 } },
 			models: [{ id: "faux-1", contextWindow: 4_500 }],
@@ -1867,8 +1872,12 @@ describe("AgentSession compaction", () => {
 		await harness.session.waitForHeadlessIdle();
 
 		const resumedContext: string[] = [];
+		const compactionsBeforeRequest: number[] = [];
 		harness.setResponses([
 			(context) => {
+				compactionsBeforeRequest.push(
+					harness.eventsOfType("compaction_end").filter((event) => event.result).length,
+				);
 				resumedContext.push(...context.messages.map(getMessageText));
 				vi.setSystemTime(Date.now() + 1);
 				return fauxAssistantMessage(fauxToolCall("read", { path: "a.txt" }), { stopReason: "toolUse" });
@@ -1878,9 +1887,10 @@ describe("AgentSession compaction", () => {
 		await harness.session.prompt("Continue with a fresh look at a.txt.");
 		await harness.session.waitForHeadlessIdle();
 
+		expect(compactionsBeforeRequest).toEqual([4]);
 		expect(resumedContext).toContainEqual(expect.stringMatching(/auto-compaction stopped/i));
 		expect(harness.session.messages.map(getMessageText)).toContain("Resumed after the repeated read.");
-		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(4);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(5);
 	});
 
 	it("#372: an ordinary text reply between compactions does not reset the streak", async () => {
@@ -1921,6 +1931,198 @@ describe("AgentSession compaction", () => {
 			result: { summary: "Fixed summary without file contents." },
 		});
 		expect(harness.faux.state.callCount).toBe(6);
+	});
+
+	async function stopCompactionLoop(harness: Harness) {
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+	}
+
+	const compactionStopNotice = /auto-compaction stopped/i;
+
+	it.each(["steer", "follow-up", "restored follow-up"])(
+		"#372: human %s reopens compaction before the first provider call",
+		async (input) => {
+			const { harness } = await compactionLivelockFixture();
+			await stopCompactionLoop(harness);
+			const { session } = harness;
+			const compactionsBeforeRequest: number[] = [];
+			harness.setResponses([
+				() => {
+					compactionsBeforeRequest.push(
+						harness.eventsOfType("compaction_end").filter((event) => event.result).length,
+					);
+					vi.setSystemTime(Date.now() + 1);
+					return fauxAssistantMessage("Continued with the new instructions.");
+				},
+			]);
+			const text = "Continue with new instructions.";
+			if (input === "steer") await session.steer(text, undefined, { resumeIfIdle: true });
+			else if (input === "follow-up") await session.followUp(text, undefined, { resumeIfIdle: true });
+			else {
+				await session.followUp(text);
+				const snapshot = session.getSessionActionRecoverySnapshot();
+				expect(session.clearQueue().followUp).toEqual([text]);
+				await expect(session.restoreSessionActions(snapshot)).resolves.toBe(1);
+				session.resumeQueuedWork();
+			}
+			await session.waitForHeadlessIdle();
+
+			expect(compactionsBeforeRequest).toEqual([4]);
+		},
+	);
+
+	it("#372: background turns get at most one visible refusal each without retrying overflow", async () => {
+		const { harness } = await compactionLivelockFixture();
+		await stopCompactionLoop(harness);
+		const { session } = harness;
+		const noticeCounts: number[] = [];
+		const overflow = (context: Context) => {
+			noticeCounts.push(
+				context.messages.map(getMessageText).filter((text) => compactionStopNotice.test(text)).length,
+			);
+			vi.setSystemTime(Date.now() + 1);
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+		};
+		harness.setResponses([overflow, overflow, overflow]);
+		await session.followUp("Cron work", undefined, { priority: "background", resumeIfIdle: true });
+		await session.waitForHeadlessIdle();
+		for (const content of ["First extension trigger", "Second extension trigger"]) {
+			await session.sendCustomMessage({ customType: "test", content, display: false }, { triggerTurn: true });
+			await session.waitForHeadlessIdle();
+		}
+
+		expect(noticeCounts).toEqual([2, 2, 3]);
+		expect(harness.faux.state.callCount).toBe(9);
+		expect(
+			harness
+				.eventsOfType("message_end")
+				.filter(
+					({ message }) =>
+						message.role === "custom" && message.display && compactionStopNotice.test(getMessageText(message)),
+				),
+		).toHaveLength(4);
+		expect(
+			harness.eventsOfType("compaction_end").filter((event) => compactionStopNotice.test(event.errorMessage ?? "")),
+		).toMatchObject([
+			{ reason: "threshold", willRetry: false },
+			{ reason: "threshold", willRetry: false },
+			{ reason: "overflow", willRetry: false },
+			{ reason: "overflow", willRetry: false },
+		]);
+	});
+
+	it("#372: refusing a model-requested compaction after a stop shows a new notice", async () => {
+		let session: AgentSession;
+		let scheduled: unknown;
+		const { harness } = await compactionLivelockFixture(450, undefined, [
+			{
+				...bigTool,
+				execute: async () => {
+					scheduled = session.handleCompactHostRequest("compact.run").scheduled;
+					return { content: [], details: {} };
+				},
+			},
+		]);
+		session = harness.session;
+		await stopCompactionLoop(harness);
+
+		harness.setResponses([
+			() => {
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+			},
+		]);
+		await harness.session.sendCustomMessage(
+			{ customType: "test", content: "Ask the model to compact.", display: false },
+			{ triggerTurn: true },
+		);
+		await harness.session.waitForHeadlessIdle();
+
+		expect(scheduled).toBe(true);
+		expect(harness.session.handleCompactHostRequest("compact.status").scheduled).toBe(false);
+		expect(harness.faux.state.callCount).toBe(7);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "requested",
+			willRetry: false,
+			errorMessage: expect.stringMatching(compactionStopNotice),
+		});
+	});
+
+	it("#372: refusing overflow compaction does not fail or retry an active goal", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const sessionRef: { current?: AgentSession } = {};
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+			tools: [createFauxIpythonTool(sessionRef), requestedCompactionTool(sessionRef)],
+			extensionFactories: [extensionCompaction()],
+		});
+		harnesses.push(harness);
+		sessionRef.current = harness.session;
+		harness.setResponses([
+			fauxAssistantMessage("Earlier response."),
+			goalDraftResponse(),
+			...Array.from({ length: 3 }, () => () => {
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+			}),
+			() => {
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+			},
+		]);
+		await harness.session.prompt("Earlier work");
+		await confirmCompactionGoal(harness, "finish the artifact", 10);
+		await harness.session.waitForHeadlessIdle();
+
+		expect(harness.faux.state.callCount).toBe(6);
+		expect(harness.eventsOfType("compaction_end").map(({ reason, result }) => [reason, Boolean(result)])).toEqual([
+			["requested", true],
+			["requested", true],
+			["requested", true],
+			["overflow", false],
+		]);
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			willRetry: false,
+			errorMessage: expect.stringMatching(compactionStopNotice),
+		});
+		expect(readSavedGoal(harness)).toMatchObject({ status: "active" });
+		expect(harness.session.goalState.lastError).toBeUndefined();
+	});
+
+	it.each([
+		{ edit: "changing", secondVersion: "second", calls: 9, compactions: 6 },
+		{ edit: "identical", secondVersion: "first", calls: 6, compactions: 3 },
+	])("#372: ipython edits with $edit diffs and identical output", async ({ secondVersion, calls, compactions }) => {
+		const { harness, nextReadOrWrite } = await compactionLivelockFixture(450, undefined, [
+			{
+				name: "ipython",
+				label: "ipython",
+				description: "Apply an edit",
+				parameters: Type.Object({ newStr: Type.String() }),
+				execute: async (_id, input) => ({
+					content: [{ type: "text", text: "Edited scratch.txt" }],
+					details: {
+						diffs: [{ path: "scratch.txt", oldStr: "old", newStr: (input as { newStr: string }).newStr }],
+					},
+				}),
+			},
+		]);
+		harness.setResponses([
+			...Array.from({ length: 9 }, (_, index) => (context: Context) => {
+				const read = nextReadOrWrite(context);
+				if (index > 0 && index < 5) return read;
+				const edit = fauxToolCall("ipython", { newStr: index === 0 ? "first" : secondVersion });
+				return { ...read, content: [edit, ...read.content] };
+			}),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		await stopCompactionLoop(harness);
+
+		expect(harness.faux.state.callCount).toBe(calls);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(compactions);
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
 	});
 
 	it("#268: overflow recovery retries the same durable owned turn", async () => {
