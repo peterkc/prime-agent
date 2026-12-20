@@ -6696,13 +6696,13 @@ export class AgentSession {
 		this._lastPreparedSystemPromptModel = model;
 	}
 
-	private _canStartSessionActionImmediately(): boolean {
+	private _canStartSessionActionImmediately(resumeSuspendedInput = false): boolean {
 		return (
 			!this.isStreaming &&
 			!this.isCompacting &&
 			!this.isRetrying &&
 			!this.isBashRunning &&
-			!this._sessionInputPumpSuspended &&
+			(!this._sessionInputPumpSuspended || resumeSuspendedInput) &&
 			this._queuedWorkPauses.size === 0 &&
 			!this._disposed &&
 			!this._disposing
@@ -6819,8 +6819,7 @@ export class AgentSession {
 		};
 		if (
 			this._sessionInputPumpSuspended &&
-			(this._isBusyForSessionInput("preflight") ||
-				(this._sessionInputSuspendedForUserStop && customMessage?.details.deliveryMode === "follow_up")) &&
+			(this._isBusyForSessionInput("preflight") || (this._sessionInputSuspendedForUserStop && customMessage)) &&
 			options?.queueIfBusy === true &&
 			options.streamingBehavior
 		) {
@@ -7040,12 +7039,14 @@ export class AgentSession {
 		message: CustomMessage,
 		options?: InternalPromptOptions & { executionPolicy?: TurnExecutionPolicy },
 	): Promise<void> {
-		if (!this.isStreaming && options?.resumeIfIdle) this._resumeSessionInputAdmission();
+		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle === true;
 		const admissionEpoch = this._sessionInputPumpEpoch;
-		const admissionFence = await this._acquireDirectTurnAdmissionFence(options?.signal).catch((error: unknown) => {
-			throwIfPromptAdmissionCancelled(options?.signal);
-			throw error;
-		});
+		const admissionFence = await this._acquireDirectTurnAdmissionFence(options?.signal, resumeSuspendedInput).catch(
+			(error: unknown) => {
+				throwIfPromptAdmissionCancelled(options?.signal);
+				throw error;
+			},
+		);
 		const reportPreflight = oncePreflight(options?.preflightResult);
 		try {
 			throwIfPromptAdmissionCancelled(options?.signal);
@@ -7053,6 +7054,7 @@ export class AgentSession {
 				throw new Error("Injected session input was invalidated before admission");
 			}
 			options?.admissionCommitted?.();
+			this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 			const queueForStreaming = this.isStreaming;
 			const queueForBusy = options?.queueIfBusy === true && this._isBusyForSessionInput("preflight");
 			const visibleQueued = queueForStreaming || queueForBusy;
@@ -7085,6 +7087,7 @@ export class AgentSession {
 			});
 			const result = this._admitSessionInput(action, {
 				immediatelyEligible: !visibleQueued,
+				resumeSuspendedInput,
 				parkedPrefixCount: prefixMessages?.length,
 				parkedRecoveredCount: recoveredPrefixes?.length,
 			});
@@ -7130,23 +7133,21 @@ export class AgentSession {
 	}
 
 	private async _promptInner(text: string, options?: InternalPromptOptions): Promise<void> {
-		const resumeSuspendedInput = options?.resumeIfIdle !== false;
-		if (!this.isStreaming) {
-			if (resumeSuspendedInput) this._resumeSessionInputAdmission();
-			this._assertSessionActionAdmissionAvailable();
-		}
+		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle !== false;
 		const admissionEpoch = this._sessionInputPumpEpoch;
 		const commitFence = this.isStreaming
 			? undefined
-			: await this._acquireDirectTurnAdmissionFence(options?.signal).catch((error: unknown) => {
-					throwIfPromptAdmissionCancelled(options?.signal);
-					throw error;
-				});
+			: await this._acquireDirectTurnAdmissionFence(options?.signal, resumeSuspendedInput).catch(
+					(error: unknown) => {
+						throwIfPromptAdmissionCancelled(options?.signal);
+						throw error;
+					},
+				);
 		const reportPreflight = oncePreflight(options?.preflightResult);
 		const run = async () => {
 			try {
 				throwIfPromptAdmissionCancelled(options?.signal);
-				if (!resumeSuspendedInput && admissionEpoch !== this._sessionInputPumpEpoch) {
+				if (options?.resumeIfIdle === false && admissionEpoch !== this._sessionInputPumpEpoch) {
 					throw new Error("Session input was invalidated before admission");
 				}
 				options?.admissionCommitted?.();
@@ -7174,8 +7175,13 @@ export class AgentSession {
 				// Async input handlers ran between the admission check above and
 				// admission itself; re-check so content invalidated during that
 				// await (e.g. a cron job cancelled or updated) is not admitted.
-				if (normalizationResult instanceof Promise) options?.admissionCommitted?.();
+				if (normalizationResult instanceof Promise) {
+					throwIfPromptAdmissionCancelled(options?.signal);
+					options?.admissionCommitted?.();
+				}
+				if (commitFence) this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 				if (normalized.kind === "extensionCommand") {
+					if (resumeSuspendedInput) this._resumeSessionInputAdmission();
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7188,6 +7194,7 @@ export class AgentSession {
 					return;
 				}
 				if (normalized.kind === "handled") {
+					if (resumeSuspendedInput) this._resumeSessionInputAdmission();
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7207,6 +7214,7 @@ export class AgentSession {
 						} finally {
 							options?.goalEditorStamp?.ui?.settled?.();
 						}
+						if (resumeSuspendedInput) this._resumeSessionInputAdmission();
 						commitFence?.release();
 						reportPreflight(true);
 						this._settleAgentMessage(options?.agentMessageId, "delivery");
@@ -7229,7 +7237,8 @@ export class AgentSession {
 						this._goalEditorStamps.set(action, options.goalEditorStamp);
 					}
 					const result = this._admitSessionInput(action, {
-						immediatelyEligible: !wasBusy && this._canStartSessionActionImmediately(),
+						immediatelyEligible: !wasBusy && this._canStartSessionActionImmediately(resumeSuspendedInput),
+						resumeSuspendedInput,
 					});
 					commitFence?.release();
 					reportPreflight(result.accepted, result.disposition === "queued");
@@ -7301,7 +7310,8 @@ export class AgentSession {
 					this._markAutonomousContinuationSuppressed(primaryDeliveryRecord(action).message);
 				}
 				const result = this._admitSessionInput(action, {
-					immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(),
+					immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(resumeSuspendedInput),
+					resumeSuspendedInput,
 					parkedPrefixCount: prefixMessages?.length,
 					parkedRecoveredCount: recoveredPrefixes?.length,
 				});
@@ -7916,7 +7926,7 @@ export class AgentSession {
 			);
 	}
 
-	private _assertSessionActionAdmissionAvailable(): void {
+	private _assertSessionActionAdmissionAvailable(resumeSuspendedInput: boolean): void {
 		if (this._disposed || this._disposing) {
 			throw new Error("Cannot admit a session action because the session is disposing or disposed.");
 		}
@@ -7925,7 +7935,7 @@ export class AgentSession {
 				"Cannot admit a session action while session input admission is paused.",
 			);
 		}
-		if (this._sessionInputPumpSuspended) {
+		if (this._sessionInputPumpSuspended && (!resumeSuspendedInput || this._sessionInputSuspendedForUpdateRestart)) {
 			throw new Error("Cannot admit a session action while queued session input is suspended.");
 		}
 	}
@@ -7966,6 +7976,7 @@ export class AgentSession {
 			preserveOrder?: boolean;
 			wake?: boolean;
 			immediatelyEligible?: boolean;
+			resumeSuspendedInput?: boolean;
 			parkedPrefixCount?: number;
 			parkedRecoveredCount?: number;
 		} = {},
@@ -8033,16 +8044,22 @@ export class AgentSession {
 			disposition,
 		});
 		this._sessionInputArrivalEpoch++;
+		const admissionEpoch = this._sessionInputPumpEpoch;
 		this._emitQueueUpdate();
 		if (
 			!options.restore &&
 			options.wake !== false &&
-			(disposition === "starts_when_admitted" ||
+			(options.resumeSuspendedInput ||
+				disposition === "starts_when_admitted" ||
 				(action.delivery === "next_turn_boundary" && this.isStreaming) ||
 				action.payload.kind === "session_command" ||
 				action.wake === "immediate")
 		) {
-			if (action.payload.kind === "turn" && action.wake === "immediate") {
+			if (
+				admissionEpoch === this._sessionInputPumpEpoch &&
+				!this._sessionInputSuspendedForUpdateRestart &&
+				(options.resumeSuspendedInput || (action.payload.kind === "turn" && action.wake === "immediate"))
+			) {
 				this._resumeSessionInputAdmission();
 			}
 			this._scheduleSessionInputPump();
@@ -8780,11 +8797,11 @@ export class AgentSession {
 				});
 			}
 		} else if (options?.triggerTurn) {
-			if (!this._sessionInputSuspendedForUpdateRestart) this._resumeSessionInputAdmission();
-			const admissionFence = await this._acquireDirectTurnAdmissionFence();
+			const admissionFence = await this._acquireDirectTurnAdmissionFence(undefined, true);
 			try {
+				this._assertSessionActionAdmissionAvailable(true);
 				const normalized = normalizeMessageContent(message.content);
-				const immediatelyEligible = this._canStartSessionActionImmediately();
+				const immediatelyEligible = this._canStartSessionActionImmediately(true);
 				const action = this._createPreparedTurnAction("followUp", normalized.text, normalized.images, {
 					message: appMessage,
 					resumeIfIdle: true,
@@ -9388,16 +9405,19 @@ export class AgentSession {
 		};
 	}
 
-	private async _acquireDirectTurnAdmissionFence(signal?: AbortSignal): Promise<{ owner: symbol; release(): void }> {
+	private async _acquireDirectTurnAdmissionFence(
+		signal: AbortSignal | undefined,
+		resumeSuspendedInput: boolean,
+	): Promise<{ owner: symbol; release(): void }> {
 		const inheritedOwner = this._sessionActionCommitContext.getStore();
 		if (inheritedOwner !== undefined && inheritedOwner === this._sessionActionCommitOwner) {
-			this._assertSessionActionAdmissionAvailable();
+			this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 			return this._acquireSessionActionCommitFence(signal);
 		}
 		const disposeSignal = this._sessionActionCommitDisposeAbortController.signal;
 		const waitSignal = signal ? AbortSignal.any([signal, disposeSignal]) : disposeSignal;
 		while (true) {
-			this._assertSessionActionAdmissionAvailable();
+			this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 			if (this._queuedWorkPauses.size > 0) {
 				let wake = () => {};
 				const pauseReleased = new Promise<void>((resolve) => {
@@ -9419,7 +9439,7 @@ export class AgentSession {
 			const fence = await this._acquireSessionActionCommitFence(signal);
 			try {
 				if (this._queuedWorkPauses.size === 0) {
-					this._assertSessionActionAdmissionAvailable();
+					this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 					return fence;
 				}
 			} catch (error) {
@@ -9488,7 +9508,18 @@ export class AgentSession {
 	}
 
 	/** Resume the scheduler after requestAbort/abortForUpdateRestart suspended it; owned pause leases are unaffected. */
-	resumeQueuedWork(): boolean {
+	resumeQueuedWork(options?: { requireQueuedWork?: boolean }): boolean {
+		if (
+			options?.requireQueuedWork &&
+			this._sessionInputSuspendedForUserStop &&
+			(this._disposed ||
+				this._disposing ||
+				this._sessionInputAdmissionPauses.size > 0 ||
+				this._sessionInputSuspendedForUpdateRestart ||
+				(!this._hasSelectableSessionInput() &&
+					!(this._queuedWorkPauses.size === 0 && this._hasDeferredRlmTerminalNotices())))
+		)
+			return false;
 		this._resumeSessionInputAdmission();
 		this._maybeResumeGoalContinuationAfterRlmWork();
 		this._maybeResumeAutonomousContinuationAfterRlmWork();

@@ -5182,7 +5182,7 @@ export class AgentDaemon {
 
 			case "resume_queue": {
 				const state = this.getSessionState(command.activeSessionId);
-				if (!state.runtime.session.resumeQueuedWork()) {
+				if (!state.runtime.session.resumeQueuedWork({ requireQueuedWork: true })) {
 					const error = new Error("No queued work to resume");
 					return failure(command.id, "resume_queue", error, serializeDaemonError(error));
 				}

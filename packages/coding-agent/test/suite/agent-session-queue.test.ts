@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -763,6 +765,140 @@ describe("AgentSession queue characterization", () => {
 		harness.setResponses([fauxAssistantMessage("resumed")]);
 		await harness.session.prompt("allowed prompt");
 		await harness.session.waitForIdle();
+		expect(getUserTexts(harness)).toEqual(["allowed prompt"]);
+	});
+
+	it.each([
+		["prompt", (session: Harness["session"]) => session.prompt("blocked prompt")],
+		["heartbeat", (session: Harness["session"]) => session.promptHeartbeat(heartbeatJob())],
+		[
+			"extension turn",
+			(session: Harness["session"]) =>
+				session.sendCustomMessage(
+					{ customType: "trigger", content: "blocked trigger", display: false },
+					{ triggerTurn: true },
+				),
+		],
+	] as const)("#376 keeps a saved user stop when the admission pause rejects a %s", async (_name, submit) => {
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		const pause = session.acquireSessionInputPause();
+		try {
+			session.requestAbort({ userStop: true });
+			await expect(submit(session)).rejects.toThrow("input admission is paused");
+		} finally {
+			pause.release();
+		}
+		expect(session.isQueuedWorkSuspended).toBe(true);
+		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+	});
+
+	it.each([
+		[
+			"cancelled prompt",
+			(session: Harness["session"]) => session.prompt("cancelled", { signal: AbortSignal.abort() }),
+			"cancelled",
+		],
+		[
+			"heartbeat during update restart",
+			(session: Harness["session"]) => {
+				session.abortForUpdateRestart();
+				return session.promptHeartbeat(heartbeatJob());
+			},
+			"queued session input is suspended",
+		],
+	] as const)("#376 keeps a saved user stop after a rejected %s", async (_name, submit, reason) => {
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		session.requestAbort({ userStop: true });
+		await expect(submit(session)).rejects.toThrow(reason);
+		expect(session.isQueuedWorkSuspended).toBe(true);
+		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+	});
+
+	it.each(["prompt", "extension turn"] as const)(
+		"#376 keeps a saved user stop when disposal rejects a waiting %s during update preparation",
+		async (input) => {
+			const harness = await createHarness({ persistSession: true });
+			harnesses.push(harness);
+			const { session, sessionManager } = harness;
+			const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+			session.requestAbort({ userStop: true });
+			const pause = session.acquireQueuedWorkPause();
+			try {
+				const submission =
+					input === "prompt"
+						? session.prompt("waiting prompt")
+						: session.sendCustomMessage(
+								{ customType: "trigger", content: "waiting trigger", display: false },
+								{ triggerTurn: true },
+							);
+				const rejection = expect(submission).rejects.toThrow("session is disposing or disposed");
+				expect(session.hasPendingAdmissionWaiters).toBe(true);
+				session.dispose();
+				await rejection;
+			} finally {
+				pause.release();
+			}
+			expect(session.isQueuedWorkSuspended).toBe(true);
+			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+		},
+	);
+
+	it("#376 parks a steer on an empty reopened stopped session", async () => {
+		const source = await createHarness({ persistSession: true });
+		harnesses.push(source);
+		source.sessionManager.flushNow();
+		source.session.requestAbort({ userStop: true });
+		await source.session.disposeAsync({ kernelSnapshot: false });
+		const reopened = await createHarness({ existingSessionFile: source.session.sessionFile! });
+		harnesses.push(reopened);
+		const { session } = reopened;
+		const payload = {
+			...agentMessagePayload("agentmsg_steer_after_reopen", "hold this steer", session.sessionId),
+			deliveryMode: "steer" as const,
+		};
+		await session.acceptAgentMessagePrompt(createAgentSessionMessagePrompt(payload), {
+			customMessage: createAgentSessionMessage(payload),
+			queueIfBusy: true,
+			streamingBehavior: "steer",
+		});
+		await session.waitForSessionInputIdle();
+		expect(session.hasQueuedAgentMessage(payload.id)).toBe(true);
+		expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
+		reopened.setResponses([fauxAssistantMessage("user resumed"), fauxAssistantMessage("steer delivered")]);
+		await session.prompt("resume");
+		await session.waitForSessionInputIdle();
+		expect(session.hasQueuedAgentMessage(payload.id)).toBe(false);
+		expect(reopened.eventsOfType("agent_start")).toHaveLength(2);
+	});
+
+	it("#376 keeps a saved user stop when there is no work to resume", async () => {
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		session.requestAbort({ userStop: true });
+		expect(session.resumeQueuedWork({ requireQueuedWork: true })).toBe(false);
+		expect(session.isQueuedWorkSuspended).toBe(true);
+		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+	});
+
+	it("#376 removes a saved user stop when a prompt is admitted", async () => {
+		const harness = await createHarness({ persistSession: true });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
+		session.requestAbort({ userStop: true });
+		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+		harness.setResponses([fauxAssistantMessage("resumed")]);
+		await session.prompt("allowed prompt");
+		expect(session.isQueuedWorkSuspended).toBe(false);
+		expect(existsSync(marker)).toBe(false);
 		expect(getUserTexts(harness)).toEqual(["allowed prompt"]);
 	});
 
