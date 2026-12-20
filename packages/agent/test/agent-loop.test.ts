@@ -15,7 +15,7 @@ import {
 	runToolCall,
 	withProjectedRequestPolicy,
 } from "../src/agent-loop.ts";
-import { setDefaultStreamFn } from "../src/index.ts";
+import { Agent, setDefaultStreamFn } from "../src/index.ts";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -1660,6 +1660,120 @@ describe("agentLoop with AgentMessage", () => {
 		expect(
 			events.map((event) => event.type).filter((type) => type.startsWith("turn_") || type === "agent_end"),
 		).toEqual(["turn_start", "turn_end", "turn_start", "turn_end", "agent_end"]);
+	});
+
+	it.each(["blocked context", "prepareRequest", "prepareStreamContext"] as const)(
+		"#372 ordinary abort preserves steering order: %s",
+		async (point) => {
+			const steer = createUserMessage("steer on abort");
+			const hookStarted = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const requests: Message[][] = [];
+			let preparation: AgentMessage[] | undefined;
+			const agent = new Agent({
+				initialState: { model: createModel() },
+				finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
+				prepareNextTurn: () => {
+					if (point !== "blocked context") agent.steer(steer);
+					agent.abort();
+					return undefined;
+				},
+				prepareRequest: ({ context }, signal) => {
+					if (signal?.aborted && point === "prepareRequest") {
+						preparation = context.messages.slice();
+						signal.throwIfAborted();
+					}
+					return undefined;
+				},
+				transformContext: async (messages, signal) => {
+					if (signal?.aborted) {
+						preparation = messages.slice();
+						if (point === "prepareStreamContext") signal.throwIfAborted();
+						hookStarted.resolve();
+						await releaseHook.promise;
+					}
+					return messages;
+				},
+				streamFn: (_model, { messages }, options) => {
+					requests.push(messages);
+					const stream = createAssistantMessageEventStream();
+					if (options?.signal?.aborted) {
+						stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
+					} else {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+					}
+					return stream;
+				},
+			});
+			const run = agent.prompt("prompt");
+			if (point === "blocked context") {
+				try {
+					await Promise.race([
+						hookStarted.promise,
+						run.then(() => {
+							throw new Error("context hook did not run");
+						}),
+					]);
+					agent.steer(steer);
+				} finally {
+					releaseHook.resolve();
+				}
+			}
+			await run;
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			if (point === "blocked context") {
+				expect(agent.peekQueuedMessages()).toEqual([steer]);
+				expect(preparation).not.toContain(steer);
+				expect(requests).toHaveLength(2);
+				expect(requests[1]).not.toContain(steer);
+				expect(agent.state.messages).not.toContain(steer);
+			} else {
+				expect(agent.peekQueuedMessages()).toEqual([]);
+				expect(preparation?.at(-1)).toBe(steer);
+				expect(requests).toHaveLength(1);
+				expect(agent.state.messages.at(-2)).toBe(steer);
+			}
+		},
+	);
+
+	it("#372 a cutoff candidate allowed after abort emits only the reserved steer", async () => {
+		const beforePoll = createUserMessage("queued during compaction");
+		const afterPoll = createUserMessage("queued during context preparation");
+		const requests: boolean[] = [];
+		const agent = new Agent({
+			initialState: { model: createModel() },
+			steeringMode: "all",
+			finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
+			prepareNextTurn: () => {
+				agent.steer(beforePoll);
+				agent.abort();
+				return { [Symbol.for("prime.compactionCutoff.pending")]: true, model: createModel() };
+			},
+			prepareRequest: (_request, signal) =>
+				signal?.aborted ? withProjectedRequestPolicy({}, () => true) : undefined,
+			transformContext: async (messages, signal) => {
+				if (signal?.aborted) agent.steer(afterPoll);
+				return messages;
+			},
+			streamFn: (_model, _context, options) => {
+				const aborted = options?.signal?.aborted === true;
+				requests.push(aborted);
+				const stream = createAssistantMessageEventStream();
+				if (aborted) {
+					stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
+				} else {
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+				}
+				return stream;
+			},
+		});
+
+		await agent.prompt("prompt");
+		expect(requests).toEqual([false, true]);
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agent.state.messages.at(-2)).toBe(beforePoll);
+		expect(agent.state.messages).not.toContain(afterPoll);
+		expect(agent.peekQueuedMessages()).toEqual([afterPoll]);
 	});
 
 	it("does not poll steering after prepareRequest", async () => {

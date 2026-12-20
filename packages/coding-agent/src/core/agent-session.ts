@@ -127,7 +127,7 @@ import {
 	type BeforeAgentStartTrigger,
 	emitSessionShutdownEvent,
 	runExtensionCommand,
-	submitOutsideCommand,
+	runOutsideCommand,
 	takeUserCommandAuthority,
 } from "./extensions/runner.ts";
 import type { InputTicket, SessionInput, SessionInputController } from "./input-controller.ts";
@@ -996,7 +996,9 @@ export class AgentSession {
 			if (!occurrences) return false;
 			const index = positions.get(toolCallId) ?? 0;
 			positions.set(toolCallId, index + 1);
-			if (counts.get(toolCallId) === occurrences.length) return occurrences[index].inEpisode;
+			const count = counts.get(toolCallId)!;
+			if (count === occurrences.length) return occurrences[index].inEpisode;
+			if (count < occurrences.length && occurrences.every((occurrence) => occurrence.inEpisode)) return true;
 			// A hook changed the number of occurrences. Do not shift a retained result
 			// into the current episode when the remaining result cannot be identified.
 			const matching = occurrences.filter((occurrence) => occurrence.timestamp === timestamp);
@@ -1035,10 +1037,14 @@ export class AgentSession {
 		this._compactionMadeProgress = false;
 	}
 
+	private _compactionCutoffPending(): boolean {
+		const previous = this._compactionMadeProgress ? -1 : this._unproductiveThresholdCompactions;
+		return previous + this._pendingThresholdCompactions >= MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS;
+	}
+
 	private _refuseExtensionOnlyRun(): boolean {
 		if (this._reportedCompactionCutoff) return true;
-		const previous = this._compactionMadeProgress ? -1 : this._unproductiveThresholdCompactions;
-		if (previous + this._pendingThresholdCompactions < MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS) return false;
+		if (!this._compactionCutoffPending()) return false;
 		// A threshold compaction after agent_end may have left the final epoch pending.
 		this._countPendingCompactionEpochs();
 		return this._refuseCompactionContinuation(false);
@@ -1247,7 +1253,7 @@ export class AgentSession {
 			// Keep session.systemPrompt and ctx.getSystemPrompt() in step with what the provider sees.
 			this._runSystemPromptOptions = options;
 
-			return {
+			const snapshot = {
 				...previousSnapshot,
 				context: {
 					...nextContext,
@@ -1259,6 +1265,11 @@ export class AgentSession {
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
+			if (signal?.aborted && this._compactionCutoffPending()) {
+				// The request policy still decides after context hooks project tool output.
+				Object.defineProperty(snapshot, Symbol.for("prime.compactionCutoff.pending"), { value: true });
+			}
+			return snapshot;
 		};
 	}
 
@@ -3134,7 +3145,7 @@ export class AgentSession {
 			options?.triggerTurn === true &&
 			options.deliverAs !== "nextTurn" &&
 			takeUserCommandAuthority(this._extensionRunner);
-		return submitOutsideCommand(() => this._submitCustomMessage(message, options, command ? "command" : "extension"));
+		return runOutsideCommand(() => this._submitCustomMessage(message, options, command ? "command" : "extension"));
 	}
 
 	private async _submitCustomMessage<T>(
@@ -3332,7 +3343,7 @@ export class AgentSession {
 			source: "extension",
 		} satisfies PromptOptions;
 		if (takeUserCommandAuthority(this._extensionRunner)) this._commandInputs.add(promptOptions);
-		return submitOutsideCommand(() =>
+		return runOutsideCommand(() =>
 			deferredEvent
 				? this._submitOrDefer(
 						(admitted) => this._submitPrompt(text, promptOptions, admitted),

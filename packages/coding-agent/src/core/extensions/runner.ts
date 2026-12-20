@@ -300,9 +300,9 @@ export function takeUserCommandAuthority(runner: ExtensionRunner): boolean {
 	return true;
 }
 
-/** Start input submission outside the command's handler context. */
-export function submitOutsideCommand<T>(submit: () => T): T {
-	return userCommand.exit(submit);
+/** Run submission or an automatic callback outside the command's handler context. */
+export function runOutsideCommand<T>(callback: () => T): T {
+	return userCommand.exit(callback);
 }
 
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {

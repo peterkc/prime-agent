@@ -21,6 +21,7 @@ import {
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
+import { reserveSteering } from "./steering-reservation.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AgentContext,
@@ -215,7 +216,7 @@ async function runLoop(
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
-			let deferredSteeringPoll = false;
+			let claimSteering: (() => AgentMessage[]) | undefined;
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
@@ -236,9 +237,17 @@ async function runLoop(
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
 				// otherwise one-at-a-time mode would deliver two messages in this turn.
 				if (pendingMessages.length === 0) {
-					// Do not drain input from an aborted continuation until the policy decides it can run.
-					if (signal?.aborted) deferredSteeringPoll = true;
-					else pendingMessages = (await config.getSteeringMessages?.()) || [];
+					// An already-aborted turn at a pending cutoff may be refused. Reserve only
+					// the batch available now. All other turns keep the ordinary drain here.
+					if (
+						signal?.aborted &&
+						nextTurnSnapshot &&
+						Object.hasOwn(nextTurnSnapshot, Symbol.for("prime.compactionCutoff.pending")) &&
+						config.getSteeringMessages
+					) {
+						claimSteering = reserveSteering.get(config.getSteeringMessages)?.();
+					}
+					if (!claimSteering) pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
 				await emit({ type: "turn_start" });
 			}
@@ -285,11 +294,8 @@ async function runLoop(
 				break;
 			}
 
-			if (deferredSteeringPoll) {
-				// An ordinary cancel still records the late steer before the aborted assistant.
-				const late = declareToolChanges(currentContext, (await config.getSteeringMessages?.()) || []);
-				if (late.length > 0) await appendTurnMessages(late);
-			}
+			const reserved = claimSteering?.();
+			if (reserved?.length) await appendTurnMessages(declareToolChanges(currentContext, reserved));
 			const message = await streamAssistantResponse(
 				currentContext,
 				config,

@@ -13,6 +13,7 @@ import {
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { reserveSteering } from "./steering-reservation.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -172,6 +173,17 @@ class PendingMessageQueue {
 		const drained = this.peek();
 		this.messages = this.messages.slice(drained.length);
 		return drained;
+	}
+
+	reserve(): () => AgentMessage[] {
+		const queue = this.messages;
+		const batch = this.peek();
+		return () => {
+			// A clear or drain replaces the backing array. New arrivals only append.
+			if (this.messages !== queue) return [];
+			this.messages = queue.slice(batch.length);
+			return batch;
+		};
 	}
 
 	clear(): void {
@@ -475,6 +487,14 @@ export class Agent {
 
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+		const getSteeringMessages = async () => {
+			if (skipInitialSteeringPoll) {
+				skipInitialSteeringPoll = false;
+				return [];
+			}
+			return this.steeringQueue.drain();
+		};
+		reserveSteering.set(getSteeringMessages, () => this.steeringQueue.reserve());
 		return {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel === "off" ? undefined : this._state.thinkingLevel,
@@ -503,13 +523,7 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
-			getSteeringMessages: async () => {
-				if (skipInitialSteeringPoll) {
-					skipInitialSteeringPoll = false;
-					return [];
-				}
-				return this.steeringQueue.drain();
-			},
+			getSteeringMessages,
 			getFollowUpMessages: async () => this.followUpQueue.drain(),
 		};
 	}

@@ -598,13 +598,19 @@ New fork-only files are not changes to pi-owned files.
   - `packages/agent/src/agent-loop.ts` applies the fork request policy after
     context hooks and conversion. Its `@internal` package export
     `withProjectedRequestPolicy` associates the policy with a request update.
-    Refusal on abort leaves both queues untouched.
+    The base steering poll stays in place. For an already-aborted turn with a
+    cutoff pending before that poll, `packages/agent/src/agent.ts` and
+    `packages/agent/src/steering-reservation.ts` reserve only its current batch.
+    Refusal leaves it queued. If allowed, only that batch is emitted after
+    request preparation and before the aborted reply.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
   - `packages/coding-agent/src/core/extensions/runner.ts` distinguishes a
     user-invoked command from extension event handlers without an API field.
+    `packages/coding-agent/src/core/extensions/loader.ts` calls virtual-model
+    routes outside that command context.
     `packages/coding-agent/src/core/extensions/types.ts` and
     `packages/coding-agent/docs/extensions.md` describe the cutoff behavior.
   - `packages/coding-agent/src/core/messages.ts` applies image blocking during

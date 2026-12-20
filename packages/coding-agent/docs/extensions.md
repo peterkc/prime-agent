@@ -1645,8 +1645,10 @@ pi.sendMessage({
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
-- `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`. After the automatic compaction cutoff, only a user-invoked command or a command it dispatches can use this option to start a turn. Otherwise the message stays in context.
+- `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
+
+After the automatic compaction cutoff, a user-invoked command or a command it dispatches can use `triggerTurn: true` to forward one input and start a turn. The command shares that allowance with `sendUserMessage`. The first forwarded input spends it, even before the cutoff. Without that allowance, the message stays in context after cutoff.
 
 ### pi.sendUserMessage(content, options?)
 

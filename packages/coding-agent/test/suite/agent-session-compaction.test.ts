@@ -1044,6 +1044,172 @@ describe("AgentSession compaction characterization", () => {
 		).toHaveLength(3);
 	});
 
+	it("#372 a direct router cannot spend the command's forwarded input", async () => {
+		const trigger = "automatic router trigger";
+		const forwarded = "forwarded command input";
+		const probe = "direct router probe";
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
+			initialActiveToolNames: ["repeat_page"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerCommand("route-and-forward", {
+						handler: async (text, ctx) => {
+							const model = ctx.modelRegistry.find("router", "auto")!;
+							const response = await ctx.modelRegistry
+								.streamSimple(model, {
+									messages: [{ role: "user", content: probe, timestamp: 0 }],
+								})
+								.result();
+							expect(getMessageText(response)).toBe("direct probe result");
+							await harness.session.waitForIdle();
+							const delivered = Promise.withResolvers<void>();
+							const unsubscribe = harness.session.subscribe((event) => {
+								if (event.type === "message_end" && getMessageText(event.message) === forwarded)
+									delivered.resolve();
+							});
+							try {
+								pi.sendUserMessage(text);
+								await delivered.promise;
+								await harness.session.waitForIdle();
+							} finally {
+								unsubscribe();
+							}
+						},
+					});
+					pi.registerVirtualModel({
+						provider: "router",
+						id: "auto",
+						name: "Auto",
+						thinkingLevels: ["low"],
+						contextWindow: 5500,
+						route: async (_request, ctx) => {
+							await Promise.resolve();
+							pi.sendMessage(
+								{ customType: "router-trigger", content: trigger, display: true },
+								{ triggerTurn: true },
+							);
+							return { model: ctx.modelRegistry.find("faux", "faux-1")!, thinkingLevel: "off" };
+						},
+					});
+					pi.registerTool({
+						name: "repeat_page",
+						label: "Repeat page",
+						description: "Return the same page.",
+						parameters: Type.Object({}),
+						execute: async () => ({ content: [{ type: "text", text: "p".repeat(4000) }], details: {} }),
+					});
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			...Array.from({ length: 9 }, () =>
+				fauxAssistantMessage(fauxToolCall("repeat_page", {}), { stopReason: "toolUse", timestamp: 1000 }),
+			),
+			fauxAssistantMessage("run escaped cutoff", { timestamp: 1000 }),
+		]);
+		await harness.session.prompt("Read the same page until cutoff.");
+		expect(harness.sessionManager.getEntries()).toContainEqual(
+			expect.objectContaining({
+				type: "custom_message",
+				customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
+			}),
+		);
+		const beforeCommand = harness.eventsOfType("agent_start").length;
+		const conversational: string[][] = [];
+		const answer = (context: TranscriptContext) => {
+			const users = context.messages.filter(({ role }) => role === "user").map(getMessageText);
+			if (users.includes(probe)) return fauxAssistantMessage("direct probe result", { timestamp: 1000 });
+			conversational.push(users);
+			return fauxAssistantMessage("command answer", { timestamp: 1000 });
+		};
+		harness.setResponses([answer, answer]);
+		await harness.session.prompt(`/route-and-forward ${forwarded}`);
+		expect(harness.eventsOfType("agent_start").length - beforeCommand).toBe(1);
+		expect(conversational).toHaveLength(1);
+		expect(conversational[0].at(-1)).toBe(forwarded);
+		expect(harness.session.getLastAssistantText()).toBe("command answer");
+		expect(harness.sessionManager.getEntries()).toContainEqual(
+			expect.objectContaining({
+				type: "custom_message",
+				customType: "router-trigger",
+				content: trigger,
+			}),
+		);
+	});
+
+	it("#372 keeps progress from a windowed same-episode tool-call ID", async () => {
+		const seen: string[] = [];
+		const duplicateBatches: number[] = [];
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5000, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 3000, reserveTokens: 2500 } },
+			initialActiveToolNames: ["page"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "page",
+						label: "Page",
+						description: "Return a new page.",
+						parameters: Type.Object({ page: Type.Number() }),
+						execute: async (_id, { page }) => ({
+							content: [{ type: "text", text: `${page}:${"x".repeat(4800)}` }],
+							details: {},
+						}),
+					});
+					pi.on("context", ({ messages }) => {
+						const isSharedResult = (message: AgentMessage) =>
+							message.role === "toolResult" && message.toolCallId === "shared";
+						const results = messages.filter(isSharedResult);
+						if (results.length > 1) duplicateBatches.push(results.length);
+						const latest = messages.findLastIndex(isSharedResult);
+						return {
+							messages: messages.flatMap((message, i) => {
+								if (isSharedResult(message)) return i === latest ? [{ ...message, timestamp: 0 }] : [];
+								if (message.role === "assistant" && i < latest - 1) return [];
+								return [message];
+							}),
+						};
+					});
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "Earlier pages compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const numbers = [1, 2, 3, 4, 5, 6];
+		const readVisiblePage = (context: TranscriptContext) => {
+			const result = context.messages.findLast(({ role }) => role === "toolResult");
+			if (result) seen.push(getMessageText(result).split(":", 1)[0]);
+		};
+		harness.setResponses([
+			...numbers.map((page) => (context: TranscriptContext) => {
+				readVisiblePage(context);
+				return fauxAssistantMessage(fauxToolCall("page", { page }, { id: "shared" }), {
+					stopReason: "toolUse",
+					timestamp: 1000,
+				});
+			}),
+			(context) => {
+				readVisiblePage(context);
+				return fauxAssistantMessage("all pages read", { timestamp: 1000 });
+			},
+		]);
+		await harness.session.prompt("Read the next six pages.");
+		expect(duplicateBatches.length).toBeGreaterThanOrEqual(3);
+		expect(
+			harness.eventsOfType("compaction_end").filter(({ reason, result }) => reason === "threshold" && result).length,
+		).toBeGreaterThanOrEqual(3);
+		expect(harness.session.getLastAssistantText()).toBe("all pages read");
+		expect(seen).toEqual(numbers.map(String));
+	});
+
 	it("#372 each delivered prompt resets the streak even when a context hook rewrites its text", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
