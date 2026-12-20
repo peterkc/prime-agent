@@ -1578,6 +1578,30 @@ describe("agentLoop with AgentMessage", () => {
 		expect(prepareCalls).toBe(1);
 	});
 
+	it("#372 ends a refused request without contacting the provider or emitting a reply", async () => {
+		const prompt = createUserMessage("prompt");
+		const events: AgentEvent[] = [];
+		let calls = 0;
+		const messages = await runAgentLoop(
+			[prompt],
+			{ messages: [], tools: [] },
+			{ model: createModel(), convertToLlm: identityConverter, prepareRequest: () => ({ action: "end" }) },
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				calls++;
+				throw new Error("refused request reached the provider");
+			},
+		);
+
+		expect(calls).toBe(0);
+		expect(messages).toEqual([prompt]);
+		expect(events.filter((event) => event.type === "message_end").map((event) => event.message)).toEqual([prompt]);
+		expect(events.at(-1)).toEqual({ type: "agent_end", messages: [prompt] });
+	});
+
 	it("does not poll steering after prepareRequest", async () => {
 		const queued: AgentMessage[] = [];
 		const lateSteering = createUserMessage("late steering");

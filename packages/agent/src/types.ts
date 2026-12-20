@@ -176,8 +176,11 @@ export interface PrepareRequestContext {
 	thinkingLevel: ThinkingLevel;
 }
 
-/** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+/** Replacement runtime state or a deliberate refusal of the provider request being prepared. */
+export interface AgentRequestUpdate extends Omit<AgentLoopTurnUpdate, "messages"> {
+	/** End this continuation without dispatch. Queued inputs can still start another turn. */
+	action?: "end";
+}
 
 /**
  * Called immediately before every conversational provider request, including the first.

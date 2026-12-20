@@ -161,6 +161,11 @@ import {
 	type VirtualModelStateData,
 } from "./virtual-models.ts";
 
+export const COMPACTION_CUTOFF_MESSAGE_TYPE = "compaction-cutoff";
+const MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS = 3;
+
+type ToolOutput = ToolResultMessage["content"];
+
 /**
  * Stream functions that resolve auth through a given ModelRuntime themselves, such as the one
  * createAgentSession installs. Summaries sent through them must not pass pre-resolved credentials:
@@ -488,6 +493,11 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private readonly _seenToolOutputs = new Map<string, ToolOutput[]>();
+	private _compactionMadeProgress = false;
+	private _unproductiveThresholdCompactions = 0;
+	private _reportedCompactionCutoff = false;
+	private _pendingCompactionCutoffNotice: CustomMessage | undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -902,11 +912,68 @@ export class AgentSession {
 		);
 	}
 
+	private _rememberToolOutput(content: ToolOutput): void {
+		const first = content.find((part) => (part.type === "text" ? part.text : part.data).length > 0);
+		if (!first) return;
+		const key = first.type === "text" ? first.text : first.data;
+		const previous = this._seenToolOutputs.get(key) ?? [];
+		if (
+			previous.some(
+				(output) =>
+					output.length === content.length &&
+					output.every((part, index) => {
+						const next = content[index];
+						return part.type === "text"
+							? next.type === "text" && part.text === next.text
+							: next.type === "image" && part.mimeType === next.mimeType && part.data === next.data;
+					}),
+			)
+		)
+			return;
+		previous.push(content.map((part) => ({ ...part })));
+		this._seenToolOutputs.set(key, previous);
+		this._compactionMadeProgress = true;
+	}
+
+	private _refuseCompactionContinuation(): boolean {
+		if (this._unproductiveThresholdCompactions < MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS) return false;
+		if (!this._reportedCompactionCutoff) {
+			this._reportedCompactionCutoff = true;
+			const notice = customMessage({
+				customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
+				content: "Stopped after three automatic compactions without progress. Send a new prompt to continue.",
+				display: true,
+			});
+			this._pendingCompactionCutoffNotice = notice;
+			this._appendCustomMessage(notice);
+		}
+		return true;
+	}
+
+	private _includeCompactionCutoffNotice(context: AgentContext): AgentContext {
+		const notice = this._pendingCompactionCutoffNotice;
+		if (!notice) return context;
+		this._pendingCompactionCutoffNotice = undefined;
+		if (context.messages.some((message) => message.role === "custom" && message.customType === notice.customType)) {
+			return context;
+		}
+		// A fresh prompt can itself trigger compaction and cut the notice. Carry it into that request only.
+		const firstUser = context.messages.findLastIndex((message) => message.role === "user");
+		const messages = context.messages.slice();
+		messages.splice(firstUser < 0 ? messages.length : firstUser, 0, notice);
+		return { ...context, messages };
+	}
+
 	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
+		if (
+			!model ||
+			isVirtualModel(model) ||
+			this._unproductiveThresholdCompactions >= MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS ||
+			!this._exceedsCompactionThreshold(model, projection)
+		) {
 			return { ...context, messages: projection.messages };
 		}
 		await this._runAutoCompaction("threshold", false);
@@ -916,6 +983,7 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
+			if (this._refuseCompactionContinuation()) return { action: "end" };
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
 			const prepare = async () => {
@@ -938,9 +1006,11 @@ export class AgentSession {
 				return { previous, context: previous?.context ?? canonicalContext, projection };
 			};
 			let { previous, context, projection } = await prepare();
+			if (previous?.action === "end") return previous;
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			if (!isVirtualModel(model))
+				return { ...previous, context: this._includeCompactionCutoffNotice(context), model, thinkingLevel };
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -966,9 +1036,16 @@ export class AgentSession {
 			// the projection.
 			if (this._exceedsCompactionThreshold(route.model, projection)) {
 				await this._runAutoCompaction("threshold", false);
+				if (this._refuseCompactionContinuation()) return { action: "end" };
 				({ previous, context } = await prepare());
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			if (previous?.action === "end") return previous;
+			return {
+				...previous,
+				context: this._includeCompactionCutoffNotice(context),
+				model: route.model,
+				thinkingLevel: route.thinkingLevel,
+			};
 		};
 	}
 
@@ -1261,6 +1338,10 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
+			this._seenToolOutputs.clear();
+			this._compactionMadeProgress = false;
+			this._unproductiveThresholdCompactions = 0;
+			this._reportedCompactionCutoff = false;
 			const messageText = contentText(event.message.content, "");
 			// Check steering queue first
 			const steeringIndex = this._steeringMessages.indexOf(messageText);
@@ -1308,6 +1389,7 @@ export class AgentSession {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
+			if (event.message.role === "toolResult") this._rememberToolOutput(event.message.content);
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
 			if (entryId) this._reportInputDelivery(event.message);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -2336,7 +2418,7 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (!message) return this.agent.hasQueuedMessages();
+		if (!message || this._reportedCompactionCutoff) return this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
@@ -2380,6 +2462,7 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
 			if (this._abortDuringBeforeSettle) return false;
+			if (this._reportedCompactionCutoff) return this.agent.hasQueuedMessages();
 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
 			if (shouldContinue && !finalContext.canContinue) {
 				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
@@ -3827,6 +3910,12 @@ export class AgentSession {
 				usage,
 				details,
 			};
+			if (reason === "threshold") {
+				this._unproductiveThresholdCompactions = this._compactionMadeProgress
+					? 0
+					: this._unproductiveThresholdCompactions + 1;
+				this._compactionMadeProgress = false;
+			}
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 
 			if (willRetry) return true;
@@ -4183,7 +4272,18 @@ export class AgentSession {
 			Array.from(this._baseToolDefinitions.values())
 				.filter((definition) => this._isAllowedTool(definition.name))
 				.map((definition) => ({
-					definition,
+					definition:
+						!this._baseToolsOverride && (definition.name === "write" || definition.name === "edit")
+							? {
+									...definition,
+									// Only the native definitions reach this wrapper. The tool_result hook can rewrite success.
+									execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
+										const result = await definition.execute(...args);
+										this._compactionMadeProgress = true;
+										return result;
+									},
+								}
+							: definition,
 					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${definition.name}`, {
 						source: "builtin",
 					}),

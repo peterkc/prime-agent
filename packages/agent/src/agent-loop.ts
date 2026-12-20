@@ -233,6 +233,12 @@ async function runLoop(
 				},
 				signal,
 			);
+			if (requestUpdate?.action === "end") {
+				// A refusal ends the continuation, not inputs queued while preparation ran.
+				pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (pendingMessages.length > 0) continue;
+				break;
+			}
 			if (requestUpdate) {
 				currentContext = requestUpdate.context ?? currentContext;
 				config = {

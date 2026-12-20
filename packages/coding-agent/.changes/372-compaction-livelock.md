@@ -1,0 +1,1 @@
+- Fixed repeated automatic compaction without progress by stopping the loop and showing a notice. A new prompt can still start a turn.

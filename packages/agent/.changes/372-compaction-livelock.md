@@ -1,0 +1,1 @@
+- Added a way for request preparation to end an automatic continuation without calling the provider.

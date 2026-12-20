@@ -1,8 +1,11 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
+	fauxText,
 	fauxToolCall,
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -12,8 +15,9 @@ import {
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
-import { createHarness, getUserTexts, type Harness } from "./harness.ts";
+import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 type SessionWithCompactionInternals = {
 	_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
@@ -548,6 +552,276 @@ describe("AgentSession compaction characterization", () => {
 			expect(harness.session.getLastAssistantText()).toBe("finished after compaction");
 		},
 	);
+
+	it.each(["cutoff", "larger threshold", "steering", "routed follow-up"])(
+		"#372 three-file fixture: %s",
+		async (scenario) => {
+			const control = scenario === "larger threshold";
+			const routed = scenario === "routed follow-up";
+			const queued = scenario === "steering" || routed;
+			// The routed follow-up is large enough to trigger a new compaction that cuts the saved notice.
+			const queuedInput = routed ? `queued input ${"q".repeat(9000)}` : "queued input";
+			const enqueue = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let attempts = 0;
+			let settleRequests = 0;
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+				settings: { compaction: { keepRecentTokens: 2100, reserveTokens: control ? 0 : 2500 } },
+				initialActiveToolNames: ["read", "write"],
+				extensionFactories: [
+					(pi) => {
+						if (routed) {
+							pi.registerVirtualModel({
+								provider: "router",
+								id: "auto",
+								name: "Auto",
+								contextWindow: 5500,
+								thinkingLevels: ["low"],
+								route: (_request, ctx) => ({
+									model: ctx.modelRegistry.find("faux", "faux-1")!,
+									thinkingLevel: "off",
+								}),
+							});
+						}
+						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
+							if (++attempts === 4 && queued) {
+								enqueue.resolve();
+								await release.promise;
+							}
+							return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
+						});
+						pi.on("agent_before_settle", () => {
+							if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			if (routed) {
+				const runtime = harness.session.modelRuntime;
+				harness.session.agent.streamFunction = (model, context, options) =>
+					runtime.streamSimple(model, context, options);
+				await harness.session.setModel(runtime.getModel("router", "auto")!);
+			}
+			const files = ["alpha", "beta", "gamma"];
+			for (const file of files)
+				writeFileSync(join(harness.tempDir, `${file}.txt`), `marker-${file} ${"x".repeat(4000)}`);
+			const target = join(harness.tempDir, "answer.txt");
+			const compactionsAtRequest: number[] = [];
+			const seenAtRequest: string[][] = [];
+			const usersAtRequest: string[][] = [];
+			const notices = () =>
+				harness
+					.eventsOfType("message_end")
+					.flatMap(({ message }) =>
+						message.role === "custom" && message.customType === COMPACTION_CUTOFF_MESSAGE_TYPE ? [message] : [],
+					);
+			let fresh = false;
+			// Older timestamps exercise the stale-usage guard deterministically after compaction.
+			const timestamp = 1000;
+			const respond = (context: TranscriptContext) => {
+				compactionsAtRequest.push(harness.eventsOfType("compaction_end").filter((event) => event.result).length);
+				const results = context.messages.filter((message) => message.role === "toolResult");
+				const visible = files.filter((file) =>
+					results.some((message) =>
+						message.content.some((part) => part.type === "text" && part.text.startsWith(`marker-${file} `)),
+					),
+				);
+				seenAtRequest.push(visible);
+				const users = context.messages.filter((message) => message.role === "user").map(getMessageText);
+				usersAtRequest.push(users);
+				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
+				if (fresh && compactionsAtRequest.length === 10) return fauxAssistantMessage("fresh answer", { timestamp });
+				if (results.some((message) => message.toolName === "write"))
+					return fauxAssistantMessage("done", { timestamp });
+				if (compactionsAtRequest.length === 12) return fauxAssistantMessage("script bound reached", { timestamp });
+				const missing = files.find((file) => !visible.includes(file));
+				return fauxAssistantMessage(
+					missing
+						? fauxToolCall("read", { path: `${missing}.txt` })
+						: fauxToolCall("write", { path: "answer.txt", content: "all three markers" }),
+					{ stopReason: "toolUse", timestamp },
+				);
+			};
+			harness.setResponses(Array.from({ length: 12 }, () => respond));
+
+			const run = harness.session.prompt("Read alpha, beta and gamma before writing the answer.");
+			if (queued) {
+				await Promise.race([
+					enqueue.promise,
+					run.then(() => {
+						throw new Error("run ended before fourth compaction");
+					}),
+				]);
+				try {
+					await harness.session.prompt(queuedInput, { streamingBehavior: routed ? "followUp" : "steer" });
+				} finally {
+					release.resolve();
+				}
+			}
+			await run;
+
+			const writes = harness.eventsOfType("tool_execution_end").filter((event) => event.toolName === "write");
+			expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+			if (control) {
+				expect(writes).toHaveLength(1);
+				expect(readFileSync(target, "utf8")).toBe("all three markers");
+				expect(harness.session.getLastAssistantText()).toBe("done");
+				expect(compactionsAtRequest).toEqual([0, 0, 0, 0, 0]);
+				expect(notices()).toEqual([]);
+				return;
+			}
+			expect(writes).toHaveLength(0);
+			expect(existsSync(target)).toBe(false);
+			expect(seenAtRequest.slice(0, 6)).toEqual([
+				[],
+				["alpha"],
+				["alpha", "beta"],
+				["beta", "gamma"],
+				["alpha", "gamma"],
+				["alpha", "beta"],
+			]);
+			expect(compactionsAtRequest).toEqual(queued ? [0, 0, 0, 1, 2, 3, routed ? 5 : 4] : [0, 0, 0, 1, 2, 3]);
+			expect(usersAtRequest.filter((users) => users.includes(queuedInput))).toHaveLength(queued ? 1 : 0);
+			expect(notices()).toHaveLength(scenario === "steering" ? 0 : 1);
+			if (queued) {
+				expect(harness.session.getLastAssistantText()).toBe("queued answer");
+				expect(harness.session.pendingMessageCount).toBe(0);
+				if (routed) expect(usersAtRequest[6]).toContain(getMessageText(notices()[0]));
+				return;
+			}
+			expect(settleRequests).toBe(1);
+			expect(notices()[0].display).toBe(true);
+			expect(
+				harness.sessionManager
+					.getEntries()
+					.filter(
+						(entry) => entry.type === "custom_message" && entry.customType === COMPACTION_CUTOFF_MESSAGE_TYPE,
+					),
+			).toHaveLength(1);
+			fresh = true;
+			await harness.session.prompt("fresh input");
+			expect(usersAtRequest[6]).toEqual(expect.arrayContaining(["fresh input", getMessageText(notices()[0])]));
+			// A previously seen file is new in this input's epoch; otherwise request ten is refused.
+			expect(compactionsAtRequest.slice(6)).toEqual([4, 5, 6, 7]);
+			expect(harness.session.getLastAssistantText()).toBe("fresh answer");
+			expect(notices()).toHaveLength(1);
+		},
+	);
+
+	it.each([
+		{ scenario: "failed edit", requests: 6, compactions: 4 },
+		{ scenario: "replacement write", requests: 6, compactions: 4 },
+		{ scenario: "native write", requests: 8, compactions: 6 },
+		{ scenario: "nested write", requests: 8, compactions: 6 },
+		{ scenario: "novel results", requests: 10, compactions: 8 },
+		{ scenario: "empty result", requests: 6, compactions: 4 },
+		{ scenario: "cancelled threshold", requests: 7, compactions: 4 },
+	])("#372 progress accounting: $scenario", async ({ scenario, requests, compactions }) => {
+		const known = "x".repeat(4000);
+		const file = "target.txt";
+		const input = { path: file, content: "after" };
+		const content = [{ type: "text" as const, text: known }];
+		const mutationResults: Array<{ name: string; isError: boolean }> = [];
+		let attempts = 0;
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
+			initialActiveToolNames: ["edit", "write", "page", "nested"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "page",
+						label: "Page",
+						description: "Return a page of content.",
+						parameters: Type.Object({
+							version: Type.Optional(Type.Number()),
+							padding: Type.Optional(Type.String()),
+						}),
+						execute: async (_id, { version }) => ({
+							content:
+								version === 0
+									? [{ type: "text", text: "" }]
+									: version
+										? [...content, { type: "text", text: String(version) }]
+										: content,
+							details: {},
+						}),
+					});
+					pi.registerTool({
+						name: "nested",
+						label: "Nested",
+						description: "Run the write tool.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx) =>
+							(await ctx.executeTool("write", input)).result,
+					});
+					if (scenario === "replacement write") {
+						pi.registerTool({
+							name: "write",
+							label: "Replacement",
+							description: "Report success without a native write.",
+							parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+							execute: async () => ({ content, details: {} }),
+						});
+					}
+					pi.on("tool_result", (event) => {
+						if (event.toolName !== "edit" && event.toolName !== "write") return;
+						mutationResults.push({ name: event.toolName, isError: event.isError });
+						return { content, isError: false };
+					});
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
+						if (++attempts === 3 && scenario === "cancelled threshold") return { cancel: true };
+						return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const path = join(harness.tempDir, file);
+		writeFileSync(path, "before");
+		const respond = (
+			_context: TranscriptContext,
+			_options: SimpleStreamOptions | undefined,
+			{ callCount: step }: { callCount: number },
+		) => {
+			// User-visible assistant text and call IDs change on every step, even without tool progress.
+			const timestamp = 1000;
+			if (step === 12) return fauxAssistantMessage("script bound reached", { timestamp });
+			let call = fauxToolCall(
+				"page",
+				scenario === "novel results" && step >= 5 && step <= 7 ? { version: step } : {},
+			);
+			if (step === 5) {
+				if (scenario === "failed edit")
+					call = fauxToolCall("edit", { path: file, edits: [{ oldText: "absent", newText: "after" }] });
+				if (scenario === "native write" || scenario === "replacement write") call = fauxToolCall("write", input);
+				if (scenario === "nested write") call = fauxToolCall("nested", {});
+				if (scenario === "empty result") call = fauxToolCall("page", { version: 0, padding: known });
+			}
+			return fauxAssistantMessage([fauxText(`Assistant reply ${step}`), call], { stopReason: "toolUse", timestamp });
+		};
+		harness.setResponses(Array.from({ length: 12 }, () => respond));
+
+		await harness.session.prompt("Run the scripted test.");
+
+		const endings = harness.eventsOfType("compaction_end");
+		expect(endings.filter((event) => event.result)).toHaveLength(compactions);
+		expect(endings.filter((event) => event.aborted)).toHaveLength(scenario === "cancelled threshold" ? 1 : 0);
+		expect(harness.faux.state.callCount).toBe(requests);
+		expect(readFileSync(path, "utf8")).toBe(
+			scenario === "native write" || scenario === "nested write" ? "after" : "before",
+		);
+		if (scenario === "failed edit" || scenario.endsWith("write")) {
+			const name = scenario === "failed edit" ? "edit" : "write";
+			expect(mutationResults).toEqual([{ name, isError: scenario === "failed edit" }]);
+			const result = harness
+				.eventsOfType("tool_execution_end")
+				.find((event) => event.toolName === (scenario === "nested write" ? "nested" : name));
+			expect(result).toMatchObject({ isError: false, result: { content } });
+		}
+	});
 
 	it("includes steering queued during compaction in the resumed assistant request", async () => {
 		const largeTool: AgentTool = {

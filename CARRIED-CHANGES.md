@@ -591,3 +591,18 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** intentional difference
 - **Removal condition:** Remove when `next` moves to a pi release whose Chord
   tests replace these rows, as upstream `main` did in `9f793c0398`.
+
+## Automatic compaction cutoff (#372)
+
+- **Files:** `packages/agent/src/agent-loop.ts` and `packages/agent/src/types.ts`
+  accept an explicit end decision before a provider request. The ordinary queue
+  order stays the same; the refused path still checks for admitted inputs.
+  `packages/coding-agent/src/core/agent-session.ts` tracks threshold compaction
+  progress and saves one notice when it refuses a continuation.
+  `packages/coding-agent/src/modes/print-mode.ts` sends that notice to stderr in
+  text mode. The agent loop, session compaction, and print suites cover the carry.
+- **Reason:** Stop an automatic compaction and reread loop without ending the
+  user's ability to send a new prompt or deliver already queued input.
+- **Kind:** upstreamable fix
+- **Removal condition:** Remove when pi ships an equivalent automatic
+  compaction cycle cap and preserves admitted user inputs at the cutoff.
