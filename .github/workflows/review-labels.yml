@@ -4,8 +4,8 @@
 # needs-agy: open, orbit-axr approved the current head, orbit-agy has not.
 # ready-to-merge: open, not draft, both bots' latest decisive reviews approve the current head.
 # Labels report state only. They do not block a merge.
-# Every run reads the live PR, so a skipped or cancelled run cannot leave a wrong
-# label: the last run to finish sets the right state.
+# The review-gate commit status reflects the latest decision for the event head,
+# not the conclusions of separate workflow runs.
 name: review-labels
 
 on:
@@ -14,19 +14,24 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
 
-permissions:
-  pull-requests: write
-
-concurrency:
-  group: review-labels-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+# Each job grants only the permissions it needs.
+permissions: {}
 
 jobs:
   labels:
+    permissions:
+      pull-requests: write
+    concurrency:
+      group: review-labels-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Set labels from live state
+      - &review_state
+        name: Decide review state from live PR
+        id: review-state
+        # A step timeout fails the step; the review-gate job then still reports.
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -37,7 +42,7 @@ jobs:
           state=$(jq -r .state <<<"$pr")
           head=$(jq -r .headRefOid <<<"$pr")
           draft=$(jq -r .isDraft <<<"$pr")
-          labels=$(jq -r '.labels[].name' <<<"$pr")
+          labels=$(jq -c "[.labels[].name]" <<<"$pr")
 
           # The latest approve, request-changes or dismissed review by a bot on
           # the current head decides; comments do not. In latest mode, the
@@ -51,18 +56,37 @@ jobs:
               grep -qx APPROVED
           }
 
-          want=""
-          if [ "$state" = "OPEN" ]; then
-            # Fetch the reviews once, outside any condition, so a failed fetch
-            # fails the run before any label edit.
+          both_approved=false
+          # The gate needs reviews regardless of state. Closed PR labels do not.
+          if [ "$GITHUB_JOB" = review-gate ] || [ "$state" = OPEN ]; then
             reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]')
-            if ! approved 'orbit-axr[bot]'; then want=needs-axr
-            elif ! approved 'orbit-agy[bot]'; then want=needs-agy
-            elif [ "$draft" = false ] && approved 'orbit-axr[bot]' latest &&
-                 approved 'orbit-agy[bot]' latest; then want=ready-to-merge
+            if approved 'orbit-axr[bot]' latest && approved 'orbit-agy[bot]' latest; then
+              both_approved=true
             fi
           fi
 
+          want=""
+          if [ "$state" = OPEN ]; then
+            if ! approved 'orbit-axr[bot]'; then want=needs-axr
+            elif ! approved 'orbit-agy[bot]'; then want=needs-agy
+            elif [ "$draft" = false ] && [ "$both_approved" = true ]; then want=ready-to-merge
+            fi
+          fi
+
+          printf 'head=%s\nboth_approved=%s\nwant=%s\nlabels=%s\n' \
+            "$head" "$both_approved" "$want" "$labels" >> "$GITHUB_OUTPUT"
+
+      - name: Set review labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          WANT: ${{ steps.review-state.outputs.want }}
+          LABELS: ${{ steps.review-state.outputs.labels }}
+        run: |
+          set -euo pipefail
+          want=$WANT
+          labels=$(jq -r '.[]' <<<"$LABELS")
           args=()
           for label in needs-axr needs-agy ready-to-merge; do
             if grep -qx "$label" <<<"$labels"; then
@@ -81,3 +105,62 @@ jobs:
           fi
           gh pr edit "$PR" --repo "$REPO" "${args[@]}"
           echo "set: ${want:-none} (${args[*]})"
+
+  review-gate:
+    name: review-gate-status
+    if: github.event.action != 'closed'
+    permissions:
+      pull-requests: read
+      statuses: write
+    # Serialize the live read and status write for each head SHA.
+    concurrency:
+      group: review-gate-status-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mark the review gate pending on the event head
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/statuses/${EVENT_HEAD:?missing PR head SHA}" \
+            -f state=pending -f context=review-gate -f 'description=Checking review approvals.'
+      - *review_state
+      - name: Publish review decision on the event head
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEWED_HEAD: ${{ steps.review-state.outputs.head }}
+          BOTH_APPROVED: ${{ steps.review-state.outputs.both_approved }}
+        run: |
+          set -euo pipefail
+          state=failure
+          if [ "$REVIEWED_HEAD" != "$EVENT_HEAD" ]; then
+            description='The PR head changed after this event.'
+          elif [ "$BOTH_APPROVED" = true ]; then
+            state=success
+            description='Both review bots approved this head.'
+          else
+            description='Both review bots must approve this head.'
+          fi
+          gh api --method POST "repos/$REPO/statuses/${EVENT_HEAD:?missing PR head SHA}" \
+            -f "state=$state" -f context=review-gate -f "description=$description"
+      - name: Report a failed gate run on the event head
+        # Best effort: also runs when someone cancels the run.
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/statuses/${EVENT_HEAD:?missing PR head SHA}" \
+            -f state=failure -f context=review-gate -f "target_url=$RUN_URL" \
+            -f 'description=The review gate run failed; see the run log.'
