@@ -2456,6 +2456,103 @@ describe("AgentSession queue regressions", () => {
 		expect(providerOrder).toEqual(["ordinary first", HEARTBEAT_MARKED_PROMPT]);
 	});
 
+	it.each(["tree navigation", "automatic reload", "session input pause"] as const)(
+		"#376 admits a waiting typed prompt after %s",
+		async (interruption) => {
+			const harness = await createHarness();
+			harnesses.push(harness);
+			const { session, sessionManager } = harness;
+			harness.setResponses([fauxAssistantMessage("initial reply"), fauxAssistantMessage("typed reply")]);
+			await session.prompt("initial prompt");
+			const pause = session.acquireQueuedWorkPause();
+			const prompt = session.promptUntilAccepted("waiting typed prompt");
+			try {
+				expect(session.hasPendingAdmissionWaiters).toBe(true);
+				if (interruption === "tree navigation") {
+					const target = sessionManager.getEntries().find((entry) => entry.type === "message");
+					expect(await session.navigateTree(target!.id)).toMatchObject({ cancelled: false });
+				} else if (interruption === "automatic reload") {
+					expect(await session.autoReload({ changedAreas: ["settings"], isIdle: () => true })).toBe("reloaded");
+				} else {
+					session.acquireSessionInputPause().release();
+				}
+				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+			} finally {
+				pause.release();
+				await Promise.allSettled([prompt]);
+			}
+			await prompt;
+			await session.waitForSessionInputIdle();
+			const earlierPrompts = interruption === "tree navigation" ? [] : ["initial prompt"];
+			expect(getUserTexts(harness)).toEqual([...earlierPrompts, "waiting typed prompt"]);
+		},
+	);
+
+	it("#376 admits a waiting typed prompt when clearQueue cancels a preparing turn", async () => {
+		const hook = gatedHook({ prompt: "preparing follow-up" });
+		const harness = await createHarness({ extensionFactories: [hook.factory] });
+		harnesses.push(harness);
+		const { session } = harness;
+		harness.setResponses([fauxAssistantMessage("typed reply")]);
+		try {
+			await session.followUp("preparing follow-up", undefined, { resumeIfIdle: true });
+			await hook.reached;
+			const prompt = session.promptUntilAccepted("waiting typed prompt");
+			try {
+				expect(session.hasPendingAdmissionWaiters).toBe(true);
+				expect(session.clearQueue().followUp).toEqual(["preparing follow-up"]);
+			} finally {
+				hook.release();
+				await Promise.allSettled([prompt]);
+			}
+			await prompt;
+			await session.waitForSessionInputIdle();
+			expect(getUserTexts(harness)).toEqual(["waiting typed prompt"]);
+		} finally {
+			hook.release();
+		}
+	});
+
+	it("#376 admits a typed steer when input admission is paused during its input handler", async () => {
+		const inputReached = createDeferred();
+		const inputGate = createDeferred();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = await createWaitingHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text !== "typed steer") return;
+						inputReached.resolve();
+						await inputGate.promise;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("steer reply"),
+		]);
+		const { session } = harness;
+		try {
+			await Promise.race([waitForToolStart, promptPromise]);
+			const steer = session.promptUntilAccepted("typed steer", { streamingBehavior: "steer" });
+			try {
+				await Promise.race([inputReached.promise, steer]);
+				session.acquireSessionInputPause().release();
+			} finally {
+				inputGate.resolve();
+				await Promise.allSettled([steer]);
+			}
+			await steer;
+			expect(session.getSteeringMessages()).toEqual(["typed steer"]);
+		} finally {
+			releaseToolExecution();
+			await promptPromise;
+		}
+		await session.waitForSessionInputIdle();
+		expect(getUserTexts(harness)).toEqual(["start", "typed steer"]);
+	});
+
 	it.each(["tree navigation", "session input pause"] as const)(
 		"#376 refuses a waiting idle heartbeat after %s",
 		async (interruption) => {

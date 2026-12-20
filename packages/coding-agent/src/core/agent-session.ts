@@ -1817,6 +1817,7 @@ export class AgentSession {
 	// A resume restarts the pump without invalidating waiting admissions.
 	private _sessionInputPumpEpoch = 0;
 	private _sessionInputAdmissionEpoch = 0;
+	private _sessionInputAbortEpoch = 0;
 	private _sessionInputArrivalEpoch = 0;
 	private _userStopEpoch = 0;
 	// Persists abort/restart suspension after the initiating call returns.
@@ -7137,7 +7138,8 @@ export class AgentSession {
 	private async _promptInner(text: string, options?: InternalPromptOptions): Promise<void> {
 		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle !== false;
 		const userStopEpoch = this._userStopEpoch;
-		const admissionEpoch = this._sessionInputAdmissionEpoch;
+		const abortEpoch = this._sessionInputAbortEpoch;
+		const pumpEpoch = this._sessionInputPumpEpoch;
 		const commitFence = this.isStreaming
 			? undefined
 			: await this._acquireDirectTurnAdmissionFence(options?.signal, resumeSuspendedInput).catch(
@@ -7150,7 +7152,13 @@ export class AgentSession {
 		const run = async () => {
 			try {
 				throwIfPromptAdmissionCancelled(options?.signal);
-				this._assertSessionInputAdmissionUnchanged(admissionEpoch);
+				// A completed pause can delay a resuming prompt, but an abort invalidates it.
+				if (
+					(resumeSuspendedInput && abortEpoch !== this._sessionInputAbortEpoch) ||
+					(options?.resumeIfIdle === false && pumpEpoch !== this._sessionInputPumpEpoch)
+				) {
+					throw new Error("Session input was invalidated before admission");
+				}
 				options?.admissionCommitted?.();
 				if (this._bootstrapGoalNoticePending) {
 					this._appendDurableSessionCommandMessage(
@@ -7180,7 +7188,12 @@ export class AgentSession {
 					throwIfPromptAdmissionCancelled(options?.signal);
 					options?.admissionCommitted?.();
 				}
-				this._assertSessionInputAdmissionUnchanged(admissionEpoch);
+				if (
+					userStopEpoch !== this._userStopEpoch ||
+					(resumeSuspendedInput && abortEpoch !== this._sessionInputAbortEpoch)
+				) {
+					throw new Error("Session input was invalidated before admission");
+				}
 				if (commitFence) this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 				if (normalized.kind === "extensionCommand") {
 					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch);
@@ -9722,6 +9735,7 @@ export class AgentSession {
 		}
 		for (const controller of this._rlmQuiescenceWaitAborts) controller.abort();
 		this._sessionInputPumpRequested = false;
+		this._sessionInputAbortEpoch++;
 		this._invalidateSessionInputAdmission();
 		this._sessionInputPumpSuspended = true;
 		if (options.userStop === true) {
@@ -9854,6 +9868,7 @@ export class AgentSession {
 		// Cancel scheduled pumps and suspend new ones: queued inputs must survive
 		// into the restart manifest instead of starting a turn during teardown.
 		this._sessionInputPumpRequested = false;
+		this._sessionInputAbortEpoch++;
 		this._invalidateSessionInputAdmission();
 		this._sessionInputPumpSuspended = true;
 		this._sessionInputSuspendedForUpdateRestart = true;
