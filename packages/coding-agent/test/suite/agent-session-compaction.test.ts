@@ -20,6 +20,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
+import type { ExtensionVirtualModel } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 import { TestInputController } from "./input-controller-host.ts";
@@ -574,6 +575,7 @@ describe("AgentSession compaction characterization", () => {
 		"command with nested hook",
 		"abort during request projection",
 		"abort after refused compaction",
+		"abort between cutoff snapshot and steering poll",
 		"ordinary Esc abort",
 		"local custom and held note",
 		"extension turn_start",
@@ -591,9 +593,11 @@ describe("AgentSession compaction characterization", () => {
 			const queuedInput = followUp ? `queued input ${"q".repeat(9000)}` : "queued input";
 			const enqueue = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const aborting = scenario === "abort during request projection";
+			const abortAtProjection = scenario === "abort during request projection";
 			const abortAtCompactionEnd =
 				scenario === "abort after refused compaction" || scenario === "ordinary Esc abort";
+			const abortBeforePoll = scenario === "abort between cutoff snapshot and steering poll";
+			const aborting = abortAtProjection || abortAtCompactionEnd || abortBeforePoll;
 			const ordinaryAbort = scenario === "ordinary Esc abort";
 			const localNote = scenario === "local custom and held note";
 			const commandRun = scenario === "command with nested hook";
@@ -656,7 +660,10 @@ describe("AgentSession compaction characterization", () => {
 							});
 						}
 						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
-							if (++attempts === (ordinaryAbort ? 1 : 4) && (queued || abortAtCompactionEnd)) {
+							if (
+								++attempts === (ordinaryAbort ? 1 : 4) &&
+								(queued || abortAtCompactionEnd || abortBeforePoll)
+							) {
 								enqueue.resolve();
 								await release.promise;
 							}
@@ -666,7 +673,7 @@ describe("AgentSession compaction characterization", () => {
 							if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
 						});
 						pi.on("context", async (event) => {
-							if (aborting && attempts === 4) {
+							if (abortAtProjection && attempts === 4) {
 								enqueue.resolve();
 								await release.promise;
 							}
@@ -747,9 +754,22 @@ describe("AgentSession compaction characterization", () => {
 					if (event.type === "compaction_end" && event.result && attempts === (ordinaryAbort ? 1 : 4))
 						abort = harness.session.abort();
 				});
+			const snapshotReady = Promise.withResolvers<void>();
+			const resumePoll = Promise.withResolvers<void>();
+			if (abortBeforePoll) {
+				const prepare = harness.session.agent.prepareNextTurnWithContext!;
+				harness.session.agent.prepareNextTurnWithContext = async (turn, signal) => {
+					const snapshot = await prepare(turn, signal);
+					if (attempts === 4) {
+						snapshotReady.resolve();
+						await resumePoll.promise;
+					}
+					return snapshot;
+				};
+			}
 			const initial = "Read alpha, beta and gamma before writing the answer.";
 			const run = harness.session.prompt(commandRun ? `/forward ${initial}` : initial);
-			if (queued || aborting || abortAtCompactionEnd) {
+			if (queued || aborting) {
 				await Promise.race([
 					enqueue.promise,
 					run.then(() => {
@@ -759,12 +779,25 @@ describe("AgentSession compaction characterization", () => {
 				try {
 					if (!ordinaryAbort)
 						await harness.session.prompt(queuedInput, {
-							streamingBehavior: followUp || aborting || abortAtCompactionEnd ? "followUp" : "steer",
+							streamingBehavior: followUp || aborting ? "followUp" : "steer",
 						});
-					if (aborting || abortAtCompactionEnd) await harness.session.steer("late steering on abort");
-					if (aborting) abort = harness.session.abort();
+					if (aborting) await harness.session.steer("late steering on abort");
+					if (abortAtProjection) abort = harness.session.abort();
 				} finally {
 					release.resolve();
+				}
+			}
+			if (abortBeforePoll) {
+				try {
+					await Promise.race([
+						snapshotReady.promise,
+						run.then(() => {
+							throw new Error("run ended before the cutoff snapshot");
+						}),
+					]);
+					abort = harness.session.abort();
+				} finally {
+					resumePoll.resolve();
 				}
 			}
 			await run;
@@ -785,7 +818,7 @@ describe("AgentSession compaction characterization", () => {
 				expect(notices()).toHaveLength(0);
 				return;
 			}
-			if (aborting || abortAtCompactionEnd) {
+			if (aborting) {
 				expect(abort).toBeDefined();
 				expect(compactionsAtRequest).toEqual([0, 0, 0, 1, 2, 3]);
 				expect(harness.session.clearQueue()).toEqual({
@@ -1044,7 +1077,7 @@ describe("AgentSession compaction characterization", () => {
 		).toHaveLength(3);
 	});
 
-	it("#372 a direct router cannot spend the command's forwarded input", async () => {
+	it.each(["pi", "registry"] as const)("#372 a direct router cannot spend command authority (%s)", async (api) => {
 		const trigger = "automatic router trigger";
 		const forwarded = "forwarded command input";
 		const probe = "direct router probe";
@@ -1054,8 +1087,29 @@ describe("AgentSession compaction characterization", () => {
 			initialActiveToolNames: ["repeat_page"],
 			extensionFactories: [
 				(pi) => {
+					const definition: ExtensionVirtualModel = {
+						provider: "router",
+						id: "auto",
+						name: "Auto",
+						thinkingLevels: ["low"],
+						contextWindow: 5500,
+						route: async (_request, ctx) => {
+							await Promise.resolve();
+							pi.sendMessage(
+								{ customType: "router-trigger", content: trigger, display: true },
+								{ triggerTurn: true },
+							);
+							return { model: ctx.modelRegistry.find("faux", "faux-1")!, thinkingLevel: "off" };
+						},
+					};
+					if (api === "pi") pi.registerVirtualModel(definition);
 					pi.registerCommand("route-and-forward", {
 						handler: async (text, ctx) => {
+							if (api === "registry")
+								ctx.modelRegistry.registerVirtualModel({
+									...definition,
+									route: (request) => definition.route(request, ctx),
+								});
 							const model = ctx.modelRegistry.find("router", "auto")!;
 							const response = await ctx.modelRegistry
 								.streamSimple(model, {
@@ -1076,21 +1130,6 @@ describe("AgentSession compaction characterization", () => {
 							} finally {
 								unsubscribe();
 							}
-						},
-					});
-					pi.registerVirtualModel({
-						provider: "router",
-						id: "auto",
-						name: "Auto",
-						thinkingLevels: ["low"],
-						contextWindow: 5500,
-						route: async (_request, ctx) => {
-							await Promise.resolve();
-							pi.sendMessage(
-								{ customType: "router-trigger", content: trigger, display: true },
-								{ triggerTurn: true },
-							);
-							return { model: ctx.modelRegistry.find("faux", "faux-1")!, thinkingLevel: "off" };
 						},
 					});
 					pi.registerTool({

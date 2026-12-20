@@ -21,7 +21,6 @@ import { readPiManifest } from "../pi-manifest.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
-import { runOutsideCommand } from "./runner.ts";
 import type {
 	EntryRenderer,
 	Extension,
@@ -525,8 +524,7 @@ function createExtensionAPI(
 			// comes from the session branch that this router wrote.
 			const definition: VirtualModelDefinition = {
 				...model,
-				route: (request) =>
-					runOutsideCommand(() => model.route(request as ModelRouteRequest<TState>, runtime.createContext())),
+				route: (request) => model.route(request as ModelRouteRequest<TState>, runtime.createContext()),
 			};
 			applyRuntimeChange(() => runtime.registerVirtualModel(definition, extension.path));
 		},

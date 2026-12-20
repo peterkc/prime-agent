@@ -2,7 +2,6 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	getCurrentSystemMessage,
@@ -26,6 +25,7 @@ import {
 	normalizeBuildSystemPromptOptions,
 } from "../system-prompt.ts";
 import type { VirtualModelDefinition } from "../virtual-models.ts";
+import { hasActiveUserCommand, runOutsideCommand } from "./command-context.ts";
 import type {
 	AgentBeforeSettleEvent,
 	BeforeAgentStartCustomEvent,
@@ -275,46 +275,16 @@ export async function emitSessionShutdownEvent(
 	return false;
 }
 
-const userCommand = new AsyncLocalStorage<{ runner: ExtensionRunner; active: boolean }>();
-
-/** Retain the caller of a user-invoked command across awaits, not after the handler returns. */
-export async function runExtensionCommand(
-	runner: ExtensionRunner,
-	origin: "user" | "extension",
-	handler: () => Promise<void>,
-): Promise<void> {
-	if (origin === "extension") return userCommand.exit(handler);
-	const invocation = { runner, active: true };
-	try {
-		await userCommand.run(invocation, handler);
-	} finally {
-		invocation.active = false;
-	}
-}
-
-/** Claim the active user command's authority for the input it forwards. */
-export function takeUserCommandAuthority(runner: ExtensionRunner): boolean {
-	const invocation = userCommand.getStore();
-	if (invocation?.runner !== runner || !invocation.active) return false;
-	invocation.active = false;
-	return true;
-}
-
-/** Run submission or an automatic callback outside the command's handler context. */
-export function runOutsideCommand<T>(callback: () => T): T {
-	return userCommand.exit(callback);
-}
-
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
 	return extensions.map((ext) => {
 		const handlers = ext.handlers.get(event) ?? [];
 		return {
 			ext,
-			handlers: userCommand.getStore()?.active
+			handlers: hasActiveUserCommand()
 				? handlers.map(
 						(handler) =>
 							(...args: Parameters<typeof handler>) =>
-								userCommand.exit(() => handler(...args)),
+								runOutsideCommand(() => handler(...args)),
 					)
 				: handlers.slice(),
 		};

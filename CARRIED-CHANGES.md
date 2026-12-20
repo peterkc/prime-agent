@@ -598,19 +598,22 @@ New fork-only files are not changes to pi-owned files.
   - `packages/agent/src/agent-loop.ts` applies the fork request policy after
     context hooks and conversion. Its `@internal` package export
     `withProjectedRequestPolicy` associates the policy with a request update.
-    The base steering poll stays in place. For an already-aborted turn with a
-    cutoff pending before that poll, `packages/agent/src/agent.ts` and
-    `packages/agent/src/steering-reservation.ts` reserve only its current batch.
-    Refusal leaves it queued. If allowed, only that batch is emitted after
-    request preparation and before the aborted reply.
+    The base steering poll stays in place. When the cutoff is pending,
+    `packages/coding-agent/src/core/agent-session.ts` marks the next-turn
+    snapshot with the non-enumerable own property
+    `Symbol.for("prime.compactionCutoff.pending")`. Preserve the snapshot itself;
+    a spread copy drops the marker. Only if aborted at the poll do
+    `packages/agent/src/agent.ts` and `packages/agent/src/steering-reservation.ts`
+    reserve its current batch. Refusal leaves it queued. If allowed, only that
+    batch is emitted after request preparation and before the aborted reply.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
-  - `packages/coding-agent/src/core/extensions/runner.ts` distinguishes a
-    user-invoked command from extension event handlers without an API field.
-    `packages/coding-agent/src/core/extensions/loader.ts` calls virtual-model
-    routes outside that command context.
+  - `packages/coding-agent/src/core/extensions/command-context.ts` tracks a
+    user-invoked command without an API field. `packages/coding-agent/src/core/extensions/runner.ts`
+    invokes event handlers outside that context. `packages/coding-agent/src/core/model-runtime.ts`
+    does the same for virtual-model routes.
     `packages/coding-agent/src/core/extensions/types.ts` and
     `packages/coding-agent/docs/extensions.md` describe the cutoff behavior.
   - `packages/coding-agent/src/core/messages.ts` applies image blocking during

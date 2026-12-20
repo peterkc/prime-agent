@@ -91,6 +91,7 @@ import {
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
+import { runExtensionCommand, runOutsideCommand, takeUserCommandAuthority } from "./extensions/command-context.ts";
 import {
 	type AgentActivityOutcome,
 	type BoundaryContextPreview,
@@ -123,13 +124,7 @@ import {
 	type TurnStartEvent,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
-import {
-	type BeforeAgentStartTrigger,
-	emitSessionShutdownEvent,
-	runExtensionCommand,
-	runOutsideCommand,
-	takeUserCommandAuthority,
-} from "./extensions/runner.ts";
+import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { InputTicket, SessionInput, SessionInputController } from "./input-controller.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
@@ -1265,7 +1260,7 @@ export class AgentSession {
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
-			if (signal?.aborted && this._compactionCutoffPending()) {
+			if (this._compactionCutoffPending()) {
 				// The request policy still decides after context hooks project tool output.
 				Object.defineProperty(snapshot, Symbol.for("prime.compactionCutoff.pending"), { value: true });
 			}

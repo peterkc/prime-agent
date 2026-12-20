@@ -1736,45 +1736,52 @@ describe("agentLoop with AgentMessage", () => {
 		},
 	);
 
-	it("#372 a cutoff candidate allowed after abort emits only the reserved steer", async () => {
-		const beforePoll = createUserMessage("queued during compaction");
-		const afterPoll = createUserMessage("queued during context preparation");
-		const requests: boolean[] = [];
-		const agent = new Agent({
-			initialState: { model: createModel() },
-			steeringMode: "all",
-			finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
-			prepareNextTurn: () => {
-				agent.steer(beforePoll);
-				agent.abort();
-				return { [Symbol.for("prime.compactionCutoff.pending")]: true, model: createModel() };
-			},
-			prepareRequest: (_request, signal) =>
-				signal?.aborted ? withProjectedRequestPolicy({}, () => true) : undefined,
-			transformContext: async (messages, signal) => {
-				if (signal?.aborted) agent.steer(afterPoll);
-				return messages;
-			},
-			streamFn: (_model, _context, options) => {
-				const aborted = options?.signal?.aborted === true;
-				requests.push(aborted);
-				const stream = createAssistantMessageEventStream();
-				if (aborted) {
-					stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
-				} else {
-					stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
-				}
-				return stream;
-			},
-		});
+	it.each(["append", "clear"] as const)(
+		"#372 a cutoff candidate allowed after abort preserves steering (%s)",
+		async (update) => {
+			const beforePoll = createUserMessage("queued during compaction");
+			const afterPoll = createUserMessage("queued during context preparation");
+			const requests: boolean[] = [];
+			const agent = new Agent({
+				initialState: { model: createModel() },
+				steeringMode: "all",
+				finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
+				prepareNextTurn: () => {
+					agent.steer(beforePoll);
+					agent.abort();
+					return { [Symbol.for("prime.compactionCutoff.pending")]: true, model: createModel() };
+				},
+				prepareRequest: (_request, signal) =>
+					signal?.aborted ? withProjectedRequestPolicy({}, () => true) : undefined,
+				transformContext: async (messages, signal) => {
+					if (signal?.aborted) {
+						if (update === "clear") agent.clearSteeringQueue();
+						agent.steer(afterPoll);
+					}
+					return messages;
+				},
+				streamFn: (_model, _context, options) => {
+					const aborted = options?.signal?.aborted === true;
+					requests.push(aborted);
+					const stream = createAssistantMessageEventStream();
+					if (aborted) {
+						stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
+					} else {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+					}
+					return stream;
+				},
+			});
 
-		await agent.prompt("prompt");
-		expect(requests).toEqual([false, true]);
-		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
-		expect(agent.state.messages.at(-2)).toBe(beforePoll);
-		expect(agent.state.messages).not.toContain(afterPoll);
-		expect(agent.peekQueuedMessages()).toEqual([afterPoll]);
-	});
+			await agent.prompt("prompt");
+			expect(requests).toEqual([false, true]);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			if (update === "clear") expect(agent.state.messages).not.toContain(beforePoll);
+			else expect(agent.state.messages.at(-2)).toBe(beforePoll);
+			expect(agent.state.messages).not.toContain(afterPoll);
+			expect(agent.peekQueuedMessages()).toEqual([afterPoll]);
+		},
+	);
 
 	it("does not poll steering after prepareRequest", async () => {
 		const queued: AgentMessage[] = [];
