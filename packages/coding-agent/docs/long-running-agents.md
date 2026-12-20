@@ -105,7 +105,11 @@ await agent_message.send(
 )
 ```
 
-Messages use steering delivery by default. With Cotal, `can_wait=True` can defer an uncorrelated message to a separate follow-up run after the target becomes idle. After a user stop, a held message waits until the user or another input resumes the session. Messages to parents or children and correlated replies still steer. Native messaging or an older peer falls back to steering.
+Messages use steering delivery by default. With Cotal, `can_wait=True` can defer an uncorrelated message to a separate follow-up run after the target becomes idle. Messages to parents or children and correlated replies still steer. Native messaging or an older peer falls back to steering.
+
+An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until you resume the session.
+
+Closing a session with `kill` does not save a stop. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. When the session reopens, for example after a mesh wake, held messages run as before. A user stop that was still in effect when you closed the session stays in effect on reopen.
 
 Set `"agentMessageCanWait": false` in the daemon's global `settings.json` to make new marked messages steer, or `true` (the default) to restore marked delivery. Any value other than `true` counts as off. The setting applies on the next settings re-read, normally in 1 to 5 minutes, and later during an update or shutdown. Downgraded new marked sends report `schedulingFallback: "steer"`; native messages still steer. A held message keeps its mark only while it stays in the supervisor's in-memory mesh queue. Any redelivery through intake while off, including after a session close or supervisor restart, becomes one plain steer, in arrival order among steers (so it can pass held messages that are still marked), without early acknowledgement, deletion or bulk replay.
 

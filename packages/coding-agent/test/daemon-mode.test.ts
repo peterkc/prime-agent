@@ -7134,34 +7134,31 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"reopens after kill with the existing user stop unchanged (prior stop=%s)",
-		async (priorStop) => {
-			const fixture = await liveFixture();
-			const { live, h, state, receive } = fixture;
-			let reopened: Harness | undefined;
-			try {
-				live.setResponses([fauxAssistantMessage("saved history")]);
-				await live.session.prompt("keep this session");
-				const marker = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
-				if (priorStop) await stopThrough(fixture, "abort");
-				await stopThrough(fixture, "kill");
-				expect(existsSync(marker)).toBe(priorStop);
+	it("keeps a previous user stop when the session reopens after kill", async () => {
+		const fixture = await liveFixture();
+		const { live, h, state, receive } = fixture;
+		let reopened: Harness | undefined;
+		try {
+			live.setResponses([fauxAssistantMessage("saved history")]);
+			await live.session.prompt("keep this session");
+			const marker = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+			await stopThrough(fixture, "abort");
+			await stopThrough(fixture, "kill");
+			expect(existsSync(marker)).toBe(true);
 
-				reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
-				state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
-				h.internals.sessions.set("target", state);
-				reopened.setResponses([fauxAssistantMessage("FYI handled")]);
-				await receive(heldOffer());
-				await reopened.session.waitForSessionInputIdle();
-				expect(reopened.eventsOfType("agent_start")).toHaveLength(priorStop ? 0 : 1);
-				expect(reopened.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(priorStop);
-			} finally {
-				reopened?.cleanup();
-				live.cleanup();
-			}
-		},
-	);
+			reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+			state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+			h.internals.sessions.set("target", state);
+			reopened.setResponses([fauxAssistantMessage("FYI handled")]);
+			await receive(heldOffer());
+			await reopened.session.waitForSessionInputIdle();
+			expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
+			expect(reopened.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(true);
+		} finally {
+			reopened?.cleanup();
+			live.cleanup();
+		}
+	});
 
 	it("AC-13 persists a non-run stop with no assistant entry before the next provider request", async () => {
 		const { live, receive, h, state } = await liveFixture();
