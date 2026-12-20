@@ -1,1 +1,1 @@
-- Fixed daemon prompts, agent and Cotal messages, heartbeats, and RLM child-terminal notices so they can start a fresh turn after the automatic compaction cutoff.
+- Agent and Cotal messages, heartbeats, and RLM child-terminal notices can start a fresh turn after the automatic compaction cutoff. Each recovered turn-triggering custom message can also open a fresh compaction budget, even when its original source is unknown.

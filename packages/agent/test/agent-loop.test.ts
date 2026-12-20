@@ -8,7 +8,13 @@ import {
 } from "@earendil-works/pi-ai";
 import { arr, obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
-import { agentLoop, agentLoopContinue, runAgentLoop, runToolCall } from "../src/agent-loop.ts";
+import {
+	agentLoop,
+	agentLoopContinue,
+	runAgentLoop,
+	runToolCall,
+	withProjectedRequestPolicy,
+} from "../src/agent-loop.ts";
 import { setDefaultStreamFn } from "../src/index.ts";
 import type {
 	AgentContext,
@@ -1585,7 +1591,11 @@ describe("agentLoop with AgentMessage", () => {
 		const messages = await runAgentLoop(
 			[prompt],
 			{ messages: [], tools: [] },
-			{ model: createModel(), convertToLlm: identityConverter, prepareRequest: () => ({ action: "end" }) },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				prepareRequest: () => withProjectedRequestPolicy({}, () => false),
+			},
 			(event) => {
 				events.push(event);
 			},
@@ -1623,7 +1633,7 @@ describe("agentLoop with AgentMessage", () => {
 				prepareRequest: () => {
 					if (++requestPreparations !== 2) return;
 					queued = [steering];
-					return { action: "end" };
+					return withProjectedRequestPolicy({}, () => false);
 				},
 				getSteeringMessages: async () => queued.splice(0),
 			},

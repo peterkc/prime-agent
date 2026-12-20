@@ -558,7 +558,20 @@ describe("AgentSession compaction characterization", () => {
 		},
 	);
 
-	it.each(["cutoff", "larger threshold", "steering", "direct follow-up", "routed follow-up", "other branch"])(
+	it.each([
+		"cutoff",
+		"larger threshold",
+		"steering",
+		"direct follow-up",
+		"routed follow-up",
+		"other branch",
+		"timestamp rewrite",
+		"string rewrite",
+		"abort during request projection",
+		"extension turn_start",
+		"extension agent_end",
+	])(
+		// Keep the same request-count-bound provider fixture for the cutoff and its controls.
 		"#372 three-file fixture: %s",
 		async (scenario) => {
 			const control = scenario === "larger threshold";
@@ -569,6 +582,9 @@ describe("AgentSession compaction characterization", () => {
 			const queuedInput = followUp ? `queued input ${"q".repeat(9000)}` : "queued input";
 			const enqueue = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
+			const aborting = scenario === "abort during request projection";
+			const extensionSubmission = scenario === "extension turn_start" || scenario === "extension agent_end";
+			let extensionSends = 0;
 			let attempts = 0;
 			let settleRequests = 0;
 			const harness = await createHarness({
@@ -600,6 +616,25 @@ describe("AgentSession compaction characterization", () => {
 						pi.on("agent_before_settle", () => {
 							if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
 						});
+						pi.on("context", async (event) => {
+							if (aborting && attempts === 4) {
+								enqueue.resolve();
+								await release.promise;
+							}
+							const messages = event.messages.map((message) => {
+								if (message.role !== "user" || getMessageText(message) !== "fresh input") return message;
+								if (scenario === "timestamp rewrite") return { ...message, timestamp: 0 };
+								if (scenario === "string rewrite") return { ...message, content: "fresh input" };
+								return message;
+							});
+							return { messages };
+						});
+						const continueFromExtension = () => {
+							if (attempts === 4 && extensionSends++ === 0)
+								pi.sendUserMessage("extension successor", { deliverAs: "followUp" });
+						};
+						if (scenario === "extension turn_start") pi.on("turn_start", continueFromExtension);
+						if (scenario === "extension agent_end") pi.on("agent_end", continueFromExtension);
 					},
 				],
 			});
@@ -654,20 +689,46 @@ describe("AgentSession compaction characterization", () => {
 			harness.setResponses(Array.from({ length: 12 }, () => respond));
 
 			const run = harness.session.prompt("Read alpha, beta and gamma before writing the answer.");
-			if (queued) {
+			if (queued || aborting) {
 				await Promise.race([
 					enqueue.promise,
 					run.then(() => {
 						throw new Error("run ended before fourth compaction");
 					}),
 				]);
+				let abort: Promise<void> | undefined;
 				try {
-					await harness.session.prompt(queuedInput, { streamingBehavior: followUp ? "followUp" : "steer" });
+					await harness.session.prompt(queuedInput, {
+						streamingBehavior: followUp || aborting ? "followUp" : "steer",
+					});
+					if (aborting) {
+						await harness.session.steer("late steering on abort");
+						abort = harness.session.abort();
+					}
 				} finally {
 					release.resolve();
 				}
+				await abort;
 			}
 			await run;
+			if (aborting) {
+				expect(compactionsAtRequest).toEqual([0, 0, 0, 1, 2, 3]);
+				expect(harness.session.clearQueue()).toEqual({
+					steering: ["late steering on abort"],
+					followUp: [queuedInput],
+				});
+				expect(
+					harness.sessionManager
+						.getEntries()
+						.filter(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "user" &&
+								[queuedInput, "late steering on abort"].includes(getMessageText(entry.message)),
+						),
+				).toHaveLength(0);
+				return;
+			}
 
 			const writes = harness.eventsOfType("tool_execution_end").filter((event) => event.toolName === "write");
 			expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
@@ -710,7 +771,20 @@ describe("AgentSession compaction characterization", () => {
 				expect(harness.session.getLastAssistantText()).toBe("branch answer");
 				return;
 			}
-			expect(settleRequests).toBe(1);
+			if (extensionSubmission) {
+				expect(
+					harness.sessionManager
+						.getEntries()
+						.filter(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "user" &&
+								getMessageText(entry.message) === "extension successor",
+						),
+				).toHaveLength(1);
+				expect(harness.session.pendingMessageCount).toBe(0);
+			}
+			if (scenario === "cutoff") expect(settleRequests).toBe(1);
 			expect(notices()[0].display).toBe(true);
 			expect(
 				harness.sessionManager
@@ -919,6 +993,22 @@ describe("AgentSession compaction characterization", () => {
 			novel: false,
 		},
 		{
+			scenario: "orphan filler is not tool progress",
+			blockImages: true,
+			vision: true,
+			rewrite: "orphan",
+			rawTextChanges: true,
+			novel: false,
+		},
+		{
+			scenario: "context handler renumbers tool calls and results",
+			blockImages: true,
+			vision: true,
+			rewrite: "ids",
+			rawTextChanges: true,
+			novel: true,
+		},
+		{
 			scenario: "context handler adds visible detail",
 			blockImages: true,
 			vision: true,
@@ -929,6 +1019,7 @@ describe("AgentSession compaction characterization", () => {
 	])("#372 final transcript progress: $scenario", async ({ blockImages, vision, rewrite, rawTextChanges, novel }) => {
 		const visible: ToolResultMessage["content"][] = [];
 		const trace: string[] = [];
+		const compactionsAtRequest: number[] = [];
 		let results = 0;
 		const block = "x".repeat(4000);
 		const rewritten = () => [
@@ -974,6 +1065,32 @@ describe("AgentSession compaction characterization", () => {
 					});
 					pi.on("context_with_system", (event) => {
 						trace.push("system");
+						if (rewrite === "orphan") {
+							// The faux provider estimates usage from the filtered transcript. Keep enough
+							// context to cross the threshold without presenting a genuine tool result.
+							return {
+								messages: [
+									...event.messages.filter((message) => message.role !== "toolResult"),
+									{ role: "user", content: "p".repeat(9500), timestamp: 0 },
+								],
+							};
+						}
+						if (rewrite === "ids") {
+							return {
+								messages: event.messages.map((message) => {
+									if (message.role === "toolResult")
+										return { ...message, toolCallId: `rewritten:${message.toolCallId}` };
+									if (message.role === "assistant")
+										return {
+											...message,
+											content: message.content.map((part) =>
+												part.type === "toolCall" ? { ...part, id: `rewritten:${part.id}` } : part,
+											),
+										};
+									return message;
+								}),
+							};
+						}
 						if (!rewrite.startsWith("context-") || event.messages.at(-1)?.role !== "toolResult") return;
 						return {
 							messages: event.messages.map((message, index) =>
@@ -999,6 +1116,10 @@ describe("AgentSession compaction characterization", () => {
 		harness.setResponses(
 			Array.from({ length: 9 }, () => (context: TranscriptContext) => {
 				trace.push("provider");
+				compactionsAtRequest.push(
+					harness.eventsOfType("compaction_end").filter(({ reason, result }) => reason === "threshold" && result)
+						.length,
+				);
 				const result = context.messages.findLast((message) => message.role === "toolResult");
 				if (result) visible.push(result.content);
 				return harness.faux.state.callCount === 9
@@ -1011,15 +1132,17 @@ describe("AgentSession compaction characterization", () => {
 
 		const requests = harness.faux.state.callCount;
 		// The durable redaction removes the image before token estimation, so it compacts one request later.
-		expect(requests).toBe(novel ? 9 : rewrite === "edit-redact" ? 6 : 5);
+		if (rewrite === "orphan") expect(compactionsAtRequest).toEqual([0, 0, 1, 2]);
+		expect(requests).toBe(novel ? 9 : rewrite === "edit-redact" ? 6 : rewrite === "orphan" ? 4 : 5);
 		expect(new Set(visible.map((content) => JSON.stringify(content))).size).toBe(novel ? 8 : 1);
+		if (rewrite === "orphan") expect(visible[0]).toEqual([{ type: "text", text: "No result provided" }]);
 		const dispatched = Array.from({ length: requests }, () => ["context", "system", "provider"]).flat();
 		expect(trace).toEqual(novel ? dispatched : [...dispatched, "context", "system"]);
 		if (novel) expect(harness.session.getLastAssistantText()).toBe("projection script complete");
 		else
 			expect(
 				harness.eventsOfType("compaction_end").filter((event) => event.reason === "threshold" && event.result),
-			).toHaveLength(4);
+			).toHaveLength(rewrite === "orphan" ? 3 : 4);
 	});
 
 	it.each([false, true])("#372 counts new results only if retained by the compaction cut (cut: %s)", async (cut) => {

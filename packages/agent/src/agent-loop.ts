@@ -27,6 +27,7 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRequestUpdate,
 	AgentTool,
 	AgentToolCall,
 	AgentToolCallOutcome,
@@ -37,9 +38,17 @@ import type {
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
-// Internal coding-agent request policy, not a provider or extension contract.
-const projectedRequestPolicy = Symbol.for("peterkc/prime-agent.projected-request-policy");
 type ProjectedRequestPolicy = (context: TranscriptContext, model: Model<Api>) => boolean;
+const projectedRequestPolicies = new WeakMap<AgentRequestUpdate, ProjectedRequestPolicy>();
+
+/** @internal Prime fork request policy. The update and provider contracts carry no policy field. */
+export function withProjectedRequestPolicy(
+	update: AgentRequestUpdate,
+	policy: ProjectedRequestPolicy,
+): AgentRequestUpdate {
+	projectedRequestPolicies.set(update, policy);
+	return update;
+}
 
 /**
  * Request identity of agent loops: pi-ai's defaults with provider attribution to pi. `AgentLoopConfig.identity`
@@ -240,7 +249,7 @@ async function runLoop(
 				},
 				signal,
 			);
-			if (requestUpdate && requestUpdate.action !== "end") {
+			if (requestUpdate) {
 				currentContext = requestUpdate.context ?? currentContext;
 				config = {
 					...config,
@@ -254,12 +263,13 @@ async function runLoop(
 				};
 			}
 
-			const transcript =
-				requestUpdate?.action === "end" ? undefined : await prepareStreamContext(currentContext, config, signal);
-			const policy = (requestUpdate as { [projectedRequestPolicy]?: ProjectedRequestPolicy } | undefined)?.[
-				projectedRequestPolicy
-			];
-			if (!transcript || policy?.(transcript, config.model) === false) {
+			const transcript = await prepareStreamContext(currentContext, config, signal);
+			const policy = requestUpdate && projectedRequestPolicies.get(requestUpdate);
+			if (policy && (signal?.aborted || !policy(transcript, config.model))) {
+				if (signal?.aborted) {
+					await emit({ type: "agent_end", messages: newMessages });
+					return;
+				}
 				// A refusal ends the continuation, not inputs queued while preparation ran.
 				// Reuse the open turn for those inputs, without repeating preparation or turn_start.
 				lastCompletedTurn = undefined;

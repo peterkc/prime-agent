@@ -1,1 +1,1 @@
-- Added a way for request preparation to end an automatic continuation without calling the provider.
+- Fixed automatic continuation so the fork can refuse a request after context preparation without contacting the provider. A cancelled request leaves queued input untouched.

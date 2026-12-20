@@ -8,6 +8,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 
+// In-process provenance on request copies. Never store this on a session entry.
+export const episodeToolResult = Symbol("episodeToolResult");
+
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
 <summary>

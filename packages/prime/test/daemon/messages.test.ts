@@ -443,6 +443,104 @@ it.each([false, true])("#372 keeps a live extension lookalike without a wake (us
 	expect(starts).toBe(queued ? 12 : 7);
 });
 
+it.each(["custom", "user"] as const)(
+	"#372 keeps a note queued when the third unproductive compaction occurs after agent_end (%s extension input)",
+	async (origin) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		// Faux estimates usage from content. Cross the threshold only when this final reply completes.
+		const ended = fauxAssistantMessage(`answer before settling ${"x".repeat(4000)}`, {
+			timestamp: Number.MAX_SAFE_INTEGER,
+		});
+		faux.setResponses([
+			...["alpha", "beta", "gamma", "alpha", "beta"].map((path) =>
+				fauxAssistantMessage(fauxToolCall("read", { path: `${path}.txt` }), {
+					stopReason: "toolUse",
+					timestamp: 1000,
+				}),
+			),
+			ended,
+			fauxAssistantMessage("unexpected restarted request", { timestamp: 1000 }),
+		]);
+		let turns = 0;
+		let endedRuns = 0;
+		let compactionAfterEnd = false;
+		host.session.subscribe(({ type }) => {
+			if (type === "turn_start") turns++;
+			if (type === "agent_end") endedRuns++;
+		});
+		beforeFourthCompaction(fixture, async () => {
+			compactionAfterEnd = endedRuns === 1;
+			if (origin === "user")
+				fixture.hooks.extension!.sendUserMessage("extension context", { deliverAs: "followUp" });
+			else
+				fixture.hooks.extension!.sendMessage(
+					{ customType: "extension-trigger", content: "extension context", display: true },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+			fixture.hooks.extension!.sendMessage(
+				{ customType: "held-note", content: "held until real input", display: true },
+				{ deliverAs: "nextTurn" },
+			);
+		});
+		await host.session.prompt("Read the pages before settling.");
+		await host.inputController.waitForIdle();
+		expect(
+			compactionAfterEnd,
+			JSON.stringify({
+				turns,
+				calls: faux.state.callCount,
+				results: host.session.sessionManager
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "compaction"
+							? [entry.tokensBefore]
+							: entry.type === "message" && entry.message.role === "assistant"
+								? [entry.message.usage.totalTokens]
+								: [],
+					),
+			}),
+		).toBe(true);
+		expect(faux.state.callCount).toBe(6);
+		expect(turns).toBe(6);
+		fixture.assertCutoff();
+		const persisted = (type: string) =>
+			host.session.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === type);
+		const extensionEntries =
+			origin === "custom"
+				? persisted("extension-trigger")
+				: host.session.sessionManager
+						.getEntries()
+						.filter(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "user" &&
+								JSON.stringify(entry.message.content).includes("extension context"),
+						);
+		expect(extensionEntries).toHaveLength(1);
+		expect(persisted("held-note")).toHaveLength(0);
+		let served: string[] = [];
+		faux.setResponses([
+			(context) => {
+				served = context.messages
+					.filter(({ role }) => role === "user")
+					.map(({ content }) => JSON.stringify(content));
+				return fauxAssistantMessage("answered after the cutoff", { timestamp: 1000 });
+			},
+		]);
+		await host.session.prompt("real input");
+		await host.inputController.waitForIdle();
+		expect(host.session.getLastAssistantText()).toBe("answered after the cutoff");
+		expect(served.filter((part) => part.includes("held until real input"))).toHaveLength(1);
+		expect(persisted("held-note")).toHaveLength(1);
+		expect(faux.state.callCount).toBe(7);
+	},
+);
+
 it.each([
 	{ routed: false, native: false },
 	{ routed: false, native: true },
