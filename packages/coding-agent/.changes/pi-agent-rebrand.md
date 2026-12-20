@@ -1,1 +1,2 @@
 - Added independent shared-resource and private-state paths for `pi-agent`, while keeping trusted project resources in `.prime/agent` by default.
+- Removed automatic startup migrations so `pi-agent` does not migrate files in shared agent or project folders.

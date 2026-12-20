@@ -34,6 +34,7 @@ import {
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
 import {
+	checkLocationOverrides,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
@@ -2370,8 +2371,14 @@ export default function (pi) {
 		const client = await wire(socketPath());
 		const command = { type: "create", cwd: root, sessionPath: imported.path } as const;
 		try {
-			client.send("import", command);
-			await stopping.promise;
+			client.send("import", command, ["matching_locations"], checkLocationOverrides(root));
+			const importReply = client.read() as Promise<Reply>;
+			await Promise.race([
+				stopping.promise,
+				importReply.then((reply) => {
+					throw new Error(`Import replied before the refusal cleanup: ${JSON.stringify(reply)}`);
+				}),
+			]);
 			const worker = firstWorker!;
 			const exited = once(worker, "exit");
 			worker.kill("SIGKILL");
@@ -2379,7 +2386,7 @@ export default function (pi) {
 			await holder.refreshParkedName("holder", holderOwner, "renamed");
 			// While the close is held, list can answer but the failed import must not.
 			client.send("list", { type: "list" });
-			const reply = (await client.read()) as Reply;
+			const reply = await importReply;
 			if (reply.id === "list") release.resolve();
 			const failed = reply.id === "import" ? reply : await client.read();
 			expect(failed).toMatchObject({ id: "import", success: false, code: "command_result_uncertain" });

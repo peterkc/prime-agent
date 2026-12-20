@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { getProductHome } from "@earendil-works/pi-coding-agent";
+import { checkLocationOverrides, getProductHome } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { MeshSession } from "./cotal.ts";
@@ -19,7 +19,7 @@ export const capabilities = [
 	"restart",
 	"shutdown",
 ] as const;
-const features = ["create_thinking", "list_children"] as const;
+const features = ["create_thinking", "list_children", "matching_locations"] as const;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
@@ -56,6 +56,7 @@ const envelope = Type.Object({
 	protocol: protocolSchema,
 	command: Type.Object({ type: text }),
 	requires: Type.Optional(Type.Array(text)),
+	locations: Type.Optional(Type.Record(text, text)),
 });
 const hello = Type.Object({ type: Type.Literal("hello"), protocol: protocolSchema, capabilities: Type.Array(text) });
 export const greeting = { type: "hello", protocol, capabilities: [...capabilities, ...features] };
@@ -66,14 +67,14 @@ export class DaemonError extends Error {
 		this.code = code;
 	}
 }
-export function decodeCommand(frame: unknown): { id: string; command: Command } {
+export function decodeCommand(frame: unknown): { id: string; command: Command; locations?: Record<string, string> } {
 	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v1 command");
 	if (!capabilities.some((c) => c === frame.command.type))
 		throw new DaemonError("unknown_command", `Unknown command: ${frame.command.type}`);
 	if (frame.requires?.some((required) => !greeting.capabilities.some((c) => c === required)))
 		throw new DaemonError("unsupported_capability", "Required capability not advertised");
 	if (!Check(commandSchema, frame.command)) throw new DaemonError("invalid_command", "Invalid command arguments");
-	return { id: frame.id, command: frame.command };
+	return { id: frame.id, command: frame.command, ...(frame.locations ? { locations: frame.locations } : {}) };
 }
 export type Reply =
 	| { id: string; success: true; data: unknown }
@@ -164,8 +165,15 @@ const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
 ]);
 
+/** These commands can start or replace a worker or send it input. */
+export function requiresMatchingLocations(command: Command): boolean {
+	return command.type === "create" || command.type === "prompt" || command.type === "restart";
+}
+
 /** One connection, one request. Losing a result never causes another send. */
 export async function request(command: Command): Promise<unknown> {
+	const selected = checkLocationOverrides(command.type === "create" ? command.cwd : process.cwd());
+	const locations = requiresMatchingLocations(command) ? selected : undefined;
 	const socket = createConnection(socketPath());
 	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let sent = false;
@@ -177,12 +185,13 @@ export async function request(command: Command): Promise<unknown> {
 				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
 				if (!frame.capabilities.includes(command.type))
 					throw new DaemonError("unsupported_capability", `Not advertised: ${command.type}`);
-				const requires =
-					command.type === "create" && command.thinking !== undefined ? ["create_thinking"] : undefined;
-				if (requires?.some((capability) => !frame.capabilities.includes(capability)))
-					throw new DaemonError("unsupported_capability", "Not advertised: create_thinking");
+				const requires = [];
+				if (command.type === "create" && command.thinking !== undefined) requires.push("create_thinking");
+				if (locations) requires.push("matching_locations");
+				const unsupported = requires.find((capability) => !frame.capabilities.includes(capability));
+				if (unsupported) throw new DaemonError("unsupported_capability", `Not advertised: ${unsupported}`);
 				sent = true;
-				socket.write(`${JSON.stringify({ type: "command", id, protocol, command, requires })}\n`);
+				socket.write(`${JSON.stringify({ type: "command", id, protocol, command, requires, locations })}\n`);
 			} else {
 				if (!Check(reply, frame) || frame.id !== id) break;
 				if (!frame.success) throw new DaemonError(frame.code, frame.error);

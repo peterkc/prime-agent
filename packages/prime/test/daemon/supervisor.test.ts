@@ -100,6 +100,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"shutdown",
 				"create_thinking",
 				"list_children",
+				"matching_locations",
 			],
 		});
 		c.send("unknown", { type: "invalid" });
@@ -107,7 +108,10 @@ it("advertises commands and optional features and rejects unsupported requests b
 		c.send("cap", { type: "create", cwd: dir }, ["missing"]);
 		expect(await c.read()).toMatchObject({ id: "cap", code: "unsupported_capability" });
 		c.send("missing", { type: "prompt", activeSessionId: "missing", message: "missing" });
-		expect(await c.read()).toMatchObject({ id: "missing", code: "command_not_dispatched" });
+		expect(await c.read()).toMatchObject({ id: "missing", code: "location_mismatch" });
+		await expect(request({ type: "prompt", activeSessionId: "missing", message: "missing" })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+		});
 		expect(launch).not.toHaveBeenCalled();
 	} finally {
 		c.close();

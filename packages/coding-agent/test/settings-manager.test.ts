@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../src/core/settings-defaults.ts";
-import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
+import { InMemorySettingsStorage, type Settings, SettingsManager } from "../src/core/settings-manager.ts";
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -768,6 +768,43 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("private changelog markers", () => {
+		it("pi-n5ryg.69.3: keeps markers in the supplied memory storage", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			const storage = new InMemorySettingsStorage();
+			const manager = SettingsManager.fromStorage(storage);
+			manager.setLastChangelogVersion("1.0.0");
+			manager.setExtensionChangelogVersion("fixture", "2.0.0");
+			expect(SettingsManager.fromStorage(storage).getLastChangelogVersion()).toBe("1.0.0");
+			expect(SettingsManager.fromStorage(storage).getExtensionChangelogVersion("fixture")).toBe("2.0.0");
+			const independent = SettingsManager.inMemory();
+			expect(independent.getLastChangelogVersion()).toBeUndefined();
+			expect(independent.getExtensionChangelogVersion("fixture")).toBeUndefined();
+			expect(existsSync(product)).toBe(false);
+		});
+
+		it.each(["{", "null"])(
+			"pi-n5ryg.69.3: ignores and replaces a corrupt marker (%s) without changing settings",
+			(corrupt) => {
+				const product = join(testDir, "product");
+				vi.stubEnv("PI_AGENT_HOME", product);
+				mkdirSync(product);
+				const path = join(product, "changelog-versions.json");
+				const settings = join(agentDir, "settings.json");
+				const original = '{"lastChangelogVersion":"legacy"}';
+				writeFileSync(settings, original);
+				writeFileSync(path, corrupt);
+				const manager = SettingsManager.create(projectDir, agentDir);
+				expect(manager.getLastChangelogVersion()).toBeUndefined();
+				expect(readFileSync(path, "utf8")).toBe(corrupt);
+				manager.setLastChangelogVersion("1.0.0");
+				expect(SettingsManager.create(projectDir, agentDir).getLastChangelogVersion()).toBe("1.0.0");
+				expect(readFileSync(settings, "utf8")).toBe(original);
+			},
+		);
+	});
+
 	describe("getSessionDir", () => {
 		it("should return undefined when not set", () => {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
@@ -789,6 +826,14 @@ describe("SettingsManager", () => {
 			);
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getSessionDir()).toBe("./sessions");
+			expect(manager.getSessionDir(projectDir)).toBe(join(projectDir, "sessions"));
+		});
+
+		it("pi-n5ryg.69.3: a blank project sessionDir leaves the global selection in place", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ sessionDir: "./global-sessions" }));
+			writeFileSync(join(projectDir, CONFIG_DIR_NAME, "settings.json"), '{"sessionDir":""}');
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getSessionDir(projectDir)).toBe(join(projectDir, "global-sessions"));
 		});
 
 		it("should expand ~ in sessionDir", () => {

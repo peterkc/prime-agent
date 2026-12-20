@@ -669,7 +669,8 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		);
 		process.exit(1);
 	}
-	checkLocationOverrides(cwd);
+	const parsed = parseArgs(args);
+	checkLocationOverrides(cwd, parsed.sessionDir);
 	const agentDir = getAgentDir();
 	const startupFolderMessage = getConfigFolderCollisionMessage(cwd, agentDir);
 	if (startupFolderMessage) {
@@ -713,7 +714,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		return;
 	}
 
-	const parsed = parseArgs(args);
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
 			const color = d.type === "error" ? chalk.red : chalk.yellow;
@@ -759,10 +759,10 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	validateSessionIdFlags(parsed);
 
 	// Do not migrate files in a shared agent folder or project checkout on startup.
-	// Path selection precedes the runtime's trust prompt. Only an explicit trust decision
-	// can authorize project settings at this earlier boundary.
+	// Honor an explicit or saved decision before the runtime's trust prompt.
+	const trustStore = new ProjectTrustStore(agentDir);
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir, {
-		projectTrusted: parsed.projectTrustOverride === true,
+		projectTrusted: (parsed.projectTrustOverride ?? trustStore.get(cwd)) === true,
 	});
 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
 
@@ -785,7 +785,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	const sessionDir =
 		(parsed.sessionDir ? resolvePath(parsed.sessionDir) : undefined) ??
 		getSessionDirOverride() ??
-		startupSettingsManager.getSessionDir();
+		startupSettingsManager.getSessionDir(cwd);
 	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
 	if (selectedFolderMessage) {
@@ -827,7 +827,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 	time("createSessionManager");
 
-	const trustStore = new ProjectTrustStore(agentDir);
 	const sessionCwd = sessionManager.getCwd();
 	const autoTrustOnReloadCwd =
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)

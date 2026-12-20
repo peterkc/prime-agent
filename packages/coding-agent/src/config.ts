@@ -621,17 +621,20 @@ function configuredPath(
 	cwd?: string,
 ): string {
 	const raw = process.env[variable];
-	if (raw === undefined) return fallback;
-	if (!raw.trim() || raw.includes("\0")) throw new Error(`${variable} must name a ${kind}`);
+	return raw === undefined ? fallback : checkedPath(variable, raw, kind, cwd);
+}
+
+function checkedPath(source: string, raw: string, kind: "directory" | "file" | "input file", cwd?: string): string {
+	if (!raw.trim() || raw.includes("\0")) throw new Error(`${source} must name a ${kind}`);
 	const path = resolve(cwd ?? process.cwd(), normalizePath(raw));
 	try {
 		const stat = statSync(path);
 		if (kind === "directory" ? stat.isDirectory() : stat.isFile()) return path;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT" && kind !== "input file") return path;
-		throw new Error(`${variable} must name an accessible ${kind}: ${path}`, { cause: error });
+		throw new Error(`${source} must name an accessible ${kind}: ${path}`, { cause: error });
 	}
-	throw new Error(`${variable} must name a ${kind}: ${path}`);
+	throw new Error(`${source} must name a ${kind}: ${path}`);
 }
 
 export function expandTildePath(path: string): string {
@@ -705,20 +708,30 @@ export function getKernelVenv(): string {
 	return configuredPath(`${ENV_PREFIX}_KERNEL_VENV`, join(getProductHome(), "kernel-venv"), "directory");
 }
 
-/** Check explicit paths before launching a daemon or opening a session. */
-export function checkLocationOverrides(cwd: string): void {
+/** Resolve and validate the process-wide location selections before a daemon or session opens. */
+export function checkLocationOverrides(cwd: string, sessionDirFlag?: string): Record<string, string> {
 	const agentDir = getAgentDir();
-	getProductHome();
-	getSessionsDir();
-	getKernelVenv();
-	getSettingsPath(agentDir);
-	getAuthPath(agentDir);
-	getModelsPath(agentDir);
-	getMcpConfigPath(agentDir);
-	getMeshDir(agentDir);
-	getSkillsDir(agentDir);
-	getExtensionsDir(agentDir);
 	getProjectConfigDir(cwd);
+	const sessionDir = sessionDirFlag
+		? checkedPath("--session-dir", sessionDirFlag, "directory", cwd)
+		: getSessionDirOverride();
+	const productHome = getProductHome();
+	return {
+		agentDir,
+		productHome,
+		sessions: sessionDir ?? join(productHome, "sessions"),
+		sessionLayout: sessionDir === undefined ? "per-project" : "flat",
+		settings: getSettingsPath(agentDir),
+		auth: getAuthPath(agentDir),
+		models: getModelsPath(agentDir),
+		mcp: getMcpConfigPath(agentDir),
+		mesh: getMeshDir(agentDir),
+		skills: getSkillsDir(agentDir),
+		extensions: getExtensionsDir(agentDir),
+		kernelVenv: getKernelVenv(),
+		// Keep relative project selectors relative to the session cwd, not the daemon's launch cwd.
+		project: normalizePath(process.env[`${ENV_PREFIX}_PROJECT_DIR`] ?? CONFIG_DIR_NAME),
+	};
 }
 
 /** Get path to models.json */

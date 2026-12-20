@@ -52,7 +52,7 @@ export interface KernelManagerOptions {
 	/** Python interpreter with the kernel runtime available. */
 	python?: string;
 	cwd?: string;
-	env?: Record<string, string>;
+	env?: NodeJS.ProcessEnv;
 	sessionId?: string;
 	hostHandlers?: HostRequestHandlers;
 	/** Fires when the last live background bash() handle settles (its activity track empties or the kernel tears down). */

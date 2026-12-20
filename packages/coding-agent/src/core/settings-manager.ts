@@ -3,7 +3,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import lockfile from "proper-lockfile";
 import { getAgentDir, getProductHome, getProjectConfigDir, getSettingsPath } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
@@ -168,6 +168,7 @@ export interface SettingsManagerCreateOptions {
 
 export interface SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
+	withChangelogLock?(fn: (current: string | undefined) => string | undefined): void;
 }
 
 export interface SettingsError {
@@ -188,36 +189,45 @@ function toSettingsError(scope: SettingsScope, error: unknown, path?: string): S
 
 type ChangelogVersions = Pick<Settings, "lastChangelogVersion" | "extensionChangelogVersions">;
 
-function changelogVersionPath(): string {
-	return join(getProductHome(), "changelog-versions.json");
-}
-
 function parseChangelogVersions(content: string | undefined): ChangelogVersions {
-	return content ? (JSON.parse(stripBom(content)) as ChangelogVersions) : {};
-}
-
-function readChangelogVersions(): ChangelogVersions {
-	const file = changelogVersionPath();
-	if (!existsSync(file)) return {};
-	return new FileAuthStorageBackend(file).withLock((content) => ({ result: parseChangelogVersions(content) }));
-}
-
-function updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
-	new FileAuthStorageBackend(changelogVersionPath()).withLock((content) => ({
-		result: undefined,
-		next: JSON.stringify(update(parseChangelogVersions(content))),
-	}));
+	let parsed: unknown;
+	try {
+		parsed = content ? JSON.parse(stripBom(content)) : undefined;
+	} catch {
+		// Notices are safe to show again if the last write left a truncated marker file.
+		return {};
+	}
+	if (!isMergeableObject(parsed)) return {};
+	const { lastChangelogVersion, extensionChangelogVersions } = parsed;
+	return {
+		lastChangelogVersion: typeof lastChangelogVersion === "string" ? lastChangelogVersion : undefined,
+		extensionChangelogVersions: isMergeableObject(extensionChangelogVersions)
+			? Object.fromEntries(
+					Object.entries(extensionChangelogVersions).filter(
+						(entry): entry is [string, string] => typeof entry[1] === "string",
+					),
+				)
+			: undefined,
+	};
 }
 
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
+	private changelogPath: string;
 
 	constructor(cwd: string, agentDir: string) {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
 		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
 		this.projectSettingsPath = join(getProjectConfigDir(resolvedCwd), "settings.json");
+		this.changelogPath = join(getProductHome(), "changelog-versions.json");
+	}
+
+	withChangelogLock(fn: (current: string | undefined) => string | undefined): void {
+		// A read of a missing marker must not create it. For writes, reread under the lock.
+		if (!existsSync(this.changelogPath) && fn(undefined) === undefined) return;
+		new FileAuthStorageBackend(this.changelogPath).withLock((current) => ({ result: undefined, next: fn(current) }));
 	}
 
 	private acquireLockSyncWithRetry(path: string): () => void {
@@ -281,6 +291,11 @@ export class FileSettingsStorage implements SettingsStorage {
 export class InMemorySettingsStorage implements SettingsStorage {
 	private global: string | undefined;
 	private project: string | undefined;
+	private changelog: string | undefined;
+
+	withChangelogLock(fn: (current: string | undefined) => string | undefined): void {
+		this.changelog = fn(this.changelog) ?? this.changelog;
+	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const current = scope === "global" ? this.global : this.project;
@@ -310,6 +325,7 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
+	private changelogVersions: ChangelogVersions = {};
 
 	private constructor(
 		storage: SettingsStorage,
@@ -717,29 +733,49 @@ export class SettingsManager {
 		return drained;
 	}
 
+	private readChangelogVersions(): ChangelogVersions {
+		if (!this.storage.withChangelogLock) return this.changelogVersions;
+		let versions: ChangelogVersions = {};
+		this.storage.withChangelogLock((content) => {
+			versions = parseChangelogVersions(content);
+			return undefined;
+		});
+		return versions;
+	}
+
+	private updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
+		if (this.storage.withChangelogLock) {
+			this.storage.withChangelogLock((content) => JSON.stringify(update(parseChangelogVersions(content))));
+		} else {
+			this.changelogVersions = update(this.changelogVersions);
+		}
+	}
+
 	getLastChangelogVersion(): string | undefined {
-		return readChangelogVersions().lastChangelogVersion;
+		return this.readChangelogVersions().lastChangelogVersion;
 	}
 
 	setLastChangelogVersion(version: string): void {
-		updateChangelogVersions((versions) => ({ ...versions, lastChangelogVersion: version }));
+		this.updateChangelogVersions((versions) => ({ ...versions, lastChangelogVersion: version }));
 	}
 
 	getExtensionChangelogVersion(key: string): string | undefined {
-		const versions = readChangelogVersions().extensionChangelogVersions;
+		const versions = this.readChangelogVersions().extensionChangelogVersions;
 		return versions && Object.hasOwn(versions, key) ? versions[key] : undefined;
 	}
 
 	setExtensionChangelogVersion(key: string, version: string): void {
-		updateChangelogVersions((versions) => ({
+		this.updateChangelogVersions((versions) => ({
 			...versions,
 			extensionChangelogVersions: { ...versions.extensionChangelogVersions, [key]: version },
 		}));
 	}
 
-	getSessionDir(): string | undefined {
-		const sessionDir = this.settings.sessionDir;
-		return sessionDir ? normalizePath(sessionDir) : sessionDir;
+	getSessionDir(cwd?: string): string | undefined {
+		const effective = this.settings.sessionDir;
+		const sessionDir = effective?.trim() ? effective : this.globalSettings.sessionDir;
+		if (!sessionDir?.trim()) return undefined;
+		return cwd === undefined ? normalizePath(sessionDir) : resolve(cwd, normalizePath(sessionDir));
 	}
 
 	getDefaultProvider(): string | undefined {

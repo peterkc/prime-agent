@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 
@@ -25,7 +25,7 @@ describe("createAgentSession session manager defaults", () => {
 		}
 	});
 
-	it("uses agentDir for the default persisted session path", async () => {
+	it("pi-n5ryg.69.3: keeps default persisted sessions in the product home when agentDir changes", async () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeTruthy();
 
@@ -36,7 +36,8 @@ describe("createAgentSession session manager defaults", () => {
 		});
 
 		const safePath = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-		const expectedSessionDir = join(agentDir, "sessions", safePath);
+		const expectedSessionDir = join(process.env.PI_AGENT_HOME!, "sessions", safePath);
+		expect(existsSync(join(agentDir, "sessions"))).toBe(false);
 		const sessionDir = session.sessionManager.getSessionDir();
 		const sessionFile = session.sessionManager.getSessionFile();
 
@@ -44,6 +45,22 @@ describe("createAgentSession session manager defaults", () => {
 		expect(sessionFile?.startsWith(`${expectedSessionDir}/`)).toBe(true);
 
 		session.dispose();
+	});
+
+	it("pi-n5ryg.69.3: honors a flat session directory override without moving the agent folder", async () => {
+		const sessions = join(tempDir, "override");
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getModel("anthropic", "claude-sonnet-4-6")!,
+		});
+		try {
+			expect(session.sessionManager.getSessionDir()).toBe(sessions);
+			expect(existsSync(join(agentDir, "sessions"))).toBe(false);
+		} finally {
+			session.dispose();
+		}
 	});
 
 	it("keeps an explicit sessionManager override", async () => {

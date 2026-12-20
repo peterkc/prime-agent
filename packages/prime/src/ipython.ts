@@ -151,6 +151,7 @@ class IpythonKernelProvisioner {
 		const shellPath = resolveKernelBashShell();
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
 		const productHome = getProductHome();
+		const authVariable = `${ENV_PREFIX}_AUTH_FILE`;
 		const manager = new ReplKernelManager({
 			orphanJournalParent: join(productHome, "kernel-journals"),
 			orphanJournalAgentDir: productHome,
@@ -160,7 +161,12 @@ class IpythonKernelProvisioner {
 			env: {
 				NO_COLOR: "1",
 				[ENV_AGENT_DIR]: this.agentDir,
-				[`${ENV_PREFIX}_AUTH_FILE`]: getAuthPath(this.agentDir),
+				// Inherit only a user override. A nested --agent-dir must select its own default auth file.
+				...(process.env[authVariable] !== undefined ? { [authVariable]: getAuthPath(this.agentDir) } : {}),
+				RLM_GLOBAL_HARNESS_STATE_DIR: join(this.agentDir, "harness"),
+				RLM_SESSION_DIR: this.snapshotDir,
+				RLM_HARNESS_STATE_DIR: undefined,
+				RLM_MAX_DEPTH: undefined,
 				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
 				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
 				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),

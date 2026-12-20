@@ -184,6 +184,75 @@ function holdFinalSnapshot(path: string) {
 }
 
 describe("ipython extension boundary", () => {
+	it.each([false, true])("AC-21/22: ignores inherited harness and depth state (persisted=%s)", async (persisted) => {
+		const { cell, dir, runtime } = await host(persisted);
+		const agent = getAgentDir();
+		const global = join(dir, "foreign-global");
+		const local = join(dir, "foreign-local");
+		const inheritedSession = join(dir, "foreign-session");
+		for (const path of [global, local, inheritedSession]) {
+			mkdirSync(path);
+			writeFileSync(join(path, "marker"), "foreign build");
+		}
+		vi.stubEnv("RLM_GLOBAL_HARNESS_STATE_DIR", global);
+		vi.stubEnv("RLM_HARNESS_STATE_DIR", local);
+		vi.stubEnv("RLM_SESSION_DIR", inheritedSession);
+		vi.stubEnv("RLM_MAX_DEPTH", "42");
+		const result = await cell(`
+import os
+assert "RLM_MAX_DEPTH" not in os.environ
+rlm.harness.create_memory("global fixture", "global marker", global_=True)
+try:
+    rlm.harness.create_memory("local fixture", "local marker")
+except RuntimeError as error:
+    assert "no persistent local harness store" in str(error)
+    print("not persisted")
+else:
+    print("persisted")
+`);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result)).toBe(persisted ? "persisted\n" : "not persisted\n");
+		expect(readFileSync(join(agent, "harness", "harness_state.json"), "utf8")).toContain("global marker");
+		const localState = join(agent, "session-artifacts", runtime.session.sessionId, "harness", "harness_state.json");
+		if (persisted) expect(readFileSync(localState, "utf8")).toContain("local marker");
+		else expect(existsSync(localState)).toBe(false);
+		for (const path of [global, local, inheritedSession]) {
+			expect(readdirSync(path)).toEqual(["marker"]);
+			expect(readFileSync(join(path, "marker"), "utf8")).toBe("foreign build");
+		}
+	});
+
+	it.each([false, true])(
+		"AC-22: a nested --agent-dir inherits auth only when the user overrides it (%s)",
+		async (explicit) => {
+			const { cell, dir } = await host(false);
+			const nested = join(dir, "nested-agent");
+			const product = join(dir, "product");
+			const authVariable = `${ENV_PREFIX}_AUTH_FILE`;
+			const auth = join(dir, "override-auth.json");
+			vi.stubEnv("HOME", dir);
+			vi.stubEnv(authVariable, explicit ? auth : undefined);
+			for (const path of [getAgentDir(), nested]) mkdirSync(path, { recursive: true });
+			const credential = '{"openai":{"type":"api_key","key":"fixture"}}';
+			const parentAuth = join(getAgentDir(), "auth.json");
+			writeFileSync(parentAuth, '{"openai":{"type":"api_key","key":"decoy"}}');
+			writeFileSync(explicit ? auth : join(nested, "auth.json"), credential);
+			const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+			const result = await cell(`
+import json
+from shlex import join
+result = await bash(join(${JSON.stringify([process.execPath, cli, "--agent-dir", nested, "auth", "print-api-key", "--provider", "openai"])}))
+assert result.exit_code == 0, result.output
+print(result.output.strip())
+`);
+			expect(result.isError, text(result)).toBe(false);
+			expect(text(result)).toBe("fixture\n");
+			expect(readFileSync(parentAuth, "utf8")).toContain("decoy");
+			expect(existsSync(join(nested, "auth.json"))).toBe(!explicit);
+			expect(existsSync(join(product, "daemon"))).toBe(false);
+		},
+	);
+
 	it.each(["default", "product-home", "override"] as const)(
 		"AC-30: the next ipython cell uses the Python installed in the %s setup environment",
 		async (mode) => {

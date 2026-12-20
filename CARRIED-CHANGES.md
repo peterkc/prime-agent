@@ -39,11 +39,18 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/package-manager-cli.ts`
   - `packages/coding-agent/test/config.test.ts`
   - `packages/coding-agent/test/rpc.test.ts`
+  - `packages/coding-agent/test/sdk-host-hooks.test.ts`
+  - `packages/coding-agent/test/sdk-session-manager.test.ts`
+  - `packages/coding-agent/test/settings-manager.test.ts`
+  - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
+  - `packages/coding-agent/vitest.config.ts`
 - **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
   Keep compatible resources in the selected shared agent folder. Route sessions,
   daemon and kernel state, and changelog-notice markers to the private product
   home. Honor explicit store paths and project trust in the native consumers.
-  Do not run pi startup migrations against shared or project files.
+  Do not run pi startup migrations against shared or project files. Refuse daemon
+  commands before dispatch if the client's resolved locations differ. Do not let
+  a parent kernel select another product's harness state.
 - **Kind:** required integration.
 - **Removal condition:** Remove the carried path and startup changes when native
   pi provides separate shared configuration and product-state roots, per-location
@@ -101,7 +108,8 @@ New fork-only files are not changes to pi-owned files.
   - `scripts/profile-coding-agent-node.mjs`
   - `scripts/coding-agent-smoke.mjs`
 - **Reason:** Give the coding agent the Prime name and keep both user and project
-  configuration in `.prime/agent`. Normalize the product name for environment
+  configuration in `.prime/agent`. The Stage 2c rebrand entry above supersedes this
+  entry's original product name and `PRIME_AGENT_*` location names. Normalize the product name for environment
   variables and export the identity names for integrations. Tests follow the
   configured folders, variable names and product-name text. Credential test helpers
   resolve their folder through `getAgentDir()`. Test-only config mocks retain pi's

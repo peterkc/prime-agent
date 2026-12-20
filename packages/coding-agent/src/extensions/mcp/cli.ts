@@ -261,7 +261,16 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 				error(`Usage: ${APP_NAME} mcp list [--json]\n${HELP_HINT}`);
 				return 1;
 			}
-			return list(loaded, parsed.values.has("json"), untrustedNote, options, credentials, providerToken, log);
+			return list(
+				loaded,
+				parsed.values.has("json"),
+				untrustedNote,
+				projectConfig,
+				options,
+				credentials,
+				providerToken,
+				log,
+			);
 		}
 		case "login":
 		case "logout": {
@@ -518,6 +527,7 @@ async function list(
 	loaded: LoadedMcpConfig,
 	json: boolean,
 	untrustedNote: string | undefined,
+	projectConfig: string,
 	options: McpCommandOptions,
 	credentials: McpOAuthCredentialStore,
 	providerToken: (provider: string) => Promise<string | undefined>,
@@ -571,9 +581,7 @@ async function list(
 		return failed ? 1 : 0;
 	}
 	if (reports.length === 0 && loaded.errors.length === 0) {
-		log(
-			`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)} or ${CONFIG_DIR_NAME}/mcp.json.`,
-		);
+		log(`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)} or ${projectConfig}.`);
 	}
 	for (const report of reports) {
 		const state =

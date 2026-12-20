@@ -29,7 +29,7 @@ import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
-import { APP_NAME, getSessionDirOverride, getSessionsDir } from "../config.ts";
+import { APP_NAME, getProductHome, getSessionDirOverride, getSessionsDir } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
 	type BashExecutionMessage,
@@ -614,14 +614,12 @@ export function buildSessionContext(
 
 /**
  * Compute the default session directory for a cwd.
- * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
+ * Encodes cwd into a safe directory name under the product home's sessions folder.
  */
 export function getDefaultSessionDirPath(cwd: string): string {
 	const resolvedCwd = resolvePath(cwd);
-	const override = getSessionDirOverride();
-	if (override !== undefined) return override;
 	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	return join(getSessionsDir(), safePath);
+	return join(getProductHome(), "sessions", safePath);
 }
 
 export function getDefaultSessionDir(cwd: string): string {
@@ -1890,7 +1888,7 @@ export class SessionManager {
 	/**
 	 * Create a new session.
 	 * @param cwd Working directory (stored in session header)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
 		return new SessionManager(cwd, sessionDir, undefined, true, options);
@@ -1900,7 +1898,7 @@ export class SessionManager {
 	 * Open a specific session file.
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
-	 *   session's cwd (~/.pi/agent/sessions/<encoded-cwd>/), wherever the file itself is.
+	 *   session's cwd (<product home>/sessions/<encoded-cwd>/), wherever the file itself is.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(
@@ -1939,7 +1937,7 @@ export class SessionManager {
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static continueRecent(cwd: string, sessionDir?: string, storage?: SessionStorageBackend): SessionManager {
 		if (storage) {
@@ -2046,7 +2044,7 @@ export class SessionManager {
 	 * Find an exact session ID without loading transcript bodies.
 	 * @param cwd Working directory (used to compute default session directory)
 	 * @param id Exact session ID
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static findById(cwd: string, id: string, sessionDir?: string, storage?: SessionStorageBackend): string | undefined {
 		if (storage) {
@@ -2075,7 +2073,7 @@ export class SessionManager {
 	/**
 	 * List all sessions for a directory.
 	 * @param cwd Working directory (used to compute default session directory)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async list(

@@ -1,1 +1,2 @@
-- Changed the executable to `pi-agent` and placed its sessions, daemon, and kernel venv under a private product home.
+- Changed the executable to `pi-agent`, replaced the `PRIME_AGENT_*` runtime switches with `PI_AGENT_*`, and placed sessions, daemon state, and the kernel venv under a private product home.
+- Added a visible refusal when a daemon client requests locations that differ from the running daemon's locations.

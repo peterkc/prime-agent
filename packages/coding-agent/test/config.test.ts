@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { delimiter, join, resolve } from "path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -584,6 +584,16 @@ describe("pi-agent identity", () => {
 		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", undefined);
 		expect(config.getAgentDir()).toBe(join(homedir(), ".prime", "agent"));
 	});
+
+	test.each(["", " "])(
+		"pi-n5ryg.69.3: refuses a blank agent folder instead of selecting the default (%j)",
+		(value) => {
+			vi.stubEnv("HOME", identityDir);
+			vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", value);
+			expect(() => config.getAgentDir()).toThrow("PI_AGENT_CODING_AGENT_DIR must name a directory");
+			expect(existsSync(join(identityDir, ".prime"))).toBe(false);
+		},
+	);
 
 	test.each([
 		["prime---agent", "PRIME_AGENT"],

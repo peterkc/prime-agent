@@ -647,14 +647,18 @@ function daemon(agent: string, mesh: string, url: string, observe: string, fixtu
 	function send(command: Command) {
 		const previous = process.env[ENV_AGENT_DIR];
 		const previousHome = process.env.PI_AGENT_HOME;
+		const kernelVenv = `${ENV_PREFIX}_KERNEL_VENV`;
+		const previousVenv = process.env[kernelVenv];
 		vi.stubEnv(ENV_AGENT_DIR, agent);
 		vi.stubEnv("PI_AGENT_HOME", agent);
+		vi.stubEnv(kernelVenv, env[kernelVenv]);
 		try {
 			// request() selects and connects to the socket before its first await.
 			return whileRunning(request(command));
 		} finally {
 			vi.stubEnv(ENV_AGENT_DIR, previous);
 			vi.stubEnv("PI_AGENT_HOME", previousHome);
+			vi.stubEnv(kernelVenv, previousVenv);
 		}
 	}
 	const wait = (row: SessionRow) => send({ type: "wait_for_idle", activeSessionId: row.activeSessionId });

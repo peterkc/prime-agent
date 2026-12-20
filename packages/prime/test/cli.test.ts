@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -19,7 +20,7 @@ import { delimiter, dirname, join, relative } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
-import { ENV_AGENT_DIR, ModelRuntime, main, SessionManager } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ModelRuntime, main, ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
@@ -334,6 +335,21 @@ describe("CLI HTTP dispatcher", () => {
 	);
 });
 
+it("pi-n5ryg.69.3: reports the stack of a non-daemon startup error", async () => {
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	function failDuringStartup(): never {
+		throw new Error("fixture startup error");
+	}
+	await run([], async () => failDuringStartup());
+	expect(process.exitCode).toBe(1);
+	const logged = log.mock.calls[0]?.[0];
+	expect(logged).toBeInstanceOf(Error);
+	expect(logged.stack).toContain("at failDuringStartup");
+});
+
+// Only stop a hung test or launch. The assertions use process results, never elapsed time.
+const LAUNCH_HANG_GUARD_MS = 90_000;
+const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
 const binEntry = fileURLToPath(new URL("../../../node_modules/.bin/pi-agent", import.meta.url));
 const buildVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -342,20 +358,19 @@ function put(path: string, data: string): void {
 	writeFileSync(path, data);
 }
 
-function launch(args: string[], extra: NodeJS.ProcessEnv = {}, input = "") {
-	const cwd = join(dir, "project");
+function launch(args: string[], extra: NodeJS.ProcessEnv = {}, input = "", cwd = join(dir, "project")) {
 	mkdirSync(cwd, { recursive: true });
 	return spawnSync(process.execPath, [binEntry, ...args], {
 		cwd,
 		env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir, ...extra },
 		encoding: "utf8",
 		input,
-		timeout: 10_000,
+		timeout: LAUNCH_HANG_GUARD_MS,
 	});
 }
 
-function successful(args: string[], env?: NodeJS.ProcessEnv, input?: string): string {
-	const result = launch(args, env, input);
+function successful(args: string[], env?: NodeJS.ProcessEnv, input?: string, cwd?: string): string {
+	const result = launch(args, env, input, cwd);
 	expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 	return result.stdout;
 }
@@ -383,19 +398,42 @@ function extensionAt(root: string, name: string): void {
 	);
 }
 
-function commands(env: NodeJS.ProcessEnv, args: string[] = []): string[] {
+function rpcData(type: "get_commands" | "get_state", args: string[], env: NodeJS.ProcessEnv = {}) {
 	const out = successful(
-		["--mode", "rpc", "--no-session", "--model", "fixture-model", ...args],
+		["--mode", "rpc", "--model", "fixture-model", ...args],
 		env,
-		'{"type":"get_commands","id":"commands"}\n',
+		`${JSON.stringify({ type, id: "inspect" })}\n`,
 	);
 	const row = out
 		.trim()
 		.split("\n")
 		.map((line) => JSON.parse(line))
-		.find((event) => event.id === "commands");
+		.find((event) => event.id === "inspect");
 	expect(row).toMatchObject({ success: true });
-	return row.data.commands.map((entry: { name: string }) => entry.name);
+	return row.data;
+}
+
+function commands(env: NodeJS.ProcessEnv, args: string[] = []): string[] {
+	return rpcData("get_commands", ["--no-session", ...args], env).commands.map((entry: { name: string }) => entry.name);
+}
+
+function hostedObservation(extensions: string, env: NodeJS.ProcessEnv): unknown {
+	const observed = join(dir, "hosted-observation.json");
+	put(
+		join(extensions, "observe.ts"),
+		`
+import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", async (_event, ctx) => {
+    writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+        model: ctx.model?.id,
+        fixtureAuth: (await ctx.modelRegistry.getApiKeyForProvider("openai")) === "fixture",
+        commands: pi.getCommands().map(command => command.name),
+    }));
+});`,
+	);
+	startDaemon(env);
+	successful(["daemon", "create", "--model", "fixture-model"], env);
+	return JSON.parse(readFileSync(observed, "utf8"));
 }
 
 function filesUnder(root: string): string[] {
@@ -416,8 +454,10 @@ function assertPreserved(root: string, before: Record<string, string>, created: 
 	expect(after).toEqual(before);
 }
 
-function startDaemon(env: NodeJS.ProcessEnv, options: string[] = []): void {
-	expect(JSON.parse(successful([...options, "daemon", "start"], env))).toMatchObject({ pid: expect.any(Number) });
+function startDaemon(env: NodeJS.ProcessEnv, options: string[] = [], cwd?: string): void {
+	expect(JSON.parse(successful([...options, "daemon", "start"], env, undefined, cwd))).toMatchObject({
+		pid: expect.any(Number),
+	});
 	cleanups.push(async () => {
 		successful(["daemon", "stop"], env);
 	});
@@ -434,7 +474,8 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
-describe("Given the installed pi-agent command and a disposable home", () => {
+// test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
+describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
 	it.each(["unset", "legacy"])("AC-21/22: uses the product socket and real worker with %s overrides", (mode) => {
 		const shared = join(dir, ".prime", "agent");
 		const product = join(dir, ".pi-agent");
@@ -453,7 +494,11 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 		const projectBefore = snapshot(project);
 		const env =
 			mode === "legacy"
-				? { PRIME_AGENT_CODING_AGENT_DIR: join(dir, "old-agent"), PRIME_AGENT_HOME: join(dir, "old-home") }
+				? {
+						PRIME_AGENT_CODING_AGENT_DIR: join(dir, "old-agent"),
+						PRIME_AGENT_HOME: join(dir, "old-home"),
+						RLM_MAX_DEPTH: "foreign-depth",
+					}
 				: {};
 		expect(successful(["--version"], env).trim()).toBe(buildVersion);
 		expect(successful(["--help"], env)).toContain("pi-agent");
@@ -502,13 +547,101 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 			extensionAt(join(shared, "extensions"), "global-extension");
 			expect(commands(env, options)).toContain("global-extension");
 			startDaemon(env, options);
-			const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+			const opened = JSON.parse(successful([...options, "daemon", "create", "--model", "fixture-model"], env));
 			expect(opened.sessionPath).toContain(`${env.PI_AGENT_CODING_AGENT_SESSION_DIR ?? join(product, "sessions")}/`);
 			expect(statSync(join(product, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
 			expect(existsSync(decoy)).toBe(false);
 			expect(existsSync(join(shared, "daemon"))).toBe(false);
 		},
 	);
+
+	it("AC-22: --continue in a shared session directory stays in the current project", () => {
+		const cwd = join(dir, "project");
+		const other = join(dir, "other-project");
+		const sessions = join(dir, "flat-sessions");
+		const env = { PI_AGENT_CODING_AGENT_SESSION_DIR: sessions };
+		seedModel(join(dir, ".prime", "agent"));
+		for (const folder of [cwd, other]) mkdirSync(folder);
+		const own = SessionManager.create(cwd, sessions);
+		own.appendMessage({ role: "user", content: "own-project", timestamp: 0 });
+		const foreign = SessionManager.create(other, sessions);
+		foreign.appendMessage({ role: "user", content: "other-project", timestamp: 0 });
+		utimesSync(own.getSessionFile()!, 1, 1);
+		utimesSync(foreign.getSessionFile()!, 2, 2);
+		expect(rpcData("get_state", ["--continue"], env)).toMatchObject({ sessionFile: own.getSessionFile() });
+	});
+
+	it("AC-22: a session directory flag wins even when the environment directory is invalid", () => {
+		const shared = join(dir, ".prime", "agent");
+		const wrong = join(dir, "not-a-directory");
+		const selected = join(dir, "cli-sessions");
+		put(wrong, "marker");
+		seedModel(shared);
+		expect(
+			rpcData("get_state", ["--session-dir", selected], { PI_AGENT_CODING_AGENT_SESSION_DIR: wrong }),
+		).toMatchObject({
+			sessionFile: expect.stringContaining(`${selected}/`),
+		});
+		expect(readFileSync(wrong, "utf8")).toBe("marker");
+	});
+
+	it.each([true, false, "blank"] as const)(
+		"AC-22: direct and hosted paths respect saved project selection (%s)",
+		(mode) => {
+			const cwd = join(dir, "project");
+			const shared = join(dir, ".prime", "agent");
+			const target = join(cwd, "local-sessions");
+			const product = join(dir, ".pi-agent", "sessions");
+			seedModel(shared);
+			put(
+				join(cwd, ".prime", "agent", "settings.json"),
+				JSON.stringify({ sessionDir: mode === "blank" ? " " : "./local-sessions" }),
+			);
+			new ProjectTrustStore(shared).set(cwd, mode !== false);
+			const expected = mode === true ? target : product;
+			expect(rpcData("get_state", [])).toMatchObject({ sessionFile: expect.stringContaining(`${expected}/`) });
+			// Launch outside the session cwd; relative settings must still resolve from the session cwd.
+			startDaemon({}, [], join(dir, "daemon-launch"));
+			const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+			expect(opened.sessionPath).toContain(`${expected}/`);
+			const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId]));
+			expect(restarted.sessionPath).toBe(opened.sessionPath);
+			if (mode !== true) expect(existsSync(target)).toBe(false);
+		},
+	);
+
+	it("AC-22: a daemon refuses mismatched locations before create, prompt or restart", () => {
+		const shared = join(dir, ".prime", "agent");
+		const other = join(dir, "other-agent");
+		const auth = join(dir, "override-auth.json");
+		seedModel(shared);
+		startDaemon({});
+		const rejected = launch(["--agent-dir", other, "daemon", "create", "--model", "fixture-model"]);
+		expect(rejected.status, rejected.stderr).toBe(1);
+		expect(rejected.stderr).toContain("location_mismatch");
+		const differentLayout = launch(["daemon", "create", "--model", "fixture-model"], {
+			PI_AGENT_CODING_AGENT_SESSION_DIR: join(dir, ".pi-agent", "sessions"),
+		});
+		expect(differentLayout.status, differentLayout.stderr).toBe(1);
+		expect(differentLayout.stderr).toContain("sessionLayout");
+		expect(JSON.parse(successful(["daemon", "list"])).sessions).toEqual([]);
+		expect(existsSync(other)).toBe(false);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+		const before = readFileSync(opened.sessionPath, "utf8");
+		const status = () => JSON.parse(successful(["daemon", "status"])).sessions[0];
+		const worker = status().workerPid;
+		for (const args of [
+			["prompt", opened.activeSessionId, "do not send"],
+			["restart", opened.activeSessionId],
+		]) {
+			const result = launch(["daemon", ...args], { PI_AGENT_AUTH_FILE: auth });
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stderr).toContain("location_mismatch");
+		}
+		expect(status().workerPid).toBe(worker);
+		expect(readFileSync(opened.sessionPath, "utf8")).toBe(before);
+		expect(existsSync(auth)).toBe(false);
+	});
 
 	it.each([false, true])("AC-22: trusted discovery and refused sessionDir with project override=%s", (override) => {
 		const project = join(dir, "project", override ? "configured-project" : ".prime/agent");
@@ -520,6 +653,7 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 		const projectBefore = snapshot(project);
 		const names = ["project-extension", "project-prompt", "skill:project-skill"];
 		expect(commands(env, ["--approve"])).toEqual(expect.arrayContaining(names));
+		new ProjectTrustStore(shared).set(join(dir, "project"), true);
 		const untrusted = commands(env, ["--no-approve"]);
 		for (const name of names) expect(untrusted).not.toContain(name);
 		const source = SessionManager.create(join(dir, "project"), join(dir, "input"));
@@ -535,23 +669,38 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 		assertPreserved(project, projectBefore);
 	});
 
-	it.each(["PI_AGENT_HOME", "PI_AGENT_CODING_AGENT_DIR", "PI_AGENT_MODELS_FILE", "PI_AGENT_MCP_CONFIG"])(
-		"AC-22: refuses invalid %s before opening either default store",
-		(variable) => {
-			const productHome = join(dir, ".pi-agent");
-			const input = join(dir, "invalid");
-			if (variable === "PI_AGENT_HOME" || variable === "PI_AGENT_CODING_AGENT_DIR") put(input, "not a directory");
-			for (const args of [
-				["daemon", "start"],
-				["--mode", "rpc"],
-			]) {
-				const result = launch(args, { [variable]: input });
-				expect(result.status).toBe(1);
-				expect(result.stderr).toContain(variable);
-				expect(existsSync(productHome)).toBe(false);
-			}
-		},
-	);
+	it.each([
+		["PI_AGENT_HOME", "file"],
+		["PI_AGENT_CODING_AGENT_DIR", "file"],
+		["PI_AGENT_CODING_AGENT_DIR", "empty"],
+		["PI_AGENT_CODING_AGENT_SESSION_DIR", "file"],
+		["PI_AGENT_MESH_DIR", "file"],
+		["PI_AGENT_KERNEL_VENV", "file"],
+		["PI_AGENT_PROJECT_DIR", "file"],
+		["PI_AGENT_SKILLS_DIR", "file"],
+		["PI_AGENT_EXTENSIONS_DIR", "file"],
+		["PI_AGENT_SETTINGS_FILE", "directory"],
+		["PI_AGENT_AUTH_FILE", "directory"],
+		["PI_AGENT_MODELS_FILE", "directory"],
+		["PI_AGENT_MODELS_FILE", "missing"],
+		["PI_AGENT_MCP_CONFIG", "directory"],
+		["PI_AGENT_MCP_CONFIG", "missing"],
+	] as const)("AC-22: refuses invalid %s (%s) before opening either default store", (variable, kind) => {
+		const productHome = join(dir, ".pi-agent");
+		const input = kind === "empty" ? "" : join(dir, "invalid");
+		if (kind === "file") put(input, "not a directory");
+		if (kind === "directory") mkdirSync(input);
+		for (const args of [
+			["daemon", "start"],
+			["--mode", "rpc"],
+		]) {
+			const result = launch(args, { [variable]: input });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain(variable);
+			expect(existsSync(productHome)).toBe(false);
+			expect(existsSync(join(dir, ".prime"))).toBe(false);
+		}
+	});
 	it.each(["models", "auth", "mcp", "extensions", "skills", "settings", "mesh"])(
 		"AC-22: native consumer selects the independent %s override instead of the default",
 		(mode) => {
@@ -564,16 +713,19 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 				put(join(shared, "models.json"), "{}");
 				extensionAt(join(shared, "extensions"), "native-extension");
 				expect(commands({ PI_AGENT_MODELS_FILE: file })).toContain("native-extension");
-				startDaemon({ PI_AGENT_MODELS_FILE: file });
-				expect(JSON.parse(successful(["daemon", "create", "--model", "fixture-model"])).sessionPath).toContain(
-					".pi-agent/sessions/",
-				);
+				expect(hostedObservation(join(shared, "extensions"), { PI_AGENT_MODELS_FILE: file })).toMatchObject({
+					model: "fixture-model",
+				});
 			} else if (mode === "auth") {
 				put(file, '{"openai":{"type":"api_key","key":"fixture"}}');
 				const status = successful(["auth", "check", "--provider", "openai", "--json"], {
 					PI_AGENT_AUTH_FILE: file,
 				});
 				expect(JSON.parse(status)).toMatchObject({ status: "ready", provider: "openai" });
+				put(join(shared, "auth.json"), '{"openai":{"type":"api_key","key":"decoy"}}');
+				expect(hostedObservation(join(shared, "extensions"), { PI_AGENT_AUTH_FILE: file })).toMatchObject({
+					fixtureAuth: true,
+				});
 			} else if (mode === "mcp") {
 				put(file, '{"mcpServers":{"alternate-fixture":{"command":"do-not-run","enabled":false}}}');
 				const listed = successful(["mcp", "list", "--json"], { PI_AGENT_MCP_CONFIG: file });
@@ -585,6 +737,9 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 				const list = commands({ PI_AGENT_EXTENSIONS_DIR: alternate });
 				expect(list).toContain("alternate-extension");
 				expect(list).not.toContain("default-extension");
+				const observation = hostedObservation(alternate, { PI_AGENT_EXTENSIONS_DIR: alternate });
+				expect(observation).toMatchObject({ commands: expect.arrayContaining(["alternate-extension"]) });
+				expect(observation).not.toMatchObject({ commands: expect.arrayContaining(["default-extension"]) });
 			} else if (mode === "skills") {
 				put(
 					join(alternate, "alternate-skill", "SKILL.md"),
@@ -597,6 +752,9 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 				const list = commands({ PI_AGENT_SKILLS_DIR: alternate });
 				expect(list).toContain("skill:alternate-skill");
 				expect(list).not.toContain("skill:default-skill");
+				const observation = hostedObservation(join(shared, "extensions"), { PI_AGENT_SKILLS_DIR: alternate });
+				expect(observation).toMatchObject({ commands: expect.arrayContaining(["skill:alternate-skill"]) });
+				expect(observation).not.toMatchObject({ commands: expect.arrayContaining(["skill:default-skill"]) });
 			} else if (mode === "settings") {
 				const selected = join(dir, "settings-sessions");
 				put(join(shared, "settings.json"), "deliberate parse error");
@@ -622,6 +780,13 @@ describe("Given the installed pi-agent command and a disposable home", () => {
 			}
 		},
 	);
+
+	it("AC-22: mcp list hints at the selected project path when no servers are configured", () => {
+		const project = join(dir, "other-project-config");
+		const out = successful(["mcp", "list"], { PI_AGENT_PROJECT_DIR: project });
+		expect(out).toContain(join(project, "mcp.json"));
+		expect(out).not.toContain(join(dir, "project", ".prime", "agent", "mcp.json"));
+	});
 
 	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {
 		const shared = join(dir, ".prime", "agent");
@@ -663,7 +828,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 					PI_STARTUP_BENCHMARK: "1",
 				},
 				encoding: "utf8",
-				timeout: 10_000,
+				timeout: LAUNCH_HANG_GUARD_MS,
 			});
 		const first = runInteractive();
 		expect(first.status, first.error?.message ?? first.stdout + first.stderr).toBe(0);

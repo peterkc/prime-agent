@@ -6,9 +6,10 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
-	getAgentDir,
+	checkLocationOverrides,
 	getDefaultSessionDirPath,
 	getSessionDirOverride,
+	ProjectTrustStore,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
@@ -24,6 +25,7 @@ import {
 	greeting,
 	type OpenMode,
 	type Reply,
+	requiresMatchingLocations,
 	socketPath,
 	type WorkerCommand,
 	type WorkerOpened,
@@ -179,6 +181,7 @@ export async function supervise(
 	launch = launchWorker,
 	ready: (pid: number, notice?: string) => void = (pid, notice) => process.send?.({ ready: true, pid, notice }),
 ) {
+	const locations = checkLocationOverrides(process.cwd());
 	const path = socketPath(),
 		dir = dirname(path),
 		roster = join(dir, "roster.json");
@@ -193,7 +196,8 @@ export async function supervise(
 		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
 		throw error;
 	}
-	const transport = selectMessageTransport(getAgentDir());
+	const trustStore = new ProjectTrustStore(locations.agentDir);
+	const transport = selectMessageTransport(locations.agentDir);
 	const mesh = transport.kind === "cotal" ? new CotalMesh(transport, path) : undefined;
 	const roots = new Map<string, Root>();
 	const familyWakes = new Set<Promise<void>>();
@@ -534,7 +538,9 @@ export async function supervise(
 				? resolve(cwd, command.sessionPath)
 				: join(
 						getSessionDirOverride() ??
-							SettingsManager.create(cwd, getAgentDir(), { projectTrusted: false }).getSessionDir() ??
+							SettingsManager.create(cwd, locations.agentDir, {
+								projectTrusted: trustStore.get(cwd) === true,
+							}).getSessionDir(cwd) ??
 							getDefaultSessionDirPath(cwd),
 						`${id}.jsonl`,
 					);
@@ -611,7 +617,19 @@ export async function supervise(
 				const frame: unknown = JSON.parse(line);
 				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
 					id = frame.id;
-				const { command } = decodeCommand(frame);
+				const { command, locations: clientLocations } = decodeCommand(frame);
+				if (requiresMatchingLocations(command)) {
+					if (!clientLocations) {
+						throw new DaemonError("location_mismatch", "The client must provide its resolved daemon locations");
+					}
+					const mismatch = Object.keys(locations).find((key) => locations[key] !== clientLocations[key]);
+					if (mismatch) {
+						throw new DaemonError(
+							"location_mismatch",
+							`Client and running daemon resolve ${mismatch} differently. Use the daemon's launch locations or a separate PI_AGENT_HOME.`,
+						);
+					}
+				}
 				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
 				if (command.type === "shutdown") {
 					stopping = true;

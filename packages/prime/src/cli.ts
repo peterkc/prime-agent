@@ -78,14 +78,14 @@ async function daemon(args: string[]): Promise<unknown> {
 	}
 	const [activeSessionId, ...message] = rest;
 	if (activeSessionId) {
-		if (verb === "wait" || verb === "kill")
-			return request({ type: verb === "wait" ? "wait_for_idle" : "kill", activeSessionId });
+		if (verb === "wait" || verb === "kill" || verb === "restart")
+			return request({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();
 		if (verb === "prompt" && message.length)
 			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
 	throw new Error(
-		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
+		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID",
 	);
 }
 
@@ -96,12 +96,15 @@ export async function run(
 	process.title = APP_NAME;
 	process.env.PI_CODING_AGENT = "true";
 	process.env.AI_AGENT = "pi";
+	delete process.env.RLM_MAX_DEPTH;
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 	try {
 		const parsed = applyAgentDirArg(argv);
 		if (parsed.kind === "error") throw new Error(parsed.message);
 		const { args } = parsed;
-		checkLocationOverrides(process.cwd());
+		if (args[0] === "kernel" || (args[0] === "daemon" && args[1] === "start")) {
+			checkLocationOverrides(process.cwd());
+		}
 		configureHttpDispatcher();
 		const setupExitCode = runKernelSetup(args);
 		if (setupExitCode !== undefined) {
@@ -113,7 +116,7 @@ export async function run(
 		else await entry(args, { extensionFactories: [ipython] });
 	} catch (error) {
 		process.exitCode = 1;
-		console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : String(error));
+		console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : error);
 	}
 }
 
