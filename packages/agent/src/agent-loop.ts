@@ -235,6 +235,8 @@ async function runLoop(
 			);
 			if (requestUpdate?.action === "end") {
 				// A refusal ends the continuation, not inputs queued while preparation ran.
+				// Reuse the open turn for those inputs, without repeating preparation or turn_start.
+				lastCompletedTurn = undefined;
 				pendingMessages = (await config.getSteeringMessages?.()) || [];
 				if (pendingMessages.length > 0) continue;
 				break;

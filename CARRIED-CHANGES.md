@@ -599,10 +599,16 @@ New fork-only files are not changes to pi-owned files.
   order stays the same; the refused path still checks for admitted inputs.
   `packages/coding-agent/src/core/agent-session.ts` tracks threshold compaction
   progress and saves one notice when it refuses a continuation.
+  `packages/coding-agent/src/core/messages.ts` and `packages/coding-agent/src/core/sdk.ts`
+  share the blocked-image projection with the progress check.
   `packages/coding-agent/src/modes/print-mode.ts` sends that notice to stderr in
-  text mode. The agent loop, session compaction, and print suites cover the carry.
+  text mode. `packages/prime/src/daemon/input.ts` and
+  `packages/prime/src/daemon/rlm-host.ts` mark native and recovered turn input
+  without changing stored rows. The agent loop, session compaction, print, and
+  daemon input suites cover the carry.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
 - **Kind:** upstreamable fix
 - **Removal condition:** Remove when pi ships an equivalent automatic
-  compaction cycle cap and preserves admitted user inputs at the cutoff.
+  compaction cycle cap and preserves admitted user and native daemon inputs
+  at the cutoff without treating live extension messages as new work.

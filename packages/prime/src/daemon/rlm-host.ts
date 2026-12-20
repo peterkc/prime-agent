@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { errorMessage, type HostRequestHandlers, isRecord } from "../kernel/shared.ts";
-import type { DaemonInput } from "./input.ts";
+import { type DaemonInput, markCompactionResumeInput } from "./input.ts";
 import type { SessionLease } from "./lease.ts";
 import { DaemonError, request, rootCreated, THINKING_LEVELS, type ThinkingLevel, topLevelRoster } from "./protocol.ts";
 import {
@@ -445,17 +445,19 @@ export class RlmHost {
 			this.trackNotice(
 				record.id,
 				pending.status,
-				this.input.admit({
-					type: "custom",
-					behavior: "steer",
-					triggerTurn: true,
-					message: {
-						customType: failed ? "rlm_child_failure" : "rlm_child_terminal_notice",
-						content,
-						display: true,
-						details: { ...details, childId: record.id, sessionName: pending.name, terminalNotice: true },
-					},
-				}),
+				this.input.admit(
+					markCompactionResumeInput({
+						type: "custom",
+						behavior: "steer",
+						triggerTurn: true,
+						message: {
+							customType: failed ? "rlm_child_failure" : "rlm_child_terminal_notice",
+							content,
+							display: true,
+							details: { ...details, childId: record.id, sessionName: pending.name, terminalNotice: true },
+						},
+					}),
+				),
 			);
 		} catch (error) {
 			console.error(`RLM terminal notice: ${errorMessage(error)}`);

@@ -146,6 +146,20 @@ export function createCustomMessage(
 	};
 }
 
+/** Replace blocked images with the same model-visible text, collapsing consecutive placeholders. */
+export function blockImageContent(content: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
+	if (!content.some((part) => part.type === "image")) return content;
+	const placeholder = "Image reading is disabled.";
+	const result: TextContent[] = [];
+	for (const part of content) {
+		const text = part.type === "text" ? part.text : placeholder;
+		if (text !== placeholder || result.at(-1)?.text !== placeholder) {
+			result.push(part.type === "text" ? part : { type: "text", text });
+		}
+	}
+	return result;
+}
+
 /**
  * Transform AgentMessages (including custom types) to LLM-compatible Messages.
  *
@@ -154,7 +168,7 @@ export function createCustomMessage(
  * - Compaction's generateSummary (for summarization)
  * - Custom extensions and tools
  */
-export function convertToLlm(messages: AgentMessage[]): Message[] {
+export function convertToLlm(messages: AgentMessage[], blockImages = false): Message[] {
 	return messages
 		.map((m): Message | undefined => {
 			switch (m.role) {
@@ -172,7 +186,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 					return {
 						role: "user",
-						content,
+						content: blockImages ? blockImageContent(content) : content,
 						timestamp: m.timestamp,
 					};
 				}
@@ -190,10 +204,14 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						],
 						timestamp: m.timestamp,
 					};
-				case "system":
 				case "user":
+				case "toolResult": {
+					if (!blockImages || typeof m.content === "string") return m;
+					const content = blockImageContent(m.content);
+					return content === m.content ? m : { ...m, content };
+				}
+				case "system":
 				case "assistant":
-				case "toolResult":
 					return m;
 				default:
 					// biome-ignore lint/correctness/noSwitchDeclarations: fine

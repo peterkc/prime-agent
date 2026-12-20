@@ -66,6 +66,7 @@ import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daem
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+import { beforeFourthCompaction, cutoffFixture, cutoffModel } from "./compaction-fixture.ts";
 import {
 	bootstrapBroker,
 	brokerInbox,
@@ -3275,6 +3276,75 @@ it("preserves exact-case native selection of siblings", async () => {
 	await handlers["agent_message.send"]!({ message: "only lower", receiver_role: "sibling", receiver_name: "worker" });
 	expect(lower).toHaveBeenCalledOnce();
 	expect(upper).not.toHaveBeenCalled();
+});
+
+it.each(["idle", "routed", "reoffered"] as const)("#372 Cotal custody after cutoff: %s", async (arrival) => {
+	vi.stubEnv(ENV_AGENT_DIR, root);
+	writeFileSync(join(root, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
+	const faux = fauxProvider({ provider: "faux-cotal-cutoff", models: [{ id: "echo", ...cutoffModel }] });
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"),
+		modelsPath: join(root, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const fixture = cutoffFixture(root, root, faux, arrival !== "idle", cleanups);
+	const path = join(root, "receiver.jsonl");
+	const options = {
+		descriptor: { activeSessionId: "receiver", sessionPath: path, cwd: root, name: "receiver" },
+		modelRuntime,
+		agentDir: root,
+		selection: { model: faux.getModel() },
+	};
+	let target = await openHostedSession({ ...options, mode: "create" });
+	const created = target;
+	cleanups.push(() => created.close("restart"));
+	const marker = "offered Cotal work";
+	const id = "offer-372";
+	const delivery: AgentMessageDelivery = {
+		id: "agentmsg_cotal-372",
+		from: session("sender").endpoint,
+		message: marker,
+	};
+	const receive = () => deliverCotalMessage(target, target.current().endpoint, delivery, id, "follow_up");
+	const acks: string[][] = [];
+	const offer = () =>
+		receive().then(() => {
+			acks.push(entriesFor(path, id));
+		});
+	if (arrival === "reoffered") {
+		created.inputController.suspend("user-stop");
+		const refused = expect(offer()).rejects.toThrow();
+		await created.close("restart");
+		await refused;
+		expect(acks).toEqual([]);
+		expect(readFileSync(`${path}.held-inputs.json`, "utf8")).toBe('{"paused":true}');
+		target = await openHostedSession({ ...options, mode: "reopen" });
+		cleanups.push(() => target.close("restart"));
+	}
+	await fixture.bind(target);
+	fixture.resumeBy(marker);
+	let acknowledged: Promise<void> | undefined;
+	if (arrival !== "idle")
+		beforeFourthCompaction(fixture, async () => {
+			acknowledged = offer();
+			expect(target.inputController.queuedCount).toBe(1);
+			expect(entriesFor(path, id)).toEqual([]);
+			expect(acks).toEqual([]);
+		});
+	await target.session.prompt("Read all three files before answering.");
+	if (arrival === "idle") {
+		fixture.assertCutoff();
+		expect(fixture.requests).toHaveLength(6);
+		acknowledged = offer();
+	}
+	await acknowledged;
+	await target.inputController.waitForIdle();
+	fixture.expectInput(marker);
+	fixture.assertCutoff();
+	expect(acks).toEqual([[expect.stringContaining(marker)]]);
+	await receive(); // Broker redelivery after the append gets no second turn or append.
+	expect(entriesFor(path, id)).toEqual(acks[0]);
+	expect(fixture.requests).toHaveLength(11);
 });
 
 it("waits for a local child to finish opening before sending through Cotal", async () => {

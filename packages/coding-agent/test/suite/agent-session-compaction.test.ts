@@ -17,6 +17,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
+import { convertToLlm } from "../../src/core/messages.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 type SessionWithCompactionInternals = {
@@ -553,14 +554,15 @@ describe("AgentSession compaction characterization", () => {
 		},
 	);
 
-	it.each(["cutoff", "larger threshold", "steering", "routed follow-up"])(
+	it.each(["cutoff", "larger threshold", "steering", "direct follow-up", "routed follow-up", "other branch"])(
 		"#372 three-file fixture: %s",
 		async (scenario) => {
 			const control = scenario === "larger threshold";
 			const routed = scenario === "routed follow-up";
-			const queued = scenario === "steering" || routed;
-			// The routed follow-up is large enough to trigger a new compaction that cuts the saved notice.
-			const queuedInput = routed ? `queued input ${"q".repeat(9000)}` : "queued input";
+			const followUp = scenario === "direct follow-up" || routed;
+			const queued = scenario === "steering" || followUp;
+			// Follow-up input triggers a new compaction that cuts the saved notice.
+			const queuedInput = followUp ? `queued input ${"q".repeat(9000)}` : "queued input";
 			const enqueue = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			let attempts = 0;
@@ -632,6 +634,7 @@ describe("AgentSession compaction characterization", () => {
 				const users = context.messages.filter((message) => message.role === "user").map(getMessageText);
 				usersAtRequest.push(users);
 				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
+				if (users.includes("other branch input")) return fauxAssistantMessage("branch answer", { timestamp });
 				if (fresh && compactionsAtRequest.length === 10) return fauxAssistantMessage("fresh answer", { timestamp });
 				if (results.some((message) => message.toolName === "write"))
 					return fauxAssistantMessage("done", { timestamp });
@@ -655,7 +658,7 @@ describe("AgentSession compaction characterization", () => {
 					}),
 				]);
 				try {
-					await harness.session.prompt(queuedInput, { streamingBehavior: routed ? "followUp" : "steer" });
+					await harness.session.prompt(queuedInput, { streamingBehavior: followUp ? "followUp" : "steer" });
 				} finally {
 					release.resolve();
 				}
@@ -682,13 +685,25 @@ describe("AgentSession compaction characterization", () => {
 				["alpha", "gamma"],
 				["alpha", "beta"],
 			]);
-			expect(compactionsAtRequest).toEqual(queued ? [0, 0, 0, 1, 2, 3, routed ? 5 : 4] : [0, 0, 0, 1, 2, 3]);
+			expect(compactionsAtRequest).toEqual(queued ? [0, 0, 0, 1, 2, 3, followUp ? 5 : 4] : [0, 0, 0, 1, 2, 3]);
 			expect(usersAtRequest.filter((users) => users.includes(queuedInput))).toHaveLength(queued ? 1 : 0);
 			expect(notices()).toHaveLength(scenario === "steering" ? 0 : 1);
 			if (queued) {
 				expect(harness.session.getLastAssistantText()).toBe("queued answer");
 				expect(harness.session.pendingMessageCount).toBe(0);
-				if (routed) expect(usersAtRequest[6]).toContain(getMessageText(notices()[0]));
+				if (followUp) expect(usersAtRequest[6]).toContain(getMessageText(notices()[0]));
+				return;
+			}
+			if (scenario === "other branch") {
+				const originalPrompt = harness.sessionManager
+					.getEntries()
+					.find((entry) => entry.type === "message" && entry.message.role === "user");
+				if (!originalPrompt) throw new Error("missing original prompt entry");
+				await harness.session.navigateTree(originalPrompt.id);
+				await harness.session.prompt("other branch input");
+				expect(usersAtRequest[6]).toContain("other branch input");
+				expect(usersAtRequest[6]).not.toContain(getMessageText(notices()[0]));
+				expect(harness.session.getLastAssistantText()).toBe("branch answer");
 				return;
 			}
 			expect(settleRequests).toBe(1);
@@ -718,6 +733,7 @@ describe("AgentSession compaction characterization", () => {
 		{ scenario: "novel results", requests: 10, compactions: 8 },
 		{ scenario: "empty result", requests: 6, compactions: 4 },
 		{ scenario: "cancelled threshold", requests: 7, compactions: 4 },
+		{ scenario: "manual compaction", requests: 9, compactions: 4 },
 	])("#372 progress accounting: $scenario", async ({ scenario, requests, compactions }) => {
 		const known = "x".repeat(4000);
 		const file = "target.txt";
@@ -788,6 +804,8 @@ describe("AgentSession compaction characterization", () => {
 		) => {
 			// User-visible assistant text and call IDs change on every step, even without tool progress.
 			const timestamp = 1000;
+			if (scenario === "manual compaction" && step === 5)
+				return fauxAssistantMessage("pause for manual compaction", { timestamp });
 			if (step === 12) return fauxAssistantMessage("script bound reached", { timestamp });
 			let call = fauxToolCall(
 				"page",
@@ -805,9 +823,25 @@ describe("AgentSession compaction characterization", () => {
 		harness.setResponses(Array.from({ length: 12 }, () => respond));
 
 		await harness.session.prompt("Run the scripted test.");
+		if (scenario === "manual compaction") {
+			expect(
+				harness.eventsOfType("compaction_end").filter((event) => event.reason === "threshold" && event.result),
+			).toHaveLength(2);
+			// Retain a shorter tail for the manual cut; the automatic tail already fits its budget.
+			harness.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1, reserveTokens: 2500 } });
+			await harness.session.compact();
+			harness.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } });
+			await harness.session.sendCustomMessage(
+				{ customType: "resume-test", content: "continue", display: false },
+				{ triggerTurn: true },
+			);
+		}
 
 		const endings = harness.eventsOfType("compaction_end");
-		expect(endings.filter((event) => event.result)).toHaveLength(compactions);
+		expect(endings.filter((event) => event.reason === "threshold" && event.result)).toHaveLength(compactions);
+		expect(endings.filter((event) => event.reason === "manual" && event.result)).toHaveLength(
+			scenario === "manual compaction" ? 1 : 0,
+		);
 		expect(endings.filter((event) => event.aborted)).toHaveLength(scenario === "cancelled threshold" ? 1 : 0);
 		expect(harness.faux.state.callCount).toBe(requests);
 		expect(readFileSync(path, "utf8")).toBe(
@@ -820,6 +854,74 @@ describe("AgentSession compaction characterization", () => {
 				.eventsOfType("tool_execution_end")
 				.find((event) => event.toolName === (scenario === "nested write" ? "nested" : name));
 			expect(result).toMatchObject({ isError: false, result: { content } });
+		}
+	});
+
+	it.each([true, false])("#372 counts only model-visible image changes (blocked: %s)", async (blockImages) => {
+		const changingImages: string[] = [];
+		const visibleImages: string[] = [];
+		const text = "x".repeat(4000);
+		const harness = await createHarness({
+			models: [{ id: "faux-1", input: ["text", "image"], contextWindow: 6500, maxTokens: 100 }],
+			settings: {
+				compaction: { keepRecentTokens: 2300, reserveTokens: 3500 },
+				images: { blockImages, autoResize: false },
+			},
+			initialActiveToolNames: ["screenshot"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({
+						name: "screenshot",
+						label: "Screenshot",
+						description: "Return a screenshot and repeated text.",
+						parameters: Type.Object({}),
+						execute: async () => {
+							const data = Buffer.from(`image ${changingImages.length}`).toString("base64");
+							changingImages.push(data);
+							return {
+								content: [
+									{ type: "text", text },
+									{ type: "image", mimeType: "image/png", data },
+								],
+								details: {},
+							};
+						},
+					});
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.agent.convertToLlm = (messages) => convertToLlm(messages, blockImages);
+		const respond = (context: TranscriptContext) => {
+			const result = context.messages.findLast((message) => message.role === "toolResult");
+			if (result) {
+				const imagePart = result.content[1];
+				visibleImages.push(imagePart.type === "image" ? imagePart.data : imagePart.text);
+			}
+			const timestamp = 1000;
+			return harness.faux.state.callCount === 9
+				? fauxAssistantMessage("image script complete", { timestamp })
+				: fauxAssistantMessage(fauxToolCall("screenshot", {}), { stopReason: "toolUse", timestamp });
+		};
+		harness.setResponses(Array.from({ length: 9 }, () => respond));
+
+		await harness.session.prompt("Check the screenshots.");
+
+		const compactions = harness
+			.eventsOfType("compaction_end")
+			.filter((event) => event.reason === "threshold" && event.result);
+		if (blockImages) {
+			expect(visibleImages).toHaveLength(4);
+			expect(new Set(visibleImages).size).toBe(1);
+			expect(new Set(changingImages).size).toBe(5);
+			expect(compactions).toHaveLength(4);
+		} else {
+			expect(visibleImages).toEqual(changingImages);
+			expect(harness.session.getLastAssistantText()).toBe("image script complete");
+			expect(compactions.length).toBeGreaterThan(3);
 		}
 	});
 

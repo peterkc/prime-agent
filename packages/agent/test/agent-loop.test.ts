@@ -1602,6 +1602,56 @@ describe("agentLoop with AgentMessage", () => {
 		expect(events.at(-1)).toEqual({ type: "agent_end", messages: [prompt] });
 	});
 
+	it("#372 resumes late steering after refusal without preparing or starting the turn twice", async () => {
+		const steering = createUserMessage("late steering");
+		const events: AgentEvent[] = [];
+		const dispatches: boolean[] = [];
+		let prepareNextCalls = 0;
+		let requestPreparations = 0;
+		let queued: AgentMessage[] = [];
+		await runAgentLoop(
+			[createUserMessage("prompt")],
+			{ messages: [], tools: [] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				prepareNextTurn: () => {
+					prepareNextCalls++;
+					return undefined;
+				},
+				finishTurn: () => (dispatches.length === 1 ? { action: "continue" } : undefined),
+				prepareRequest: () => {
+					if (++requestPreparations !== 2) return;
+					queued = [steering];
+					return { action: "end" };
+				},
+				getSteeringMessages: async () => queued.splice(0),
+			},
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			(_model, context) => {
+				dispatches.push(context.messages.includes(steering));
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() =>
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					}),
+				);
+				return stream;
+			},
+		);
+		expect(dispatches).toEqual([false, true]);
+		expect(requestPreparations).toBe(3);
+		expect(prepareNextCalls).toBe(1);
+		expect(
+			events.map((event) => event.type).filter((type) => type.startsWith("turn_") || type === "agent_end"),
+		).toEqual(["turn_start", "turn_end", "turn_start", "turn_end", "agent_end"]);
+	});
+
 	it("does not poll steering after prepareRequest", async () => {
 		const queued: AgentMessage[] = [];
 		const lateSteering = createUserMessage("late steering");
