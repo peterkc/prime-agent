@@ -1792,7 +1792,8 @@ export interface ExtensionAPI {
 	): void;
 
 	/**
-	 * Send a user message to the agent. Always triggers a turn.
+	 * Send a user-role message. After the automatic compaction cutoff, a user command can
+	 * start a turn; a message from an event handler is kept as context without restarting.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
 	 */

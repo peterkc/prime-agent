@@ -34,6 +34,12 @@ export function cutoffFixture(
 				route: () => ({ model: faux.getModel(), thinkingLevel: "off" }),
 			});
 		}
+		pi.registerCommand("forward372", {
+			handler: async (text) => {
+				await Promise.resolve();
+				pi.sendUserMessage(text);
+			},
+		});
 		pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
 			++attempts;
 			await hooks.compact?.(attempts);

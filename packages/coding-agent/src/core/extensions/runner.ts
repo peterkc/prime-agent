@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	getCurrentSystemMessage,
@@ -15,7 +16,6 @@ import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
-import { episodeToolResult } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -275,8 +275,43 @@ export async function emitSessionShutdownEvent(
 	return false;
 }
 
+const userCommand = new AsyncLocalStorage<{ runner: ExtensionRunner; active: boolean }>();
+
+/** Retain the caller of a user-invoked command across awaits, not after the handler returns. */
+export async function runExtensionCommand(
+	runner: ExtensionRunner,
+	origin: "user" | "extension",
+	handler: () => Promise<void>,
+): Promise<void> {
+	if (origin === "extension") return userCommand.exit(handler);
+	const invocation = { runner, active: true };
+	try {
+		await userCommand.run(invocation, handler);
+	} finally {
+		invocation.active = false;
+	}
+}
+
+/** Return true only inside this runner's active user command, not its nested event handlers. */
+export function isInUserCommand(runner: ExtensionRunner): boolean {
+	const invocation = userCommand.getStore();
+	return invocation?.runner === runner && invocation.active;
+}
+
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
-	return extensions.map((ext) => ({ ext, handlers: ext.handlers.get(event)?.slice() ?? [] }));
+	return extensions.map((ext) => {
+		const handlers = ext.handlers.get(event) ?? [];
+		return {
+			ext,
+			handlers: userCommand.getStore()?.active
+				? handlers.map(
+						(handler) =>
+							(...args: Parameters<typeof handler>) =>
+								userCommand.exit(() => handler(...args)),
+					)
+				: handlers.slice(),
+		};
+	});
 }
 
 function sameMessages(left: AgentMessage[], right: AgentMessage[]): boolean {
@@ -1318,9 +1353,7 @@ export class ExtensionRunner {
 	 */
 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
 		const ctx = this.createContext();
-		let currentMessages = structuredClone(messages).map((message, index) =>
-			Object.hasOwn(messages[index], episodeToolResult) ? { ...message, [episodeToolResult]: true } : message,
-		);
+		let currentMessages = structuredClone(messages);
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
 			for (const handler of handlers) {

@@ -567,9 +567,16 @@ describe("AgentSession compaction characterization", () => {
 		"other branch",
 		"timestamp rewrite",
 		"string rewrite",
+		"text rewrite",
+		"user command",
+		"command with nested hook",
 		"abort during request projection",
+		"abort after refused compaction",
+		"ordinary Esc abort",
+		"local custom and held note",
 		"extension turn_start",
 		"extension agent_end",
+		"extension agent_before_settle",
 	])(
 		// Keep the same request-count-bound provider fixture for the cutoff and its controls.
 		"#372 three-file fixture: %s",
@@ -583,7 +590,12 @@ describe("AgentSession compaction characterization", () => {
 			const enqueue = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const aborting = scenario === "abort during request projection";
-			const extensionSubmission = scenario === "extension turn_start" || scenario === "extension agent_end";
+			const abortAtCompactionEnd =
+				scenario === "abort after refused compaction" || scenario === "ordinary Esc abort";
+			const ordinaryAbort = scenario === "ordinary Esc abort";
+			const localNote = scenario === "local custom and held note";
+			const commandRun = scenario === "command with nested hook";
+			const extensionSubmission = scenario.startsWith("extension ") || commandRun;
 			let extensionSends = 0;
 			let attempts = 0;
 			let settleRequests = 0;
@@ -593,6 +605,27 @@ describe("AgentSession compaction characterization", () => {
 				initialActiveToolNames: ["read", "write"],
 				extensionFactories: [
 					(pi) => {
+						pi.registerCommand("forward", {
+							handler: async (text) => {
+								const delivered = Promise.withResolvers<void>();
+								const unsubscribe = harness.session.subscribe((event) => {
+									if (
+										event.type === "message_end" &&
+										event.message.role === "user" &&
+										getMessageText(event.message) === text
+									)
+										delivered.resolve();
+								});
+								try {
+									await Promise.resolve();
+									pi.sendUserMessage(text);
+									await delivered.promise;
+									await harness.session.waitForIdle();
+								} finally {
+									unsubscribe();
+								}
+							},
+						});
 						if (routed) {
 							pi.registerVirtualModel({
 								provider: "router",
@@ -607,7 +640,7 @@ describe("AgentSession compaction characterization", () => {
 							});
 						}
 						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
-							if (++attempts === 4 && queued) {
+							if (++attempts === (ordinaryAbort ? 1 : 4) && (queued || abortAtCompactionEnd)) {
 								enqueue.resolve();
 								await release.promise;
 							}
@@ -625,6 +658,7 @@ describe("AgentSession compaction characterization", () => {
 								if (message.role !== "user" || getMessageText(message) !== "fresh input") return message;
 								if (scenario === "timestamp rewrite") return { ...message, timestamp: 0 };
 								if (scenario === "string rewrite") return { ...message, content: "fresh input" };
+								if (scenario === "text rewrite") return { ...message, content: "substituted by context" };
 								return message;
 							});
 							return { messages };
@@ -633,8 +667,9 @@ describe("AgentSession compaction characterization", () => {
 							if (attempts === 4 && extensionSends++ === 0)
 								pi.sendUserMessage("extension successor", { deliverAs: "followUp" });
 						};
-						if (scenario === "extension turn_start") pi.on("turn_start", continueFromExtension);
+						if (scenario === "extension turn_start" || commandRun) pi.on("turn_start", continueFromExtension);
 						if (scenario === "extension agent_end") pi.on("agent_end", continueFromExtension);
+						if (scenario === "extension agent_before_settle") pi.on("agent_before_settle", continueFromExtension);
 					},
 				],
 			});
@@ -672,6 +707,8 @@ describe("AgentSession compaction characterization", () => {
 				seenAtRequest.push(visible);
 				const users = context.messages.filter((message) => message.role === "user").map(getMessageText);
 				usersAtRequest.push(users);
+				if (localNote && compactionsAtRequest.length === 6)
+					return fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, { timestamp: Number.MAX_SAFE_INTEGER });
 				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
 				if (users.includes("other branch input")) return fauxAssistantMessage("branch answer", { timestamp });
 				if (fresh && compactionsAtRequest.length === 10) return fauxAssistantMessage("fresh answer", { timestamp });
@@ -688,30 +725,47 @@ describe("AgentSession compaction characterization", () => {
 			};
 			harness.setResponses(Array.from({ length: 12 }, () => respond));
 
-			const run = harness.session.prompt("Read alpha, beta and gamma before writing the answer.");
-			if (queued || aborting) {
+			let abort: Promise<void> | undefined;
+			if (abortAtCompactionEnd)
+				harness.session.subscribe((event) => {
+					if (event.type === "compaction_end" && event.result && attempts === (ordinaryAbort ? 1 : 4))
+						abort = harness.session.abort();
+				});
+			const initial = "Read alpha, beta and gamma before writing the answer.";
+			const run = harness.session.prompt(commandRun ? `/forward ${initial}` : initial);
+			if (queued || aborting || abortAtCompactionEnd) {
 				await Promise.race([
 					enqueue.promise,
 					run.then(() => {
 						throw new Error("run ended before fourth compaction");
 					}),
 				]);
-				let abort: Promise<void> | undefined;
 				try {
-					await harness.session.prompt(queuedInput, {
-						streamingBehavior: followUp || aborting ? "followUp" : "steer",
-					});
-					if (aborting) {
+					if (!ordinaryAbort)
+						await harness.session.prompt(queuedInput, {
+							streamingBehavior: followUp || aborting || abortAtCompactionEnd ? "followUp" : "steer",
+						});
+					if (aborting || (abortAtCompactionEnd && !ordinaryAbort))
 						await harness.session.steer("late steering on abort");
-						abort = harness.session.abort();
-					}
+					if (aborting) abort = harness.session.abort();
 				} finally {
 					release.resolve();
 				}
-				await abort;
 			}
 			await run;
-			if (aborting) {
+			await abort;
+			if (ordinaryAbort) {
+				expect(abort).toBeDefined();
+				expect(harness.sessionManager.getEntries().at(-1)).toMatchObject({
+					type: "message",
+					message: { role: "assistant", stopReason: "aborted" },
+				});
+				expect(harness.eventsOfType("turn_end")).toHaveLength(harness.eventsOfType("turn_start").length);
+				expect(notices()).toHaveLength(0);
+				return;
+			}
+			if (aborting || abortAtCompactionEnd) {
+				expect(abort).toBeDefined();
 				expect(compactionsAtRequest).toEqual([0, 0, 0, 1, 2, 3]);
 				expect(harness.session.clearQueue()).toEqual({
 					steering: ["late steering on abort"],
@@ -727,6 +781,39 @@ describe("AgentSession compaction characterization", () => {
 								[queuedInput, "late steering on abort"].includes(getMessageText(entry.message)),
 						),
 				).toHaveLength(0);
+				return;
+			}
+
+			if (localNote) {
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
+				await harness.session.sendCustomMessage(
+					{ customType: "held", content: "local note", display: true },
+					{ deliverAs: "nextTurn" },
+				);
+				await harness.session.sendCustomMessage(
+					{ customType: "live", content: "local trigger", display: true },
+					{ triggerTurn: true },
+				);
+				const entries = () => harness.sessionManager.getEntries();
+				expect(harness.eventsOfType("turn_start")).toHaveLength(6);
+				expect(
+					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "live"),
+				).toHaveLength(1);
+				expect(
+					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "held"),
+				).toHaveLength(0);
+				expect(notices()).toHaveLength(1);
+				let served: string[] | undefined;
+				harness.setResponses([
+					(context) => {
+						served = context.messages.filter(({ role }) => role === "user").map(getMessageText);
+						return fauxAssistantMessage("local user answer", { timestamp: 1000 });
+					},
+				]);
+				await harness.session.prompt("real user work");
+				expect(harness.session.getLastAssistantText()).toBe("local user answer");
+				expect(served?.filter((text) => text === "local note")).toHaveLength(1);
 				return;
 			}
 
@@ -794,14 +881,48 @@ describe("AgentSession compaction characterization", () => {
 					),
 			).toHaveLength(1);
 			fresh = true;
-			await harness.session.prompt("fresh input");
-			expect(usersAtRequest[6]).toEqual(expect.arrayContaining(["fresh input", getMessageText(notices()[0])]));
+			await harness.session.prompt(scenario === "user command" ? "/forward fresh input" : "fresh input");
+			const visibleInput = scenario === "text rewrite" ? "substituted by context" : "fresh input";
+			expect(usersAtRequest[6]).toEqual(expect.arrayContaining([visibleInput, getMessageText(notices()[0])]));
 			// A previously seen file is new in this input's epoch; otherwise request ten is refused.
 			expect(compactionsAtRequest.slice(6)).toEqual([4, 5, 6, 7]);
 			expect(harness.session.getLastAssistantText()).toBe("fresh answer");
 			expect(notices()).toHaveLength(1);
 		},
 	);
+
+	it("#372 each delivered prompt resets the streak even when a context hook rewrites its text", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
+			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("context", ({ messages }) => {
+						const prompt = messages.findLast((message) => message.role === "user");
+						return { messages: prompt ? [{ ...prompt, content: "rewritten" }] : [] };
+					});
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "compacted ordinary chat", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		const prompts: string[][] = [];
+		const answer = "x".repeat(14_000);
+		harness.setResponses(
+			Array.from({ length: 4 }, (_, i) => (context) => {
+				prompts.push(context.messages.filter(({ role }) => role === "user").map(getMessageText));
+				return fauxAssistantMessage(`answer ${i}: ${answer}`, { timestamp: Number.MAX_SAFE_INTEGER });
+			}),
+		);
+		for (let i = 0; i < 4; i++) await harness.session.prompt(`prompt ${i}`);
+		expect(prompts).toEqual(Array.from({ length: 4 }, () => ["rewritten"]));
+		expect(
+			harness.eventsOfType("compaction_end").filter(({ reason, result }) => reason === "threshold" && result),
+		).toHaveLength(4);
+		expect(harness.session.getLastAssistantText()).toBe(`answer 3: ${answer}`);
+	});
 
 	it.each([
 		{ scenario: "failed edit", requests: 6, compactions: 4 },
@@ -1001,10 +1122,10 @@ describe("AgentSession compaction characterization", () => {
 			novel: false,
 		},
 		{
-			scenario: "context handler renumbers tool calls and results",
+			scenario: "context handler deep-copies genuine results",
 			blockImages: true,
 			vision: true,
-			rewrite: "ids",
+			rewrite: "copy",
 			rawTextChanges: true,
 			novel: true,
 		},
@@ -1075,22 +1196,7 @@ describe("AgentSession compaction characterization", () => {
 								],
 							};
 						}
-						if (rewrite === "ids") {
-							return {
-								messages: event.messages.map((message) => {
-									if (message.role === "toolResult")
-										return { ...message, toolCallId: `rewritten:${message.toolCallId}` };
-									if (message.role === "assistant")
-										return {
-											...message,
-											content: message.content.map((part) =>
-												part.type === "toolCall" ? { ...part, id: `rewritten:${part.id}` } : part,
-											),
-										};
-									return message;
-								}),
-							};
-						}
+						if (rewrite === "copy") return { messages: structuredClone(event.messages) };
 						if (!rewrite.startsWith("context-") || event.messages.at(-1)?.role !== "toolResult") return;
 						return {
 							messages: event.messages.map((message, index) =>

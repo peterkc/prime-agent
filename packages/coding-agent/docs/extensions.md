@@ -1676,7 +1676,9 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
+When not streaming, the message normally starts a new turn. After the automatic compaction cutoff, a message from a user-invoked command can start a new turn. A message from an event handler stays in context without restarting the stopped chain.
+
+When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 

@@ -362,10 +362,21 @@ it.each(["idle", "routed", "injected", "filtered", "before cutoff"] as const)(
 		};
 		if (arrival !== "before cutoff") fixture.resumeBy(marker);
 		if (arrival === "filtered") fixture.hooks.omit = marker;
+		let filteredRequest: string | undefined;
 		if (arrival === "routed") beforeFourthCompaction(fixture, admit);
 		if (arrival === "injected" || arrival === "filtered" || arrival === "before cutoff") {
 			fixture.hooks.turnEnd = async (request) => {
-				if (request === (arrival === "before cutoff" ? 5 : 6)) await admit();
+				if (request !== (arrival === "before cutoff" ? 5 : 6)) return;
+				await admit();
+				if (arrival === "filtered") {
+					fixture.hooks.turnEnd = undefined;
+					faux.setResponses([
+						(context) => {
+							filteredRequest = JSON.stringify(context.messages);
+							return fauxAssistantMessage("answered after filtered admission", { timestamp: 1000 });
+						},
+					]);
+				}
 			};
 		}
 		await host.session.prompt("Read all three files before answering.");
@@ -375,15 +386,18 @@ it.each(["idle", "routed", "injected", "filtered", "before cutoff"] as const)(
 			await admit();
 		}
 		await host.inputController.waitForIdle();
-		if (arrival === "before cutoff" || arrival === "filtered") {
+		if (arrival === "before cutoff") {
 			expect(fixture.requests).toHaveLength(6);
-			const last = JSON.stringify(fixture.requests[5].context.messages);
-			if (arrival === "filtered") expect(last).not.toContain(marker);
-			else expect(last).toContain(marker);
+			expect(JSON.stringify(fixture.requests[5].context.messages)).toContain(marker);
+		} else if (arrival === "filtered") {
+			expect(faux.state.callCount).toBe(7);
+			expect(filteredRequest).toBeDefined();
+			expect(filteredRequest).not.toContain(marker);
+			expect(host.session.getLastAssistantText()).toBe("answered after filtered admission");
 		} else {
 			fixture.expectInput(marker);
 		}
-		fixture.assertCutoff(arrival === "injected" ? 0 : 1);
+		fixture.assertCutoff(arrival === "injected" || arrival === "filtered" ? 0 : 1);
 		expect(received(host.session)).toMatchObject([{ details: { message: marker } }]);
 	},
 );
@@ -542,13 +556,14 @@ it.each(["custom", "user"] as const)(
 );
 
 it.each([
-	{ routed: false, native: false },
-	{ routed: false, native: true },
-	{ routed: true, native: false },
-	{ routed: true, native: true },
+	{ routed: false, native: false, command: false },
+	{ routed: false, native: true, command: false },
+	{ routed: true, native: false, command: false },
+	{ routed: true, native: true, command: false },
+	{ routed: false, native: false, command: true },
 ])(
-	"#372 preserves a trigger cut ahead of a held note (routed: $routed, native: $native)",
-	async ({ routed, native }) => {
+	"#372 keeps the trigger and held note in the cut (routed: $routed, native: $native, command: $command)",
+	async ({ routed, native, command }) => {
 		const { faux, runtime } = await models(cutoffModel);
 		const fixture = cutoffFixture(dir, agent, faux, routed, cleanups);
 		const host = await open("receiver", runtime, faux.getModel());
@@ -564,14 +579,18 @@ it.each([
 			{ deliverAs: "nextTurn" },
 		);
 		const requests: string[][] = [];
+		let firstKeptAtDispatch: string | undefined;
 		faux.setResponses([
 			(context) => {
+				firstKeptAtDispatch = host.session.sessionManager
+					.getEntries()
+					.findLast((entry) => entry.type === "compaction")?.firstKeptEntryId;
 				requests.push(
 					context.messages
 						.filter((message) => message.role === "user")
 						.map((message) => JSON.stringify(message.content)),
 				);
-				return fauxAssistantMessage("answered the retained trigger");
+				return fauxAssistantMessage("answered the retained trigger", { timestamp: 1000 });
 			},
 		]);
 		if (native) {
@@ -582,7 +601,7 @@ it.each([
 			await expect(
 				send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: trigger }),
 			).resolves.toMatchObject({ deliveryStatus: "delivered" });
-		} else await host.session.prompt(trigger);
+		} else await host.session.prompt(command ? `/forward372 ${trigger}` : trigger);
 		await host.inputController.waitForIdle();
 		expect(host.session.getLastAssistantText()).toBe("answered the retained trigger");
 		expect(requests).toHaveLength(1);
@@ -593,16 +612,18 @@ it.each([
 		});
 		expect(positions).toEqual([...positions].sort((left, right) => left - right));
 		const entries = host.session.sessionManager.getEntries();
+		const writtenTrigger = entries.filter(
+			(entry) => entry.type !== "compaction" && JSON.stringify(entry).includes(trigger),
+		);
 		const writtenNote = entries.filter(
 			(entry) => entry.type === "custom_message" && entry.customType === "long-note",
 		);
 		expect(writtenNote).toHaveLength(1);
-		expect(entries.findLast((entry) => entry.type === "compaction")).toMatchObject({
-			firstKeptEntryId: writtenNote[0].id,
-		});
+		expect(writtenTrigger).toHaveLength(1);
 		expect(
-			entries.filter((entry) => entry.type !== "compaction" && JSON.stringify(entry).includes(trigger)),
-		).toHaveLength(1);
+			firstKeptAtDispatch,
+			JSON.stringify(entries.find((entry) => entry.id === firstKeptAtDispatch))?.slice(0, 200),
+		).toBe(writtenTrigger[0].id);
 	},
 );
 

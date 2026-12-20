@@ -226,7 +226,8 @@ async function runLoop(
 				// Preparation can be long-running (for example, compaction). Pick up steering
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
 				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				if (pendingMessages.length === 0) {
+				// Leave inputs that arrived during preparation queued if this turn was cancelled.
+				if (pendingMessages.length === 0 && !signal?.aborted) {
 					pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
 				await emit({ type: "turn_start" });
@@ -265,7 +266,7 @@ async function runLoop(
 
 			const transcript = await prepareStreamContext(currentContext, config, signal);
 			const policy = requestUpdate && projectedRequestPolicies.get(requestUpdate);
-			if (policy && (signal?.aborted || !policy(transcript, config.model))) {
+			if (policy?.(transcript, config.model) === false) {
 				if (signal?.aborted) {
 					await emit({ type: "agent_end", messages: newMessages });
 					return;
