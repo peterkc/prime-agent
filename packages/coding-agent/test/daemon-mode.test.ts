@@ -7108,13 +7108,16 @@ describe("mesh worker persistence", () => {
 						return fauxAssistantMessage("FYI handled");
 					},
 				]);
+				const completion = target.session.waitForAgentMessagePromptCompletion("agentmsg_ac13-held");
 				await receive(heldOffer("ac13-held", "next"));
 				await target.session.waitForSessionInputIdle();
-				expect(target.eventsOfType("agent_start")).toHaveLength(reopened ? 0 : 1);
-				expect(target.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(true);
-				expect(h.frames().filter((frame) => frame.type === "agent_message_persisted")).toEqual([]);
-				target.session.resumeQueuedWork();
-				await target.session.waitForAgentMessagePromptCompletion("agentmsg_ac13-held");
+				expect(target.eventsOfType("agent_start")).toHaveLength(1);
+				if (!reopened) {
+					expect(target.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(true);
+					expect(h.frames().filter((frame) => frame.type === "agent_message_persisted")).toEqual([]);
+					target.session.resumeQueuedWork();
+				}
+				await completion;
 				expect(input.split("The user stopped the previous work.")).toHaveLength(2);
 				expect(input.indexOf("The user stopped")).toBeLessThan(input.indexOf("held FYI ac13-held"));
 				expect(h.frames()).toContainEqual({
@@ -7125,6 +7128,35 @@ describe("mesh worker persistence", () => {
 			} finally {
 				release.resolve();
 				await Promise.allSettled([running, stopping, offering]);
+				reopened?.cleanup();
+				live.cleanup();
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"reopens after kill with the existing user stop unchanged (prior stop=%s)",
+		async (priorStop) => {
+			const fixture = await liveFixture();
+			const { live, h, state, receive } = fixture;
+			let reopened: Harness | undefined;
+			try {
+				live.setResponses([fauxAssistantMessage("saved history")]);
+				await live.session.prompt("keep this session");
+				const marker = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+				if (priorStop) await stopThrough(fixture, "abort");
+				await stopThrough(fixture, "kill");
+				expect(existsSync(marker)).toBe(priorStop);
+
+				reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+				state.runtime = { ...state.runtime, session: reopened.session } as ActiveSessionState["runtime"];
+				h.internals.sessions.set("target", state);
+				reopened.setResponses([fauxAssistantMessage("FYI handled")]);
+				await receive(heldOffer());
+				await reopened.session.waitForSessionInputIdle();
+				expect(reopened.eventsOfType("agent_start")).toHaveLength(priorStop ? 0 : 1);
+				expect(reopened.session.hasQueuedAgentMessage("agentmsg_ac13-held")).toBe(priorStop);
+			} finally {
 				reopened?.cleanup();
 				live.cleanup();
 			}

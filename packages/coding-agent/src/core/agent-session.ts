@@ -9644,7 +9644,7 @@ export class AgentSession {
 		return this._resourceLoader;
 	}
 
-	requestAbort(options: { userStop?: boolean } = {}): void {
+	requestAbort(options: { userStop?: boolean; persistUserStop?: boolean } = {}): void {
 		this._retireGoalDraft();
 		const userStop = options.userStop === true && this.isSessionActive;
 		for (const run of [...this._unsettledRlmChildRuns]) {
@@ -9654,8 +9654,8 @@ export class AgentSession {
 		this._sessionInputPumpRequested = false;
 		this._sessionInputPumpEpoch++;
 		this._sessionInputPumpSuspended = true;
-		if (options.userStop === true) {
-			this._sessionInputSuspendedForUserStop = true;
+		this._sessionInputSuspendedForUserStop ||= options.userStop === true;
+		if (options.userStop === true && options.persistUserStop !== false) {
 			try {
 				persistUserStop(this.sessionManager.getSessionArtifactDir());
 			} catch (error) {

@@ -4858,7 +4858,7 @@ export class AgentDaemon {
 
 			case "kill": {
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: true, persistUserStop: false });
 				await this.closeSession(state, "killed");
 				return success(command.id, "kill");
 			}
