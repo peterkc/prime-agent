@@ -107,7 +107,7 @@ await agent_message.send(
 
 Messages use steering delivery by default. With Cotal, `can_wait=True` can defer an uncorrelated message to a separate follow-up run after the target becomes idle. Messages to parents or children and correlated replies still steer. Native messaging or an older peer falls back to steering.
 
-An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until you resume the session.
+An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until you or another input, such as a scheduled job, resumes the session.
 
 Closing a session with `kill` does not save a stop. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. When the session reopens, for example after a mesh wake, held messages run as before. A user stop that was still in effect when you closed the session stays in effect on reopen.
 
