@@ -30,6 +30,8 @@ jobs:
       - &review_state
         name: Decide review state from live PR
         id: review-state
+        # A step timeout fails the step, so the failure report below still runs.
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -118,6 +120,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Mark the review gate pending on the event head
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -128,6 +131,7 @@ jobs:
             -f state=pending -f context=review-gate -f 'description=Checking review approvals.'
       - *review_state
       - name: Publish review decision on the event head
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -148,7 +152,8 @@ jobs:
           gh api --method POST "repos/$REPO/statuses/${EVENT_HEAD:?missing PR head SHA}" \
             -f "state=$state" -f context=review-gate -f "description=$description"
       - name: Report a failed gate run on the event head
-        if: failure()
+        # Best effort: also runs when someone cancels the run.
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
