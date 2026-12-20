@@ -88,8 +88,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 45 adds capability-gated worker source authentication for messaging and replacement.
 // Revision 46 adds staged next-turn recovery (separate ordinary context) and optional pending-context residency metadata.
 // Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
-export const DAEMON_SCHEMA_REVISION = 47;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-47-goal-ui";
+// Revision 48 adds capability-gated RPC input source markers for steer and follow_up.
+export const DAEMON_SCHEMA_REVISION = 48;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-48-rpc-input-stop";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
@@ -154,7 +155,8 @@ export type DaemonServerCapability =
 	| "restart_readiness"
 	| "restart_policy"
 	| "worker_source_auth"
-	| "staged_next_turn_recovery";
+	| "staged_next_turn_recovery"
+	| "rpc_input_stop";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -206,6 +208,7 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 	"abort_and_send_queued",
 	"render_mode",
 	"staged_next_turn_recovery",
+	"rpc_input_stop",
 ];
 
 /** Single-use short-lived credential for one direct TUI connection to one worker process incarnation. */
@@ -526,6 +529,7 @@ export type DaemonCommand =
 			message: string;
 			content?: (TextContent | ImageContent)[];
 			images?: ImageContent[];
+			source?: InputSource;
 			queueKey?: string;
 			expandPromptTemplates?: boolean;
 			agentMessageId?: string;
@@ -539,6 +543,7 @@ export type DaemonCommand =
 			message: string;
 			content?: (TextContent | ImageContent)[];
 			images?: ImageContent[];
+			source?: InputSource;
 			queueKey?: string;
 			expandPromptTemplates?: boolean;
 			agentMessageId?: string;
@@ -1150,6 +1155,15 @@ export const DAEMON_WORKER_SOURCE_AUTH = {
 
 export function getDaemonCommandCompatibilities(command: DaemonCommand): readonly DaemonCommandCompatibility[] {
 	const requirements: DaemonCommandCompatibility[] = [];
+	if (
+		(command.type === "prompt" ||
+			command.type === "prompt_and_wait" ||
+			command.type === "steer" ||
+			command.type === "follow_up") &&
+		command.source === "rpc"
+	) {
+		requirements.push({ minProtocol: 7, minSchemaRevision: 48, capability: "rpc_input_stop" });
+	}
 	if (
 		(command.type === "send_message" || command.type === "mesh_send" || command.type === "mesh_replace") &&
 		command.workerToken !== undefined

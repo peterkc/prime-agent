@@ -280,18 +280,22 @@ describe("ENG-4685 daemon-backed client modes", () => {
 	}, 90_000);
 
 	it.each([
-		{ name: "daemon print -c", mode: "print" },
-		{ name: "daemon print --resume with two prompts", mode: "print", explicitSession: true },
-		{ name: "in-process print -c", mode: "print", local: true },
-		{ name: "daemon RPC", mode: "rpc" },
-		{ name: "daemon RPC with followUp", mode: "rpc", streamingBehavior: "followUp" },
-	])("#376 handles a reopened user stop in $name", async ({ mode, explicitSession, local, streamingBehavior }) => {
+		{ name: "daemon print -c" },
+		{ name: "daemon print --resume with two prompts", explicitSession: true },
+		{ name: "in-process print -c", local: true },
+		{ name: "daemon RPC prompt", rpc: { type: "prompt" } },
+		{ name: "daemon RPC prompt with followUp", rpc: { type: "prompt", streamingBehavior: "followUp" } },
+		{ name: "daemon RPC steer", rpc: { type: "steer" } },
+		{ name: "daemon RPC follow_up", rpc: { type: "follow_up" } },
+		{ name: "in-process RPC steer", rpc: { type: "steer" }, local: true },
+		{ name: "daemon RPC follow_up without a stop", rpc: { type: "follow_up" }, stopped: false },
+	])("#376 preserves or resumes a saved session in $name", async ({ rpc, explicitSession, local, stopped = true }) => {
 		const harness = await createHarness({ persistSession: true });
 		harnesses.push(harness);
 		harness.sessionManager.flushNow();
-		harness.session.requestAbort({ userStop: true });
 		const marker = join(harness.sessionManager.getSessionArtifactDir()!, "user-stop");
-		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+		if (stopped) harness.session.requestAbort({ userStop: true });
+		expect(existsSync(marker)).toBe(stopped);
 		await harness.session.disposeAsync({ kernelSnapshot: false });
 
 		const root = mkdtempSync(join(tmpdir(), "pi-stop-"));
@@ -313,9 +317,9 @@ describe("ENG-4685 daemon-backed client modes", () => {
 				fauxExtensionPath,
 				"--no-tools",
 				"--no-skills",
-				...(mode === "print"
-					? ["-p", ...selection, "resume work", ...(explicitSession ? ["continue working"] : [])]
-					: ["--mode", "rpc", ...selection]),
+				...(rpc
+					? ["--mode", "rpc", ...selection]
+					: ["-p", ...selection, "resume work", ...(explicitSession ? ["continue working"] : [])]),
 			],
 			{
 				agentDir: join(root, "agent"),
@@ -323,38 +327,33 @@ describe("ENG-4685 daemon-backed client modes", () => {
 					PI_SKIP_VERSION_CHECK: undefined,
 					PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND: local ? "1" : "0",
 				},
-				stdin:
-					mode === "rpc"
-						? `${JSON.stringify({ id: "stopped-prompt", type: "prompt", message: "resume work", streamingBehavior })}\n`
-						: undefined,
+				stdin: rpc ? `${JSON.stringify({ id: "input", message: "resume work", ...rpc })}\n` : undefined,
 			},
 		);
 		expect(result, result.stderr).toMatchObject({ code: 0, signal: null });
 		expect(existsSync(socketPath)).toBe(!local);
-		if (mode === "rpc") {
-			const response = result.stdout.split("\n").find((line) => line.includes('"id":"stopped-prompt"'));
-			if (streamingBehavior === undefined) {
-				expect(JSON.parse(response ?? "null")).toMatchObject({
-					type: "response",
-					command: "prompt",
-					success: false,
-					error: "This session is stopped. Attach and send a prompt, or send one from the agents view to resume it.",
-				});
+		if (rpc) {
+			const response = result.stdout.split("\n").find((line) => line.includes('"id":"input"'));
+			expect(JSON.parse(response ?? "null")).toMatchObject({
+				type: "response",
+				command: rpc.type,
+				success: !stopped,
+				...(stopped
+					? {
+							error: "This session is stopped. Open it with `prime-agent attach <agent>` or the agents view and send a prompt to resume it.",
+						}
+					: {}),
+			});
+			if (stopped) {
 				expect(result.stdout).not.toContain('"type":"agent_start"');
 				expect(readFileSync(marker, "utf8")).toBe("stopped\n");
 			} else {
-				expect(JSON.parse(response ?? "null")).toMatchObject({
-					type: "response",
-					command: "prompt",
-					success: true,
-				});
 				expect(result.stdout).toContain("upgrade response 1");
-				expect(existsSync(marker)).toBe(false);
 			}
 		} else {
 			expect(result.stdout.trim()).toBe(`upgrade response ${explicitSession ? 2 : 1}`);
-			expect(existsSync(marker)).toBe(false);
 		}
+		expect(existsSync(marker)).toBe(rpc !== undefined && stopped);
 	});
 
 	it("pi-5bkna: removes an auto-started custom RPC socket after it becomes idle", async () => {

@@ -232,9 +232,36 @@ describe("daemon protocol helpers", () => {
 		},
 	);
 
+	it.each([false, true])(
+		"#376 sends marked RPC input only to supporting daemons (supported=%s)",
+		async (supported) => {
+			const client = new DaemonClient("unused");
+			const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+			Object.assign(client, {
+				socket: { destroyed: false },
+				requestWire: wire,
+				helloMessage: {
+					protocol: DAEMON_PROTOCOL_INFO,
+					schemaRevision: supported ? 48 : 47,
+					serverCapabilities: ["session_input_admission", ...(supported ? ["rpc_input_stop"] : [])],
+				},
+			});
+			for (const type of ["prompt", "prompt_and_wait", "steer", "follow_up"] as const) {
+				const unmarked = { type, activeSessionId: "active", message: "continue" };
+				const marked = { ...unmarked, source: "rpc" } as const;
+				wire.mockClear();
+				await expect(client.request(unmarked)).resolves.toMatchObject({ command: type, success: true });
+				if (supported)
+					await expect(client.request(marked)).resolves.toMatchObject({ command: type, success: true });
+				else await expect(client.request(marked)).rejects.toBeInstanceOf(DaemonCapabilityUnavailableError);
+				expect(wire.mock.calls.map(([command]) => command)).toEqual(supported ? [unmarked, marked] : [unmarked]);
+			}
+		},
+	);
+
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(47);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-47-goal-ui");
+		expect(DAEMON_SCHEMA_REVISION).toBe(48);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-48-rpc-input-stop");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [

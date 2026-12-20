@@ -13,7 +13,7 @@ import type {
 	AgentHeartbeatManagementAction,
 	AgentHeartbeatUpdateAction,
 } from "../../core/cron-jobs.js";
-import type { ExtensionUIContext } from "../../core/extensions/types.js";
+import type { ExtensionUIContext, InputSource } from "../../core/extensions/types.js";
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import { providerRetryPolicy } from "../../core/provider-retry.js";
@@ -23,6 +23,7 @@ import {
 	type DeleteSessionFileResult,
 	deleteSessionFile,
 } from "../../core/session-file-actions.js";
+import { assertRpcInputAllowed } from "../../core/session-input-stop.js";
 import { appendSessionInfoToExistingFile, SessionManager } from "../../core/session-manager.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import { type SideQuestionRun, startSideQuestion } from "../../core/side-question.js";
@@ -364,6 +365,7 @@ export class InProcessAgentConnection implements AgentConnection {
 	}
 
 	async prompt(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
+		assertRpcInputAllowed(this.session, options?.source);
 		return this.submitPrompt(message, options, false);
 	}
 
@@ -409,6 +411,7 @@ export class InProcessAgentConnection implements AgentConnection {
 	}
 
 	async promptAndWait(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
+		assertRpcInputAllowed(this.session, options?.source);
 		await this.session.promptAndWait(message, {
 			...(options?.images ? { images: options.images } : {}),
 			...(options?.streamingBehavior ? { streamingBehavior: options.streamingBehavior, resumeIfIdle: true } : {}),
@@ -450,11 +453,13 @@ export class InProcessAgentConnection implements AgentConnection {
 		return true;
 	}
 
-	async steer(message: string, images?: ImageContent[]): Promise<void> {
+	async steer(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		assertRpcInputAllowed(this.session, source);
 		await this.session.steer(message, images, { resumeIfIdle: true });
 	}
 
-	async followUp(message: string, images?: ImageContent[]): Promise<void> {
+	async followUp(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		assertRpcInputAllowed(this.session, source);
 		await this.session.followUp(message, images, { resumeIfIdle: true });
 	}
 

@@ -120,7 +120,7 @@ import {
 	deleteSessionArtifacts,
 	deleteSessionFile,
 } from "../../core/session-file-actions.js";
-import { readUserStop } from "../../core/session-input-stop.js";
+import { assertRpcInputAllowed, readUserStop } from "../../core/session-input-stop.js";
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
@@ -5019,15 +5019,7 @@ export class AgentDaemon {
 				try {
 					if (admission?.status === "cancelled") throw new PromptAdmissionCancelledError();
 					state = this.getBoundSessionState(command.activeSessionId);
-					if (
-						command.source === "rpc" &&
-						command.streamingBehavior === undefined &&
-						state.runtime.session.isUserStopped
-					) {
-						throw new Error(
-							"This session is stopped. Attach and send a prompt, or send one from the agents view to resume it.",
-						);
-					}
+					assertRpcInputAllowed(state.runtime.session, command.source);
 				} catch (error) {
 					clearAdmission();
 					throw error;
@@ -5108,6 +5100,7 @@ export class AgentDaemon {
 
 			case "steer": {
 				const state = this.getBoundSessionState(command.activeSessionId);
+				assertRpcInputAllowed(state.runtime.session, command.source);
 				if (command.expandPromptTemplates === false) {
 					await state.runtime.session.restoreSteeringMessage(command.message, command.images, {
 						queueKey: command.queueKey,
@@ -5129,6 +5122,7 @@ export class AgentDaemon {
 
 			case "follow_up": {
 				const state = this.getBoundSessionState(command.activeSessionId);
+				assertRpcInputAllowed(state.runtime.session, command.source);
 				let queued = true;
 				let admitted = true;
 				if (command.expandPromptTemplates === false) {

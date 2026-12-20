@@ -1,5 +1,17 @@
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { InputSource } from "./extensions/types.js";
+
+export function assertRpcInputAllowed(
+	session: { readonly isUserStopped: boolean },
+	source: InputSource | undefined,
+): void {
+	if (source === "rpc" && session.isUserStopped) {
+		throw new Error(
+			"This session is stopped. Open it with `prime-agent attach <agent>` or the agents view and send a prompt to resume it.",
+		);
+	}
+}
 
 const filename = "user-stop";
 const contents = "stopped\n";

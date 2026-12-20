@@ -18,6 +18,7 @@ import type {
 	AgentHeartbeatManagementAction,
 	AgentHeartbeatUpdateAction,
 } from "../../core/cron-jobs.js";
+import type { InputSource } from "../../core/extensions/types.js";
 import { GOAL_IMAGES_NOT_USED_NOTICE, isGoalStatusCommand } from "../../core/goals.js";
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
@@ -1475,12 +1476,12 @@ export class DaemonAgentConnection implements AgentConnection {
 		return data.aborted;
 	}
 
-	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.requestOk({ type: "steer", activeSessionId: this.activeSessionId, message, images });
+	async steer(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		await this.requestOk({ type: "steer", activeSessionId: this.activeSessionId, message, images, source });
 	}
 
-	async followUp(message: string, images?: ImageContent[]): Promise<void> {
-		await this.requestOk({ type: "follow_up", activeSessionId: this.activeSessionId, message, images });
+	async followUp(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		await this.requestOk({ type: "follow_up", activeSessionId: this.activeSessionId, message, images, source });
 	}
 
 	async abort(): Promise<void> {
