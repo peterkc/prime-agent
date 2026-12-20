@@ -803,6 +803,7 @@ interface CommitPreparationSteps<TPrepared, TCommitted> {
 
 type QueuedAgentMessage = UserMessage | CustomMessage;
 type SessionInputSchedule = "steer" | "followUp";
+type ResumeQueuedWorkResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 export interface TurnExecutionPolicy {
 	preparation: CommitPreparationPolicy;
@@ -9542,27 +9543,34 @@ export class AgentSession {
 	}
 	/** Resume the scheduler after requestAbort/abortForUpdateRestart suspended it; owned pause leases are unaffected. */
 	resumeQueuedWork(): boolean;
-	resumeQueuedWork(options: { requireQueuedWork: true }): boolean | string;
-	resumeQueuedWork(options?: { requireQueuedWork: true }): boolean | string {
-		const resumeUserStop = options?.requireQueuedWork === true && this._sessionInputSuspendedForUserStop;
+	resumeQueuedWork(options: { requireQueuedWork: true }): ResumeQueuedWorkResult;
+	resumeQueuedWork(options?: { requireQueuedWork: true }): boolean | ResumeQueuedWorkResult {
+		const requireQueuedWork = options?.requireQueuedWork === true;
+		const resumeUserStop = requireQueuedWork && this._sessionInputSuspendedForUserStop;
+		const noWork = { ok: false, reason: "No queued work to resume" } as const;
 		if (resumeUserStop) {
 			if (this._disposed || this._disposing)
-				return "Cannot resume queued work because the session is disposing or disposed.";
+				return { ok: false, reason: "Cannot resume queued work because the session is disposing or disposed." };
 			if (this._sessionInputAdmissionPauses.size > 0)
-				return "Cannot resume queued work while session input admission is paused.";
+				return { ok: false, reason: "Cannot resume queued work while session input admission is paused." };
 			if (this._sessionInputSuspendedForUpdateRestart)
-				return "Cannot resume queued work while the session is preparing for an update restart.";
+				return {
+					ok: false,
+					reason: "Cannot resume queued work while the session is preparing for an update restart.",
+				};
 			if (!this._hasSelectableSessionInput()) {
-				if (!this._hasDeferredRlmTerminalNotices()) return false;
+				if (!this._hasDeferredRlmTerminalNotices()) return noWork;
 				if (this._queuedWorkPauses.size > 0)
-					return "Cannot resume deferred queued work while queued work is paused.";
+					return { ok: false, reason: "Cannot resume deferred queued work while queued work is paused." };
 			}
 		}
 		this._resumeSessionInputAdmission();
 		this._maybeResumeGoalContinuationAfterRlmWork();
 		this._maybeResumeAutonomousContinuationAfterRlmWork();
 		this._scheduleSessionInputPump();
-		return resumeUserStop || this._hasSelectableSessionInput();
+		const resumed = resumeUserStop || this._hasSelectableSessionInput();
+		if (!requireQueuedWork) return resumed;
+		return resumed ? { ok: true } : noWork;
 	}
 
 	async waitForSessionInputIdle(): Promise<void> {

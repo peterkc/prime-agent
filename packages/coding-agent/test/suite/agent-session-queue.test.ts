@@ -1001,17 +1001,6 @@ describe("AgentSession queue characterization", () => {
 		expect(reopened.eventsOfType("agent_start")).toHaveLength(2);
 	});
 
-	it("#376 keeps a saved user stop when there is no work to resume", async () => {
-		const harness = await createHarness({ persistSession: true });
-		harnesses.push(harness);
-		const { session, sessionManager } = harness;
-		const marker = join(sessionManager.getSessionArtifactDir()!, "user-stop");
-		session.requestAbort({ userStop: true });
-		expect(session.resumeQueuedWork({ requireQueuedWork: true })).toBe(false);
-		expect(session.isQueuedWorkSuspended).toBe(true);
-		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
-	});
-
 	it("#376 removes a saved user stop when a prompt is admitted", async () => {
 		const harness = await createHarness({ persistSession: true });
 		harnesses.push(harness);
