@@ -781,6 +781,20 @@ function formatCellText(
 	return text;
 }
 
+// formatCellText includes Python reprs. Match only the volatile fields of the
+// BashResult and BashHandle reprs from prime-agent-runtime/src/rlm/bash.py.
+export function withoutIpythonVolatileBashFields(text: string): string {
+	return text
+		.replace(
+			/^(BashResult\(exit_code=-?\d+, output=(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")), duration=\d+(?:\.\d+)?(?:e[+-]?\d+)?\)$/gm,
+			"$1)",
+		)
+		.replace(
+			/^<BashHandle pid=\d+ ((?:running|exit_code=-?\d+) command=(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*"))>$/gm,
+			"<BashHandle $1>",
+		);
+}
+
 function previewSlices(
 	text: string,
 	cap: number,

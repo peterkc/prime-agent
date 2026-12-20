@@ -196,7 +196,7 @@ Enter the objective, done condition, and turn cap. Review the proposed checks, e
 
 While the goal is active, each new model request uses one turn. That includes requests after tool results and requests started by heartbeats, peer messages, or job completions. Retrying the same request does not use another turn.
 
-`/goal pause` pauses the goal without cancelling work. Esc keeps its normal interruption behavior and also pauses the goal. Manual `/compact`, update-restart preparation, and `/tree` navigation to another branch also pause it. A summarized move that keeps the same confirmed goal leaves it active. While paused, incoming work follows the usual delivery rules and does not use goal turns. Only `/goal resume` in the interactive editor resumes the goal.
+`/goal pause` pauses the goal without cancelling work. Esc keeps its normal interruption behavior and also pauses the goal. Manual `/compact`, the automatic compaction stop, update-restart preparation, and `/tree` navigation to another branch also pause it. A summarized move that keeps the same confirmed goal leaves it active. While paused, incoming work follows the usual delivery rules and does not use goal turns. Only `/goal resume` in the interactive editor resumes the goal.
 
 The last allowed turn reports progress and remaining work without running tools. `/goal extend <turns>` adds turns but does not resume the goal. The TUI tray, ACP status, and daemon CLI show the goal state and turn count. The agent can inspect the goal with `await goal.get()` but cannot mark it complete.
 
@@ -270,6 +270,8 @@ Goals and autonomous mode are complementary but different:
 ## Compaction and Continuity
 
 Automatic compaction handles context growth during long tasks. On overflow or near the configured threshold, Prime Agent summarizes older messages, retains recent context, and continues. The Python kernel persists through compaction, so variables, imports, helper functions, and task state remain available.
+
+After three consecutive compaction cycles without new tool output or writes, Prime Agent stops automatic compaction and continuation with a notice and pauses any active goal. A new prompt, agent message, user-scheduled job, or `/goal resume` lets automatic compaction run again. See [Compaction & Branch Summarization](compaction.md#when-it-triggers) for manual compaction and print mode.
 
 The agent can inspect or request compaction programmatically:
 

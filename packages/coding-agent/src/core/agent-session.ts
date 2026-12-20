@@ -421,6 +421,7 @@ import {
 	IpythonKernelProvisioner,
 	type UnavailablePythonSkills,
 	withoutIpythonOutputPath,
+	withoutIpythonVolatileBashFields,
 } from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
 import {
@@ -1003,7 +1004,15 @@ function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
 	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
 
+// The queued custom message copies its details by reference. Keep the raw
+// prompt (without the changing run count) in process, not in session history.
+const rlmHeartbeatPrompts = new WeakMap<object, string>();
+
 function selfCausedCompactionProgress(message: CustomMessage | undefined): unknown[] | undefined {
+	if (message?.customType === HEARTBEAT_PROMPT_CUSTOM_TYPE && isObjectRecord(message.details)) {
+		const prompt = rlmHeartbeatPrompts.get(message.details);
+		if (prompt !== undefined) return [message.customType, prompt];
+	}
 	if (message?.customType === ASYNC_BASH_COMPLETION_CUSTOM_TYPE) {
 		const details = message.details as AsyncBashCompletionDetails | undefined;
 		return [message.customType, details?.command, details?.exitCode];
@@ -6833,6 +6842,7 @@ export class AgentSession {
 
 	async promptHeartbeat(job: AgentCronJob, options?: PromptOptions): Promise<void> {
 		const message = createHeartbeatPromptMessage(job);
+		if (job.source === "rlm_heartbeat" && message.details) rlmHeartbeatPrompts.set(message.details, job.prompt);
 		await this._promptInjectedMessage(message.content, message, {
 			...options,
 			followUpQueueKey: options?.followUpQueueKey ?? `heartbeat:${job.id}`,
@@ -11812,7 +11822,6 @@ export class AgentSession {
 	}
 
 	private _recordCompactionProgress(result: ToolResultMessage<unknown>): void {
-		if (result.isError) return;
 		const call = this._lastAssistantMessage?.content.find(
 			(block) => block.type === "toolCall" && block.id === result.toolCallId,
 		);
@@ -11831,19 +11840,24 @@ export class AgentSession {
 					break;
 				case "ipython":
 					if (path) text = withoutIpythonOutputPath(text, path);
+					text = withoutIpythonVolatileBashFields(text);
 					break;
 			}
 			return [[block.type, text]];
 		});
-		if (call?.type === "toolCall" || output.some(([kind, value]) => kind === "image" || value.trim())) {
+		if (
+			(!result.isError && call?.type === "toolCall") ||
+			output.some(([kind, value]) => kind === "image" || value.trim())
+		) {
 			this._recordCompactionProgressKey([
 				"output",
 				result.toolName,
+				result.isError,
 				call?.type === "toolCall" ? call.arguments : null,
 				output,
 			]);
 		}
-		if (result.toolName === "ipython" && Array.isArray(details?.diffs)) {
+		if (!result.isError && result.toolName === "ipython" && Array.isArray(details?.diffs)) {
 			for (const diff of details.diffs) {
 				if (
 					isObjectRecord(diff) &&

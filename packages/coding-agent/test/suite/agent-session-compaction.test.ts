@@ -27,6 +27,7 @@ import {
 	prepareCompaction,
 } from "../../src/core/compaction/compaction.js";
 import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
+import type { AgentCronJob } from "../../src/core/cron-jobs.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
 import { createGoalContextMessage, restoreGoalState } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
@@ -2291,6 +2292,178 @@ describe("AgentSession compaction", () => {
 			expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
 		},
 	);
+
+	it.each([
+		{ source: "rlm_heartbeat", changedPrompt: false, compactions: 3, stopped: true },
+		{ source: "rlm_heartbeat", changedPrompt: true, compactions: 6, stopped: true },
+		{ source: "heartbeat", changedPrompt: false, compactions: 7, stopped: false },
+	] as const)(
+		"#372: $source progress across compactions (new prompt: $changedPrompt)",
+		async ({ source, changedPrompt, compactions, stopped }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const sessionRef: { current?: AgentSession } = {};
+			const harness = await createHarness({
+				persistSession: true,
+				settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+				tools: [requestedCompactionTool(sessionRef)],
+				extensionFactories: [extensionCompaction()],
+			});
+			harnesses.push(harness);
+			const session = harness.session;
+			sessionRef.current = session;
+			harness.setResponses([fauxAssistantMessage("Earlier response.")]);
+			await session.prompt("Earlier work");
+			for (let runCount = 1; runCount <= 7; runCount++) {
+				harness.setResponses([
+					() => {
+						vi.setSystemTime(Date.now() + 1);
+						return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+					},
+					fauxAssistantMessage("Processed the heartbeat."),
+				]);
+				const job: AgentCronJob = {
+					id: "compaction-heartbeat",
+					source,
+					status: "active",
+					activeSessionId: "active-compaction",
+					sessionId: session.sessionId,
+					sessionFile: session.sessionFile!,
+					cwd: harness.tempDir,
+					schedule: { kind: "interval", expression: "every 5m", intervalMs: 300_000 },
+					prompt: changedPrompt && runCount >= 4 ? "Check the new result." : "Check the result.",
+					createdAt: new Date().toISOString(),
+					updatedAt: new Date().toISOString(),
+					runCount,
+				};
+				await session.promptHeartbeat(job, { source: "rpc", streamingBehavior: "steer" });
+				await session.waitForHeadlessIdle();
+				if (compactionStopNotice.test(harness.eventsOfType("compaction_end").at(-1)?.errorMessage ?? "")) break;
+			}
+			const outcomes = harness.eventsOfType("compaction_end");
+			expect(outcomes.filter((event) => event.result)).toHaveLength(compactions);
+			expect(compactionStopNotice.test(outcomes.at(-1)?.errorMessage ?? "")).toBe(stopped);
+		},
+	);
+
+	it.each([
+		{
+			name: "ipython BashResult duration",
+			tool: "ipython",
+			code: "await bash('cat f')",
+			compactions: 3,
+			result: (cycle: number) => [`BashResult(exit_code=0, output='version 1\\n', duration=0.00${cycle})`],
+		},
+		{
+			name: "ipython BashHandle pid",
+			tool: "ipython",
+			code: "bash('cat f')",
+			compactions: 3,
+			result: (cycle: number) => [`<BashHandle pid=${300 + cycle} running command='cat f'>`],
+		},
+		{
+			name: "ipython BashResult with new output",
+			tool: "ipython",
+			code: "await bash('cat f')",
+			compactions: 7,
+			result: (cycle: number) => [`BashResult(exit_code=0, output='version ${cycle}\\n', duration=0.00${cycle})`],
+		},
+		{
+			name: "changing failed test output",
+			tool: "bash",
+			command: "run-tests",
+			compactions: 7,
+			errors: () => true,
+			result: (cycle: number) => [`test ${cycle} failed`],
+		},
+		{
+			name: "identical failed test output",
+			tool: "bash",
+			command: "run-tests",
+			compactions: 3,
+			errors: () => true,
+			result: () => ["test 1 failed"],
+		},
+		{
+			name: "changed error status with identical output",
+			tool: "bash",
+			command: "run-tests",
+			compactions: 6,
+			errors: (cycle: number) => cycle >= 4,
+			result: () => ["same output"],
+		},
+		{
+			name: "codemode wall time",
+			tool: "codemode",
+			code: 'text("same output");',
+			compactions: 3,
+			result: (cycle: number) => [`Script completed\nWall time 0.${cycle} seconds\nOutput:\n`, "same output"],
+		},
+		{
+			name: "codemode spill path",
+			tool: "codemode",
+			code: 'text("large output");',
+			compactions: 3,
+			spills: true,
+			result: (_cycle: number, path: string) => [
+				"Script completed\nWall time 0.0 seconds\nOutput:\n",
+				`same output\n[Full output: ${path}]`,
+			],
+		},
+		{
+			name: "ipython spill path",
+			tool: "ipython",
+			code: 'print("large output")',
+			compactions: 3,
+			spills: true,
+			result: (_cycle: number, path: string) => [
+				`head\n[Python output archive (3000 chars, cut: 1000): ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\ntail`,
+			],
+		},
+	])("#372: progress from $name", async ({ tool, code, command, compactions, errors, spills, result }) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let cycle = 0;
+		const sessionRef: { current?: AgentSession } = {};
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction()],
+			tools: [
+				{
+					name: tool,
+					label: tool,
+					description: "Return controlled compaction progress output.",
+					parameters: Type.Union([Type.Object({ code: Type.String() }), Type.Object({ command: Type.String() })]),
+					execute: async () => {
+						expect(sessionRef.current!.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+						const path = `/archive/tool-${++cycle}.txt`;
+						return {
+							content: result(cycle, path).map((text) => ({ type: "text", text })),
+							details: spills ? { fullOutputPath: path } : {},
+							isError: errors?.(cycle),
+						};
+					},
+				},
+			],
+		});
+		harnesses.push(harness);
+		sessionRef.current = harness.session;
+		harness.setResponses([fauxAssistantMessage("Earlier response.")]);
+		await harness.session.prompt("Earlier work");
+		harness.setResponses([
+			...Array.from({ length: 7 }, () => () => {
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage(fauxToolCall(tool, code === undefined ? { command } : { code }), {
+					stopReason: "toolUse",
+				});
+			}),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		await harness.session.prompt("Repeat the same tool call.");
+		await harness.session.waitForHeadlessIdle();
+		const outcomes = harness.eventsOfType("compaction_end");
+		expect(outcomes.filter((event) => event.result)).toHaveLength(compactions);
+		expect(compactionStopNotice.test(outcomes.at(-1)?.errorMessage ?? "")).toBe(compactions < 7);
+	});
 
 	it.each([false, true])("#372: bash spill paths do not count as progress (new output: %s)", async (changes) => {
 		vi.useFakeTimers({ toFake: ["Date"] });
