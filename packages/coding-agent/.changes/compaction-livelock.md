@@ -1,2 +1,3 @@
 - Fixed automatic compaction loops that repeatedly read the same content without making progress ([#372](https://github.com/peterkc/prime-agent/issues/372)).
-- Fixed automatic compaction recovery after new user input and kept goals active when compaction stops without progress.
+- Fixed automatic compaction recovery after new input, including scheduled turns, agent messages, and goal resumes.
+- Fixed print mode to exit with an error when automatic compaction stops without progress.

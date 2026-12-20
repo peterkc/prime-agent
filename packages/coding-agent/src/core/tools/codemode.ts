@@ -250,6 +250,19 @@ class CodemodeRun {
 	}
 }
 
+function codemodeOutputLocation(path: string): string {
+	return `\n[Full output: ${path}]`;
+}
+
+export function withoutCodemodeOutputPath(text: string, path: string): string {
+	const suffix = codemodeOutputLocation(path);
+	return text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+}
+
+export function isCodemodeOutputHeader(text: string): boolean {
+	return /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/.test(text);
+}
+
 async function budgetOutput(text: string, maxTokens: number): Promise<{ text: string; fullOutputPath?: string }> {
 	const budget = maxTokens * 4;
 	if (text.length <= budget) return { text };
@@ -259,7 +272,7 @@ async function budgetOutput(text: string, maxTokens: number): Promise<{ text: st
 	try {
 		const fullOutputPath = join(tmpdir(), `prime-codemode-${randomUUID()}.txt`);
 		await writeFile(fullOutputPath, text, { flag: "wx", mode: 0o600 });
-		limited += `\n[Full output: ${fullOutputPath}]`;
+		limited += codemodeOutputLocation(fullOutputPath);
 		return { text: limited, fullOutputPath };
 	} catch (error) {
 		return { text: `${limited}\n[Could not save the full output: ${errorText(error)}]` };
@@ -406,11 +419,7 @@ export function createCodemodeToolDefinition(
 					(call) => `${call.name} ${call.args} ${call.status} ${Math.round(call.durationMs)}ms`,
 				) ?? [];
 			const [header, ...rest] = result.content;
-			const content =
-				header?.type === "text" &&
-				/^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/.test(header.text)
-					? rest
-					: result.content;
+			const content = header?.type === "text" && isCodemodeOutputHeader(header.text) ? rest : result.content;
 			const output = getTextOutput({ content }, context.showImages, {
 				includeImageDimensions: context.includeImageDimensions,
 			});

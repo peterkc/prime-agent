@@ -33,6 +33,15 @@ const bashSchema = Type.Object({
 
 export type BashToolInput = Static<typeof bashSchema>;
 
+function bashOutputLocation(path: string): string {
+	return `. Full output: ${path}`;
+}
+
+export function withoutBashOutputPath(text: string, path: string): string {
+	const suffix = `${bashOutputLocation(path)}]`;
+	return text.endsWith(suffix) ? `${text.slice(0, -suffix.length)}]` : text;
+}
+
 export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
@@ -788,7 +797,7 @@ export function createBashToolDefinition(
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
 					// A degraded spill has no path; never advertise "Full output: undefined".
-					const location = snapshot.fullOutputPath ? `. Full output: ${snapshot.fullOutputPath}` : "";
+					const location = snapshot.fullOutputPath ? bashOutputLocation(snapshot.fullOutputPath) : "";
 					if (truncation.lastLinePartial) {
 						// The partial line is the first SHOWN line; trailing blanks can follow it.
 						const lastLineBytes = output.getLastLineBytes();

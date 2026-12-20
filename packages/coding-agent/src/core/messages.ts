@@ -95,7 +95,7 @@ export type CompactionOutcome = "skipped" | "cancelled" | "failed";
 export interface CompactionOutcomeDetails {
 	reason: CompactionOutcomeReason;
 	outcome: CompactionOutcome;
-	includeInContext?: true;
+	stoppedForNoProgress?: true;
 }
 
 export interface CompactionOutcomeMessage extends CustomMessage<CompactionOutcomeDetails> {
@@ -813,7 +813,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						m.customType === SESSION_SLASH_COMMAND_CUSTOM_TYPE ||
 						m.customType === SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE ||
 						(m.customType === COMPACTION_OUTCOME_CUSTOM_TYPE &&
-							!(isCompactionOutcomeMessage(m) && m.details.includeInContext === true)) ||
+							!(isCompactionOutcomeMessage(m) && m.details.stoppedForNoProgress === true)) ||
 						m.customType === MCP_CONNECTION_OUTCOME_CUSTOM_TYPE ||
 						m.customType === REFINEMENT_OUTCOME_CUSTOM_TYPE
 					) {

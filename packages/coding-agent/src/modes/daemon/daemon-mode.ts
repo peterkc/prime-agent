@@ -2288,6 +2288,7 @@ export class AgentDaemon {
 			}
 			await session.followUp(runnableJob.prompt, undefined, {
 				resumeIfIdle: true,
+				source: "rpc",
 				// A scheduled prompt is machine-triggered, so it must not outrank live human input.
 				priority: "background",
 			});

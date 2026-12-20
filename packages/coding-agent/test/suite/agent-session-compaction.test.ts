@@ -17,6 +17,7 @@ import { getKeybindings, setKeybindings } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../src/config.js";
+import { createAgentSessionMessage } from "../../src/core/agent-messages.js";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import { AgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { collectEntriesForBranchSummary } from "../../src/core/compaction/branch-summarization.js";
@@ -36,6 +37,7 @@ import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
 import { sessionArchivePath } from "../../src/core/session-storage-paths.js";
+import { createBashTool } from "../../src/core/tools/bash.js";
 import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
@@ -60,8 +62,11 @@ type SessionCompactionInternals = {
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck?: boolean,
 		queueAutonomousContinuation?: boolean,
-	) => Promise<boolean>;
-	_runAutoCompaction: (reason: "overflow" | "threshold" | "requested", willRetry: boolean) => Promise<void>;
+	) => Promise<"retry" | "no-retry" | "stopped">;
+	_runAutoCompaction: (
+		reason: "overflow" | "threshold" | "requested",
+		willRetry: boolean,
+	) => Promise<"retry" | "no-retry" | "stopped">;
 	_shouldStopAfterTurn: (context: ShouldStopAfterTurnContext) => boolean | Promise<boolean>;
 	_performCompaction: (options: unknown) => Promise<unknown>;
 	_persistCompactionOutcome: (
@@ -73,6 +78,7 @@ type SessionCompactionInternals = {
 	_invalidatePendingAutoRefineForBranchChange: () => Promise<void>;
 	_continueAfterThresholdCompaction: boolean;
 	_pendingRequestedCompaction?: object;
+	_queueGoalContinuationForThresholdCompaction: (message: AssistantMessage) => boolean;
 };
 
 function internalsOf(harness: Harness): SessionCompactionInternals {
@@ -1378,7 +1384,7 @@ describe("AgentSession compaction", () => {
 		harnesses.push(harness);
 		const internals = internalsOf(harness);
 		const message = setup(harness);
-		const runAutoCompaction = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue();
+		const runAutoCompaction = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue("no-retry");
 
 		await internals._checkCompaction(message, false);
 
@@ -1426,7 +1432,7 @@ describe("AgentSession compaction", () => {
 				successful,
 				largeToolResult(),
 			];
-			const runCompaction = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue();
+			const runCompaction = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue("no-retry");
 			const followUpSpy = vi.spyOn(harness.session.agent, "followUp");
 
 			await internals._checkCompaction(successful, false, queueAutonomousContinuation);
@@ -1519,7 +1525,7 @@ describe("AgentSession compaction", () => {
 			stopReason: "error",
 			errorMessage: "prompt is too long",
 		});
-		const runAutoCompactionSpy = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue();
+		const runAutoCompactionSpy = vi.spyOn(internals, "_runAutoCompaction").mockResolvedValue("no-retry");
 		const compactionErrors: string[] = [];
 		harness.session.subscribe((event) => {
 			if (event.type === "compaction_end" && event.errorMessage) {
@@ -1972,7 +1978,71 @@ describe("AgentSession compaction", () => {
 		},
 	);
 
-	it("#372: background turns get at most one visible refusal each without retrying overflow", async () => {
+	it.each(["agent message", "cron prompt", "queued cron prompt", "extension trigger"])(
+		"#372: a new %s reopens threshold and overflow compaction",
+		async (input) => {
+			const { harness } = await compactionLivelockFixture();
+			await stopCompactionLoop(harness);
+			const { session } = harness;
+			const compactionsBeforeRequest: string[][] = [];
+			const capture = () => {
+				compactionsBeforeRequest.push(
+					harness
+						.eventsOfType("compaction_end")
+						.filter((event) => event.result)
+						.slice(3)
+						.map((event) => event.reason),
+				);
+				vi.setSystemTime(Date.now() + 1);
+			};
+			harness.setResponses([
+				() => {
+					capture();
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+				},
+				() => {
+					capture();
+					return fauxAssistantMessage("Recovered after overflow.");
+				},
+			]);
+			if (input === "agent message") {
+				const message = createAgentSessionMessage({
+					id: "agentmsg_compaction-recovery",
+					source: "agent_message",
+					message: "Continue with new instructions.",
+					target: { activeSessionId: "active-target", sessionId: session.sessionId },
+				});
+				await session.acceptAgentMessagePrompt(message.content, {
+					streamingBehavior: "steer",
+					customMessage: message,
+				});
+			} else if (input === "cron prompt") {
+				await session.promptUntilAccepted("Scheduled work", {
+					streamingBehavior: "followUp",
+					source: "rpc",
+					priority: "background",
+				});
+			} else if (input === "queued cron prompt") {
+				await session.followUp("Scheduled work", undefined, {
+					resumeIfIdle: true,
+					source: "rpc",
+					priority: "background",
+				});
+			} else {
+				await session.sendCustomMessage(
+					{ customType: "test", content: "New work", display: false },
+					{ triggerTurn: true },
+				);
+			}
+			await session.waitForHeadlessIdle();
+
+			const preflight = input === "extension trigger" ? [] : ["threshold"];
+			expect(compactionsBeforeRequest).toEqual([preflight, [...preflight, "overflow"]]);
+			expect(session.messages.map(getMessageText)).toContain("Recovered after overflow.");
+		},
+	);
+
+	it("#372: internal turns get at most one visible refusal each without retrying overflow", async () => {
 		const { harness } = await compactionLivelockFixture();
 		await stopCompactionLoop(harness);
 		const { session } = harness;
@@ -1985,14 +2055,12 @@ describe("AgentSession compaction", () => {
 			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
 		};
 		harness.setResponses([overflow, overflow, overflow]);
-		await session.followUp("Cron work", undefined, { priority: "background", resumeIfIdle: true });
-		await session.waitForHeadlessIdle();
-		for (const content of ["First extension trigger", "Second extension trigger"]) {
-			await session.sendCustomMessage({ customType: "test", content, display: false }, { triggerTurn: true });
+		for (const content of ["First continuation", "Second continuation", "Third continuation"]) {
+			await session.prompt(content, { internalPrompt: true, suppressAutonomousContinuation: true });
 			await session.waitForHeadlessIdle();
 		}
 
-		expect(noticeCounts).toEqual([2, 2, 3]);
+		expect(noticeCounts).toEqual([2, 3, 4]);
 		expect(harness.faux.state.callCount).toBe(9);
 		expect(
 			harness
@@ -2007,8 +2075,8 @@ describe("AgentSession compaction", () => {
 		).toMatchObject([
 			{ reason: "threshold", willRetry: false },
 			{ reason: "threshold", willRetry: false },
-			{ reason: "overflow", willRetry: false },
-			{ reason: "overflow", willRetry: false },
+			{ reason: "threshold", willRetry: false },
+			{ reason: "threshold", willRetry: false },
 		]);
 	});
 
@@ -2033,10 +2101,8 @@ describe("AgentSession compaction", () => {
 				return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 			},
 		]);
-		await harness.session.sendCustomMessage(
-			{ customType: "test", content: "Ask the model to compact.", display: false },
-			{ triggerTurn: true },
-		);
+		harness.session.setAutoCompactionEnabled(false);
+		await harness.session.prompt("Ask the model to compact.", { internalPrompt: true });
 		await harness.session.waitForHeadlessIdle();
 
 		expect(scheduled).toBe(true);
@@ -2049,7 +2115,7 @@ describe("AgentSession compaction", () => {
 		});
 	});
 
-	it("#372: refusing overflow compaction does not fail or retry an active goal", async () => {
+	it.each([false, true])("#372: only explicit resume reopens goal compaction (paused: %s)", async (paused) => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const sessionRef: { current?: AgentSession } = {};
 		const harness = await createHarness({
@@ -2089,6 +2155,93 @@ describe("AgentSession compaction", () => {
 		});
 		expect(readSavedGoal(harness)).toMatchObject({ status: "active" });
 		expect(harness.session.goalState.lastError).toBeUndefined();
+
+		const requestCompaction = () => {
+			vi.setSystemTime(Date.now() + 1);
+			return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+		};
+		harness.setResponses([requestCompaction]);
+		expect(internalsOf(harness)._queueGoalContinuationForThresholdCompaction(createAssistant(harness))).toBe(true);
+		harness.session.resumeQueuedWork();
+		await harness.session.waitForHeadlessIdle();
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "requested",
+			errorMessage: expect.stringMatching(compactionStopNotice),
+			willRetry: false,
+		});
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(3);
+
+		if (paused) await harness.session.promptFromGoalEditor("/goal pause");
+		harness.setResponses([requestCompaction, fauxAssistantMessage("Resumed goal work.")]);
+		await harness.session.promptFromGoalEditor("/goal resume");
+		await harness.session.waitForHeadlessIdle();
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(4);
+		expect(harness.session.messages.map(getMessageText)).toContain("Resumed goal work.");
+	});
+
+	it("#372: a new goal kickoff reopens compaction before its first turn", async () => {
+		const sessionRef: { current?: AgentSession } = {};
+		const { harness } = await compactionLivelockFixture(450, undefined, [createFauxIpythonTool(sessionRef)]);
+		sessionRef.current = harness.session;
+		await stopCompactionLoop(harness);
+		const compactionsAtKickoff: number[] = [];
+		harness.setResponses([
+			goalDraftResponse(),
+			() => {
+				compactionsAtKickoff.push(harness.eventsOfType("compaction_end").filter((event) => event.result).length);
+				return fauxAssistantMessage("Started the new goal.");
+			},
+		]);
+		await confirmCompactionGoal(harness, "finish the artifact", 1);
+		await harness.session.waitForHeadlessIdle();
+		expect(compactionsAtKickoff).toEqual([4]);
+	});
+
+	it.each([false, true])("#372: bash spill paths do not count as progress (new output: %s)", async (changes) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let version = "first";
+		const bashTool = createBashTool(process.cwd(), {
+			operations: {
+				exec: async (_command, _cwd, { onData }) => {
+					onData(Buffer.from(`line\n`.repeat(3000) + version));
+					return { exitCode: 0 };
+				},
+			},
+		});
+		const spillPaths: string[] = [];
+		onTestFinished(() => {
+			for (const path of spillPaths) rmSync(path, { force: true });
+		});
+		const spillTool: typeof bashTool = {
+			...bashTool,
+			async execute(...args) {
+				const result = await bashTool.execute(...args);
+				const path = result.details?.fullOutputPath;
+				if (!path) throw new Error("Expected the bash tool to spill output");
+				spillPaths.push(path);
+				return result;
+			},
+		};
+		const harness = await createHarness({
+			persistSession: true,
+			settings: { compaction: { enabled: true, reserveTokens: 3000, keepRecentTokens: 1 } },
+			models: [{ id: "faux-1", contextWindow: 4500 }],
+			extensionFactories: [extensionCompaction()],
+			tools: [spillTool],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			...Array.from({ length: 8 }, (_, index) => () => {
+				vi.setSystemTime(Date.now() + 1);
+				if (changes && index === 3) version = "other";
+				return fauxAssistantMessage(fauxToolCall("bash", { command: "cat large.txt" }), { stopReason: "toolUse" });
+			}),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		await harness.session.prompt("Read the large file.");
+		await harness.session.waitForHeadlessIdle();
+		expect(new Set(spillPaths).size).toBe(changes ? 7 : 4);
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
 	});
 
 	it.each([
@@ -3028,7 +3181,7 @@ describe("AgentSession compaction", () => {
 			).resolves.toBe(true);
 			const compacted = await internals._checkCompaction(createAssistant(harness));
 
-			expect(compacted).toBe(false); // no retry needed
+			expect(compacted).toBe("no-retry"); // no retry needed
 			expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
 			expect(harness.eventsOfType("compaction_start").at(-1)).toMatchObject({
 				reason: "requested",
@@ -3059,7 +3212,7 @@ describe("AgentSession compaction", () => {
 				skipAbortedCheck,
 			);
 
-			expect(compacted).toBe(false);
+			expect(compacted).toBe("no-retry");
 			expect(harness.session.handleCompactHostRequest("compact.status").scheduled).toBe(false);
 			expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);
 		});
@@ -3121,7 +3274,7 @@ describe("AgentSession compaction", () => {
 			const compacted = await internalsOf(harness)._checkCompaction(overflow);
 			await vi.advanceTimersByTimeAsync(100);
 
-			expect(compacted).toBe(true); // willRetry
+			expect(compacted).toBe("retry");
 			// The overflow run consumes the request, including its instructions.
 			expect(harness.eventsOfType("compaction_start").at(-1)).toMatchObject({
 				reason: "overflow",
@@ -3151,7 +3304,7 @@ describe("AgentSession compaction", () => {
 			const compacted = await internals._checkCompaction(createAssistant(harness));
 			await vi.advanceTimersByTimeAsync(100);
 
-			expect(compacted).toBe(false);
+			expect(compacted).toBe("no-retry");
 			expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toContain("skipped");
 			expect(continueSpy).toHaveBeenCalledTimes(1);
 		});

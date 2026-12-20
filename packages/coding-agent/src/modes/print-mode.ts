@@ -119,8 +119,15 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();
+		const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
+		if (
+			compactionOutcomes.some(
+				({ details }) => details.outcome === "skipped" && details.stoppedForNoProgress === true,
+			)
+		) {
+			exitCode = 1; // The no-progress governor halted the run, rather than just skipping a compaction.
+		}
 		if (mode === "text") {
-			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
 			if (primary?.role === "assistant") {
 				if (primary.stopReason === "error" || primary.stopReason === "aborted") {
 					console.error(primary.errorMessage || `Request ${primary.stopReason}`);

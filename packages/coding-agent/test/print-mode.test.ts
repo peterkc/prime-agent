@@ -227,6 +227,23 @@ describe("selectHeadlessTerminalResult", () => {
 
 describe("runPrintMode exit codes", () => {
 	it.each([
+		["text", "threshold"],
+		["text", "overflow"],
+		["json", "threshold"],
+		["json", "overflow"],
+	] as const)("#372: exits 1 in %s mode when the governor stops %s compaction", async (mode, reason) => {
+		const stop = createCompactionOutcomeMessage("Auto-compaction stopped", {
+			reason,
+			outcome: "skipped",
+			stoppedForNoProgress: true,
+		});
+		const runtimeHost = createRuntimeHost([stop]);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(run(runtimeHost, { mode })).resolves.toBe(1);
+	});
+
+	it.each([
 		["assistant output", () => [createAssistantMessage({ text: "done" })], 0],
 		["a successful session command result", () => [sessionCommandResult("No active goal.", true)], 0],
 		["a failed session command result", () => [sessionCommandResult("Command failed: bad arguments", false)], 1],
