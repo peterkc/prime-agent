@@ -481,7 +481,7 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 		expect(result).toEqual([
 			expect.objectContaining({
 				status: "done",
-				answer_preview: expect.stringContaining("RLM_DEPTH=2, RLM_MAX_DEPTH=2"),
+				answer_preview: expect.stringContaining("depth=2, rlmMaxDepth=2"),
 			}),
 		]);
 		expect(globSync("lead.jsonl.rlm/*/*.jsonl.rlm/*/*.jsonl.rlm", { cwd: dir })).toEqual([]);
@@ -503,9 +503,9 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 				const reopened = await f.open();
 				f.faux.setResponses([toolCell(depthProbe), fauxAssistantMessage("ack")]);
 				await reopened.session.prompt("execute depth check");
-				expect(output(reopened.session)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+				expect(output(reopened.session)).toContain(`depth=${depth}, rlmMaxDepth=${limit}`);
 			} else {
-				expect(await f.cell(depthProbe)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+				expect(await f.cell(depthProbe)).toContain(`depth=${depth}, rlmMaxDepth=${limit}`);
 			}
 			expect(existsSync(`${f.descriptor.sessionPath}.rlm-children.json`)).toBe(false);
 			expect(existsSync(`${f.descriptor.sessionPath}.rlm`)).toBe(false);

@@ -55,6 +55,8 @@ export interface ResourceExtensionPaths {
 }
 
 export interface ResourceLoaderReloadOptions {
+	/** A global-only set already loaded for this cwd's native trust decision. */
+	preTrustExtensions?: LoadExtensionsResult;
 	resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Promise<boolean>;
 }
 
@@ -553,7 +555,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			clearExtensionCache();
 		}
 
-		let preTrustExtensions: LoadExtensionsResult | undefined;
+		let preTrustExtensions = options?.preTrustExtensions;
 		if (options?.resolveProjectTrust) {
 			preTrustExtensions = await this.loadProjectTrustExtensions();
 			const projectTrusted = await options.resolveProjectTrust({ extensionsResult: preTrustExtensions });

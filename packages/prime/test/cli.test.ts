@@ -335,6 +335,15 @@ describe("CLI HTTP dispatcher", () => {
 	);
 });
 
+it("pi-n5ryg.69.3: the packaged entry does not inherit RLM_MAX_DEPTH", async () => {
+	vi.stubEnv("RLM_MAX_DEPTH", "0");
+	let seen: string | undefined = "not called";
+	await run([], async () => {
+		seen = process.env.RLM_MAX_DEPTH;
+	});
+	expect(seen).toBeUndefined();
+});
+
 it("pi-n5ryg.69.3: reports the stack of a non-daemon startup error", async () => {
 	const log = vi.spyOn(console, "error").mockImplementation(() => {});
 	function failDuringStartup(): never {
@@ -586,7 +595,7 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 	});
 
 	it.each([true, false, "blank"] as const)(
-		"AC-22: direct and hosted paths respect saved project selection (%s)",
+		"AC-22: only direct startup considers project settings before AC-9 (%s)",
 		(mode) => {
 			const cwd = join(dir, "project");
 			const shared = join(dir, ".prime", "agent");
@@ -603,12 +612,83 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 			// Launch outside the session cwd; relative settings must still resolve from the session cwd.
 			startDaemon({}, [], join(dir, "daemon-launch"));
 			const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
-			expect(opened.sessionPath).toContain(`${expected}/`);
+			expect(opened.sessionPath).toContain(`${product}/`);
 			const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId]));
 			expect(restarted.sessionPath).toBe(opened.sessionPath);
-			if (mode !== true) expect(existsSync(target)).toBe(false);
+			expect(existsSync(target)).toBe(false);
 		},
 	);
+
+	it("AC-22: the final native refusal defeats a saved approval before a fork writes", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const target = join(cwd, "project-transcripts");
+		seedModel(shared);
+		put(join(cwd, ".prime", "agent", "settings.json"), JSON.stringify({ sessionDir: target }));
+		new ProjectTrustStore(shared).set(cwd, true);
+		const visits = join(dir, "trust-visits");
+		put(
+			join(shared, "extensions", "project-trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", () => {
+	appendFileSync(${JSON.stringify(visits)}, "decision\\n");
+	return { trusted: "no" };
+});`,
+		);
+		const original = SessionManager.create(cwd, join(dir, "source"));
+		original.appendMessage({ role: "user", content: "fork fixture", timestamp: 0 });
+		const selected = rpcData("get_state", ["--fork", original.getSessionFile()!]);
+		expect(selected.sessionFile).toContain(`${join(dir, ".pi-agent", "sessions")}/`);
+		expect(existsSync(selected.sessionFile)).toBe(true);
+		expect(existsSync(target)).toBe(false);
+		expect(readFileSync(visits, "utf8")).toBe("decision\n");
+	});
+
+	it("AC-22: an unselected shared sessionDir cannot move direct or hosted transcripts", () => {
+		const shared = join(dir, ".prime", "agent");
+		const ignored = join(dir, "shared-transcripts");
+		seedModel(shared);
+		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
+		const root = join(dir, ".pi-agent", "sessions");
+		expect(rpcData("get_state", []).sessionFile).toContain(`${root}/`);
+		startDaemon({});
+		const hosted = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+		expect(hosted.sessionPath).toContain(`${root}/`);
+		expect(existsSync(ignored)).toBe(false);
+	});
+
+	it("AC-22: a relative sessionDir in an explicitly selected settings file uses the descriptor cwd", () => {
+		const settings = join(dir, "selected-settings.json");
+		const cwd = join(dir, "project");
+		const alternate = join(dir, "other-cwd");
+		put(settings, '{"sessionDir":"./selected-transcripts"}');
+		mkdirSync(join(cwd, "resources"), { recursive: true });
+		put(join(alternate, "resources"), "not a directory in the requesting shell");
+		seedModel(join(dir, ".prime", "agent"));
+		const env = { PI_AGENT_SETTINGS_FILE: settings, PI_AGENT_PROJECT_DIR: "resources" };
+		const target = join(cwd, "selected-transcripts");
+		expect(rpcData("get_state", [], env).sessionFile).toContain(`${target}/`);
+		startDaemon(env, [], alternate);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(opened.sessionPath).toContain(`${target}/`);
+		const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId], env, "", alternate));
+		expect(restarted.sessionPath).toBe(opened.sessionPath);
+		expect(readFileSync(join(alternate, "resources"), "utf8")).toContain("not a directory");
+	});
+
+	it("AC-22: a mistyped session-dir flag gives a one-line refusal before startup", () => {
+		const bad = join(dir, "wrong-session-dir");
+		put(bad, "marker");
+		const result = launch(["--mode", "rpc", "--session-dir", bad]);
+		expect(result.status).toBe(1);
+		expect(result.stderr.trim().split("\n")).toEqual([
+			expect.stringContaining("--session-dir must name a directory"),
+		]);
+		expect(existsSync(join(dir, ".pi-agent"))).toBe(false);
+		expect(existsSync(join(dir, ".prime"))).toBe(false);
+		expect(readFileSync(bad, "utf8")).toBe("marker");
+	});
 
 	it("AC-22: a daemon refuses mismatched locations before create, prompt or restart", () => {
 		const shared = join(dir, ".prime", "agent");

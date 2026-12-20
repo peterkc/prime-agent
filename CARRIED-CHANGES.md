@@ -41,13 +41,16 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/rpc.test.ts`
   - `packages/coding-agent/test/sdk-host-hooks.test.ts`
   - `packages/coding-agent/test/sdk-session-manager.test.ts`
+  - `packages/coding-agent/test/session-manager/file-operations.test.ts`
   - `packages/coding-agent/test/settings-manager.test.ts`
   - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
   - `packages/coding-agent/vitest.config.ts`
 - **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
   Keep compatible resources in the selected shared agent folder. Route sessions,
   daemon and kernel state, and changelog-notice markers to the private product
-  home. Honor explicit store paths and project trust in the native consumers.
+  home. Resolve its location sources together. Honor final native project trust
+  before selecting a direct session folder. Do not use shared settings to move
+  the transcripts out of the private home.
   Do not run pi startup migrations against shared or project files. Refuse daemon
   commands before dispatch if the client's resolved locations differ. Do not let
   a parent kernel select another product's harness state.

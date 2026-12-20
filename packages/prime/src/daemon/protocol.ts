@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
-import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { checkLocationOverrides, getProductHome } from "@earendil-works/pi-coding-agent";
+import {
+	getDaemonSocket,
+	type ResolvedLocations,
+	readSelectedSettingsSessionDir,
+	resolveLocations,
+} from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { MeshSession } from "./cotal.ts";
@@ -23,7 +27,7 @@ const features = ["create_thinking", "list_children", "matching_locations"] as c
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
-export const socketPath = () => join(getProductHome(), "daemon", "sdk-v1.sock");
+export const socketPath = getDaemonSocket;
 const text = Type.String({ minLength: 1 });
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
@@ -103,6 +107,7 @@ export type WorkerCommand =
 	| {
 			type: "open";
 			descriptor: Descriptor;
+			locations: ResolvedLocations;
 			mode: OpenMode;
 			recovering?: true;
 			mesh?: { root?: string };
@@ -167,14 +172,46 @@ const reply = Type.Union([
 
 /** These commands can start or replace a worker or send it input. */
 export function requiresMatchingLocations(command: Command): boolean {
-	return command.type === "create" || command.type === "prompt" || command.type === "restart";
+	return (
+		command.type === "create" ||
+		command.type === "prompt" ||
+		command.type === "restart" ||
+		command.type === "wait_for_idle" ||
+		command.type === "abort"
+	);
+}
+
+/** Project-relative selectors travel unresolved; only the daemon knows an existing worker's cwd. */
+export function workerLocationFrame(locations: ResolvedLocations) {
+	const sessionSetting =
+		locations.sessionRoot.layout === "flat" ? undefined : readSelectedSettingsSessionDir(locations.files.settings);
+	const files = Object.fromEntries(
+		Object.entries(locations.files).flatMap(([key, value]) => [
+			[key, value.path],
+			[`${key}Source`, value.source],
+		]),
+	);
+	return {
+		...files,
+		agentDir: locations.agent.path,
+		productHome: locations.product.path,
+		project: locations.project.path,
+		sessions: locations.sessionRoot.path,
+		sessionLayout: locations.sessionRoot.layout,
+		sessionSource: locations.sessionRoot.source,
+		kernelVenv: locations.kernelVenv.path,
+		kernelVenvSource: locations.kernelVenv.source,
+		kernelPython: locations.kernelPython.path,
+		kernelPythonSource: locations.kernelPython.source,
+		...(sessionSetting?.trim() ? { sessionSetting } : {}),
+	};
 }
 
 /** One connection, one request. Losing a result never causes another send. */
 export async function request(command: Command): Promise<unknown> {
-	const selected = checkLocationOverrides(command.type === "create" ? command.cwd : process.cwd());
-	const locations = requiresMatchingLocations(command) ? selected : undefined;
-	const socket = createConnection(socketPath());
+	const selected = requiresMatchingLocations(command) ? resolveLocations() : undefined;
+	const locations = selected && workerLocationFrame(selected);
+	const socket = createConnection(selected?.daemonSocket ?? socketPath());
 	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let sent = false;
 	const id = randomUUID();

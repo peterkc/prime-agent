@@ -5,11 +5,12 @@ import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
-	getAgentDir,
 	ModelRuntime,
+	type ResolvedLocations,
 	resolveCliModel,
 	SessionManager,
 	SettingsManager,
+	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
@@ -499,71 +500,14 @@ export async function serveWorker(channel: WorkerChannel) {
 	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
+	let locations: ResolvedLocations | undefined;
 	await serveWorkerIpc(
 		channel,
-		async (command) => {
-			if (command.type === "mesh_deliver") {
-				const entry = meshRecipients.get(command.sessionId);
-				await entry?.ready;
-				const recipient = entry?.current();
-				if (!recipient?.runtime) throw new Error("Mesh recipient is not currently hosted");
-				await deliverCotalMessage(
-					recipient.runtime,
-					recipient.endpoint,
-					command.delivery,
-					command.cotalId,
-					command.mode,
-				);
-				return { persisted: true };
-			}
-			if (command.type === "open") {
-				opening = ModelRuntime.create().then((modelRuntime) =>
-					openHostedSession({
-						descriptor: command.descriptor,
-						recovering: command.recovering,
-						modelRuntime,
-						agentDir: getAgentDir(),
-						inputController,
-						peers,
-						mode: command.mode,
-						syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
-						reportName: (endpoint) => {
-							void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
-								console.error(`Could not report session rename: ${String(error)}`);
-							});
-						},
-						mesh: command.mesh && { ...mesh, root: command.mesh.root },
-					}),
-				);
-				try {
-					hosted = await opening;
-					return { opened: true, endpoint: hosted.current().endpoint } satisfies WorkerOpened;
-				} finally {
-					opening = undefined;
-				}
-			}
-			if (!hosted) throw new DaemonError("command_not_dispatched", "Session is not available");
-			const { session } = hosted;
-			switch (command.type) {
-				case "prompt":
-					return new Promise((resolve, reject) => {
-						void session
-							.prompt(command.message, {
-								source: "rpc",
-								streamingBehavior: "followUp",
-								preflightResult: (disposition) => resolve({ disposition }),
-							})
-							.catch(reject);
-					});
-				case "family_deliver":
-					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
-				case "abort":
-					await session.abort({ reason: "user-stop" });
-					return { aborted: true };
-				case "wait_for_idle":
-					await inputController.waitForIdle();
-					return { text: session.getLastAssistantText() };
-			}
+		(command) => {
+			if (command.type === "open") locations = command.locations;
+			const selected = locations;
+			if (!selected) throw new DaemonError("command_not_dispatched", "Session locations are not available");
+			return withResolvedLocations(selected, () => handleWorkerCommand(command, selected));
 		},
 		async () => {
 			for (const waiter of pending.values())
@@ -571,7 +515,8 @@ export async function serveWorker(channel: WorkerChannel) {
 			// Refuse recovery before waiting for a disconnected open to release its lease.
 			inputController.suspend("restart");
 			await opening?.catch(() => {});
-			await hosted?.close("restart");
+			const selected = locations;
+			if (selected) await withResolvedLocations(selected, () => hosted?.close("restart"));
 		},
 		(reply) => {
 			const waiter = pending.get(reply.id);
@@ -579,6 +524,74 @@ export async function serveWorker(channel: WorkerChannel) {
 			else waiter?.reject(new DaemonError(reply.code, reply.error));
 		},
 	);
+
+	async function handleWorkerCommand(command: WorkerCommand, locations: ResolvedLocations): Promise<unknown> {
+		if (command.type === "mesh_deliver") {
+			const entry = meshRecipients.get(command.sessionId);
+			await entry?.ready;
+			const recipient = entry?.current();
+			if (!recipient?.runtime) throw new Error("Mesh recipient is not currently hosted");
+			await deliverCotalMessage(
+				recipient.runtime,
+				recipient.endpoint,
+				command.delivery,
+				command.cotalId,
+				command.mode,
+			);
+			return { persisted: true };
+		}
+		if (command.type === "open") {
+			opening = ModelRuntime.create({
+				authPath: locations.files.auth.path,
+				modelsPath: locations.files.models.path,
+			}).then((modelRuntime) =>
+				openHostedSession({
+					descriptor: command.descriptor,
+					recovering: command.recovering,
+					modelRuntime,
+					agentDir: locations.agent.path,
+					inputController,
+					peers,
+					mode: command.mode,
+					syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
+					reportName: (endpoint) => {
+						void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
+							console.error(`Could not report session rename: ${String(error)}`);
+						});
+					},
+					mesh: command.mesh && { ...mesh, root: command.mesh.root },
+				}),
+			);
+			try {
+				hosted = await opening;
+				return { opened: true, endpoint: hosted.current().endpoint } satisfies WorkerOpened;
+			} finally {
+				opening = undefined;
+			}
+		}
+		if (!hosted) throw new DaemonError("command_not_dispatched", "Session is not available");
+		const { session } = hosted;
+		switch (command.type) {
+			case "prompt":
+				return new Promise((resolve, reject) => {
+					void session
+						.prompt(command.message, {
+							source: "rpc",
+							streamingBehavior: "followUp",
+							preflightResult: (disposition) => resolve({ disposition }),
+						})
+						.catch(reject);
+				});
+			case "family_deliver":
+				return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
+			case "abort":
+				await session.abort({ reason: "user-stop" });
+				return { aborted: true };
+			case "wait_for_idle":
+				await inputController.waitForIdle();
+				return { text: session.getLastAssistantText() };
+		}
+	}
 }
 if (import.meta.main) {
 	await serveWorker(process);

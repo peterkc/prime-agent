@@ -695,3 +695,129 @@ test("AC-22: project settings follow only the independently configured folder an
 	const trusted = publicApi.SettingsManager.create(cwd, agent, { projectTrusted: true });
 	expect(trusted.getProjectSettings()).toMatchObject({ theme: "light", sessionDir: "marked" });
 });
+
+describe("pi-n5ryg.69.3: the location resolver", () => {
+	const overrides = [
+		["CODING_AGENT_DIR", "directory", (result: config.ResolvedLocations) => result.agent],
+		["HOME", "directory", (result: config.ResolvedLocations) => result.product],
+		["PROJECT_DIR", "directory", (result: config.ResolvedLocations) => result.project],
+		["CODING_AGENT_SESSION_DIR", "directory", (result: config.ResolvedLocations) => result.sessionRoot],
+		["SETTINGS_FILE", "output", (result: config.ResolvedLocations) => result.files.settings],
+		["AUTH_FILE", "output", (result: config.ResolvedLocations) => result.files.auth],
+		["MODELS_FILE", "input", (result: config.ResolvedLocations) => result.files.models],
+		["MCP_CONFIG", "input", (result: config.ResolvedLocations) => result.files.mcp],
+		["MESH_DIR", "directory", (result: config.ResolvedLocations) => result.files.mesh],
+		["SKILLS_DIR", "directory", (result: config.ResolvedLocations) => result.files.skills],
+		["EXTENSIONS_DIR", "directory", (result: config.ResolvedLocations) => result.files.extensions],
+		["KERNEL_VENV", "directory", (result: config.ResolvedLocations) => result.kernelVenv],
+		["KERNEL_PYTHON", "input", (result: config.ResolvedLocations) => result.kernelPython],
+	] as const;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "pi-location-"));
+		vi.stubEnv("HOME", tempDir);
+		for (const [suffix] of overrides) vi.stubEnv(`PI_AGENT_${suffix}`, undefined);
+	});
+	afterEach(() => vi.unstubAllEnvs());
+
+	test.each(overrides)("selects a valid %s override and refuses the wrong kind", (suffix, kind, get) => {
+		const path = join(tempDir!, "selected");
+		const wrong = join(tempDir!, "wrong");
+		const variable = `PI_AGENT_${suffix}`;
+		if (kind === "directory") writeFileSync(wrong, "not a directory");
+		else mkdirSync(wrong);
+		if (kind === "input") writeFileSync(path, "fixture");
+		vi.stubEnv(variable, path);
+		expect(get(config.resolveLocations())).toMatchObject({ path, source: "environment" });
+		if (kind !== "input") expect(existsSync(path)).toBe(false);
+		vi.stubEnv(variable, wrong);
+		expect(() => config.resolveLocations()).toThrow(variable);
+		vi.stubEnv(variable, " ");
+		expect(() => config.resolveLocations()).toThrow(variable);
+		if (kind === "input") {
+			vi.stubEnv(variable, join(tempDir!, "missing"));
+			expect(() => config.resolveLocations()).toThrow(variable);
+		}
+	});
+
+	test("keeps shared and private defaults apart and ignores the other build", () => {
+		for (const [suffix] of overrides) vi.stubEnv(`PRIME_AGENT_${suffix}`, join(tempDir!, "foreign"));
+		vi.stubEnv("RLM_AGENT_DIR", join(tempDir!, "foreign"));
+		const agent = join(tempDir!, ".prime", "agent");
+		const home = join(tempDir!, ".pi-agent");
+		const result = config.resolveLocations();
+		for (const [suffix, , get] of overrides) expect(get(result).source, suffix).toBe("default");
+		expect(result).toMatchObject({
+			agent: { path: agent },
+			product: { path: home },
+			project: { path: ".prime/agent" },
+			daemonSocket: join(home, "daemon", "sdk-v1.sock"),
+			trustStore: join(agent, "trust.json"),
+			sessionArtifacts: join(agent, "session-artifacts"),
+			harness: join(agent, "harness"),
+			kernelJournals: join(home, "kernel-journals"),
+			changelogVersions: join(home, "changelog-versions.json"),
+			kernelVenv: { path: join(home, "kernel-venv") },
+			sessionRoot: { path: join(home, "sessions"), layout: "per-project" },
+			files: {
+				settings: { path: join(agent, "settings.json") },
+				auth: { path: join(agent, "auth.json") },
+				models: { path: join(agent, "models.json") },
+				mcp: { path: join(agent, "mcp.json") },
+				mesh: { path: join(agent, "mesh") },
+				skills: { path: join(agent, "skills") },
+				extensions: { path: join(agent, "extensions") },
+			},
+		});
+	});
+
+	test("keeps flag winners and explicit layout even at the default pathname", () => {
+		const wrong = join(tempDir!, "file");
+		writeFileSync(wrong, "wrong kind");
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", wrong);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", wrong);
+		const agent = join(tempDir!, "flag-agent");
+		const defaultDir = join(tempDir!, ".pi-agent", "sessions");
+		const current = config.resolveLocations({ agentDir: agent, agentSource: "flag", sessionDirFlag: defaultDir });
+		expect(current.agent).toEqual({ path: agent, source: "flag" });
+		expect(current.sessionRoot).toEqual({ path: defaultDir, source: "flag", layout: "flat" });
+		expect(() => config.resolveLocations({ agentDir: agent, sessionDirFlag: wrong })).toThrow("--session-dir");
+		config.withResolvedLocations(current, () => {
+			expect(config.getAgentDir()).toBe(agent);
+			expect(config.getSessionDirOverride()).toBe(defaultDir);
+		});
+	});
+
+	test.each([
+		["shared settings", undefined, undefined, "default"],
+		["project wins", "local", "chosen", "project settings"],
+		["blank project", " ", "chosen", "selected settings"],
+		["selected settings", undefined, "chosen", "selected settings"],
+	] as const)("uses the correct session source for %s", (_label, project, selected, source) => {
+		const cwd = join(tempDir!, "project");
+		const shared = join(tempDir!, ".prime", "agent");
+		mkdirSync(shared, { recursive: true });
+		writeFileSync(join(shared, "settings.json"), '{"sessionDir":"shared"}');
+		if (selected !== undefined) {
+			const file = join(tempDir!, "chosen.json");
+			writeFileSync(file, JSON.stringify({ sessionDir: selected }));
+			vi.stubEnv("PI_AGENT_SETTINGS_FILE", file);
+		}
+		const actual = config.resolveSessionLocation(config.resolveLocations(), cwd, project);
+		expect(actual.source).toBe(source);
+		if (source === "default") expect(actual.layout).toBe("per-project");
+		else expect(actual.path).toBe(join(cwd, source === "project settings" ? "local" : "chosen"));
+	});
+
+	test("refuses a winning settings directory that names a file", () => {
+		const bad = join(tempDir!, "file");
+		const file = join(tempDir!, "settings.json");
+		writeFileSync(bad, "not a directory");
+		writeFileSync(file, '{"sessionDir":"./file"}');
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", file);
+		const locations = config.resolveLocations();
+		expect(() => config.resolveSessionLocation(locations, tempDir!)).toThrow("Selected settings sessionDir");
+		expect(() => config.resolveSessionLocation(locations, tempDir!, "./file")).toThrow("Project sessionDir");
+		expect(config.resolveSessionLocation(locations, tempDir!, "./usable").path).toBe(join(tempDir!, "usable"));
+	});
+});

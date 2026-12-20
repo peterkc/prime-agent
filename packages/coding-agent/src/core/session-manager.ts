@@ -29,7 +29,15 @@ import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
-import { APP_NAME, getProductHome, getSessionDirOverride, getSessionsDir } from "../config.ts";
+import {
+	APP_NAME,
+	getProductHome,
+	getSessionDirOverride,
+	getSessionLocation,
+	getSessionsDir,
+	projectSessionLocation,
+	type SessionLocation,
+} from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
 	type BashExecutionMessage,
@@ -617,17 +625,15 @@ export function buildSessionContext(
  * Encodes cwd into a safe directory name under the product home's sessions folder.
  */
 export function getDefaultSessionDirPath(cwd: string): string {
-	const resolvedCwd = resolvePath(cwd);
-	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	return join(getProductHome(), "sessions", safePath);
+	return projectSessionLocation(
+		{ path: join(getProductHome(), "sessions"), source: "default", layout: "per-project" },
+		resolvePath(cwd),
+	).path;
 }
 
-export function getDefaultSessionDir(cwd: string): string {
-	const sessionDir = getDefaultSessionDirPath(cwd);
-	if (!existsSync(sessionDir)) {
-		mkdirSync(sessionDir, { recursive: true });
-	}
-	return sessionDir;
+function sessionLocation(cwd: string, sessionDir?: string): SessionLocation {
+	if (sessionDir) return { path: normalizePath(sessionDir), source: "caller", layout: "flat" };
+	return getSessionLocation(resolvePath(cwd));
 }
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
@@ -1052,13 +1058,9 @@ export class SessionManager {
 	) {
 		this.storage = persist ? (storage ?? newSessionOptions?.storage) : undefined;
 		this.cwd = resolvePath(cwd);
-		const defaultSessionDir = getDefaultSessionDirPath(this.cwd);
-		// The cwd's own default directory counts as default storage, as in list() and continueRecent().
-		this.customSessionDir =
-			customSessionDir && !pathsEqual(customSessionDir, defaultSessionDir)
-				? normalizePath(customSessionDir)
-				: undefined;
-		this.sessionDir = persist ? (this.customSessionDir ?? defaultSessionDir) : "";
+		const location = persist ? sessionLocation(this.cwd, customSessionDir) : undefined;
+		this.customSessionDir = location?.layout === "flat" ? location.path : undefined;
+		this.sessionDir = location?.path ?? "";
 		this.persist = persist;
 		if (this.storage) {
 			this.storage.prepareDirectory(this.sessionDir);
@@ -1940,18 +1942,13 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static continueRecent(cwd: string, sessionDir?: string, storage?: SessionStorageBackend): SessionManager {
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
 		if (storage) {
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
 			const recent = sortSessionInfos(storage.list(dir)).find((info) => pathsEqual(info.cwd, resolvePath(cwd)));
-			return new SessionManager(cwd, dir, recent?.path, true, undefined, undefined, storage);
+			return new SessionManager(cwd, sessionDir, recent?.path, true, undefined, undefined, storage);
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
-		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
-		if (mostRecent) {
-			return new SessionManager(cwd, sessionDir, mostRecent, true);
-		}
-		return new SessionManager(cwd, sessionDir, undefined, true);
+		const mostRecent = findMostRecentSession(dir, layout === "flat" ? cwd : undefined);
+		return new SessionManager(cwd, sessionDir, mostRecent ?? undefined, true);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
@@ -1986,11 +1983,7 @@ export class SessionManager {
 			throw new Error(`Cannot fork: source session has no header: ${resolvedSourcePath}`);
 		}
 
-		const dir = sessionDir
-			? normalizePath(sessionDir)
-			: options?.storage
-				? getDefaultSessionDirPath(resolvedTargetCwd)
-				: getDefaultSessionDir(resolvedTargetCwd);
+		const dir = sessionLocation(resolvedTargetCwd, sessionDir).path;
 		if (options?.storage) {
 			options.storage.prepareDirectory(dir);
 		} else if (!existsSync(dir)) {
@@ -2048,11 +2041,11 @@ export class SessionManager {
 	 */
 	static findById(cwd: string, id: string, sessionDir?: string, storage?: SessionStorageBackend): string | undefined {
 		if (storage) {
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
+			const dir = sessionLocation(cwd, sessionDir).path;
 			return storage.list(dir).find((info) => info.id === id && pathsEqual(info.cwd, resolvePath(cwd)))?.path;
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
+		const filterCwd = layout === "flat";
 		const resolvedCwd = resolvePath(cwd);
 
 		try {
@@ -2085,13 +2078,13 @@ export class SessionManager {
 	): Promise<SessionInfo[]> {
 		if (storage) {
 			signal?.throwIfAborted();
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
+			const dir = sessionLocation(cwd, sessionDir).path;
 			const sessions = sortSessionInfos(storage.list(dir).filter((info) => pathsEqual(info.cwd, resolvePath(cwd))));
 			onProgress?.(sessions.length, sessions.length, sessions);
 			return sessions;
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
+		const filterCwd = layout === "flat";
 		const resolvedCwd = resolvePath(cwd);
 		const includeSession = (session: SessionInfo) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
 		const progress: SessionListProgress | undefined = onProgress

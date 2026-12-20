@@ -347,6 +347,7 @@ print(result.output.strip())
 		const { cell, dir } = await host(false);
 		const interpreter = join(dir, "broken-python");
 		const venv = join(dir, "unused-venv");
+		writeFileSync(interpreter, `#!${python}\nraise ImportError("fixture lacks runtime")\n`, { mode: 0o700 });
 		vi.stubEnv(pythonVariable, interpreter);
 		vi.stubEnv(venvVariable, venv);
 		const result = await cell("42");
@@ -1308,7 +1309,7 @@ finally:
 	it.each(["unset", "missing", "without-runtime"] as const)(
 		"AC-16: %s interpreter fails at import check without kernel or network",
 		async (mode) => {
-			const { cell, dir } = await host(false);
+			const { cell, dir, open } = await host(false);
 			if (mode === "unset") {
 				vi.stubEnv(pythonVariable, undefined);
 				vi.stubEnv(venvVariable, undefined);
@@ -1344,7 +1345,8 @@ finally:
 				expect(text(result)).toContain("import");
 			}
 			vi.stubEnv(pythonVariable, python);
-			expect(text(await cell("42")).trim()).toBe("42");
+			const corrected = await open(SessionManager.inMemory(dir));
+			expect(text(await cell("42", corrected)).trim()).toBe("42");
 		},
 	);
 

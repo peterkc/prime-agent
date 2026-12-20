@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 
 describe("createAgentSession session manager defaults", () => {
 	let tempDir: string;
@@ -62,6 +63,34 @@ describe("createAgentSession session manager defaults", () => {
 			session.dispose();
 		}
 	});
+
+	it.each(["yes", "no"] as const)(
+		"pi-n5ryg.69.3: final SDK trust %s controls the session directory",
+		async (decision) => {
+			const local = join(cwd, ".prime", "agent");
+			mkdirSync(local, { recursive: true });
+			const target = join(cwd, "project-sessions");
+			writeFileSync(join(local, "settings.json"), JSON.stringify({ sessionDir: target }));
+			mkdirSync(join(agentDir, "extensions"));
+			writeFileSync(
+				join(agentDir, "extensions", "trust.ts"),
+				`export default (pi) => pi.on("project_trust", () => ({trusted: ${JSON.stringify(decision)}}));`,
+			);
+			new ProjectTrustStore(agentDir).set(cwd, decision === "no");
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				model: getModel("anthropic", "claude-sonnet-4-6")!,
+			});
+			try {
+				const selected = session.sessionManager.getSessionDir();
+				if (decision === "yes") expect(selected).toBe(target);
+				else expect(selected).toContain(`${join(process.env.PI_AGENT_HOME!, "sessions")}/`);
+			} finally {
+				session.dispose();
+			}
+		},
+	);
 
 	it("keeps an explicit sessionManager override", async () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6");

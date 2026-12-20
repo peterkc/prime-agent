@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
-import { getProjectConfigDir } from "../config.ts";
+import { getProjectConfigDir, getTrustStorePath } from "../config.ts";
 import { canonicalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 
@@ -218,7 +218,7 @@ export class ProjectTrustStore {
 	private trustPath: string;
 
 	constructor(agentDir: string) {
-		this.trustPath = join(resolvePath(agentDir), "trust.json");
+		this.trustPath = getTrustStorePath(resolvePath(agentDir));
 	}
 
 	get(cwd: string): ProjectTrustDecision {

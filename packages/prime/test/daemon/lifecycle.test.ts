@@ -15,9 +15,15 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIG_DIR_NAME, DefaultPackageManager, ENV_AGENT_DIR, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+	CONFIG_DIR_NAME,
+	DefaultPackageManager,
+	ENV_AGENT_DIR,
+	resolveLocations,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type Command, type Descriptor, request, socketPath } from "../../src/daemon/protocol.ts";
+import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources } from "../../src/daemon/worker.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
@@ -457,7 +463,12 @@ describe("hosted roots", () => {
 			await model.held;
 			const c = await wire(f.path);
 			try {
-				c.send("waiting", { type: "wait_for_idle", activeSessionId: a.activeSessionId });
+				c.send(
+					"waiting",
+					{ type: "wait_for_idle", activeSessionId: a.activeSessionId },
+					["matching_locations"],
+					workerLocationFrame(resolveLocations()),
+				);
 				c.send("barrier", { type: "list" });
 				expect(await c.read()).toMatchObject({ id: "barrier", success: true });
 				process.kill(a.workerPid, "SIGKILL");

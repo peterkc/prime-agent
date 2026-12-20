@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join, resolve } from "path";
 import lockfile from "proper-lockfile";
-import { getAgentDir, getProductHome, getProjectConfigDir, getSettingsPath } from "../config.ts";
+import { getAgentDir, getChangelogVersionsPath, getProjectConfigDir, getSettingsPath } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { FileAuthStorageBackend } from "./auth-storage.ts";
@@ -221,7 +221,7 @@ export class FileSettingsStorage implements SettingsStorage {
 		const resolvedAgentDir = resolvePath(agentDir);
 		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
 		this.projectSettingsPath = join(getProjectConfigDir(resolvedCwd), "settings.json");
-		this.changelogPath = join(getProductHome(), "changelog-versions.json");
+		this.changelogPath = getChangelogVersionsPath();
 	}
 
 	withChangelogLock(fn: (current: string | undefined) => string | undefined): void {

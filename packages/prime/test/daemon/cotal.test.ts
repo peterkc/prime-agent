@@ -34,10 +34,10 @@ import {
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
 import {
-	checkLocationOverrides,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	resolveLocations,
 	type SessionInput,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -54,7 +54,14 @@ import {
 	deliverCotalMessage,
 	familyMessageHostHandlers,
 } from "../../src/daemon/messages.ts";
-import { type Reply, request, socketPath, type WorkerInbound, type WorkerOutbound } from "../../src/daemon/protocol.ts";
+import {
+	type Reply,
+	request,
+	socketPath,
+	type WorkerInbound,
+	type WorkerOutbound,
+	workerLocationFrame,
+} from "../../src/daemon/protocol.ts";
 import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -2371,7 +2378,7 @@ export default function (pi) {
 		const client = await wire(socketPath());
 		const command = { type: "create", cwd: root, sessionPath: imported.path } as const;
 		try {
-			client.send("import", command, ["matching_locations"], checkLocationOverrides(root));
+			client.send("import", command, ["matching_locations"], workerLocationFrame(resolveLocations()));
 			const importReply = client.read() as Promise<Reply>;
 			await Promise.race([
 				stopping.promise,
@@ -2510,6 +2517,7 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 				id: "open",
 				command: {
 					type: "open",
+					locations: resolveLocations(),
 					mode: "reopen",
 					mesh: { root: meshRoot },
 					descriptor: { activeSessionId: "reopen", sessionPath: target.path, cwd: root },

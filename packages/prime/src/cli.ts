@@ -4,20 +4,22 @@ import { parseArgs } from "node:util";
 import {
 	APP_NAME,
 	applyAgentDirArg,
-	checkLocationOverrides,
 	configureHttpDispatcher,
+	LocationError,
 	type MainOptions,
 	main,
+	resolveLocations,
+	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
-async function daemon(args: string[]): Promise<unknown> {
+async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	const [verb, ...rest] = args;
 	if (verb === "start") {
-		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), [], {
+		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), agentDir === undefined ? [] : [agentDir], {
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],
 			execArgv: [],
@@ -84,7 +86,8 @@ async function daemon(args: string[]): Promise<unknown> {
 		if (verb === "prompt" && message.length)
 			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
-	throw new Error(
+	throw new DaemonError(
+		"usage",
 		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID",
 	);
 }
@@ -100,23 +103,27 @@ export async function run(
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 	try {
 		const parsed = applyAgentDirArg(argv);
-		if (parsed.kind === "error") throw new Error(parsed.message);
+		if (parsed.kind === "error") throw new LocationError(parsed.message);
 		const { args } = parsed;
-		if (args[0] === "kernel" || (args[0] === "daemon" && args[1] === "start")) {
-			checkLocationOverrides(process.cwd());
-		}
 		configureHttpDispatcher();
-		const setupExitCode = runKernelSetup(args);
+		const setupExitCode =
+			args[0] === "kernel" && args[1] === "setup"
+				? withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
+						runKernelSetup(args),
+					)
+				: undefined;
 		if (setupExitCode !== undefined) {
 			process.exitCode = setupExitCode;
 			return;
 		}
 		applyNetworkDefault(args);
-		if (args[0] === "daemon") console.log(JSON.stringify(await daemon(args.slice(1))));
-		else await entry(args, { extensionFactories: [ipython] });
+		if (args[0] === "daemon") console.log(JSON.stringify(await daemon(args.slice(1), parsed.agentDir)));
+		else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
 	} catch (error) {
 		process.exitCode = 1;
-		console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : error);
+		if (error instanceof DaemonError)
+			console.error(error.code === "usage" ? error.message : `${error.code}: ${error.message}`);
+		else console.error(error instanceof LocationError ? error.message : error);
 	}
 }
 

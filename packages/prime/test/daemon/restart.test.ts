@@ -27,6 +27,7 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	resolveLocations,
 	type SessionInput,
 	type SessionInputPort,
 	SessionManager,
@@ -558,7 +559,7 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	return {
 		root,
 		disconnect,
-		open: (mode: OpenMode) => send({ type: "open", descriptor: root, mode }),
+		open: (mode: OpenMode) => send({ type: "open", descriptor: root, locations: resolveLocations(), mode }),
 		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
 		wait: () => send({ type: "wait_for_idle" }),
 		abort: () => send({ type: "abort" }),

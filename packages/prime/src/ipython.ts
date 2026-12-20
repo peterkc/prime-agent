@@ -2,14 +2,12 @@ import { existsSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
-	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	type ExtensionAPI,
 	type ExtensionContext,
-	getAgentDir,
-	getAuthPath,
-	getKernelVenv,
-	getProductHome,
+	locationEnvironment,
+	type ResolvedLocations,
+	resolveLocations,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -45,7 +43,7 @@ interface IpythonDetails {
 /** Owns one session's lazy kernel, restore and final flush. */
 class IpythonKernelProvisioner {
 	private readonly cwd: string;
-	private readonly agentDir: string;
+	private readonly locations: ResolvedLocations;
 	private readonly sessionId: string;
 	private readonly hostHandlers: HostRequestHandlers;
 	private readonly snapshotDir: string | undefined;
@@ -59,13 +57,13 @@ class IpythonKernelProvisioner {
 
 	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
 		this.cwd = ctx.cwd;
-		this.agentDir = getAgentDir();
-		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.agentDir) };
+		this.locations = resolveLocations();
+		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.locations.agent.path) };
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
 			ctx.sessionManager.getSessionFile() && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(this.sessionId)
-				? join(this.agentDir, "session-artifacts", this.sessionId)
+				? join(this.locations.sessionArtifacts, this.sessionId)
 				: undefined;
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
 			if (this.stopping) return;
@@ -107,9 +105,8 @@ class IpythonKernelProvisioner {
 
 	private async startKernel(): Promise<ReplKernelManager> {
 		const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
-		const override = process.env[variable];
-		const python =
-			override || join(getKernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+		const { path: python, source } = this.locations.kernelPython;
+		const override = source === "environment";
 		const signal = this.startupAbort.signal;
 		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
@@ -150,20 +147,16 @@ class IpythonKernelProvisioner {
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
-		const productHome = getProductHome();
-		const authVariable = `${ENV_PREFIX}_AUTH_FILE`;
 		const manager = new ReplKernelManager({
-			orphanJournalParent: join(productHome, "kernel-journals"),
-			orphanJournalAgentDir: productHome,
+			orphanJournalParent: this.locations.kernelJournals,
+			orphanJournalAgentDir: this.locations.product.path,
 			python,
 			cwd: this.cwd,
 			sessionId: this.sessionId,
 			env: {
 				NO_COLOR: "1",
-				[ENV_AGENT_DIR]: this.agentDir,
-				// Inherit only a user override. A nested --agent-dir must select its own default auth file.
-				...(process.env[authVariable] !== undefined ? { [authVariable]: getAuthPath(this.agentDir) } : {}),
-				RLM_GLOBAL_HARNESS_STATE_DIR: join(this.agentDir, "harness"),
+				...locationEnvironment(this.locations),
+				RLM_GLOBAL_HARNESS_STATE_DIR: this.locations.harness,
 				RLM_SESSION_DIR: this.snapshotDir,
 				RLM_HARNESS_STATE_DIR: undefined,
 				RLM_MAX_DEPTH: undefined,

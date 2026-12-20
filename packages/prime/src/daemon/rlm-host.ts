@@ -338,7 +338,7 @@ export class RlmHost {
 		const depth = sessionDepth(this.parent);
 		const maxDepth = resolveRlmMaxDepth(this.parent);
 		if (depth >= maxDepth)
-			throw new Error(`RLM recursion depth limit reached (RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${maxDepth})`);
+			throw new Error(`RLM recursion depth limit reached (depth=${depth}, rlmMaxDepth=${maxDepth})`);
 		const id = `sub-${randomUUID()}`;
 		const label = name ?? createDefaultRlmSubagentSessionName(prompt, id);
 		const key = label.toLowerCase();
