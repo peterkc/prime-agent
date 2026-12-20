@@ -108,11 +108,32 @@ export function resolveProjectLocation(project: SelectedLocation, cwd: string): 
 		: checkedPath(`${ENV_PREFIX}_PROJECT_DIR`, project.path, "directory", cwd);
 }
 
+// Compute defaults only; getters still validate just the overrides they consume.
+function defaultLocation(
+	key: "agent" | "product" | "kernelVenv" | "sessions" | "daemonSocket" | "changelogVersions",
+	productHome?: string,
+): string {
+	if (key === "agent") return join(homedir(), CONFIG_DIR_NAME);
+	const home = productHome ?? join(homedir(), ".pi-agent");
+	switch (key) {
+		case "product":
+			return home;
+		case "kernelVenv":
+			return join(home, "kernel-venv");
+		case "sessions":
+			return join(home, "sessions");
+		case "daemonSocket":
+			return join(home, "daemon", "sdk-v1.sock");
+		case "changelogVersions":
+			return join(home, "changelog-versions.json");
+	}
+}
+
 function selectSessionRoot(productHome: string, sessionDirFlag?: string): SessionLocation {
 	if (sessionDirFlag !== undefined) {
 		return { path: checkedPath("--session-dir", sessionDirFlag, "directory"), source: "flag", layout: "flat" };
 	}
-	const selected = selectedPath(ENV_SESSION_DIR, join(productHome, "sessions"), "directory");
+	const selected = selectedPath(ENV_SESSION_DIR, defaultLocation("sessions", productHome), "directory");
 	return { ...selected, layout: selected.source === "default" ? "per-project" : "flat" };
 }
 
@@ -140,8 +161,12 @@ export function resolveLocations(
 					),
 					source: options.agentSource ?? "caller",
 				};
-	const product = selectedPath(ENV_PRODUCT_HOME, join(homedir(), ".pi-agent"), "directory");
-	const kernelVenv = selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, join(product.path, "kernel-venv"), "directory");
+	const product = selectedPath(ENV_PRODUCT_HOME, defaultLocation("product"), "directory");
+	const kernelVenv = selectedPath(
+		`${ENV_PREFIX}_KERNEL_VENV`,
+		defaultLocation("kernelVenv", product.path),
+		"directory",
+	);
 	const files = {
 		settings: selectAgentPath("settings", agent.path),
 		auth: selectAgentPath("auth", agent.path),
@@ -162,11 +187,11 @@ export function resolveLocations(
 			"input file",
 		),
 		sessionRoot: selectSessionRoot(product.path, options.sessionDirFlag),
-		daemonSocket: productDaemonSocket(product.path),
+		daemonSocket: defaultLocation("daemonSocket", product.path),
 		sessionArtifacts: join(agent.path, "session-artifacts"),
 		harness: join(agent.path, "harness"),
 		kernelJournals: join(product.path, "kernel-journals"),
-		changelogVersions: join(product.path, "changelog-versions.json"),
+		changelogVersions: defaultLocation("changelogVersions", product.path),
 		files,
 	};
 }
@@ -264,16 +289,14 @@ function selectedAgentFile(key: AgentLocation, agentDir: string): string {
 	return (current?.agent.path === agentDir ? current.files[key] : selectAgentPath(key, agentDir)).path;
 }
 
-function productDaemonSocket(home: string): string {
-	return join(home, "daemon", "sdk-v1.sock");
-}
-
 export function getDaemonSocket(): string {
-	return locationsScope.getStore()?.locations.daemonSocket ?? productDaemonSocket(getProductHome());
+	return locationsScope.getStore()?.locations.daemonSocket ?? defaultLocation("daemonSocket", getProductHome());
 }
 
 export function getChangelogVersionsPath(): string {
-	return locationsScope.getStore()?.locations.changelogVersions ?? join(getProductHome(), "changelog-versions.json");
+	return (
+		locationsScope.getStore()?.locations.changelogVersions ?? defaultLocation("changelogVersions", getProductHome())
+	);
 }
 
 export function getAgentDir(): string {
@@ -284,14 +307,14 @@ export function getAgentDir(): string {
 }
 
 export function getHomeAgentDir(): string {
-	return join(homedir(), CONFIG_DIR_NAME);
+	return defaultLocation("agent");
 }
 
 /** The home for pi-agent's private state, never the shared agent folder. */
 export function getProductHome(): string {
 	return (
 		locationsScope.getStore()?.locations.product.path ??
-		selectedPath(ENV_PRODUCT_HOME, join(homedir(), ".pi-agent"), "directory").path
+		selectedPath(ENV_PRODUCT_HOME, defaultLocation("product"), "directory").path
 	);
 }
 
@@ -324,7 +347,7 @@ export function getMcpConfigPath(agentDir = getAgentDir()): string {
 export function getKernelVenv(): string {
 	return (
 		locationsScope.getStore()?.locations.kernelVenv.path ??
-		selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, join(getProductHome(), "kernel-venv"), "directory").path
+		selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, defaultLocation("kernelVenv", getProductHome()), "directory").path
 	);
 }
 

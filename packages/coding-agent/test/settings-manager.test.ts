@@ -769,6 +769,31 @@ describe("SettingsManager", () => {
 	});
 
 	describe("private changelog markers", () => {
+		it("pi-n5ryg.69.3: marker reads do not create a missing product home", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLastChangelogVersion()).toBeUndefined();
+			expect(existsSync(product)).toBe(false);
+		});
+
+		it("pi-n5ryg.69.3: warns once if a marker cannot be read or written", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			mkdirSync(join(product, "changelog-versions.json"), { recursive: true });
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const manager = SettingsManager.create(projectDir, agentDir);
+				expect(manager.getLastChangelogVersion()).toBeUndefined();
+				manager.setLastChangelogVersion("1.0.0");
+				expect(manager.getExtensionChangelogVersion("fixture")).toBeUndefined();
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0]?.[0]).toContain("changelog progress");
+			} finally {
+				warn.mockRestore();
+			}
+		});
+
 		it("pi-n5ryg.69.3: keeps markers in the supplied memory storage", () => {
 			const product = join(testDir, "product");
 			vi.stubEnv("PI_AGENT_HOME", product);

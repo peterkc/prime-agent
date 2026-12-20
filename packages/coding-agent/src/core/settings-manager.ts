@@ -167,6 +167,7 @@ export interface SettingsManagerCreateOptions {
 
 export interface SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
+	/** Read when access is omitted; serialize writes against other writers when it is "write". */
 	withChangelogLock?(fn: (current: string | undefined) => string | undefined, access?: "write"): void;
 }
 
@@ -224,7 +225,17 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	withChangelogLock(fn: (current: string | undefined) => string | undefined, access?: "write"): void {
-		this.withPathLock(this.changelogPath, fn, access ?? "read");
+		if (access === "write") {
+			this.withPathLock(this.changelogPath, fn, access);
+			return;
+		}
+		let content: string | undefined;
+		try {
+			content = readFileSync(this.changelogPath, "utf-8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		fn(content);
 	}
 
 	private acquireLockSyncWithRetry(path: string, realpath = false, privateFile = false): () => void {
@@ -262,7 +273,7 @@ export class FileSettingsStorage implements SettingsStorage {
 	private withPathLock(
 		path: string,
 		fn: (current: string | undefined) => string | undefined,
-		privateAccess?: "read" | "write",
+		privateAccess?: "write",
 	): void {
 		const dir = dirname(path);
 		const privateFile = privateAccess !== undefined;
@@ -337,6 +348,7 @@ export class SettingsManager {
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
 	private changelogVersions: ChangelogVersions = {};
+	private warnedAboutChangelog = false;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -750,19 +762,36 @@ export class SettingsManager {
 		return drained;
 	}
 
+	private warnAboutChangelog(error: unknown): void {
+		if (this.warnedAboutChangelog) return;
+		this.warnedAboutChangelog = true;
+		console.warn(`Could not save or read changelog progress: ${String(error)}`);
+	}
+
 	private readChangelogVersions(): ChangelogVersions {
 		if (!this.storage.withChangelogLock) return this.changelogVersions;
 		let versions: ChangelogVersions = {};
-		this.storage.withChangelogLock((content) => {
-			versions = parseChangelogVersions(content);
-			return undefined;
-		});
+		try {
+			this.storage.withChangelogLock((content) => {
+				versions = parseChangelogVersions(content);
+				return undefined;
+			});
+		} catch (error) {
+			this.warnAboutChangelog(error);
+		}
 		return versions;
 	}
 
 	private updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
 		if (this.storage.withChangelogLock) {
-			this.storage.withChangelogLock((content) => JSON.stringify(update(parseChangelogVersions(content))), "write");
+			try {
+				this.storage.withChangelogLock(
+					(content) => JSON.stringify(update(parseChangelogVersions(content))),
+					"write",
+				);
+			} catch (error) {
+				this.warnAboutChangelog(error);
+			}
 		} else {
 			this.changelogVersions = update(this.changelogVersions);
 		}

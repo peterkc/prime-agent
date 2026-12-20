@@ -490,7 +490,7 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
-function launchInteractive(args: string[], selectWhen = "", keys = "\r") {
+function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: NodeJS.ProcessEnv = {}) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, os, pty, struct, sys, termios, fcntl
@@ -531,6 +531,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 			TERM: "xterm-256color",
 			COLORTERM: "truecolor",
 			PI_STARTUP_BENCHMARK: "1",
+			...extra,
 		},
 		encoding: "utf8",
 		timeout: LAUNCH_HANG_GUARD_MS,
@@ -1189,6 +1190,41 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 			expect(existsSync(trustFile)).toBe(false);
 		}
 	});
+
+	it.each(["read-only", "locked"] as const)(
+		"AC-22: --no-session starts when the changelog marker store is %s",
+		(mode) => {
+			const product = join(dir, "product");
+			const marker = join(product, "changelog-versions.json");
+			const lock = `${marker}.lock`;
+			const previous = '{"lastChangelogVersion":"0.0.1"}';
+			put(join(dir, ".prime", "agent", "settings.json"), '{"collapseChangelog":true}');
+			mkdirSync(product);
+			if (mode === "read-only") chmodSync(product, 0o500);
+			else {
+				put(marker, previous);
+				mkdirSync(lock);
+				// The fixture represents a live owner refreshing the lock while the child starts.
+				const activeThrough = new Date(Date.now() + LAUNCH_HANG_GUARD_MS);
+				utimesSync(lock, activeThrough, activeThrough);
+			}
+			try {
+				const result = launchInteractive(["--no-session", "--no-approve"], "", "\r", { PI_AGENT_HOME: product });
+				expect(result.status, result.error?.message ?? result.stdout + result.stderr).toBe(0);
+				expect((result.stdout + result.stderr).match(/Could not save or read changelog progress/g)).toHaveLength(1);
+				if (mode === "locked") {
+					expect(result.stdout).toContain("Updated to v");
+					expect(readFileSync(marker, "utf8")).toBe(previous);
+					expect(statSync(lock).isDirectory()).toBe(true);
+				} else {
+					expect(existsSync(marker)).toBe(false);
+					expect(existsSync(lock)).toBe(false);
+				}
+			} finally {
+				if (mode === "read-only") chmodSync(product, 0o700);
+			}
+		},
+	);
 
 	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {
 		const shared = join(dir, ".prime", "agent");
