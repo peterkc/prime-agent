@@ -88,7 +88,7 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 45 adds capability-gated worker source authentication for messaging and replacement.
 // Revision 46 adds staged next-turn recovery (separate ordinary context) and optional pending-context residency metadata.
 // Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
-// Revision 48 adds capability-gated RPC input source markers for steer and follow_up.
+// Revision 48 adds capability-gated RPC source markers for steer, follow_up, and abort.
 export const DAEMON_SCHEMA_REVISION = 48;
 export const DAEMON_SCHEMA_ID = "protocol-7-schema-48-rpc-input-stop";
 
@@ -618,7 +618,7 @@ export type DaemonCommand =
 	| { id?: string; type: "agent_messages_pause"; activeSessionId?: string }
 	| { id?: string; type: "agent_messages_resume"; activeSessionId?: string }
 	| { id?: string; type: "agent_messages_clear"; activeSessionId: string }
-	| { id?: string; type: "abort"; activeSessionId: string }
+	| { id?: string; type: "abort"; activeSessionId: string; source?: "rpc" }
 	| { id?: string; type: "abort_and_send_queued"; activeSessionId: string }
 	| {
 			id?: string;
@@ -1155,7 +1155,10 @@ export const DAEMON_WORKER_SOURCE_AUTH = {
 
 export function getDaemonCommandCompatibilities(command: DaemonCommand): readonly DaemonCommandCompatibility[] {
 	const requirements: DaemonCommandCompatibility[] = [];
-	if ((command.type === "steer" || command.type === "follow_up") && command.source !== undefined) {
+	if (
+		(command.type === "steer" || command.type === "follow_up" || command.type === "abort") &&
+		command.source !== undefined
+	) {
 		requirements.push({ minProtocol: 7, minSchemaRevision: 48, capability: "rpc_input_stop" });
 	}
 	if (

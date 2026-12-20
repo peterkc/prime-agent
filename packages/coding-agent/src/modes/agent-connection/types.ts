@@ -769,7 +769,7 @@ export interface AgentConnection {
 	abortSideQuestion(id: string): Promise<boolean>;
 	steer(message: string, images?: ImageContent[], source?: InputSource): Promise<void>;
 	followUp(message: string, images?: ImageContent[], source?: InputSource): Promise<void>;
-	abort(): Promise<void>;
+	abort(source?: "rpc"): Promise<void>;
 	/** Abort the active run and start all queued user steering together in one new turn; abort-only when the queue is empty. */
 	abortAndSendQueued(): Promise<void>;
 	cancelRlmChild(childId: string): Promise<boolean>;

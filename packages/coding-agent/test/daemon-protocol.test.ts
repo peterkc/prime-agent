@@ -237,10 +237,12 @@ describe("daemon protocol helpers", () => {
 		["prompt_and_wait", 47, true],
 		["steer", 47, false],
 		["follow_up", 47, false],
+		["abort", 47, false],
 		["prompt", 48, true],
 		["prompt_and_wait", 48, true],
 		["steer", 48, true],
 		["follow_up", 48, true],
+		["abort", 48, true],
 	] as const)(
 		"#376 negotiates %s on schema %s (accepts RPC source=%s)",
 		async (type, schemaRevision, acceptsSource) => {
@@ -255,7 +257,8 @@ describe("daemon protocol helpers", () => {
 					serverCapabilities: ["session_input_admission", ...(schemaRevision === 48 ? ["rpc_input_stop"] : [])],
 				},
 			});
-			const unmarked = { type, activeSessionId: "active", message: "continue" };
+			const target = { activeSessionId: "active" };
+			const unmarked = type === "abort" ? { type, ...target } : { type, ...target, message: "continue" };
 			const marked = { ...unmarked, source: "rpc" } as const;
 			await expect(client.request(unmarked)).resolves.toMatchObject({ command: type, success: true });
 			if (acceptsSource)
@@ -264,6 +267,39 @@ describe("daemon protocol helpers", () => {
 			expect(wire.mock.calls.map(([command]) => command)).toEqual(acceptsSource ? [unmarked, marked] : [unmarked]);
 		},
 	);
+
+	it.each([
+		["steer", 47],
+		["follow_up", 47],
+		["abort", 47],
+		["steer", 48],
+		["follow_up", 48],
+		["abort", 48],
+	] as const)("#376 sends compatible RPC %s on schema %s", async (type, schemaRevision) => {
+		const client = new DaemonClient("unused");
+		const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+		Object.assign(client, {
+			socket: { destroyed: false },
+			requestWire: wire,
+			helloMessage: {
+				protocol: DAEMON_PROTOCOL_INFO,
+				schemaRevision,
+				serverCapabilities: ["session_input_admission", ...(schemaRevision === 48 ? ["rpc_input_stop"] : [])],
+			},
+		});
+		const connection = new DaemonAgentConnection(client, "active");
+		if (type === "steer") await connection.steer("continue", undefined, "rpc");
+		else if (type === "follow_up") await connection.followUp("continue", undefined, "rpc");
+		else await connection.abort("rpc");
+		expect(wire.mock.calls.map(([command]) => command)).toStrictEqual([
+			{
+				type,
+				activeSessionId: "active",
+				...(type === "abort" ? {} : { message: "continue", images: undefined }),
+				...(schemaRevision === 48 ? { source: "rpc" } : {}),
+			},
+		]);
+	});
 
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
 		expect(DAEMON_SCHEMA_REVISION).toBe(48);

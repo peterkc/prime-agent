@@ -1477,15 +1477,31 @@ export class DaemonAgentConnection implements AgentConnection {
 	}
 
 	async steer(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
-		await this.requestOk({ type: "steer", activeSessionId: this.activeSessionId, message, images, source });
+		await this.requestOk({
+			type: "steer",
+			activeSessionId: this.activeSessionId,
+			message,
+			images,
+			...(source !== undefined && this.client.supportsServerCapability("rpc_input_stop") ? { source } : {}),
+		});
 	}
 
 	async followUp(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
-		await this.requestOk({ type: "follow_up", activeSessionId: this.activeSessionId, message, images, source });
+		await this.requestOk({
+			type: "follow_up",
+			activeSessionId: this.activeSessionId,
+			message,
+			images,
+			...(source !== undefined && this.client.supportsServerCapability("rpc_input_stop") ? { source } : {}),
+		});
 	}
 
-	async abort(): Promise<void> {
-		await this.requestOk({ type: "abort", activeSessionId: this.activeSessionId });
+	async abort(source?: "rpc"): Promise<void> {
+		await this.requestOk({
+			type: "abort",
+			activeSessionId: this.activeSessionId,
+			...(source !== undefined && this.client.supportsServerCapability("rpc_input_stop") ? { source } : {}),
+		});
 	}
 
 	async abortAndSendQueued(): Promise<void> {

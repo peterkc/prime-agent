@@ -8,7 +8,7 @@ export function assertRpcInputAllowed(
 ): void {
 	if (source === "rpc" && session.isUserStopped) {
 		throw new Error(
-			"This session is stopped. Open it with `prime-agent attach <agent>` or the agents view and send a prompt to resume it.",
+			"This session is stopped. Send a prompt from the terminal UI or with `prime-agent -p --resume <session> <prompt>` before sending RPC input again.",
 		);
 	}
 }

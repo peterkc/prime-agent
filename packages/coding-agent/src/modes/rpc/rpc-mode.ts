@@ -232,7 +232,7 @@ async function runRpcModeWithConnectionInternal(
 				await connection.followUp(command.message, command.images, "rpc");
 				return success(id, command.type);
 			case "abort":
-				await connection.abort();
+				await connection.abort("rpc");
 				return success(id, command.type);
 			case "new_session":
 				return success(

@@ -109,11 +109,13 @@ Messages use steering delivery by default. With Cotal, `can_wait=True` can defer
 
 An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until an input lifts the stop. Inputs that can lift the stop while the session runs include:
 
-- Your prompts, steering, and follow-ups.
+- Your prompts, steering, and follow-ups outside RPC mode.
 - Queue edits that resume work, and explicit queue resume.
 - Scheduled jobs and heartbeats.
 - Background-command completion notices and quota-park resume.
 - Extension messages that trigger a turn.
+
+[RPC](rpc.md#prompting) prompts, steering, and follow-ups do not lift an interactive stop. An RPC `abort` cancels work without saving a stop or clearing an earlier one.
 
 Closing or cancelling a session from an ACP client saves an interactive stop. Held messages wait until an input lifts it. To resume it yourself after closing the ACP session, disconnect the ACP client, then use another client. For a live session, run `prime-agent attach <agent>` and send a prompt.
 

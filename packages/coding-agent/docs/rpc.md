@@ -39,6 +39,8 @@ In particular, Node `readline` is not protocol-compliant for RPC mode because it
 
 ### Prompting
 
+RPC `prompt`, `steer`, and `follow_up` return an error while a user stop is in effect. To lift the stop, send a prompt from the terminal UI or run `prime-agent -p --resume <session> <prompt>`.
+
 #### prompt
 
 Send a user prompt to the agent. The command response is emitted after the prompt is accepted, queued, or handled. Events continue streaming asynchronously after acceptance.
@@ -122,7 +124,7 @@ See [set_follow_up_mode](#set_follow_up_mode) for controlling how follow-up mess
 
 #### abort
 
-Abort the current agent operation.
+Abort the current agent operation without saving a user stop or clearing an earlier one.
 
 ```json
 {"type": "abort"}

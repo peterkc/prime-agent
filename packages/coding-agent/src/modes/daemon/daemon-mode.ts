@@ -5029,7 +5029,11 @@ export class AgentDaemon {
 					images: command.images,
 					streamingBehavior: command.streamingBehavior,
 					queueIfBusy: command.queueIfBusy ?? command.streamingBehavior !== undefined,
-					resumeIfIdle: command.streamingBehavior !== undefined || command.source === "interactive",
+					// RPC input already passed the saved-stop check; it can resume a transient abort.
+					resumeIfIdle:
+						command.streamingBehavior !== undefined ||
+						command.source === "interactive" ||
+						command.source === "rpc",
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,
@@ -5236,7 +5240,7 @@ export class AgentDaemon {
 
 			case "abort": {
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: command.source !== "rpc" });
 				return success(command.id, "abort");
 			}
 

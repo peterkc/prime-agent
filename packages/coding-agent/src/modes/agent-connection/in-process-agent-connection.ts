@@ -463,8 +463,8 @@ export class InProcessAgentConnection implements AgentConnection {
 		await this.session.followUp(message, images, { resumeIfIdle: true });
 	}
 
-	async abort(): Promise<void> {
-		this.session.requestAbort({ userStop: true });
+	async abort(source?: "rpc"): Promise<void> {
+		this.session.requestAbort({ userStop: source !== "rpc" });
 	}
 
 	async abortAndSendQueued(): Promise<void> {

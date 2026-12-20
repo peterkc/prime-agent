@@ -11,6 +11,7 @@ import type { DaemonSocketClient } from "../../../src/modes/daemon/active-sessio
 import { DaemonClient } from "../../../src/modes/daemon/daemon-client.js";
 import { DaemonSupervisor } from "../../../src/modes/daemon/daemon-supervisor.js";
 import { waitForHeadlessCompletion } from "../../../src/modes/headless-completion.js";
+import { attachJsonlLineReader } from "../../../src/modes/rpc/jsonl.js";
 import { RpcClient } from "../../../src/modes/rpc/rpc-client.js";
 import { createRpcExtensionUiBridge } from "../../../src/modes/rpc/rpc-extension-ui-context.js";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "../harness.js";
@@ -66,7 +67,7 @@ interface CliResult {
 
 async function runCli(
 	args: string[],
-	options: { agentDir: string; stdin?: string; environment?: NodeJS.ProcessEnv },
+	options: { agentDir: string; stdin?: string; abortBeforeInput?: boolean; environment?: NodeJS.ProcessEnv },
 ): Promise<CliResult> {
 	const child = spawn(process.execPath, [tsxPath, cliPath, ...args], {
 		env: {
@@ -95,7 +96,17 @@ async function runCli(
 	child.stderr?.on("data", (chunk: Buffer) => {
 		stderr += chunk.toString("utf8");
 	});
-	child.stdin?.end(options.stdin ?? "");
+	if (options.abortBeforeInput) {
+		const detach = attachJsonlLineReader(child.stdout!, (line) => {
+			const response = JSON.parse(line) as { id?: string };
+			if (response.id !== "abort") return;
+			detach();
+			child.stdin?.end(options.stdin ?? "");
+		});
+		child.stdin?.write('{"id":"abort","type":"abort"}\n');
+	} else {
+		child.stdin?.end(options.stdin ?? "");
+	}
 	const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit, reject) => {
 		const timeout = setTimeout(() => {
 			child.kill("SIGKILL");
@@ -287,9 +298,26 @@ describe("ENG-4685 daemon-backed client modes", () => {
 		{ name: "daemon RPC prompt with followUp", rpc: { type: "prompt", streamingBehavior: "followUp" } },
 		{ name: "daemon RPC steer", rpc: { type: "steer" } },
 		{ name: "daemon RPC follow_up", rpc: { type: "follow_up" } },
+		{ name: "in-process RPC prompt", rpc: { type: "prompt" }, local: true },
+		{
+			name: "in-process RPC prompt with followUp",
+			rpc: { type: "prompt", streamingBehavior: "followUp" },
+			local: true,
+		},
 		{ name: "in-process RPC steer", rpc: { type: "steer" }, local: true },
+		{ name: "in-process RPC follow_up", rpc: { type: "follow_up" }, local: true },
+		{ name: "daemon RPC abort then prompt", rpc: { type: "prompt" }, abortBeforeInput: true, stopped: false },
+		{ name: "daemon RPC abort then prompt after user stop", rpc: { type: "prompt" }, abortBeforeInput: true },
+		{
+			name: "in-process RPC abort then prompt",
+			rpc: { type: "prompt" },
+			abortBeforeInput: true,
+			local: true,
+			stopped: false,
+		},
 		{ name: "daemon RPC follow_up without a stop", rpc: { type: "follow_up" }, stopped: false },
-	])("#376 preserves or resumes a saved session in $name", async ({ rpc, explicitSession, local, stopped = true }) => {
+	])("#376 preserves or resumes a saved session in $name", async (scenario) => {
+		const { rpc, explicitSession, local, stopped = true, abortBeforeInput } = scenario;
 		const harness = await createHarness({ persistSession: true });
 		harnesses.push(harness);
 		harness.sessionManager.flushNow();
@@ -327,20 +355,24 @@ describe("ENG-4685 daemon-backed client modes", () => {
 					PI_SKIP_VERSION_CHECK: undefined,
 					PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND: local ? "1" : "0",
 				},
+				abortBeforeInput,
 				stdin: rpc ? `${JSON.stringify({ id: "input", message: "resume work", ...rpc })}\n` : undefined,
 			},
 		);
 		expect(result, result.stderr).toMatchObject({ code: 0, signal: null });
 		expect(existsSync(socketPath)).toBe(!local);
 		if (rpc) {
+			if (abortBeforeInput) {
+				expect(result.stdout).toContain('{"id":"abort","type":"response","command":"abort","success":true}');
+			}
 			const response = result.stdout.split("\n").find((line) => line.includes('"id":"input"'));
-			expect(JSON.parse(response ?? "null")).toMatchObject({
+			expect(JSON.parse(response ?? "null"), result.stdout).toMatchObject({
 				type: "response",
 				command: rpc.type,
 				success: !stopped,
 				...(stopped
 					? {
-							error: "This session is stopped. Open it with `prime-agent attach <agent>` or the agents view and send a prompt to resume it.",
+							error: expect.stringContaining("session is stopped"),
 						}
 					: {}),
 			});
