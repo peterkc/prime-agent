@@ -187,7 +187,7 @@ const noProgressStop = (reason: "threshold" | "overflow" = "threshold") =>
 	});
 
 function recordPromptMessages(session: FakeSession, messages: AgentMessage[]): void {
-	session.promptAndWait.mockImplementation(async () => {
+	session.promptAndWait.mockImplementationOnce(async () => {
 		const [listener] = session.subscribe.mock.calls[0];
 		for (const message of messages) {
 			session.state.messages.push(message);
@@ -271,6 +271,17 @@ describe("runPrintMode exit codes", () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 
 		await expect(run(runtimeHost, { mode: "text", initialMessage: "Run" })).resolves.toBe(expected);
+	});
+
+	it("#372: preserves a live governor stop removed from the final context by a later prompt", async () => {
+		const runtimeHost = createRuntimeHost([]);
+		const { session } = runtimeHost;
+		recordPromptMessages(session, [noProgressStop()]);
+		session.promptAndWait.mockImplementationOnce(async () => {
+			session.state.messages = [createAssistantMessage({ text: "done" })];
+		});
+
+		await expect(run(runtimeHost, { mode: "text", initialMessage: "Run", messages: ["Continue"] })).resolves.toBe(1);
 	});
 
 	it.each([

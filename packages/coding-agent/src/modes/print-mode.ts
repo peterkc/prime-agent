@@ -9,7 +9,7 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.js";
 import { type AgentAutonomousStatus, type AutonomousLimitReason, autonomousLimitReason } from "../core/autonomous.js";
-import { isCompactionOutcomeMessage } from "../core/messages.js";
+import { type CompactionOutcomeMessage, isCompactionOutcomeMessage } from "../core/messages.js";
 import { flushRawStdout, writeRawStdout } from "../core/output-guard.js";
 import { killTrackedDetachedChildren } from "../utils/shell.js";
 import { InProcessAgentConnection } from "./agent-connection/in-process-agent-connection.js";
@@ -28,6 +28,14 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+}
+
+function isNoProgressStop(message: unknown): message is CompactionOutcomeMessage {
+	return (
+		isCompactionOutcomeMessage(message) &&
+		message.details.outcome === "skipped" &&
+		message.details.stoppedForNoProgress === true
+	);
 }
 
 function describeAutonomousLimit(status: AgentAutonomousStatus, reason: AutonomousLimitReason): string {
@@ -106,12 +114,7 @@ async function runPrintModeWithConnectionInternal(
 			if (event.type === "session_event") {
 				if (mode === "json") writeRawStdout(`${JSON.stringify(event.event)}\n`);
 				const sessionEvent = event.event;
-				if (
-					sessionEvent.type === "message_end" &&
-					isCompactionOutcomeMessage(sessionEvent.message) &&
-					sessionEvent.message.details.outcome === "skipped" &&
-					sessionEvent.message.details.stoppedForNoProgress === true
-				) {
+				if (sessionEvent.type === "message_end" && isNoProgressStop(sessionEvent.message)) {
 					exitCode = 1;
 				}
 			}
@@ -119,6 +122,10 @@ async function runPrintModeWithConnectionInternal(
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
 			}
 		});
+		// Compaction can shorten the transcript, so a message count cannot mark the start of this run.
+		const savedStops = new Set(
+			(await connection.getMessages()).filter(isNoProgressStop).map(({ timestamp }) => timestamp),
+		);
 		await bindHeadlessExtensions?.();
 
 		if (initialMessage) {
@@ -129,8 +136,12 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();
+		const finalMessages = await connection.getMessages();
+		if (finalMessages.some((message) => isNoProgressStop(message) && !savedStops.has(message.timestamp))) {
+			exitCode = 1;
+		}
 		if (mode === "text") {
-			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
+			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(finalMessages);
 			if (primary?.role === "assistant") {
 				if (primary.stopReason === "error" || primary.stopReason === "aborted") {
 					console.error(primary.errorMessage || `Request ${primary.stopReason}`);
