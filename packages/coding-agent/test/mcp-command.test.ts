@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME, CONFIG_DIR_NAME } from "../src/config.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
@@ -13,6 +13,7 @@ describe("pi mcp", () => {
 	const dirs: string[] = [];
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		while (dirs.length > 0) rmSync(dirs.pop() ?? "", { recursive: true, force: true });
 	});
 
@@ -44,6 +45,19 @@ describe("pi mcp", () => {
 		parked: { command: process.execPath, args: [FIXTURE], enabled: false },
 		bad: { args: ["no command"] },
 	};
+
+	it("pi-n5ryg.69.3: shows the selected MCP paths in help", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-mcp-help-"));
+		dirs.push(root);
+		const global = join(root, "alternate-mcp.json");
+		writeFileSync(global, "{}");
+		vi.stubEnv("PI_AGENT_MCP_CONFIG", global);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", "alternate-project");
+		const { exitCode, output } = await run(["--help"], undefined, root);
+		expect(exitCode).toBe(0);
+		expect(output).toContain(global);
+		expect(output).toContain(join(root, "alternate-project", "mcp.json"));
+	});
 
 	it("lists servers with their state, tools, and errors, and fails while anything is wrong", async () => {
 		const { exitCode, output } = await run(["list"], servers);

@@ -784,15 +784,19 @@ describe("pi-n5ryg.69.3: the location resolver", () => {
 		config.withResolvedLocations(current, () => {
 			expect(config.getAgentDir()).toBe(agent);
 			expect(config.getSessionDirOverride()).toBe(defaultDir);
+			expect(() => config.resolveLocations({ agentDir: agent, sessionDirFlag: "" })).toThrow(
+				"--session-dir must name a directory",
+			);
 		});
 	});
 
 	test.each([
-		["shared settings", undefined, undefined, "default"],
-		["project wins", "local", "chosen", "project settings"],
-		["blank project", " ", "chosen", "selected settings"],
-		["selected settings", undefined, "chosen", "selected settings"],
-	] as const)("uses the correct session source for %s", (_label, project, selected, source) => {
+		["shared settings", undefined, undefined, undefined, "default"],
+		["env wins", "override", "local", "chosen", "environment"],
+		["project wins", undefined, "local", "chosen", "project settings"],
+		["blank project", undefined, " ", "chosen", "selected settings"],
+		["selected settings", undefined, undefined, "chosen", "selected settings"],
+	] as const)("uses the correct session source for %s", (_label, env, project, selected, source) => {
 		const cwd = join(tempDir!, "project");
 		const shared = join(tempDir!, ".prime", "agent");
 		mkdirSync(shared, { recursive: true });
@@ -802,10 +806,15 @@ describe("pi-n5ryg.69.3: the location resolver", () => {
 			writeFileSync(file, JSON.stringify({ sessionDir: selected }));
 			vi.stubEnv("PI_AGENT_SETTINGS_FILE", file);
 		}
+		if (env !== undefined) vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(cwd, env));
 		const actual = config.resolveSessionLocation(config.resolveLocations(), cwd, project);
 		expect(actual.source).toBe(source);
 		if (source === "default") expect(actual.layout).toBe("per-project");
-		else expect(actual.path).toBe(join(cwd, source === "project settings" ? "local" : "chosen"));
+		else
+			expect(actual).toMatchObject({
+				layout: "flat",
+				path: join(cwd, env ?? (source === "project settings" ? "local" : "chosen")),
+			});
 	});
 
 	test("refuses a winning settings directory that names a file", () => {

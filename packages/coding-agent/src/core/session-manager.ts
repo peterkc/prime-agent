@@ -1887,7 +1887,7 @@ export class SessionManager {
 	 * Open a specific session file.
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
-	 *   session's cwd (<product home>/sessions/<encoded-cwd>/), wherever the file itself is.
+	 *   session's cwd (<product home>/sessions/<encoded-cwd>/). A storage backend keeps an off-root file's directory.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(
@@ -1902,7 +1902,8 @@ export class SessionManager {
 			const header = entries?.[0];
 			const cwd =
 				cwdOverride ?? (header?.type === "session" ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-			const dir = sessionDir ? normalizePath(sessionDir) : dirname(resolvedPath);
+			const directory = dirname(resolvedPath);
+			const dir = sessionDir || (pathsEqual(directory, sessionLocation(cwd).path) ? undefined : directory);
 			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries ?? null, storage);
 		}
 		let header: SessionHeader | null = null;
@@ -2001,7 +2002,15 @@ export class SessionManager {
 				[newHeader, ...sourceEntries.filter((entry) => entry.type !== "session")],
 				"create",
 			);
-			return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true, undefined, undefined, options.storage);
+			return new SessionManager(
+				resolvedTargetCwd,
+				sessionDir,
+				newSessionFile,
+				true,
+				undefined,
+				undefined,
+				options.storage,
+			);
 		}
 		// Write the header and all non-header entries through one fd. Reopening the file per entry
 		// is slow where open/close is expensive (e.g. filesystem security monitors).

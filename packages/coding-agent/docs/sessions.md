@@ -63,7 +63,17 @@ See [Compaction Reference](compaction.md) for thresholds, retained boundaries, b
 
 ## Control session storage
 
-By default, Pi stores sessions under `~/.pi/agent/sessions/`, grouped by working directory. Use `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting to choose another location. The CLI option has highest precedence.
+By default, pi-agent stores sessions under `~/.pi-agent/sessions/`, grouped by working directory. If you set `PI_AGENT_HOME`, it uses `sessions/` under that home instead.
+
+Pi selects the first applicable location in this order:
+
+1. `--session-dir`.
+2. `PI_AGENT_CODING_AGENT_SESSION_DIR`.
+3. The project's `sessionDir`, only after the final [project trust decision](security.md#understand-project-trust) allows it. Daemon-hosted sessions do not use this setting.
+4. `sessionDir` in a settings file explicitly selected by `PI_AGENT_SETTINGS_FILE`.
+5. The per-project default.
+
+Ordinary shared settings, such as `~/.prime/agent/settings.json`, do not move pi-agent transcripts.
 
 Without one of these, a session opened by path or with another working directory still saves new sessions (`/new`, `/fork`, `/clone`) in the default folder of its working directory, not in the folder the opened file is in.
 

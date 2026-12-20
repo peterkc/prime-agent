@@ -13,6 +13,21 @@ New fork-only files are not changes to pi-owned files.
 ## Stage 2c: pi-agent shared resources and private state
 
 - **Files:**
+   - `packages/coding-agent/docs/configuration.md`
+   - `packages/coding-agent/docs/security.md`
+   - `packages/coding-agent/docs/sessions.md`
+   - `packages/coding-agent/docs/settings.md`
+   - `packages/coding-agent/src/cli.ts`
+   - `packages/coding-agent/src/migrations.ts` (removed)
+   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+   - `packages/coding-agent/test/config-value-migration.test.ts` (removed)
+   - `packages/coding-agent/test/deleted-cwd.test.ts`
+   - `packages/coding-agent/test/keybindings-migration.test.ts` (removed)
+   - `packages/coding-agent/test/keybindings.test.ts`
+   - `packages/coding-agent/test/mcp-command.test.ts`
+   - `packages/coding-agent/test/model-registry.test.ts`
+   - `packages/coding-agent/test/session-manager/storage-backend.test.ts`
+   - `packages/coding-agent/test/suite/regressions/5661-uppercase-header-values.test.ts` (removed)
   - `packages/coding-agent/docs/sdk.md`
   - `packages/coding-agent/package.json`
   - `packages/coding-agent/src/cli/args.ts`

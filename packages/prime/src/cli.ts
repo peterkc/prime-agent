@@ -101,10 +101,12 @@ export async function run(
 	process.env.AI_AGENT = "pi";
 	delete process.env.RLM_MAX_DEPTH;
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
+	let daemonCommand = false;
 	try {
 		const parsed = applyAgentDirArg(argv);
 		if (parsed.kind === "error") throw new LocationError(parsed.message);
 		const { args } = parsed;
+		daemonCommand = args[0] === "daemon";
 		configureHttpDispatcher();
 		const setupExitCode =
 			args[0] === "kernel" && args[1] === "setup"
@@ -117,13 +119,14 @@ export async function run(
 			return;
 		}
 		applyNetworkDefault(args);
-		if (args[0] === "daemon") console.log(JSON.stringify(await daemon(args.slice(1), parsed.agentDir)));
+		if (daemonCommand) console.log(JSON.stringify(await daemon(args.slice(1), parsed.agentDir)));
 		else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
 	} catch (error) {
 		process.exitCode = 1;
 		if (error instanceof DaemonError)
 			console.error(error.code === "usage" ? error.message : `${error.code}: ${error.message}`);
-		else console.error(error instanceof LocationError ? error.message : error);
+		else if (error instanceof LocationError) console.error(error.message);
+		else console.error(daemonCommand ? String(error) : error);
 	}
 }
 

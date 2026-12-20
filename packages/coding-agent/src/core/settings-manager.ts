@@ -788,6 +788,7 @@ export class SettingsManager {
 		}));
 	}
 
+	/** Return the merged setting value, not the selected transcript directory. */
 	getSessionDir(): string | undefined {
 		const sessionDir = this.settings.sessionDir;
 		return sessionDir ? normalizePath(sessionDir) : sessionDir;

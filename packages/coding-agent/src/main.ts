@@ -41,6 +41,8 @@ import { selectSession } from "./cli/session-picker.ts";
 import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
 import {
 	APP_NAME,
+	ENV_PREFIX,
+	ENV_SESSION_DIR,
 	getAgentDir,
 	getPackageDir,
 	getProjectConfigDir,
@@ -894,6 +896,15 @@ async function runMain(
 		...startupTrustDiagnostics,
 		...collectSettingsDiagnostics(startupSettingsManager),
 	];
+	if (
+		locations.files.settings.source === "default" &&
+		Object.hasOwn(startupSettingsManager.getGlobalSettings(), "sessionDir")
+	) {
+		startupSettingsDiagnostics.push({
+			type: "warning",
+			message: `Ignoring sessionDir in ${locations.files.settings.path}. Use --session-dir, ${ENV_SESSION_DIR}, or sessionDir in a file selected with ${ENV_PREFIX}_SETTINGS_FILE.`,
+		});
+	}
 	const sessionLocation = resolveSessionLocation(
 		locations,
 		cwd,

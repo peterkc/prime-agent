@@ -418,6 +418,7 @@ export async function supervise(
 						type: "open",
 						descriptor: root.descriptor,
 						locations,
+						sessionSetting: sessionSetting ?? null,
 						mode,
 						recovering,
 						...(transport.kind !== "native"

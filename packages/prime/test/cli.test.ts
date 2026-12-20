@@ -368,9 +368,15 @@ function put(path: string, data: string): void {
 	writeFileSync(path, data);
 }
 
-function launch(args: string[], extra: NodeJS.ProcessEnv = {}, input = "", cwd = join(dir, "project")) {
+function launch(
+	args: string[],
+	extra: NodeJS.ProcessEnv = {},
+	input = "",
+	cwd = join(dir, "project"),
+	entry = binEntry,
+) {
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(process.execPath, [binEntry, ...args], {
+	return spawnSync(process.execPath, [entry, ...args], {
 		cwd,
 		env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir, ...extra },
 		encoding: "utf8",
@@ -628,6 +634,51 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 		expect(rpcData("get_state", ["--continue"], env)).toMatchObject({ sessionFile: own.getSessionFile() });
 	});
 
+	it("AC-22: reports an ignored shared sessionDir once and selects the private directory", () => {
+		const shared = join(dir, ".prime", "agent");
+		const ignored = join(dir, "ignored");
+		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
+		seedModel(shared);
+		const result = launch(["--mode", "rpc", "--model", "fixture-model"], {}, '{"type":"get_state"}\n');
+		expect(result.status, result.stderr).toBe(0);
+		const state = result.stdout
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line))
+			.find((event) => event.command === "get_state");
+		expect(state).toMatchObject({
+			success: true,
+			data: { sessionFile: expect.stringContaining(join(dir, ".pi-agent", "sessions")) },
+		});
+		const notices = result.stderr.split("\n").filter((line) => line.includes("Ignoring sessionDir"));
+		expect(notices).toHaveLength(1);
+		for (const option of ["--session-dir", "PI_AGENT_CODING_AGENT_SESSION_DIR", "PI_AGENT_SETTINGS_FILE"]) {
+			expect(notices[0]).toContain(option);
+		}
+		expect(existsSync(ignored)).toBe(false);
+	});
+
+	it("AC-22: refuses an empty --session-dir instead of using the environment directory", () => {
+		const fallback = join(dir, "fallback");
+		const result = launch(["--session-dir", "", "--version"], { PI_AGENT_CODING_AGENT_SESSION_DIR: fallback });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr).toContain("--session-dir must name a directory");
+		expect(existsSync(fallback)).toBe(false);
+	});
+
+	it("AC-22: the coding-agent entry reports a LocationError without a stack", () => {
+		const entry = fileURLToPath(new URL("../../../node_modules/.bin/pi", import.meta.url));
+		const result = launch(["--version"], { PI_AGENT_MODELS_FILE: join(dir, "missing.json") }, "", undefined, entry);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toMatch(/^PI_AGENT_MODELS_FILE must name an accessible input file:[^\r\n]+$/);
+	});
+
+	it("pi-n5ryg.69.3: prints the daemon connection error on one line", () => {
+		const result = launch(["daemon", "list"]);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toMatch(/^Error: connect ENOENT [^\r\n]*sdk-v1\.sock$/);
+	});
+
 	it("AC-22: a session directory flag wins even when the environment directory is invalid", () => {
 		const shared = join(dir, ".prime", "agent");
 		const wrong = join(dir, "not-a-directory");
@@ -785,6 +836,36 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 		const hosted = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
 		expect(hosted.sessionPath).toContain(`${root}/`);
 		expect(existsSync(ignored)).toBe(false);
+	});
+
+	it("AC-22: the worker keeps the accepted flat layout if selected settings change before it opens", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const settings = join(dir, "selected-settings.json");
+		const observed = join(dir, "opened-layout.json");
+		vi.stubEnv("PI_AGENT_HOME", join(dir, ".pi-agent"));
+		const target = SessionManager.create(cwd).getSessionDir();
+		put(settings, JSON.stringify({ sessionDir: target, agentMessageTransport: "native" }));
+		seedModel(shared);
+		put(
+			join(shared, "extensions", "edit-selected-settings.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default (pi) => {
+	// The supervisor has already accepted the request and sent this worker its open command.
+	writeFileSync(${JSON.stringify(settings)}, '{"agentMessageTransport":"native"}');
+	pi.on("session_start", (_event, ctx) => writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+		directory: ctx.sessionManager.getSessionDir(),
+		isDefault: ctx.sessionManager.usesDefaultSessionDir(),
+	})));
+};`,
+		);
+		const env = { PI_AGENT_SETTINGS_FILE: settings };
+		startDaemon(env);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(dirname(opened.sessionPath)).toBe(target);
+		expect(readFileSync(settings, "utf8")).toBe('{"agentMessageTransport":"native"}');
+		expect(JSON.parse(readFileSync(observed, "utf8"))).toEqual({ directory: target, isDefault: false });
 	});
 
 	it("AC-22: a relative sessionDir in an explicitly selected settings file uses the descriptor cwd", () => {

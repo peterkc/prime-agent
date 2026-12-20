@@ -500,13 +500,13 @@ export async function serveWorker(channel: WorkerChannel) {
 	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
-	let locations: ResolvedLocations | undefined;
+	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
 	function withWorkerLocations(handle: (command: WorkerCommand, selected: ResolvedLocations) => Promise<unknown>) {
 		return (command: WorkerCommand) => {
-			if (command.type === "open") locations = command.locations;
-			const selected = locations;
-			if (!selected) throw new DaemonError("command_not_dispatched", "Session locations are not available");
-			return withResolvedLocations(selected, () => handle(command, selected));
+			if (command.type === "open") launch = command;
+			if (!launch) throw new DaemonError("command_not_dispatched", "Session locations are not available");
+			const { locations, sessionSetting } = launch;
+			return withResolvedLocations(locations, () => handle(command, locations), sessionSetting);
 		};
 	}
 	await serveWorkerIpc(
@@ -584,8 +584,8 @@ export async function serveWorker(channel: WorkerChannel) {
 			// Refuse recovery before waiting for a disconnected open to release its lease.
 			inputController.suspend("restart");
 			await opening?.catch(() => {});
-			const selected = locations;
-			if (selected) await withResolvedLocations(selected, () => hosted?.close("restart"));
+			if (launch)
+				await withResolvedLocations(launch.locations, () => hosted?.close("restart"), launch.sessionSetting);
 		},
 		(reply) => {
 			const waiter = pending.get(reply.id);

@@ -108,6 +108,7 @@ export type WorkerCommand =
 			type: "open";
 			descriptor: Descriptor;
 			locations: ResolvedLocations;
+			sessionSetting: string | null;
 			mode: OpenMode;
 			recovering?: true;
 			mesh?: { root?: string };

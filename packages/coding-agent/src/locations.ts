@@ -74,15 +74,22 @@ export interface ResolvedLocations {
 
 const locationsScope = new AsyncLocalStorage<{
 	readonly locations: ResolvedLocations;
+	readonly sessionSetting: string | null | undefined;
 	readonly projectPaths: Map<string, string>;
 	readonly sessions: Map<string, SessionLocation>;
 }>();
 
-/** Bind locations for a CLI or worker callback, or for the duration of SDK session creation. */
-export function withResolvedLocations<T>(locations: ResolvedLocations, use: () => T): T {
-	return locationsScope.getStore()?.locations === locations
+/** Bind locations for a CLI, SDK, or worker callback. A null session setting records that the daemon saw no setting. */
+export function withResolvedLocations<T>(
+	locations: ResolvedLocations,
+	use: () => T,
+	sessionSetting?: string | null,
+): T {
+	const current = locationsScope.getStore();
+	return current?.locations === locations &&
+		(sessionSetting === undefined || current.sessionSetting === sessionSetting)
 		? use()
-		: locationsScope.run({ locations, projectPaths: new Map(), sessions: new Map() }, use);
+		: locationsScope.run({ locations, sessionSetting, projectPaths: new Map(), sessions: new Map() }, use);
 }
 
 function projectSelector(): SelectedLocation {
@@ -102,7 +109,7 @@ export function resolveProjectLocation(project: SelectedLocation, cwd: string): 
 }
 
 function selectSessionRoot(productHome: string, sessionDirFlag?: string): SessionLocation {
-	if (sessionDirFlag) {
+	if (sessionDirFlag !== undefined) {
 		return { path: checkedPath("--session-dir", sessionDirFlag, "directory"), source: "flag", layout: "flat" };
 	}
 	const selected = selectedPath(ENV_SESSION_DIR, join(productHome, "sessions"), "directory");
@@ -116,7 +123,7 @@ export function resolveLocations(
 	const current = locationsScope.getStore()?.locations;
 	if (
 		current &&
-		!options.sessionDirFlag &&
+		options.sessionDirFlag === undefined &&
 		options.agentSource !== "flag" &&
 		(options.agentDir === undefined || options.agentDir === current.agent.path)
 	) {
@@ -149,7 +156,11 @@ export function resolveLocations(
 		product,
 		project: projectSelector(),
 		kernelVenv,
-		kernelPython: selectedPath(`${ENV_PREFIX}_KERNEL_PYTHON`, defaultKernelPython(kernelVenv.path), "input file"),
+		kernelPython: selectedPath(
+			`${ENV_PREFIX}_KERNEL_PYTHON`,
+			join(kernelVenv.path, process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
+			"input file",
+		),
 		sessionRoot: selectSessionRoot(product.path, options.sessionDirFlag),
 		daemonSocket: productDaemonSocket(product.path),
 		sessionArtifacts: join(agent.path, "session-artifacts"),
@@ -253,10 +264,6 @@ function selectedAgentFile(key: AgentLocation, agentDir: string): string {
 	return (current?.agent.path === agentDir ? current.files[key] : selectAgentPath(key, agentDir)).path;
 }
 
-function defaultKernelPython(venv: string): string {
-	return join(venv, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
-}
-
 function productDaemonSocket(home: string): string {
 	return join(home, "daemon", "sdk-v1.sock");
 }
@@ -353,6 +360,9 @@ export function getSessionLocation(cwd: string): SessionLocation {
 	const scope = locationsScope.getStore();
 	const selected = scope?.sessions.get(resolve(cwd));
 	if (selected) return selected;
+	if (scope && scope.sessionSetting !== undefined) {
+		return resolveSessionLocation(scope.locations, cwd, undefined, () => scope.sessionSetting ?? undefined);
+	}
 	if (!scope && process.env[`${ENV_PREFIX}_SETTINGS_FILE`] === undefined)
 		return projectSessionLocation(sessionRoot, cwd);
 	const settings = scope?.locations.files.settings ?? selectAgentPath("settings", getAgentDir());
