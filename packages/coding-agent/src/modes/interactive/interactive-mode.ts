@@ -59,12 +59,12 @@ import { spawn } from "child_process";
 import {
 	APP_NAME,
 	APP_TITLE,
-	CONFIG_DIR_NAME,
 	detectInstallChange,
 	getAgentDir,
 	getAuthPath,
 	getDebugLogPath,
 	getDocsPath,
+	getProjectConfigDir,
 	usesDefaultAgentDir,
 	VERSION,
 } from "../../config.ts";
@@ -4502,19 +4502,21 @@ export class InteractiveMode {
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(this.sessionManager.getCwd())) {
+		const cwd = this.sessionManager.getCwd();
+		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(cwd)) {
 			return;
 		}
 
 		if (this.chatContainer.children.length > 0) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
+		const projectDir = shortenHomePath(getProjectConfigDir(cwd));
 		this.chatContainer.addChild(
 			new ThemedText(
 				() =>
 					theme.fg(
 						"warning",
-						`This project is not trusted. Project ${CONFIG_DIR_NAME} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
+						`This project is not trusted. Project ${projectDir} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
 					),
 				1,
 				0,

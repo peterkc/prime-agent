@@ -24,6 +24,9 @@ import {
 	getSessionsDir,
 	LocationError,
 	projectSessionLocation,
+	resolveLocations,
+	resolveSessionLocation,
+	withResolvedLocations,
 } from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
@@ -692,6 +695,55 @@ describe("public SessionManager location selection", () => {
 		await expect(SessionManager.listAll()).rejects.toBeInstanceOf(LocationError);
 		expect((await SessionManager.listAll(sessions)).map(({ id }) => id)).toEqual([session.getSessionId()]);
 		expect(existsSync(home)).toBe(false);
+	});
+
+	it.each(["default", "flag", "environment", "selected settings"] as const)(
+		"lists all sessions from the %s location after the startup folder is removed",
+		async (source) => {
+			const cwd = join(root, "project");
+			const sessions = join(root, "transcripts");
+			const settings = join(root, "selected.json");
+			mkdirSync(cwd);
+			vi.stubEnv("PI_AGENT_HOME", join(root, "product"));
+			const session = SessionManager.create(cwd, source === "default" ? undefined : sessions);
+			session.appendMessage(userMsg("fixture"));
+			if (source === "environment") vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+			if (source === "selected settings") {
+				writeFileSync(settings, JSON.stringify({ sessionDir: sessions }));
+				vi.stubEnv("PI_AGENT_SETTINGS_FILE", settings);
+			}
+			const bound = source === "flag" ? resolveLocations({ sessionDirFlag: sessions }) : undefined;
+			rmSync(cwd, { recursive: true });
+			const cwdSpy = vi.spyOn(process, "cwd").mockImplementation(() => {
+				throw Object.assign(new Error("ENOENT: no such file or directory, uv_cwd"), { code: "ENOENT" });
+			});
+			try {
+				const list = () => SessionManager.listAll();
+				const discovered = await (bound ? withResolvedLocations(bound, list) : list());
+				expect(discovered.map(({ id }) => id)).toEqual([session.getSessionId()]);
+				if (source === "selected settings") {
+					writeFileSync(settings, JSON.stringify({ sessionDir: settings }));
+					await expect(list()).rejects.toBeInstanceOf(LocationError);
+				}
+			} finally {
+				cwdSpy.mockRestore();
+			}
+		},
+	);
+
+	it("ignores a bound project's transcript directory for all-sessions listing", async () => {
+		vi.stubEnv("PI_AGENT_HOME", join(root, "product"));
+		const cwd = process.cwd();
+		const projectDir = join(root, "project-only");
+		const shared = SessionManager.create(cwd);
+		shared.appendMessage(userMsg("fixture"));
+		const separate = SessionManager.create(cwd, projectDir);
+		separate.appendMessage(userMsg("fixture in the project directory"));
+		const locations = resolveLocations();
+		await withResolvedLocations(locations, async () => {
+			expect(resolveSessionLocation(locations, cwd, projectDir).source).toBe("project settings");
+			expect((await SessionManager.listAll()).map(({ id }) => id)).toEqual([shared.getSessionId()]);
+		});
 	});
 
 	it("refuses a wrong-kind environment override without opening the default root", async () => {

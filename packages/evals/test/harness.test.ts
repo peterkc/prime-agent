@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { buildSystemPrompt } from "../../coding-agent/src/core/system-prompt.ts";
+import { requireEvalAuthFile } from "../src/docker.ts";
 import {
 	applyIsolatedEnvironment,
 	createPiDocumentationEvalHarness,
@@ -132,6 +133,23 @@ describe("isolateProcessEnvironment", () => {
 });
 
 describe("host credential isolation", () => {
+	it("checks the selected Docker eval auth file rather than the shared default", () => {
+		const agent = mkdtempSync(join(tmpdir(), "pi-docker-eval-auth-"));
+		const selected = join(agent, "chosen.json");
+		try {
+			vi.stubEnv(ENV_AGENT_DIR, agent);
+			vi.stubEnv("PI_AGENT_AUTH_FILE", selected);
+			writeFileSync(join(agent, "auth.json"), '{"fixture":"default"}');
+			writeFileSync(selected, '{"fixture":"selected"}');
+			expect(requireEvalAuthFile("fixture")).toBe(selected);
+			rmSync(selected);
+			expect(() => requireEvalAuthFile("fixture")).toThrow(`Eval authentication file does not exist: ${selected}`);
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(agent, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["container copy", "host override"] as const)("handles the %s before the sandbox boundary", async (mode) => {
 		const root = mkdtempSync(join(tmpdir(), "pi-eval-credentials-"));
 		const home = join(root, "home");

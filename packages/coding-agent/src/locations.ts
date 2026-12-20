@@ -23,7 +23,13 @@ export class LocationError extends Error {}
 
 function checkedPath(source: string, raw: string, kind: PathKind, cwd?: string): string {
 	if (!raw.trim() || raw.includes("\0")) throw new LocationError(`${source} must name a ${kind}`);
-	const path = resolve(cwd ?? process.cwd(), normalizePath(raw));
+	let path: string;
+	try {
+		const normalized = normalizePath(raw);
+		path = cwd === undefined ? resolve(normalized) : resolve(cwd, normalized);
+	} catch (error) {
+		throw new LocationError(`${source} must name an accessible ${kind}: ${raw}`, { cause: error });
+	}
 	try {
 		const stat = statSync(path);
 		if (kind === "directory" ? stat.isDirectory() : stat.isFile()) return path;
@@ -261,7 +267,7 @@ export function resolveSessionLocation(
 
 function chooseSessionLocation(
 	root: SessionLocation,
-	cwd: string,
+	cwd: string | undefined,
 	trustedProjectSessionDir: unknown,
 	selectedSessionDir: () => string | undefined,
 ): SessionLocation {
@@ -284,7 +290,7 @@ function chooseSessionLocation(
 			layout: "flat",
 		};
 	}
-	return projectSessionLocation(root, cwd);
+	return cwd === undefined ? root : projectSessionLocation(root, cwd);
 }
 
 export function projectSessionLocation(root: SessionLocation, cwd: string): SessionLocation {
@@ -386,20 +392,23 @@ export function getSessionRoot(): SessionLocation {
 	return locationsScope.getStore()?.locations.sessionRoot ?? selectSessionRoot(getProductHome());
 }
 
-/** Default for public SessionManager callers, which cannot grant project trust. */
-export function getSessionLocation(cwd: string): SessionLocation {
+/** Without a project cwd, choose the global root for all-sessions discovery. */
+export function getSessionLocation(cwd?: string): SessionLocation {
 	const sessionRoot = getSessionRoot();
 	if (sessionRoot.layout === "flat") return sessionRoot;
 	const scope = locationsScope.getStore();
-	const selected = scope?.sessions.get(resolve(cwd));
-	if (selected) return selected;
-	if (scope && scope.sessionSetting !== undefined) {
-		return resolveSessionLocation(scope.locations, cwd, undefined, () => scope.sessionSetting ?? undefined);
+	if (scope && cwd !== undefined) {
+		const selected = scope.sessions.get(resolve(cwd));
+		if (selected) return selected;
+		if (scope.sessionSetting !== undefined) {
+			return resolveSessionLocation(scope.locations, cwd, undefined, () => scope.sessionSetting ?? undefined);
+		}
 	}
-	if (!scope && process.env[`${ENV_PREFIX}_SETTINGS_FILE`] === undefined)
-		return projectSessionLocation(sessionRoot, cwd);
-	const settings = scope?.locations.files.settings ?? selectAgentPath("settings", getAgentDir());
-	return chooseSessionLocation(sessionRoot, cwd, undefined, () => readSelectedSettingsSessionDir(settings));
+	return chooseSessionLocation(sessionRoot, cwd, undefined, () => {
+		if (!scope && process.env[`${ENV_PREFIX}_SETTINGS_FILE`] === undefined) return undefined;
+		const settings = scope?.locations.files.settings ?? selectAgentPath("settings", getAgentDir());
+		return readSelectedSettingsSessionDir(settings);
+	});
 }
 
 export function getSessionsDir(): string {

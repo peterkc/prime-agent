@@ -1231,6 +1231,26 @@ export default (pi) => {
 		expect(out).not.toContain(join(dir, "project", ".prime", "agent", "mcp.json"));
 	});
 
+	it("AC-22: the untrusted-project warning names the resolved project folder", () => {
+		const shared = join(dir, ".prime", "agent");
+		const cwd = join(dir, "project");
+		seedModel(shared);
+		extensionAt(join(cwd, "project-resources", "extensions"), "unused");
+		new ProjectTrustStore(shared).set(cwd, false);
+		const result = launchInteractive(["--no-session", "--no-approve", "--model", "fixture-model"], "", "\r", {
+			PI_AGENT_PROJECT_DIR: "project-resources",
+		});
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		expect(result.stdout).toContain("This project is not trusted. Project ~/project/project-resources");
+	});
+
+	it("AC-22: help refuses a missing explicitly selected kernel interpreter", () => {
+		const python = join(dir, "missing-python");
+		const result = launch(["--help"], { PI_AGENT_KERNEL_PYTHON: python });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toBe(`PI_AGENT_KERNEL_PYTHON must name an accessible input file: ${python}`);
+	});
+
 	it("AC-22: a CLI theme colors the early project trust dialog after settings reload", () => {
 		const shared = join(dir, ".prime", "agent");
 		const project = join(dir, "project", ".prime", "agent");

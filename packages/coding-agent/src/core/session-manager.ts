@@ -2110,7 +2110,7 @@ export class SessionManager {
 		if (typeof sessionDirOrOnProgress === "string") {
 			customSessionDir = normalizePath(sessionDirOrOnProgress);
 		} else {
-			const location = getSessionLocation(process.cwd());
+			const location = getSessionLocation();
 			if (location.layout === "flat") customSessionDir = location.path;
 		}
 		const progress =

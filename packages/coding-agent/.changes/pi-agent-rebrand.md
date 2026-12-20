@@ -3,6 +3,7 @@
 - Resolved native project trust before loading SDK-managed project settings.
 - Kept startup changelog markers in the private product home instead of shared settings, and made marker errors non-fatal.
 - Rejected invalid agent and session directory flags.
+- Rejected a missing `PI_AGENT_KERNEL_PYTHON` when resolving command locations, including for `--help`, before starting a kernel.
 - Added a notice when ordinary shared settings contain an ignored `sessionDir`.
 - Allowed MCP config write commands to use an absent explicit MCP config without changing startup refusals.
 - Fixed config and package command hints to show the selected settings paths.

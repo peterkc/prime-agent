@@ -32,7 +32,18 @@ describe("config selector search", () => {
 		const project = join(tempDir, "custom-project");
 		vi.stubEnv("PI_AGENT_SETTINGS_FILE", global);
 		vi.stubEnv("PI_AGENT_PROJECT_DIR", project);
-		const paths: ResolvedPaths = { extensions: [], skills: [], prompts: [], themes: [] };
+		const paths: ResolvedPaths = {
+			extensions: [
+				{
+					path: join(project, "extensions", "fixture.ts"),
+					enabled: true,
+					metadata: { source: "auto", scope: "project", origin: "top-level" },
+				},
+			],
+			skills: [],
+			prompts: [],
+			themes: [],
+		};
 		const selector = new ConfigSelectorComponent(
 			{ global: paths, project: paths },
 			SettingsManager.fromStorage(new InMemorySettingsStorage(), { projectTrusted: true }),
@@ -46,6 +57,7 @@ describe("config selector search", () => {
 		expect(render()).toContain(global);
 		selector.getResourceList().handleInput("\t");
 		expect(render()).toContain(join(project, "settings.json"));
+		expect(render()).toContain(`Project (${project.replace(/\\/g, "/")}/)`);
 	});
 
 	it("keeps the selection when a cursor key leaves the query unchanged", () => {
