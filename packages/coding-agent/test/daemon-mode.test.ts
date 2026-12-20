@@ -7161,40 +7161,45 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each([false, true])(
-		"writes the update continuation marker only without a saved user stop (%s)",
-		async (stopped) => {
-			const fixture = await liveFixture();
-			const { live, h, state } = fixture;
-			state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
+	it.each([
+		{ storage: "saved", stopped: false },
+		{ storage: "saved", stopped: true },
+		{ storage: "no-session", stopped: false },
+		{ storage: "no-session", stopped: true },
+	])("preserves the stop across update preparation ($storage, stopped=$stopped)", async ({ storage, stopped }) => {
+		const fixture = await liveFixture({ persistSession: storage === "saved" });
+		const { live, h, state } = fixture;
+		state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
+		try {
+			live.setResponses([fauxAssistantMessage("saved history")]);
+			await live.session.prompt("keep this session");
+			const pause = live.session.acquireQueuedWorkPause();
 			try {
-				live.setResponses([fauxAssistantMessage("saved history")]);
-				await live.session.prompt("keep this session");
-				const pause = live.session.acquireQueuedWorkPause();
-				try {
-					await live.session.followUp("work queued for update");
-					if (stopped) await stopThrough(fixture, "abort");
-					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
-					expect(h.frames().at(-1)).toMatchObject({
-						command: "worker_prepare_update",
-						success: true,
-						data: {
-							sessions: [{ queue: { actions: { actions: [{ payload: { text: "work queued for update" } }] } } }],
-						},
-					});
-					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
-					expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
-					expect(
-						readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>"),
-					).toBe(!stopped);
-				} finally {
-					pause.release();
-				}
+				await live.session.followUp("work queued for update");
+				if (stopped) await stopThrough(fixture, "abort");
+				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+				expect(h.frames().at(-1)).toMatchObject({
+					command: "worker_prepare_update",
+					success: true,
+					data: {
+						sessions: [{ queue: { actions: { actions: [{ payload: { text: "work queued for update" } }] } } }],
+					},
+				});
+				const stopPath = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+				const stopRecord = existsSync(stopPath) ? readFileSync(stopPath, "utf8") : undefined;
+				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
+				expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
+				expect(stopRecord).toBe(stopped ? "stopped\n" : undefined);
+				expect(readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>")).toBe(
+					!stopped,
+				);
 			} finally {
-				live.cleanup();
+				pause.release();
 			}
-		},
-	);
+		} finally {
+			live.cleanup();
+		}
+	});
 
 	function blockStopRecordWrite(live: Harness): () => void {
 		const artifactDir = live.sessionManager.getSessionArtifactDir()!;

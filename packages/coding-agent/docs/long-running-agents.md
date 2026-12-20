@@ -119,6 +119,8 @@ Closing or cancelling a session from an ACP client saves an interactive stop. He
 
 Closing with `kill` does not save a stop. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. When the session reopens, held messages run as before unless a user stop was already in effect.
 
+If you roll back and resume on an older build, a later reopen on a newer build may start stopped until an input lifts the stop.
+
 Set `"agentMessageCanWait": false` in the daemon's global `settings.json` to make new marked messages steer, or `true` (the default) to restore marked delivery. Any value other than `true` counts as off. The setting applies on the next settings re-read, normally in 1 to 5 minutes, and later during an update or shutdown. Downgraded new marked sends report `schedulingFallback: "steer"`; native messages still steer. A held message keeps its mark only while it stays in the supervisor's in-memory mesh queue. Any redelivery through intake while off, including after a session close or supervisor restart, becomes one plain steer, in arrival order among steers (so it can pass held messages that are still marked), without early acknowledgement, deletion or bulk replay.
 
 With native messaging, a receipt is `delivered` when the message reached an idle target's context, or `queued` when accepted for later steering delivery.

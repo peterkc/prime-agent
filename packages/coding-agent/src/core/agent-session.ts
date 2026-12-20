@@ -6393,6 +6393,12 @@ export class AgentSession {
 		return this.sessionManager.getSessionFile();
 	}
 
+	materializeSessionFile(sessionDir?: string): string {
+		const sessionFile = this.sessionManager.materializeSessionFile(sessionDir);
+		if (this._sessionInputSuspendedForUserStop) this._persistUserStop();
+		return sessionFile;
+	}
+
 	get sessionId(): string {
 		return this.sessionManager.getSessionId();
 	}
@@ -9644,6 +9650,14 @@ export class AgentSession {
 		return this._resourceLoader;
 	}
 
+	private _persistUserStop(): void {
+		try {
+			persistUserStop(this.sessionManager.getSessionArtifactDir());
+		} catch (error) {
+			console.warn(`Warning: Could not persist user stop record: ${this._asError(error).message}`);
+		}
+	}
+
 	requestAbort(options: { userStop?: boolean; persistUserStop?: boolean } = {}): void {
 		this._retireGoalDraft();
 		const userStop = options.userStop === true && this.isSessionActive;
@@ -9655,13 +9669,7 @@ export class AgentSession {
 		this._sessionInputPumpEpoch++;
 		this._sessionInputPumpSuspended = true;
 		this._sessionInputSuspendedForUserStop ||= options.userStop === true;
-		if (options.userStop === true && options.persistUserStop !== false) {
-			try {
-				persistUserStop(this.sessionManager.getSessionArtifactDir());
-			} catch (error) {
-				console.warn(`Warning: Could not persist user stop record: ${this._asError(error).message}`);
-			}
-		}
+		if (options.userStop === true && options.persistUserStop !== false) this._persistUserStop();
 		this._sessionInputSuspendedForUpdateRestart = false;
 		this._demoteRlmTerminalNoticeActions();
 		this._cancelSessionActions(

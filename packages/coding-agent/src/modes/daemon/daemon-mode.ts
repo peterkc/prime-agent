@@ -7715,7 +7715,7 @@ export class AgentDaemon {
 		const sessionFile =
 			session.sessionFile ??
 			(hasQueuedMessages || shouldResume
-				? session.sessionManager.materializeSessionFile(
+				? session.materializeSessionFile(
 						state.runtime.runtimeConfig?.sessionDir ?? this.options.defaultSessionConfig.sessionDir,
 					)
 				: undefined);

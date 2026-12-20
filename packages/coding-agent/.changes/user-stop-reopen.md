@@ -1,3 +1,3 @@
-- Fixed interactive stops (aborts or stops issued inside a session) so they survive any worker reopen, including an update relaunch. Held messages wait until an input lifts the stop. Your prompts, steering, and follow-ups, queue edits that resume work and explicit queue resume, scheduled jobs and heartbeats, background-command completion notices, quota-park resume, and extension messages that trigger a turn can lift it while the session runs.
-- Kept ACP close and cancel equivalent to an interactive stop. To resume held messages yourself after closing from ACP, disconnect the ACP client, then attach from another client (for example, `prime-agent attach <agent>` for a live session) and send a prompt.
-- Kept `kill` from saving a stop (via `prime-agent stop <agent>` or Stop or Deactivate in the agents view). On reopen, held messages run as before unless an earlier user stop is still in effect. After a rollback and resume on an older build, a later reopen on a newer build may start stopped until an input lifts the stop.
+- Fixed interactive stops so held messages wait for new input after a worker reopen, including an update relaunch.
+- Changed ACP close and cancel to save an interactive stop.
+- Changed session termination from the CLI or agents view to preserve any earlier stop without saving a new one.
