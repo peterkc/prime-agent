@@ -2940,7 +2940,10 @@ export class AgentSession {
 		}
 		if (next.active) this._ensureGoalRuntimeActive();
 		this._setGoalState(next);
-		if (next.active) this._runOrQueueGoalContext();
+		if (next.active) {
+			this._resetCompactionProgress();
+			this._runOrQueueGoalContext();
+		}
 	}
 
 	private _finishGoalWithError(errorMessage: string): void {

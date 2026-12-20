@@ -2176,21 +2176,40 @@ describe("AgentSession compaction", () => {
 		},
 	);
 
-	it("#372: the compaction stop pauses the goal and /goal resume reopens compaction", async () => {
+	it.each([false, true])("#372: /goal resume reopens compaction (queued bash=%s)", async (withBash) => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const sessionRef: { current?: AgentSession } = {};
-		const harness = await createHarness({
+		const bashCompleted = (pid: number) =>
+			internalsOf(harness)._createKernelHostHandlers()["bash.completed"]!({
+				pid,
+				command: "printf done",
+				exitCode: 0,
+			});
+		const checkpoint = requestedCompactionTool(sessionRef);
+		let requests = 0;
+		const harness: Harness = await createHarness({
 			persistSession: true,
 			settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
-			tools: [createFauxIpythonTool(sessionRef), requestedCompactionTool(sessionRef)],
+			tools: [
+				createFauxIpythonTool(sessionRef),
+				{
+					...checkpoint,
+					execute: async () => {
+						// Record this completion before the stop so replaying it is not progress.
+						if (withBash && ++requests === 1) await bashCompleted(42);
+						return checkpoint.execute();
+					},
+				},
+			],
 			extensionFactories: [extensionCompaction()],
 		});
 		harnesses.push(harness);
 		sessionRef.current = harness.session;
+		const compactionsBeforeStop = withBash ? 4 : 3;
 		harness.setResponses([
 			fauxAssistantMessage("Earlier response."),
 			goalDraftResponse(),
-			...Array.from({ length: 3 }, () => () => {
+			...Array.from({ length: compactionsBeforeStop }, () => () => {
 				vi.setSystemTime(Date.now() + 1);
 				return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 			}),
@@ -2203,11 +2222,9 @@ describe("AgentSession compaction", () => {
 		await confirmCompactionGoal(harness, "finish the artifact", 10);
 		await harness.session.waitForHeadlessIdle();
 
-		expect(harness.faux.state.callCount).toBe(6);
+		expect(harness.faux.state.callCount).toBe(compactionsBeforeStop + 3);
 		expect(harness.eventsOfType("compaction_end").map(({ reason, result }) => [reason, Boolean(result)])).toEqual([
-			["requested", true],
-			["requested", true],
-			["requested", true],
+			...Array.from({ length: compactionsBeforeStop }, () => ["requested", true]),
 			["overflow", false],
 		]);
 		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
@@ -2228,15 +2245,27 @@ describe("AgentSession compaction", () => {
 			return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 		};
 		harness.setResponses([
+			...(withBash
+				? [
+						async () => {
+							await bashCompleted(44);
+							await harness.session.promptFromGoalEditor("/goal resume");
+							return fauxAssistantMessage("Queued another completion.");
+						},
+					]
+				: []),
 			requestCompaction,
 			() => {
 				harness.session.setMeshFollowUpPending(true);
 				return fauxAssistantMessage("Resumed goal work.");
 			},
 		]);
-		await harness.session.promptFromGoalEditor("/goal resume");
+		if (withBash) await bashCompleted(43);
+		else await harness.session.promptFromGoalEditor("/goal resume");
 		await harness.session.waitForHeadlessIdle();
-		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(4);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(
+			compactionsBeforeStop + 1,
+		);
 		expect(harness.session.messages.map(getMessageText)).toContain("Resumed goal work.");
 		expect(readSavedGoal(harness).status).toBe("active");
 	});
