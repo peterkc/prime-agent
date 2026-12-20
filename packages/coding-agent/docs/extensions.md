@@ -1648,7 +1648,7 @@ pi.sendMessage({
 - `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
 
-After the automatic compaction cutoff, a user-invoked command or a command it dispatches can use `triggerTurn: true` to forward one input and start a turn. The command shares that allowance with `sendUserMessage`. The first forwarded input spends it, even before the cutoff. Without that allowance, the message stays in context after cutoff.
+After the automatic compaction cutoff, messages sent with `triggerTurn: true` stay in context without starting a turn. This includes messages sent by extension commands. A `nextTurn` note still waits for the next eligible input.
 
 ### pi.sendUserMessage(content, options?)
 
@@ -1678,7 +1678,7 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message normally starts a turn. At the automatic compaction cutoff, a user-invoked command or a command it dispatches can forward one input to start a turn. The resulting run does not inherit that authority. Messages sent by its tools, routing callbacks or event handlers stay in context without restarting the stopped chain.
+When not streaming, the message normally starts a turn. After the automatic compaction cutoff, messages sent through `pi.sendUserMessage`, including from extension commands, stay in context without starting a turn. A prompt the user enters directly can start a new turn, including a skill or prompt template the session expands.
 
 When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 

@@ -1785,15 +1785,15 @@ export interface ExtensionAPI {
 	// Actions
 	// =========================================================================
 
-	/** Send a custom message. At the cutoff, only a user command can forward a `triggerTurn` input that starts a turn. */
+	/** Send a custom message. After the automatic compaction cutoff, `triggerTurn` does not restart the agent. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): void;
 
 	/**
-	 * Send a user-role message. After the automatic compaction cutoff, a user command can
-	 * start a turn; a message from an event handler is kept as context without restarting.
+	 * Send a user-role message. After the automatic compaction cutoff, a message from an
+	 * extension, including a command handler, stays in context without starting a turn.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
 	 */

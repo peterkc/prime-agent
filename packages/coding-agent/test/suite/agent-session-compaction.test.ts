@@ -20,8 +20,8 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
-import type { ExtensionVirtualModel } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
+import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 import { TestInputController } from "./input-controller-host.ts";
 
@@ -569,10 +569,8 @@ describe("AgentSession compaction characterization", () => {
 		"timestamp rewrite",
 		"string rewrite",
 		"text rewrite",
-		"user command",
-		"nested user command",
-		"user command custom trigger",
-		"command with nested hook",
+		"typed skill",
+		"typed template",
 		"abort during request projection",
 		"abort after refused compaction",
 		"abort between cutoff snapshot and steering poll",
@@ -600,52 +598,16 @@ describe("AgentSession compaction characterization", () => {
 			const aborting = abortAtProjection || abortAtCompactionEnd || abortBeforePoll;
 			const ordinaryAbort = scenario === "ordinary Esc abort";
 			const localNote = scenario === "local custom and held note";
-			const commandRun = scenario === "command with nested hook";
-			const extensionSubmission = scenario.startsWith("extension ") || commandRun;
+			const extensionSubmission = scenario.startsWith("extension ");
 			let extensionSends = 0;
 			let attempts = 0;
 			let settleRequests = 0;
-			const forwarded = Promise.withResolvers<void>();
 			const harness = await createHarness({
 				models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
 				settings: { compaction: { keepRecentTokens: 2100, reserveTokens: control ? 0 : 2500 } },
 				initialActiveToolNames: ["read", "write"],
 				extensionFactories: [
 					(pi) => {
-						const forward = (via: "user" | "custom") => async (text: string) => {
-							const delivered = Promise.withResolvers<void>();
-							const unsubscribe = harness.session.subscribe((event) => {
-								if (
-									event.type === "message_end" &&
-									event.message.role === via &&
-									getMessageText(event.message) === text
-								)
-									delivered.resolve();
-							});
-							try {
-								await Promise.resolve();
-								if (via === "user") pi.sendUserMessage(text);
-								else
-									pi.sendMessage(
-										{ customType: "command", content: text, display: true },
-										{ triggerTurn: true },
-									);
-								await delivered.promise;
-								await harness.session.waitForIdle();
-							} finally {
-								unsubscribe();
-								forwarded.resolve();
-							}
-						};
-						pi.registerCommand("forward", { handler: forward("user") });
-						pi.registerCommand("forward-custom", { handler: forward("custom") });
-						pi.registerCommand("dispatch", {
-							handler: async (text) => {
-								await Promise.resolve();
-								pi.sendUserMessage(`/forward ${text}`, { expandPromptTemplates: true });
-								await forwarded.promise;
-							},
-						});
 						if (routed) {
 							pi.registerVirtualModel({
 								provider: "router",
@@ -690,7 +652,7 @@ describe("AgentSession compaction characterization", () => {
 							if (attempts === 4 && extensionSends++ === 0)
 								pi.sendUserMessage("extension successor", { deliverAs: "followUp" });
 						};
-						if (scenario === "extension turn_start" || commandRun) pi.on("turn_start", continueFromExtension);
+						if (scenario === "extension turn_start") pi.on("turn_start", continueFromExtension);
 						if (scenario === "extension agent_end") pi.on("agent_end", continueFromExtension);
 						if (scenario === "extension agent_before_settle") pi.on("agent_before_settle", continueFromExtension);
 					},
@@ -734,7 +696,12 @@ describe("AgentSession compaction characterization", () => {
 					return fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, { timestamp: Number.MAX_SAFE_INTEGER });
 				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
 				if (users.includes("other branch input")) return fauxAssistantMessage("branch answer", { timestamp });
-				if (fresh && compactionsAtRequest.length === 10) return fauxAssistantMessage("fresh answer", { timestamp });
+				// The expanded skill includes its path and can change how many requests fit between cuts.
+				if (
+					fresh &&
+					(scenario === "typed skill" ? compactionsAtRequest.at(-1) === 7 : compactionsAtRequest.length === 10)
+				)
+					return fauxAssistantMessage("fresh answer", { timestamp });
 				if (results.some((message) => message.toolName === "write"))
 					return fauxAssistantMessage("done", { timestamp });
 				if (compactionsAtRequest.length === 12) return fauxAssistantMessage("script bound reached", { timestamp });
@@ -768,7 +735,7 @@ describe("AgentSession compaction characterization", () => {
 				};
 			}
 			const initial = "Read alpha, beta and gamma before writing the answer.";
-			const run = harness.session.prompt(commandRun ? `/forward ${initial}` : initial);
+			const run = harness.session.prompt(initial);
 			if (queued || aborting) {
 				await Promise.race([
 					enqueue.promise,
@@ -935,98 +902,56 @@ describe("AgentSession compaction characterization", () => {
 					),
 			).toHaveLength(1);
 			fresh = true;
-			const initialFreshInput =
-				scenario === "nested user command"
-					? "/dispatch fresh input"
-					: scenario === "user command custom trigger"
-						? "/forward-custom fresh input"
-						: scenario === "user command"
-							? "/forward fresh input"
-							: "fresh input";
-			await harness.session.prompt(initialFreshInput);
-			const visibleInput = scenario === "text rewrite" ? "substituted by context" : "fresh input";
-			expect(usersAtRequest[6]).toEqual(expect.arrayContaining([visibleInput, getMessageText(notices()[0])]));
-			// A previously seen file is new in this input's epoch; otherwise request ten is refused.
-			expect(compactionsAtRequest.slice(6)).toEqual([4, 5, 6, 7]);
+			let freshInput = "fresh input";
+			let visibleInput = scenario === "text rewrite" ? "substituted by context" : freshInput;
+			if (scenario === "typed skill") {
+				const filePath = join(harness.tempDir, "skill.md");
+				const body = "Skill instructions.";
+				writeFileSync(filePath, body);
+				vi.spyOn(harness.session.resourceLoader, "getSkills").mockReturnValue({
+					skills: [
+						{
+							name: "fresh",
+							description: "New task skill",
+							filePath,
+							baseDir: harness.tempDir,
+							disableModelInvocation: false,
+							sourceInfo: createSyntheticSourceInfo(filePath, { source: "local", scope: "project" }),
+						},
+					],
+					diagnostics: [],
+				});
+				freshInput = "/skill:fresh fresh input";
+				visibleInput = `<skill name="fresh" location="${filePath}">\nReferences are relative to ${harness.tempDir}.\n\n${body}\n</skill>\n\nfresh input`;
+			} else if (scenario === "typed template") {
+				const filePath = join(harness.tempDir, "fresh.md");
+				vi.spyOn(harness.session.resourceLoader, "getPrompts").mockReturnValue({
+					prompts: [
+						{
+							name: "fresh",
+							description: "New task template",
+							content: "Template instructions: $1 $2",
+							filePath,
+							sourceInfo: createSyntheticSourceInfo(filePath, { source: "local", scope: "project" }),
+						},
+					],
+					diagnostics: [],
+				});
+				freshInput = "/fresh fresh input";
+				visibleInput = "Template instructions: fresh input";
+			}
+			await harness.session.prompt(freshInput);
+			expect(usersAtRequest[6]).toContain(getMessageText(notices()[0]));
+			expect(usersAtRequest[6].filter((text) => text === visibleInput)).toHaveLength(1);
+			// The final response follows the fourth resumption compaction. Without a fresh output history,
+			// the old results cannot restore the budget and the final response is refused.
+			if (scenario === "typed skill") expect(compactionsAtRequest.at(-1)).toBe(7);
+			else expect(compactionsAtRequest.slice(6)).toEqual([4, 5, 6, 7]);
 			expect(harness.session.getLastAssistantText()).toBe("fresh answer");
 			expect(notices()).toHaveLength(1);
+			expect(harness.eventsOfType("agent_settled")).toHaveLength(2);
 		},
 	);
-
-	it("#372 model-invoked tools cannot inherit the waiting command's authority", async () => {
-		const steer = "automatic tool steer";
-		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
-			initialActiveToolNames: ["repeat_page"],
-			extensionFactories: [
-				(pi) => {
-					pi.registerCommand("waiting", {
-						handler: async (text) => {
-							const started = Promise.withResolvers<void>();
-							const unsubscribe = harness.session.subscribe((event) => {
-								if (event.type === "agent_start") started.resolve();
-							});
-							try {
-								pi.sendUserMessage(text);
-								await started.promise;
-								await harness.session.waitForIdle();
-							} finally {
-								unsubscribe();
-							}
-						},
-					});
-					pi.registerTool({
-						name: "repeat_page",
-						label: "Repeat page",
-						description: "Return the same page and queue a steer.",
-						parameters: Type.Object({}),
-						execute: async () => {
-							const queued = Promise.withResolvers<void>();
-							const unsubscribe = harness.session.subscribe((event) => {
-								if (event.type === "queue_update" && event.steering.includes(steer)) queued.resolve();
-							});
-							try {
-								pi.sendUserMessage(steer, { deliverAs: "steer" });
-								await queued.promise;
-							} finally {
-								unsubscribe();
-							}
-							return { content: [{ type: "text", text: "p".repeat(4000) }], details: {} };
-						},
-					});
-					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
-						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
-					}));
-				},
-			],
-		});
-		harnesses.push(harness);
-		harness.setResponses([
-			...Array.from({ length: 9 }, () =>
-				fauxAssistantMessage(fauxToolCall("repeat_page", {}), { stopReason: "toolUse", timestamp: 1000 }),
-			),
-			fauxAssistantMessage("run escaped cutoff", { timestamp: 1000 }),
-		]);
-		await harness.session.prompt("/waiting Check the same page.");
-		expect(
-			harness.eventsOfType("compaction_end").filter(({ reason, result }) => reason === "threshold" && result),
-		).toHaveLength(4);
-		expect(harness.faux.state.callCount).toBeLessThan(10);
-		expect(
-			harness.sessionManager
-				.getEntries()
-				.filter((entry) => entry.type === "custom_message" && entry.customType === COMPACTION_CUTOFF_MESSAGE_TYPE),
-		).toHaveLength(1);
-		expect(
-			harness.sessionManager
-				.getEntries()
-				.some(
-					(entry) =>
-						entry.type === "message" && entry.message.role === "user" && getMessageText(entry.message) === steer,
-				),
-		).toBe(true);
-	});
 
 	it.each(["new output", ""])("#372 shared tool-call ID counts only the current result (%j)", async (current) => {
 		const padded = "x".repeat(14_000);
@@ -1075,111 +1000,6 @@ describe("AgentSession compaction characterization", () => {
 		expect(
 			harness.eventsOfType("compaction_end").filter(({ reason, result }) => reason === "threshold" && result),
 		).toHaveLength(3);
-	});
-
-	it.each(["pi", "registry"] as const)("#372 a direct router cannot spend command authority (%s)", async (api) => {
-		const trigger = "automatic router trigger";
-		const forwarded = "forwarded command input";
-		const probe = "direct router probe";
-		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 2100, reserveTokens: 2500 } },
-			initialActiveToolNames: ["repeat_page"],
-			extensionFactories: [
-				(pi) => {
-					const definition: ExtensionVirtualModel = {
-						provider: "router",
-						id: "auto",
-						name: "Auto",
-						thinkingLevels: ["low"],
-						contextWindow: 5500,
-						route: async (_request, ctx) => {
-							await Promise.resolve();
-							pi.sendMessage(
-								{ customType: "router-trigger", content: trigger, display: true },
-								{ triggerTurn: true },
-							);
-							return { model: ctx.modelRegistry.find("faux", "faux-1")!, thinkingLevel: "off" };
-						},
-					};
-					if (api === "pi") pi.registerVirtualModel(definition);
-					pi.registerCommand("route-and-forward", {
-						handler: async (text, ctx) => {
-							if (api === "registry")
-								ctx.modelRegistry.registerVirtualModel({
-									...definition,
-									route: (request) => definition.route(request, ctx),
-								});
-							const model = ctx.modelRegistry.find("router", "auto")!;
-							const response = await ctx.modelRegistry
-								.streamSimple(model, {
-									messages: [{ role: "user", content: probe, timestamp: 0 }],
-								})
-								.result();
-							expect(getMessageText(response)).toBe("direct probe result");
-							await harness.session.waitForIdle();
-							const delivered = Promise.withResolvers<void>();
-							const unsubscribe = harness.session.subscribe((event) => {
-								if (event.type === "message_end" && getMessageText(event.message) === forwarded)
-									delivered.resolve();
-							});
-							try {
-								pi.sendUserMessage(text);
-								await delivered.promise;
-								await harness.session.waitForIdle();
-							} finally {
-								unsubscribe();
-							}
-						},
-					});
-					pi.registerTool({
-						name: "repeat_page",
-						label: "Repeat page",
-						description: "Return the same page.",
-						parameters: Type.Object({}),
-						execute: async () => ({ content: [{ type: "text", text: "p".repeat(4000) }], details: {} }),
-					});
-					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
-						compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore },
-					}));
-				},
-			],
-		});
-		harnesses.push(harness);
-		harness.setResponses([
-			...Array.from({ length: 9 }, () =>
-				fauxAssistantMessage(fauxToolCall("repeat_page", {}), { stopReason: "toolUse", timestamp: 1000 }),
-			),
-			fauxAssistantMessage("run escaped cutoff", { timestamp: 1000 }),
-		]);
-		await harness.session.prompt("Read the same page until cutoff.");
-		expect(harness.sessionManager.getEntries()).toContainEqual(
-			expect.objectContaining({
-				type: "custom_message",
-				customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
-			}),
-		);
-		const beforeCommand = harness.eventsOfType("agent_start").length;
-		const conversational: string[][] = [];
-		const answer = (context: TranscriptContext) => {
-			const users = context.messages.filter(({ role }) => role === "user").map(getMessageText);
-			if (users.includes(probe)) return fauxAssistantMessage("direct probe result", { timestamp: 1000 });
-			conversational.push(users);
-			return fauxAssistantMessage("command answer", { timestamp: 1000 });
-		};
-		harness.setResponses([answer, answer]);
-		await harness.session.prompt(`/route-and-forward ${forwarded}`);
-		expect(harness.eventsOfType("agent_start").length - beforeCommand).toBe(1);
-		expect(conversational).toHaveLength(1);
-		expect(conversational[0].at(-1)).toBe(forwarded);
-		expect(harness.session.getLastAssistantText()).toBe("command answer");
-		expect(harness.sessionManager.getEntries()).toContainEqual(
-			expect.objectContaining({
-				type: "custom_message",
-				customType: "router-trigger",
-				content: trigger,
-			}),
-		);
 	});
 
 	it("#372 keeps progress from a windowed same-episode tool-call ID", async () => {

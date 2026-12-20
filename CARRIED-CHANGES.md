@@ -547,7 +547,7 @@ New fork-only files are not changes to pi-owned files.
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/docs/subscriptions.md` (1 added + 19 deleted = 20): Remove the Google AI Ultra row from the Supported subscriptions table and replace its sign-in section with a concise note explaining that Prime omits pi's Google AI Ultra provider because pi's Google OAuth client is approved for pi only.
   - `packages/coding-agent/src/cli/auth-login.ts` (3 added + 23 deleted = 26): Allow first-time CLI login by Radius id without changing MCP configuration.
-  - `packages/coding-agent/src/core/model-runtime.ts` (58 added + 10 deleted = 68): Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
+  - `packages/coding-agent/src/core/model-runtime.ts` (58 added + 10 deleted = 68 across all carries in `model-runtime.ts`): Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
   - `packages/coding-agent/test/auth-login.test.ts` (12 added + 57 deleted = 69): Remove tests for the automatic MCP setup that Prime no longer performs and follow `APP_NAME`.
   - `packages/coding-agent/test/auth-logout.test.ts` (4 added + 3 deleted = 7): Use a default provider to test logout without a stored credential and follow `APP_NAME`.
   - `packages/coding-agent/test/radius-hidden.test.ts` (175 added + 0 deleted = 175): New fork-only file. Verify Radius login, visibility, recovery, interactive MCP planning, and Google AI Ultra absence and pre-OAuth login refusal.
@@ -610,12 +610,11 @@ New fork-only files are not changes to pi-owned files.
     in the shared model-aware projection and keeps new input by session entry.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
-  - `packages/coding-agent/src/core/extensions/command-context.ts` tracks a
-    user-invoked command without an API field. `packages/coding-agent/src/core/extensions/runner.ts`
-    invokes event handlers outside that context. `packages/coding-agent/src/core/model-runtime.ts`
-    does the same for virtual-model routes.
-    `packages/coding-agent/src/core/extensions/types.ts` and
-    `packages/coding-agent/docs/extensions.md` describe the cutoff behavior.
+  - `packages/coding-agent/src/core/extensions/types.ts` and
+    `packages/coding-agent/docs/extensions.md` describe the cutoff behavior:
+    extension-forwarded input, including from commands, stays in context
+    without restarting the stopped chain. Text the user enters, including a
+    skill or template expanded by the session, remains user input.
   - `packages/coding-agent/src/core/messages.ts` applies image blocking during
     `convertToLlm`; `packages/coding-agent/src/core/sdk.ts` uses it instead of a
     separate wrapper.

@@ -91,7 +91,6 @@ import {
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
-import { runExtensionCommand, runOutsideCommand, takeUserCommandAuthority } from "./extensions/command-context.ts";
 import {
 	type AgentActivityOutcome,
 	type BoundaryContextPreview,
@@ -510,7 +509,6 @@ export class AgentSession {
 	private _overflowRecoveryAttempted = false;
 	private readonly _seenToolOutputs = new Set<string>();
 	private readonly _extensionUserMessages = new WeakSet<UserMessage>();
-	private readonly _commandInputs = new WeakSet<PromptOptions | SessionInput | CustomMessage>();
 	private _compactionMadeProgress = false;
 	private _unproductiveThresholdCompactions = 0;
 	private _reportedCompactionCutoff = false;
@@ -2477,8 +2475,7 @@ export class AgentSession {
 	private _isCompactionResumeTrigger(input: SessionInput): boolean {
 		return (
 			input.behavior !== "nextTurn" &&
-			(this._commandInputs.has(input) ||
-				(input.type === "user" ? input.source !== "extension" : Object.hasOwn(input, compactionResumeInput)))
+			(input.type === "user" ? input.source !== "extension" : Object.hasOwn(input, compactionResumeInput))
 		);
 	}
 
@@ -2727,10 +2724,7 @@ export class AgentSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(
-				text,
-				this._isExtensionPrompt(options) ? "extension" : "user",
-			);
+			const handled = await this._tryExecuteExtensionCommand(text);
 			if (handled) {
 				// Extension command executed, no prompt to send
 				preflightResult?.("handled");
@@ -2753,7 +2747,6 @@ export class AgentSession {
 				expandPromptTemplates,
 				behavior: this.isStreaming && options?.streamingBehavior ? options.streamingBehavior : "prompt",
 			} satisfies Extract<SessionInput, { type: "user" }>;
-			if (options && this._commandInputs.has(options)) this._commandInputs.add(input);
 			if (this.isStreaming && !options?.streamingBehavior) {
 				// Pi lets input handlers consume the prompt before rejecting a missing queue mode.
 				const processed = await this._runInputHandlers(text, options?.images, options?.source ?? "interactive");
@@ -2803,7 +2796,8 @@ export class AgentSession {
 			return;
 		}
 		const trigger = { messageType: "user", prompt: prepared.text, images: prepared.images } as const;
-		if (this._isExtensionPrompt(options) && this._refuseExtensionOnlyRun()) {
+		const extension = options?.source === "extension";
+		if (extension && this._refuseExtensionOnlyRun()) {
 			await this._keepExtensionPromptAsContext(trigger);
 			preflightResult?.("handled");
 			return;
@@ -2812,7 +2806,7 @@ export class AgentSession {
 			[trigger],
 			() => preflightResult?.("started"),
 			undefined,
-			this._isExtensionPrompt(options) ? "extension" : undefined,
+			extension ? "extension" : undefined,
 		);
 	}
 
@@ -2875,10 +2869,6 @@ export class AgentSession {
 		}
 	}
 
-	private _isExtensionPrompt(options?: PromptOptions): boolean {
-		return options?.source === "extension" && !this._commandInputs.has(options);
-	}
-
 	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
 	private async _queuePrompt(
 		text: string,
@@ -2890,7 +2880,7 @@ export class AgentSession {
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
-		const extension = this._isExtensionPrompt(options);
+		const extension = options.source === "extension";
 		if (extension && this._reportedCompactionCutoff) {
 			await this._keepExtensionPromptAsContext({ messageType: "user", prompt: text, images });
 			options.preflightResult?.("handled");
@@ -2907,7 +2897,7 @@ export class AgentSession {
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
-	private async _tryExecuteExtensionCommand(text: string, origin: "user" | "extension"): Promise<boolean> {
+	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
@@ -2920,7 +2910,7 @@ export class AgentSession {
 		const ctx = this._extensionRunner.createCommandContext();
 
 		try {
-			await runExtensionCommand(this._extensionRunner, origin, () => command.handler(args, ctx));
+			await command.handler(args, ctx);
 			return true;
 		} catch (err) {
 			// Emit error via extension runner
@@ -3125,8 +3115,8 @@ export class AgentSession {
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
-	 * At the cutoff, only an explicit trigger from a user-invoked command can start a turn.
-	 * Other extension messages stay in context. nextTurn notes still wait for an eligible turn.
+	 * At the cutoff, extension messages stay in context without starting a turn.
+	 * nextTurn notes still wait for an eligible turn.
 	 *
 	 * @param message Custom message with customType, content, display, details
 	 * @param options.triggerTurn If true and idle, starts a turn subject to the cutoff rule
@@ -3136,21 +3126,8 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
-		const command =
-			options?.triggerTurn === true &&
-			options.deliverAs !== "nextTurn" &&
-			takeUserCommandAuthority(this._extensionRunner);
-		return runOutsideCommand(() => this._submitCustomMessage(message, options, command ? "command" : "extension"));
-	}
-
-	private async _submitCustomMessage<T>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
-		origin: "command" | "extension",
-	): Promise<void> {
 		const controller = this._inputController;
-		const triggerTurn =
-			(origin === "command" || !this._reportedCompactionCutoff) && (options?.triggerTurn ?? this.isStreaming);
+		const triggerTurn = !this._reportedCompactionCutoff && (options?.triggerTurn ?? this.isStreaming);
 		if (controller) {
 			const input = {
 				type: "custom",
@@ -3158,7 +3135,6 @@ export class AgentSession {
 				triggerTurn,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
-			if (origin === "command") this._commandInputs.add(input);
 			const submit = async (admitted?: () => void) => {
 				const ticket = controller.admit(input);
 				admitted?.();
@@ -3168,7 +3144,6 @@ export class AgentSession {
 			return this._submitOrDefer(submit, undefined, "send_message");
 		}
 		const appMessage = customMessage(message);
-		if (origin === "command") this._commandInputs.add(appMessage);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && triggerTurn) {
@@ -3177,9 +3152,9 @@ export class AgentSession {
 			} else {
 				this.agent.steer(appMessage);
 			}
-		} else if (triggerTurn && (origin === "command" || !this._refuseExtensionOnlyRun())) {
+		} else if (triggerTurn && !this._refuseExtensionOnlyRun()) {
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this._submitCustomMessage(message, options, origin));
+				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
 			}
 			await this._startRun([{ messageType: "custom", message: appMessage }]);
@@ -3200,10 +3175,7 @@ export class AgentSession {
 			const userInput =
 				message.role === "user" &&
 				(input?.type === "user" ? input.source !== "extension" : !this._extensionUserMessages.has(message));
-			const commandInput =
-				(input && this._commandInputs.has(input)) ||
-				(message.role === "custom" && this._commandInputs.has(message));
-			if (userInput || commandInput) {
+			if (userInput) {
 				this._resetCompactionProgress();
 				this._requestInputs.set(entryId, "user");
 			} else if (
@@ -3292,7 +3264,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Send a user-role message to the agent. Only a user-invoked command can resume a stopped chain.
+	 * Send a user-role message to the agent. A message from an extension stays in context at cutoff.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 *
 	 * @param content User message content (string or content array)
@@ -3337,16 +3309,13 @@ export class AgentSession {
 			images,
 			source: "extension",
 		} satisfies PromptOptions;
-		if (takeUserCommandAuthority(this._extensionRunner)) this._commandInputs.add(promptOptions);
-		return runOutsideCommand(() =>
-			deferredEvent
-				? this._submitOrDefer(
-						(admitted) => this._submitPrompt(text, promptOptions, admitted),
-						undefined,
-						deferredEvent,
-					)
-				: this.prompt(text, promptOptions),
-		);
+		return deferredEvent
+			? this._submitOrDefer(
+					(admitted) => this._submitPrompt(text, promptOptions, admitted),
+					undefined,
+					deferredEvent,
+				)
+			: this.prompt(text, promptOptions);
 	}
 
 	/**

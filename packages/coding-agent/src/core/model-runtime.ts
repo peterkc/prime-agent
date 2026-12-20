@@ -70,7 +70,6 @@ import {
 import { getModelsPath } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
-import { runOutsideCommand } from "./extensions/command-context.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -1113,16 +1112,13 @@ export class ModelRuntime implements Models {
 		const previousModel = latest && this.getPhysicalModel(latest.provider, latest.model);
 		// A failed routing attempt names the virtual model; there is no physical request to report.
 		const failedModel = failed && this.getPhysicalModel(failed.provider, failed.model);
-		const route = await runOutsideCommand(() =>
-			virtual.route({
-				...request,
-				model,
-				previous: previousModel && { model: previousModel, thinkingLevel: latest?.thinkingLevel },
-				failed: failedModel &&
-					failed && { model: failedModel, thinkingLevel: failed.thinkingLevel, message: failed },
-				messages,
-			}),
-		);
+		const route = await virtual.route({
+			...request,
+			model,
+			previous: previousModel && { model: previousModel, thinkingLevel: latest?.thinkingLevel },
+			failed: failedModel && failed && { model: failedModel, thinkingLevel: failed.thinkingLevel, message: failed },
+			messages,
+		});
 		const target = this.getPhysicalModel(route.model.provider, route.model.id);
 		const routed = `${name} routed to ${route.model.provider}/${route.model.id}`;
 		if (!target) throw new Error(`${routed}, which is not a physical model.`);

@@ -25,7 +25,6 @@ import {
 	normalizeBuildSystemPromptOptions,
 } from "../system-prompt.ts";
 import type { VirtualModelDefinition } from "../virtual-models.ts";
-import { hasActiveUserCommand, runOutsideCommand } from "./command-context.ts";
 import type {
 	AgentBeforeSettleEvent,
 	BeforeAgentStartCustomEvent,
@@ -276,19 +275,7 @@ export async function emitSessionShutdownEvent(
 }
 
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
-	return extensions.map((ext) => {
-		const handlers = ext.handlers.get(event) ?? [];
-		return {
-			ext,
-			handlers: hasActiveUserCommand()
-				? handlers.map(
-						(handler) =>
-							(...args: Parameters<typeof handler>) =>
-								runOutsideCommand(() => handler(...args)),
-					)
-				: handlers.slice(),
-		};
-	});
+	return extensions.map((ext) => ({ ext, handlers: ext.handlers.get(event)?.slice() ?? [] }));
 }
 
 function sameMessages(left: AgentMessage[], right: AgentMessage[]): boolean {

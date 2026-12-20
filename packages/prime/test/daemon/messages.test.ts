@@ -556,15 +556,13 @@ it.each(["custom", "user"] as const)(
 );
 
 it.each([
-	{ routed: false, native: false, command: false },
-	{ routed: false, native: true, command: false },
-	{ routed: true, native: false, command: false },
-	{ routed: true, native: true, command: false },
-	{ routed: false, native: false, command: "user" },
-	{ routed: false, native: false, command: "custom" },
+	{ routed: false, native: false },
+	{ routed: false, native: true },
+	{ routed: true, native: false },
+	{ routed: true, native: true },
 ])(
-	"#372 keeps the trigger and held note in the cut (routed: $routed, native: $native, command: $command)",
-	async ({ routed, native, command }) => {
+	"#372 retains a delivered trigger and held next-turn note across the compaction cut (routed: $routed, native: $native)",
+	async ({ routed, native }) => {
 		const { faux, runtime } = await models(cutoffModel);
 		const fixture = cutoffFixture(dir, agent, faux, routed, cleanups);
 		const host = await open("receiver", runtime, faux.getModel());
@@ -602,10 +600,7 @@ it.each([
 			await expect(
 				send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: trigger }),
 			).resolves.toMatchObject({ deliveryStatus: "delivered" });
-		} else
-			await host.session.prompt(
-				command === "custom" ? `/forward-custom372 ${trigger}` : command ? `/forward372 ${trigger}` : trigger,
-			);
+		} else await host.session.prompt(trigger);
 		await host.inputController.waitForIdle();
 		expect(host.session.getLastAssistantText()).toBe("answered the retained trigger");
 		expect(requests).toHaveLength(1);
@@ -630,6 +625,56 @@ it.each([
 		).toBe(writtenTrigger[0].id);
 	},
 );
+
+it.each(["user", "custom"] as const)("#372 typed commands keep forwarded %s input at cutoff", async (mode) => {
+	const { faux, runtime } = await models(cutoffModel);
+	const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+	const host = await open("receiver", runtime, faux.getModel());
+	await fixture.bind(host);
+	const command = mode === "user" ? "/forward372" : "/forward-custom372";
+	faux.setResponses([fauxAssistantMessage("forwarded before cutoff", { timestamp: 1000 })]);
+	await host.session.prompt(`${command} ordinary forwarded input`);
+	await host.inputController.waitForIdle();
+	expect(host.session.getLastAssistantText()).toBe("forwarded before cutoff");
+	fixture.assertCutoff(0);
+
+	fixture.arm();
+	await host.session.prompt("Read all three files before answering.");
+	await host.inputController.waitForIdle();
+	fixture.assertCutoff();
+	const stoppedAt = fixture.requests.length;
+	const providerCalls = faux.state.callCount;
+	const kept = "forwarded at cutoff";
+	await host.session.prompt(`${command} ${kept}`);
+	await host.inputController.waitForIdle();
+	expect(faux.state.callCount).toBe(providerCalls);
+	const entries = host.session.sessionManager.getEntries();
+	if (mode === "user") {
+		expect(
+			entries.filter(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					Array.isArray(entry.message.content) &&
+					entry.message.content.some((part) => part.type === "text" && part.text === kept),
+			),
+		).toHaveLength(1);
+	} else {
+		expect(
+			entries.filter(
+				(entry) =>
+					entry.type === "custom_message" && entry.customType === "forwarded-command" && entry.content === kept,
+			),
+		).toHaveLength(1);
+	}
+
+	const resume = "typed follow-up";
+	fixture.resumeBy(resume);
+	await host.session.prompt(resume);
+	await host.inputController.waitForIdle();
+	fixture.expectInput(resume, stoppedAt + 1);
+	fixture.assertCutoff();
+});
 
 it("#372 answers the held user then a recovered custom trigger without another wake", async () => {
 	const { faux, runtime } = await models(cutoffModel);
