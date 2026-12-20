@@ -1214,18 +1214,13 @@ async function restoreDaemonUpdateRestartSession(
 			failureMessage: `${progress.inFlight}: previous outcome unknown; inspect session before replay`,
 		};
 	}
-	const metadata = session.runtimeMetadata;
-	const config =
-		metadata?.kind === "subagent"
-			? { ...session.config, sessionDir: metadata.sessionDir ?? dirname(session.sessionFile) }
-			: session.config;
 	if (!progress.activeSessionId) {
 		const runtimeMetadata = remapDaemonUpdateRestartRuntimeMetadata(session, restoredActiveSessionIds);
 		const createResponse = await client.request(
 			{
 				type: "create",
 				sessionPath: session.sessionFile,
-				config,
+				config: session.config,
 				...(runtimeMetadata ? { runtimeMetadata } : {}),
 				...(session.clientEnv ? { env: session.clientEnv } : {}),
 			},
@@ -1333,7 +1328,9 @@ async function restoreDaemonUpdateRestartSession(
 			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 		}
 	}
-	const artifactDir = getSessionArtifactPath(config.sessionDir ?? dirname(session.sessionFile), session.sessionId);
+	const metadata = session.runtimeMetadata;
+	const sessionDir = metadata?.kind === "subagent" ? metadata.sessionDir : session.config.sessionDir;
+	const artifactDir = getSessionArtifactPath(sessionDir ?? dirname(session.sessionFile), session.sessionId);
 	const stopped = readUserStop(artifactDir).status !== "missing";
 	const actions = session.queue.actions;
 	const restoredActions =

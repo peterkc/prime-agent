@@ -1937,7 +1937,7 @@ describe("self-update daemon restart", () => {
 		});
 		expect(mockState.requestPayloads.find((request) => request.type === "create")).toMatchObject({
 			sessionPath: session.sessionFile,
-			config: { sessionDir: childSessionDir },
+			config: { sessionDir: parentSessionDir },
 		});
 		const restoreCommands = mockState.requestPayloads.map((request) => request.type);
 		expect(restoreCommands).toContain("restore_actions");

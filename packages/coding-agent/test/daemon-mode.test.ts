@@ -7774,6 +7774,58 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
+	it.each([
+		["subagent", true],
+		["subagent", false],
+		["top-level", false],
+	] as const)(
+		"reopens a worker using the correct user-stop location (kind=%s, child directory supplied=%s)",
+		async (kind, hasChildDir) => {
+			const live = await createHarness();
+			const h = harness(async (options) => ({
+				session: new AgentSession({
+					agent: new Agent({ initialState: { model: live.getModel() }, convertToLlm }),
+					sessionManager: options.sessionManager,
+					settingsManager: live.settingsManager,
+					cwd: options.cwd,
+					modelRegistry: live.session.modelRegistry,
+					resourceLoader: live.session.resourceLoader,
+				}),
+				extensionsResult: live.session.resourceLoader.getExtensions(),
+				services: makeRuntimeServices(options.cwd, options.agentDir),
+				diagnostics: [],
+			}));
+			try {
+				const parentDir = join(h.root, "sessions");
+				const childDir = join(h.root, "session-artifacts", "parent", "sub-01234567");
+				const child = SessionManager.create(h.root, childDir);
+				child.flushNow();
+				const artifacts = child.getSessionArtifactDir()!;
+				mkdirSync(artifacts, { recursive: true });
+				writeFileSync(join(artifacts, "user-stop"), "stopped\n");
+				await h.authenticate();
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({
+						type: "create",
+						sessionPath: child.getSessionFile(),
+						config: { sessionDir: parentDir },
+						runtimeMetadata: { kind, createdAt: 1, ...(hasChildDir ? { sessionDir: childDir } : {}) },
+					}),
+				);
+				expect(h.frames().at(-1)).toMatchObject({ command: "create", success: true });
+				const [state] = h.internals.sessions.values();
+				expect(state!.runtime.session.isQueuedWorkSuspended).toBe(kind === "subagent");
+			} finally {
+				try {
+					for (const state of h.internals.sessions.values()) await state.runtime.dispose();
+				} finally {
+					live.cleanup();
+				}
+			}
+		},
+	);
+
 	it.each(["partial", "resume_queue", "prompt"] as const)(
 		"holds an idle follow-up after a damaged user stop record and handles %s",
 		async (input) => {

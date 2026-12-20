@@ -2143,8 +2143,11 @@ export class AgentDaemon {
 		let sessionManager: SessionManager;
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir);
+			// A restored subagent keeps the parent's lookup config but opens its own artifacts.
+			const openSessionDir =
+				command.runtimeMetadata?.kind === "subagent" ? command.runtimeMetadata.sessionDir : config.sessionDir;
 			sessionManager = sessionPath
-				? await SessionManager.openAsync(sessionPath, config.sessionDir, cwdOverride)
+				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
 				: command.noSession
 					? SessionManager.inMemory(cwd)
 					: command.continueRecent
