@@ -9767,7 +9767,7 @@ export class AgentSession {
 			return false;
 		}
 		this._forcedAllSteeringActionIds = new Set(queuedSteering.map((action) => action.id));
-		this.requestAbort({ userStop: true });
+		this.requestAbort({ userStop: true, persistUserStop: false });
 		// Deliver queued steering without releasing the goal hold.
 		this.resumeQueuedWork();
 		return true;

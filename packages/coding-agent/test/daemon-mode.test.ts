@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -7160,6 +7161,83 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
+	it.each([false, true])(
+		"writes the update continuation marker only without a saved user stop (%s)",
+		async (stopped) => {
+			const fixture = await liveFixture();
+			const { live, h, state } = fixture;
+			state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
+			try {
+				live.setResponses([fauxAssistantMessage("saved history")]);
+				await live.session.prompt("keep this session");
+				const pause = live.session.acquireQueuedWorkPause();
+				try {
+					await live.session.followUp("work queued for update");
+					if (stopped) await stopThrough(fixture, "abort");
+					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+					expect(h.frames().at(-1)).toMatchObject({
+						command: "worker_prepare_update",
+						success: true,
+						data: {
+							sessions: [{ queue: { actions: { actions: [{ payload: { text: "work queued for update" } }] } } }],
+						},
+					});
+					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
+					expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
+					expect(
+						readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>"),
+					).toBe(!stopped);
+				} finally {
+					pause.release();
+				}
+			} finally {
+				live.cleanup();
+			}
+		},
+	);
+
+	function blockStopRecordWrite(live: Harness): () => void {
+		const artifactDir = live.sessionManager.getSessionArtifactDir()!;
+		const savedDir = `${artifactDir}-saved`;
+		mkdirSync(artifactDir, { recursive: true });
+		renameSync(artifactDir, savedDir);
+		try {
+			writeFileSync(artifactDir, "block artifact directory creation");
+		} catch (error) {
+			renameSync(savedDir, artifactDir);
+			throw error;
+		}
+		return () => {
+			rmSync(artifactDir);
+			renameSync(savedDir, artifactDir);
+		};
+	}
+
+	it("keeps a failed user stop in memory but not on reopen", async () => {
+		const fixture = await liveFixture();
+		const { live } = fixture;
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		let reopened: Harness | undefined;
+		try {
+			live.sessionManager.flushNow();
+			const restoreArtifacts = blockStopRecordWrite(live);
+			try {
+				await stopThrough(fixture, "abort");
+				expect(live.session.isQueuedWorkSuspended).toBe(true);
+				expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not persist user stop record"));
+			} finally {
+				restoreArtifacts();
+			}
+			await live.session.disposeAsync({ kernelSnapshot: false });
+			reopened = await createHarness({ existingSessionFile: live.session.sessionFile!, persistSession: true });
+			expect(reopened.session.isQueuedWorkSuspended).toBe(false);
+		} finally {
+			warn.mockRestore();
+			reopened?.cleanup();
+			live.cleanup();
+		}
+	});
+
 	it("AC-13 persists a non-run stop with no assistant entry before the next provider request", async () => {
 		const { live, receive, h, state } = await liveFixture();
 		let reopened: Harness | undefined;
@@ -8132,7 +8210,13 @@ describe("mesh worker persistence", () => {
 			vi.spyOn(live.sessionManager, "flushNow").mockImplementationOnce(() => {
 				throw new Error("stop note write failed");
 			});
-			expect(live.session.abortAndSendQueued()).toBe(true);
+			const restoreArtifacts = blockStopRecordWrite(live);
+			try {
+				expect(live.session.abortAndSendQueued()).toBe(true);
+				expect(warning).not.toHaveBeenCalledWith(expect.stringContaining("Could not persist user stop record"));
+			} finally {
+				restoreArtifacts();
+			}
 			release.resolve();
 			await running;
 			await live.session.waitForIdle();

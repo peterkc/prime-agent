@@ -83,6 +83,7 @@ import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
 	rlmSubagentRuntimeSpec,
+	sessionDirectoryOverrideForOpen,
 } from "../../core/agent-session-runtime.js";
 import {
 	type AgentCronJob,
@@ -119,6 +120,7 @@ import {
 	deleteSessionArtifacts,
 	deleteSessionFile,
 } from "../../core/session-file-actions.js";
+import { readUserStop } from "../../core/session-input-stop.js";
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
@@ -2143,9 +2145,7 @@ export class AgentDaemon {
 		let sessionManager: SessionManager;
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir);
-			// A restored subagent keeps the parent's lookup config but opens its own artifacts.
-			const openSessionDir =
-				command.runtimeMetadata?.kind === "subagent" ? command.runtimeMetadata.sessionDir : config.sessionDir;
+			const openSessionDir = sessionDirectoryOverrideForOpen(config.sessionDir, command.runtimeMetadata);
 			sessionManager = sessionPath
 				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
 				: command.noSession
@@ -7745,23 +7745,19 @@ export class AgentDaemon {
 	}
 
 	private appendUpdateRestartMarker(state: ActiveSessionState, restartSession: DaemonUpdateRestartSession): void {
-		if (!restartSession.shouldResume) {
+		const { sessionManager } = state.runtime.session;
+		if (!restartSession.shouldResume || readUserStop(sessionManager.getSessionArtifactDir()).status !== "missing") {
 			return;
 		}
-		state.runtime.session.sessionManager.appendCustomMessageEntry(
-			"prime-agent.update_restart",
-			UPDATE_RESTART_MARKER,
-			false,
-			{
-				activeSessionId: restartSession.activeSessionId,
-				wasStreaming: restartSession.wasStreaming,
-				wasCompacting: restartSession.wasCompacting,
-				wasBashRunning: restartSession.wasBashRunning,
-				hadRunningRlmChildren: restartSession.hadRunningRlmChildren,
-				wasRetrying: restartSession.wasRetrying,
-				hadAcceptedPromptInFlight: restartSession.hadAcceptedPromptInFlight,
-			},
-		);
+		sessionManager.appendCustomMessageEntry("prime-agent.update_restart", UPDATE_RESTART_MARKER, false, {
+			activeSessionId: restartSession.activeSessionId,
+			wasStreaming: restartSession.wasStreaming,
+			wasCompacting: restartSession.wasCompacting,
+			wasBashRunning: restartSession.wasBashRunning,
+			hadRunningRlmChildren: restartSession.hadRunningRlmChildren,
+			wasRetrying: restartSession.wasRetrying,
+			hadAcceptedPromptInFlight: restartSession.hadAcceptedPromptInFlight,
+		});
 	}
 
 	private writeUpdateRestartManifest(manifest: DaemonUpdateRestartManifest): void {

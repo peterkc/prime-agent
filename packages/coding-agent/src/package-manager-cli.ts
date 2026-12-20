@@ -57,7 +57,7 @@ import {
 	isRlmTerminalNotice,
 	SESSION_ACTION_RECOVERY_FORMAT_VERSION,
 } from "./core/agent-session.js";
-import type { AgentSessionRuntimeMetadata } from "./core/agent-session-runtime.js";
+import { type AgentSessionRuntimeMetadata, sessionDirectoryOverrideForOpen } from "./core/agent-session-runtime.js";
 import { type CustomMessage, isSessionSlashCommand } from "./core/messages.js";
 import { DefaultPackageManager } from "./core/package-manager.js";
 import { readUserStop } from "./core/session-input-stop.js";
@@ -1328,8 +1328,7 @@ async function restoreDaemonUpdateRestartSession(
 			return { restored: false, resumed: isSessionResumed(progress), failureMessage: failures.join("; ") };
 		}
 	}
-	const metadata = session.runtimeMetadata;
-	const sessionDir = metadata?.kind === "subagent" ? metadata.sessionDir : session.config.sessionDir;
+	const sessionDir = sessionDirectoryOverrideForOpen(session.config.sessionDir, session.runtimeMetadata);
 	const artifactDir = getSessionArtifactPath(sessionDir ?? dirname(session.sessionFile), session.sessionId);
 	const stopped = readUserStop(artifactDir).status !== "missing";
 	const actions = session.queue.actions;
