@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -324,6 +324,9 @@ export interface IpythonToolDetails {
 	sentAgentMessages?: KernelSentAgentMessage[];
 	/** The text is already a stable archive preview; do not archive it again. */
 	outputSpilled?: true;
+	fullOutputPath?: string;
+	/** Digest of full cell text with volatile bash fields removed. */
+	outputKey?: string;
 	/** True when this result came after killing and restarting a busy kernel. */
 	kernelRestarted?: boolean;
 	error?: {
@@ -780,6 +783,20 @@ function formatCellText(
 	return text;
 }
 
+// formatCellText includes Python reprs. Match only the volatile fields of the
+// BashResult and BashHandle reprs from prime-agent-runtime/src/rlm/bash.py.
+export function withoutIpythonVolatileBashFields(text: string): string {
+	return text
+		.replace(
+			/^(BashResult\(exit_code=-?\d+, output=(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")), duration=\d+(?:\.\d+)?(?:e[+-]?\d+)?\)$/gm,
+			"$1)",
+		)
+		.replace(
+			/^<BashHandle pid=\d+ ((?:running|exit_code=-?\d+) command=(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*"))>$/gm,
+			"<BashHandle $1>",
+		);
+}
+
 function previewSlices(
 	text: string,
 	cap: number,
@@ -830,6 +847,14 @@ function recordReread(spill: OutputSpill, id: string, code: string): void {
 	}
 }
 
+function ipythonOutputLocation(path: string): string {
+	return `: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]`;
+}
+
+export function withoutIpythonOutputPath(text: string, path: string): string {
+	return text.replace(`${ipythonOutputLocation(path)}\n`, "]\n");
+}
+
 function spillCellText(
 	spill: OutputSpill,
 	id: string,
@@ -837,7 +862,7 @@ function spillCellText(
 	result: ExecuteResult,
 	kernelRestarted: boolean,
 	notice: string | undefined,
-): string | undefined {
+): { text: string; fullOutputPath: string; outputKey: string } | undefined {
 	let writtenPath: string | undefined;
 	try {
 		const source = result.fullOutput?.();
@@ -858,11 +883,12 @@ function spillCellText(
 		const heading = cut
 			? `Python output archive (${chars} chars, cut: ${cut})`
 			: `Full Python output (${chars} chars)`;
-		const preview = `${head}\n[${heading}: ${JSON.stringify(path)}. Read it with open(path, encoding="utf-8", newline="") in a Python cell.]\n${tail}`;
+		const preview = `${head}\n[${heading}${ipythonOutputLocation(path)}\n${tail}`;
 		writeArchiveFile(path, join(dir, `.${name}.tmp`), archiveText);
 		writtenPath = path;
 		spill.session.appendCustomEntryWithRollback("ipython-output-spill", { id, chars, path });
-		return preview;
+		const outputKey = createHash("sha256").update(withoutIpythonVolatileBashFields(full)).digest("hex");
+		return { text: preview, fullOutputPath: path, outputKey };
 	} catch (error) {
 		if (writtenPath !== undefined) {
 			try {
@@ -938,7 +964,10 @@ export function createIpythonToolDefinition(
 				const text = formatCellText(r, kernelRestarted, notice);
 				const preview = spill ? spillCellText(spill, toolCallId, text, r, kernelRestarted, notice) : undefined;
 				const imageBlocks = imageBlocksFromAttachments(r.attachments);
-				const content: (TextContent | ImageContent)[] = [{ type: "text", text: preview ?? text }, ...imageBlocks];
+				const content: (TextContent | ImageContent)[] = [
+					{ type: "text", text: preview?.text ?? text },
+					...imageBlocks,
+				];
 
 				return {
 					content,
@@ -947,7 +976,13 @@ export function createIpythonToolDefinition(
 						durationMs: r.durationMs,
 						status: r.status,
 						errorEname: r.error?.ename,
-						...(preview === undefined ? {} : { outputSpilled: true as const }),
+						...(preview
+							? {
+									outputSpilled: true as const,
+									fullOutputPath: preview.fullOutputPath,
+									outputKey: preview.outputKey,
+								}
+							: {}),
 						stdout: r.stdout,
 						stderr: r.stderr,
 						result: r.result,

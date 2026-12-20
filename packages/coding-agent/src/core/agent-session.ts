@@ -29,6 +29,7 @@ import type {
 	Model,
 	ServiceTier,
 	TextContent,
+	ToolResultMessage,
 	Usage,
 	UserMessage,
 } from "@earendil-works/pi-ai";
@@ -237,6 +238,7 @@ import {
 	ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
 	type AsyncBashCompletionDetails,
 	type BashExecutionMessage,
+	COMPACTION_OUTCOME_CUSTOM_TYPE,
 	type CompactionOutcome,
 	type CompactionOutcomeReason,
 	type CustomMessage,
@@ -403,19 +405,28 @@ import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-promp
 import { THINKING_LEVELS } from "./thinking-levels.js";
 import { createSecretMatcher, redactText, redactToolOutput, type SecretValue } from "./tool-output-redaction.js";
 import { acpMcpToolNames, createAcpMcpToolDefinitions } from "./tools/acp-mcp.js";
-import { type BashOperations, createLocalBashOperations } from "./tools/bash.js";
+import {
+	type BashOperations,
+	createLocalBashOperations,
+	withoutBashErrorOutputPath,
+	withoutBashOutputPath,
+} from "./tools/bash.js";
 import {
 	CODEMODE_WITH_MONTY_GUIDELINE,
 	codemodeCallableTools,
+	isCodemodeOutputHeader,
 	resultText,
 	startNestedCall,
 	waitForQueue,
+	withoutCodemodeOutputPath,
 } from "./tools/codemode.js";
 import { createAllToolDefinitions } from "./tools/index.js";
 import {
 	IPYTHON_WITH_MONTY_GUIDELINES,
 	IpythonKernelProvisioner,
 	type UnavailablePythonSkills,
+	withoutIpythonOutputPath,
+	withoutIpythonVolatileBashFields,
 } from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
 import {
@@ -482,6 +493,12 @@ export interface RlmChildAgentSnapshot {
 type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "activityStaleMs">;
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
+
+type AutoCompactionResult = "retry" | "no-retry" | "stopped";
+
+const MAX_NO_PROGRESS_COMPACTION_EPOCHS = 3;
+const COMPACTION_NO_PROGRESS_NOTICE =
+	"Auto-compaction stopped after three compaction cycles without new tool output or writes. Send a new prompt to continue. Consider reducing the working set or switching to a larger-context model.";
 
 type NestedToolEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent) & {
 	parentToolCallId: string;
@@ -990,6 +1007,36 @@ function isGoalContextMessage(message: AgentMessage): boolean {
 
 function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
 	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
+}
+
+// The queued custom message copies its details by reference. Keep the raw
+// prompt (without the changing run count) in process, not in session history.
+const rlmHeartbeatPrompts = new WeakMap<object, string>();
+
+function selfCausedCompactionProgress(message: CustomMessage | undefined): unknown[] | undefined {
+	if (message?.customType === HEARTBEAT_PROMPT_CUSTOM_TYPE && isObjectRecord(message.details)) {
+		const prompt = rlmHeartbeatPrompts.get(message.details);
+		if (prompt !== undefined) return [message.customType, prompt];
+	}
+	if (message?.customType === ASYNC_BASH_COMPLETION_CUSTOM_TYPE) {
+		const details = message.details as AsyncBashCompletionDetails | undefined;
+		return [message.customType, details?.command, details?.exitCode];
+	}
+	if (!message || !isRlmTerminalNotice(message)) return undefined;
+	const details = isObjectRecord(message.details) ? message.details : undefined;
+	// The result text matters, not the child's identity, which can change on each spawn.
+	return [message.customType, details?.kind, details?.lastAssistantTextPreview, details?.reason, details?.error];
+}
+
+function isNewCompactionInput(action: QueuedSessionAction): boolean {
+	if (action.payload.kind !== "turn") return false;
+	const custom = action.payload.customMessage;
+	// Explicit goal resume/kickoff is pinned; automatic goal successors are not.
+	if (custom?.customType === GOAL_CONTEXT_CUSTOM_TYPE) return action.priority === "pinned";
+	// Heartbeats, agent messages and extension messages use custom input. Retries
+	// and autonomous continuations use internal plain input.
+	if (custom) return custom.customType !== COMPACTION_OUTCOME_CUSTOM_TYPE && !selfCausedCompactionProgress(custom);
+	return action.source !== "internal" || action.priority === "user" || isAgentSessionMessageId(action.agentMessageId);
 }
 
 function primaryDeliveryRecord(action: QueuedSessionAction): DeliveryRecord {
@@ -1867,6 +1914,10 @@ export class AgentSession {
 	private _compactionOperation: Promise<void> | undefined = undefined;
 	/** One recovery attempt per overflow; "reported" dedups the failure notice. */
 	private _overflowRecovery: "idle" | "attempted" | "reported" = "idle";
+	private readonly _compactionProgressKeys = new Set<string>();
+	private _compactionEpochMadeProgress = true;
+	private _compactionEpochsWithoutProgress = 0;
+	private _compactionStopNoticeShown = false;
 	private _continueAfterThresholdCompaction = false;
 	private _pendingRequestedCompaction: { customInstructions?: string } | undefined;
 	private _pendingRequestedRefine: { instructions?: string; global?: boolean } | undefined;
@@ -2889,7 +2940,10 @@ export class AgentSession {
 		}
 		if (next.active) this._ensureGoalRuntimeActive();
 		this._setGoalState(next);
-		if (next.active) this._runOrQueueGoalContext();
+		if (next.active) {
+			this._resetCompactionProgress();
+			this._runOrQueueGoalContext();
+		}
 	}
 
 	private _finishGoalWithError(errorMessage: string): void {
@@ -3723,6 +3777,7 @@ export class AgentSession {
 				this._setGoalState(goal);
 				this._clearQueuedGoalContexts();
 				if (goal.active) {
+					this._resetCompactionProgress();
 					this._runOrQueueGoalContext();
 					this._scheduleSessionInputPump();
 				}
@@ -4399,10 +4454,8 @@ export class AgentSession {
 		}
 	}
 
-	// Withdraw the undispatched successor when threshold compaction is cancelled.
-	private _clearQueuedGoalContinuationAfterCancelledThresholdCompaction(
-		queuedGoalContinuation: AgentMessage | undefined,
-	): void {
+	// Withdraw the undispatched successor when threshold compaction is cancelled or stopped.
+	private _clearQueuedGoalThresholdContinuation(queuedGoalContinuation: AgentMessage | undefined): void {
 		if (queuedGoalContinuation === undefined) return;
 		const cancelled = this._cancelSessionActions(
 			(action) => action.payload.kind === "turn" && primaryDeliveryRecord(action).message === queuedGoalContinuation,
@@ -5265,6 +5318,7 @@ export class AgentSession {
 				event.message.role === "toolResult"
 			) {
 				const entryId = this.sessionManager.appendMessage(event.message);
+				if (event.message.role === "toolResult") this._recordCompactionProgress(event.message);
 				if (event.message.role === "assistant") this._rlmAssistantEntryIds.set(event.message, entryId);
 				if (
 					event.message.role === "toolResult" &&
@@ -5350,15 +5404,16 @@ export class AgentSession {
 				if (didRetry) return; // Retry was initiated, don't proceed to compaction
 			}
 
-			const compactionWillRetry = await this._checkCompaction(msg);
-			if (compactionWillRetry && this._retryAttempt > 0) {
+			const compaction = await this._checkCompaction(msg);
+			this._compactionStopNoticeShown = false;
+			if (compaction === "retry" && this._retryAttempt > 0) {
 				return;
 			}
 			this._finishActiveRetryWithFailure(msg);
 			this._resolveRetry();
-			if (!compactionWillRetry) {
+			if (compaction !== "retry") {
 				await this._handleErroredQuotaParkProbe(msg);
-				this._finishGoalForTerminalAssistantMessage(msg);
+				if (compaction !== "stopped") this._finishGoalForTerminalAssistantMessage(msg);
 				// In serialized mode, agent-callable refine.run is serviced
 				// at the shouldStopAfterTurn boundary, not here at agent_end.
 				if (!this._serializedRefine) {
@@ -6797,6 +6852,7 @@ export class AgentSession {
 
 	async promptHeartbeat(job: AgentCronJob, options?: PromptOptions): Promise<void> {
 		const message = createHeartbeatPromptMessage(job);
+		if (job.source === "rlm_heartbeat" && message.details) rlmHeartbeatPrompts.set(message.details, job.prompt);
 		await this._promptInjectedMessage(message.content, message, {
 			...options,
 			followUpQueueKey: options?.followUpQueueKey ?? `heartbeat:${job.id}`,
@@ -7400,6 +7456,7 @@ export class AgentSession {
 			agentMessageId?: string;
 			resumeIfIdle?: boolean;
 			priority?: SessionActionPriority;
+			source?: InputSource;
 		} = {},
 	): Promise<boolean> {
 		const normalized = this._normalizeSubmission(text, images, {
@@ -7416,6 +7473,7 @@ export class AgentSession {
 			queueKey: options.queueKey,
 			agentMessageId: options.agentMessageId,
 			resumeIfIdle: options.resumeIfIdle,
+			source: options.source,
 			priority: options.priority ?? sessionActionPriorityFor(true, undefined, options.agentMessageId),
 		});
 	}
@@ -8372,13 +8430,23 @@ export class AgentSession {
 		const firstTurn = activeTurns()[0];
 		if (!firstTurn) return;
 		const executionPolicy = firstTurn.payload.executionPolicy;
+		const preparation = executionPolicy.preparation;
+		// Idle agent messages normally skip this work. Reopen compaction before
+		// their first request if the governor stopped the preceding run.
+		const recoverAgentMessage =
+			firstTurn.payload.acceptedAgentMessage &&
+			preparation.preTurnCompaction === "skip" &&
+			this._compactionEpochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS;
+		const preparationPolicy: CommitPreparationPolicy = recoverAgentMessage
+			? { ...preparation, preTurnCompaction: "afterModelSelection" }
+			: preparation;
 		// The digest is never parked as pending context; lazy injection re-arms instead.
 		const restoreNextTurnContext = () => {
 			this._parkNextTurnContext(nextTurnMessages);
 			nextTurnMessages = { ordinary: [], recovered: [] };
 		};
 		try {
-			const preparedTurn = await this._prepareForCommit(executionPolicy.preparation, {
+			const preparedTurn = await this._prepareForCommit(preparationPolicy, {
 				afterValidation: () => {
 					if (this._isSessionInputHandoffDeferred(epoch)) {
 						throw new DeferredSessionInputError("Session input paused before preflight");
@@ -8388,7 +8456,14 @@ export class AgentSession {
 					// turn's override. Retries and post-compaction continuations of a routed
 					// turn re-read the override, so they keep serving it; the next dispatch
 					// overwrites it with its fresh decision.
-					this.agent.modelOverride = this._imageModelOverrideForTurns(activeTurns());
+					const turns = activeTurns();
+					this.agent.modelOverride = this._imageModelOverrideForTurns(turns);
+					this._compactionStopNoticeShown = false;
+					if (turns.some(isNewCompactionInput)) this._resetCompactionProgress();
+					for (const { payload } of turns) {
+						const key = selfCausedCompactionProgress(payload.customMessage);
+						if (key) this._recordCompactionProgressKey(key);
+					}
 				},
 				prepare: async () => {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
@@ -11635,7 +11710,7 @@ export class AgentSession {
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck = true,
 		queueAutonomousContinuation = true,
-	): Promise<boolean> {
+	): Promise<AutoCompactionResult> {
 		// An abort drops any compaction the model requested this turn, even on the
 		// pre-prompt path (skipAbortedCheck=false) which continues to threshold checks.
 		if (assistantMessage.stopReason === "aborted") {
@@ -11656,7 +11731,7 @@ export class AgentSession {
 					this._serializedExplicitRefineOptions = undefined;
 				}
 			}
-			if (skipAbortedCheck) return false;
+			if (skipAbortedCheck) return "no-retry";
 		}
 
 		const settings = this.settingsManager.getCompactionSettings();
@@ -11698,7 +11773,7 @@ export class AgentSession {
 						"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
 					);
 				}
-				return false;
+				return "no-retry";
 			}
 
 			this._overflowRecovery = "attempted";
@@ -11708,24 +11783,26 @@ export class AgentSession {
 			if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
 				this.agent.state.messages = messages.slice(0, -1);
 			}
-			return await this._runAutoCompaction(
+			const result = await this._runAutoCompaction(
 				"overflow",
 				true,
 				queueAutonomousContinuation ? (this._goalTurn ?? null) : undefined,
 			);
+			if (result === "stopped") this._overflowRecovery = "idle";
+			return result;
 		}
 
 		if (this._pendingRequestedCompaction !== undefined) {
 			return await this._runAutoCompaction("requested", false);
 		}
 
-		if (!settings.enabled || assistantIsFromBeforeCompaction) return false;
+		if (!settings.enabled || assistantIsFromBeforeCompaction) return "no-retry";
 
 		// Case 3: Threshold - context is getting large.
 		// Use the full-session estimate so messages appended after the last successful
 		// assistant usage are included, matching the /usage context display.
 		const contextTokens = this._getThresholdContextTokens(assistantMessage, compactionTimestamp);
-		if (contextTokens === undefined) return false;
+		if (contextTokens === undefined) return "no-retry";
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
 			if (queueAutonomousContinuation && this._queueGoalContinuationForThresholdCompaction(assistantMessage)) {
 				this._continueAfterThresholdCompaction = true;
@@ -11737,13 +11814,75 @@ export class AgentSession {
 			}
 			return await this._runAutoCompaction("threshold", false);
 		}
-		return false;
+		return "no-retry";
 	}
 
-	/**
-	 * Internal: Run automatic (threshold/overflow) or model-requested compaction
-	 * with events.
-	 */
+	private _resetCompactionProgress(): void {
+		this._compactionProgressKeys.clear();
+		// The first compaction establishes the baseline for subsequent epochs.
+		this._compactionEpochMadeProgress = true;
+		this._compactionEpochsWithoutProgress = 0;
+	}
+
+	private _recordCompactionProgressKey(key: unknown[]): void {
+		const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+		if (this._compactionProgressKeys.has(digest)) return;
+		this._compactionProgressKeys.add(digest);
+		this._compactionEpochMadeProgress = true;
+	}
+
+	private _recordCompactionProgress(result: ToolResultMessage<unknown>): void {
+		const call = this._lastAssistantMessage?.content.find(
+			(block) => block.type === "toolCall" && block.id === result.toolCallId,
+		);
+		const details = isObjectRecord(result.details) ? result.details : undefined;
+		const path = typeof details?.fullOutputPath === "string" ? details.fullOutputPath : undefined;
+		const output = result.content.flatMap((block, index) => {
+			if (block.type === "image") return [[block.type, block.mimeType, block.data]];
+			let text = block.text;
+			switch (result.toolName) {
+				case "bash":
+					if (path) text = withoutBashOutputPath(text, path);
+					else if (result.isError) text = withoutBashErrorOutputPath(text);
+					break;
+				case "codemode":
+					if (index === 0 && isCodemodeOutputHeader(text)) return [];
+					if (index === 1 && path) text = withoutCodemodeOutputPath(text, path);
+					break;
+				case "ipython":
+					if (index === 0 && typeof details?.outputKey === "string") return [["outputKey", details.outputKey]];
+					if (path) text = withoutIpythonOutputPath(text, path);
+					text = withoutIpythonVolatileBashFields(text);
+					break;
+			}
+			return [[block.type, text]];
+		});
+		if (
+			(!result.isError && call?.type === "toolCall") ||
+			output.some(([kind, value]) => kind === "image" || value.trim())
+		) {
+			this._recordCompactionProgressKey([
+				"output",
+				result.toolName,
+				result.isError,
+				call?.type === "toolCall" ? call.arguments : null,
+				output,
+			]);
+		}
+		if (!result.isError && result.toolName === "ipython" && Array.isArray(details?.diffs)) {
+			for (const diff of details.diffs) {
+				if (
+					isObjectRecord(diff) &&
+					typeof diff.path === "string" &&
+					typeof diff.oldStr === "string" &&
+					typeof diff.newStr === "string"
+				) {
+					this._recordCompactionProgressKey(["write", diff.path, diff.oldStr, diff.newStr]);
+				}
+			}
+		}
+	}
+
 	private _endCompactionUnsuccessfully(
 		reason: CompactionOutcomeReason,
 		outcome: CompactionOutcome,
@@ -11752,9 +11891,10 @@ export class AgentSession {
 			aborted?: boolean;
 			errorSeverity?: "warning" | "error";
 			customInstructions?: string;
+			stoppedForNoProgress?: true;
 		} = {},
 	): void {
-		this._persistCompactionOutcome(reason, outcome, message);
+		this._persistCompactionOutcome(reason, outcome, message, options.stoppedForNoProgress);
 		this._emit({
 			type: "compaction_end",
 			reason,
@@ -11772,11 +11912,10 @@ export class AgentSession {
 		reason: CompactionOutcomeReason,
 		outcome: CompactionOutcome,
 		message: string,
+		stoppedForNoProgress?: true,
 	): void {
-		let outcomeMessage = createCompactionOutcomeMessage(message, {
-			reason,
-			outcome,
-		});
+		const details = { reason, outcome, ...(stoppedForNoProgress ? { stoppedForNoProgress } : {}) };
+		let outcomeMessage = createCompactionOutcomeMessage(message, details);
 		try {
 			this.sessionManager.appendCustomMessageEntryWithRollback(
 				outcomeMessage.customType,
@@ -11788,7 +11927,7 @@ export class AgentSession {
 			const persistenceError = error instanceof Error ? error.message : String(error);
 			outcomeMessage = createCompactionOutcomeMessage(
 				`${message}\n\nThis compaction outcome could not be saved to session history: ${persistenceError}`,
-				{ reason, outcome },
+				details,
 			);
 			// Not in the session file, so context rebuilds would drop the disclosure.
 			this._unpersistedOutcomes.push(outcomeMessage);
@@ -11802,7 +11941,7 @@ export class AgentSession {
 		reason: "overflow" | "threshold" | "requested",
 		willRetry: boolean,
 		retryTurn?: TurnRetry,
-	): Promise<boolean> {
+	): Promise<AutoCompactionResult> {
 		// Any compaction consumes a pending model request and honors its instructions
 		// (overflow recovery can fire first and take the request with it).
 		const pending = this._pendingRequestedCompaction;
@@ -11817,6 +11956,45 @@ export class AgentSession {
 		const queuedGoalContinuationForThisCompaction =
 			reason === "threshold" && shouldContinueAfterCompaction ? this._queuedGoalThresholdContinuation : undefined;
 		this._continueAfterThresholdCompaction = false;
+
+		// An epoch ends at the next automatic compaction decision. Failed and manual
+		// compactions do not advance the streak, and assistant text is not progress.
+		let epochsWithoutProgress = this._compactionEpochMadeProgress ? 0 : this._compactionEpochsWithoutProgress + 1;
+		// This decision runs before the queued turn can reset the streak at dispatch.
+		if (
+			epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS &&
+			this._actionStore
+				.unfinishedActions()
+				.some(
+					(action) =>
+						(action.lifecycle.state === "queued" || action.lifecycle.state === "selected") &&
+						isNewCompactionInput(action),
+				)
+		) {
+			epochsWithoutProgress = 0;
+		}
+		if (epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
+			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
+				reason === "threshold" && shouldContinueAfterCompaction,
+				queuedAutonomousContinuationsForThisCompaction,
+			);
+			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+			this._clearAutonomousContinuationAwait();
+			this._compactionEpochsWithoutProgress = MAX_NO_PROGRESS_COMPACTION_EPOCHS;
+			if (!this._compactionStopNoticeShown) {
+				this._compactionStopNoticeShown = true;
+				this._endCompactionUnsuccessfully(reason, "skipped", COMPACTION_NO_PROGRESS_NOTICE, {
+					errorSeverity: "warning",
+					stoppedForNoProgress: true,
+				});
+			}
+			try {
+				this._pauseGoal("Paused because auto-compaction stopped without progress. Use /goal resume.");
+			} catch (error) {
+				console.warn(`Warning: Could not persist compaction stop goal pause: ${this._asError(error).message}`);
+			}
+			return "stopped";
+		}
 
 		// Requested/threshold stop the loop on purpose, so a failed or skipped compaction must not stall it.
 		// Overflow stays excluded: a failed overflow recovery must not re-issue the overflowing request.
@@ -11852,7 +12030,7 @@ export class AgentSession {
 					queuedAutonomousContinuationsForThisCompaction,
 				);
 				resumeAfterFailure();
-				return false;
+				return "no-retry";
 			}
 
 			const result = await this._performCompaction({
@@ -11862,6 +12040,8 @@ export class AgentSession {
 				customInstructions,
 				signal: this._autoCompactionAbortController.signal,
 			});
+			this._compactionEpochsWithoutProgress = epochsWithoutProgress;
+			this._compactionEpochMadeProgress = false;
 
 			this._emit({
 				type: "compaction_end",
@@ -11884,7 +12064,7 @@ export class AgentSession {
 
 				this._schedulePostCompactionContinue(true, retryTurn);
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
-				return true;
+				return "retry";
 			} else if (shouldContinueAfterCompaction || hasQueuedMessages) {
 				// Compaction can intentionally stop a tool loop between turns.
 				// Queued follow-up/steering/custom messages can also be waiting.
@@ -11893,7 +12073,7 @@ export class AgentSession {
 			} else {
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
 			}
-			return false;
+			return "no-retry";
 		} catch (error) {
 			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
 				reason === "threshold" && shouldContinueAfterCompaction,
@@ -11903,14 +12083,14 @@ export class AgentSession {
 			const aborted =
 				errorMessage === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
 			if (aborted) {
-				this._clearQueuedGoalContinuationAfterCancelledThresholdCompaction(queuedGoalContinuationForThisCompaction);
+				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
 				this._endCompactionUnsuccessfully(
 					reason,
 					"cancelled",
 					`${reason === "requested" ? "Requested c" : "C"}ompaction cancelled`,
 					{ aborted: true, customInstructions },
 				);
-				return false;
+				return "no-retry";
 			}
 			if (error instanceof CompactionSkippedError) {
 				this._endCompactionUnsuccessfully(
@@ -11922,7 +12102,7 @@ export class AgentSession {
 					{ errorSeverity: "warning", customInstructions },
 				);
 				resumeAfterFailure();
-				return false;
+				return "no-retry";
 			}
 			this._endCompactionUnsuccessfully(
 				reason,
@@ -11935,7 +12115,7 @@ export class AgentSession {
 				{ customInstructions },
 			);
 			resumeAfterFailure();
-			return false;
+			return "no-retry";
 		} finally {
 			this._autoCompactionAbortController = undefined;
 			if (this._compactionOperation === compactionOperation) {
@@ -16617,6 +16797,7 @@ export class AgentSession {
 			this._restoreLateIpythonSentAgentMessages();
 			// Context rebuild = cold boundary: refresh the digest like resume.
 			this._ensureHarnessDigestContext();
+			this._resetCompactionProgress();
 			this._reloadGoalStateFromBranch(Boolean(summaryText));
 			this._reloadRlmMaxDepthFromBranch();
 			await this._reloadQuotaParkFromBranch();

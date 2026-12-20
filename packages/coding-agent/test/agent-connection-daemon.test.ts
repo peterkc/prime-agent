@@ -10,6 +10,7 @@ import {
 	DaemonUpdateRestartStatusWriter,
 } from "../src/cli/daemon-update-restart.js";
 import { getAgentDir, getDaemonUpdateRestartManifestPath } from "../src/config.js";
+import { createCompactionOutcomeMessage } from "../src/core/messages.js";
 import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
 import type {
 	AgentConnectionEvent,
@@ -37,6 +38,7 @@ import {
 import { DaemonRoutedClient } from "../src/modes/daemon/daemon-routed-client.js";
 import type { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
+import { runPrintModeWithConnection } from "../src/modes/print-mode.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../src/modes/rpc/jsonl.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -913,6 +915,36 @@ function emitSequencedQueueUpdate(client: FakeDaemonClient, activeSessionId: str
 }
 
 describe("DaemonAgentConnection", () => {
+	it.each([
+		["recorded during the run after the context shrinks", true, 1],
+		["only in saved history", false, 0],
+	] as const)(
+		"#372: JSON print handles a governor stop %s without a live event",
+		async (_label, stopped, expected) => {
+			const client = new FakeDaemonClient();
+			const details = { reason: "threshold", outcome: "skipped", stoppedForNoProgress: true } as const;
+			const saved = createCompactionOutcomeMessage("Auto-compaction stopped", details, true, 1);
+			let messages: AgentMessage[] = [fauxAssistantMessage("previous answer"), saved];
+			client.attachResultFactory = (command) =>
+				createAttachResult(command.activeSessionId, command.clientId, command.capabilities, 12, { messages });
+			const request = client.request.bind(client);
+			vi.spyOn(client, "request").mockImplementation(async (command, timeoutMs, options) => {
+				if (command.type === "get_session_header") return success(command.id, command.type, {});
+				if (command.type === "get_messages")
+					return success(command.id, command.type, { messages: structuredClone(messages) });
+				if (command.type === "prompt_and_wait" && stopped) {
+					messages = [createCompactionOutcomeMessage("Auto-compaction stopped", details, true, 2)];
+				}
+				return request(command, timeoutMs, options);
+			});
+
+			const connection = await DaemonAgentConnection.attach(asDaemonClient(client), "active-1");
+			await expect(runPrintModeWithConnection(connection, { mode: "json", initialMessage: "Run" })).resolves.toBe(
+				expected,
+			);
+		},
+	);
+
 	it("degrades render reports for old daemons without refetching the transcript", async () => {
 		const client = new FakeDaemonClient();
 		const connection = await DaemonAgentConnection.attach(asDaemonClient(client), "active-1");

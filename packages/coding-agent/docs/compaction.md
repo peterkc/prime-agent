@@ -34,7 +34,9 @@ contextTokens > contextWindow - reserveTokens
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.prime/agent/settings.json` or `<project-dir>/.prime/agent/settings.json`). This leaves room for the LLM's response.
 
-You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary — for example `/compact focus on the auth refactor, remember the exact migration command`. The instructions are passed to the summarization prompt with high priority, persisted on the `CompactionEntry`, and shown on the `[compaction]` message in the TUI.
+After three consecutive compaction cycles without new tool output or writes, Prime Agent stops automatic compaction and continuation, shows a notice, and pauses any active goal. A new prompt, agent message, user-scheduled job, or `/goal resume` lets automatic compaction run again. Print mode exits with code `1` when the stop occurs.
+
+Manual `/compact` is never blocked by this stop. You can trigger it with `/compact [instructions]`, where optional instructions focus the summary — for example `/compact focus on the auth refactor, remember the exact migration command`. The instructions are passed to the summarization prompt with high priority, persisted on the `CompactionEntry`, and shown on the `[compaction]` message in the TUI.
 
 ### Summary Effort and Default Instructions
 

@@ -5642,9 +5642,9 @@ describe("mesh worker persistence", () => {
 		await live.session.prompt("two");
 	}
 
-	function runAutoCompaction(session: AgentSession): Promise<boolean> {
+	function runAutoCompaction(session: AgentSession): Promise<"retry" | "no-retry" | "stopped"> {
 		const internal = session as unknown as {
-			_runAutoCompaction(reason: "threshold", retry: boolean): Promise<boolean>;
+			_runAutoCompaction(reason: "threshold", retry: boolean): Promise<"retry" | "no-retry" | "stopped">;
 		};
 		return internal._runAutoCompaction("threshold", false);
 	}

@@ -218,7 +218,7 @@ describe.each(["opencode", "opencode-go"])("ENG-6009 %s maintenance identity", (
 		await ordinary(harness);
 		operation = "automatic-compaction";
 		const internal = harness.session as unknown as {
-			_runAutoCompaction(reason: "threshold", willRetry: boolean): Promise<void>;
+			_runAutoCompaction(reason: "threshold", willRetry: boolean): Promise<"retry" | "no-retry" | "stopped">;
 		};
 		await internal._runAutoCompaction("threshold", false);
 		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({

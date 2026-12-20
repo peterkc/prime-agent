@@ -9,6 +9,7 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.js";
 import { type AgentAutonomousStatus, type AutonomousLimitReason, autonomousLimitReason } from "../core/autonomous.js";
+import { type CompactionOutcomeMessage, isCompactionOutcomeMessage } from "../core/messages.js";
 import { flushRawStdout, writeRawStdout } from "../core/output-guard.js";
 import { killTrackedDetachedChildren } from "../utils/shell.js";
 import { InProcessAgentConnection } from "./agent-connection/in-process-agent-connection.js";
@@ -27,6 +28,14 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+}
+
+function isNoProgressStop(message: unknown): message is CompactionOutcomeMessage {
+	return (
+		isCompactionOutcomeMessage(message) &&
+		message.details.outcome === "skipped" &&
+		message.details.stoppedForNoProgress === true
+	);
 }
 
 function describeAutonomousLimit(status: AgentAutonomousStatus, reason: AutonomousLimitReason): string {
@@ -66,6 +75,7 @@ async function runPrintModeWithConnectionInternal(
 ): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
+	let noProgressStop: CompactionOutcomeMessage | undefined;
 	let disposed = false;
 	let unsubscribe: (() => void) | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
@@ -102,13 +112,21 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		unsubscribe = connection.subscribe((event) => {
-			if (mode === "json" && event.type === "session_event") {
-				writeRawStdout(`${JSON.stringify(event.event)}\n`);
+			if (event.type === "session_event") {
+				if (mode === "json") writeRawStdout(`${JSON.stringify(event.event)}\n`);
+				const sessionEvent = event.event;
+				if (sessionEvent.type === "message_end" && isNoProgressStop(sessionEvent.message)) {
+					noProgressStop ??= sessionEvent.message;
+				}
 			}
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
 			}
 		});
+		// Compaction can shorten the transcript, so a message count cannot mark the start of this run.
+		const savedStops = new Set(
+			(await connection.getMessages()).filter(isNoProgressStop).map(({ timestamp }) => timestamp),
+		);
 		await bindHeadlessExtensions?.();
 
 		if (initialMessage) {
@@ -119,8 +137,11 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		const autonomousStatus = await connection.waitForHeadlessCompletion();
+		const finalMessages = await connection.getMessages();
+		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));
+		if (noProgressStop) exitCode = 1;
 		if (mode === "text") {
-			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(await connection.getMessages());
+			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(finalMessages);
 			if (primary?.role === "assistant") {
 				if (primary.stopReason === "error" || primary.stopReason === "aborted") {
 					console.error(primary.errorMessage || `Request ${primary.stopReason}`);
@@ -138,9 +159,12 @@ async function runPrintModeWithConnectionInternal(
 			}
 			for (const outcome of compactionOutcomes) {
 				console.error(outcome.content);
+				if (isNoProgressStop(outcome) && !savedStops.has(outcome.timestamp)) noProgressStop = undefined;
 				if (outcome.details.outcome === "failed") exitCode = 1;
 			}
 		}
+
+		if (noProgressStop) console.error(noProgressStop.content);
 
 		const autonomousLimit = autonomousLimitReason(autonomousStatus);
 		if (autonomousStatus.enabled && autonomousStatus.gates.commands.length > 0 && autonomousStatus.lastGateFailure) {
