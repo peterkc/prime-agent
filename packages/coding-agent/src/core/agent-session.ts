@@ -126,8 +126,9 @@ import {
 import {
 	type BeforeAgentStartTrigger,
 	emitSessionShutdownEvent,
-	isInUserCommand,
 	runExtensionCommand,
+	submitOutsideCommand,
+	takeUserCommandAuthority,
 } from "./extensions/runner.ts";
 import type { InputTicket, SessionInput, SessionInputController } from "./input-controller.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
@@ -183,6 +184,7 @@ const compactionResumeInput = Symbol.for("peterkc/prime-agent.compaction-resume-
 type RequestInputKind = "user" | "outside" | "note";
 
 type ToolOutput = ToolResultMessage["content"];
+type ResultOccurrence = { timestamp: number; inEpisode: boolean };
 
 /**
  * Stream functions that resolve auth through a given ModelRuntime themselves, such as the one
@@ -513,7 +515,7 @@ export class AgentSession {
 	private _overflowRecoveryAttempted = false;
 	private readonly _seenToolOutputs = new Set<string>();
 	private readonly _extensionUserMessages = new WeakSet<UserMessage>();
-	private readonly _commandInputs = new WeakSet<PromptOptions | SessionInput>();
+	private readonly _commandInputs = new WeakSet<PromptOptions | SessionInput | CustomMessage>();
 	private _compactionMadeProgress = false;
 	private _unproductiveThresholdCompactions = 0;
 	private _reportedCompactionCutoff = false;
@@ -965,32 +967,53 @@ export class AgentSession {
 		this._episodeToolResults.clear();
 	}
 
-	private _episodeToolCallIds(projection: SessionProjection): Set<string> {
-		const episode = new Set<string>();
-		const retained = new Set<string>();
+	private _resultOccurrences(projection: SessionProjection): Map<string, ResultOccurrence[]> {
+		const byCallId = new Map<string, ResultOccurrence[]>();
 		for (const { sourceEntry, messages } of projection.entries) {
 			for (const message of messages) {
 				if (message.role !== "toolResult") continue;
-				const ids = this._episodeToolResults.has(sourceEntry.id) ? episode : retained;
-				ids.add(message.toolCallId);
+				let occurrences = byCallId.get(message.toolCallId);
+				if (!occurrences) {
+					occurrences = [];
+					byCallId.set(message.toolCallId, occurrences);
+				}
+				occurrences.push({ timestamp: message.timestamp, inEpisode: this._episodeToolResults.has(sourceEntry.id) });
 			}
 		}
-		for (const id of retained) episode.delete(id);
-		return episode;
+		return byCallId;
+	}
+
+	private _genuineEpisodeResults(
+		transcript: TranscriptContext,
+		byCallId: Map<string, ResultOccurrence[]>,
+	): ToolResultMessage[] {
+		const results = transcript.messages.filter((message) => message.role === "toolResult");
+		const counts = new Map<string, number>();
+		for (const { toolCallId } of results) counts.set(toolCallId, (counts.get(toolCallId) ?? 0) + 1);
+		const positions = new Map<string, number>();
+		return results.filter(({ toolCallId, timestamp }) => {
+			const occurrences = byCallId.get(toolCallId);
+			if (!occurrences) return false;
+			const index = positions.get(toolCallId) ?? 0;
+			positions.set(toolCallId, index + 1);
+			if (counts.get(toolCallId) === occurrences.length) return occurrences[index].inEpisode;
+			// A hook changed the number of occurrences. Do not shift a retained result
+			// into the current episode when the remaining result cannot be identified.
+			const matching = occurrences.filter((occurrence) => occurrence.timestamp === timestamp);
+			return matching.length > 0 && matching.every((occurrence) => occurrence.inEpisode);
+		});
 	}
 
 	private _allowCompactionRequest(
 		transcript: TranscriptContext,
 		model: Model<any>,
-		toolCallIds: Set<string>,
+		resultOccurrences: Map<string, ResultOccurrence[]>,
 		signal?: AbortSignal,
 	): boolean {
 		if (!this._reportedCompactionCutoff) {
 			// Select genuine results from the prepared transcript before the model transform
 			// can synthesize replies for tool calls whose results the hooks removed.
-			const genuine = transcript.messages.filter(
-				(message) => message.role === "toolResult" && toolCallIds.has(message.toolCallId),
-			);
+			const genuine = this._genuineEpisodeResults(transcript, resultOccurrences);
 			for (const result of transformMessages(genuine, model)) {
 				if (result.role === "toolResult") this._rememberToolOutput(result.content);
 			}
@@ -1108,7 +1131,7 @@ export class AgentSession {
 						thinkingLevel: selectedThinking,
 					},
 					(transcript, model) =>
-						this._allowCompactionRequest(transcript, model, this._episodeToolCallIds(projection), signal),
+						this._allowCompactionRequest(transcript, model, this._resultOccurrences(projection), signal),
 				);
 			const trigger = [...this._requestInputs.values()].some((kind) => kind !== "note");
 			if (this._reportedCompactionCutoff && !trigger) return update(model, thinkingLevel);
@@ -2448,9 +2471,8 @@ export class AgentSession {
 	private _isCompactionResumeTrigger(input: SessionInput): boolean {
 		return (
 			input.behavior !== "nextTurn" &&
-			(input.type === "user"
-				? input.source !== "extension" || this._commandInputs.has(input)
-				: Object.hasOwn(input, compactionResumeInput))
+			(this._commandInputs.has(input) ||
+				(input.type === "user" ? input.source !== "extension" : Object.hasOwn(input, compactionResumeInput)))
 		);
 	}
 
@@ -2701,7 +2723,7 @@ export class AgentSession {
 		if (expandPromptTemplates && text.startsWith("/")) {
 			const handled = await this._tryExecuteExtensionCommand(
 				text,
-				options?.source !== "extension" ? "user" : "extension",
+				this._isExtensionPrompt(options) ? "extension" : "user",
 			);
 			if (handled) {
 				// Extension command executed, no prompt to send
@@ -3097,19 +3119,32 @@ export class AgentSession {
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
-	 * A live extension message cannot trigger a turn after the automatic compaction cutoff.
-	 * It stays in context; nextTurn notes still wait for an eligible turn.
+	 * At the cutoff, only an explicit trigger from a user-invoked command can start a turn.
+	 * Other extension messages stay in context. nextTurn notes still wait for an eligible turn.
 	 *
 	 * @param message Custom message with customType, content, display, details
-	 * @param options.triggerTurn If true and idle, starts a new turn unless compaction stopped the chain
+	 * @param options.triggerTurn If true and idle, starts a turn subject to the cutoff rule
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		const command =
+			options?.triggerTurn === true &&
+			options.deliverAs !== "nextTurn" &&
+			takeUserCommandAuthority(this._extensionRunner);
+		return submitOutsideCommand(() => this._submitCustomMessage(message, options, command ? "command" : "extension"));
+	}
+
+	private async _submitCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
+		origin: "command" | "extension",
+	): Promise<void> {
 		const controller = this._inputController;
-		const triggerTurn = !this._reportedCompactionCutoff && (options?.triggerTurn ?? this.isStreaming);
+		const triggerTurn =
+			(origin === "command" || !this._reportedCompactionCutoff) && (options?.triggerTurn ?? this.isStreaming);
 		if (controller) {
 			const input = {
 				type: "custom",
@@ -3117,6 +3152,7 @@ export class AgentSession {
 				triggerTurn,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
+			if (origin === "command") this._commandInputs.add(input);
 			const submit = async (admitted?: () => void) => {
 				const ticket = controller.admit(input);
 				admitted?.();
@@ -3126,6 +3162,7 @@ export class AgentSession {
 			return this._submitOrDefer(submit, undefined, "send_message");
 		}
 		const appMessage = customMessage(message);
+		if (origin === "command") this._commandInputs.add(appMessage);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && triggerTurn) {
@@ -3134,9 +3171,9 @@ export class AgentSession {
 			} else {
 				this.agent.steer(appMessage);
 			}
-		} else if (triggerTurn && !this._refuseExtensionOnlyRun()) {
+		} else if (triggerTurn && (origin === "command" || !this._refuseExtensionOnlyRun())) {
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
+				this._deferredSettledActions.push(async () => await this._submitCustomMessage(message, options, origin));
 				return;
 			}
 			await this._startRun([{ messageType: "custom", message: appMessage }]);
@@ -3154,15 +3191,15 @@ export class AgentSession {
 	private _reportInputDelivery(message: AgentMessage, entryId?: string): void {
 		const input = this._controlledInputs.get(message);
 		if (entryId && !this._agentRunAbortRequested) {
-			if (message.role === "user") {
-				const liveExtension =
-					input?.type === "user"
-						? input.source === "extension" && !this._commandInputs.has(input)
-						: this._extensionUserMessages.has(message);
-				if (!liveExtension) {
-					this._resetCompactionProgress();
-					this._requestInputs.set(entryId, "user");
-				}
+			const userInput =
+				message.role === "user" &&
+				(input?.type === "user" ? input.source !== "extension" : !this._extensionUserMessages.has(message));
+			const commandInput =
+				(input && this._commandInputs.has(input)) ||
+				(message.role === "custom" && this._commandInputs.has(message));
+			if (userInput || commandInput) {
+				this._resetCompactionProgress();
+				this._requestInputs.set(entryId, "user");
 			} else if (
 				input?.behavior === "nextTurn" ||
 				(message.role === "custom" && this._localNextTurnNotes.has(message))
@@ -3294,15 +3331,16 @@ export class AgentSession {
 			images,
 			source: "extension",
 		} satisfies PromptOptions;
-		if (isInUserCommand(this._extensionRunner)) this._commandInputs.add(promptOptions);
-		if (deferredEvent) {
-			return this._submitOrDefer(
-				(admitted) => this._submitPrompt(text, promptOptions, admitted),
-				undefined,
-				deferredEvent,
-			);
-		}
-		await this.prompt(text, promptOptions);
+		if (takeUserCommandAuthority(this._extensionRunner)) this._commandInputs.add(promptOptions);
+		return submitOutsideCommand(() =>
+			deferredEvent
+				? this._submitOrDefer(
+						(admitted) => this._submitPrompt(text, promptOptions, admitted),
+						undefined,
+						deferredEvent,
+					)
+				: this.prompt(text, promptOptions),
+		);
 	}
 
 	/**

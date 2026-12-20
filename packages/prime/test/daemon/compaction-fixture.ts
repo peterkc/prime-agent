@@ -40,6 +40,12 @@ export function cutoffFixture(
 				pi.sendUserMessage(text);
 			},
 		});
+		pi.registerCommand("forward-custom372", {
+			handler: async (text) => {
+				await Promise.resolve();
+				pi.sendMessage({ customType: "forwarded-command", content: text, display: true }, { triggerTurn: true });
+			},
+		});
 		pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
 			++attempts;
 			await hooks.compact?.(attempts);

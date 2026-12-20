@@ -197,6 +197,14 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	const appendTurnMessages = async (messages: AgentMessage[]) => {
+		for (const message of messages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			currentContext.messages.push(message);
+			newMessages.push(message);
+		}
+	};
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -207,6 +215,7 @@ async function runLoop(
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
+			let deferredSteeringPoll = false;
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
@@ -226,20 +235,17 @@ async function runLoop(
 				// Preparation can be long-running (for example, compaction). Pick up steering
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
 				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				// Leave inputs that arrived during preparation queued if this turn was cancelled.
-				if (pendingMessages.length === 0 && !signal?.aborted) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (pendingMessages.length === 0) {
+					// Do not drain input from an aborted continuation until the policy decides it can run.
+					if (signal?.aborted) deferredSteeringPoll = true;
+					else pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
 				await emit({ type: "turn_start" });
 			}
 
 			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
-			}
+			const turnMessages = declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages]);
+			if (turnMessages.length > 0) await appendTurnMessages(turnMessages);
 			pendingMessages = [];
 
 			const requestUpdate = await config.prepareRequest?.(
@@ -279,6 +285,11 @@ async function runLoop(
 				break;
 			}
 
+			if (deferredSteeringPoll) {
+				// An ordinary cancel still records the late steer before the aborted assistant.
+				const late = declareToolChanges(currentContext, (await config.getSteeringMessages?.()) || []);
+				if (late.length > 0) await appendTurnMessages(late);
+			}
 			const message = await streamAssistantResponse(
 				currentContext,
 				config,

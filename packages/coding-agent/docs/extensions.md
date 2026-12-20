@@ -1645,7 +1645,7 @@ pi.sendMessage({
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
-- `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). Without it, an idle session stores the message without starting a turn.
+- `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`. After the automatic compaction cutoff, only a user-invoked command or a command it dispatches can use this option to start a turn. Otherwise the message stays in context.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
 
 ### pi.sendUserMessage(content, options?)
@@ -1676,7 +1676,7 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message normally starts a new turn. After the automatic compaction cutoff, a message from a user-invoked command can start a new turn. A message from an event handler stays in context without restarting the stopped chain.
+When not streaming, the message normally starts a turn. At the automatic compaction cutoff, a user-invoked command or a command it dispatches can forward one input to start a turn. The resulting run does not inherit that authority. Messages sent by its tools, routing callbacks or event handlers stay in context without restarting the stopped chain.
 
 When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 

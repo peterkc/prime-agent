@@ -560,7 +560,8 @@ it.each([
 	{ routed: false, native: true, command: false },
 	{ routed: true, native: false, command: false },
 	{ routed: true, native: true, command: false },
-	{ routed: false, native: false, command: true },
+	{ routed: false, native: false, command: "user" },
+	{ routed: false, native: false, command: "custom" },
 ])(
 	"#372 keeps the trigger and held note in the cut (routed: $routed, native: $native, command: $command)",
 	async ({ routed, native, command }) => {
@@ -601,7 +602,10 @@ it.each([
 			await expect(
 				send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: trigger }),
 			).resolves.toMatchObject({ deliveryStatus: "delivered" });
-		} else await host.session.prompt(command ? `/forward372 ${trigger}` : trigger);
+		} else
+			await host.session.prompt(
+				command === "custom" ? `/forward-custom372 ${trigger}` : command ? `/forward372 ${trigger}` : trigger,
+			);
 		await host.inputController.waitForIdle();
 		expect(host.session.getLastAssistantText()).toBe("answered the retained trigger");
 		expect(requests).toHaveLength(1);

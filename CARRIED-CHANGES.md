@@ -595,9 +595,10 @@ New fork-only files are not changes to pi-owned files.
 ## Automatic compaction cutoff (#372)
 
 - **Files:**
-  - `packages/agent/src/agent-loop.ts` applies the fork's private request policy
-    after context hooks and conversion. It can refuse dispatch without draining
-    either queue on abort.
+  - `packages/agent/src/agent-loop.ts` applies the fork request policy after
+    context hooks and conversion. Its `@internal` package export
+    `withProjectedRequestPolicy` associates the policy with a request update.
+    Refusal on abort leaves both queues untouched.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
@@ -610,7 +611,10 @@ New fork-only files are not changes to pi-owned files.
     `convertToLlm`; `packages/coding-agent/src/core/sdk.ts` uses it instead of a
     separate wrapper.
   - `packages/coding-agent/src/modes/print-mode.ts` sends the cutoff notice to
-    stderr in text mode. The agent loop, compaction and print suites cover the carry.
+    stderr in text mode.
+  - `packages/agent/test/agent-loop.test.ts`,
+    `packages/coding-agent/test/print-mode.test.ts`, and
+    `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
 - **Kind:** intentional difference

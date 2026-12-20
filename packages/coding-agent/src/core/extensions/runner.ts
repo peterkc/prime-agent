@@ -292,10 +292,17 @@ export async function runExtensionCommand(
 	}
 }
 
-/** Return true only inside this runner's active user command, not its nested event handlers. */
-export function isInUserCommand(runner: ExtensionRunner): boolean {
+/** Claim the active user command's authority for the input it forwards. */
+export function takeUserCommandAuthority(runner: ExtensionRunner): boolean {
 	const invocation = userCommand.getStore();
-	return invocation?.runner === runner && invocation.active;
+	if (invocation?.runner !== runner || !invocation.active) return false;
+	invocation.active = false;
+	return true;
+}
+
+/** Start input submission outside the command's handler context. */
+export function submitOutsideCommand<T>(submit: () => T): T {
+	return userCommand.exit(submit);
 }
 
 function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
