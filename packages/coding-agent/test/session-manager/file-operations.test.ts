@@ -17,13 +17,8 @@ import {
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { APP_NAME, ENV_AGENT_DIR, getSessionsDir } from "../../src/config.ts";
-import {
-	findMostRecentSession,
-	getDefaultSessionDirPath,
-	loadEntriesFromFile,
-	SessionManager,
-} from "../../src/core/session-manager.ts";
+import { APP_NAME, ENV_AGENT_DIR, getSessionRoot, getSessionsDir, projectSessionLocation } from "../../src/config.ts";
+import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
@@ -640,7 +635,7 @@ describe("pi-n5ryg.69.3: public SessionManager location selection", () => {
 		vi.stubEnv("PI_AGENT_HOME", root);
 		const a = join(root, "a");
 		const b = join(root, "b");
-		const dir = getDefaultSessionDirPath(a);
+		const dir = projectSessionLocation(getSessionRoot(), a).path;
 		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", dir);
 		mkdirSync(dir, { recursive: true });
 		const aFile = join(dir, "2025-01-01T00-00-01_a.jsonl");

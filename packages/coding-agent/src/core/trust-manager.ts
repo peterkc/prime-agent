@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
-import { getProjectConfigDir, getTrustStorePath } from "../config.ts";
+import { getProjectConfigDir } from "../config.ts";
 import { canonicalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 
@@ -195,7 +195,7 @@ export function hasTrustRequiringProjectResources(cwd: string): boolean {
 	const userAgentsSkillsDir = join(homeDir, ".agents", "skills");
 	let currentDir = canonicalizePath(resolvePath(cwd));
 
-	const configDir = getProjectConfigDir(currentDir);
+	const configDir = getProjectConfigDir(resolvePath(cwd));
 	if (TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.some((entry) => existsSync(join(configDir, entry)))) {
 		return true;
 	}
@@ -218,7 +218,7 @@ export class ProjectTrustStore {
 	private trustPath: string;
 
 	constructor(agentDir: string) {
-		this.trustPath = getTrustStorePath(resolvePath(agentDir));
+		this.trustPath = join(resolvePath(agentDir), "trust.json");
 	}
 
 	get(cwd: string): ProjectTrustDecision {

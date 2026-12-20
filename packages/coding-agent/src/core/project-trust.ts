@@ -16,6 +16,7 @@ export interface ResolveProjectTrustedOptions {
 	cwd: string;
 	trustStore: ProjectTrustStore;
 	trustOverride?: boolean;
+	persistDecision?: boolean;
 	defaultProjectTrust?: DefaultProjectTrust;
 	extensionsResult?: LoadExtensionsResult;
 	projectTrustContext: ProjectTrustContext;
@@ -29,8 +30,10 @@ function formatProjectTrustPrompt(cwd: string): string {
 async function selectProjectTrustOption(
 	cwd: string,
 	ctx: ProjectTrustContext,
+	persistDecision: boolean,
 ): Promise<ProjectTrustOption | undefined> {
-	const options = getProjectTrustOptions(cwd, { includeSessionOnly: true });
+	const available = getProjectTrustOptions(cwd, { includeSessionOnly: true });
+	const options = persistDecision ? available : available.filter((option) => option.updates.length === 0);
 	const selected = await ctx.ui.select(
 		formatProjectTrustPrompt(cwd),
 		options.map((option) => option.label),
@@ -64,7 +67,7 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 		}
 		if (result) {
 			const trusted = result.trusted === "yes";
-			if (result.remember === true) {
+			if (result.remember === true && options.persistDecision !== false) {
 				options.trustStore.set(options.cwd, trusted);
 			}
 			return trusted;
@@ -89,7 +92,11 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 		return false;
 	}
 
-	const selected = await selectProjectTrustOption(options.cwd, options.projectTrustContext);
+	const selected = await selectProjectTrustOption(
+		options.cwd,
+		options.projectTrustContext,
+		options.persistDecision !== false,
+	);
 	if (selected !== undefined) {
 		saveProjectTrustPromptResult(options.trustStore, selected);
 		return selected.trusted;

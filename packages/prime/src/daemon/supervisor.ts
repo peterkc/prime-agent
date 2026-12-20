@@ -182,7 +182,7 @@ export async function supervise(
 	agentDirFlag?: string,
 ) {
 	const locations = resolveLocations({ agentDir: agentDirFlag, agentSource: "flag" });
-	const { project: projectSelector, ...selection } = workerLocationFrame(locations);
+	const { project: projectSelector, sessionSetting, ...selection } = workerLocationFrame(locations);
 	const path = locations.daemonSocket,
 		dir = dirname(path),
 		roster = join(dir, "roster.json");
@@ -537,10 +537,7 @@ export async function supervise(
 				cwd = resolve(command.cwd);
 			const path = command.sessionPath
 				? resolve(cwd, command.sessionPath)
-				: join(
-						resolveSessionLocation(locations, cwd, undefined, () => selection.sessionSetting).path,
-						`${id}.jsonl`,
-					);
+				: join(resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path, `${id}.jsonl`);
 			const name = normalizeStoredSessionName(command.name);
 			const root: Root = {
 				descriptor: {
@@ -619,21 +616,18 @@ export async function supervise(
 					if (!clientLocations) {
 						throw new DaemonError("location_mismatch", "The client must provide its resolved daemon locations");
 					}
-					const cwd =
-						command.type === "create"
-							? command.cwd
-							: command.type !== "list" && command.type !== "shutdown"
-								? roots.get(command.activeSessionId)?.descriptor.cwd
-								: undefined;
+					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
 					const project = clientLocations.project;
+					const clientSessionSetting = clientLocations.sessionSetting;
 					const paths: Readonly<Record<string, string | undefined>> = selection;
+					const selectorsMatch = (left: string | undefined, right: string | undefined) =>
+						cwd && left !== undefined && right !== undefined
+							? resolve(cwd, left) === resolve(cwd, right)
+							: left === right;
 					const mismatch =
 						Object.keys(paths).find((key) => paths[key] !== clientLocations[key]) ??
-						(clientLocations.sessionSetting !== paths.sessionSetting ? "sessionSetting" : undefined) ??
-						(!project ||
-						(cwd ? resolve(cwd, project) !== resolve(cwd, projectSelector) : project !== projectSelector)
-							? "project"
-							: undefined);
+						(!selectorsMatch(clientSessionSetting, sessionSetting) ? "sessionSetting" : undefined) ??
+						(!selectorsMatch(project, projectSelector) ? "project" : undefined);
 					if (mismatch) {
 						throw new DaemonError(
 							"location_mismatch",

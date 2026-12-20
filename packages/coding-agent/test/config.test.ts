@@ -752,7 +752,6 @@ describe("pi-n5ryg.69.3: the location resolver", () => {
 			product: { path: home },
 			project: { path: ".prime/agent" },
 			daemonSocket: join(home, "daemon", "sdk-v1.sock"),
-			trustStore: join(agent, "trust.json"),
 			sessionArtifacts: join(agent, "session-artifacts"),
 			harness: join(agent, "harness"),
 			kernelJournals: join(home, "kernel-journals"),

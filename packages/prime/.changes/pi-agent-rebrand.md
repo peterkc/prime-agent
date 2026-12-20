@@ -2,3 +2,4 @@
 - Added a visible refusal when a daemon client requests locations that differ from the running daemon's locations.
 - Changed daemon location checks to cover create, prompt, restart, wait, and abort.
 - Removed the inherited `RLM_MAX_DEPTH` input from `pi-agent` startup. Use the `rlmMaxDepth` setting instead.
+- Added `pi-agent daemon restart ID` to reopen a hosted session.

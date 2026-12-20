@@ -490,8 +490,7 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 		{ source: "persisted", depth: 1, inherited: 4, configured: 3, env: "2", limit: 1 },
 		{ source: "inherited", depth: 1, inherited: 1, configured: 3, env: "2", limit: 1 },
 		{ source: "settings", depth: 0, inherited: undefined, configured: 0, env: "4", limit: 0 },
-		{ source: "environment", depth: 1, inherited: undefined, configured: undefined, env: "1", limit: 1 },
-		{ source: "default", depth: 2, inherited: undefined, configured: undefined, env: undefined, limit: 2 },
+		{ source: "default", depth: 2, inherited: undefined, configured: undefined, env: "0", limit: 2 },
 	])(
 		"refuses at the $source maximum without creating a child",
 		async ({ source, depth, inherited, configured, env, limit }) => {

@@ -483,6 +483,52 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
+function launchInteractive(args: string[], selectWhen = "") {
+	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
+	const terminal = `
+import errno, os, pty, struct, sys, termios, fcntl
+prompt = sys.argv[1].encode()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[2], sys.argv[2:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+rendered = b""
+try:
+    while True:
+        data = os.read(fd, 65536)
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        if prompt:
+            rendered += data
+            if prompt in rendered:
+                os.write(fd, b"\\r")
+                prompt = b""
+except OSError as error:
+    if error.errno != errno.EIO:
+        raise
+finally:
+    os.close(fd)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+	const cwd = join(dir, "project");
+	mkdirSync(cwd, { recursive: true });
+	return spawnSync(python, ["-c", terminal, selectWhen, process.execPath, binEntry, ...args], {
+		cwd,
+		env: {
+			PATH: process.env.PATH,
+			USER: process.env.USER,
+			HOME: dir,
+			TMPDIR: dir,
+			TERM: "xterm-256color",
+			COLORTERM: "truecolor",
+			PI_STARTUP_BENCHMARK: "1",
+		},
+		encoding: "utf8",
+		timeout: LAUNCH_HANG_GUARD_MS,
+	});
+}
+
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
 	it.each(["unset", "legacy"])("AC-21/22: uses the product socket and real worker with %s overrides", (mode) => {
@@ -633,9 +679,11 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 import { appendFileSync } from "node:fs";
 export default (pi) => pi.on("project_trust", () => {
 	appendFileSync(${JSON.stringify(visits)}, "decision\\n");
-	return { trusted: "no" };
+	return { trusted: "no", remember: true };
 });`,
 		);
+		const trustPath = join(shared, "trust.json");
+		const trustBefore = readFileSync(trustPath);
 		const original = SessionManager.create(cwd, join(dir, "source"));
 		original.appendMessage({ role: "user", content: "fork fixture", timestamp: 0 });
 		const selected = rpcData("get_state", ["--fork", original.getSessionFile()!]);
@@ -643,6 +691,73 @@ export default (pi) => pi.on("project_trust", () => {
 		expect(existsSync(selected.sessionFile)).toBe(true);
 		expect(existsSync(target)).toBe(false);
 		expect(readFileSync(visits, "utf8")).toBe("decision\n");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+	});
+
+	it("AC-22: rejects an absent session without saving early trust, then shares startup extension events on open", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const project = join(cwd, ".prime", "agent");
+		const target = join(cwd, "project-sessions");
+		const trustPath = join(shared, "trust.json");
+		const decisions = join(dir, "trust-decisions");
+		const receipt = join(dir, "event-receipt");
+		seedModel(shared);
+		put(join(project, "settings.json"), JSON.stringify({ sessionDir: target }));
+		new ProjectTrustStore(shared).set(cwd, false);
+		const trustBefore = readFileSync(trustPath);
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync, writeFileSync } from "node:fs";
+export default (pi) => {
+	pi.on("project_trust", () => {
+		appendFileSync(${JSON.stringify(decisions)}, "decision\\n");
+		return { trusted: "yes", remember: true };
+	});
+	pi.events.on("rebrand:ready", (data) => writeFileSync(${JSON.stringify(receipt)}, data));
+};`,
+		);
+		put(
+			join(project, "extensions", "publish.ts"),
+			`
+export default (pi) => pi.on("session_start", () => pi.events.emit("rebrand:ready", "project ready"));`,
+		);
+		const absent = launch(["--mode", "rpc", "--session", "does-not-exist"]);
+		expect(absent.status, absent.stderr).toBe(1);
+		expect(absent.stderr).toContain("No session found matching");
+		expect(readFileSync(decisions, "utf8")).toBe("decision\n");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(target)).toBe(false);
+		expect(existsSync(receipt)).toBe(false);
+
+		expect(rpcData("get_state", []).sessionFile).toContain(`${target}/`);
+		expect(readFileSync(receipt, "utf8")).toBe("project ready");
+		expect(readFileSync(decisions, "utf8")).toBe("decision\ndecision\n");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+	});
+
+	it("AC-22: opening a different project does not decide trust in the startup cwd without a sessionDir", () => {
+		const start = join(dir, "project");
+		const other = join(dir, "other-project");
+		const shared = join(dir, ".prime", "agent");
+		const visits = join(dir, "trust-probed-cwds");
+		seedModel(shared);
+		put(join(start, ".prime", "agent", "settings.json"), '{"theme":"light"}');
+		put(join(other, ".prime", "agent", "settings.json"), "{}");
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", ({ cwd }) => {
+	appendFileSync(${JSON.stringify(visits)}, cwd + "\\n");
+	return { trusted: "no" };
+});`,
+		);
+		const source = SessionManager.create(other, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(readFileSync(visits, "utf8")).toBe(`${other}\n`);
 	});
 
 	it("AC-22: an unselected shared sessionDir cannot move direct or hosted transcripts", () => {
@@ -675,6 +790,55 @@ export default (pi) => pi.on("project_trust", () => {
 		const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId], env, "", alternate));
 		expect(restarted.sessionPath).toBe(opened.sessionPath);
 		expect(readFileSync(join(alternate, "resources"), "utf8")).toContain("not a directory");
+	});
+
+	it.each([
+		["--mode", "rpc"],
+		["daemon", "start"],
+	])("AC-22: a file selected by --agent-dir refuses before startup (%j)", (...args) => {
+		const file = join(dir, "not-an-agent-folder");
+		put(file, "unchanged");
+		const result = launch(["--agent-dir", file, ...args]);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim().split("\n")).toEqual([expect.stringContaining("--agent-dir must name a directory")]);
+		expect(readFileSync(file, "utf8")).toBe("unchanged");
+		expect(existsSync(join(dir, ".pi-agent"))).toBe(false);
+		expect(existsSync(join(dir, ".prime"))).toBe(false);
+	});
+
+	it("AC-22: a daemon compares home-expanded settings paths before creating a worker", () => {
+		const shared = join(dir, "shared");
+		const product = join(dir, "product");
+		const alternateHome = join(dir, "client-home");
+		const settings = join(dir, "selected-settings.json");
+		seedModel(shared);
+		mkdirSync(alternateHome);
+		put(settings, '{"sessionDir":"~/selected-sessions"}');
+		const env = { PI_AGENT_CODING_AGENT_DIR: shared, PI_AGENT_HOME: product, PI_AGENT_SETTINGS_FILE: settings };
+		startDaemon(env);
+		const result = launch(["daemon", "create", "--model", "fixture-model"], { ...env, HOME: alternateHome });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr).toContain("resolve sessionSetting differently");
+		expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toEqual([]);
+		expect(existsSync(join(product, "daemon", "roster.json"))).toBe(false);
+		expect(existsSync(join(dir, "selected-sessions"))).toBe(false);
+		expect(existsSync(join(alternateHome, "selected-sessions"))).toBe(false);
+		const session = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(session.sessionPath).toContain(`${join(dir, "selected-sessions")}/`);
+	});
+
+	it("AC-22: daemon client sources may differ when the paths and layout match", () => {
+		const shared = join(dir, ".prime", "agent");
+		const venv = join(dir, ".pi-agent", "kernel-venv");
+		seedModel(shared);
+		startDaemon({});
+		const session = JSON.parse(
+			successful(["daemon", "create", "--model", "fixture-model"], {
+				PI_AGENT_KERNEL_VENV: venv,
+				PI_AGENT_CODING_AGENT_DIR: shared,
+			}),
+		);
+		expect(session.sessionPath).toContain(`${join(dir, ".pi-agent", "sessions")}/`);
 	});
 
 	it("AC-22: a mistyped session-dir flag gives a one-line refusal before startup", () => {
@@ -868,52 +1032,40 @@ export default (pi) => pi.on("project_trust", () => {
 		expect(out).not.toContain(join(dir, "project", ".prime", "agent", "mcp.json"));
 	});
 
+	it("AC-22: a CLI theme colors the early project trust dialog after settings reload", () => {
+		const shared = join(dir, ".prime", "agent");
+		const project = join(dir, "project", ".prime", "agent");
+		put(join(shared, "settings.json"), '{"theme":"dark"}');
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		const theme = JSON.parse(
+			readFileSync(new URL("../../coding-agent/src/modes/interactive/theme/dark.json", import.meta.url), "utf8"),
+		);
+		theme.name = "startup-fixture";
+		theme.colors.accent = "#0421e3";
+		put(join(shared, "themes", "startup-fixture.json"), JSON.stringify(theme));
+		const result = launchInteractive(
+			["--use-theme", "startup-fixture", "--session", "not-found"],
+			"Trust (this session only)",
+		);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(1);
+		expect(result.stdout).toContain("Trust project folder?");
+		expect(result.stdout).toContain("\x1b[38;2;4;33;227m");
+		expect(result.stdout + result.stderr).toContain("No session found matching");
+		expect(existsSync(join(shared, "trust.json"))).toBe(false);
+	});
+
 	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {
 		const shared = join(dir, ".prime", "agent");
 		const settings = join(shared, "settings.json");
 		const original = '{"collapseChangelog":true}\n';
 		put(settings, original);
 		const markers = join(dir, ".pi-agent", "changelog-versions.json");
-		const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
-		const terminal = `
-import errno, os, pty, struct, sys, termios, fcntl
-pid, fd = pty.fork()
-if pid == 0:
-    os.execv(sys.argv[1], sys.argv[1:])
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
-try:
-    while True:
-        data = os.read(fd, 65536)
-        if not data:
-            break
-        sys.stdout.buffer.write(data)
-except OSError as error:
-    if error.errno != errno.EIO:
-        raise
-finally:
-    os.close(fd)
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
-`;
-		const cwd = join(dir, "project");
-		mkdirSync(cwd);
-		const runInteractive = () =>
-			spawnSync(python, ["-c", terminal, process.execPath, binEntry, "--no-approve"], {
-				cwd,
-				env: {
-					PATH: process.env.PATH,
-					USER: process.env.USER,
-					HOME: dir,
-					TMPDIR: dir,
-					TERM: "xterm-256color",
-					PI_STARTUP_BENCHMARK: "1",
-				},
-				encoding: "utf8",
-				timeout: LAUNCH_HANG_GUARD_MS,
-			});
+		const runInteractive = () => launchInteractive(["--no-approve"]);
 		const first = runInteractive();
 		expect(first.status, first.error?.message ?? first.stdout + first.stderr).toBe(0);
 		expect(readFileSync(settings, "utf8")).toBe(original);
 		expect(JSON.parse(readFileSync(markers, "utf8"))).toMatchObject({ lastChangelogVersion: buildVersion });
+		expect(statSync(markers).mode & 0o777).toBe(0o600);
 		put(markers, '{"lastChangelogVersion":"0.0.1"}');
 		const upgraded = runInteractive();
 		expect(upgraded.status, upgraded.error?.message ?? upgraded.stdout + upgraded.stderr).toBe(0);

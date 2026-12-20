@@ -13,6 +13,7 @@ New fork-only files are not changes to pi-owned files.
 ## Stage 2c: pi-agent shared resources and private state
 
 - **Files:**
+  - `packages/coding-agent/docs/sdk.md`
   - `packages/coding-agent/package.json`
   - `packages/coding-agent/src/cli/args.ts`
   - `packages/coding-agent/src/cli/auth-command.ts`
@@ -33,6 +34,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/trust-manager.ts`
   - `packages/coding-agent/src/extensions/mcp/cli.ts`
   - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/extensions/mcp/index.ts`
   - `packages/coding-agent/src/index.ts`
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
@@ -43,14 +45,16 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/sdk-session-manager.test.ts`
   - `packages/coding-agent/test/session-manager/file-operations.test.ts`
   - `packages/coding-agent/test/settings-manager.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
   - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
   - `packages/coding-agent/vitest.config.ts`
 - **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
   Keep compatible resources in the selected shared agent folder. Route sessions,
   daemon and kernel state, and changelog-notice markers to the private product
-  home. Resolve its location sources together. Honor final native project trust
-  before selecting a direct session folder. Do not use shared settings to move
-  the transcripts out of the private home.
+  home. Resolve its locations in the fork-owned `locations.ts`. Honor native trust
+  before applying project settings in direct and SDK sessions. Do not persist
+  early trust decisions during direct session selection. Do not use shared
+  settings to move the transcripts out of the private home.
   Do not run pi startup migrations against shared or project files. Refuse daemon
   commands before dispatch if the client's resolved locations differ. Do not let
   a parent kernel select another product's harness state.

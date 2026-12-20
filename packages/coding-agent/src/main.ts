@@ -58,6 +58,7 @@ import {
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
+import { createEventBus, type EventBus } from "./core/event-bus.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension, LoadExtensionsResult, ProjectTrustContext } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
@@ -792,9 +793,12 @@ async function runMain(
 		time("firstTimeSetup");
 	}
 
-	if (appMode === "interactive" && parsed.useTheme !== undefined) {
-		startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+	function applyStartupTheme() {
+		if (appMode === "interactive" && parsed.useTheme !== undefined) {
+			startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+		}
 	}
+	applyStartupTheme();
 
 	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
 	const projectTrustByCwd = new Map<string, boolean>();
@@ -804,10 +808,12 @@ async function runMain(
 		extensionsResult: LoadExtensionsResult,
 		context: ProjectTrustContext,
 		diagnostics: AgentSessionRuntimeDiagnostic[],
+		persistDecision?: boolean,
 	) {
 		return resolveProjectTrusted({
 			cwd,
 			trustStore,
+			persistDecision,
 			extensionsResult,
 			projectTrustContext: context,
 			defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
@@ -840,21 +846,27 @@ async function runMain(
 
 	// Select the transcript after native trust, but defer project resource loading until the target cwd is known.
 	let startupTrustExtensions: LoadExtensionsResult | undefined;
+	let startupTrustEventBus: EventBus | undefined;
 	let startupTrusted = parsed.projectTrustOverride;
 	if (
 		locations.sessionRoot.layout !== "flat" &&
 		!parsed.noSession &&
 		!parsed.help &&
-		parsed.listModels === undefined
+		parsed.listModels === undefined &&
+		startupTrusted !== false &&
+		startupSettingsManager.hasProjectSessionDir()
 	) {
-		if (startupTrusted === undefined && hasTrustRequiringProjectResources(cwd)) {
+		if (startupTrusted === undefined) {
+			startupTrustEventBus = createEventBus();
 			const loader = new DefaultResourceLoader({
 				...resourceLoaderOptions,
+				eventBus: startupTrustEventBus,
 				cwd,
 				agentDir,
 				settingsManager: startupSettingsManager,
 			});
 			startupTrustExtensions = await loader.loadProjectTrustExtensions();
+			applyStartupTheme();
 			startupTrusted = await decideTrust(
 				cwd,
 				startupTrustExtensions,
@@ -865,12 +877,14 @@ async function runMain(
 					hasUI: trustPromptMode === "interactive",
 				}),
 				startupTrustDiagnostics,
+				false,
 			);
 			projectTrustByCwd.set(cwd, startupTrusted);
 		}
 		if (startupTrusted) {
 			startupSettingsManager.setProjectTrusted(true);
 			await startupSettingsManager.reload();
+			applyStartupTheme();
 		}
 	}
 	const startupSettingsDiagnostics = [
@@ -954,6 +968,7 @@ async function runMain(
 			? false
 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		const preTrustExtensions = isInitialRuntime ? takeStartupTrustExtensions(cwd) : undefined;
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -979,8 +994,11 @@ async function runMain(
 							return trusted;
 						},
 					}
-				: { preTrustExtensions: isInitialRuntime ? takeStartupTrustExtensions(cwd) : undefined },
-			resourceLoaderOptions,
+				: { preTrustExtensions },
+			resourceLoaderOptions: {
+				...resourceLoaderOptions,
+				eventBus: preTrustExtensions ? startupTrustEventBus : undefined,
+			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [

@@ -31,11 +31,9 @@ import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import {
 	APP_NAME,
-	getProductHome,
 	getSessionDirOverride,
 	getSessionLocation,
 	getSessionsDir,
-	projectSessionLocation,
 	type SessionLocation,
 } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
@@ -624,13 +622,6 @@ export function buildSessionContext(
  * Compute the default session directory for a cwd.
  * Encodes cwd into a safe directory name under the product home's sessions folder.
  */
-export function getDefaultSessionDirPath(cwd: string): string {
-	return projectSessionLocation(
-		{ path: join(getProductHome(), "sessions"), source: "default", layout: "per-project" },
-		resolvePath(cwd),
-	).path;
-}
-
 function sessionLocation(cwd: string, sessionDir?: string): SessionLocation {
 	if (sessionDir) return { path: normalizePath(sessionDir), source: "caller", layout: "flat" };
 	return getSessionLocation(resolvePath(cwd));

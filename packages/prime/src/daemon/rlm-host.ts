@@ -73,11 +73,7 @@ export function resolveRlmMaxDepth(session: AgentSession): number {
 	if (isDepth(header?.rlmMaxDepth)) return header.rlmMaxDepth;
 	const settings: { rlmMaxDepth?: unknown } = session.settingsManager.getSettings() as { rlmMaxDepth?: unknown };
 	if (isDepth(settings.rlmMaxDepth)) return settings.rlmMaxDepth;
-	const env = process.env.RLM_MAX_DEPTH;
-	if (!env) return 2;
-	const parsed = Number(env);
-	if (!/^\d+$/.test(env) || !isDepth(parsed)) throw new Error("RLM_MAX_DEPTH must be a non-negative integer");
-	return parsed;
+	return 2;
 }
 
 export function sessionDepth(session: AgentSession): number {

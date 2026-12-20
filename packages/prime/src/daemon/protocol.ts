@@ -170,8 +170,12 @@ const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
 ]);
 
+type LocationCommand =
+	| Extract<Command, { type: "create" | "prompt" }>
+	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
+
 /** These commands can start or replace a worker or send it input. */
-export function requiresMatchingLocations(command: Command): boolean {
+export function requiresMatchingLocations(command: Command): command is LocationCommand {
 	return (
 		command.type === "create" ||
 		command.type === "prompt" ||
@@ -185,12 +189,7 @@ export function requiresMatchingLocations(command: Command): boolean {
 export function workerLocationFrame(locations: ResolvedLocations) {
 	const sessionSetting =
 		locations.sessionRoot.layout === "flat" ? undefined : readSelectedSettingsSessionDir(locations.files.settings);
-	const files = Object.fromEntries(
-		Object.entries(locations.files).flatMap(([key, value]) => [
-			[key, value.path],
-			[`${key}Source`, value.source],
-		]),
-	);
+	const files = Object.fromEntries(Object.entries(locations.files).map(([key, value]) => [key, value.path]));
 	return {
 		...files,
 		agentDir: locations.agent.path,
@@ -198,12 +197,9 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 		project: locations.project.path,
 		sessions: locations.sessionRoot.path,
 		sessionLayout: locations.sessionRoot.layout,
-		sessionSource: locations.sessionRoot.source,
 		kernelVenv: locations.kernelVenv.path,
-		kernelVenvSource: locations.kernelVenv.source,
 		kernelPython: locations.kernelPython.path,
-		kernelPythonSource: locations.kernelPython.source,
-		...(sessionSetting?.trim() ? { sessionSetting } : {}),
+		...(sessionSetting === undefined ? {} : { sessionSetting }),
 	};
 }
 

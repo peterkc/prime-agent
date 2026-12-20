@@ -1,0 +1,364 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+// Config owns package identity. This module reads it only when a location is requested.
+import { CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSION_DIR } from "./config.ts";
+import { normalizePath } from "./utils/paths.ts";
+import { stripBom } from "./utils/text.ts";
+
+type PathKind = "directory" | "file" | "input file";
+type LocationSource = "default" | "environment" | "flag" | "caller" | "project settings" | "selected settings";
+
+export interface SelectedLocation {
+	readonly path: string;
+	readonly source: LocationSource;
+}
+
+export interface SessionLocation extends SelectedLocation {
+	readonly layout: "per-project" | "flat";
+}
+
+export class LocationError extends Error {}
+
+function checkedPath(source: string, raw: string, kind: PathKind, cwd?: string): string {
+	if (!raw.trim() || raw.includes("\0")) throw new LocationError(`${source} must name a ${kind}`);
+	const path = resolve(cwd ?? process.cwd(), normalizePath(raw));
+	try {
+		const stat = statSync(path);
+		if (kind === "directory" ? stat.isDirectory() : stat.isFile()) return path;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" && kind !== "input file") return path;
+		throw new LocationError(`${source} must name an accessible ${kind}: ${path}`, { cause: error });
+	}
+	throw new LocationError(`${source} must name a ${kind}: ${path}`);
+}
+
+function selectedPath(variable: string, fallback: string, kind: PathKind): SelectedLocation {
+	const raw = process.env[variable];
+	return raw === undefined
+		? { path: fallback, source: "default" }
+		: { path: checkedPath(variable, raw, kind), source: "environment" };
+}
+
+const agentFiles = {
+	settings: ["SETTINGS_FILE", "settings.json", "file"],
+	auth: ["AUTH_FILE", "auth.json", "file"],
+	models: ["MODELS_FILE", "models.json", "input file"],
+	mcp: ["MCP_CONFIG", "mcp.json", "input file"],
+	mesh: ["MESH_DIR", "mesh", "directory"],
+	skills: ["SKILLS_DIR", "skills", "directory"],
+	extensions: ["EXTENSIONS_DIR", "extensions", "directory"],
+} as const;
+type AgentLocation = keyof typeof agentFiles;
+
+function selectAgentPath(key: AgentLocation, agentDir: string): SelectedLocation {
+	const [variable, relative, kind] = agentFiles[key];
+	return selectedPath(`${ENV_PREFIX}_${variable}`, join(agentDir, relative), kind);
+}
+
+export interface ResolvedLocations {
+	readonly agent: SelectedLocation;
+	readonly product: SelectedLocation;
+	readonly project: SelectedLocation;
+	readonly kernelVenv: SelectedLocation;
+	readonly kernelPython: SelectedLocation;
+	readonly sessionRoot: SessionLocation;
+	readonly daemonSocket: string;
+	readonly sessionArtifacts: string;
+	readonly harness: string;
+	readonly kernelJournals: string;
+	readonly changelogVersions: string;
+	readonly files: Readonly<Record<AgentLocation, SelectedLocation>>;
+}
+
+const locationsScope = new AsyncLocalStorage<{
+	readonly locations: ResolvedLocations;
+	readonly projectPaths: Map<string, string>;
+	readonly sessions: Map<string, SessionLocation>;
+}>();
+
+/** Bind locations for a CLI or worker callback, or for the duration of SDK session creation. */
+export function withResolvedLocations<T>(locations: ResolvedLocations, use: () => T): T {
+	return locationsScope.getStore()?.locations === locations
+		? use()
+		: locationsScope.run({ locations, projectPaths: new Map(), sessions: new Map() }, use);
+}
+
+function projectSelector(): SelectedLocation {
+	const projectVariable = `${ENV_PREFIX}_PROJECT_DIR`;
+	const raw = process.env[projectVariable];
+	if (raw === undefined) return { path: CONFIG_DIR_NAME, source: "default" };
+	if (!raw.trim() || raw.includes("\0")) throw new LocationError(`${projectVariable} must name a directory`);
+	const path = normalizePath(raw);
+	return { path: isAbsolute(path) ? checkedPath(projectVariable, path, "directory") : path, source: "environment" };
+}
+
+/** Apply a possibly relative selector only to the project it describes. */
+export function resolveProjectLocation(project: SelectedLocation, cwd: string): string {
+	return project.source === "default"
+		? resolve(cwd, project.path)
+		: checkedPath(`${ENV_PREFIX}_PROJECT_DIR`, project.path, "directory", cwd);
+}
+
+function selectSessionRoot(productHome: string, sessionDirFlag?: string): SessionLocation {
+	if (sessionDirFlag) {
+		return { path: checkedPath("--session-dir", sessionDirFlag, "directory"), source: "flag", layout: "flat" };
+	}
+	const selected = selectedPath(ENV_SESSION_DIR, join(productHome, "sessions"), "directory");
+	return { ...selected, layout: selected.source === "default" ? "per-project" : "flat" };
+}
+
+/** Resolve process-wide winners. The project selector stays relative until the session cwd is known. */
+export function resolveLocations(
+	options: { agentDir?: string; agentSource?: "flag" | "caller"; sessionDirFlag?: string } = {},
+): ResolvedLocations {
+	const current = locationsScope.getStore()?.locations;
+	if (
+		current &&
+		!options.sessionDirFlag &&
+		options.agentSource !== "flag" &&
+		(options.agentDir === undefined || options.agentDir === current.agent.path)
+	) {
+		return current;
+	}
+	const agent: SelectedLocation =
+		options.agentDir === undefined
+			? selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory")
+			: {
+					path: checkedPath(
+						options.agentSource === "flag" ? "--agent-dir" : "agentDir",
+						options.agentDir,
+						"directory",
+					),
+					source: options.agentSource ?? "caller",
+				};
+	const product = selectedPath(ENV_PRODUCT_HOME, join(homedir(), ".pi-agent"), "directory");
+	const kernelVenv = selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, join(product.path, "kernel-venv"), "directory");
+	const files = {
+		settings: selectAgentPath("settings", agent.path),
+		auth: selectAgentPath("auth", agent.path),
+		models: selectAgentPath("models", agent.path),
+		mcp: selectAgentPath("mcp", agent.path),
+		mesh: selectAgentPath("mesh", agent.path),
+		skills: selectAgentPath("skills", agent.path),
+		extensions: selectAgentPath("extensions", agent.path),
+	};
+	return {
+		agent,
+		product,
+		project: projectSelector(),
+		kernelVenv,
+		kernelPython: selectedPath(`${ENV_PREFIX}_KERNEL_PYTHON`, defaultKernelPython(kernelVenv.path), "input file"),
+		sessionRoot: selectSessionRoot(product.path, options.sessionDirFlag),
+		daemonSocket: productDaemonSocket(product.path),
+		sessionArtifacts: join(agent.path, "session-artifacts"),
+		harness: join(agent.path, "harness"),
+		kernelJournals: join(product.path, "kernel-journals"),
+		changelogVersions: join(product.path, "changelog-versions.json"),
+		files,
+	};
+}
+
+/** Keep explicit independent overrides anchored for child shells; derived paths follow the child's agent folder. */
+export function locationEnvironment(locations: ResolvedLocations): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { [ENV_AGENT_DIR]: locations.agent.path };
+	const overrides = {
+		[ENV_PRODUCT_HOME]: locations.product,
+		[ENV_SESSION_DIR]: locations.sessionRoot,
+		[`${ENV_PREFIX}_KERNEL_VENV`]: locations.kernelVenv,
+		[`${ENV_PREFIX}_KERNEL_PYTHON`]: locations.kernelPython,
+	};
+	for (const [variable, location] of Object.entries(overrides)) {
+		if (location.source === "environment") env[variable] = location.path;
+	}
+	for (const key of Object.keys(agentFiles) as AgentLocation[]) {
+		const location = locations.files[key];
+		if (location.source === "environment") env[`${ENV_PREFIX}_${agentFiles[key][0]}`] = location.path;
+	}
+	return env;
+}
+
+/** Only a user-selected settings file can supply a global session root. */
+export function readSelectedSettingsSessionDir(settings: SelectedLocation): string | undefined {
+	if (settings.source !== "environment") return undefined;
+	let data: unknown;
+	try {
+		data = JSON.parse(stripBom(readFileSync(settings.path, "utf8")));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw new LocationError(`Cannot read sessionDir from ${settings.path}`, { cause: error });
+	}
+	if (typeof data !== "object" || data === null || Array.isArray(data)) {
+		throw new LocationError(`${settings.path} must contain a settings object`);
+	}
+	const sessionDir = Object.hasOwn(data, "sessionDir") ? Reflect.get(data, "sessionDir") : undefined;
+	if (sessionDir !== undefined && typeof sessionDir !== "string") {
+		throw new LocationError(`sessionDir in ${settings.path} must name a directory`);
+	}
+	if (sessionDir?.includes("\0")) throw new LocationError("Selected settings sessionDir must name a directory");
+	return sessionDir?.trim() ? normalizePath(sessionDir) : undefined;
+}
+
+/** Resolve a transcript directory after native project trust. Do not inspect shadowed settings. */
+export function resolveSessionLocation(
+	locations: { readonly sessionRoot: SessionLocation; readonly files: { readonly settings: SelectedLocation } },
+	cwd: string,
+	trustedProjectSessionDir?: unknown,
+	selectedSessionDir = () => readSelectedSettingsSessionDir(locations.files.settings),
+): SessionLocation {
+	const selected = chooseSessionLocation(locations.sessionRoot, cwd, trustedProjectSessionDir, selectedSessionDir);
+	const scope = locationsScope.getStore();
+	if (scope?.locations === locations) scope.sessions.set(resolve(cwd), selected);
+	return selected;
+}
+
+function chooseSessionLocation(
+	root: SessionLocation,
+	cwd: string,
+	trustedProjectSessionDir: unknown,
+	selectedSessionDir: () => string | undefined,
+): SessionLocation {
+	if (root.layout === "flat") return root;
+	if (trustedProjectSessionDir !== undefined && typeof trustedProjectSessionDir !== "string") {
+		throw new LocationError("Project sessionDir must name a directory");
+	}
+	if (trustedProjectSessionDir?.trim()) {
+		return {
+			path: checkedPath("Project sessionDir", trustedProjectSessionDir, "directory", cwd),
+			source: "project settings",
+			layout: "flat",
+		};
+	}
+	const selected = selectedSessionDir();
+	if (selected?.trim()) {
+		return {
+			path: checkedPath("Selected settings sessionDir", selected, "directory", cwd),
+			source: "selected settings",
+			layout: "flat",
+		};
+	}
+	return projectSessionLocation(root, cwd);
+}
+
+export function projectSessionLocation(root: SessionLocation, cwd: string): SessionLocation {
+	if (root.layout === "flat") return root;
+	const resolvedCwd = resolve(cwd);
+	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+	return { ...root, path: join(root.path, safePath) };
+}
+
+function selectedAgentFile(key: AgentLocation, agentDir: string): string {
+	const current = locationsScope.getStore()?.locations;
+	return (current?.agent.path === agentDir ? current.files[key] : selectAgentPath(key, agentDir)).path;
+}
+
+function defaultKernelPython(venv: string): string {
+	return join(venv, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+}
+
+function productDaemonSocket(home: string): string {
+	return join(home, "daemon", "sdk-v1.sock");
+}
+
+export function getDaemonSocket(): string {
+	return locationsScope.getStore()?.locations.daemonSocket ?? productDaemonSocket(getProductHome());
+}
+
+export function getChangelogVersionsPath(): string {
+	return locationsScope.getStore()?.locations.changelogVersions ?? join(getProductHome(), "changelog-versions.json");
+}
+
+export function getAgentDir(): string {
+	return (
+		locationsScope.getStore()?.locations.agent.path ??
+		selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory").path
+	);
+}
+
+export function getHomeAgentDir(): string {
+	return join(homedir(), CONFIG_DIR_NAME);
+}
+
+/** The home for pi-agent's private state, never the shared agent folder. */
+export function getProductHome(): string {
+	return (
+		locationsScope.getStore()?.locations.product.path ??
+		selectedPath(ENV_PRODUCT_HOME, join(homedir(), ".pi-agent"), "directory").path
+	);
+}
+
+export function getProjectConfigDir(cwd: string): string {
+	const scope = locationsScope.getStore();
+	if (!scope) return resolveProjectLocation(projectSelector(), cwd);
+	const cached = scope.projectPaths.get(cwd);
+	if (cached !== undefined) return cached;
+	const path = resolveProjectLocation(scope.locations.project, cwd);
+	scope.projectPaths.set(cwd, path);
+	return path;
+}
+
+export function getSkillsDir(agentDir = getAgentDir()): string {
+	return selectedAgentFile("skills", agentDir);
+}
+
+export function getExtensionsDir(agentDir = getAgentDir()): string {
+	return selectedAgentFile("extensions", agentDir);
+}
+
+export function getMeshDir(agentDir = getAgentDir()): string {
+	return selectedAgentFile("mesh", agentDir);
+}
+
+export function getMcpConfigPath(agentDir = getAgentDir()): string {
+	return selectedAgentFile("mcp", agentDir);
+}
+
+export function getKernelVenv(): string {
+	return (
+		locationsScope.getStore()?.locations.kernelVenv.path ??
+		selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, join(getProductHome(), "kernel-venv"), "directory").path
+	);
+}
+
+/** Get path to models.json */
+export function getModelsPath(agentDir = getAgentDir()): string {
+	return selectedAgentFile("models", agentDir);
+}
+
+/** Get path to auth.json */
+export function getAuthPath(agentDir = getAgentDir()): string {
+	return selectedAgentFile("auth", agentDir);
+}
+
+/** Get path to settings.json */
+export function getSettingsPath(agentDir = getAgentDir()): string {
+	return selectedAgentFile("settings", agentDir);
+}
+
+/** Get the explicitly selected session directory, without the per-project default. */
+export function getSessionDirOverride(): string | undefined {
+	const root = getSessionRoot();
+	return root.layout === "flat" ? root.path : undefined;
+}
+
+export function getSessionRoot(): SessionLocation {
+	return locationsScope.getStore()?.locations.sessionRoot ?? selectSessionRoot(getProductHome());
+}
+
+/** Default for public SessionManager callers, which cannot grant project trust. */
+export function getSessionLocation(cwd: string): SessionLocation {
+	const sessionRoot = getSessionRoot();
+	if (sessionRoot.layout === "flat") return sessionRoot;
+	const scope = locationsScope.getStore();
+	const selected = scope?.sessions.get(resolve(cwd));
+	if (selected) return selected;
+	if (!scope && process.env[`${ENV_PREFIX}_SETTINGS_FILE`] === undefined)
+		return projectSessionLocation(sessionRoot, cwd);
+	const settings = scope?.locations.files.settings ?? selectAgentPath("settings", getAgentDir());
+	return chooseSessionLocation(sessionRoot, cwd, undefined, () => readSelectedSettingsSessionDir(settings));
+}
+
+export function getSessionsDir(): string {
+	return getSessionRoot().path;
+}

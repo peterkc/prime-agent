@@ -105,7 +105,7 @@ export interface CreateAgentSessionOptions {
 	/** Only createAgentSession takes this backend; it refuses a session manager with a different backend. */
 	storage?: SessionStorageBackend;
 
-	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
+	/** Settings manager. By default, the SDK creates one using native project trust without a UI. */
 	settingsManager?: SettingsManager;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
@@ -208,35 +208,37 @@ async function createSession(options: CreateAgentSessionOptions, cwd: string, lo
 			modelsPath: locations.files.models.path,
 		}));
 
+	function decideProjectTrust(extensionsResult?: LoadExtensionsResult) {
+		return resolveProjectTrusted({
+			cwd,
+			trustStore: new ProjectTrustStore(agentDir),
+			defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+			extensionsResult,
+			projectTrustContext: {
+				cwd,
+				mode: "rpc",
+				hasUI: false,
+				ui: {
+					select: async () => undefined,
+					confirm: async () => false,
+					input: async () => undefined,
+					notify: () => undefined,
+				},
+			},
+			onExtensionError: console.error,
+		});
+	}
 	if (!resourceLoader) {
 		const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
 		await loader.reload(
 			options.settingsManager
 				? undefined
-				: {
-						resolveProjectTrust: ({ extensionsResult }) =>
-							resolveProjectTrusted({
-								cwd,
-								trustStore: new ProjectTrustStore(agentDir),
-								defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
-								extensionsResult,
-								projectTrustContext: {
-									cwd,
-									mode: "rpc",
-									hasUI: false,
-									ui: {
-										select: async () => undefined,
-										confirm: async () => false,
-										input: async () => undefined,
-										notify: () => undefined,
-									},
-								},
-								onExtensionError: console.error,
-							}),
-					},
+				: { resolveProjectTrust: ({ extensionsResult }) => decideProjectTrust(extensionsResult) },
 		);
 		resourceLoader = loader;
 		time("resourceLoader.reload");
+	} else if (!options.settingsManager) {
+		settingsManager.setProjectTrusted(await decideProjectTrust());
 	}
 	let sessionManager = options.sessionManager;
 	if (!sessionManager) {

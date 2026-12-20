@@ -826,14 +826,6 @@ describe("SettingsManager", () => {
 			);
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getSessionDir()).toBe("./sessions");
-			expect(manager.getSessionDir(projectDir)).toBe(join(projectDir, "sessions"));
-		});
-
-		it("pi-n5ryg.69.3: a blank project sessionDir leaves the global selection in place", () => {
-			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ sessionDir: "./global-sessions" }));
-			writeFileSync(join(projectDir, CONFIG_DIR_NAME, "settings.json"), '{"sessionDir":""}');
-			const manager = SettingsManager.create(projectDir, agentDir);
-			expect(manager.getSessionDir(projectDir)).toBe(join(projectDir, "global-sessions"));
 		});
 
 		it("should expand ~ in sessionDir", () => {

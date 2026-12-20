@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 
 describe("createAgentSession session manager defaults", () => {
@@ -21,6 +23,7 @@ describe("createAgentSession session manager defaults", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -91,6 +94,65 @@ describe("createAgentSession session manager defaults", () => {
 			}
 		},
 	);
+
+	it.each([true, false])(
+		"pi-n5ryg.69.3: a supplied loader still leaves SDK settings subject to saved trust (%s)",
+		async (trusted) => {
+			const local = join(cwd, ".prime", "agent");
+			mkdirSync(local, { recursive: true });
+			const target = join(cwd, "project-sessions");
+			writeFileSync(
+				join(local, "settings.json"),
+				JSON.stringify({ defaultModel: "project-model", sessionDir: target }),
+			);
+			new ProjectTrustStore(agentDir).set(cwd, trusted);
+			const resourceLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: SettingsManager.inMemory(),
+			});
+			await resourceLoader.reload();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				resourceLoader,
+				model: getModel("anthropic", "claude-sonnet-4-6")!,
+			});
+			try {
+				expect(session.settingsManager.getDefaultModel()).toBe(trusted ? "project-model" : undefined);
+				if (trusted) expect(session.sessionManager.getSessionDir()).toBe(target);
+				else
+					expect(session.sessionManager.getSessionDir()).toContain(
+						`${join(process.env.PI_AGENT_HOME!, "sessions")}/`,
+					);
+			} finally {
+				session.dispose();
+			}
+		},
+	);
+
+	it("pi-n5ryg.69.3: trust and settings resolve a relative project folder from the same symlinked cwd", async () => {
+		const container = join(tempDir, "alias");
+		const linkedCwd = join(container, "link");
+		const selectedProject = join(container, "local-resources");
+		mkdirSync(selectedProject, { recursive: true });
+		symlinkSync(cwd, linkedCwd, "junction");
+		writeFileSync(join(tempDir, "local-resources"), "not the selected folder");
+		const sessionDir = join(tempDir, "trusted-sessions");
+		writeFileSync(join(selectedProject, "settings.json"), JSON.stringify({ sessionDir }));
+		new ProjectTrustStore(agentDir).set(cwd, true);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", "../local-resources");
+		const { session } = await createAgentSession({
+			cwd: linkedCwd,
+			agentDir,
+			model: getModel("anthropic", "claude-sonnet-4-6")!,
+		});
+		try {
+			expect(session.sessionManager.getSessionDir()).toBe(sessionDir);
+		} finally {
+			session.dispose();
+		}
+	});
 
 	it("keeps an explicit sessionManager override", async () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6");

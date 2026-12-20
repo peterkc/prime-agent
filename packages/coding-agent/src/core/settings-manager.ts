@@ -3,12 +3,11 @@ import type { Model } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { getAgentDir, getChangelogVersionsPath, getProjectConfigDir, getSettingsPath } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { FileAuthStorageBackend } from "./auth-storage.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
@@ -168,7 +167,7 @@ export interface SettingsManagerCreateOptions {
 
 export interface SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
-	withChangelogLock?(fn: (current: string | undefined) => string | undefined): void;
+	withChangelogLock?(fn: (current: string | undefined) => string | undefined, access?: "write"): void;
 }
 
 export interface SettingsError {
@@ -224,26 +223,25 @@ export class FileSettingsStorage implements SettingsStorage {
 		this.changelogPath = getChangelogVersionsPath();
 	}
 
-	withChangelogLock(fn: (current: string | undefined) => string | undefined): void {
-		// A read of a missing marker must not create it. For writes, reread under the lock.
-		if (!existsSync(this.changelogPath) && fn(undefined) === undefined) return;
-		new FileAuthStorageBackend(this.changelogPath).withLock((current) => ({ result: undefined, next: fn(current) }));
+	withChangelogLock(fn: (current: string | undefined) => string | undefined, access?: "write"): void {
+		this.withPathLock(this.changelogPath, fn, access ?? "read");
 	}
 
-	private acquireLockSyncWithRetry(path: string): () => void {
+	private acquireLockSyncWithRetry(path: string, realpath = false, privateFile = false): () => void {
 		const maxAttempts = 10;
 		const delayMs = 20;
 		let lastError: unknown;
 
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 			try {
-				return lockfile.lockSync(path, { realpath: false });
+				return lockfile.lockSync(path, { realpath });
 			} catch (error) {
 				const code =
 					typeof error === "object" && error !== null && "code" in error
 						? String((error as { code?: unknown }).code)
 						: undefined;
-				if (code !== "ELOCKED" || attempt === maxAttempts) {
+				const deletePending = privateFile && process.platform === "win32" && code === "EPERM";
+				if ((code !== "ELOCKED" && !deletePending) || attempt === maxAttempts) {
 					throw error;
 				}
 				lastError = error;
@@ -258,27 +256,40 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
+		this.withPathLock(scope === "global" ? this.globalSettingsPath : this.projectSettingsPath, fn);
+	}
+
+	private withPathLock(
+		path: string,
+		fn: (current: string | undefined) => string | undefined,
+		privateAccess?: "read" | "write",
+	): void {
 		const dir = dirname(path);
+		const privateFile = privateAccess !== undefined;
 
 		let release: (() => void) | undefined;
 		try {
 			// Only create directory and lock if file exists or we need to write
 			const fileExists = existsSync(path);
 			if (fileExists) {
-				release = this.acquireLockSyncWithRetry(path);
+				release = this.acquireLockSyncWithRetry(path, privateFile, privateFile);
+			} else if (privateAccess === "write") {
+				mkdirSync(dir, { recursive: true, mode: 0o700 });
+				release = this.acquireLockSyncWithRetry(path, false, true);
 			}
-			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
+			const current = (privateFile && release ? existsSync(path) : fileExists)
+				? readFileSync(path, "utf-8")
+				: undefined;
 			const next = fn(current);
 			if (next !== undefined) {
 				// Only create directory when we actually need to write
 				if (!existsSync(dir)) {
-					mkdirSync(dir, { recursive: true });
+					mkdirSync(dir, { recursive: true, mode: privateFile ? 0o700 : undefined });
 				}
 				if (!release) {
-					release = this.acquireLockSyncWithRetry(path);
+					release = this.acquireLockSyncWithRetry(path, false, privateFile);
 				}
-				writeFileSync(path, next, "utf-8");
+				writeFileSync(path, next, { encoding: "utf-8", mode: privateFile ? 0o600 : undefined });
 			}
 		} finally {
 			if (release) {
@@ -524,6 +535,12 @@ export class SettingsManager {
 		return structuredClone(this.projectSettings);
 	}
 
+	/** Probe for an early trust decision without applying untrusted project settings. */
+	hasProjectSessionDir(): boolean {
+		const sessionDir: unknown = SettingsManager.tryLoadFromStorage(this.storage, "project").settings.sessionDir;
+		return typeof sessionDir === "string" ? sessionDir.trim() !== "" : sessionDir !== undefined;
+	}
+
 	isProjectTrusted(): boolean {
 		return this.projectTrusted;
 	}
@@ -745,7 +762,7 @@ export class SettingsManager {
 
 	private updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
 		if (this.storage.withChangelogLock) {
-			this.storage.withChangelogLock((content) => JSON.stringify(update(parseChangelogVersions(content))));
+			this.storage.withChangelogLock((content) => JSON.stringify(update(parseChangelogVersions(content))), "write");
 		} else {
 			this.changelogVersions = update(this.changelogVersions);
 		}
@@ -771,11 +788,9 @@ export class SettingsManager {
 		}));
 	}
 
-	getSessionDir(cwd?: string): string | undefined {
-		const effective = this.settings.sessionDir;
-		const sessionDir = effective?.trim() ? effective : this.globalSettings.sessionDir;
-		if (!sessionDir?.trim()) return undefined;
-		return cwd === undefined ? normalizePath(sessionDir) : resolve(cwd, normalizePath(sessionDir));
+	getSessionDir(): string | undefined {
+		const sessionDir = this.settings.sessionDir;
+		return sessionDir ? normalizePath(sessionDir) : sessionDir;
 	}
 
 	getDefaultProvider(): string | undefined {
