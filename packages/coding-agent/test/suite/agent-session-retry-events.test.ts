@@ -71,7 +71,7 @@ type SessionRetryCompactionInternals = {
 	_autoCompactionAbortController: AbortController | undefined;
 	_postCompactionContinuationScheduled: boolean;
 	_processAgentEvent: (event: AgentEvent) => Promise<void>;
-	_checkCompaction: (message: AssistantMessage) => Promise<boolean>;
+	_checkCompaction: (message: AssistantMessage) => Promise<"retry" | "no-retry" | "stopped">;
 	_schedulePostCompactionContinue: () => void;
 	_cancelPostCompactionContinue: () => void;
 };
@@ -442,7 +442,7 @@ describe("AgentSession retry and event characterization", () => {
 		internals._retryPromise = new Promise<void>((resolve) => {
 			internals._retryResolve = resolve;
 		});
-		internals._checkCompaction = async () => true;
+		internals._checkCompaction = async () => "retry";
 
 		try {
 			await internals._processAgentEvent({ type: "agent_end", messages: [overflowMessage] } as AgentEvent);

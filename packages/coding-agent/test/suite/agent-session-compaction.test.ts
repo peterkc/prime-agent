@@ -30,9 +30,9 @@ import { loadContextTreeChildFromDisk } from "../../src/core/context-tree.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
 import { createGoalContextMessage, restoreGoalState } from "../../src/core/goals.js";
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
-import { ReplKernelManager } from "../../src/core/kernel/index.js";
+import { type HostRequestHandlers, ReplKernelManager } from "../../src/core/kernel/index.js";
 import { manifestPathIn, type RestoreResult } from "../../src/core/kernel/state-snapshot.js";
-import { convertToLlm } from "../../src/core/messages.js";
+import { type CustomMessage, convertToLlm, createRlmChildTerminalNoticeMessage } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
@@ -56,6 +56,8 @@ import { createDeferred } from "./scheduling.js";
 
 type SessionCompactionInternals = {
 	_agentEventQueue: Promise<void>;
+	_createKernelHostHandlers: () => HostRequestHandlers;
+	_deferRlmTerminalNotice: (message: CustomMessage) => Promise<void>;
 	_unsettledRlmChildRuns: Set<{ settlement: { promise: Promise<void> } }>;
 	_rlmPendingChildUsageBatchCount: number;
 	_checkCompaction: (
@@ -2088,7 +2090,7 @@ describe("AgentSession compaction", () => {
 				...bigTool,
 				execute: async () => {
 					scheduled = session.handleCompactHostRequest("compact.run").scheduled;
-					return { content: [], details: {} };
+					return { content: [], details: {}, isError: true };
 				},
 			},
 		]);
@@ -2115,7 +2117,7 @@ describe("AgentSession compaction", () => {
 		});
 	});
 
-	it.each([false, true])("#372: only explicit resume reopens goal compaction (paused: %s)", async (paused) => {
+	it("#372: the compaction stop pauses the goal and /goal resume reopens compaction", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const sessionRef: { current?: AgentSession } = {};
 		const harness = await createHarness({
@@ -2153,30 +2155,31 @@ describe("AgentSession compaction", () => {
 			willRetry: false,
 			errorMessage: expect.stringMatching(compactionStopNotice),
 		});
-		expect(readSavedGoal(harness)).toMatchObject({ status: "active" });
+		const pausedGoal = readSavedGoal(harness);
+		expect(pausedGoal).toMatchObject({
+			status: "paused",
+			lastReason: expect.stringMatching(/auto-compaction.*\/goal resume/i),
+		});
+		vi.setSystemTime(Date.now() + 30_000);
+		expect(harness.session.goalState.timeUsedSeconds).toBe(pausedGoal.timeUsedSeconds);
 		expect(harness.session.goalState.lastError).toBeUndefined();
 
 		const requestCompaction = () => {
 			vi.setSystemTime(Date.now() + 1);
 			return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 		};
-		harness.setResponses([requestCompaction]);
-		expect(internalsOf(harness)._queueGoalContinuationForThresholdCompaction(createAssistant(harness))).toBe(true);
-		harness.session.resumeQueuedWork();
-		await harness.session.waitForHeadlessIdle();
-		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
-			reason: "requested",
-			errorMessage: expect.stringMatching(compactionStopNotice),
-			willRetry: false,
-		});
-		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(3);
-
-		if (paused) await harness.session.promptFromGoalEditor("/goal pause");
-		harness.setResponses([requestCompaction, fauxAssistantMessage("Resumed goal work.")]);
+		harness.setResponses([
+			requestCompaction,
+			() => {
+				harness.session.setMeshFollowUpPending(true);
+				return fauxAssistantMessage("Resumed goal work.");
+			},
+		]);
 		await harness.session.promptFromGoalEditor("/goal resume");
 		await harness.session.waitForHeadlessIdle();
 		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(4);
 		expect(harness.session.messages.map(getMessageText)).toContain("Resumed goal work.");
+		expect(readSavedGoal(harness).status).toBe("active");
 	});
 
 	it("#372: a new goal kickoff reopens compaction before its first turn", async () => {
@@ -2196,6 +2199,98 @@ describe("AgentSession compaction", () => {
 		await harness.session.waitForHeadlessIdle();
 		expect(compactionsAtKickoff).toEqual([4]);
 	});
+
+	it.each([
+		{
+			tool: "bash",
+			args: (path: string) => ({ command: `cat <<'EOF' > ${path}\nresult\nEOF` }),
+			output: ["(no output)"],
+		},
+		{
+			tool: "codemode",
+			args: (path: string) => ({ code: `await tools.write({ path: ${JSON.stringify(path)}, text: "result" });` }),
+			output: ["Script completed\nWall time 0.001 seconds\nOutput:\n", ""],
+		},
+	])("#372: different $tool writes with identical output count as progress", async ({ tool, args, output }) => {
+		const { harness, nextReadOrWrite } = await compactionLivelockFixture(450, undefined, [
+			{
+				name: tool,
+				label: tool,
+				description: "Run a quiet write",
+				parameters: Type.Union([Type.Object({ command: Type.String() }), Type.Object({ code: Type.String() })]),
+				execute: async () => ({ content: output.map((text) => ({ type: "text", text })), details: {} }),
+			},
+		]);
+		harness.setResponses([
+			...Array.from({ length: 9 }, (_, index) => (context: Context) => {
+				const read = nextReadOrWrite(context);
+				if (index > 0 && index < 5) return read;
+				const write = fauxToolCall(tool, args(index === 0 ? "first.txt" : "second.txt"));
+				return { ...read, content: [write, ...read.content] };
+			}),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		await stopCompactionLoop(harness);
+
+		expect(harness.faux.state.callCount).toBe(9);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(6);
+		expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
+	});
+
+	it.each([
+		{ notice: "bash", changes: false, compactions: 3 },
+		{ notice: "bash", changes: true, compactions: 6 },
+		{ notice: "child", changes: false, compactions: 3 },
+		{ notice: "child", changes: true, compactions: 6 },
+	])(
+		"#372: self-caused $notice notices only count new content (changes: $changes)",
+		async ({ notice, changes, compactions }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const sessionRef: { current?: AgentSession } = {};
+			const harness = await createHarness({
+				persistSession: true,
+				settings: { compaction: { enabled: true, keepRecentTokens: 1 } },
+				tools: [requestedCompactionTool(sessionRef)],
+				extensionFactories: [extensionCompaction()],
+			});
+			harnesses.push(harness);
+			sessionRef.current = harness.session;
+			const internals = internalsOf(harness);
+			const bashCompleted = internals._createKernelHostHandlers()["bash.completed"]!;
+			harness.setResponses([fauxAssistantMessage("Earlier response.")]);
+			await harness.session.prompt("Earlier work");
+			for (let cycle = 0; cycle < 7; cycle++) {
+				const output = changes && cycle >= 3 ? "second" : "first";
+				harness.setResponses([
+					() => {
+						vi.setSystemTime(Date.now() + 1);
+						return fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
+					},
+					fauxAssistantMessage("Processed the notice."),
+				]);
+				if (notice === "bash") {
+					await bashCompleted({ pid: 42 + cycle, command: `printf ${output}`, exitCode: 0 });
+				} else {
+					await internals._deferRlmTerminalNotice(
+						createRlmChildTerminalNoticeMessage({
+							kind: "completed_without_reply",
+							childId: `child-${cycle}`,
+							sessionName: `worker-${cycle}`,
+							lastAssistantTextPreview: output,
+						}),
+					);
+				}
+				await harness.session.waitForHeadlessIdle();
+				if (compactionStopNotice.test(harness.eventsOfType("compaction_end").at(-1)?.errorMessage ?? "")) break;
+			}
+
+			expect(harness.eventsOfType("compaction_end").map((event) => Boolean(event.result))).toEqual([
+				...Array.from({ length: compactions }, () => true),
+				false,
+			]);
+			expect(harness.eventsOfType("compaction_end").at(-1)?.errorMessage).toMatch(compactionStopNotice);
+		},
+	);
 
 	it.each([false, true])("#372: bash spill paths do not count as progress (new output: %s)", async (changes) => {
 		vi.useFakeTimers({ toFake: ["Date"] });

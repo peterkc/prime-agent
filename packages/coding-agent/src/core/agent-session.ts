@@ -1003,13 +1003,24 @@ function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
 	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
 
+function selfCausedCompactionProgress(message: CustomMessage | undefined): unknown[] | undefined {
+	if (message?.customType === ASYNC_BASH_COMPLETION_CUSTOM_TYPE) {
+		const details = message.details as AsyncBashCompletionDetails | undefined;
+		return [message.customType, details?.command, details?.exitCode];
+	}
+	if (!message || !isRlmTerminalNotice(message)) return undefined;
+	const details = isObjectRecord(message.details) ? message.details : undefined;
+	// The result text matters, not the child's identity, which can change on each spawn.
+	return [message.customType, details?.kind, details?.lastAssistantTextPreview, details?.reason, details?.error];
+}
+
 function isNewCompactionInput(action: SessionAction<PreparedTurnPayload>): boolean {
 	const custom = action.payload.customMessage;
 	// Explicit goal resume/kickoff is pinned; automatic goal successors are not.
 	if (custom?.customType === GOAL_CONTEXT_CUSTOM_TYPE) return action.priority === "pinned";
-	// Heartbeats, agent messages, background command completions and extension messages
-	// use custom input. Retries and autonomous continuations use internal plain input.
-	if (custom) return custom.customType !== COMPACTION_OUTCOME_CUSTOM_TYPE;
+	// Heartbeats, agent messages and extension messages use custom input. Retries
+	// and autonomous continuations use internal plain input.
+	if (custom) return custom.customType !== COMPACTION_OUTCOME_CUSTOM_TYPE && !selfCausedCompactionProgress(custom);
 	return action.source !== "internal" || action.priority === "user" || isAgentSessionMessageId(action.agentMessageId);
 }
 
@@ -2909,7 +2920,6 @@ export class AgentSession {
 	private async _resumeGoal(): Promise<void> {
 		const next = resumeGoal(this._goalState);
 		if (next === this._goalState) {
-			if (this._compactionEpochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) this._runOrQueueGoalContext();
 			this._emitGoalUpdate();
 			return;
 		}
@@ -8430,6 +8440,10 @@ export class AgentSession {
 					this.agent.modelOverride = this._imageModelOverrideForTurns(turns);
 					this._compactionStopNoticeShown = false;
 					if (turns.some(isNewCompactionInput)) this._resetCompactionProgress();
+					for (const { payload } of turns) {
+						const key = selfCausedCompactionProgress(payload.customMessage);
+						if (key) this._recordCompactionProgressKey(key);
+					}
 				},
 				prepare: async () => {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
@@ -11790,15 +11804,18 @@ export class AgentSession {
 		this._compactionEpochsWithoutProgress = 0;
 	}
 
+	private _recordCompactionProgressKey(key: unknown[]): void {
+		const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+		if (this._compactionProgressKeys.has(digest)) return;
+		this._compactionProgressKeys.add(digest);
+		this._compactionEpochMadeProgress = true;
+	}
+
 	private _recordCompactionProgress(result: ToolResultMessage<unknown>): void {
 		if (result.isError) return;
-		const record = (key: unknown[]) => {
-			const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
-			if (this._compactionProgressKeys.has(digest)) return;
-			this._compactionProgressKeys.add(digest);
-			this._compactionEpochMadeProgress = true;
-		};
-
+		const call = this._lastAssistantMessage?.content.find(
+			(block) => block.type === "toolCall" && block.id === result.toolCallId,
+		);
 		const details = isObjectRecord(result.details) ? result.details : undefined;
 		const path = typeof details?.fullOutputPath === "string" ? details.fullOutputPath : undefined;
 		const output = result.content.flatMap((block, index) => {
@@ -11818,12 +11835,13 @@ export class AgentSession {
 			}
 			return [[block.type, text]];
 		});
-		if (output.some(([kind, value]) => kind === "image" || value.trim())) record(["output", result.toolName, output]);
-		if (result.toolName === "write" || result.toolName === "edit") {
-			const call = this._lastAssistantMessage?.content.find(
-				(block) => block.type === "toolCall" && block.id === result.toolCallId,
-			);
-			if (call?.type === "toolCall") record(["write", result.toolName, call.arguments]);
+		if (call?.type === "toolCall" || output.some(([kind, value]) => kind === "image" || value.trim())) {
+			this._recordCompactionProgressKey([
+				"output",
+				result.toolName,
+				call?.type === "toolCall" ? call.arguments : null,
+				output,
+			]);
 		}
 		if (result.toolName === "ipython" && Array.isArray(details?.diffs)) {
 			for (const diff of details.diffs) {
@@ -11833,7 +11851,7 @@ export class AgentSession {
 					typeof diff.oldStr === "string" &&
 					typeof diff.newStr === "string"
 				) {
-					record(["write", diff.path, diff.oldStr, diff.newStr]);
+					this._recordCompactionProgressKey(["write", diff.path, diff.oldStr, diff.newStr]);
 				}
 			}
 		}
@@ -11930,6 +11948,7 @@ export class AgentSession {
 					stoppedForNoProgress: true,
 				});
 			}
+			this._pauseGoal("Paused because auto-compaction stopped without progress. Use /goal resume.");
 			return "stopped";
 		}
 
