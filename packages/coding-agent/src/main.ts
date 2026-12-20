@@ -682,6 +682,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		agentDir: agentDirArg.agentDir ?? options?.agentDirFlag,
 		agentSource: "flag",
 		sessionDirFlag: parsed.sessionDir,
+		mcpConfigAccess: args[0] === "mcp" && (args[1] === "add" || args[1] === "remove") ? "write" : undefined,
 	});
 	return withResolvedLocations(locations, () =>
 		runMain(args, parsed, cwd, locations, extensionFactories, programResumeToken, offlineMode),

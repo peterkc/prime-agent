@@ -54,6 +54,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
   - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/test/config-selector.test.ts`
   - `packages/coding-agent/test/config.test.ts`
   - `packages/coding-agent/test/rpc.test.ts`
   - `packages/coding-agent/test/sdk-host-hooks.test.ts`
@@ -63,6 +64,8 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
   - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
   - `packages/coding-agent/vitest.config.ts`
+  - `packages/evals/src/harness.ts`
+  - `packages/evals/test/harness.test.ts`
 - **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
   Keep compatible resources in the selected shared agent folder. Route sessions,
   daemon and kernel state, and changelog-notice markers to the private product
@@ -70,7 +73,8 @@ New fork-only files are not changes to pi-owned files.
   before applying project settings in direct and SDK sessions. Do not persist
   early trust decisions during direct session selection. Apply native remember
   choices only once the initial session opens in that project. Do not use shared
-  settings to move the transcripts out of the private home.
+  settings to move the transcripts out of the private home. Keep inherited
+  location selectors out of eval runs.
   Do not run pi startup migrations against shared or project files. Refuse daemon
   commands before dispatch if the client's resolved locations differ. Do not let
   a parent kernel select another product's harness state.

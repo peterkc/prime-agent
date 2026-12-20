@@ -2,7 +2,7 @@
  * TUI component for managing package resources (enable/disable)
  */
 
-import { basename, dirname, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import {
 	type Component,
 	Container,
@@ -14,7 +14,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { CONFIG_DIR_NAME, getProjectConfigDir } from "../../../config.ts";
+import { CONFIG_DIR_NAME, getProjectConfigDir, getSettingsPath } from "../../../config.ts";
 import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
 import type { PackageSource, SettingsManager } from "../../../core/settings-manager.ts";
 import { BUILTIN_PATH_PREFIX, getResourcePathKey } from "../../../core/source-info.ts";
@@ -180,10 +180,16 @@ type FlatEntry =
 class ConfigSelectorHeader implements Component {
 	private writeScope: ConfigWriteScope;
 	private projectModeAvailable: boolean;
+	private settingsPaths: Record<ConfigWriteScope, string>;
 
-	constructor(writeScope: ConfigWriteScope, projectModeAvailable: boolean) {
+	constructor(
+		writeScope: ConfigWriteScope,
+		projectModeAvailable: boolean,
+		settingsPaths: Record<ConfigWriteScope, string>,
+	) {
 		this.writeScope = writeScope;
 		this.projectModeAvailable = projectModeAvailable;
+		this.settingsPaths = settingsPaths;
 	}
 
 	setWriteScope(writeScope: ConfigWriteScope): void {
@@ -200,10 +206,11 @@ class ConfigSelectorHeader implements Component {
 			this.writeScope === "project" ? rawKeyHint("space", "cycle inherit/+/-") : rawKeyHint("space", "toggle");
 		const hint = switchHint + actionHint + sep + keyHint("tui.select.cancel", "close");
 		const spacing = Math.max(1, width - visibleWidth(title) - visibleWidth(hint));
-		const scopeHint =
-			this.writeScope === "project"
-				? theme.fg("muted", `${CONFIG_DIR_NAME}/settings.json · inherited global resources are dimmed`)
-				: theme.fg("muted", `~/${CONFIG_DIR_NAME}/agent/settings.json`);
+		const settingsPath = shortenHomePath(this.settingsPaths[this.writeScope]);
+		const scopeHint = theme.fg(
+			"muted",
+			this.writeScope === "project" ? `${settingsPath} · inherited global resources are dimmed` : settingsPath,
+		);
 
 		return [
 			truncateToWidth(`${title}${" ".repeat(spacing)}${hint}`, width, ""),
@@ -899,7 +906,10 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.header = new ConfigSelectorHeader(this.writeScope, projectModeAvailable);
+		this.header = new ConfigSelectorHeader(this.writeScope, projectModeAvailable, {
+			global: getSettingsPath(agentDir),
+			project: join(getProjectConfigDir(cwd), "settings.json"),
+		});
 		this.addChild(this.header);
 		this.addChild(new Spacer(1));
 

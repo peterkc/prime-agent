@@ -14,7 +14,8 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 	ENV_AGENT_DIR,
-	getAgentDir,
+	ENV_PREFIX,
+	getAuthPath,
 	type InlineExtension,
 	ModelRuntime,
 	readStoredCredential,
@@ -83,11 +84,30 @@ export function resolveModelSelection(
 	return { provider, id };
 }
 
+// The agent directory is overridden below. Clear the independent location selectors in coding-agent/locations.ts.
+const inheritedLocationOverrides = new Set(
+	[
+		"HOME",
+		"CODING_AGENT_SESSION_DIR",
+		"PROJECT_DIR",
+		"KERNEL_VENV",
+		"KERNEL_PYTHON",
+		"SETTINGS_FILE",
+		"AUTH_FILE",
+		"MODELS_FILE",
+		"MCP_CONFIG",
+		"MESH_DIR",
+		"SKILLS_DIR",
+		"EXTENSIONS_DIR",
+	].map((suffix) => `${ENV_PREFIX}_${suffix}`),
+);
+
 export function applyIsolatedEnvironment(home: string, agentDir: string): () => void {
 	const overrides = { HOME: home, USERPROFILE: home, [ENV_AGENT_DIR]: agentDir };
 	const previous = new Map<string, string | undefined>();
 	for (const name of Object.keys(process.env)) {
-		if (!name.startsWith("PI_EVAL_")) continue;
+		const key = process.platform === "win32" ? name.toUpperCase() : name;
+		if (!key.startsWith("PI_EVAL_") && !inheritedLocationOverrides.has(key)) continue;
 		previous.set(name, process.env[name]);
 		delete process.env[name];
 	}
@@ -125,7 +145,7 @@ function resolveSandboxIdentity(): SandboxIdentity | undefined {
 
 /** Capture the host credential path; only the entrypoint's bootstrap copy may be removed. */
 export function resolveHostCredentialFile(): { authPath: string; removeBootstrapCopy: () => Promise<void> } {
-	const authPath = join(getAgentDir(), "auth.json");
+	const authPath = getAuthPath();
 	const container = process.env.PI_EVAL_CONTAINER === "1";
 	if (
 		container &&

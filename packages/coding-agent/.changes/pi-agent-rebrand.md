@@ -4,5 +4,7 @@
 - Kept startup changelog markers in the private product home instead of shared settings, and made marker errors non-fatal.
 - Rejected blank agent and session directory flags.
 - Added a notice when ordinary shared settings contain an ignored `sessionDir`.
+- Allowed MCP config write commands to use an absent explicit MCP config without changing startup refusals.
+- Fixed config and package command hints to show the selected settings paths.
 - Kept explicitly selected session directories flat even at a default project path.
 - Removed the `getDefaultSessionDirPath` SDK export.

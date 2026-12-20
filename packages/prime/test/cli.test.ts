@@ -1121,6 +1121,30 @@ export default (pi) => {
 		},
 	);
 
+	it("AC-22: mcp add creates a missing explicitly selected file", () => {
+		const file = join(dir, "selected", "mcp.json");
+		const env = { PI_AGENT_MCP_CONFIG: file };
+		const rejected = launch(["--mode", "rpc", "--no-session"], env);
+		expect(rejected.status).toBe(1);
+		expect(rejected.stderr).toContain("PI_AGENT_MCP_CONFIG");
+		expect(existsSync(file)).toBe(false);
+		successful(["mcp", "add", "fixture", "--url", "http://127.0.0.1:1/mcp"], env);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+			mcpServers: { fixture: { url: "http://127.0.0.1:1/mcp" } },
+		});
+		expect(existsSync(join(dir, ".prime", "agent", "mcp.json"))).toBe(false);
+	});
+
+	it("AC-22: package and config help name the selected settings files", () => {
+		const global = join(dir, "user", "preferences.json");
+		const project = join(dir, "project-resources");
+		const env = { PI_AGENT_SETTINGS_FILE: global, PI_AGENT_PROJECT_DIR: project };
+		expect(successful(["config", "--help"], env)).toContain(global);
+		for (const command of ["config", "install", "remove"]) {
+			expect(successful([command, "--help"], env)).toContain(join(project, "settings.json"));
+		}
+	});
+
 	it("AC-22: mcp list hints at the selected project path when no servers are configured", () => {
 		const project = join(dir, "other-project-config");
 		const out = successful(["mcp", "list"], { PI_AGENT_PROJECT_DIR: project });

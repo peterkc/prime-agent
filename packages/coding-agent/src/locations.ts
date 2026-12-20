@@ -52,9 +52,9 @@ const agentFiles = {
 } as const;
 type AgentLocation = keyof typeof agentFiles;
 
-function selectAgentPath(key: AgentLocation, agentDir: string): SelectedLocation {
+function selectAgentPath(key: AgentLocation, agentDir: string, overrideKind?: PathKind): SelectedLocation {
 	const [variable, relative, kind] = agentFiles[key];
-	return selectedPath(`${ENV_PREFIX}_${variable}`, join(agentDir, relative), kind);
+	return selectedPath(`${ENV_PREFIX}_${variable}`, join(agentDir, relative), overrideKind ?? kind);
 }
 
 export interface ResolvedLocations {
@@ -139,12 +139,18 @@ function selectSessionRoot(productHome: string, sessionDirFlag?: string): Sessio
 
 /** Resolve process-wide winners. The project selector stays relative until the session cwd is known. */
 export function resolveLocations(
-	options: { agentDir?: string; agentSource?: "flag" | "caller"; sessionDirFlag?: string } = {},
+	options: {
+		agentDir?: string;
+		agentSource?: "flag" | "caller";
+		sessionDirFlag?: string;
+		mcpConfigAccess?: "write";
+	} = {},
 ): ResolvedLocations {
 	const current = locationsScope.getStore()?.locations;
 	if (
 		current &&
 		options.sessionDirFlag === undefined &&
+		options.mcpConfigAccess === undefined &&
 		options.agentSource !== "flag" &&
 		(options.agentDir === undefined || options.agentDir === current.agent.path)
 	) {
@@ -171,7 +177,7 @@ export function resolveLocations(
 		settings: selectAgentPath("settings", agent.path),
 		auth: selectAgentPath("auth", agent.path),
 		models: selectAgentPath("models", agent.path),
-		mcp: selectAgentPath("mcp", agent.path),
+		mcp: selectAgentPath("mcp", agent.path, options.mcpConfigAccess === "write" ? "file" : undefined),
 		mesh: selectAgentPath("mesh", agent.path),
 		skills: selectAgentPath("skills", agent.path),
 		extensions: selectAgentPath("extensions", agent.path),
