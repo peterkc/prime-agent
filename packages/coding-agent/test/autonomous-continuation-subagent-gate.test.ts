@@ -23,6 +23,7 @@ type FakeSession = {
 	_sessionInputAdmissionPauses: Set<symbol>;
 	_sessionInputPumpSuspended: boolean;
 	_sessionInputArrivalEpoch: number;
+	_userStopEpoch: number;
 	_cwd: string | undefined;
 	queuedActionCount: number;
 	_actionStore: ActionStore;
@@ -80,6 +81,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_sessionInputAdmissionPauses: new Set(),
 		_sessionInputPumpSuspended: false,
 		_sessionInputArrivalEpoch: 0,
+		_userStopEpoch: 0,
 		_cwd: undefined,
 		queuedActionCount: 0,
 		_actionStore: new ActionStore(),
@@ -462,6 +464,20 @@ describe("autonomous continuation vs active subagents", () => {
 		expect(session._admitSessionInput).not.toHaveBeenCalled();
 		expect(session._autonomousContinuationAwaitsRlmWork).toBe(false);
 		// Nothing was spent on the dropped continuation.
+		expect(session._autonomousState.continuationsUsed).toBe(0);
+	});
+
+	it("#376 does not admit a continuation when the user stops during the gate evaluation", async () => {
+		const session = fakeSession({
+			_autonomousContinuationAwaitsRlmWork: true,
+			_cwd: "/tmp",
+			_autonomousState: createAutonomousRuntimeState({ enabled: true, gates: { commands: ["false"] } }),
+		});
+		maybeResume.call(session);
+		session._userStopEpoch++;
+		session._sessionInputPumpSuspended = true;
+		await session._autonomousContinuationResumeTask;
+		expect(session._admitSessionInput).not.toHaveBeenCalled();
 		expect(session._autonomousState.continuationsUsed).toBe(0);
 	});
 

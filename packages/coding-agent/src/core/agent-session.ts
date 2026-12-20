@@ -3384,6 +3384,7 @@ export class AgentSession {
 	private async _resumeOwedAutonomousContinuation(): Promise<void> {
 		const snapshot = this._snapshotAutonomousRuntimeState();
 		const beforeGates = {
+			userStopEpoch: this._userStopEpoch,
 			arrivalEpoch: this._sessionInputArrivalEpoch,
 			noticeAdmissions: this._rlmTerminalNoticeAdmissionCount,
 		};
@@ -3413,8 +3414,8 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
-			// Re-validate after the gate await: mode-off, a goal takeover, or
-			// any user-driven admission (finished or queued) must not be
+			// Re-validate after the gate await: a user stop, mode-off, a goal takeover,
+			// or any user-driven admission (finished or queued) must not be
 			// bypassed by a stale continuation. Sibling terminal notices are
 			// the exception: this owed continuation is exactly the wake that
 			// reads them.
@@ -3426,6 +3427,7 @@ export class AgentSession {
 				this._disposing ||
 				!this._autonomousState.enabled ||
 				this._goalOwnsContinuationWakeup() ||
+				this._userStopEpoch !== beforeGates.userStopEpoch ||
 				userDrivenAdmissions
 			) {
 				this._clearAutonomousContinuationAwait();
