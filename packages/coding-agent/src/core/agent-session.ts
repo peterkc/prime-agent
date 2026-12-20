@@ -29,6 +29,7 @@ import type {
 	Model,
 	ServiceTier,
 	TextContent,
+	ToolResultMessage,
 	Usage,
 	UserMessage,
 } from "@earendil-works/pi-ai";
@@ -482,6 +483,10 @@ export interface RlmChildAgentSnapshot {
 type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "activityStaleMs">;
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
+
+const MAX_NO_PROGRESS_COMPACTION_EPOCHS = 3;
+const COMPACTION_NO_PROGRESS_NOTICE =
+	"Auto-compaction stopped after three compaction cycles without new tool output or writes. Send a new prompt to continue. Consider reducing the working set or switching to a larger-context model.";
 
 type NestedToolEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent) & {
 	parentToolCallId: string;
@@ -1867,6 +1872,9 @@ export class AgentSession {
 	private _compactionOperation: Promise<void> | undefined = undefined;
 	/** One recovery attempt per overflow; "reported" dedups the failure notice. */
 	private _overflowRecovery: "idle" | "attempted" | "reported" = "idle";
+	private readonly _compactionProgressKeys = new Set<string>();
+	private _compactionEpochMadeProgress = true;
+	private _compactionEpochsWithoutProgress = 0;
 	private _continueAfterThresholdCompaction = false;
 	private _pendingRequestedCompaction: { customInstructions?: string } | undefined;
 	private _pendingRequestedRefine: { instructions?: string; global?: boolean } | undefined;
@@ -4399,10 +4407,8 @@ export class AgentSession {
 		}
 	}
 
-	// Withdraw the undispatched successor when threshold compaction is cancelled.
-	private _clearQueuedGoalContinuationAfterCancelledThresholdCompaction(
-		queuedGoalContinuation: AgentMessage | undefined,
-	): void {
+	// Withdraw the undispatched successor when threshold compaction is cancelled or stopped.
+	private _clearQueuedGoalThresholdContinuation(queuedGoalContinuation: AgentMessage | undefined): void {
 		if (queuedGoalContinuation === undefined) return;
 		const cancelled = this._cancelSessionActions(
 			(action) => action.payload.kind === "turn" && primaryDeliveryRecord(action).message === queuedGoalContinuation,
@@ -4972,6 +4978,7 @@ export class AgentSession {
 	}
 
 	private _handleAgentEvent = (event: AgentEvent): void => {
+		let humanPromptDelivered = false;
 		if (event.type === "turn_start") {
 			this._startGoalTurn();
 		} else if (
@@ -5048,6 +5055,9 @@ export class AgentSession {
 						? action.payload.records.find((candidate) => candidate.message === event.message)
 						: undefined;
 				if (record) record.durable = true;
+				if (record?.role === "primary" && event.message.role === "user" && isHumanInputSource(action.source)) {
+					humanPromptDelivered = true;
+				}
 				if (record?.role === "primary" && action.lifecycle.state === "committing") {
 					transitionSessionAction(action, {
 						state: "running",
@@ -5060,7 +5070,7 @@ export class AgentSession {
 		}
 		// Agent-core stores event.message itself, so this also protects synchronous state snapshots.
 		this._maskAgentEventOutput(event);
-		this._enqueueAgentEvent(() => this._processAgentEvent(event));
+		this._enqueueAgentEvent(() => this._processAgentEvent(event, humanPromptDelivered));
 	};
 
 	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
@@ -5191,7 +5201,7 @@ export class AgentSession {
 		}
 	}
 
-	private async _processAgentEvent(event: AgentEvent): Promise<void> {
+	private async _processAgentEvent(event: AgentEvent, humanPromptDelivered: boolean): Promise<void> {
 		if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 		let clearedDispatchEnded = false;
 		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
@@ -5265,6 +5275,8 @@ export class AgentSession {
 				event.message.role === "toolResult"
 			) {
 				const entryId = this.sessionManager.appendMessage(event.message);
+				if (humanPromptDelivered) this._resetCompactionProgress();
+				if (event.message.role === "toolResult") this._recordCompactionProgress(event.message);
 				if (event.message.role === "assistant") this._rlmAssistantEntryIds.set(event.message, entryId);
 				if (
 					event.message.role === "toolResult" &&
@@ -11740,10 +11752,49 @@ export class AgentSession {
 		return false;
 	}
 
-	/**
-	 * Internal: Run automatic (threshold/overflow) or model-requested compaction
-	 * with events.
-	 */
+	private _resetCompactionProgress(): void {
+		this._compactionProgressKeys.clear();
+		// The first compaction establishes the baseline for subsequent epochs.
+		this._compactionEpochMadeProgress = true;
+		this._compactionEpochsWithoutProgress = 0;
+	}
+
+	private _recordCompactionProgress(result: ToolResultMessage<unknown>): void {
+		if (result.isError) return;
+		const record = (key: unknown[]) => {
+			const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+			if (this._compactionProgressKeys.has(digest)) return;
+			this._compactionProgressKeys.add(digest);
+			this._compactionEpochMadeProgress = true;
+		};
+
+		// Session entries give us the actual output, not tool-call IDs or timestamps that change on repeats.
+		if (result.content.some((block) => block.type === "image" || block.text.trim())) {
+			const output = result.content.map((block) =>
+				block.type === "text" ? [block.type, block.text] : [block.type, block.mimeType, block.data],
+			);
+			record(["output", result.toolName, output]);
+		}
+		if (result.toolName === "write" || result.toolName === "edit") {
+			const call = this._lastAssistantMessage?.content.find(
+				(block) => block.type === "toolCall" && block.id === result.toolCallId,
+			);
+			if (call?.type === "toolCall") record(["write", result.toolName, call.arguments]);
+		}
+		if (result.toolName === "ipython" && isObjectRecord(result.details) && Array.isArray(result.details.diffs)) {
+			for (const diff of result.details.diffs) {
+				if (
+					isObjectRecord(diff) &&
+					typeof diff.path === "string" &&
+					typeof diff.oldStr === "string" &&
+					typeof diff.newStr === "string"
+				) {
+					record(["write", diff.path, diff.oldStr, diff.newStr]);
+				}
+			}
+		}
+	}
+
 	private _endCompactionUnsuccessfully(
 		reason: CompactionOutcomeReason,
 		outcome: CompactionOutcome,
@@ -11752,9 +11803,10 @@ export class AgentSession {
 			aborted?: boolean;
 			errorSeverity?: "warning" | "error";
 			customInstructions?: string;
+			includeInContext?: true;
 		} = {},
 	): void {
-		this._persistCompactionOutcome(reason, outcome, message);
+		this._persistCompactionOutcome(reason, outcome, message, options.includeInContext);
 		this._emit({
 			type: "compaction_end",
 			reason,
@@ -11772,11 +11824,10 @@ export class AgentSession {
 		reason: CompactionOutcomeReason,
 		outcome: CompactionOutcome,
 		message: string,
+		includeInContext?: true,
 	): void {
-		let outcomeMessage = createCompactionOutcomeMessage(message, {
-			reason,
-			outcome,
-		});
+		const details = { reason, outcome, ...(includeInContext ? { includeInContext } : {}) };
+		let outcomeMessage = createCompactionOutcomeMessage(message, details);
 		try {
 			this.sessionManager.appendCustomMessageEntryWithRollback(
 				outcomeMessage.customType,
@@ -11788,7 +11839,7 @@ export class AgentSession {
 			const persistenceError = error instanceof Error ? error.message : String(error);
 			outcomeMessage = createCompactionOutcomeMessage(
 				`${message}\n\nThis compaction outcome could not be saved to session history: ${persistenceError}`,
-				{ reason, outcome },
+				details,
 			);
 			// Not in the session file, so context rebuilds would drop the disclosure.
 			this._unpersistedOutcomes.push(outcomeMessage);
@@ -11817,6 +11868,25 @@ export class AgentSession {
 		const queuedGoalContinuationForThisCompaction =
 			reason === "threshold" && shouldContinueAfterCompaction ? this._queuedGoalThresholdContinuation : undefined;
 		this._continueAfterThresholdCompaction = false;
+
+		// An epoch ends at the next automatic compaction decision. Failed and manual
+		// compactions do not advance the streak, and assistant text is not progress.
+		const epochsWithoutProgress = this._compactionEpochMadeProgress ? 0 : this._compactionEpochsWithoutProgress + 1;
+		if (epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
+			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
+				reason === "threshold" && shouldContinueAfterCompaction,
+				queuedAutonomousContinuationsForThisCompaction,
+			);
+			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+			if (this._compactionEpochsWithoutProgress < MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
+				this._compactionEpochsWithoutProgress = epochsWithoutProgress;
+				this._endCompactionUnsuccessfully(reason, "skipped", COMPACTION_NO_PROGRESS_NOTICE, {
+					errorSeverity: "warning",
+					includeInContext: true,
+				});
+			}
+			return false;
+		}
 
 		// Requested/threshold stop the loop on purpose, so a failed or skipped compaction must not stall it.
 		// Overflow stays excluded: a failed overflow recovery must not re-issue the overflowing request.
@@ -11862,6 +11932,8 @@ export class AgentSession {
 				customInstructions,
 				signal: this._autoCompactionAbortController.signal,
 			});
+			this._compactionEpochsWithoutProgress = epochsWithoutProgress;
+			this._compactionEpochMadeProgress = false;
 
 			this._emit({
 				type: "compaction_end",
@@ -11903,7 +11975,7 @@ export class AgentSession {
 			const aborted =
 				errorMessage === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
 			if (aborted) {
-				this._clearQueuedGoalContinuationAfterCancelledThresholdCompaction(queuedGoalContinuationForThisCompaction);
+				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
 				this._endCompactionUnsuccessfully(
 					reason,
 					"cancelled",
@@ -16617,6 +16689,7 @@ export class AgentSession {
 			this._restoreLateIpythonSentAgentMessages();
 			// Context rebuild = cold boundary: refresh the digest like resume.
 			this._ensureHarnessDigestContext();
+			this._resetCompactionProgress();
 			this._reloadGoalStateFromBranch(Boolean(summaryText));
 			this._reloadRlmMaxDepthFromBranch();
 			await this._reloadQuotaParkFromBranch();

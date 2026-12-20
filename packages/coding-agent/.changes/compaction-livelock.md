@@ -1,0 +1,1 @@
+- Fixed automatic compaction loops that repeatedly read the same content without making progress ([#372](https://github.com/peterkc/prime-agent/issues/372)).

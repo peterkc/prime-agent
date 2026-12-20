@@ -1732,6 +1732,197 @@ describe("AgentSession compaction", () => {
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
+	async function compactionLivelockFixture(reserveTokens = 450, autonomous?: HarnessOptions["autonomous"]) {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const files = ["a.txt", "b.txt", "c.txt"];
+		let directory: string;
+		const reads: string[] = [];
+		const writes: string[] = [];
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "read",
+					label: "read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async (_id, input) => {
+						const { path } = input as { path: string };
+						const text = readFileSync(join(directory, path), "utf8");
+						reads.push(path);
+						return { content: [{ type: "text", text }], details: {} };
+					},
+				},
+				{
+					name: "write",
+					label: "write",
+					description: "Write the result file",
+					parameters: Type.Object({ path: Type.String(), text: Type.String() }),
+					execute: async (_id, input) => {
+						const { path, text } = input as { path: string; text: string };
+						writeFileSync(join(directory, path), text);
+						writes.push(path);
+						return { content: [{ type: "text", text: `Wrote ${path}` }], details: {} };
+					},
+				},
+			],
+			settings: { compaction: { enabled: true, reserveTokens, keepRecentTokens: 2_350 } },
+			models: [{ id: "faux-1", contextWindow: 4_500 }],
+			persistSession: true,
+			autonomous,
+			extensionFactories: [extensionCompaction("Fixed summary without file contents.")],
+		});
+		harnesses.push(harness);
+		directory = harness.tempDir;
+		for (const path of files) writeFileSync(join(directory, path), `${path}\n${"x".repeat(4_000)}`);
+
+		const nextReadOrWrite = (context: Context) => {
+			// Ensure each provider response is newer than the last compaction, without a real-time delay.
+			vi.setSystemTime(Date.now() + 1);
+			if (writes.includes("result.txt")) return fauxAssistantMessage("Done.");
+			const missing = files.find(
+				(path) =>
+					!context.messages.some(
+						(message) => message.role === "toolResult" && getMessageText(message).startsWith(`${path}\n`),
+					),
+			);
+			const call = missing
+				? fauxToolCall("read", { path: missing })
+				: fauxToolCall("write", { path: "result.txt", text: "read all three files" });
+			return fauxAssistantMessage(call, { stopReason: "toolUse" });
+		};
+		harness.setResponses([
+			...Array.from({ length: 9 }, () => nextReadOrWrite),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		return { harness, reads, writes, nextReadOrWrite };
+	}
+
+	it("#372: stops a repeating compaction and reread cycle without writing", async () => {
+		const { harness, reads, writes } = await compactionLivelockFixture();
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		expect({
+			reads,
+			writes,
+			compactions: harness.eventsOfType("compaction_end").filter((event) => event.result).length,
+			turns: harness.faux.state.callCount,
+		}).toEqual({
+			reads: ["a.txt", "b.txt", "c.txt", "a.txt", "b.txt", "c.txt"],
+			writes: [],
+			compactions: 3,
+			turns: 6,
+		});
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(3);
+		expect(harness.eventsOfType("message_end")).toContainEqual({
+			type: "message_end",
+			message: expect.objectContaining({
+				display: true,
+				content: expect.stringMatching(/auto-compaction stopped/i),
+			}),
+		});
+	});
+
+	it("#372: writes once when the same working set fits below the compaction threshold", async () => {
+		const { harness, reads, writes } = await compactionLivelockFixture(100);
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		expect(reads).toEqual(["a.txt", "b.txt", "c.txt"]);
+		expect(writes).toEqual(["result.txt"]);
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+		expect(harness.session.messages.map(getMessageText).join("\n")).not.toMatch(/auto-compaction stopped/i);
+	});
+
+	it.each(["new read output", "new write"])("#372: %s resets the no-progress streak", async (progress) => {
+		const { harness, reads, writes, nextReadOrWrite } = await compactionLivelockFixture();
+		harness.setResponses([
+			...Array.from({ length: 9 }, (_, index) => (context: Context) => {
+				if (progress === "new read output" && index === 5) {
+					writeFileSync(join(harness.tempDir, "c.txt"), `c.txt\n${"y".repeat(4_000)}`);
+				}
+				const read = nextReadOrWrite(context);
+				if (progress === "new write" && (index === 0 || index >= 5)) {
+					// The write tool returns the same text for both versions and all repeats.
+					const write = fauxToolCall("write", { path: "scratch.txt", text: index === 0 ? "first" : "second" });
+					return { ...read, content: [write, ...read.content] };
+				}
+				return read;
+			}),
+			fauxAssistantMessage("Stopped by the test's turn limit."),
+		]);
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		expect(reads).toEqual(["a.txt", "b.txt", "c.txt", "a.txt", "b.txt", "c.txt", "a.txt", "b.txt", "c.txt"]);
+		expect(writes).not.toContain("result.txt");
+		expect(harness.faux.state.callCount).toBe(9);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(6);
+		expect(harness.session.messages.map(getMessageText).join("\n")).toMatch(/auto-compaction stopped/i);
+	});
+
+	it("#372: the next user prompt sees the notice and can compact again", async () => {
+		const { harness } = await compactionLivelockFixture();
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		const resumedContext: string[] = [];
+		harness.setResponses([
+			(context) => {
+				resumedContext.push(...context.messages.map(getMessageText));
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage(fauxToolCall("read", { path: "a.txt" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("Resumed after the repeated read."),
+		]);
+		await harness.session.prompt("Continue with a fresh look at a.txt.");
+		await harness.session.waitForHeadlessIdle();
+
+		expect(resumedContext).toContainEqual(expect.stringMatching(/auto-compaction stopped/i));
+		expect(harness.session.messages.map(getMessageText)).toContain("Resumed after the repeated read.");
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(4);
+	});
+
+	it("#372: an ordinary text reply between compactions does not reset the streak", async () => {
+		const { harness, reads, nextReadOrWrite } = await compactionLivelockFixture(450, {
+			enabled: true,
+			maxContinuations: 10,
+			maxTurns: 15,
+		});
+		const readsBeforeReply: string[] = [];
+		harness.setResponses([
+			...Array.from({ length: 4 }, () => nextReadOrWrite),
+			() => {
+				readsBeforeReply.push(...reads);
+				vi.setSystemTime(Date.now() + 1);
+				return fauxAssistantMessage("I still need to read the files.");
+			},
+			...Array.from({ length: 6 }, () => nextReadOrWrite),
+		]);
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		expect(readsBeforeReply).toEqual(["a.txt", "b.txt", "c.txt", "a.txt"]);
+		expect(reads).toEqual(["a.txt", "b.txt", "c.txt", "a.txt", "b.txt", "c.txt"]);
+		expect(harness.faux.state.callCount).toBe(7);
+		expect(harness.eventsOfType("compaction_end").filter((event) => event.result)).toHaveLength(3);
+		expect(harness.session.messages.map(getMessageText).join("\n")).toMatch(/auto-compaction stopped/i);
+	});
+
+	it("#372: manual /compact still works after the automatic stop", async () => {
+		const { harness } = await compactionLivelockFixture();
+		await harness.session.prompt("Read all three files, then write the result.");
+		await harness.session.waitForHeadlessIdle();
+
+		await harness.session.compact();
+
+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
+			reason: "manual",
+			result: { summary: "Fixed summary without file contents." },
+		});
+		expect(harness.faux.state.callCount).toBe(6);
+	});
+
 	it("#268: overflow recovery retries the same durable owned turn", async () => {
 		const sessionRef: { current?: AgentSession } = {};
 		const h = await createHarness({
