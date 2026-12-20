@@ -1147,7 +1147,7 @@ async function runPrompt(client: DaemonClient, args: string[]): Promise<void> {
 	const unsubscribeOutput = client.onMessage(printJsonLine);
 	try {
 		await requireSuccessAsync(client.request({ type: "attach", activeSessionId }));
-		await requireSuccessAsync(client.request({ type: "prompt", activeSessionId, message, source: "interactive" }));
+		await requireSuccessAsync(client.request({ type: "prompt", activeSessionId, message }));
 		promptAcknowledged = true;
 		await finished.promise;
 	} finally {
@@ -1643,12 +1643,7 @@ class DaemonAttachTerminal {
 		}
 
 		requireSuccess(
-			await this.client.request({
-				type: "prompt",
-				activeSessionId: this.activeSessionId,
-				message: input,
-				source: "interactive",
-			}),
+			await this.client.request({ type: "prompt", activeSessionId: this.activeSessionId, message: input }),
 		);
 	}
 

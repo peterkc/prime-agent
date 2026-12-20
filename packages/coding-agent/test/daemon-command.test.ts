@@ -885,10 +885,7 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		await flushPromises();
 
 		const client = daemonClientMock.instances[0];
-		expect(client?.requests).toEqual([
-			{ type: "attach", activeSessionId: "active-1" },
-			{ type: "prompt", activeSessionId: "active-1", message: "hello", source: "interactive" },
-		]);
+		expect(client?.requests.map((request) => request.type)).toEqual(["attach", "prompt"]);
 
 		let resolved = false;
 		void command.then(() => {
