@@ -9149,6 +9149,10 @@ export class AgentSession {
 		return this._sessionInputPumpSuspended;
 	}
 
+	get isUserStopped(): boolean {
+		return this._sessionInputSuspendedForUserStop;
+	}
+
 	get isSessionActive(): boolean {
 		return (
 			this._ipythonKernelProvisioner?.manager?.hasBackgroundWork === true ||

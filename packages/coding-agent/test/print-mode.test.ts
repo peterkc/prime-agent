@@ -341,11 +341,14 @@ describe("runPrintMode exit codes", () => {
 			{ images: [{ type: "image", mimeType: "image/png", data: "abc" }] },
 		],
 		["json", { mode: "json" as const, messages: ["hello"] }, "hello", {}],
-	])("forwards the initial prompt in %s mode", async (_mode, options, expectedMessage, expectedOptions) => {
+	])("forwards an interactive prompt in %s mode", async (_mode, options, expectedMessage, expectedOptions) => {
 		const runtimeHost = createRuntimeHost([createAssistantMessage({ text: "done" })]);
 
 		await expect(run(runtimeHost, options)).resolves.toBe(0);
-		expect(runtimeHost.session.promptAndWait).toHaveBeenCalledWith(expectedMessage, expectedOptions);
+		expect(runtimeHost.session.promptAndWait).toHaveBeenCalledWith(expectedMessage, {
+			...expectedOptions,
+			source: "interactive",
+		});
 	});
 
 	it("disposes the connection before exiting on SIGINT", async () => {
