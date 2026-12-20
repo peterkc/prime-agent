@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	utimesSync,
@@ -483,14 +484,15 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
-function launchInteractive(args: string[], selectWhen = "") {
+function launchInteractive(args: string[], selectWhen = "", keys = "\r") {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, os, pty, struct, sys, termios, fcntl
 prompt = sys.argv[1].encode()
+keys = sys.argv[2].encode()
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[2], sys.argv[2:])
+    os.execv(sys.argv[3], sys.argv[3:])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 rendered = b""
 try:
@@ -502,7 +504,7 @@ try:
         if prompt:
             rendered += data
             if prompt in rendered:
-                os.write(fd, b"\\r")
+                os.write(fd, keys)
                 prompt = b""
 except OSError as error:
     if error.errno != errno.EIO:
@@ -513,7 +515,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(python, ["-c", terminal, selectWhen, process.execPath, binEntry, ...args], {
+	return spawnSync(python, ["-c", terminal, selectWhen, keys, process.execPath, binEntry, ...args], {
 		cwd,
 		env: {
 			PATH: process.env.PATH,
@@ -682,8 +684,6 @@ export default (pi) => pi.on("project_trust", () => {
 	return { trusted: "no", remember: true };
 });`,
 		);
-		const trustPath = join(shared, "trust.json");
-		const trustBefore = readFileSync(trustPath);
 		const original = SessionManager.create(cwd, join(dir, "source"));
 		original.appendMessage({ role: "user", content: "fork fixture", timestamp: 0 });
 		const selected = rpcData("get_state", ["--fork", original.getSessionFile()!]);
@@ -691,7 +691,7 @@ export default (pi) => pi.on("project_trust", () => {
 		expect(existsSync(selected.sessionFile)).toBe(true);
 		expect(existsSync(target)).toBe(false);
 		expect(readFileSync(visits, "utf8")).toBe("decision\n");
-		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(false);
 	});
 
 	it("AC-22: rejects an absent session without saving early trust, then shares startup extension events on open", () => {
@@ -709,13 +709,13 @@ export default (pi) => pi.on("project_trust", () => {
 		put(
 			join(shared, "extensions", "trust.ts"),
 			`
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 export default (pi) => {
 	pi.on("project_trust", () => {
 		appendFileSync(${JSON.stringify(decisions)}, "decision\\n");
 		return { trusted: "yes", remember: true };
 	});
-	pi.events.on("rebrand:ready", (data) => writeFileSync(${JSON.stringify(receipt)}, data));
+	pi.events.on("rebrand:ready", (data) => appendFileSync(${JSON.stringify(receipt)}, data));
 };`,
 		);
 		put(
@@ -731,10 +731,24 @@ export default (pi) => pi.on("session_start", () => pi.events.emit("rebrand:read
 		expect(existsSync(target)).toBe(false);
 		expect(existsSync(receipt)).toBe(false);
 
+		const invalidModel = launch(["--mode", "rpc", "--model", "missing-model"]);
+		expect(invalidModel.status, invalidModel.stderr).toBe(1);
+		expect(invalidModel.stderr).toContain("missing-model");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(receipt)).toBe(false);
+
+		const other = join(dir, "other-project");
+		mkdirSync(other);
+		const source = SessionManager.create(other, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(receipt)).toBe(false);
+
 		expect(rpcData("get_state", []).sessionFile).toContain(`${target}/`);
 		expect(readFileSync(receipt, "utf8")).toBe("project ready");
-		expect(readFileSync(decisions, "utf8")).toBe("decision\ndecision\n");
-		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(readFileSync(decisions, "utf8")).toBe("decision\n".repeat(4));
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(true);
 	});
 
 	it("AC-22: opening a different project does not decide trust in the startup cwd without a sessionDir", () => {
@@ -1052,6 +1066,47 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 		expect(result.stdout).toContain("\x1b[38;2;4;33;227m");
 		expect(result.stdout + result.stderr).toContain("No session found matching");
 		expect(existsSync(join(shared, "trust.json"))).toBe(false);
+	});
+
+	it.each([
+		{ choice: "remember the parent", keys: "j\r", remembered: true },
+		{ choice: "session only", keys: "jj\r", remembered: false },
+	])("AC-22: early prompt choice $choice writes only as selected after open", ({ keys, remembered }) => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const project = join(cwd, ".prime", "agent");
+		const trustFile = join(shared, "trust.json");
+		const opened = join(dir, "project-opened");
+		const prompt = "Trust project folder?";
+		const when = "Do not trust (this session only)";
+		const args = ["--model", "fixture-model"];
+		seedModel(shared);
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		put(
+			join(project, "extensions", "open.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringify(opened)}, "opened"));`,
+		);
+		const rejected = launchInteractive([...args, "--session", "missing"], when, keys);
+		expect(rejected.status, rejected.error?.message ?? rejected.stderr).toBe(1);
+		expect(rejected.stdout).toContain(prompt);
+		expect(rejected.stdout + rejected.stderr).toContain("No session found matching");
+		expect(existsSync(trustFile)).toBe(false);
+		expect(existsSync(opened)).toBe(false);
+
+		const first = launchInteractive(args, when, keys);
+		expect(first.status, first.error?.message ?? first.stderr).toBe(0);
+		expect(first.stdout).toContain(prompt);
+		expect(readFileSync(opened, "utf8")).toBe("opened");
+		if (remembered) {
+			expect(JSON.parse(readFileSync(trustFile, "utf8"))).toEqual({ [realpathSync(dir)]: true });
+			const next = launchInteractive(args, when, keys);
+			expect(next.status, next.error?.message ?? next.stderr).toBe(0);
+			expect(next.stdout).not.toContain(prompt);
+		} else {
+			expect(existsSync(trustFile)).toBe(false);
+		}
 	});
 
 	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {

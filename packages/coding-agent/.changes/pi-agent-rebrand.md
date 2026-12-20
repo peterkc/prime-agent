@@ -4,3 +4,4 @@
 - Kept startup changelog markers in the private product home instead of shared settings.
 - Rejected blank agent directory overrides.
 - Kept explicitly selected session directories flat even at a default project path.
+- Removed the `getDefaultSessionDirPath` SDK export.

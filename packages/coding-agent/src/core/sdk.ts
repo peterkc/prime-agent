@@ -173,17 +173,17 @@ export {
  *   continueSession: true,
  * });
  *
- * // Full control
- * const loader = new DefaultResourceLoader({
- *   cwd: process.cwd(),
- *   agentDir: getAgentDir(),
- *   settingsManager: SettingsManager.create(),
- * });
+ * // Full control: use the same settings manager for discovery and the session.
+ * const cwd = process.cwd();
+ * const agentDir = getAgentDir();
+ * const settingsManager = SettingsManager.create(cwd, agentDir);
+ * const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
  * await loader.reload();
  * const { session } = await createAgentSession({
  *   model: myModel,
  *   tools: ["read", "bash"],
  *   resourceLoader: loader,
+ *   settingsManager,
  *   sessionManager: SessionManager.inMemory(),
  * });
  * ```

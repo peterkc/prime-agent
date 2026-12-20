@@ -79,7 +79,7 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore, type ProjectTrustUpdate } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
@@ -808,12 +808,12 @@ async function runMain(
 		extensionsResult: LoadExtensionsResult,
 		context: ProjectTrustContext,
 		diagnostics: AgentSessionRuntimeDiagnostic[],
-		persistDecision?: boolean,
+		onRemember?: (updates: ProjectTrustUpdate[]) => void,
 	) {
 		return resolveProjectTrusted({
 			cwd,
 			trustStore,
-			persistDecision,
+			onRemember,
 			extensionsResult,
 			projectTrustContext: context,
 			defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
@@ -845,8 +845,8 @@ async function runMain(
 	} satisfies Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
 
 	// Select the transcript after native trust, but defer project resource loading until the target cwd is known.
-	let startupTrustExtensions: LoadExtensionsResult | undefined;
-	let startupTrustEventBus: EventBus | undefined;
+	let startupTrust: { extensions: LoadExtensionsResult; eventBus: EventBus; trusted: boolean } | undefined;
+	let startupTrustUpdates: ProjectTrustUpdate[] | undefined;
 	let startupTrusted = parsed.projectTrustOverride;
 	if (
 		locations.sessionRoot.layout !== "flat" &&
@@ -857,19 +857,19 @@ async function runMain(
 		startupSettingsManager.hasProjectSessionDir()
 	) {
 		if (startupTrusted === undefined) {
-			startupTrustEventBus = createEventBus();
+			const eventBus = createEventBus();
 			const loader = new DefaultResourceLoader({
 				...resourceLoaderOptions,
-				eventBus: startupTrustEventBus,
+				eventBus,
 				cwd,
 				agentDir,
 				settingsManager: startupSettingsManager,
 			});
-			startupTrustExtensions = await loader.loadProjectTrustExtensions();
+			const extensions = await loader.loadProjectTrustExtensions();
 			applyStartupTheme();
 			startupTrusted = await decideTrust(
 				cwd,
-				startupTrustExtensions,
+				extensions,
 				createProjectTrustContext({
 					cwd,
 					mode: trustPromptMode,
@@ -877,8 +877,11 @@ async function runMain(
 					hasUI: trustPromptMode === "interactive",
 				}),
 				startupTrustDiagnostics,
-				false,
+				(updates) => {
+					startupTrustUpdates = updates;
+				},
 			);
+			startupTrust = { extensions, eventBus, trusted: startupTrusted };
 			projectTrustByCwd.set(cwd, startupTrusted);
 		}
 		if (startupTrusted) {
@@ -943,11 +946,10 @@ async function runMain(
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
 			? sessionCwd
 			: undefined;
-	function takeStartupTrustExtensions(runtimeCwd: string) {
-		if (!pathsEqual(runtimeCwd, cwd)) return undefined;
-		const prepared = startupTrustExtensions;
-		startupTrustExtensions = undefined;
-		return prepared;
+	function takeStartupTrust(runtimeCwd: string) {
+		const prepared = startupTrust;
+		startupTrust = undefined;
+		return pathsEqual(runtimeCwd, cwd) ? prepared : undefined;
 	}
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
@@ -960,7 +962,9 @@ async function runMain(
 		if (folderCollisionMessage) throw new Error(folderCollisionMessage);
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
-		const cachedProjectTrust = projectTrustByCwd.get(cwd);
+		const preparedTrust = isInitialRuntime ? takeStartupTrust(cwd) : undefined;
+		if (preparedTrust) projectTrustByCwd.set(cwd, preparedTrust.trusted);
+		const cachedProjectTrust = preparedTrust?.trusted ?? projectTrustByCwd.get(cwd);
 		const hasTrustRequiringResources = hasTrustRequiringProjectResources(cwd);
 		const shouldResolveProjectTrust =
 			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
@@ -968,7 +972,6 @@ async function runMain(
 			? false
 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
-		const preTrustExtensions = isInitialRuntime ? takeStartupTrustExtensions(cwd) : undefined;
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -994,10 +997,10 @@ async function runMain(
 							return trusted;
 						},
 					}
-				: { preTrustExtensions },
+				: { preTrustExtensions: preparedTrust?.extensions },
 			resourceLoaderOptions: {
 				...resourceLoaderOptions,
-				eventBus: preTrustExtensions ? startupTrustEventBus : undefined,
+				eventBus: preparedTrust?.eventBus,
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -1151,6 +1154,9 @@ async function runMain(
 		console.error(chalk.red("Error: PI_STARTUP_BENCHMARK only supports interactive mode"));
 		process.exit(1);
 	}
+
+	// Remember only after the initial session opened and passed the startup refusal checks.
+	if (startupTrustUpdates && pathsEqual(sessionCwd, cwd)) trustStore.setMany(startupTrustUpdates);
 
 	// RPC refreshes catalogs here in the background; interactive mode starts its refresh after TUI initialization.
 	if (!offlineMode && appMode === "rpc") {

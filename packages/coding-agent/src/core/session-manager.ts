@@ -618,10 +618,6 @@ export function buildSessionContext(
 	return { messages, thinkingLevel, model };
 }
 
-/**
- * Compute the default session directory for a cwd.
- * Encodes cwd into a safe directory name under the product home's sessions folder.
- */
 function sessionLocation(cwd: string, sessionDir?: string): SessionLocation {
 	if (sessionDir) return { path: normalizePath(sessionDir), source: "caller", layout: "flat" };
 	return getSessionLocation(resolvePath(cwd));

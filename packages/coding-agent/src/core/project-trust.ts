@@ -8,6 +8,7 @@ import {
 	hasTrustRequiringProjectResources,
 	type ProjectTrustOption,
 	type ProjectTrustStore,
+	type ProjectTrustUpdate,
 } from "./trust-manager.ts";
 
 export type AppMode = "interactive" | "print" | "json" | "rpc";
@@ -16,7 +17,7 @@ export interface ResolveProjectTrustedOptions {
 	cwd: string;
 	trustStore: ProjectTrustStore;
 	trustOverride?: boolean;
-	persistDecision?: boolean;
+	onRemember?: (updates: ProjectTrustUpdate[]) => void;
 	defaultProjectTrust?: DefaultProjectTrust;
 	extensionsResult?: LoadExtensionsResult;
 	projectTrustContext: ProjectTrustContext;
@@ -30,10 +31,8 @@ function formatProjectTrustPrompt(cwd: string): string {
 async function selectProjectTrustOption(
 	cwd: string,
 	ctx: ProjectTrustContext,
-	persistDecision: boolean,
 ): Promise<ProjectTrustOption | undefined> {
-	const available = getProjectTrustOptions(cwd, { includeSessionOnly: true });
-	const options = persistDecision ? available : available.filter((option) => option.updates.length === 0);
+	const options = getProjectTrustOptions(cwd, { includeSessionOnly: true });
 	const selected = await ctx.ui.select(
 		formatProjectTrustPrompt(cwd),
 		options.map((option) => option.label),
@@ -42,10 +41,10 @@ async function selectProjectTrustOption(
 	return options.find((option) => option.label === selected);
 }
 
-function saveProjectTrustPromptResult(trustStore: ProjectTrustStore, result: ProjectTrustOption): void {
-	if (result.updates.length > 0) {
-		trustStore.setMany(result.updates);
-	}
+function rememberProjectTrust(options: ResolveProjectTrustedOptions, updates: ProjectTrustUpdate[]): void {
+	if (updates.length === 0) return;
+	if (options.onRemember) options.onRemember(updates);
+	else options.trustStore.setMany(updates);
 }
 
 export async function resolveProjectTrusted(options: ResolveProjectTrustedOptions): Promise<boolean> {
@@ -67,8 +66,8 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 		}
 		if (result) {
 			const trusted = result.trusted === "yes";
-			if (result.remember === true && options.persistDecision !== false) {
-				options.trustStore.set(options.cwd, trusted);
+			if (result.remember === true) {
+				rememberProjectTrust(options, [{ path: options.cwd, decision: trusted }]);
 			}
 			return trusted;
 		}
@@ -92,13 +91,9 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 		return false;
 	}
 
-	const selected = await selectProjectTrustOption(
-		options.cwd,
-		options.projectTrustContext,
-		options.persistDecision !== false,
-	);
+	const selected = await selectProjectTrustOption(options.cwd, options.projectTrustContext);
 	if (selected !== undefined) {
-		saveProjectTrustPromptResult(options.trustStore, selected);
+		rememberProjectTrust(options, selected.updates);
 		return selected.trusted;
 	}
 	return false;

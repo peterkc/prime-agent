@@ -53,7 +53,8 @@ New fork-only files are not changes to pi-owned files.
   daemon and kernel state, and changelog-notice markers to the private product
   home. Resolve its locations in the fork-owned `locations.ts`. Honor native trust
   before applying project settings in direct and SDK sessions. Do not persist
-  early trust decisions during direct session selection. Do not use shared
+  early trust decisions during direct session selection. Apply native remember
+  choices only once the initial session opens in that project. Do not use shared
   settings to move the transcripts out of the private home.
   Do not run pi startup migrations against shared or project files. Refuse daemon
   commands before dispatch if the client's resolved locations differ. Do not let
