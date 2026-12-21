@@ -274,7 +274,7 @@ function goalProcessFixture(root: string, oldWorker: boolean, holdFirstTurn = fa
 	const fileUrl = (path: string) => JSON.stringify(pathToFileURL(resolve(__dirname, path)).href);
 	writeFileSync(
 		extensionPath,
-		`import { existsSync, watch, writeFileSync } from "node:fs";
+		`import { existsSync, renameSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerFauxProvider } from ${fileUrl("../../ai/src/index.ts")};
 export default (pi) => {
@@ -284,7 +284,9 @@ export default (pi) => {
  const complete = async (context, options) => {
   if (context.systemPrompt?.startsWith("Propose a goal contract")) return draft;
   const root = ${JSON.stringify(root)};
-  writeFileSync(join(root, "goal-run-" + ++runs), JSON.stringify(context.messages));
+  const path = join(root, "goal-run-" + ++runs);
+  writeFileSync(path + ".tmp", JSON.stringify(context.messages));
+  renameSync(path + ".tmp", path);
   if (${holdFirstTurn} && runs === 1) {
    await new Promise((resolve, reject) => {
     const signal = options?.signal;
