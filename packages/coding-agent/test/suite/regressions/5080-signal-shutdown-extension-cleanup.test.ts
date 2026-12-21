@@ -355,3 +355,90 @@ describe("lost terminal", () => {
 		expect(process.stdin.listenerCount("error")).toBe(before - 1);
 	});
 });
+
+type SigintContext = {
+	isShuttingDown: boolean;
+	isSuspended: boolean;
+	signalCleanupHandlers: Array<() => void>;
+	shutdown: (options?: { fromSignal?: boolean }) => Promise<void>;
+	unregisterSignalHandlers: () => void;
+	showStatus: (message: string) => void;
+	ui: { stop: () => void; start: () => void; requestRender: (force?: boolean) => void };
+	programResume?: { reportAgain: () => void };
+};
+
+type InteractiveModeSigintPrivates = {
+	registerSignalHandlers(this: SigintContext): void;
+	unregisterSignalHandlers(this: SigintContext): void;
+	handleCtrlZ(this: SigintContext): void;
+};
+
+const sigintProto = InteractiveMode.prototype as unknown as InteractiveModeSigintPrivates;
+
+describe("InteractiveMode external SIGINT shutdown (#312)", () => {
+	let context: SigintContext | undefined;
+	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+
+	afterEach(() => {
+		context?.unregisterSignalHandlers();
+		context = undefined;
+		if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		vi.restoreAllMocks();
+	});
+
+	function createSigintContext(): SigintContext {
+		const ctx: SigintContext = {
+			isShuttingDown: false,
+			isSuspended: false,
+			signalCleanupHandlers: [],
+			shutdown: vi.fn(async () => {}),
+			unregisterSignalHandlers: () => sigintProto.unregisterSignalHandlers.call(ctx),
+			showStatus: vi.fn(),
+			ui: { stop: vi.fn(), start: vi.fn(), requestRender: vi.fn() },
+		};
+		return ctx;
+	}
+
+	test("external SIGINT triggers signal shutdown and unregister removes the listener", () => {
+		const before = process.listenerCount("SIGINT");
+		context = createSigintContext();
+		sigintProto.registerSignalHandlers.call(context);
+		expect(process.listenerCount("SIGINT")).toBe(before + 1);
+
+		process.emit("SIGINT");
+		expect(context.shutdown).toHaveBeenCalledWith({ fromSignal: true });
+
+		context.unregisterSignalHandlers();
+		expect(process.listenerCount("SIGINT")).toBe(before);
+	});
+
+	test("Ctrl+Z suspend ignores SIGINT until SIGCONT resumes the terminal", () => {
+		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
+		vi.spyOn(process, "kill").mockImplementation(() => true);
+		context = createSigintContext();
+		sigintProto.registerSignalHandlers.call(context);
+
+		sigintProto.handleCtrlZ.call(context);
+		process.emit("SIGINT");
+		expect(context.shutdown).not.toHaveBeenCalled();
+
+		process.emit("SIGCONT");
+		process.emit("SIGINT");
+		expect(context.shutdown).toHaveBeenCalledTimes(1);
+		expect(context.shutdown).toHaveBeenCalledWith({ fromSignal: true });
+	});
+
+	test("failed SIGTSTP resets suspended state so later SIGINT still shuts down", () => {
+		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
+		vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("sigtstp failed");
+		});
+		const ctx = createSigintContext();
+		context = ctx;
+		sigintProto.registerSignalHandlers.call(ctx);
+
+		expect(() => sigintProto.handleCtrlZ.call(ctx)).toThrow("sigtstp failed");
+		process.emit("SIGINT");
+		expect(ctx.shutdown).toHaveBeenCalledWith({ fromSignal: true });
+	});
+});

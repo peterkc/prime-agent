@@ -10,6 +10,21 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files.
 
 
+## Stage 2c: direct interactive CLI external SIGINT shutdown (#312)
+
+- **Files:**
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/test/suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts`
+- **Reason:** Bind external `SIGINT` in `InteractiveMode.registerSignalHandlers()`
+  to graceful `shutdown({ fromSignal: true })` (exit `0`, matching pi's `SIGTERM`
+  and `SIGHUP` finalizer) so `session_shutdown` and the final Python kernel
+  snapshot flush before exit, while keeping `handleCtrlZ()` suspend ignoring
+  `SIGINT` until `SIGCONT` (or `SIGTSTP` failure).
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi handles external `SIGINT` in
+  `InteractiveMode.registerSignalHandlers()` while preserving Ctrl+Z suspend
+  handling.
+
 ## Stage 2c: pi-agent shared resources and private state
 
 - **Files:**

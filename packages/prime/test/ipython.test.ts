@@ -1,4 +1,5 @@
 import childProcess from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -33,6 +34,7 @@ import {
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { openHostedSession } from "../src/daemon/worker.ts";
 import ipython from "../src/ipython.ts";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, type ExecuteOptions, type ExecuteResult } from "../src/kernel/shared.ts";
@@ -1414,5 +1416,282 @@ finally:
 			if (aiAgent === undefined) delete process.env.AI_AGENT;
 			else process.env.AI_AGENT = aiAgent;
 		}
+	});
+
+	it.each(["controlled-stop", "busy-restart"] as const)(
+		"AC-5 (#256): hosted %s snapshots committed state and reopens without replay",
+		async (mode) => {
+			vi.stubEnv(pythonVariable, python);
+			const dir = mkdtempSync(join(tmpdir(), "prime-hosted-snap-"));
+			cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+			const agentDir = join(dir, "agent");
+			const productDir = join(dir, "product");
+			mkdirSync(agentDir, { recursive: true });
+			mkdirSync(productDir, { recursive: true });
+			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+
+			const faux = fauxProvider();
+			const modelRuntime = await ModelRuntime.create({
+				authPath: join(dir, "auth.json"),
+				modelsPath: join(dir, "models.json"),
+			});
+			modelRuntime.registerNativeProvider(faux.provider);
+			const descriptor = {
+				activeSessionId: randomUUID(),
+				cwd: dir,
+				sessionPath: join(productDir, "sessions", "hosted.jsonl"),
+				name: "hosted-snap",
+			};
+			const busyLog = join(dir, "hosted-busy.log");
+			const first = await openHostedSession({
+				descriptor,
+				agentDir,
+				modelRuntime,
+				mode: "create",
+				selection: { model: faux.getModel() },
+			});
+			cleanups.push(() => first.close("restart"));
+
+			faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("ipython", { code: "saved = 41" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("committed"),
+			]);
+			await first.session.prompt("Commit kernel state");
+			expect(first.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")?.isError).toBe(
+				false,
+			);
+
+			if (mode === "busy-restart") {
+				const busyEntered = Promise.withResolvers<void>();
+				first.session.subscribe((event) => {
+					if (
+						event.type === "tool_execution_update" &&
+						JSON.stringify(event.partialResult).includes("HOSTED_BUSY")
+					) {
+						busyEntered.resolve();
+					}
+				});
+				faux.setResponses([
+					fauxAssistantMessage(
+						fauxToolCall("ipython", {
+							code: `from pathlib import Path\nwith Path(${JSON.stringify(busyLog)}).open("a") as f:\n    f.write("busy\\n")\nprint("HOSTED_BUSY", flush=True)\nawait asyncio.Event().wait()\nafter_busy = 99`,
+						}),
+						{ stopReason: "toolUse" },
+					),
+					fauxAssistantMessage("should-not-finish"),
+				]);
+				const busyPrompt = first.session.prompt("Start busy cell");
+				await busyEntered.promise;
+				await first.close("restart");
+				await busyPrompt.catch(() => undefined);
+
+				const persisted = SessionManager.open(descriptor.sessionPath)
+					.buildSessionContext()
+					.messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+				expect(persisted.length).toBeGreaterThanOrEqual(2);
+				expect(persisted.at(-1)?.isError).toBe(true);
+			} else {
+				await first.close("restart");
+			}
+
+			const second = await openHostedSession({
+				descriptor,
+				agentDir,
+				modelRuntime,
+				mode: "reopen",
+				selection: { model: faux.getModel() },
+			});
+			cleanups.push(() => second.close("restart"));
+			faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("ipython", { code: "(saved, 'after_busy' in globals())" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("checked"),
+			]);
+			await second.session.prompt("Verify restored kernel state");
+			const restored = second.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
+			expect(restored.isError).toBe(false);
+			expect(text(restored)).toContain("(41, False)");
+			if (mode === "busy-restart") {
+				expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["busy"]);
+			}
+		},
+	);
+
+	it("AC-5 (#312): direct interactive CLI external SIGINT flushes final kernel snapshot without marking busy cell completed", async () => {
+		// test-policy: allow environment-gated-path -- POSIX PTY and SIGINT delivery require a Unix platform; CI runs on Linux and macOS.
+		if (process.platform === "win32") return;
+		const packageDir = fileURLToPath(new URL("../", import.meta.url));
+		const bin = join(packageDir, "dist", "cli.js");
+		const dir = mkdtempSync(join(tmpdir(), "prime-sigint-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectDir = join(dir, "project");
+		const sessionFile = join(productDir, "sessions", "sigint.jsonl");
+		const busyLog = join(dir, "sigint-busy.log");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(productDir, "sessions"), { recursive: true });
+		mkdirSync(projectDir, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+
+		const extPath = join(dir, "sigint-provider.mjs");
+		writeFileSync(
+			extPath,
+			`import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+let step = 0;
+export default function (pi) {
+	pi.registerProvider("faux-sigint", {
+		api: "faux-sigint-api",
+		apiKey: "fixture",
+		baseUrl: "http://127.0.0.1:1",
+		models: [{ id: "faux-sigint-model", name: "Faux SIGINT", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+		streamSimple() {
+			const stream = createAssistantMessageEventStream();
+			const turn = step++;
+			let msg;
+			if (turn === 0) {
+				msg = fauxAssistantMessage(fauxToolCall("ipython", { code: "saved = 41" }), { stopReason: "toolUse" });
+			} else if (turn === 1) {
+				const port = Number(process.env.TEST_SIGINT_READY_PORT);
+				const busyCode = [
+					"import socket",
+					"from pathlib import Path",
+					"with Path(" + JSON.stringify(process.env.TEST_SIGINT_BUSY_LOG) + ").open('a') as f:",
+					"    f.write('busy\\\\n')",
+					"with socket.create_connection(('127.0.0.1', " + port + ")) as s:",
+					"    s.sendall(b'ready')",
+					"await asyncio.Event().wait()",
+					"after_busy = 99",
+				].join("\\n");
+				msg = fauxAssistantMessage(fauxToolCall("ipython", { code: busyCode }), { stopReason: "toolUse" });
+			} else {
+				msg = fauxAssistantMessage("done");
+			}
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: msg.stopReason, message: msg });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+}
+`,
+		);
+
+		const driver = `
+import errno, os, pty, select, signal, socket, struct, sys, termios, fcntl
+srv = socket.create_server(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.setblocking(False)
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TEST_SIGINT_READY_PORT"] = str(port)
+    os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+sent = False
+try:
+    while True:
+        watch = [fd] if sent else [fd, srv]
+        readable, _, _ = select.select(watch, [], [])
+        if srv in readable and not sent:
+            conn, _ = srv.accept()
+            conn.recv(16)
+            conn.close()
+            srv.close()
+            os.kill(pid, signal.SIGINT)
+            sent = True
+        if fd in readable:
+            try:
+                data = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            sys.stdout.buffer.write(data)
+finally:
+    os.close(fd)
+    try:
+        srv.close()
+    except OSError:
+        pass
+_, status = os.waitpid(pid, 0)
+if os.WIFSIGNALED(status):
+    sys.exit(128 + os.WTERMSIG(status))
+sys.exit(os.WEXITSTATUS(status))
+`;
+
+		const runResult = childProcess.spawnSync(
+			python,
+			[
+				"-c",
+				driver,
+				process.execPath,
+				bin,
+				"--session",
+				sessionFile,
+				"--provider",
+				"faux-sigint",
+				"--model",
+				"faux-sigint-model",
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+				"-e",
+				extPath,
+				"run busy snapshot test",
+			],
+			{
+				cwd: projectDir,
+				env: {
+					PATH: process.env.PATH,
+					USER: process.env.USER,
+					HOME: dir,
+					TMPDIR: dir,
+					TERM: "xterm-256color",
+					COLORTERM: "truecolor",
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: productDir,
+					[pythonVariable]: python,
+					TEST_SIGINT_BUSY_LOG: busyLog,
+				},
+				encoding: "utf8",
+				timeout: 30_000,
+			},
+		);
+		expect(runResult.error).toBeUndefined();
+		expect(runResult.status, runResult.stderr || runResult.stdout).toBe(0);
+
+		const loaded = SessionManager.open(sessionFile);
+		const snapFile = join(agentDir, "session-artifacts", loaded.getSessionId(), "kernel-state.dill");
+		expect(existsSync(snapFile)).toBe(true);
+		const toolResults = loaded
+			.buildSessionContext()
+			.messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(toolResults.length).toBeGreaterThanOrEqual(2);
+		expect(toolResults[0].isError).toBe(false);
+		expect(toolResults[1].isError).toBe(true);
+
+		const verifyManager = new ReplKernelManager({
+			python,
+			cwd: projectDir,
+			orphanJournalParent: dir,
+			snapshot: {
+				path: snapFile,
+				manifestPath: join(agentDir, "session-artifacts", loaded.getSessionId(), "kernel-state.json"),
+			},
+		});
+		cleanups.push(() => verifyManager.kill());
+		await verifyManager.start();
+		const restored = await verifyManager.restoreState();
+		expect(restored?.restored).toContain("saved");
+		expect((await verifyManager.execute("(saved, 'after_busy' in globals())")).result).toBe("(41, False)");
+		expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["busy"]);
 	});
 });

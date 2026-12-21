@@ -348,3 +348,56 @@ process.exit(23);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("AC-5 (#256): busy shutdown interrupts the active cell, snapshots prior state without replay, and surfaces snapshot failure", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-busy-snap-"));
+	const path = join(dir, "kernel-state.dill");
+	const manifestPath = join(dir, "kernel-state.json");
+	const busyLog = join(dir, "busy-runs.log");
+	const first = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		snapshot: { path, manifestPath, debounceMs: 60_000 },
+	});
+	const reopened = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		snapshot: { path, manifestPath, debounceMs: 60_000 },
+	});
+	try {
+		await first.start();
+		expect((await first.execute("import asyncio\ncommitted = 41")).status).toBe("ok");
+		const started = Promise.withResolvers<void>();
+		const busy = first.execute(
+			`from pathlib import Path\nwith Path(${JSON.stringify(busyLog)}).open("a") as f:\n    f.write("run\\n")\nprint("BUSY_READY", flush=True)\nawait asyncio.Event().wait()\nafter_busy = 99`,
+			{
+				onStream: (chunk) => {
+					if (chunk.includes("BUSY_READY")) started.resolve();
+				},
+			},
+		);
+		await started.promise;
+		await first.shutdown({ snapshot: true });
+		const busyResult = await busy;
+		expect(busyResult.status).not.toBe("ok");
+
+		await reopened.start();
+		const restored = await reopened.restoreState();
+		expect(restored?.restored).toContain("committed");
+		expect((await reopened.execute("committed")).result).toBe("41");
+		expect((await reopened.execute("'after_busy' in globals()")).result).toBe("False");
+		expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["run"]);
+
+		// Rejection: unwritable final snapshot target surfaces visibly while stopping the kernel.
+		rmSync(path, { force: true });
+		mkdirSync(path, { recursive: true });
+		await expect(reopened.shutdown({ snapshot: true })).rejects.toThrow(/snapshot/i);
+		expect(reopened.isDefunct).toBe(true);
+	} finally {
+		await first.kill();
+		await reopened.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
