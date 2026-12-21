@@ -850,13 +850,14 @@ _AuthReason = Literal["sign-in", "endpoint", "secret-reference"]
 
 
 class _AuthFailure(Exception):
-    def __init__(self, reason: _AuthReason):
-        super().__init__(reason)
+    def __init__(self, reason: _AuthReason, detail: str | None = None):
+        super().__init__(detail or reason)
         self.reason = reason
+        self.detail = detail
 
 
-def _secret_reference_message(server: str) -> str:
-    return f'MCP server "{server}" oauth.clientSecret uses a reference; sign in with pi\'s /mcp'
+def _is_secret_resolution_error(server: str, message: str) -> bool:
+    return message.startswith(f'Failed to resolve MCP server "{server}" oauth.clientSecret')
 
 
 def _raise_auth_failure(server: str, error: BaseException) -> None:
@@ -866,8 +867,10 @@ def _raise_auth_failure(server: str, error: BaseException) -> None:
         return
     if error.data == "endpoint":
         raise McpCredentialsUnavailable("MCP server changed endpoint") from None
-    if error.data == "secret-reference":
-        raise McpCredentialsUnavailable(_secret_reference_message(server)) from None
+    if isinstance(error.data, dict) and error.data.get("reason") == "secret-reference":
+        detail = error.data.get("detail")
+        if isinstance(detail, str) and detail:
+            raise McpCredentialsUnavailable(detail) from None
     if error.data == "sign-in":
         raise McpCredentialsUnavailable(f"MCP server '{server}' requires sign-in. Run /mcp to sign in.") from None
 
@@ -885,8 +888,9 @@ async def _refresh(server: str, url: str, stale: str) -> str:
     try:
         reply = await host_request("mcp.refresh", {"server": server, "url": url, "staleAccessToken": stale})
     except RuntimeError as error:
-        if str(error) == _secret_reference_message(server):
-            raise _AuthFailure("secret-reference") from None
+        message = str(error)
+        if _is_secret_resolution_error(server, message):
+            raise _AuthFailure("secret-reference", message) from None
         raise
     token = _endpoint_token(reply, url)
     if token is None:
@@ -932,6 +936,11 @@ def _oauth_client(server: str, url: str, headers: dict[str, str] | None, timeout
             try:
                 return await super().send(request, **kwargs)
             except _AuthFailure as error:
+                data: str | dict[str, str] = (
+                    {"reason": error.reason, "detail": error.detail}
+                    if error.reason == "secret-reference" and error.detail
+                    else error.reason
+                )
                 # The MCP client correlates a JSON-RPC error in a non-2xx body
                 # to this request. Raising here would close its background task.
                 return httpx2.Response(
@@ -943,7 +952,7 @@ def _oauth_client(server: str, url: str, headers: dict[str, str] | None, timeout
                         "error": {
                             "code": _AUTH_ERROR,
                             "message": "MCP credential request failed",
-                            "data": error.reason,
+                            "data": data,
                         },
                     },
                 )

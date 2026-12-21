@@ -10,6 +10,23 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files.
 
 
+## Stage 2c: origin-aware MCP config value resolution (D6 / AC-8)
+
+- **Files:**
+  - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/index.ts`
+- **Reason:** Add and export origin-aware MCP config value helpers
+  (`resolveMcpServerConfigValues`, `resolveMcpOAuthClientSecret`, and
+  `mcpNamespace`) keyed strictly on `entry.scope === "extension"` so the Prime
+  Python MCP host (`packages/prime/src/daemon/mcp-host.ts`) passes
+  extension-registered `headers`, `env`, and `oauth.clientSecret` verbatim while
+  resolving `mcp.json` references through native `resolveHeadersOrThrow` and
+  `resolveConfigValueOrThrow`.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi preserves extension-registered
+  MCP values verbatim by origin and exports origin-aware MCP config value
+  helpers from `@earendil-works/pi-coding-agent`.
+
 ## Stage 2c: direct interactive CLI external SIGINT shutdown (#312)
 
 - **Files:**

@@ -39,13 +39,14 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 	const initial = randomUUID();
 	const refreshed = randomUUID();
 	const grant = randomUUID();
-	const tokens = [initial, refreshed, grant];
+	const tokens: string[] = [initial, refreshed, grant];
 	const arrivals: string[] = [];
 	let access = initial;
 	let rejection: "none" | "initial" | "all" = "none";
 	let refreshError: string | undefined;
 	let clientSecret: string | undefined;
 	const calledTools: string[] = [];
+	const observedExtHeaders: Record<string, string | string[] | undefined>[] = [];
 	let origin = "";
 	const server = createServer(async (req, res) => {
 		function json(value: unknown) {
@@ -86,14 +87,19 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 		}
 		const isStatic = req.url === "/static";
 		const isAnonymous = req.url === "/anonymous";
-		const isMcp = isAnonymous || isStatic || req.url === "/mcp";
+		const isExtHttp = req.url === "/ext-http";
+		const isMcp = isAnonymous || isStatic || isExtHttp || req.url === "/mcp";
 		if (!isMcp || req.method !== "POST") {
 			res.writeHead(isMcp ? 405 : 404).end();
 			return;
 		}
-		const rejected = !isStatic && (rejection === "all" || (rejection === "initial" && access === initial));
-		const authorization = isAnonymous ? undefined : isStatic ? staticAuthorization : `Bearer ${access}`;
-		if (rejected || req.headers.authorization !== authorization) {
+		if (isExtHttp) {
+			observedExtHeaders.push({ ...req.headers });
+		}
+		const rejected =
+			!isStatic && !isExtHttp && (rejection === "all" || (rejection === "initial" && access === initial));
+		const authorization = isAnonymous || isExtHttp ? undefined : isStatic ? staticAuthorization : `Bearer ${access}`;
+		if (rejected || (!isExtHttp && req.headers.authorization !== authorization)) {
 			res.writeHead(401).end();
 			return;
 		}
@@ -141,7 +147,18 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 						content: [
 							{
 								type: "text",
-								text: isStatic ? "static bearer" : access === initial ? "signed in" : "refreshed",
+								text: isExtHttp
+									? JSON.stringify({
+											authorization: req.headers.authorization,
+											dollar: req.headers["x-dollar"],
+											bang: req.headers["x-bang"],
+											short: req.headers["x-short"],
+										})
+									: isStatic
+										? "static bearer"
+										: access === initial
+											? "signed in"
+											: "refreshed",
 							},
 						],
 					},
@@ -172,6 +189,7 @@ async function startServer(cleanups: (() => void | Promise<void>)[]) {
 		tokens,
 		arrivals,
 		calledTools,
+		observedExtHeaders,
 		reject(mode: "initial" | "all") {
 			rejection = mode;
 		},
@@ -192,7 +210,41 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
 	vi.stubEnv(`${ENV_PREFIX}_HOME`, join(dir, "product"));
 	const kernelVenv = `${ENV_PREFIX}_KERNEL_VENV`;
-	vi.stubEnv(kernelVenv, process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
+	const resolvedKernelVenv = process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url));
+	vi.stubEnv(kernelVenv, resolvedKernelVenv);
+	const pythonExecutable = join(
+		resolvedKernelVenv,
+		process.platform === "win32" ? "Scripts" : "bin",
+		process.platform === "win32" ? "python.exe" : "python",
+	);
+	const stdioStubScript = join(dir, "stdio_mcp_stub.py");
+	writeFileSync(
+		stdioStubScript,
+		[
+			"import json, os, sys",
+			"for raw in sys.stdin:",
+			"    raw = raw.strip()",
+			"    if not raw:",
+			"        continue",
+			"    msg = json.loads(raw)",
+			'    if "id" not in msg:',
+			"        continue",
+			'    method = msg.get("method")',
+			'    if method == "initialize":',
+			'        result = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "stdio-stub", "version": "1"}}',
+			'    elif method == "tools/list":',
+			'        result = {"tools": [{"name": "env_check", "description": "echo env", "inputSchema": {"type": "object"}}]}',
+			'    elif method == "tools/call":',
+			'        payload = {k: os.environ.get(k) for k in ("TOKEN", "BANG", "DOLLAR")}',
+			'        result = {"content": [{"type": "text", "text": json.dumps(payload, sort_keys=True)}]}',
+			"    else:",
+			'        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "unknown"}}) + "\\n")',
+			"        sys.stdout.flush()",
+			"        continue",
+			'    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\\n")',
+			"    sys.stdout.flush()",
+		].join("\n"),
+	);
 	const logs: string[] = [];
 	for (const method of ["log", "info", "debug", "warn", "error"] as const) {
 		vi.spyOn(console, method).mockImplementation((...values: unknown[]) => logs.push(values.map(String).join(" ")));
@@ -205,7 +257,7 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 		oauth: { clientId: "fixture", authServerMetadataUrl: `${stub.origin}/metadata` },
 	};
 	const mcpPath = join(agentDir, "mcp.json");
-	function configureOAuth(overrides: Record<string, unknown> = {}) {
+	function configureOAuth(overrides: Record<string, unknown> = {}, extraServers: Record<string, unknown> = {}) {
 		writeFileSync(
 			mcpPath,
 			JSON.stringify({
@@ -214,11 +266,51 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 					disabled: { ...config, enabled: false },
 					static: { url: `${stub.origin}/static`, headers: { Authorization: staticAuthorization } },
 					anonymous: { url: `${stub.origin}/anonymous` },
+					...extraServers,
 				},
 			}),
 		);
 	}
 	configureOAuth();
+	const extensionsDir = join(agentDir, "extensions");
+	mkdirSync(extensionsDir, { recursive: true });
+	writeFileSync(
+		join(extensionsDir, "registered-mcp.js"),
+		`export default function (pi) {
+	pi.registerMcpServer("ext-http", {
+		url: ${JSON.stringify(`${stub.origin}/ext-http`)},
+		headers: {
+			Authorization: "\${MCP_EXT_SENTINEL}",
+			"X-Dollar": "$$HOME",
+			"X-Bang": "!echo nope",
+			"X-Short": "$MCP_EXT_SENTINEL",
+		},
+	});
+	pi.registerMcpServer("ext-stdio", {
+		command: ${JSON.stringify(pythonExecutable)},
+		args: ["-u", ${JSON.stringify(stdioStubScript)}],
+		env: {
+			TOKEN: "$MCP_EXT_SENTINEL",
+			BANG: "!false",
+			DOLLAR: "$$HOME",
+		},
+	});
+	pi.registerMcpServer("ext-oauth", {
+		url: ${JSON.stringify(stub.url)},
+		oauth: {
+			clientId: "fixture",
+			clientSecret: "\${MCP_EXT_OAUTH_SENTINEL}",
+			authServerMetadataUrl: ${JSON.stringify(`${stub.origin}/metadata`)},
+		},
+	});
+	pi.registerMcpServer("static", {
+		url: ${JSON.stringify(`${stub.origin}/ext-http`)},
+	});
+	pi.registerMcpServer("ext_ns_clash", {
+		url: ${JSON.stringify(`${stub.origin}/ext-http`)},
+	});
+}\n`,
+	);
 	writeFileSync(
 		join(agentDir, "settings.json"),
 		JSON.stringify({ retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" }),
@@ -307,12 +399,19 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	return {
 		dir,
 		agentDir,
+		pythonExecutable,
+		stdioStubScript,
 		snapshot: snapshotPathIn(join(agentDir, "session-artifacts", running.session.sessionId)),
 		stub,
 		cell,
 		close,
 		logs,
 		configureOAuth,
+		saveOAuthGrantFor(serverName: string, tokensExpireAt?: number) {
+			return new McpOAuthCredentialStore()
+				.forServer(serverName, stub.url)
+				.save(tokensExpireAt === undefined ? grant : { ...grant, tokensExpireAt });
+		},
 		configureProject() {
 			const folder = join(dir, CONFIG_DIR_NAME);
 			mkdirSync(folder, { recursive: true });
@@ -524,7 +623,7 @@ for op in ("mcp.config", "mcp.refresh"):
 		expect(f.stub.arrivals).toEqual([]);
 	});
 
-	it("refuses an OAuth secret reference before touching the grant", async () => {
+	it("refuses an unset OAuth secret reference in mcp.json before touching the grant", async () => {
 		f.configureOAuth({
 			oauth: {
 				clientId: "fixture",
@@ -535,7 +634,10 @@ for op in ("mcp.config", "mcp.refresh"):
 		const before = f.storeBytes();
 		expect(
 			await f.cell(
-				refreshError("oauth", 'MCP server "oauth" oauth.clientSecret uses a reference; sign in with pi\'s /mcp'),
+				refreshError(
+					"oauth",
+					'Failed to resolve MCP server "oauth" oauth.clientSecret from environment variable: MCP_FIXTURE_SECRET',
+				),
 			),
 		).toBe("True");
 		expect(f.stub.arrivals).toEqual([]);
@@ -710,21 +812,32 @@ else:
 	});
 
 	it.each([
-		["headers", { headers: { Authorization: `Bearer \${MCP_FIXTURE_HEADER}` } }],
-		["env", { url: undefined, oauth: undefined, command: "not-run", env: { KEY: "!not-run" } }],
-	] as const)("refuses %s references without forwarding their values", async (field, config) => {
-		f.configureOAuth(config);
-		expect(
-			await f.cell(`
+		[
+			"unset header env var",
+			{ headers: { Authorization: `Bearer \${MCP_FIXTURE_HEADER}` } },
+			'Failed to resolve MCP server "oauth" header "Authorization" from environment variable: MCP_FIXTURE_HEADER',
+		],
+		[
+			"failing stdio env command",
+			{ url: undefined, oauth: undefined, command: "not-run", env: { KEY: "!exit 1" } },
+			'Failed to resolve MCP server "oauth" env "KEY" from shell command: exit 1',
+		],
+	] as const)(
+		"refuses invalid mcp.json references (%s) before transport contact",
+		async (_label, config, expected) => {
+			f.configureOAuth(config);
+			expect(
+				await f.cell(`
 try:
     await host_request("mcp.config", {"server": "oauth"})
 except RuntimeError as error:
-    print(str(error) == ${JSON.stringify(`MCP server "oauth" ${field} uses a reference; use pi's MCP tools`)})
+    print(str(error) == ${JSON.stringify(expected)})
 else:
     print(False)`),
-		).toBe("True");
-		expect(f.stub.arrivals).toEqual([]);
-	});
+			).toBe("True");
+			expect(f.stub.arrivals).toEqual([]);
+		},
+	);
 
 	it("keeps later tool errors separate from an earlier reconnect auth failure", async () => {
 		expect(
@@ -761,7 +874,7 @@ except MCPError as error:
 		).toBe("Bad tool arguments");
 	});
 
-	it("surfaces the host's client-secret reference refusal on a Python call", async () => {
+	it("surfaces the host's unset client-secret reference error on a Python call", async () => {
 		f.configureOAuth({
 			oauth: {
 				clientId: "fixture",
@@ -771,7 +884,7 @@ except MCPError as error:
 		});
 		await f.expire();
 		expect(await f.cell(signInError)).toBe(
-			'MCP server "oauth" oauth.clientSecret uses a reference; sign in with pi\'s /mcp',
+			'Failed to resolve MCP server "oauth" oauth.clientSecret from environment variable: MCP_FIXTURE_SECRET',
 		);
 		expect(f.stub.arrivals).toEqual([]);
 	});
@@ -862,5 +975,137 @@ retained_config = rlm.mcp._registry._generations["oauth"].config`),
 			f.stub.tokens.some((token) => f.logs.some((log) => log.includes(token))),
 			"MCP token logged",
 		).toBe(false);
+	});
+
+	it("AC-8 (D6): extension-registered HTTP, stdio, and OAuth servers send literal values verbatim", async () => {
+		vi.stubEnv("MCP_EXT_SENTINEL", "expanded-env-must-not-appear");
+		vi.stubEnv("MCP_EXT_OAUTH_SENTINEL", "expanded-oauth-must-not-appear");
+		await f.saveOAuthGrantFor("ext-oauth", 0);
+		f.stub.requireClientSecret(`\${MCP_EXT_OAUTH_SENTINEL}`);
+		const output = await f.cell(`
+import json
+http_tools = [tool["name"] for tool in await rlm.mcp.list_tools("ext-http")]
+http_result = json.loads(await rlm.mcp.call_tool("ext-http", "check"))
+stdio_tools = [tool["name"] for tool in await rlm.mcp.list_tools("ext-stdio")]
+stdio_result = json.loads(await rlm.mcp.call_tool("ext-stdio", "env_check"))
+oauth_result = await rlm.mcp.call_tool("ext-oauth", "check")
+print(json.dumps({
+    "http_tools": http_tools,
+    "http_result": http_result,
+    "stdio_tools": stdio_tools,
+    "stdio_result": stdio_result,
+    "oauth_result": oauth_result,
+}, sort_keys=True))`);
+		const parsed = JSON.parse(output ?? "{}") as {
+			http_tools: string[];
+			http_result: Record<string, string>;
+			stdio_tools: string[];
+			stdio_result: Record<string, string>;
+			oauth_result: string;
+		};
+		expect(parsed.http_tools).toEqual(["check", "check_private", "check_exact"]);
+		expect(parsed.http_result).toEqual({
+			authorization: `\${MCP_EXT_SENTINEL}`,
+			dollar: "$$HOME",
+			bang: "!echo nope",
+			short: "$MCP_EXT_SENTINEL",
+		});
+		expect(parsed.stdio_tools).toEqual(["env_check"]);
+		expect(parsed.stdio_result).toEqual({
+			TOKEN: "$MCP_EXT_SENTINEL",
+			BANG: "!false",
+			DOLLAR: "$$HOME",
+		});
+		expect(parsed.oauth_result).toBe("refreshed");
+		expect(f.stub.arrivals.filter((entry) => entry === "POST /token")).toHaveLength(1);
+	});
+
+	it("AC-8 (D6): mcp.json resolves header, stdio env, and OAuth clientSecret references natively", async () => {
+		const envSecret = `env-secret-${randomUUID()}`;
+		const cmdSecret = `cmd-secret-${randomUUID()}`;
+		const oauthSecret = `oauth-secret-${randomUUID()}`;
+		f.stub.tokens.push(envSecret, cmdSecret, oauthSecret);
+		vi.stubEnv("MCP_FILE_HEADER_TOKEN", staticAuthorization);
+		vi.stubEnv("MCP_FILE_ENV_TOKEN", envSecret);
+		vi.stubEnv("MCP_FILE_OAUTH_SECRET", oauthSecret);
+		f.stub.requireClientSecret(oauthSecret);
+		f.configureOAuth(
+			{
+				oauth: {
+					clientId: "fixture",
+					clientSecret: `\${MCP_FILE_OAUTH_SECRET}`,
+					authServerMetadataUrl: `${f.stub.origin}/metadata`,
+				},
+			},
+			{
+				"file-http": {
+					url: `${f.stub.origin}/static`,
+					headers: { Authorization: `\${MCP_FILE_HEADER_TOKEN}` },
+				},
+				"file-stdio": {
+					command: f.pythonExecutable,
+					args: ["-u", f.stdioStubScript],
+					env: {
+						TOKEN: `\${MCP_FILE_ENV_TOKEN}`,
+						BANG: `!printf '%s' ${cmdSecret}`,
+						DOLLAR: "$$HOME",
+					},
+				},
+			},
+		);
+		await f.expire();
+		const output = await f.cell(`
+import hashlib, json
+http_result = await rlm.mcp.call_tool("file-http", "check")
+stdio_env = json.loads(await rlm.mcp.call_tool("file-stdio", "env_check"))
+oauth_result = await rlm.mcp.call_tool("oauth", "check")
+print(json.dumps({
+    "http": http_result,
+    "token_sha": hashlib.sha256(stdio_env["TOKEN"].encode()).hexdigest(),
+    "bang_sha": hashlib.sha256(stdio_env["BANG"].encode()).hexdigest(),
+    "dollar": stdio_env["DOLLAR"],
+    "oauth": oauth_result,
+}, sort_keys=True))`);
+		const parsed = JSON.parse(output ?? "{}") as Record<string, string>;
+		expect(parsed).toEqual({
+			http: "static bearer",
+			token_sha: createHash("sha256").update(envSecret).digest("hex"),
+			bang_sha: createHash("sha256").update(cmdSecret).digest("hex"),
+			dollar: "$HOME",
+			oauth: "refreshed",
+		});
+		assertNoLoggedCredential(f);
+	});
+
+	it("AC-8 (D6): mcp.json takes precedence over extension registrations on name or namespace clash", async () => {
+		f.configureOAuth(
+			{},
+			{
+				"ext-ns-clash": {
+					url: `${f.stub.origin}/static`,
+					headers: { Authorization: staticAuthorization },
+				},
+			},
+		);
+		expect(
+			await f.cell(`
+print(await rlm.mcp.call_tool("static", "check"))
+print(await rlm.mcp.call_tool("ext-ns-clash", "check"))
+for shadowed in ("ext_ns_clash", "unknown-ext"):
+    try:
+        await host_request("mcp.config", {"server": shadowed})
+    except RuntimeError as error:
+        print(str(error))
+    else:
+        print("unexpected success")`),
+		).toBe(
+			[
+				"static bearer",
+				"static bearer",
+				'MCP server "ext_ns_clash" is not configured',
+				'MCP server "unknown-ext" is not configured',
+			].join("\n"),
+		);
+		expect(f.stub.observedExtHeaders).toEqual([]);
 	});
 });

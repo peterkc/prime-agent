@@ -7,6 +7,7 @@ import {
 	type ExtensionContext,
 	type ExtensionToolContext,
 	locationEnvironment,
+	type RegisteredMcpServer,
 	type ResolvedLocations,
 	resolveLocations,
 	type ToolDefinition,
@@ -70,13 +71,14 @@ class IpythonKernelProvisioner {
 		ctx: ExtensionContext,
 		hostHandlers: HostRequestHandlers | undefined,
 		getSkills: () => PythonSkillSpec[],
+		getMcpServers?: () => readonly RegisteredMcpServer[],
 	) {
 		this.cwd = ctx.cwd;
 		this.locations = resolveLocations();
 		this.getSkills = getSkills;
 		this.hostHandlers = {
 			...hostHandlers,
-			...mcpHostHandlers(ctx, this.locations.agent.path),
+			...mcpHostHandlers(ctx, this.locations.agent.path, getMcpServers),
 			...this.toolHostHandlers(),
 		};
 		this.sessionId = ctx.sessionManager.getSessionId();
@@ -467,7 +469,12 @@ export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHand
 	let stopped = false;
 	function getProvisioner(ctx: ExtensionContext): IpythonKernelProvisioner {
 		if (stopped) throw new Error("Python kernel is shutting down");
-		provisioner ??= new IpythonKernelProvisioner(ctx, hostHandlers, () => sessionPythonSkills(pi));
+		provisioner ??= new IpythonKernelProvisioner(
+			ctx,
+			hostHandlers,
+			() => sessionPythonSkills(pi),
+			() => pi.getMcpServers(),
+		);
 		return provisioner;
 	}
 	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));

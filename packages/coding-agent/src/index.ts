@@ -441,7 +441,12 @@ export {
 export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
 export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
 export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
-export { loadMcpConfig } from "./extensions/mcp/config.ts";
+export {
+	loadMcpConfig,
+	mcpNamespace,
+	resolveMcpOAuthClientSecret,
+	resolveMcpServerConfigValues,
+} from "./extensions/mcp/config.ts";
 export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
 export { createMcpAuthProvider, McpOAuthCredentialStore } from "./extensions/mcp/oauth.ts";
 export { createToolSearchExtension } from "./extensions/tool-search/index.ts";

@@ -4,24 +4,42 @@ import {
 	loadMcpConfig,
 	McpOAuthCredentialStore,
 	type McpServerConfig,
+	type McpServerEntry,
+	mcpNamespace,
+	type RegisteredMcpServer,
+	resolveMcpOAuthClientSecret,
+	resolveMcpServerConfigValues,
 } from "@earendil-works/pi-coding-agent";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 
-export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRequestHandlers {
-	function resolveServer(request: string, name: unknown) {
+export function mcpHostHandlers(
+	ctx: ExtensionContext,
+	agentDir: string,
+	getRegisteredServers?: () => readonly RegisteredMcpServer[],
+): HostRequestHandlers {
+	function findServerEntry(request: string, name: unknown): McpServerEntry {
 		if (typeof name !== "string" || !name.trim()) throw new Error(`${request} requires a server`);
 		const { servers } = loadMcpConfig({ agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
-		const entry = servers.find((server) => server.name === name);
+		let entry = servers.find((server) => server.name === name);
+		if (!entry) {
+			const registered = getRegisteredServers?.().find((server) => server.name === name);
+			if (registered && !servers.some((server) => mcpNamespace(server.name) === mcpNamespace(registered.name))) {
+				entry = {
+					name: registered.name,
+					config: registered.config,
+					source: registered.extensionPath,
+					scope: "extension",
+				};
+			}
+		}
 		if (!entry) throw new Error(`MCP server "${name}" is not configured`);
 		if (entry.config.enabled === false) throw new Error(`MCP server "${name}" is disabled`);
-		const { config } = entry;
-		return {
-			name,
-			config:
-				"url" in config
-					? { ...config, headers: literalConfigValues(name, "headers", config.headers) }
-					: { ...config, env: literalConfigValues(name, "env", config.env) },
-		};
+		return entry;
+	}
+
+	function resolveServer(request: string, name: unknown) {
+		const entry = findServerEntry(request, name);
+		return { entry, name: entry.name, config: resolveMcpServerConfigValues(entry) };
 	}
 
 	return {
@@ -42,20 +60,14 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 			}
 		},
 		"mcp.refresh": async ({ server, url: expectedUrl, staleAccessToken }) => {
-			const { name, config } = resolveServer("mcp.refresh", server);
+			const { entry, name, config } = resolveServer("mcp.refresh", server);
 			if (!usesOAuth(config)) throw new Error(`MCP server "${name}" does not use OAuth`);
 			const { url, oauth } = config;
 			if (expectedUrl !== url) throw new Error(`MCP server "${name}" changed endpoint`);
 			if (typeof staleAccessToken !== "string" || !staleAccessToken) {
 				throw new Error("mcp.refresh requires the access token observed by the caller");
 			}
-			const clientSecret =
-				oauth?.clientSecret === undefined
-					? undefined
-					: literalConfigValue(
-							oauth.clientSecret,
-							`MCP server "${name}" oauth.clientSecret uses a reference; sign in with pi's /mcp`,
-						);
+			const clientSecret = resolveMcpOAuthClientSecret(entry);
 			try {
 				const store = new McpOAuthCredentialStore().forServer(name, url);
 				const token = (await store.load())?.tokens?.access_token;
@@ -87,25 +99,6 @@ export function mcpHostHandlers(ctx: ExtensionContext, agentDir: string): HostRe
 			}
 		},
 	};
-}
-
-function literalConfigValue(value: string, referenceError: string): string {
-	if (value.startsWith("!")) throw new Error(referenceError);
-	// Match pi's resolve-config-value.ts grammar. Consume even invalid braced names
-	// as one literal, and do not rescan the result of a dollar escape.
-	return value.replace(
-		/\$(?:([$!])|([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})|\{[^}]*\})/g,
-		(match: string, escaped: string | undefined, reference: string | undefined) => {
-			if (reference !== undefined) throw new Error(referenceError);
-			return escaped ?? match;
-		},
-	);
-}
-
-function literalConfigValues(name: string, field: string, values: Record<string, string> | undefined) {
-	if (values === undefined) return undefined;
-	const message = `MCP server "${name}" ${field} uses a reference; use pi's MCP tools`;
-	return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, literalConfigValue(value, message)]));
 }
 
 function usesOAuth(config: McpServerConfig): config is Extract<McpServerConfig, { url: string }> {
