@@ -636,6 +636,7 @@ export class ClaudeSdkProvider {
 					tools: [],
 					settingSources: [],
 					strictMcpConfig: true,
+					settingsDelivery: "initialize",
 					settings: {
 						disableClaudeAiConnectors: true,
 						...(settings.transcriptRetentionDays === undefined

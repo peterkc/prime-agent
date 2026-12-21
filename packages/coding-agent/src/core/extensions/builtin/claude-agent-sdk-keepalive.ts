@@ -188,6 +188,7 @@ export async function runCacheBeat(
 				maxBudgetUsd: current.maxBudgetUsd,
 				debug: debugFile ? true : undefined,
 				debugFile,
+				settingsDelivery: "initialize",
 				settings: {
 					disableClaudeAiConnectors: true,
 					...(current.transcriptRetentionDays === undefined

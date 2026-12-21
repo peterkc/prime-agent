@@ -61,7 +61,7 @@ const provider = new ClaudeSdkProvider(process.argv[2], ({ options }) => {
 					message: { content: [{ type: "text", text: "test turn" }] },
 				};
 		})() as AsyncIterable<SDKMessage>,
-		{ initializationResult: async () => ({ claude_code_version: "2.1.325" }) },
+		{ initializationResult: async () => ({ claude_code_version: "2.1.327" }) },
 	);
 });
 try {

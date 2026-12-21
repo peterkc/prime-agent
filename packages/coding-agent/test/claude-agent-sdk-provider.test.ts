@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Type } from "typebox";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { getAgentDir } from "../src/config.js";
@@ -23,6 +24,7 @@ import { createAgentSessionFromServices, createAgentSessionServices } from "../s
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ClaudeSdkProvider } from "../src/core/extensions/builtin/claude-agent-sdk.js";
 import { profileExhaustion } from "../src/core/extensions/builtin/claude-agent-sdk-fallback.js";
+import { type ClaudeQuery, runCacheBeat } from "../src/core/extensions/builtin/claude-agent-sdk-keepalive.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { resolveCliModel } from "../src/core/model-resolver.js";
 import { providerStreamFailureDetails } from "../src/core/provider-retry.js";
@@ -80,7 +82,7 @@ type Fake = (args: Args) => AsyncIterable<unknown>;
 function fixture(
 	query: Fake,
 	initializationResult: () => Promise<{ claude_code_version?: string }> = async () => ({
-		claude_code_version: "2.1.248",
+		claude_code_version: "2.1.327",
 	}),
 ) {
 	const dir = mkdtempSync(join(getAgentDir(), "instance-"));
@@ -139,6 +141,7 @@ it.each([
 		tools: [],
 		settingSources: [],
 		strictMcpConfig: true,
+		settingsDelivery: "initialize",
 		settings: { disableClaudeAiConnectors: true },
 		verbatimPrompts: true,
 		maxTurns: 1,
@@ -361,7 +364,7 @@ it.each(["bad settings", "unsupported image"])("reports %s as invalid input", as
 	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
 });
 it.each([
-	["2.1.247", "reported: 2.1.247"],
+	["2.1.326", "reported: 2.1.326"],
 	[undefined, "cannot confirm the version"],
 ] as const)("refuses CLI version %s without yielding a prompt", async (version, detail) => {
 	let input: Promise<SDKUserMessage[]> | undefined;
@@ -377,7 +380,7 @@ it.each([
 	const msg = await f.provider.streamSimple(model, context).result();
 	expect(await input).toEqual([]);
 	expect(msg.stopReason).toBe("error");
-	expect(msg.errorMessage).toContain("2.1.248");
+	expect(msg.errorMessage).toContain("2.1.327");
 	expect(msg.errorMessage).toContain(detail);
 	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
 });
@@ -1022,7 +1025,7 @@ it.each([
 		vi
 			.fn()
 			.mockRejectedValueOnce(Error("control response closed"))
-			.mockResolvedValue({ claude_code_version: "2.1.248" }),
+			.mockResolvedValue({ claude_code_version: "2.1.327" }),
 	);
 	const reply = await f.provider.streamSimple(model, history).result();
 	if (replay) {
@@ -1931,7 +1934,7 @@ it.each([
 		},
 		async () => {
 			if (fail && scenario === "startup drain") throw Error("init rejected");
-			return { claude_code_version: "2.1.248" };
+			return { claude_code_version: "2.1.327" };
 		},
 	);
 	seedRecord(f.dir, profileSession, "one", pinned);
@@ -2068,7 +2071,7 @@ it("AC-16 AC-43 AC-44 keeps stored choices across provider restart and ignored r
 				folders.push(options.env?.CLAUDE_CONFIG_DIR);
 				yield* normalTurn();
 			})() as AsyncIterable<SDKMessage>,
-			{ initializationResult: async () => ({ claude_code_version: "2.1.325" }) },
+			{ initializationResult: async () => ({ claude_code_version: "2.1.327" }) },
 		),
 	);
 	for (const sessionId of [profileSession, "pinned", "new"])
@@ -2236,7 +2239,7 @@ function keepaliveFixture(
 ) {
 	const answerModel = vi.fn((requested: Options["model"]) => requested);
 	const beats: Array<{ at: number; options: Options; prompt: Promise<SDKUserMessage[]> }> = [];
-	const init = vi.fn(async () => ({ claude_code_version: "2.1.248" }));
+	const init = vi.fn(async () => ({ claude_code_version: "2.1.327" }));
 	const generate: Fake = ({ options }) =>
 		(async function* () {
 			if (options.persistSession === false) {
@@ -2285,6 +2288,28 @@ function keepaliveFixture(
 	configure(f, { cacheKeepalive: true, profiles: pair });
 	return { ...f, beats, init, answerModel };
 }
+it("uses explicit initialize settings delivery for a cache beat", async () => {
+	const f = keepaliveFixture();
+	const query = vi.fn<ClaudeQuery>(() => ({
+		initializationResult: f.init,
+		async *[Symbol.asyncIterator]() {
+			yield* [];
+		},
+	}));
+	await runCacheBeat(
+		query,
+		f.dir,
+		{ model: model.id, env: { CLAUDE_CONFIG_DIR: "/two" } },
+		"two",
+		true,
+		() => true,
+		() => new McpServer({ name: "fixture", version: "1" }),
+		new AbortController().signal,
+		Date.now() + beatInterval,
+	);
+	expect(query.mock.calls[0]?.[0].options.settingsDelivery).toBe("initialize");
+});
+
 async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
 	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
 	const id = h.session.sessionId;
@@ -2405,7 +2430,7 @@ it("AC-35 sends no prompt when keepalive is disabled during beat init", async ()
 		await endKeepaliveTurn(h, id);
 		f.init.mockImplementationOnce(async () => {
 			await init.promise;
-			return { claude_code_version: "2.1.248" };
+			return { claude_code_version: "2.1.327" };
 		});
 		await vi.advanceTimersByTimeAsync(beatInterval);
 		expect(f.beats).toHaveLength(1);
@@ -2510,7 +2535,7 @@ it.each([
 		if (change === "pin") expect(record(f.dir, id)).toEqual({ profile: "one", pinned: true });
 		if (change === "unpin") expect(record(f.dir, id)).toEqual({ profile: "two", pinned: false });
 		release.resolve();
-		init.resolve("2.1.248");
+		init.resolve("2.1.327");
 		await turn;
 		await vi.advanceTimersByTimeAsync(4 * beatInterval);
 		expect((await Promise.all(f.beats.map((beat) => beat.prompt))).flat()).toEqual([]);
@@ -2518,7 +2543,7 @@ it.each([
 		expect(readFileSync(recordPath(f.dir, id), "utf8")).toBe(saved);
 	} finally {
 		release.resolve();
-		init.resolve("2.1.248");
+		init.resolve("2.1.327");
 		try {
 			await turn;
 		} finally {
@@ -3170,7 +3195,7 @@ it.each(["only limit", "login", "update"])("AC-63 startup drain %s", async (mode
 		},
 		async () => {
 			if (++starts === 1) throw Error("startup rejected");
-			return { claude_code_version: "2.1.325" };
+			return { claude_code_version: "2.1.327" };
 		},
 	);
 	const profiles = ["one", "two"].map((name) => ({ name, config_dir: join(f.dir, name) }));
@@ -3533,7 +3558,7 @@ it("AC-68 an idle beat sends no prompt while a different session has cooled its 
 						yield rejected({ rateLimitType: "five_hour", resetsAt: resetIn(2 * hour) });
 					else yield* normalTurn();
 				})() as AsyncIterable<SDKMessage>,
-				{ initializationResult: async () => ({ claude_code_version: "2.1.325" }) },
+				{ initializationResult: async () => ({ claude_code_version: "2.1.327" }) },
 			),
 		);
 		seedRecord(f.dir, "cooling", "two");

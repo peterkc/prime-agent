@@ -339,9 +339,9 @@ it.each(["local", "daemon"] as const)("AC-27 shows the default login and limits 
 });
 
 it.each([
-	["2.1.324", true],
-	["2.1.325", false],
-	["2.1.326", false],
+	["2.1.346", true],
+	["2.1.347", false],
+	["2.1.348", false],
 	["bad", false],
 ] as const)("AC-50 shows version %s and older warning %s in Settings", async (version, warning) => {
 	const f = await fixture("available", version);
@@ -349,7 +349,7 @@ it.each([
 	await f.call();
 	const title = ui.select.mock.calls[1][0];
 	expect(title).toContain(version === "bad" ? "unknown" : version);
-	expect(title).toContain("2.1.325");
+	expect(title).toContain("SDK target: 2.1.347");
 	expect(/older/i.test(title)).toBe(warning);
 	if (version === "bad") expect(title).toMatch(/version.*(could not|did not|unrecognized)/is);
 });
