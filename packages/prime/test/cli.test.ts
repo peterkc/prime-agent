@@ -1201,9 +1201,11 @@ export default (pi) => {
 	);
 
 	it.each([
-		{ claim: "uses the selected mesh instead of the shared decoy", override: true },
-		{ claim: "adds only its own mesh records and leaves shared files unchanged", override: false },
-	])("AC-22: hosted startup $claim", async ({ override }) => {
+		{ claim: "uses the selected mesh instead of the shared decoy", mode: "selected" },
+		{ claim: "adds only its own mesh records and leaves shared files unchanged", mode: "default" },
+		{ claim: "refuses a malformed selected mesh without falling back", mode: "malformed" },
+	])("AC-22: hosted startup $claim", async ({ mode }) => {
+		const override = mode !== "default";
 		const shared = join(dir, ".prime", "agent");
 		const project = join(dir, "project", ".prime", "agent");
 		const defaultMesh = join(shared, "mesh");
@@ -1222,14 +1224,19 @@ export default (pi) => {
 				homeSocket: join(dir, "other.sock"),
 			}),
 		);
-		if (override) put(join(defaultMesh, "mesh.json"), "invalid fallback mesh config");
+		if (mode === "selected") put(join(defaultMesh, "mesh.json"), "invalid fallback mesh config");
 		mkdirSync(mesh, { recursive: true });
 		const auth = await createSpaceAuth("prime-fixture");
 		const port = await reserveLoopback();
 		const server = `nats://127.0.0.1:${port}`;
 		await startBroker(dir, auth, port, cleanups);
 		await bootstrapBroker(server, auth);
-		writeMeshConfig(mesh, auth, server);
+		if (mode === "malformed") {
+			writeMeshConfig(defaultMesh, auth, server);
+			put(join(mesh, "mesh.json"), "invalid selected mesh config");
+		} else {
+			writeMeshConfig(mesh, auth, server);
+		}
 		const executable = join(dir, "bin", process.platform === "win32" ? "cotal.cmd" : "cotal");
 		// Transport detection checks for an executable. The SDK, not this sentinel, uses the selected mesh.
 		put(executable, "#!/bin/sh\nexit 91\n");
@@ -1244,6 +1251,15 @@ export default (pi) => {
 		startDaemon(env);
 		const name = "hosted-fixture";
 		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model", "--name", name], env));
+		const status = JSON.parse(successful(["daemon", "status"], env));
+		expect(status).toMatchObject({ agentMessageTransport: "cotal" });
+		if (mode === "malformed") {
+			expect(status.meshError).toContain(join(mesh, "mesh.json"));
+			assertPreserved(shared, sharedBefore, ["auth.json", "models-store.json"]);
+			expect(snapshot(mesh)).toEqual(selectedBefore);
+			return;
+		}
+		expect(status.meshError).toBeUndefined();
 		const sessionFile = realpathSync(opened.sessionPath);
 		const { id } = JSON.parse(readFileSync(sessionFile, "utf8").split("\n")[0]);
 		const directoryRow = join(mesh, "directory", `${id}.json`);
@@ -1256,9 +1272,6 @@ export default (pi) => {
 			homeSocket: join(product, "daemon", "sdk-v1.sock"),
 			idOnly: false,
 		});
-		const status = JSON.parse(successful(["daemon", "status"], env));
-		expect(status).toMatchObject({ agentMessageTransport: "cotal" });
-		expect(status.meshError).toBeUndefined();
 		const ownRows = [
 			directoryRow,
 			join(mesh, "enrollments", `${id}.json`),
