@@ -1,8 +1,7 @@
-import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
-import { getAgentDir } from "../config.ts";
+import { type ResolvedLocations, resolveLocations, resolveSessionLocation, withResolvedLocations } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -15,14 +14,10 @@ import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
+import { resolveProjectTrusted } from "./project-trust.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
-import {
-	getDefaultSessionDir,
-	getDefaultSessionDirPath,
-	SessionManager,
-	type SessionStorageBackend,
-} from "./session-manager.ts";
+import { SessionManager, type SessionStorageBackend } from "./session-manager.ts";
 import {
 	applyToolModifiers,
 	DEFAULT_TOOL_NAMES,
@@ -44,6 +39,7 @@ import {
 	createWriteTool,
 	withFileMutationQueue,
 } from "./tools/index.ts";
+import { ProjectTrustStore } from "./trust-manager.ts";
 import { getBranchSelection } from "./virtual-models.ts";
 
 // Preserve the pre-0.81 fallback for extensions that construct Agent instances
@@ -109,7 +105,7 @@ export interface CreateAgentSessionOptions {
 	/** Only createAgentSession takes this backend; it refuses a session manager with a different backend. */
 	storage?: SessionStorageBackend;
 
-	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
+	/** Settings manager. By default, the SDK creates one using native project trust without a UI. */
 	settingsManager?: SettingsManager;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
@@ -157,12 +153,6 @@ export {
 	createPowerShellTool,
 };
 
-// Helper Functions
-
-function getDefaultAgentDir(): string {
-	return getAgentDir();
-}
-
 /**
  * Create an AgentSession with the specified options.
  *
@@ -183,44 +173,79 @@ function getDefaultAgentDir(): string {
  *   continueSession: true,
  * });
  *
- * // Full control
- * const loader = new DefaultResourceLoader({
- *   cwd: process.cwd(),
- *   agentDir: getAgentDir(),
- *   settingsManager: SettingsManager.create(),
- * });
+ * // Full control: use the same settings manager for discovery and the session.
+ * const cwd = process.cwd();
+ * const agentDir = getAgentDir();
+ * const settingsManager = SettingsManager.create(cwd, agentDir);
+ * const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
  * await loader.reload();
  * const { session } = await createAgentSession({
  *   model: myModel,
  *   tools: ["read", "bash"],
  *   resourceLoader: loader,
+ *   settingsManager,
  *   sessionManager: SessionManager.inMemory(),
  * });
  * ```
  */
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	const cwd = resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd());
-	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getDefaultAgentDir();
+	const locations = resolveLocations({ agentDir: options.agentDir });
+	return withResolvedLocations(locations, () => createSession(options, cwd, locations));
+}
+
+async function createSession(options: CreateAgentSessionOptions, cwd: string, locations: ResolvedLocations) {
+	const agentDir = locations.agent.path;
 	if (options.storage && options.sessionManager && options.sessionManager.storage !== options.storage) {
 		throw new Error("Session manager does not use the supplied storage backend");
 	}
 	let resourceLoader = options.resourceLoader;
+	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	const modelRuntime =
+		options.modelRuntime ??
+		(await ModelRuntime.create({
+			authPath: locations.files.auth.path,
+			modelsPath: locations.files.models.path,
+		}));
 
-	const authPath = options.agentDir ? join(agentDir, "auth.json") : undefined;
-	const modelsPath = options.agentDir ? join(agentDir, "models.json") : undefined;
-	const modelRuntime = options.modelRuntime ?? (await ModelRuntime.create({ authPath, modelsPath }));
-
-	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
-	const sessionManager =
-		options.sessionManager ??
-		(options.storage
-			? SessionManager.create(cwd, getDefaultSessionDirPath(cwd, agentDir), { storage: options.storage })
-			: SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir)));
-
+	function decideProjectTrust(extensionsResult?: LoadExtensionsResult) {
+		return resolveProjectTrusted({
+			cwd,
+			trustStore: new ProjectTrustStore(agentDir),
+			defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+			extensionsResult,
+			projectTrustContext: {
+				cwd,
+				mode: "rpc",
+				hasUI: false,
+				ui: {
+					select: async () => undefined,
+					confirm: async () => false,
+					input: async () => undefined,
+					notify: () => undefined,
+				},
+			},
+			onExtensionError: console.error,
+		});
+	}
 	if (!resourceLoader) {
-		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
-		await resourceLoader.reload();
+		const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+		await loader.reload(
+			options.settingsManager
+				? undefined
+				: { resolveProjectTrust: ({ extensionsResult }) => decideProjectTrust(extensionsResult) },
+		);
+		resourceLoader = loader;
 		time("resourceLoader.reload");
+	} else if (!options.settingsManager) {
+		settingsManager.setProjectTrusted(await decideProjectTrust());
+	}
+	let sessionManager = options.sessionManager;
+	if (!sessionManager) {
+		const selected = resolveSessionLocation(locations, cwd, settingsManager.getProjectSettings().sessionDir);
+		sessionManager = SessionManager.create(cwd, selected.layout === "flat" ? selected.path : undefined, {
+			storage: options.storage,
+		});
 	}
 
 	// Check if session has existing data to restore

@@ -60,6 +60,35 @@ function usage(manager: SessionManager): number {
 }
 
 describe("SessionManager host storage backend pi-n5ryg.4.12", () => {
+	it.each(["default", "off-root", "explicit default pathname"] as const)(
+		"keeps the session directory layout when hosted storage uses %s",
+		(mode) => {
+			const cwd = mkdtempSync(join(tmpdir(), "storage-layout-"));
+			onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+			vi.stubEnv("PI_AGENT_HOME", join(cwd, "product"));
+			onTestFinished(() => {
+				vi.unstubAllEnvs();
+			});
+			const { backend } = virtualStorage();
+			const defaultDir = SessionManager.create(cwd, undefined, { storage: backend }).getSessionDir();
+			const customDir =
+				mode === "off-root" ? join(cwd, "custom") : mode === "explicit default pathname" ? defaultDir : undefined;
+			const source = SessionManager.create(cwd, customDir, { storage: backend });
+			source.appendMessage(userMsg("hosted transcript"));
+			const path = source.getSessionFile()!;
+			// Like the daemon, an off-root reopen supplies the transcript but not its directory.
+			const reopened = SessionManager.open(
+				path,
+				mode === "explicit default pathname" ? customDir : undefined,
+				undefined,
+				backend,
+			);
+			const fork = SessionManager.forkFrom(path, cwd, customDir, { storage: backend });
+			expect([reopened.getCustomSessionDir(), fork.getCustomSessionDir()]).toEqual([customDir, customDir]);
+			expect(dirname(fork.getSessionFile()!)).toBe(customDir ?? defaultDir);
+		},
+	);
+
 	it.each(["active", "paused", "cleared"])("retains ordered state before the kept boundary (%s)", (goalStatus) => {
 		const f = fixture((manager) => {
 			manager.appendThinkingLevelChange("off");

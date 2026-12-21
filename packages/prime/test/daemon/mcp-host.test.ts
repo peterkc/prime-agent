@@ -190,6 +190,7 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	const agentDir = join(dir, "a");
 	mkdirSync(agentDir);
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
+	vi.stubEnv(`${ENV_PREFIX}_HOME`, join(dir, "product"));
 	const kernelVenv = `${ENV_PREFIX}_KERNEL_VENV`;
 	vi.stubEnv(kernelVenv, process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
 	const logs: string[] = [];
@@ -430,6 +431,22 @@ for dependency in ("mcp", "httpx2"):
         print("unavailable")
 print((await bash("printf kernel-ready")).output)`),
 		).toBe("unavailable\nunavailable\nkernel-ready");
+	});
+
+	it("AC-22: the Python MCP host uses the selected config rather than the shared default", async () => {
+		const config = join(f.dir, "alternate-mcp.json");
+		writeFileSync(config, JSON.stringify({ mcpServers: { override: { command: "marker-only" } } }));
+		vi.stubEnv(`${ENV_PREFIX}_MCP_CONFIG`, config);
+		expect(
+			await f.cell(`
+print((await host_request("mcp.config", {"server": "override"}))["command"])
+try:
+    await host_request("mcp.config", {"server": "oauth"})
+except RuntimeError as error:
+    assert "is not configured" in str(error)
+    print("default refused")
+`),
+		).toBe("marker-only\ndefault refused");
 	});
 
 	it("returns resolved config with the endpoint token, without connecting", async () => {

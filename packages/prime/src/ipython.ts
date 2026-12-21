@@ -5,7 +5,9 @@ import {
 	ENV_PREFIX,
 	type ExtensionAPI,
 	type ExtensionContext,
-	getAgentDir,
+	locationEnvironment,
+	type ResolvedLocations,
+	resolveLocations,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -22,7 +24,7 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import { kernelSetupHint, kernelVenv } from "./kernel-setup.ts";
+import { kernelSetupHint } from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
@@ -41,7 +43,7 @@ interface IpythonDetails {
 /** Owns one session's lazy kernel, restore and final flush. */
 class IpythonKernelProvisioner {
 	private readonly cwd: string;
-	private readonly agentDir: string;
+	private readonly locations: ResolvedLocations;
 	private readonly sessionId: string;
 	private readonly hostHandlers: HostRequestHandlers;
 	private readonly snapshotDir: string | undefined;
@@ -55,13 +57,13 @@ class IpythonKernelProvisioner {
 
 	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
 		this.cwd = ctx.cwd;
-		this.agentDir = getAgentDir();
-		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.agentDir) };
+		this.locations = resolveLocations();
+		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.locations.agent.path) };
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
 			ctx.sessionManager.getSessionFile() && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(this.sessionId)
-				? join(this.agentDir, "session-artifacts", this.sessionId)
+				? join(this.locations.sessionArtifacts, this.sessionId)
 				: undefined;
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
 			if (this.stopping) return;
@@ -103,8 +105,8 @@ class IpythonKernelProvisioner {
 
 	private async startKernel(): Promise<ReplKernelManager> {
 		const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
-		const override = process.env[variable];
-		const python = override || join(kernelVenv(), process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+		const { path: python, source } = this.locations.kernelPython;
+		const override = source === "environment";
 		const signal = this.startupAbort.signal;
 		const check = spawnHidden(python, ["-P", "-c", "import rlm.repl, dill"], {
 			cwd: this.cwd,
@@ -144,20 +146,23 @@ class IpythonKernelProvisioner {
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
-		// Both parents are in the user's agent tree, not shared/aged temp storage.
-		// Keep the parent: persisted sessions also use it for snapshots; in-memory kernels share it.
-		const orphanJournalParent = this.snapshotDir ?? join(this.agentDir, "kernel-journals");
+		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
 		const manager = new ReplKernelManager({
-			orphanJournalParent,
-			orphanJournalAgentDir: this.agentDir,
+			orphanJournalParent: this.locations.kernelJournals,
+			orphanJournalAgentDir: this.locations.product.path,
 			python,
 			cwd: this.cwd,
 			sessionId: this.sessionId,
 			env: {
 				NO_COLOR: "1",
-				PRIME_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
-				PRIME_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
-				...(shellPath ? { PRIME_AGENT_BASH_SHELL: shellPath } : {}),
+				...locationEnvironment(this.locations),
+				RLM_GLOBAL_HARNESS_STATE_DIR: this.locations.harness,
+				RLM_SESSION_DIR: this.snapshotDir,
+				RLM_HARNESS_STATE_DIR: undefined,
+				RLM_MAX_DEPTH: undefined,
+				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
+				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
+				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),
 			},
 			snapshot: this.snapshotDir
 				? { path: snapshotPathIn(this.snapshotDir), manifestPath: manifestPathIn(this.snapshotDir) }

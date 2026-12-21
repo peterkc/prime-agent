@@ -20,7 +20,6 @@ import { restoreStdout } from "../src/core/output-guard.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { main } from "../src/main.ts";
-import * as migrations from "../src/migrations.ts";
 
 const sourceResolverUrl = pathToFileURL(join(getPackageDir(), "src", "experimental", "source-resolver.ts")).href;
 
@@ -67,7 +66,7 @@ describe("startup with the project and user configuration in the same folder", (
 		"realpath failure",
 	] as const;
 	for (const override of ["cleared", "explicit"] as const) {
-		test.for(cases)(`refuses %s with ${override} agent override before settings or migrations`, async (name, ctx) => {
+		test.for(cases)(`refuses %s with ${override} agent override before settings`, async (name, ctx) => {
 			const root = mkdtempSync(join(tmpdir(), "pi-config-collision-"));
 			try {
 				const home = join(root, "home");
@@ -99,7 +98,6 @@ describe("startup with the project and user configuration in the same folder", (
 				const settings = vi.spyOn(SettingsManager, "create").mockImplementation(() => {
 					throw new Error("settings created before refusal");
 				});
-				const migrate = vi.spyOn(migrations, "runMigrations");
 				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 				vi.spyOn(console, "log").mockImplementation(() => {});
 				const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
@@ -113,7 +111,6 @@ describe("startup with the project and user configuration in the same folder", (
 					"Start in a project folder",
 				);
 				expect(settings).not.toHaveBeenCalled();
-				expect(migrate).not.toHaveBeenCalled();
 				expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
 				expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
 			} finally {
@@ -154,7 +151,7 @@ describe("startup with the project and user configuration in the same folder", (
 	});
 
 	test.each(["cleared", "explicit"] as const)(
-		"refuses a HOME session resumed from a project with %s agent override before HOME settings or migrations",
+		"refuses a HOME session resumed from a project with %s agent override before HOME settings",
 		async (override) => {
 			const root = mkdtempSync(join(tmpdir(), "pi-config-resume-"));
 			try {
@@ -177,7 +174,6 @@ describe("startup with the project and user configuration in the same folder", (
 					if (cwd === home) throw new Error("HOME settings created before refusal");
 					return SettingsManager.inMemory();
 				});
-				const migrate = vi.spyOn(migrations, "runMigrations");
 				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 				const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 					throw new Error(`process.exit(${code})`);
@@ -190,7 +186,6 @@ describe("startup with the project and user configuration in the same folder", (
 				expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(agentDir);
 				expect(settings).toHaveBeenCalledWith(project, agentDir, { projectTrusted: false });
 				expect(settings.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
-				expect(migrate.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
 				expect(readdirSync(home, { recursive: true }).sort()).toEqual(before);
 				expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
 				expect(readFileSync(sessionFile, "utf8")).toBe(sourceSession);
@@ -231,7 +226,6 @@ describe("startup with the project and user configuration in the same folder", (
 				if (cwd === home) throw new Error("HOME settings created before factory refusal");
 				return SettingsManager.inMemory();
 			});
-			const migrate = vi.spyOn(migrations, "runMigrations");
 			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 			let commandRan = false;
 			await main(
@@ -270,7 +264,6 @@ describe("startup with the project and user configuration in the same folder", (
 			expect(errors).toContain("Start in a project folder");
 			expect(process.exitCode).toBe(0);
 			expect(settings.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
-			expect(migrate.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
 			expect(readFileSync(settingsFile, "utf8")).toBe("{}");
 			expect(readFileSync(sessionFile, "utf8")).toBe(sourceSession);
 		} finally {
@@ -346,14 +339,12 @@ describe("startup with the project and user configuration in the same folder", (
 				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? join(root, CONFIG_DIR_NAME) : undefined);
 				vi.spyOn(process, "cwd").mockReturnValue(project);
 				const settings = vi.spyOn(SettingsManager, "create").mockReturnValue(SettingsManager.inMemory());
-				const migrate = vi.spyOn(migrations, "runMigrations");
 				const log = vi.spyOn(console, "log").mockImplementation(() => {});
 				vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 					throw new Error(`process.exit(${code})`);
 				}) as typeof process.exit);
 				await expect(main(["--version"])).rejects.toThrow("process.exit(0)");
 				expect(settings).toHaveBeenCalledWith(project, join(root, CONFIG_DIR_NAME), { projectTrusted: false });
-				expect(migrate).not.toHaveBeenCalled();
 				expect(log).toHaveBeenCalled();
 			} finally {
 				vi.restoreAllMocks();

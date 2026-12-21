@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ENV_AGENT_DIR } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
@@ -26,6 +26,7 @@ let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-unit-")));
 	vi.stubEnv(ENV_AGENT_DIR, dir);
+	vi.stubEnv("PI_AGENT_HOME", dir);
 });
 afterEach(async () => {
 	vi.useRealTimers();
@@ -99,6 +100,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"shutdown",
 				"create_thinking",
 				"list_children",
+				"matching_locations",
 			],
 		});
 		c.send("unknown", { type: "invalid" });
@@ -106,10 +108,60 @@ it("advertises commands and optional features and rejects unsupported requests b
 		c.send("cap", { type: "create", cwd: dir }, ["missing"]);
 		expect(await c.read()).toMatchObject({ id: "cap", code: "unsupported_capability" });
 		c.send("missing", { type: "prompt", activeSessionId: "missing", message: "missing" });
-		expect(await c.read()).toMatchObject({ id: "missing", code: "command_not_dispatched" });
+		expect(await c.read()).toMatchObject({ id: "missing", code: "location_mismatch" });
+		await expect(request({ type: "prompt", activeSessionId: "missing", message: "missing" })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+		});
 		expect(launch).not.toHaveBeenCalled();
 	} finally {
 		c.close();
+	}
+});
+
+it.each(["prompt", "restart", "wait_for_idle", "abort"] as const)(
+	"a mismatched %s cannot reopen a stopped worker",
+	async (type) => {
+		const launches: ChildProcess[] = [];
+		await start(() => {
+			const child = childFor();
+			launches.push(child);
+			return child;
+		});
+		const { activeSessionId } = await create();
+		const [child] = launches;
+		Object.assign(child, { connected: false, signalCode: "SIGKILL" });
+		child.emit("exit", null, "SIGKILL");
+		const before = readFileSync(roster(), "utf8");
+		vi.stubEnv(ENV_AGENT_DIR, join(dir, "different-agent"));
+		try {
+			await expect(
+				request(type === "prompt" ? { type, activeSessionId, message: "do not send" } : { type, activeSessionId }),
+			).rejects.toMatchObject({ code: "location_mismatch" });
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			expect(launches).toHaveLength(1);
+			expect(readFileSync(roster(), "utf8")).toBe(before);
+		} finally {
+			vi.stubEnv(ENV_AGENT_DIR, dir);
+		}
+	},
+);
+
+it("the interpreter matches before worker creation, but listing only selects the socket", async () => {
+	const launch = vi.fn(() => childFor());
+	await start(launch);
+	const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
+	vi.stubEnv(variable, process.execPath);
+	try {
+		await expect(create()).rejects.toMatchObject({
+			code: "location_mismatch",
+			message: expect.stringContaining("kernelPython"),
+		});
+		vi.stubEnv(variable, join(dir, "missing-interpreter"));
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		expect(launch).not.toHaveBeenCalled();
+		expect(existsSync(roster())).toBe(false);
+	} finally {
+		vi.stubEnv(variable, undefined);
 	}
 });
 

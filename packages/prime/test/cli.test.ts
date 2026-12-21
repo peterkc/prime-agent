@@ -1,18 +1,40 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
-import { ENV_AGENT_DIR, ModelRuntime, main } from "@earendil-works/pi-coding-agent";
+import {
+	ENV_AGENT_DIR,
+	ModelRuntime,
+	main,
+	ProjectTrustStore,
+	resolveLocations,
+	SessionManager,
+	withResolvedLocations,
+} from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { workerLocationFrame } from "../src/daemon/protocol.ts";
 
 const provider = "openai-codex";
 const freshCredential: OAuthCredential = {
@@ -322,4 +344,1030 @@ describe("CLI HTTP dispatcher", () => {
 			expect(fixture.tunneled).toEqual([fixture.authority]);
 		},
 	);
+});
+
+it("the packaged entry does not inherit RLM_MAX_DEPTH", async () => {
+	vi.stubEnv("RLM_MAX_DEPTH", "0");
+	let seen: string | undefined = "not called";
+	await run([], async () => {
+		seen = process.env.RLM_MAX_DEPTH;
+	});
+	expect(seen).toBeUndefined();
+});
+
+it("reports the stack of a non-daemon startup error", async () => {
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	function failDuringStartup(): never {
+		throw new Error("fixture startup error");
+	}
+	await run([], async () => failDuringStartup());
+	expect(process.exitCode).toBe(1);
+	const logged = log.mock.calls[0]?.[0];
+	expect(logged).toBeInstanceOf(Error);
+	expect(logged.stack).toContain("at failDuringStartup");
+});
+
+// Only stop a hung test or launch. The assertions use process results, never elapsed time.
+const LAUNCH_HANG_GUARD_MS = 90_000;
+const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
+// A clean npm ci runs before build:offline and does not link bins whose targets do not exist yet.
+const primeManifest = new URL("../package.json", import.meta.url);
+const primePackage = JSON.parse(readFileSync(primeManifest, "utf8"));
+const binEntry = fileURLToPath(new URL(primePackage.bin["pi-agent"], primeManifest));
+const buildVersion = primePackage.version;
+
+function put(path: string, data: string): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, data);
+}
+
+function launch(
+	args: string[],
+	extra: NodeJS.ProcessEnv = {},
+	input = "",
+	cwd = join(dir, "project"),
+	entry = binEntry,
+) {
+	mkdirSync(cwd, { recursive: true });
+	return spawnSync(process.execPath, [entry, ...args], {
+		cwd,
+		env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir, ...extra },
+		encoding: "utf8",
+		input,
+		timeout: LAUNCH_HANG_GUARD_MS,
+	});
+}
+
+function successful(args: string[], env?: NodeJS.ProcessEnv, input?: string, cwd?: string): string {
+	const result = launch(args, env, input, cwd);
+	expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+	return result.stdout;
+}
+
+function seedModel(agent: string): void {
+	put(
+		join(agent, "models.json"),
+		JSON.stringify({
+			providers: {
+				fixture: {
+					baseUrl: "http://127.0.0.1:1/v1",
+					api: "openai-completions",
+					apiKey: "test-only",
+					models: [{ id: "fixture-model" }],
+				},
+			},
+		}),
+	);
+}
+
+function extensionAt(root: string, name: string): void {
+	put(
+		join(root, `${name}.ts`),
+		`export default (pi) => pi.registerCommand(${JSON.stringify(name)}, { description: "Fixture", handler: async () => {} });`,
+	);
+}
+
+function rpcData(type: "get_commands" | "get_state", args: string[], env: NodeJS.ProcessEnv = {}) {
+	const out = successful(
+		["--mode", "rpc", "--model", "fixture-model", ...args],
+		env,
+		`${JSON.stringify({ type, id: "inspect" })}\n`,
+	);
+	const row = out
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line))
+		.find((event) => event.id === "inspect");
+	expect(row).toMatchObject({ success: true });
+	return row.data;
+}
+
+function commands(env: NodeJS.ProcessEnv, args: string[] = []): string[] {
+	return rpcData("get_commands", ["--no-session", ...args], env).commands.map((entry: { name: string }) => entry.name);
+}
+
+function hostedObservation(extensions: string, env: NodeJS.ProcessEnv): unknown {
+	const observed = join(dir, "hosted-observation.json");
+	put(
+		join(extensions, "observe.ts"),
+		`
+import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", async (_event, ctx) => {
+    writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+        model: ctx.model?.id,
+        fixtureAuth: (await ctx.modelRegistry.getApiKeyForProvider("openai")) === "fixture",
+        commands: pi.getCommands().map(command => command.name),
+    }));
+});`,
+	);
+	startDaemon(env);
+	successful(["daemon", "create", "--model", "fixture-model"], env);
+	return JSON.parse(readFileSync(observed, "utf8"));
+}
+
+function filesUnder(root: string): string[] {
+	if (!existsSync(root)) return [];
+	return readdirSync(root, { recursive: true, withFileTypes: true })
+		.filter((file) => file.isFile())
+		.map((file) => relative(root, join(file.parentPath, file.name)))
+		.sort();
+}
+
+function snapshot(root: string): Record<string, string> {
+	return Object.fromEntries(filesUnder(root).map((file) => [file, readFileSync(join(root, file), "utf8")]));
+}
+
+function assertPreserved(root: string, before: Record<string, string>, created: string[] = []): void {
+	const after = snapshot(root);
+	for (const file of created) delete after[file];
+	expect(after).toEqual(before);
+}
+
+function startDaemon(env: NodeJS.ProcessEnv, options: string[] = [], cwd?: string): void {
+	expect(JSON.parse(successful([...options, "daemon", "start"], env, undefined, cwd))).toMatchObject({
+		pid: expect.any(Number),
+	});
+	cleanups.push(async () => {
+		successful(["daemon", "stop"], env);
+	});
+}
+
+function seedProject(root: string, sessionDir: string) {
+	put(join(root, "settings.json"), JSON.stringify({ theme: "light", sessionDir }));
+	put(join(root, "commands", "legacy.md"), "Must not move to prompts.\n");
+	put(join(root, "prompts", "project-prompt.md"), "Project prompt\n");
+	put(
+		join(root, "skills", "project-skill", "SKILL.md"),
+		"---\nname: project-skill\ndescription: Project fixture\n---\nSkill\n",
+	);
+	extensionAt(join(root, "extensions"), "project-extension");
+}
+
+function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: NodeJS.ProcessEnv = {}) {
+	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
+	const terminal = `
+import errno, os, pty, struct, sys, termios, fcntl
+prompt = sys.argv[1].encode()
+keys = sys.argv[2].encode()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[3], sys.argv[3:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+rendered = b""
+try:
+    while True:
+        data = os.read(fd, 65536)
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        if prompt:
+            rendered += data
+            if prompt in rendered:
+                os.write(fd, keys)
+                prompt = b""
+except OSError as error:
+    if error.errno != errno.EIO:
+        raise
+finally:
+    os.close(fd)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+	const cwd = join(dir, "project");
+	mkdirSync(cwd, { recursive: true });
+	return spawnSync(python, ["-c", terminal, selectWhen, keys, process.execPath, binEntry, ...args], {
+		cwd,
+		env: {
+			PATH: process.env.PATH,
+			USER: process.env.USER,
+			HOME: dir,
+			TMPDIR: dir,
+			TERM: "xterm-256color",
+			COLORTERM: "truecolor",
+			PI_STARTUP_BENCHMARK: "1",
+			...extra,
+		},
+		encoding: "utf8",
+		timeout: LAUNCH_HANG_GUARD_MS,
+	});
+}
+
+// test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
+describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	it.each(["unset", "legacy"])("AC-21/22: uses the product socket and real worker with %s overrides", (mode) => {
+		const shared = join(dir, ".prime", "agent");
+		const product = join(dir, ".pi-agent");
+		const oldSocket = join(shared, "daemon", "sdk-v1.sock");
+		const oldCommand = join(dir, "bin", "prime-agent");
+		put(oldCommand, "#!/bin/sh\nprintf 'other build marker\\n'\n");
+		chmodSync(oldCommand, 0o700);
+		put(oldSocket, "other route marker");
+		put(join(shared, "oauth.json"), '{"openai-codex":{"access":"legacy-shape"}}');
+		put(join(shared, "settings.json"), '{"agentMessageTransport":"native"}');
+		seedModel(shared);
+		const decoy = join(dir, "refused-sessions");
+		const project = join(dir, "project", ".prime", "agent");
+		seedProject(project, decoy);
+		const before = snapshot(shared);
+		const projectBefore = snapshot(project);
+		const env =
+			mode === "legacy"
+				? {
+						PRIME_AGENT_CODING_AGENT_DIR: join(dir, "old-agent"),
+						PRIME_AGENT_HOME: join(dir, "old-home"),
+						RLM_MAX_DEPTH: "foreign-depth",
+					}
+				: {};
+		expect(successful(["--version"], env).trim()).toBe(buildVersion);
+		expect(successful(["--help"], env)).toContain("pi-agent");
+		expect(commands(env)).not.toContain("project-extension");
+		assertPreserved(shared, before, ["auth.json", "models-store.json"]);
+		startDaemon(env);
+		const descriptor = JSON.parse(
+			successful(["daemon", "create", "--model", "fixture-model", "--name", "marked"], env),
+		);
+		const status = JSON.parse(successful(["daemon", "status"], env));
+		expect(status).toMatchObject({
+			agentMessageTransport: "native",
+			sessions: [{ name: "marked", state: "running", workerPid: expect.any(Number) }],
+		});
+		// Observe the worker-owned transcript and the supervisor-owned roster after the create acknowledgment.
+		expect(descriptor.sessionPath).toContain(`${join(product, "sessions")}/`);
+		expect(readFileSync(descriptor.sessionPath, "utf8")).toContain("marked");
+		expect(statSync(join(product, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
+		expect(JSON.parse(readFileSync(join(product, "daemon", "roster.json"), "utf8"))).toMatchObject([
+			{ name: "marked", sessionPath: descriptor.sessionPath },
+		]);
+		assertPreserved(shared, before, ["auth.json", "models-store.json"]);
+		expect(readFileSync(oldSocket, "utf8")).toBe("other route marker");
+		expect(execFileSync(oldCommand, ["--version"], { encoding: "utf8" }).trim()).toBe("other build marker");
+		expect(existsSync(join(dir, "old-home"))).toBe(false);
+		expect(existsSync(decoy)).toBe(false);
+		assertPreserved(project, projectBefore);
+	});
+
+	it.each(["flag wins", "product home", "session folder"])(
+		"AC-22: independently routes shared and private state via %s",
+		(mode) => {
+			const shared = mode === "flag wins" ? join(dir, "selected-agent") : join(dir, ".prime", "agent");
+			const product = mode === "product home" ? join(dir, "selected-product") : join(dir, ".pi-agent");
+			const decoy = join(dir, "env-agent");
+			const env: NodeJS.ProcessEnv = {};
+			const options: string[] = [];
+			if (mode === "flag wins") {
+				env.PI_AGENT_CODING_AGENT_DIR = decoy;
+				options.push("--agent-dir", shared);
+			}
+			if (mode === "product home") env.PI_AGENT_HOME = product;
+			if (mode === "session folder") env.PI_AGENT_CODING_AGENT_SESSION_DIR = join(dir, "selected-sessions");
+			put(join(shared, "settings.json"), '{"agentMessageTransport":"native"}');
+			seedModel(shared);
+			extensionAt(join(shared, "extensions"), "global-extension");
+			expect(commands(env, options)).toContain("global-extension");
+			startDaemon(env, options);
+			const opened = JSON.parse(successful([...options, "daemon", "create", "--model", "fixture-model"], env));
+			expect(opened.sessionPath).toContain(`${env.PI_AGENT_CODING_AGENT_SESSION_DIR ?? join(product, "sessions")}/`);
+			expect(statSync(join(product, "daemon", "sdk-v1.sock")).isSocket()).toBe(true);
+			expect(existsSync(decoy)).toBe(false);
+			expect(existsSync(join(shared, "daemon"))).toBe(false);
+		},
+	);
+
+	it("AC-22: --continue in a shared session directory stays in the current project", () => {
+		const cwd = join(dir, "project");
+		const other = join(dir, "other-project");
+		const sessions = join(dir, "flat-sessions");
+		const env = { PI_AGENT_CODING_AGENT_SESSION_DIR: sessions };
+		seedModel(join(dir, ".prime", "agent"));
+		for (const folder of [cwd, other]) mkdirSync(folder);
+		const own = SessionManager.create(cwd, sessions);
+		own.appendMessage({ role: "user", content: "own-project", timestamp: 0 });
+		const foreign = SessionManager.create(other, sessions);
+		foreign.appendMessage({ role: "user", content: "other-project", timestamp: 0 });
+		utimesSync(own.getSessionFile()!, 1, 1);
+		utimesSync(foreign.getSessionFile()!, 2, 2);
+		expect(rpcData("get_state", ["--continue"], env)).toMatchObject({ sessionFile: own.getSessionFile() });
+	});
+
+	it("AC-22: reports an ignored shared sessionDir once and selects the private directory", () => {
+		const shared = join(dir, ".prime", "agent");
+		const ignored = join(dir, "ignored");
+		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
+		seedModel(shared);
+		const result = launch(["--mode", "rpc", "--model", "fixture-model"], {}, '{"type":"get_state"}\n');
+		expect(result.status, result.stderr).toBe(0);
+		const state = result.stdout
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line))
+			.find((event) => event.command === "get_state");
+		expect(state).toMatchObject({
+			success: true,
+			data: { sessionFile: expect.stringContaining(join(dir, ".pi-agent", "sessions")) },
+		});
+		const notices = result.stderr.split("\n").filter((line) => line.includes("Ignoring sessionDir"));
+		expect(notices).toHaveLength(1);
+		for (const option of ["--session-dir", "PI_AGENT_CODING_AGENT_SESSION_DIR", "PI_AGENT_SETTINGS_FILE"]) {
+			expect(notices[0]).toContain(option);
+		}
+		expect(existsSync(ignored)).toBe(false);
+	});
+
+	it("AC-22: refuses an empty --session-dir instead of using the environment directory", () => {
+		const fallback = join(dir, "fallback");
+		const result = launch(["--session-dir", "", "--version"], { PI_AGENT_CODING_AGENT_SESSION_DIR: fallback });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr).toContain("--session-dir must name a directory");
+		expect(existsSync(fallback)).toBe(false);
+	});
+
+	it("AC-22: the coding-agent entry reports a LocationError without a stack", () => {
+		const manifest = new URL("../../coding-agent/package.json", import.meta.url);
+		const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+		const entry = fileURLToPath(new URL(pkg.bin.pi, manifest));
+		const result = launch(["--version"], { PI_AGENT_MODELS_FILE: join(dir, "missing.json") }, "", undefined, entry);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toMatch(/^PI_AGENT_MODELS_FILE must name an accessible input file:[^\r\n]+$/);
+	});
+
+	it("prints the daemon connection error on one line", () => {
+		const result = launch(["daemon", "list"]);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toMatch(/^Error: connect ENOENT [^\r\n]*sdk-v1\.sock$/);
+	});
+
+	it("AC-22: a session directory flag wins even when the environment directory is invalid", () => {
+		const shared = join(dir, ".prime", "agent");
+		const wrong = join(dir, "not-a-directory");
+		const selected = join(dir, "cli-sessions");
+		put(wrong, "marker");
+		seedModel(shared);
+		expect(
+			rpcData("get_state", ["--session-dir", selected], { PI_AGENT_CODING_AGENT_SESSION_DIR: wrong }),
+		).toMatchObject({
+			sessionFile: expect.stringContaining(`${selected}/`),
+		});
+		expect(readFileSync(wrong, "utf8")).toBe("marker");
+	});
+
+	it.each([true, false, "blank"] as const)(
+		"AC-22: only direct startup considers project settings before AC-9 (%s)",
+		(mode) => {
+			const cwd = join(dir, "project");
+			const shared = join(dir, ".prime", "agent");
+			const target = join(cwd, "local-sessions");
+			const product = join(dir, ".pi-agent", "sessions");
+			seedModel(shared);
+			put(
+				join(cwd, ".prime", "agent", "settings.json"),
+				JSON.stringify({ sessionDir: mode === "blank" ? " " : "./local-sessions" }),
+			);
+			new ProjectTrustStore(shared).set(cwd, mode !== false);
+			const expected = mode === true ? target : product;
+			expect(rpcData("get_state", [])).toMatchObject({ sessionFile: expect.stringContaining(`${expected}/`) });
+			// Launch outside the session cwd; relative settings must still resolve from the session cwd.
+			startDaemon({}, [], join(dir, "daemon-launch"));
+			const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+			expect(opened.sessionPath).toContain(`${product}/`);
+			const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId]));
+			expect(restarted.sessionPath).toBe(opened.sessionPath);
+			expect(existsSync(target)).toBe(false);
+		},
+	);
+
+	it("AC-22: the final native refusal defeats a saved approval before a fork writes", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const target = join(cwd, "project-transcripts");
+		seedModel(shared);
+		put(join(cwd, ".prime", "agent", "settings.json"), JSON.stringify({ sessionDir: target }));
+		new ProjectTrustStore(shared).set(cwd, true);
+		const visits = join(dir, "trust-visits");
+		put(
+			join(shared, "extensions", "project-trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", () => {
+	appendFileSync(${JSON.stringify(visits)}, "decision\\n");
+	return { trusted: "no", remember: true };
+});`,
+		);
+		const original = SessionManager.create(cwd, join(dir, "source"));
+		original.appendMessage({ role: "user", content: "fork fixture", timestamp: 0 });
+		const selected = rpcData("get_state", ["--fork", original.getSessionFile()!]);
+		expect(selected.sessionFile).toContain(`${join(dir, ".pi-agent", "sessions")}/`);
+		expect(existsSync(selected.sessionFile)).toBe(true);
+		expect(existsSync(target)).toBe(false);
+		expect(readFileSync(visits, "utf8")).toBe("decision\n");
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(false);
+	});
+
+	it("AC-22: rejects an absent session without saving early trust, then shares startup extension events on open", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const project = join(cwd, ".prime", "agent");
+		const target = join(cwd, "project-sessions");
+		const trustPath = join(shared, "trust.json");
+		const decisions = join(dir, "trust-decisions");
+		const receipt = join(dir, "event-receipt");
+		seedModel(shared);
+		put(join(project, "settings.json"), JSON.stringify({ sessionDir: target }));
+		new ProjectTrustStore(shared).set(cwd, false);
+		const trustBefore = readFileSync(trustPath);
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => {
+	pi.on("project_trust", () => {
+		appendFileSync(${JSON.stringify(decisions)}, "decision\\n");
+		return { trusted: "yes", remember: true };
+	});
+	pi.events.on("rebrand:ready", (data) => appendFileSync(${JSON.stringify(receipt)}, data));
+};`,
+		);
+		put(
+			join(project, "extensions", "publish.ts"),
+			`
+export default (pi) => pi.on("session_start", () => pi.events.emit("rebrand:ready", "project ready"));`,
+		);
+		const absent = launch(["--mode", "rpc", "--session", "does-not-exist"]);
+		expect(absent.status, absent.stderr).toBe(1);
+		expect(absent.stderr).toContain("No session found matching");
+		expect(readFileSync(decisions, "utf8")).toBe("decision\n");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(target)).toBe(false);
+		expect(existsSync(receipt)).toBe(false);
+
+		const invalidModel = launch(["--mode", "rpc", "--model", "missing-model"]);
+		expect(invalidModel.status, invalidModel.stderr).toBe(1);
+		expect(invalidModel.stderr).toContain("missing-model");
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(receipt)).toBe(false);
+
+		const other = join(dir, "other-project");
+		mkdirSync(other);
+		const source = SessionManager.create(other, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(readFileSync(trustPath)).toEqual(trustBefore);
+		expect(existsSync(receipt)).toBe(false);
+
+		expect(rpcData("get_state", []).sessionFile).toContain(`${target}/`);
+		expect(readFileSync(receipt, "utf8")).toBe("project ready");
+		expect(readFileSync(decisions, "utf8")).toBe("decision\n".repeat(4));
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(true);
+	});
+
+	it("AC-22: opening a transcript through a project alias keeps the startup trust decision", () => {
+		const cwd = join(dir, "project");
+		const alias = join(dir, "project-alias");
+		const shared = join(dir, ".prime", "agent");
+		const receipts = join(dir, "trust-decisions");
+		seedModel(shared);
+		mkdirSync(cwd);
+		symlinkSync(cwd, alias, "dir");
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", ({ cwd }) => {
+	appendFileSync(${JSON.stringify(receipts)}, cwd + "\\n");
+	return { trusted: "yes", remember: true };
+});`,
+		);
+		const source = SessionManager.create(alias, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(
+			readFileSync(receipts, "utf8")
+				.trim()
+				.split("\n")
+				.map((path) => realpathSync(path)),
+		).toEqual([realpathSync(cwd)]);
+		expect(new ProjectTrustStore(shared).get(cwd)).toBe(true);
+	});
+
+	it("AC-22: opening a different project does not decide trust in the startup cwd without a sessionDir", () => {
+		const start = join(dir, "project");
+		const other = join(dir, "other-project");
+		const shared = join(dir, ".prime", "agent");
+		const visits = join(dir, "trust-probed-cwds");
+		seedModel(shared);
+		put(join(start, ".prime", "agent", "settings.json"), '{"theme":"light"}');
+		put(join(other, ".prime", "agent", "settings.json"), "{}");
+		put(
+			join(shared, "extensions", "trust.ts"),
+			`
+import { appendFileSync } from "node:fs";
+export default (pi) => pi.on("project_trust", ({ cwd }) => {
+	appendFileSync(${JSON.stringify(visits)}, cwd + "\\n");
+	return { trusted: "no" };
+});`,
+		);
+		const source = SessionManager.create(other, join(dir, "source"));
+		source.appendMessage({ role: "user", content: "existing history", timestamp: 0 });
+		expect(rpcData("get_state", ["--session", source.getSessionFile()!]).sessionFile).toBe(source.getSessionFile());
+		expect(readFileSync(visits, "utf8")).toBe(`${other}\n`);
+	});
+
+	it("AC-22: an unselected shared sessionDir cannot move direct or hosted transcripts", () => {
+		const shared = join(dir, ".prime", "agent");
+		const ignored = join(dir, "shared-transcripts");
+		seedModel(shared);
+		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
+		const root = join(dir, ".pi-agent", "sessions");
+		expect(rpcData("get_state", []).sessionFile).toContain(`${root}/`);
+		startDaemon({});
+		const hosted = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+		expect(hosted.sessionPath).toContain(`${root}/`);
+		expect(existsSync(ignored)).toBe(false);
+	});
+
+	it.each(["original-sessions", null])(
+		"keeps the bound session selector %j when forming a worker frame",
+		(snapshot) => {
+			const settings = join(dir, "selected-settings.json");
+			put(settings, snapshot === null ? "{}" : JSON.stringify({ sessionDir: snapshot }));
+			vi.stubEnv("PI_AGENT_SETTINGS_FILE", settings);
+			const locations = resolveLocations();
+			withResolvedLocations(
+				locations,
+				() => {
+					put(settings, '{"sessionDir":"edited-sessions"}');
+					expect(workerLocationFrame(locations).sessionSetting).toBe(snapshot ?? undefined);
+				},
+				snapshot,
+			);
+			expect(workerLocationFrame(locations).sessionSetting).toBe("edited-sessions");
+		},
+	);
+
+	it("AC-22: the worker keeps the accepted flat layout if selected settings change before it opens", () => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const settings = join(dir, "selected-settings.json");
+		const observed = join(dir, "opened-layout.json");
+		vi.stubEnv("PI_AGENT_HOME", join(dir, ".pi-agent"));
+		const target = SessionManager.create(cwd).getSessionDir();
+		put(settings, JSON.stringify({ sessionDir: target, agentMessageTransport: "native" }));
+		seedModel(shared);
+		put(
+			join(shared, "extensions", "edit-selected-settings.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default (pi) => {
+	// The supervisor has already accepted the request and sent this worker its open command.
+	writeFileSync(${JSON.stringify(settings)}, '{"agentMessageTransport":"native"}');
+	pi.on("session_start", (_event, ctx) => writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+		directory: ctx.sessionManager.getSessionDir(),
+		isDefault: ctx.sessionManager.usesDefaultSessionDir(),
+	})));
+};`,
+		);
+		const env = { PI_AGENT_SETTINGS_FILE: settings };
+		startDaemon(env);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(dirname(opened.sessionPath)).toBe(target);
+		expect(readFileSync(settings, "utf8")).toBe('{"agentMessageTransport":"native"}');
+		expect(JSON.parse(readFileSync(observed, "utf8"))).toEqual({ directory: target, isDefault: false });
+	});
+
+	it("AC-22: a relative sessionDir in an explicitly selected settings file uses the descriptor cwd", () => {
+		const settings = join(dir, "selected-settings.json");
+		const cwd = join(dir, "project");
+		const alternate = join(dir, "other-cwd");
+		put(settings, '{"sessionDir":"./selected-transcripts"}');
+		mkdirSync(join(cwd, "resources"), { recursive: true });
+		put(join(alternate, "resources"), "not a directory in the requesting shell");
+		seedModel(join(dir, ".prime", "agent"));
+		const env = { PI_AGENT_SETTINGS_FILE: settings, PI_AGENT_PROJECT_DIR: "resources" };
+		const target = join(cwd, "selected-transcripts");
+		expect(rpcData("get_state", [], env).sessionFile).toContain(`${target}/`);
+		startDaemon(env, [], alternate);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(opened.sessionPath).toContain(`${target}/`);
+		const restarted = JSON.parse(successful(["daemon", "restart", opened.activeSessionId], env, "", alternate));
+		expect(restarted.sessionPath).toBe(opened.sessionPath);
+		expect(readFileSync(join(alternate, "resources"), "utf8")).toContain("not a directory");
+	});
+
+	it.each([
+		["--mode", "rpc"],
+		["daemon", "start"],
+		["daemon", "create"],
+	])("AC-22: a file selected by --agent-dir refuses before startup (%j)", (...args) => {
+		const file = join(dir, "not-an-agent-folder");
+		put(file, "unchanged");
+		const result = launch(["--agent-dir", file, ...args]);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim().split("\n")).toEqual([expect.stringContaining("--agent-dir must name a directory")]);
+		expect(readFileSync(file, "utf8")).toBe("unchanged");
+		expect(existsSync(join(dir, ".pi-agent"))).toBe(false);
+		expect(existsSync(join(dir, ".prime"))).toBe(false);
+	});
+
+	it("AC-22: daemon location comparison accepts aliases for the same paths", () => {
+		const shared = join(dir, ".prime", "agent");
+		const product = join(dir, "product");
+		const alias = join(dir, "product-alias");
+		seedModel(shared);
+		mkdirSync(product);
+		symlinkSync(product, alias, "dir");
+		startDaemon({ PI_AGENT_HOME: product });
+		const session = JSON.parse(
+			successful(["daemon", "create", "--model", "fixture-model"], { PI_AGENT_HOME: alias }),
+		);
+		expect(session.sessionPath).toContain(`${join(product, "sessions")}/`);
+	});
+
+	it("AC-22: a daemon compares home-expanded settings paths before creating a worker", () => {
+		const shared = join(dir, "shared");
+		const product = join(dir, "product");
+		const alternateHome = join(dir, "client-home");
+		const settings = join(dir, "selected-settings.json");
+		seedModel(shared);
+		mkdirSync(alternateHome);
+		put(settings, '{"sessionDir":"~/selected-sessions"}');
+		const env = { PI_AGENT_CODING_AGENT_DIR: shared, PI_AGENT_HOME: product, PI_AGENT_SETTINGS_FILE: settings };
+		startDaemon(env);
+		const result = launch(["daemon", "create", "--model", "fixture-model"], { ...env, HOME: alternateHome });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr).toContain("resolve sessionSetting differently");
+		expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toEqual([]);
+		expect(existsSync(join(product, "daemon", "roster.json"))).toBe(false);
+		expect(existsSync(join(dir, "selected-sessions"))).toBe(false);
+		expect(existsSync(join(alternateHome, "selected-sessions"))).toBe(false);
+		const session = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+		expect(session.sessionPath).toContain(`${join(dir, "selected-sessions")}/`);
+	});
+
+	it("AC-22: daemon client sources may differ when the paths and layout match", () => {
+		const shared = join(dir, ".prime", "agent");
+		const venv = join(dir, ".pi-agent", "kernel-venv");
+		seedModel(shared);
+		startDaemon({});
+		const session = JSON.parse(
+			successful(["daemon", "create", "--model", "fixture-model"], {
+				PI_AGENT_KERNEL_VENV: venv,
+				PI_AGENT_CODING_AGENT_DIR: shared,
+			}),
+		);
+		expect(session.sessionPath).toContain(`${join(dir, ".pi-agent", "sessions")}/`);
+	});
+
+	it("AC-22: a mistyped session-dir flag gives a one-line refusal before startup", () => {
+		const bad = join(dir, "wrong-session-dir");
+		put(bad, "marker");
+		const result = launch(["--mode", "rpc", "--session-dir", bad]);
+		expect(result.status).toBe(1);
+		expect(result.stderr.trim().split("\n")).toEqual([
+			expect.stringContaining("--session-dir must name a directory"),
+		]);
+		expect(existsSync(join(dir, ".pi-agent"))).toBe(false);
+		expect(existsSync(join(dir, ".prime"))).toBe(false);
+		expect(readFileSync(bad, "utf8")).toBe("marker");
+	});
+
+	it("AC-22: a daemon refuses mismatched locations before create, prompt or restart", () => {
+		const shared = join(dir, ".prime", "agent");
+		const other = join(dir, "other-agent");
+		const auth = join(dir, "override-auth.json");
+		seedModel(shared);
+		startDaemon({});
+		const rejected = launch(["--agent-dir", other, "daemon", "create", "--model", "fixture-model"]);
+		expect(rejected.status, rejected.stderr).toBe(1);
+		expect(rejected.stderr).toContain("location_mismatch");
+		const differentLayout = launch(["daemon", "create", "--model", "fixture-model"], {
+			PI_AGENT_CODING_AGENT_SESSION_DIR: join(dir, ".pi-agent", "sessions"),
+		});
+		expect(differentLayout.status, differentLayout.stderr).toBe(1);
+		expect(differentLayout.stderr).toContain("sessionLayout");
+		expect(JSON.parse(successful(["daemon", "list"])).sessions).toEqual([]);
+		expect(existsSync(other)).toBe(false);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"]));
+		const before = readFileSync(opened.sessionPath, "utf8");
+		const status = () => JSON.parse(successful(["daemon", "status"])).sessions[0];
+		const worker = status().workerPid;
+		for (const args of [
+			["prompt", opened.activeSessionId, "do not send"],
+			["restart", opened.activeSessionId],
+		]) {
+			const result = launch(["daemon", ...args], { PI_AGENT_AUTH_FILE: auth });
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stderr).toContain("location_mismatch");
+		}
+		expect(status().workerPid).toBe(worker);
+		expect(readFileSync(opened.sessionPath, "utf8")).toBe(before);
+		expect(existsSync(auth)).toBe(false);
+	});
+
+	it.each([false, true])("AC-22: trusted discovery and refused sessionDir with project override=%s", (override) => {
+		const project = join(dir, "project", override ? "configured-project" : ".prime/agent");
+		const shared = join(dir, "shared");
+		const decoy = join(dir, "refused-sessions");
+		const env = { PI_AGENT_CODING_AGENT_DIR: shared, ...(override ? { PI_AGENT_PROJECT_DIR: project } : {}) };
+		seedProject(project, decoy);
+		seedModel(shared);
+		const projectBefore = snapshot(project);
+		const names = ["project-extension", "project-prompt", "skill:project-skill"];
+		expect(commands(env, ["--approve"])).toEqual(expect.arrayContaining(names));
+		new ProjectTrustStore(shared).set(join(dir, "project"), true);
+		const untrusted = commands(env, ["--no-approve"]);
+		for (const name of names) expect(untrusted).not.toContain(name);
+		const source = SessionManager.create(join(dir, "project"), join(dir, "input"));
+		source.appendMessage({ role: "user", content: "saved input", timestamp: 0 });
+		const result = launch(
+			["--no-approve", "--fork", source.getSessionFile()!, "--model", "missing-model", "--print"],
+			env,
+		);
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr).toContain("missing-model");
+		expect(filesUnder(join(dir, ".pi-agent", "sessions"))).toHaveLength(1);
+		expect(existsSync(decoy)).toBe(false);
+		assertPreserved(project, projectBefore);
+	});
+
+	it.each([
+		["PI_AGENT_HOME", "file"],
+		["PI_AGENT_CODING_AGENT_DIR", "file"],
+		["PI_AGENT_CODING_AGENT_DIR", "empty"],
+		["PI_AGENT_CODING_AGENT_SESSION_DIR", "file"],
+		["PI_AGENT_MESH_DIR", "file"],
+		["PI_AGENT_KERNEL_VENV", "file"],
+		["PI_AGENT_PROJECT_DIR", "file"],
+		["PI_AGENT_SKILLS_DIR", "file"],
+		["PI_AGENT_EXTENSIONS_DIR", "file"],
+		["PI_AGENT_SETTINGS_FILE", "directory"],
+		["PI_AGENT_AUTH_FILE", "directory"],
+		["PI_AGENT_MODELS_FILE", "directory"],
+		["PI_AGENT_MODELS_FILE", "missing"],
+		["PI_AGENT_MCP_CONFIG", "directory"],
+		["PI_AGENT_MCP_CONFIG", "missing"],
+	] as const)("AC-22: refuses invalid %s (%s) before opening either default store", (variable, kind) => {
+		const productHome = join(dir, ".pi-agent");
+		const input = kind === "empty" ? "" : join(dir, "invalid");
+		if (kind === "file") put(input, "not a directory");
+		if (kind === "directory") mkdirSync(input);
+		for (const args of [
+			["daemon", "start"],
+			["--mode", "rpc"],
+		]) {
+			const result = launch(args, { [variable]: input });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain(variable);
+			expect(existsSync(productHome)).toBe(false);
+			expect(existsSync(join(dir, ".prime"))).toBe(false);
+		}
+	});
+	it.each(["models", "auth", "mcp", "extensions", "skills", "settings", "mesh"])(
+		"AC-22: native consumer selects the independent %s override instead of the default",
+		(mode) => {
+			const shared = join(dir, ".prime", "agent");
+			const alternate = join(dir, "override");
+			const file = join(alternate, `${mode}.json`);
+			seedModel(shared);
+			if (mode === "models") {
+				seedModel(alternate);
+				put(join(shared, "models.json"), "{}");
+				extensionAt(join(shared, "extensions"), "native-extension");
+				expect(commands({ PI_AGENT_MODELS_FILE: file })).toContain("native-extension");
+				expect(hostedObservation(join(shared, "extensions"), { PI_AGENT_MODELS_FILE: file })).toMatchObject({
+					model: "fixture-model",
+				});
+			} else if (mode === "auth") {
+				put(file, '{"openai":{"type":"api_key","key":"fixture"}}');
+				const status = successful(["auth", "check", "--provider", "openai", "--json"], {
+					PI_AGENT_AUTH_FILE: file,
+				});
+				expect(JSON.parse(status)).toMatchObject({ status: "ready", provider: "openai" });
+				put(join(shared, "auth.json"), '{"openai":{"type":"api_key","key":"decoy"}}');
+				expect(hostedObservation(join(shared, "extensions"), { PI_AGENT_AUTH_FILE: file })).toMatchObject({
+					fixtureAuth: true,
+				});
+			} else if (mode === "mcp") {
+				put(file, '{"mcpServers":{"alternate-fixture":{"command":"do-not-run","enabled":false}}}');
+				const listed = successful(["mcp", "list", "--json"], { PI_AGENT_MCP_CONFIG: file });
+				expect(listed).toContain("alternate-fixture");
+				expect(existsSync(join(shared, "mcp.json"))).toBe(false);
+			} else if (mode === "extensions") {
+				extensionAt(alternate, "alternate-extension");
+				extensionAt(join(shared, "extensions"), "default-extension");
+				const list = commands({ PI_AGENT_EXTENSIONS_DIR: alternate });
+				expect(list).toContain("alternate-extension");
+				expect(list).not.toContain("default-extension");
+				const observation = hostedObservation(alternate, { PI_AGENT_EXTENSIONS_DIR: alternate });
+				expect(observation).toMatchObject({ commands: expect.arrayContaining(["alternate-extension"]) });
+				expect(observation).not.toMatchObject({ commands: expect.arrayContaining(["default-extension"]) });
+			} else if (mode === "skills") {
+				put(
+					join(alternate, "alternate-skill", "SKILL.md"),
+					"---\nname: alternate-skill\ndescription: Test skill\n---\nFixture\n",
+				);
+				put(
+					join(shared, "skills", "default-skill", "SKILL.md"),
+					"---\nname: default-skill\ndescription: Test skill\n---\nFixture\n",
+				);
+				const list = commands({ PI_AGENT_SKILLS_DIR: alternate });
+				expect(list).toContain("skill:alternate-skill");
+				expect(list).not.toContain("skill:default-skill");
+				const observation = hostedObservation(join(shared, "extensions"), { PI_AGENT_SKILLS_DIR: alternate });
+				expect(observation).toMatchObject({ commands: expect.arrayContaining(["skill:alternate-skill"]) });
+				expect(observation).not.toMatchObject({ commands: expect.arrayContaining(["skill:default-skill"]) });
+			} else if (mode === "settings") {
+				const selected = join(dir, "settings-sessions");
+				put(join(shared, "settings.json"), "deliberate parse error");
+				put(file, JSON.stringify({ agentMessageTransport: "native", sessionDir: selected }));
+				const env = { PI_AGENT_SETTINGS_FILE: file };
+				startDaemon(env);
+				expect(JSON.parse(successful(["daemon", "status"], env))).toMatchObject({
+					agentMessageTransport: "native",
+				});
+				const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
+				expect(opened.sessionPath).toContain(`${selected}/`);
+			} else {
+				put(join(alternate, "mesh.json"), "marked malformed mesh");
+				const executable = join(dir, "bin", "cotal");
+				put(executable, "#!/bin/sh\nexit 91\n");
+				chmodSync(executable, 0o700);
+				const env = { PATH: `${dirname(executable)}${delimiter}${process.env.PATH}`, PI_AGENT_MESH_DIR: alternate };
+				startDaemon(env);
+				expect(JSON.parse(successful(["daemon", "status"], env))).toMatchObject({
+					agentMessageTransport: "cotal",
+					meshError: expect.any(String),
+				});
+			}
+		},
+	);
+
+	it("AC-22: mcp add creates a missing explicitly selected file", () => {
+		const file = join(dir, "selected", "mcp.json");
+		const env = { PI_AGENT_MCP_CONFIG: file };
+		const rejected = launch(["--mode", "rpc", "--no-session"], env);
+		expect(rejected.status).toBe(1);
+		expect(rejected.stderr).toContain("PI_AGENT_MCP_CONFIG");
+		expect(existsSync(file)).toBe(false);
+		successful(["mcp", "add", "fixture", "--url", "http://127.0.0.1:1/mcp"], env);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
+			mcpServers: { fixture: { url: "http://127.0.0.1:1/mcp" } },
+		});
+		expect(existsSync(join(dir, ".prime", "agent", "mcp.json"))).toBe(false);
+	});
+
+	it("AC-22: package and config help name the selected settings files", () => {
+		const global = join(dir, "user", "preferences.json");
+		const project = join(dir, "project-resources");
+		const env = { PI_AGENT_SETTINGS_FILE: global, PI_AGENT_PROJECT_DIR: project };
+		expect(successful(["config", "--help"], env)).toContain(global);
+		for (const command of ["config", "install", "remove"]) {
+			expect(successful([command, "--help"], env)).toContain(join(project, "settings.json"));
+		}
+	});
+
+	it("AC-22: mcp list hints at the selected project path when no servers are configured", () => {
+		const project = join(dir, "other-project-config");
+		const out = successful(["mcp", "list"], { PI_AGENT_PROJECT_DIR: project });
+		expect(out).toContain(join(project, "mcp.json"));
+		expect(out).not.toContain(join(dir, "project", ".prime", "agent", "mcp.json"));
+	});
+
+	it("AC-22: the untrusted-project warning names the resolved project folder", () => {
+		const shared = join(dir, ".prime", "agent");
+		const cwd = join(dir, "project");
+		seedModel(shared);
+		extensionAt(join(cwd, "project-resources", "extensions"), "unused");
+		new ProjectTrustStore(shared).set(cwd, false);
+		const result = launchInteractive(["--no-session", "--no-approve", "--model", "fixture-model"], "", "\r", {
+			PI_AGENT_PROJECT_DIR: "project-resources",
+		});
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		expect(result.stdout).toContain("This project is not trusted. Project ~/project/project-resources");
+	});
+
+	it("AC-22: help refuses a missing explicitly selected kernel interpreter", () => {
+		const python = join(dir, "missing-python");
+		const result = launch(["--help"], { PI_AGENT_KERNEL_PYTHON: python });
+		expect(result.status, result.stderr).toBe(1);
+		expect(result.stderr.trim()).toBe(`PI_AGENT_KERNEL_PYTHON must name an accessible input file: ${python}`);
+	});
+
+	it("AC-22: a CLI theme colors the early project trust dialog after settings reload", () => {
+		const shared = join(dir, ".prime", "agent");
+		const project = join(dir, "project", ".prime", "agent");
+		put(join(shared, "settings.json"), '{"theme":"dark"}');
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		const theme = JSON.parse(
+			readFileSync(new URL("../../coding-agent/src/modes/interactive/theme/dark.json", import.meta.url), "utf8"),
+		);
+		theme.name = "startup-fixture";
+		theme.colors.accent = "#0421e3";
+		put(join(shared, "themes", "startup-fixture.json"), JSON.stringify(theme));
+		const result = launchInteractive(
+			["--use-theme", "startup-fixture", "--session", "not-found"],
+			"Trust (this session only)",
+		);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(1);
+		expect(result.stdout).toContain("Trust project folder?");
+		expect(result.stdout).toContain("\x1b[38;2;4;33;227m");
+		expect(result.stdout + result.stderr).toContain("No session found matching");
+		expect(existsSync(join(shared, "trust.json"))).toBe(false);
+	});
+
+	it.each([
+		{ choice: "remember the parent", keys: "j\r", remembered: true },
+		{ choice: "session only", keys: "jj\r", remembered: false },
+	])("AC-22: early prompt choice $choice writes only as selected after open", ({ keys, remembered }) => {
+		const cwd = join(dir, "project");
+		const shared = join(dir, ".prime", "agent");
+		const project = join(cwd, ".prime", "agent");
+		const trustFile = join(shared, "trust.json");
+		const opened = join(dir, "project-opened");
+		const prompt = "Trust project folder?";
+		const when = "Do not trust (this session only)";
+		const args = ["--model", "fixture-model"];
+		seedModel(shared);
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		put(
+			join(project, "extensions", "open.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringify(opened)}, "opened"));`,
+		);
+		const rejected = launchInteractive([...args, "--session", "missing"], when, keys);
+		expect(rejected.status, rejected.error?.message ?? rejected.stderr).toBe(1);
+		expect(rejected.stdout).toContain(prompt);
+		expect(rejected.stdout + rejected.stderr).toContain("No session found matching");
+		expect(existsSync(trustFile)).toBe(false);
+		expect(existsSync(opened)).toBe(false);
+
+		const first = launchInteractive(args, when, keys);
+		expect(first.status, first.error?.message ?? first.stderr).toBe(0);
+		expect(first.stdout).toContain(prompt);
+		expect(readFileSync(opened, "utf8")).toBe("opened");
+		if (remembered) {
+			expect(JSON.parse(readFileSync(trustFile, "utf8"))).toEqual({ [realpathSync(dir)]: true });
+			const next = launchInteractive(args, when, keys);
+			expect(next.status, next.error?.message ?? next.stderr).toBe(0);
+			expect(next.stdout).not.toContain(prompt);
+		} else {
+			expect(existsSync(trustFile)).toBe(false);
+		}
+	});
+
+	it.each(["read-only", "locked"] as const)(
+		"AC-22: --no-session starts when the changelog marker store is %s",
+		(mode) => {
+			const product = join(dir, "product");
+			const marker = join(product, "changelog-versions.json");
+			const lock = `${marker}.lock`;
+			const previous = '{"lastChangelogVersion":"0.0.1"}';
+			put(join(dir, ".prime", "agent", "settings.json"), '{"collapseChangelog":true}');
+			mkdirSync(product);
+			if (mode === "read-only") chmodSync(product, 0o500);
+			else {
+				put(marker, previous);
+				mkdirSync(lock);
+				// The fixture represents a live owner refreshing the lock while the child starts.
+				const activeThrough = new Date(Date.now() + LAUNCH_HANG_GUARD_MS);
+				utimesSync(lock, activeThrough, activeThrough);
+			}
+			try {
+				const result = launchInteractive(["--no-session", "--no-approve"], "", "\r", { PI_AGENT_HOME: product });
+				expect(result.status, result.error?.message ?? result.stdout + result.stderr).toBe(0);
+				expect((result.stdout + result.stderr).match(/Could not save or read changelog progress/g)).toHaveLength(1);
+				if (mode === "locked") {
+					expect(result.stdout).toContain("Updated to v");
+					expect(readFileSync(marker, "utf8")).toBe(previous);
+					expect(statSync(lock).isDirectory()).toBe(true);
+				} else {
+					expect(existsSync(marker)).toBe(false);
+					expect(existsSync(lock)).toBe(false);
+				}
+			} finally {
+				if (mode === "read-only") chmodSync(product, 0o700);
+			}
+		},
+	);
+
+	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {
+		const shared = join(dir, ".prime", "agent");
+		const settings = join(shared, "settings.json");
+		const original = '{"collapseChangelog":true}\n';
+		put(settings, original);
+		const markers = join(dir, ".pi-agent", "changelog-versions.json");
+		const runInteractive = () => launchInteractive(["--no-approve"]);
+		const first = runInteractive();
+		expect(first.status, first.error?.message ?? first.stdout + first.stderr).toBe(0);
+		expect(readFileSync(settings, "utf8")).toBe(original);
+		expect(JSON.parse(readFileSync(markers, "utf8"))).toMatchObject({ lastChangelogVersion: buildVersion });
+		expect(statSync(markers).mode & 0o777).toBe(0o600);
+		put(markers, '{"lastChangelogVersion":"0.0.1"}');
+		const upgraded = runInteractive();
+		expect(upgraded.status, upgraded.error?.message ?? upgraded.stdout + upgraded.stderr).toBe(0);
+		expect(upgraded.stdout).toContain("Updated to v");
+		const second = runInteractive();
+		expect(second.status, second.error?.message ?? second.stdout + second.stderr).toBe(0);
+		expect(second.stdout).not.toContain("Updated to v");
+		expect(readFileSync(settings, "utf8")).toBe(original);
+	});
 });

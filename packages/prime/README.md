@@ -8,23 +8,24 @@ From the repository root, run `node --version` and compare it with `.node-versio
 
 ## Local daemon
 
-Start a supervisor with `prime-agent daemon start`. It listens on `daemon/sdk-v1.sock` inside the agent folder (mode `0600`), not on a TCP port.
+Start a supervisor with `pi-agent daemon start`. It listens on `daemon/sdk-v1.sock` inside the private product home (`~/.pi-agent` by default, selected with `PI_AGENT_HOME`; socket mode `0600`), not on a TCP port.
 
 ```sh
-prime-agent daemon create --name lead --model provider/model "First prompt"
-prime-agent daemon wait ID
-prime-agent daemon prompt ID "Next prompt"
-prime-agent daemon list
-prime-agent daemon status
-prime-agent daemon kill ID
-prime-agent daemon stop
+pi-agent daemon create --name lead --model provider/model "First prompt"
+pi-agent daemon wait ID
+pi-agent daemon prompt ID "Next prompt"
+pi-agent daemon list
+pi-agent daemon status
+pi-agent daemon kill ID
+pi-agent daemon restart ID
+pi-agent daemon stop
 ```
 
 Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admission; `wait` returns the last answer when no run is active, even if inputs are suspended or queued for a later turn. On a controlled supervisor stop or worker restart, the worker aborts the current turn, saves admitted local input that is not yet in the transcript, and saves a final Python kernel snapshot. Reopening the session submits those held inputs in order, once each. Pi prepares held user inputs again on reopen, so input handlers and prompt templates run again for them. If the user stops a session, its held inputs and broker-held follow-ups stay paused after a controlled reopen until a new prompt. An unexpected worker exit drops admitted input that did not reach the transcript; a crash during recovery may also drop a held input, but will not replay it twice. `list` shows a dead worker as stopped. The next request or supervisor start reopens the session. `kill` removes it from the startup roster but keeps its transcript and held inputs. When `create --session PATH` reopens it, those inputs run, subject to the same pause rule. Do not resend a command whose result is uncertain; inspect the transcript first.
 
-If a held-input file is invalid, the worker moves it to `<transcript>.held-inputs.json.rejected`, with a unique suffix if that name already exists. Diagnostics for rejected files and recovered-input failures go to the supervisor’s stderr, which `prime-agent daemon start` discards.
+If a held-input file is invalid, the worker moves it to `<transcript>.held-inputs.json.rejected`, with a unique suffix if that name already exists. Diagnostics for rejected files and recovered-input failures go to the supervisor’s stderr, which `pi-agent daemon start` discards.
 
-Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They skip resources from the project: settings, extensions, skills (including `.pi/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` and `APPEND_SYSTEM.md`.
+Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They skip resources from the project: settings, extensions, skills (including `.prime/agent/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` and `APPEND_SYSTEM.md`.
 
 If a global extension tries to create, fork or switch sessions, the hosted root becomes unusable until you restart it.
 
@@ -44,23 +45,23 @@ Cotal uses the last published directory name, which can be stale while a session
 
 The no-off-machine guarantee applies only to a trusted standalone local broker. A clustered broker can announce peers that the client may dial on reconnect. Clustered and mixed-version meshes are not validated.
 
-The daemon downloads nothing. `prime-agent mesh install` is planned for a later stage.
+The daemon downloads nothing. `pi-agent mesh install` is planned for a later stage.
 
 ## Python tool
 
 The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/installation/) to set up its Python runtime. Run:
 
 ```sh
-prime-agent kernel setup
+pi-agent kernel setup
 ```
 
-This creates `kernel-venv` in the agent folder. Prime does not install the runtime when a session starts.
+This creates `kernel-venv` in the private product home, not the shared agent folder. Prime does not install the runtime when a session starts.
 
-If you set `PRIME_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prime uses. Setup uses `uv sync` in exact mode, which removes packages outside the locked runtime from an existing environment. A relative path resolves against each process's working directory. Prime does not expand `~` in this variable.
+If you set `PI_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prime uses. Setup uses `uv sync` in exact mode, which removes packages outside the locked runtime from an existing environment. A relative path resolves against the process working directory. `~` expands to the current home.
 
-Setup installs the Python runtime from the installed `prime-agent` package in editable mode, so the environment points to that package's runtime files. After updating `prime-agent`, rerun `prime-agent kernel setup` to sync its runtime and dependencies. An older runtime can still start without an error if its protocol version matches.
+Setup installs the Python runtime from the installed `@peterkc/prime-agent` package in editable mode, so the environment points to that package's runtime files. After updating `pi-agent`, rerun `pi-agent kernel setup` to sync its runtime and dependencies. An older runtime can still start without an error if its protocol version matches.
 
-To use an existing compatible Python interpreter instead, set `PRIME_AGENT_KERNEL_PYTHON`.
+To use an existing compatible Python interpreter instead, set `PI_AGENT_KERNEL_PYTHON`.
 
 ### Python MCP
 

@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import { getAgentDir, getChangelogVersionsPath, getProjectConfigDir, getSettingsPath } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -167,6 +167,8 @@ export interface SettingsManagerCreateOptions {
 
 export interface SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
+	/** Read when access is omitted; serialize writes against other writers when it is "write". */
+	withChangelogLock?(fn: (current: string | undefined) => string | undefined, access?: "write"): void;
 }
 
 export interface SettingsError {
@@ -185,31 +187,72 @@ function toSettingsError(scope: SettingsScope, error: unknown, path?: string): S
 	};
 }
 
+type ChangelogVersions = Pick<Settings, "lastChangelogVersion" | "extensionChangelogVersions">;
+
+function parseChangelogVersions(content: string | undefined): ChangelogVersions {
+	let parsed: unknown;
+	try {
+		parsed = content ? JSON.parse(stripBom(content)) : undefined;
+	} catch {
+		// Notices are safe to show again if the last write left a truncated marker file.
+		return {};
+	}
+	if (!isMergeableObject(parsed)) return {};
+	const { lastChangelogVersion, extensionChangelogVersions } = parsed;
+	return {
+		lastChangelogVersion: typeof lastChangelogVersion === "string" ? lastChangelogVersion : undefined,
+		extensionChangelogVersions: isMergeableObject(extensionChangelogVersions)
+			? Object.fromEntries(
+					Object.entries(extensionChangelogVersions).filter(
+						(entry): entry is [string, string] => typeof entry[1] === "string",
+					),
+				)
+			: undefined,
+	};
+}
+
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
+	private changelogPath: string;
 
 	constructor(cwd: string, agentDir: string) {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
-		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
-		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
+		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
+		this.projectSettingsPath = join(getProjectConfigDir(resolvedCwd), "settings.json");
+		this.changelogPath = getChangelogVersionsPath();
 	}
 
-	private acquireLockSyncWithRetry(path: string): () => void {
+	withChangelogLock(fn: (current: string | undefined) => string | undefined, access?: "write"): void {
+		if (access === "write") {
+			this.withPathLock(this.changelogPath, fn, access);
+			return;
+		}
+		let content: string | undefined;
+		try {
+			content = readFileSync(this.changelogPath, "utf-8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		fn(content);
+	}
+
+	private acquireLockSyncWithRetry(path: string, realpath = false, privateFile = false): () => void {
 		const maxAttempts = 10;
 		const delayMs = 20;
 		let lastError: unknown;
 
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 			try {
-				return lockfile.lockSync(path, { realpath: false });
+				return lockfile.lockSync(path, { realpath });
 			} catch (error) {
 				const code =
 					typeof error === "object" && error !== null && "code" in error
 						? String((error as { code?: unknown }).code)
 						: undefined;
-				if (code !== "ELOCKED" || attempt === maxAttempts) {
+				const deletePending = privateFile && process.platform === "win32" && code === "EPERM";
+				if ((code !== "ELOCKED" && !deletePending) || attempt === maxAttempts) {
 					throw error;
 				}
 				lastError = error;
@@ -224,27 +267,40 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
+		this.withPathLock(scope === "global" ? this.globalSettingsPath : this.projectSettingsPath, fn);
+	}
+
+	private withPathLock(
+		path: string,
+		fn: (current: string | undefined) => string | undefined,
+		privateAccess?: "write",
+	): void {
 		const dir = dirname(path);
+		const privateFile = privateAccess !== undefined;
 
 		let release: (() => void) | undefined;
 		try {
 			// Only create directory and lock if file exists or we need to write
 			const fileExists = existsSync(path);
 			if (fileExists) {
-				release = this.acquireLockSyncWithRetry(path);
+				release = this.acquireLockSyncWithRetry(path, privateFile, privateFile);
+			} else if (privateAccess === "write") {
+				mkdirSync(dir, { recursive: true, mode: 0o700 });
+				release = this.acquireLockSyncWithRetry(path, false, true);
 			}
-			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
+			const current = (privateFile && release ? existsSync(path) : fileExists)
+				? readFileSync(path, "utf-8")
+				: undefined;
 			const next = fn(current);
 			if (next !== undefined) {
 				// Only create directory when we actually need to write
 				if (!existsSync(dir)) {
-					mkdirSync(dir, { recursive: true });
+					mkdirSync(dir, { recursive: true, mode: privateFile ? 0o700 : undefined });
 				}
 				if (!release) {
-					release = this.acquireLockSyncWithRetry(path);
+					release = this.acquireLockSyncWithRetry(path, false, privateFile);
 				}
-				writeFileSync(path, next, "utf-8");
+				writeFileSync(path, next, { encoding: "utf-8", mode: privateFile ? 0o600 : undefined });
 			}
 		} finally {
 			if (release) {
@@ -257,6 +313,11 @@ export class FileSettingsStorage implements SettingsStorage {
 export class InMemorySettingsStorage implements SettingsStorage {
 	private global: string | undefined;
 	private project: string | undefined;
+	private changelog: string | undefined;
+
+	withChangelogLock(fn: (current: string | undefined) => string | undefined): void {
+		this.changelog = fn(this.changelog) ?? this.changelog;
+	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const current = scope === "global" ? this.global : this.project;
@@ -286,6 +347,8 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
+	private changelogVersions: ChangelogVersions = {};
+	private warnedAboutChangelog = false;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -318,8 +381,8 @@ export class SettingsManager {
 		const resolvedAgentDir = resolvePath(agentDir);
 		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
 		return SettingsManager.fromStorageWithPaths(storage, options, {
-			global: join(resolvedAgentDir, "settings.json"),
-			project: join(resolvedCwd, CONFIG_DIR_NAME, "settings.json"),
+			global: getSettingsPath(resolvedAgentDir),
+			project: join(getProjectConfigDir(resolvedCwd), "settings.json"),
 		});
 	}
 
@@ -482,6 +545,12 @@ export class SettingsManager {
 
 	getProjectSettings(): Settings {
 		return structuredClone(this.projectSettings);
+	}
+
+	/** Probe for an early trust decision without applying untrusted project settings. */
+	hasProjectSessionDir(): boolean {
+		const sessionDir: unknown = SettingsManager.tryLoadFromStorage(this.storage, "project").settings.sessionDir;
+		return typeof sessionDir === "string" ? sessionDir.trim() !== "" : sessionDir !== undefined;
 	}
 
 	isProjectTrusted(): boolean {
@@ -693,29 +762,62 @@ export class SettingsManager {
 		return drained;
 	}
 
+	private warnAboutChangelog(error: unknown): void {
+		if (this.warnedAboutChangelog) return;
+		this.warnedAboutChangelog = true;
+		console.warn(`Could not save or read changelog progress: ${String(error)}`);
+	}
+
+	private readChangelogVersions(): ChangelogVersions {
+		if (!this.storage.withChangelogLock) return this.changelogVersions;
+		let versions: ChangelogVersions = {};
+		try {
+			this.storage.withChangelogLock((content) => {
+				versions = parseChangelogVersions(content);
+				return undefined;
+			});
+		} catch (error) {
+			this.warnAboutChangelog(error);
+		}
+		return versions;
+	}
+
+	private updateChangelogVersions(update: (versions: ChangelogVersions) => ChangelogVersions): void {
+		if (this.storage.withChangelogLock) {
+			try {
+				this.storage.withChangelogLock(
+					(content) => JSON.stringify(update(parseChangelogVersions(content))),
+					"write",
+				);
+			} catch (error) {
+				this.warnAboutChangelog(error);
+			}
+		} else {
+			this.changelogVersions = update(this.changelogVersions);
+		}
+	}
+
 	getLastChangelogVersion(): string | undefined {
-		return this.settings.lastChangelogVersion;
+		return this.readChangelogVersions().lastChangelogVersion;
 	}
 
 	setLastChangelogVersion(version: string): void {
-		this.globalSettings.lastChangelogVersion = version;
-		this.markModified("lastChangelogVersion");
-		this.save();
+		this.updateChangelogVersions((versions) => ({ ...versions, lastChangelogVersion: version }));
 	}
 
 	getExtensionChangelogVersion(key: string): string | undefined {
-		return this.settings.extensionChangelogVersions?.[key];
+		const versions = this.readChangelogVersions().extensionChangelogVersions;
+		return versions && Object.hasOwn(versions, key) ? versions[key] : undefined;
 	}
 
 	setExtensionChangelogVersion(key: string, version: string): void {
-		this.globalSettings.extensionChangelogVersions = {
-			...(this.globalSettings.extensionChangelogVersions ?? {}),
-			[key]: version,
-		};
-		this.markModified("extensionChangelogVersions", key);
-		this.save();
+		this.updateChangelogVersions((versions) => ({
+			...versions,
+			extensionChangelogVersions: { ...versions.extensionChangelogVersions, [key]: version },
+		}));
 	}
 
+	/** Return the merged setting value, not the selected transcript directory. */
 	getSessionDir(): string | undefined {
 		const sessionDir = this.settings.sessionDir;
 		return sessionDir ? normalizePath(sessionDir) : sessionDir;

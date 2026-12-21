@@ -52,6 +52,7 @@ beforeEach(() => {
 	agent = join(dir, "a");
 	mkdirSync(agent);
 	vi.stubEnv(ENV_AGENT_DIR, agent);
+	vi.stubEnv("PI_AGENT_HOME", agent);
 	vi.stubEnv(kernelVenv, process.env[kernelVenv] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)));
 	vi.stubEnv("RLM_MAX_DEPTH", undefined);
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -480,7 +481,7 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 		expect(result).toEqual([
 			expect.objectContaining({
 				status: "done",
-				answer_preview: expect.stringContaining("RLM_DEPTH=2, RLM_MAX_DEPTH=2"),
+				answer_preview: expect.stringContaining("depth=2, rlmMaxDepth=2"),
 			}),
 		]);
 		expect(globSync("lead.jsonl.rlm/*/*.jsonl.rlm/*/*.jsonl.rlm", { cwd: dir })).toEqual([]);
@@ -489,8 +490,7 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 		{ source: "persisted", depth: 1, inherited: 4, configured: 3, env: "2", limit: 1 },
 		{ source: "inherited", depth: 1, inherited: 1, configured: 3, env: "2", limit: 1 },
 		{ source: "settings", depth: 0, inherited: undefined, configured: 0, env: "4", limit: 0 },
-		{ source: "environment", depth: 1, inherited: undefined, configured: undefined, env: "1", limit: 1 },
-		{ source: "default", depth: 2, inherited: undefined, configured: undefined, env: undefined, limit: 2 },
+		{ source: "default", depth: 2, inherited: undefined, configured: undefined, env: "0", limit: 2 },
 	])(
 		"refuses at the $source maximum without creating a child",
 		async ({ source, depth, inherited, configured, env, limit }) => {
@@ -502,9 +502,9 @@ print('RESULT=' + pack([asdict(r) for r in results]))`,
 				const reopened = await f.open();
 				f.faux.setResponses([toolCell(depthProbe), fauxAssistantMessage("ack")]);
 				await reopened.session.prompt("execute depth check");
-				expect(output(reopened.session)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+				expect(output(reopened.session)).toContain(`depth=${depth}, rlmMaxDepth=${limit}`);
 			} else {
-				expect(await f.cell(depthProbe)).toContain(`RLM_DEPTH=${depth}, RLM_MAX_DEPTH=${limit}`);
+				expect(await f.cell(depthProbe)).toContain(`depth=${depth}, rlmMaxDepth=${limit}`);
 			}
 			expect(existsSync(`${f.descriptor.sessionPath}.rlm-children.json`)).toBe(false);
 			expect(existsSync(`${f.descriptor.sessionPath}.rlm`)).toBe(false);

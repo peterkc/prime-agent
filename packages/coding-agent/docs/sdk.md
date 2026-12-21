@@ -97,6 +97,10 @@ Use `agent_settled` when the host needs to know that Pi will not continue automa
 
 Without overrides, the factory creates a `ModelRuntime`, file-backed `SettingsManager`, persistent `SessionManager`, `DefaultResourceLoader`, and the configured default tools.
 
+If you omit `settingsManager`, the SDK loads project settings only after native trust. With no UI, the default `ask` policy refuses projects that need a trust decision unless saved trust or a native trust extension approves them. If you supply your own `resourceLoader`, the SDK uses saved trust and the default policy for its settings and does not run the loader's trust extensions. Supply both the loader and settings manager when the host owns both decisions.
+
+Persistent sessions default to the private product home. A trusted project can set `sessionDir`. The ordinary shared settings file cannot move transcripts; its `sessionDir` counts only when you explicitly select the file with `PI_AGENT_SETTINGS_FILE`. An explicit session directory is flat even if it matches a project's default path; cwd-bound discovery still filters by project.
+
 Each boundary can be supplied explicitly:
 
 - `modelRuntime`, `model`, `thinkingLevel`, and `scopedModels` control model access and selection.

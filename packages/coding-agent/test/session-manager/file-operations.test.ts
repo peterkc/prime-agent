@@ -10,13 +10,24 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	utimesSync,
 	writeFileSync,
 	writeSync,
 } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { APP_NAME, ENV_AGENT_DIR, getSessionsDir } from "../../src/config.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	APP_NAME,
+	ENV_AGENT_DIR,
+	getSessionRoot,
+	getSessionsDir,
+	LocationError,
+	projectSessionLocation,
+	resolveLocations,
+	resolveSessionLocation,
+	withResolvedLocations,
+} from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
@@ -409,12 +420,12 @@ describe("SessionManager session directory", () => {
 		expect(reopened.usesDefaultSessionDir()).toBe(false);
 	});
 
-	it("treats the cwd's default directory passed as session directory as default storage", () => {
+	it("treats the cwd's default pathname as flat when explicitly passed", () => {
 		const defaultDirA = SessionManager.create(projectA).getSessionDir();
 		const session = SessionManager.create(projectA, defaultDirA);
 
 		expect(session.getSessionDir()).toBe(defaultDirA);
-		expect(session.usesDefaultSessionDir()).toBe(true);
+		expect(session.usesDefaultSessionDir()).toBe(false);
 	});
 
 	it("creates the session directory only when the first session file is written", () => {
@@ -617,5 +628,140 @@ describe("SessionManager listing abort", () => {
 			process.off("uncaughtException", onUncaught);
 		}
 		expect(uncaught).toEqual([]);
+	});
+});
+
+describe("public SessionManager location selection", () => {
+	let root: string;
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), "pi-session-resolver-"));
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	it("filters a flat default-path alias by project for continue, list and exact-ID lookup", async () => {
+		vi.stubEnv("PI_AGENT_HOME", root);
+		const a = join(root, "a");
+		const b = join(root, "b");
+		const dir = projectSessionLocation(getSessionRoot(), a).path;
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", dir);
+		mkdirSync(dir, { recursive: true });
+		const aFile = join(dir, "2025-01-01T00-00-01_a.jsonl");
+		for (const [file, cwd, id, timestamp] of [
+			[aFile, a, "session-a", "2025-01-01T00:00:01Z"],
+			[join(dir, "2025-01-01T00-00-02_b.jsonl"), b, "session-b", "2025-01-01T00:00:02Z"],
+		]) {
+			writeFileSync(
+				file,
+				`${JSON.stringify({ type: "session", version: 3, cwd, id, timestamp })}\n${JSON.stringify({ type: "message", id: "message", parentId: null, timestamp, message: userMsg(id) })}\n`,
+			);
+			utimesSync(file, new Date(timestamp), new Date(timestamp));
+		}
+		const resumed = SessionManager.continueRecent(a);
+		expect(resumed.getSessionFile()).toBe(aFile);
+		expect(resumed.getCustomSessionDir()).toBe(dir);
+		expect((await SessionManager.list(a)).map(({ id }) => id)).toEqual(["session-a"]);
+		expect(SessionManager.findById(a, "session-b")).toBeUndefined();
+		expect(SessionManager.findById(a, "session-a")).toBe(aFile);
+	});
+
+	it("uses only a deliberately selected settings file for its default session location", () => {
+		vi.stubEnv("PI_AGENT_HOME", join(root, "home"));
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", root);
+		const cwd = join(root, "project");
+		writeFileSync(join(root, "settings.json"), '{"sessionDir":"shared"}');
+		expect(SessionManager.create(cwd).usesDefaultSessionDir()).toBe(true);
+		const selected = join(root, "chosen.json");
+		writeFileSync(selected, '{"sessionDir":"./private-sessions"}');
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", selected);
+		expect(SessionManager.create(cwd).getSessionDir()).toBe(join(cwd, "private-sessions"));
+	});
+
+	it("lists all sessions from selected settings and refuses an invalid selection", async () => {
+		const home = join(root, "product");
+		const selected = join(root, "chosen.json");
+		const sessions = join(root, "transcripts");
+		vi.stubEnv("PI_AGENT_HOME", home);
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", selected);
+		writeFileSync(selected, JSON.stringify({ sessionDir: sessions }));
+		const session = SessionManager.create(process.cwd());
+		session.appendMessage(userMsg("fixture"));
+		expect((await SessionManager.listAll()).map(({ id }) => id)).toEqual([session.getSessionId()]);
+		const wrong = join(root, "file");
+		writeFileSync(wrong, "marker");
+		writeFileSync(selected, JSON.stringify({ sessionDir: wrong }));
+		await expect(SessionManager.listAll()).rejects.toBeInstanceOf(LocationError);
+		expect((await SessionManager.listAll(sessions)).map(({ id }) => id)).toEqual([session.getSessionId()]);
+		expect(existsSync(home)).toBe(false);
+	});
+
+	it.each(["default", "flag", "environment", "selected settings"] as const)(
+		"lists all sessions from the %s location after the startup folder is removed",
+		async (source) => {
+			const cwd = join(root, "project");
+			const sessions = join(root, "transcripts");
+			const settings = join(root, "selected.json");
+			mkdirSync(cwd);
+			vi.stubEnv("PI_AGENT_HOME", join(root, "product"));
+			const session = SessionManager.create(cwd, source === "default" ? undefined : sessions);
+			session.appendMessage(userMsg("fixture"));
+			if (source === "environment") vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+			if (source === "selected settings") {
+				writeFileSync(settings, JSON.stringify({ sessionDir: sessions }));
+				vi.stubEnv("PI_AGENT_SETTINGS_FILE", settings);
+			}
+			const bound = source === "flag" ? resolveLocations({ sessionDirFlag: sessions }) : undefined;
+			rmSync(cwd, { recursive: true });
+			const cwdSpy = vi.spyOn(process, "cwd").mockImplementation(() => {
+				throw Object.assign(new Error("ENOENT: no such file or directory, uv_cwd"), { code: "ENOENT" });
+			});
+			try {
+				const list = () => SessionManager.listAll();
+				const discovered = await (bound ? withResolvedLocations(bound, list) : list());
+				expect(discovered.map(({ id }) => id)).toEqual([session.getSessionId()]);
+				if (source === "selected settings") {
+					writeFileSync(settings, JSON.stringify({ sessionDir: settings }));
+					await expect(list()).rejects.toBeInstanceOf(LocationError);
+				}
+			} finally {
+				cwdSpy.mockRestore();
+			}
+		},
+	);
+
+	it("ignores a bound project's transcript directory for all-sessions listing", async () => {
+		vi.stubEnv("PI_AGENT_HOME", join(root, "product"));
+		const cwd = process.cwd();
+		const projectDir = join(root, "project-only");
+		const shared = SessionManager.create(cwd);
+		shared.appendMessage(userMsg("fixture"));
+		const separate = SessionManager.create(cwd, projectDir);
+		separate.appendMessage(userMsg("fixture in the project directory"));
+		const locations = resolveLocations();
+		await withResolvedLocations(locations, async () => {
+			expect(resolveSessionLocation(locations, cwd, projectDir).source).toBe("project settings");
+			expect((await SessionManager.listAll()).map(({ id }) => id)).toEqual([shared.getSessionId()]);
+		});
+	});
+
+	it("refuses a wrong-kind environment override without opening the default root", async () => {
+		const home = join(root, "product");
+		const invalid = join(root, "file");
+		vi.stubEnv("PI_AGENT_HOME", home);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", invalid);
+		writeFileSync(invalid, "marker");
+		const cwd = join(root, "project");
+		for (const open of [
+			() => SessionManager.create(cwd),
+			() => SessionManager.continueRecent(cwd),
+			() => SessionManager.findById(cwd, "session"),
+		]) {
+			expect(open).toThrow("PI_AGENT_CODING_AGENT_SESSION_DIR");
+		}
+		await expect(SessionManager.list(cwd)).rejects.toThrow("PI_AGENT_CODING_AGENT_SESSION_DIR");
+		expect(existsSync(home)).toBe(false);
+		expect(readFileSync(invalid, "utf8")).toBe("marker");
 	});
 });

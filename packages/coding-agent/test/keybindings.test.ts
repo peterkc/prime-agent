@@ -70,6 +70,18 @@ describe("Windows keybinding defaults", () => {
 });
 
 describe("KeybindingsManager file loading", () => {
+	it("loads old key names in memory", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-keybindings-"));
+		try {
+			writeFileSync(join(dir, "keybindings.json"), '{"selectConfirm":"enter","interrupt":"ctrl+x"}\n');
+			const manager = KeybindingsManager.create(dir);
+			expect(manager.getUserBindings()).toEqual({ "tui.select.confirm": "enter", "app.interrupt": "ctrl+x" });
+			expect(manager.getKeys("app.interrupt")).toEqual(["ctrl+x"]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("reports a parse error in keybindings.json and falls back to defaults", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-keybindings-"));
 		try {

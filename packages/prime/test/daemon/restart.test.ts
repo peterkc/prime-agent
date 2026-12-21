@@ -27,6 +27,7 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	resolveLocations,
 	type SessionInput,
 	type SessionInputPort,
 	SessionManager,
@@ -69,6 +70,7 @@ beforeEach(() => {
 	bodyStart = performance.now();
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-restart-")));
 	vi.stubEnv(ENV_AGENT_DIR, join(dir, "a"));
+	vi.stubEnv("PI_AGENT_HOME", join(dir, "a"));
 	vi.stubEnv(
 		kernelVenvVariable,
 		process.env[kernelVenvVariable] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
@@ -557,7 +559,8 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	return {
 		root,
 		disconnect,
-		open: (mode: OpenMode) => send({ type: "open", descriptor: root, mode }),
+		open: (mode: OpenMode) =>
+			send({ type: "open", descriptor: root, locations: resolveLocations(), sessionSetting: null, mode }),
 		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
 		wait: () => send({ type: "wait_for_idle" }),
 		abort: () => send({ type: "abort" }),

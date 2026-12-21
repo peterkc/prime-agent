@@ -1,4 +1,5 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { SystemMessage, ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { createMcpToolName, type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
@@ -1084,6 +1085,28 @@ return [...new Set(await Promise.all(names.map(async (name) => (await describeNa
 		]);
 		await harness.session.prompt("go");
 		expect(getMessageText(toolResult(harness, "tool_search"))).toBe("No matching tools found.");
+	});
+
+	it("an empty /mcp status names the selected global and project config paths", async () => {
+		const harness = await createHarness({ extensionFactories: [createMcpExtension()] });
+		harnesses.push(harness);
+		try {
+			const global = join(harness.tempDir, "selected-mcp.json");
+			writeFileSync(global, "{}");
+			vi.stubEnv("PI_AGENT_MCP_CONFIG", global);
+			vi.stubEnv("PI_AGENT_PROJECT_DIR", "different-project-config");
+			const notifications: string[] = [];
+			await harness.session.bindExtensions({
+				mode: "rpc",
+				uiContext: createTestUiContext({ notify: (message) => notifications.push(message) }),
+			});
+			await harness.session.prompt("/mcp", { source: "rpc" });
+			expect(notifications).toEqual([
+				expect.stringContaining(`${global} or ${join(harness.tempDir, "different-project-config", "mcp.json")}`),
+			]);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });
 

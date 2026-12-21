@@ -66,7 +66,7 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `sessionDir` | string | Agent session directory | Session storage directory. Relative paths resolve from the working directory. `PI_CODING_AGENT_SESSION_DIR` and `--session-dir` override this setting. |
+| `sessionDir` | string | Per-project directory under `~/.pi-agent/sessions/` | Set in trusted project settings for direct or SDK sessions, or in the file selected by `PI_AGENT_SETTINGS_FILE`. Relative paths resolve from the working directory. Ordinary shared settings do not select the session directory. See [session storage](sessions.md#control-session-storage) for precedence. |
 | `sessionShareDestination` | `"auto" \| "gist" \| "radius"` | `"auto"` | Destination used by `/share`. `auto` uses Radius when authenticated and otherwise creates a GitHub gist. `gist` always uses a gist. `radius` requires Radius authentication and never falls back to a gist. |
 
 ### Compaction
@@ -151,7 +151,7 @@ See [Shell aliases](shell-aliases.md) for shell setup and [Pi Packages](packages
 
 ## Resources
 
-Resource paths in user settings resolve from the agent directory. Paths in project settings resolve from the project `.pi` directory. Absolute paths and `~` are supported.
+Resource paths in user settings resolve from the agent directory. Paths in project settings resolve from the project `.prime/agent` directory. Absolute paths and `~` are supported.
 
 | Setting | Type | Default | Description |
 |---|---|---|---|

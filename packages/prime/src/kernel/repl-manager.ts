@@ -386,7 +386,7 @@ export class ReplKernelManager {
 				...process.env,
 				...this.options.env,
 				...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}),
-				PRIME_AGENT_KERNEL_OWNER_PID: String(process.pid),
+				PI_AGENT_KERNEL_OWNER_PID: String(process.pid),
 				[ORPHAN_PROCESS_JOURNAL_ENV]: journalPath,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
@@ -406,7 +406,7 @@ export class ReplKernelManager {
 			if (protocol !== REPL_PROTOCOL_VERSION) {
 				const variable = `${ENV_PREFIX}_KERNEL_PYTHON`;
 				const hint = process.env[variable]
-					? `Update prime-agent-runtime in the kernel Python (${variable}) to match this prime-agent.`
+					? `Update prime-agent-runtime in the kernel Python (${variable}) to match this pi-agent.`
 					: kernelSetupHint();
 				throw new Error(`Kernel runtime speaks protocol ${protocol}, expected ${REPL_PROTOCOL_VERSION}. ${hint}`);
 			}

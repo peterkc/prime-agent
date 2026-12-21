@@ -5,11 +5,12 @@ import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
-	getAgentDir,
 	ModelRuntime,
+	type ResolvedLocations,
 	resolveCliModel,
 	SessionManager,
 	SettingsManager,
+	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
@@ -499,9 +500,18 @@ export async function serveWorker(channel: WorkerChannel) {
 	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
+	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
+	function withWorkerLocations(handle: (command: WorkerCommand, selected: ResolvedLocations) => Promise<unknown>) {
+		return (command: WorkerCommand) => {
+			if (command.type === "open") launch = command;
+			if (!launch) throw new DaemonError("command_not_dispatched", "Session locations are not available");
+			const { locations, sessionSetting } = launch;
+			return withResolvedLocations(locations, () => handle(command, locations), sessionSetting);
+		};
+	}
 	await serveWorkerIpc(
 		channel,
-		async (command) => {
+		withWorkerLocations(async (command, selected) => {
 			if (command.type === "mesh_deliver") {
 				const entry = meshRecipients.get(command.sessionId);
 				await entry?.ready;
@@ -517,12 +527,15 @@ export async function serveWorker(channel: WorkerChannel) {
 				return { persisted: true };
 			}
 			if (command.type === "open") {
-				opening = ModelRuntime.create().then((modelRuntime) =>
+				opening = ModelRuntime.create({
+					authPath: selected.files.auth.path,
+					modelsPath: selected.files.models.path,
+				}).then((modelRuntime) =>
 					openHostedSession({
 						descriptor: command.descriptor,
 						recovering: command.recovering,
 						modelRuntime,
-						agentDir: getAgentDir(),
+						agentDir: selected.agent.path,
 						inputController,
 						peers,
 						mode: command.mode,
@@ -564,14 +577,15 @@ export async function serveWorker(channel: WorkerChannel) {
 					await inputController.waitForIdle();
 					return { text: session.getLastAssistantText() };
 			}
-		},
+		}),
 		async () => {
 			for (const waiter of pending.values())
 				waiter.reject(new DaemonError("command_result_uncertain", "Supervisor closed during family request"));
 			// Refuse recovery before waiting for a disconnected open to release its lease.
 			inputController.suspend("restart");
 			await opening?.catch(() => {});
-			await hosted?.close("restart");
+			if (launch)
+				await withResolvedLocations(launch.locations, () => hosted?.close("restart"), launch.sessionSetting);
 		},
 		(reply) => {
 			const waiter = pending.get(reply.id);

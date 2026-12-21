@@ -1,5 +1,7 @@
 // Core session management
 
+export { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
+
 export { type Args, parseArgs } from "./cli/args.ts";
 
 // Config paths
@@ -8,12 +10,28 @@ export {
 	CONFIG_DIR_NAME,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
+	ENV_PRODUCT_HOME,
 	getAgentDir,
+	getAuthPath,
+	getDaemonSocket,
 	getDocsPath,
 	getExamplesPath,
+	getKernelVenv,
+	getMeshDir,
 	getPackageDir,
+	getProductHome,
 	getReadmePath,
+	getSessionDirOverride,
+	getSettingsPath,
+	LocationError,
+	locationEnvironment,
+	type ResolvedLocations,
+	readSelectedSettingsSessionDir,
+	resolveLocations,
+	resolveProjectLocation,
+	resolveSessionLocation,
 	VERSION,
+	withResolvedLocations,
 } from "./config.ts";
 export {
 	AgentSession,

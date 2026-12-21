@@ -1,24 +1,26 @@
 #!/usr/bin/env node
 import { fork } from "node:child_process";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
 	APP_NAME,
+	applyAgentDirArg,
 	configureHttpDispatcher,
-	ENV_AGENT_DIR,
+	LocationError,
 	type MainOptions,
 	main,
+	resolveLocations,
+	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
-import { DaemonError, request } from "./daemon/protocol.ts";
+import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
-async function daemon(args: string[]): Promise<unknown> {
+async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	const [verb, ...rest] = args;
+	const send = (command: Command) => request(command, agentDir);
 	if (verb === "start") {
-		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), [], {
+		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), agentDir === undefined ? [] : [agentDir], {
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],
 			execArgv: [],
@@ -53,7 +55,7 @@ async function daemon(args: string[]): Promise<unknown> {
 			allowPositionals: true,
 			options: { name: { type: "string" }, model: { type: "string" }, session: { type: "string" } },
 		});
-		return request({
+		return send({
 			type: "create",
 			cwd: process.cwd(),
 			name: values.name,
@@ -62,10 +64,10 @@ async function daemon(args: string[]): Promise<unknown> {
 			message: positionals.join(" ") || undefined,
 		});
 	}
-	if (verb === "stop") return request({ type: "shutdown" });
+	if (verb === "stop") return send({ type: "shutdown" });
 	if (verb === "status" || verb === "list") {
 		try {
-			return await request({ type: "list", ...(verb === "status" ? { status: true } : {}) });
+			return await send({ type: "list", ...(verb === "status" ? { status: true } : {}) });
 		} catch (error) {
 			if (
 				verb === "status" &&
@@ -79,14 +81,15 @@ async function daemon(args: string[]): Promise<unknown> {
 	}
 	const [activeSessionId, ...message] = rest;
 	if (activeSessionId) {
-		if (verb === "wait" || verb === "kill")
-			return request({ type: verb === "wait" ? "wait_for_idle" : "kill", activeSessionId });
+		if (verb === "wait" || verb === "kill" || verb === "restart")
+			return send({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();
 		if (verb === "prompt" && message.length)
-			return request({ type: "prompt", activeSessionId, message: message.join(" ") });
+			return send({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
-	throw new Error(
-		"Usage: prime-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID",
+	throw new DaemonError(
+		"usage",
+		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID",
 	);
 }
 
@@ -97,40 +100,34 @@ export async function run(
 	process.title = APP_NAME;
 	process.env.PI_CODING_AGENT = "true";
 	process.env.AI_AGENT = "pi";
+	delete process.env.RLM_MAX_DEPTH;
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
-	configureHttpDispatcher();
-	const setupExitCode = runKernelSetup(argv);
-	if (setupExitCode !== undefined) process.exitCode = setupExitCode;
-	else {
-		applyNetworkDefault(argv);
-		// Match pi's global --agent-dir before dispatch, but leave normal pi arguments untouched.
-		let i = 0;
-		while (argv[i] === "--agent-dir" && argv[i + 1]) i += 2;
-		if (argv[i] === "daemon") {
-			try {
-				const args: string[] = [];
-				for (let j = 0; j < argv.length; j++) {
-					if (j === i) continue;
-					if (argv[j] === "--") {
-						args.push(...argv.slice(j));
-						break;
-					}
-					if (argv[j] !== "--agent-dir") {
-						args.push(argv[j]);
-						continue;
-					}
-					const dir = argv[++j];
-					if (!dir) throw new Error("--agent-dir requires a directory");
-					process.env[ENV_AGENT_DIR] = resolve(
-						dir === "~" ? homedir() : dir.startsWith("~/") ? resolve(homedir(), dir.slice(2)) : dir,
-					);
-				}
-				console.log(JSON.stringify(await daemon(args)));
-			} catch (error) {
-				process.exitCode = 1;
-				console.error(error instanceof DaemonError ? `${error.code}: ${error.message}` : String(error));
-			}
-		} else await entry(argv, { extensionFactories: [ipython] });
+	let daemonCommand = false;
+	try {
+		const parsed = applyAgentDirArg(argv);
+		if (parsed.kind === "error") throw new LocationError(parsed.message);
+		const { args } = parsed;
+		daemonCommand = args[0] === "daemon";
+		configureHttpDispatcher();
+		const setupExitCode =
+			args[0] === "kernel" && args[1] === "setup"
+				? withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
+						runKernelSetup(args),
+					)
+				: undefined;
+		if (setupExitCode !== undefined) {
+			process.exitCode = setupExitCode;
+			return;
+		}
+		applyNetworkDefault(args);
+		if (daemonCommand) console.log(JSON.stringify(await daemon(args.slice(1), parsed.agentDir)));
+		else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
+	} catch (error) {
+		process.exitCode = 1;
+		if (error instanceof DaemonError)
+			console.error(error.code === "usage" ? error.message : `${error.code}: ${error.message}`);
+		else if (error instanceof LocationError) console.error(error.message);
+		else console.error(daemonCommand ? String(error) : error);
 	}
 }
 

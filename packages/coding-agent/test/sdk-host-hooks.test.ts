@@ -30,7 +30,7 @@ async function host(explicit: boolean) {
 	const inputController = new TestInputController();
 	const dir = explicit
 		? join(cwd, "custom")
-		: join(agentDir, "sessions", `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+		: join(process.env.PI_AGENT_HOME!, "sessions", `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
 	const sessionManager = explicit ? SessionManager.create(cwd, dir, { storage: backend }) : undefined;
 	const { session } = await createAgentSession({
 		...services,

@@ -29,7 +29,7 @@ import { readdir, stat } from "fs/promises";
 import { basename, dirname, join } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
-import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
+import { APP_NAME, getSessionLocation, getSessionsDir, type SessionLocation } from "../config.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
 	type BashExecutionMessage,
@@ -612,23 +612,9 @@ export function buildSessionContext(
 	return { messages, thinkingLevel, model };
 }
 
-/**
- * Compute the default session directory for a cwd.
- * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/.
- */
-export function getDefaultSessionDirPath(cwd: string, agentDir: string = getDefaultAgentDir()): string {
-	const resolvedCwd = resolvePath(cwd);
-	const resolvedAgentDir = resolvePath(agentDir);
-	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	return join(resolvedAgentDir, "sessions", safePath);
-}
-
-export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultAgentDir()): string {
-	const sessionDir = getDefaultSessionDirPath(cwd, agentDir);
-	if (!existsSync(sessionDir)) {
-		mkdirSync(sessionDir, { recursive: true });
-	}
-	return sessionDir;
+function sessionLocation(cwd: string, sessionDir?: string): SessionLocation {
+	if (sessionDir) return { path: normalizePath(sessionDir), source: "caller", layout: "flat" };
+	return getSessionLocation(resolvePath(cwd));
 }
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
@@ -1053,13 +1039,9 @@ export class SessionManager {
 	) {
 		this.storage = persist ? (storage ?? newSessionOptions?.storage) : undefined;
 		this.cwd = resolvePath(cwd);
-		const defaultSessionDir = getDefaultSessionDirPath(this.cwd);
-		// The cwd's own default directory counts as default storage, as in list() and continueRecent().
-		this.customSessionDir =
-			customSessionDir && !pathsEqual(customSessionDir, defaultSessionDir)
-				? normalizePath(customSessionDir)
-				: undefined;
-		this.sessionDir = persist ? (this.customSessionDir ?? defaultSessionDir) : "";
+		const location = persist ? sessionLocation(this.cwd, customSessionDir) : undefined;
+		this.customSessionDir = location?.layout === "flat" ? location.path : undefined;
+		this.sessionDir = location?.path ?? "";
 		this.persist = persist;
 		if (this.storage) {
 			this.storage.prepareDirectory(this.sessionDir);
@@ -1889,7 +1871,7 @@ export class SessionManager {
 	/**
 	 * Create a new session.
 	 * @param cwd Working directory (stored in session header)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
 		return new SessionManager(cwd, sessionDir, undefined, true, options);
@@ -1899,7 +1881,7 @@ export class SessionManager {
 	 * Open a specific session file.
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
-	 *   session's cwd (~/.pi/agent/sessions/<encoded-cwd>/), wherever the file itself is.
+	 *   session's cwd (<product home>/sessions/<encoded-cwd>/). A storage backend keeps an off-root file's directory.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(
@@ -1914,7 +1896,8 @@ export class SessionManager {
 			const header = entries?.[0];
 			const cwd =
 				cwdOverride ?? (header?.type === "session" ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-			const dir = sessionDir ? normalizePath(sessionDir) : dirname(resolvedPath);
+			const directory = dirname(resolvedPath);
+			const dir = sessionDir || (pathsEqual(directory, sessionLocation(cwd).path) ? undefined : directory);
 			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries ?? null, storage);
 		}
 		let header: SessionHeader | null = null;
@@ -1938,21 +1921,16 @@ export class SessionManager {
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static continueRecent(cwd: string, sessionDir?: string, storage?: SessionStorageBackend): SessionManager {
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
 		if (storage) {
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
 			const recent = sortSessionInfos(storage.list(dir)).find((info) => pathsEqual(info.cwd, resolvePath(cwd)));
-			return new SessionManager(cwd, dir, recent?.path, true, undefined, undefined, storage);
+			return new SessionManager(cwd, sessionDir, recent?.path, true, undefined, undefined, storage);
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
-		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
-		if (mostRecent) {
-			return new SessionManager(cwd, sessionDir, mostRecent, true);
-		}
-		return new SessionManager(cwd, sessionDir, undefined, true);
+		const mostRecent = findMostRecentSession(dir, layout === "flat" ? cwd : undefined);
+		return new SessionManager(cwd, sessionDir, mostRecent ?? undefined, true);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
@@ -1987,11 +1965,7 @@ export class SessionManager {
 			throw new Error(`Cannot fork: source session has no header: ${resolvedSourcePath}`);
 		}
 
-		const dir = sessionDir
-			? normalizePath(sessionDir)
-			: options?.storage
-				? getDefaultSessionDirPath(resolvedTargetCwd)
-				: getDefaultSessionDir(resolvedTargetCwd);
+		const dir = sessionLocation(resolvedTargetCwd, sessionDir).path;
 		if (options?.storage) {
 			options.storage.prepareDirectory(dir);
 		} else if (!existsSync(dir)) {
@@ -2022,7 +1996,15 @@ export class SessionManager {
 				[newHeader, ...sourceEntries.filter((entry) => entry.type !== "session")],
 				"create",
 			);
-			return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true, undefined, undefined, options.storage);
+			return new SessionManager(
+				resolvedTargetCwd,
+				sessionDir,
+				newSessionFile,
+				true,
+				undefined,
+				undefined,
+				options.storage,
+			);
 		}
 		// Write the header and all non-header entries through one fd. Reopening the file per entry
 		// is slow where open/close is expensive (e.g. filesystem security monitors).
@@ -2045,15 +2027,15 @@ export class SessionManager {
 	 * Find an exact session ID without loading transcript bodies.
 	 * @param cwd Working directory (used to compute default session directory)
 	 * @param id Exact session ID
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static findById(cwd: string, id: string, sessionDir?: string, storage?: SessionStorageBackend): string | undefined {
 		if (storage) {
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
+			const dir = sessionLocation(cwd, sessionDir).path;
 			return storage.list(dir).find((info) => info.id === id && pathsEqual(info.cwd, resolvePath(cwd)))?.path;
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
+		const filterCwd = layout === "flat";
 		const resolvedCwd = resolvePath(cwd);
 
 		try {
@@ -2074,7 +2056,7 @@ export class SessionManager {
 	/**
 	 * List all sessions for a directory.
 	 * @param cwd Working directory (used to compute default session directory)
-	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async list(
@@ -2086,13 +2068,13 @@ export class SessionManager {
 	): Promise<SessionInfo[]> {
 		if (storage) {
 			signal?.throwIfAborted();
-			const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
+			const dir = sessionLocation(cwd, sessionDir).path;
 			const sessions = sortSessionInfos(storage.list(dir).filter((info) => pathsEqual(info.cwd, resolvePath(cwd))));
 			onProgress?.(sessions.length, sessions.length, sessions);
 			return sessions;
 		}
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
+		const filterCwd = layout === "flat";
 		const resolvedCwd = resolvePath(cwd);
 		const includeSession = (session: SessionInfo) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
 		const progress: SessionListProgress | undefined = onProgress
@@ -2124,8 +2106,13 @@ export class SessionManager {
 		signal?: AbortSignal,
 		storage?: SessionStorageBackend,
 	): Promise<SessionInfo[]> {
-		const customSessionDir =
-			typeof sessionDirOrOnProgress === "string" ? normalizePath(sessionDirOrOnProgress) : undefined;
+		let customSessionDir: string | undefined;
+		if (typeof sessionDirOrOnProgress === "string") {
+			customSessionDir = normalizePath(sessionDirOrOnProgress);
+		} else {
+			const location = getSessionLocation();
+			if (location.layout === "flat") customSessionDir = location.path;
+		}
 		const progress =
 			typeof sessionDirOrOnProgress === "function"
 				? sessionDirOrOnProgress

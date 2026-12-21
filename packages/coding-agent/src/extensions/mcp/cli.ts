@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
+import { APP_NAME, getAuthPath, getMcpConfigPath, getModelsPath, getProjectConfigDir } from "../../config.ts";
 import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { ModelRuntime } from "../../core/model-runtime.ts";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -31,7 +31,7 @@ import {
 	signInMcpServer,
 } from "./runtime.ts";
 
-const HELP = `${chalk.bold("Usage:")}
+const mcpHelp = (globalConfig: string, projectConfig: string) => `${chalk.bold("Usage:")}
   ${APP_NAME} mcp add <server> [options] -- <command> [args...]
   ${APP_NAME} mcp add <server> [options] --url <url>
   ${APP_NAME} mcp remove <server> [-l]
@@ -40,7 +40,7 @@ const HELP = `${chalk.bold("Usage:")}
   ${APP_NAME} mcp logout <server> [-l]
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session.
-Reads ~/${CONFIG_DIR_NAME}/agent/mcp.json and, in trusted projects, ${CONFIG_DIR_NAME}/mcp.json.
+Reads ${globalConfig} and, in trusted projects, ${projectConfig}.
 
 Commands:
   add <server>            Add or replace a server in mcp.json
@@ -50,7 +50,7 @@ Commands:
   logout <server>         Delete the stored OAuth credentials
 
 Options for add, remove, login, and logout:
-  -l, --local             Use ${CONFIG_DIR_NAME}/mcp.json in the current project instead of the global file
+  -l, --local             Use ${projectConfig} instead of the global file
 
 Options for add:
   --url <url>             Streamable HTTP server URL (instead of a command)
@@ -152,8 +152,8 @@ function createProviderTokenReader(agentDir: string): (provider: string) => Prom
 	let runtime: Promise<ModelRuntime> | undefined;
 	return async (provider) => {
 		runtime ??= ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
+			authPath: getAuthPath(agentDir),
+			modelsPath: getModelsPath(agentDir),
 			refreshOnCreate: false,
 		});
 		try {
@@ -226,12 +226,12 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 	const log = options.log ?? ((line: string) => console.log(line));
 	const error = options.error ?? ((line: string) => console.error(line));
 	const [command, ...rest] = args;
+	const projectConfig = join(getProjectConfigDir(options.cwd), "mcp.json");
 	if (command === undefined || command === "help" || args.includes("--help") || args.includes("-h")) {
-		log(HELP);
+		log(mcpHelp(getMcpConfigPath(options.agentDir), projectConfig));
 		return 0;
 	}
 
-	const projectConfig = join(options.cwd, CONFIG_DIR_NAME, "mcp.json");
 	if (command === "add" || command === "remove") {
 		return command === "add"
 			? add(rest, projectConfig, options, log, error)
@@ -254,7 +254,16 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 				error(`Usage: ${APP_NAME} mcp list [--json]\n${HELP_HINT}`);
 				return 1;
 			}
-			return list(loaded, parsed.values.has("json"), untrustedNote, options, credentials, providerToken, log);
+			return list(
+				loaded,
+				parsed.values.has("json"),
+				untrustedNote,
+				projectConfig,
+				options,
+				credentials,
+				providerToken,
+				log,
+			);
 		}
 		case "login":
 		case "logout": {
@@ -446,7 +455,7 @@ function add(
 	}
 
 	const project = values.has("local");
-	const path = project ? projectConfig : join(options.agentDir, "mcp.json");
+	const path = project ? projectConfig : getMcpConfigPath(options.agentDir);
 	const scope = project ? "project" : "global";
 	let replaced: boolean;
 	try {
@@ -484,7 +493,7 @@ function remove(
 		return 1;
 	}
 	const project = parsed.values.has("local");
-	const globalConfig = join(options.agentDir, "mcp.json");
+	const globalConfig = getMcpConfigPath(options.agentDir);
 	const path = project ? projectConfig : globalConfig;
 	const scope = project ? "project" : "global";
 	let removed: boolean;
@@ -511,6 +520,7 @@ async function list(
 	loaded: LoadedMcpConfig,
 	json: boolean,
 	untrustedNote: string | undefined,
+	projectConfig: string,
 	options: McpCommandOptions,
 	credentials: McpOAuthCredentialStore,
 	providerToken: (provider: string) => Promise<string | undefined>,
@@ -564,9 +574,7 @@ async function list(
 		return failed ? 1 : 0;
 	}
 	if (reports.length === 0 && loaded.errors.length === 0) {
-		log(
-			`No MCP servers configured. Add them to ${join(options.agentDir, "mcp.json")} or ${CONFIG_DIR_NAME}/mcp.json.`,
-		);
+		log(`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)} or ${projectConfig}.`);
 	}
 	for (const report of reports) {
 		const state =

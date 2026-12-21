@@ -3,9 +3,41 @@ import { createRequire } from "module";
 import { homedir } from "os";
 import { basename, dirname, join, resolve, sep, win32 } from "path";
 import { fileURLToPath } from "url";
+import { getAgentDir, getHomeAgentDir } from "./locations.ts";
 import { spawnProcessSync } from "./utils/child-process.ts";
 import { normalizePath, pathsEqual } from "./utils/paths.ts";
 import { stripBom } from "./utils/text.ts";
+
+export {
+	getAgentDir,
+	getAuthPath,
+	getChangelogVersionsPath,
+	getDaemonSocket,
+	getExtensionsDir,
+	getKernelVenv,
+	getMcpConfigPath,
+	getMeshDir,
+	getModelsPath,
+	getProductHome,
+	getProjectConfigDir,
+	getSessionDirOverride,
+	getSessionLocation,
+	getSessionRoot,
+	getSessionsDir,
+	getSettingsPath,
+	getSkillsDir,
+	LocationError,
+	locationEnvironment,
+	projectSessionLocation,
+	type ResolvedLocations,
+	readSelectedSettingsSessionDir,
+	resolveLocations,
+	resolveProjectLocation,
+	resolveSessionLocation,
+	type SelectedLocation,
+	type SessionLocation,
+	withResolvedLocations,
+} from "./locations.ts";
 
 // =============================================================================
 // Package Detection
@@ -612,6 +644,7 @@ export const ENV_PREFIX =
 		.replace(/^_+|_+$/g, "") || "PI";
 export const ENV_AGENT_DIR = `${ENV_PREFIX}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${ENV_PREFIX}_CODING_AGENT_SESSION_DIR`;
+export const ENV_PRODUCT_HOME = `${ENV_PREFIX}_HOME`;
 
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
@@ -633,45 +666,14 @@ export function getShareViewerUrl(gistId: string): string {
 // pi starts it works, so tests that only set the variable do not catch it.
 // =============================================================================
 
-/**
- * Get the agent config directory (e.g., ~/.pi/agent/). `--agent-dir` sets PI_CODING_AGENT_DIR at startup, so this
- * reads both. Do not cache the result at module load (see above).
- */
-export function getAgentDir(): string {
-	const envDir = process.env[ENV_AGENT_DIR];
-	if (envDir) {
-		return expandTildePath(envDir);
-	}
-	return getHomeAgentDir();
-}
-
 /** True unless `--agent-dir` or the agent directory environment variable moved the agent config directory away from its default */
 export function usesDefaultAgentDir(): boolean {
 	return pathsEqual(getAgentDir(), getHomeAgentDir());
 }
 
-function getHomeAgentDir(): string {
-	return join(homedir(), CONFIG_DIR_NAME);
-}
-
 /** Get path to user's custom themes directory */
 export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");
-}
-
-/** Get path to models.json */
-export function getModelsPath(): string {
-	return join(getAgentDir(), "models.json");
-}
-
-/** Get path to auth.json */
-export function getAuthPath(): string {
-	return join(getAgentDir(), "auth.json");
-}
-
-/** Get path to settings.json */
-export function getSettingsPath(): string {
-	return join(getAgentDir(), "settings.json");
 }
 
 /** Get path to tools directory */
@@ -687,11 +689,6 @@ export function getBinDir(): string {
 /** Get path to prompt templates directory */
 export function getPromptsDir(): string {
 	return join(getAgentDir(), "prompts");
-}
-
-/** Get path to sessions directory */
-export function getSessionsDir(): string {
-	return join(getAgentDir(), "sessions");
 }
 
 /** Get path to debug log file */

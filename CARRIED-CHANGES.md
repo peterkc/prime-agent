@@ -9,6 +9,82 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 **removal condition**.
 New fork-only files are not changes to pi-owned files.
 
+
+## Stage 2c: pi-agent shared resources and private state
+
+- **Files:**
+   - `packages/coding-agent/docs/configuration.md`
+   - `packages/coding-agent/docs/security.md`
+   - `packages/coding-agent/docs/sessions.md`
+   - `packages/coding-agent/docs/settings.md`
+   - `packages/coding-agent/src/cli.ts`
+   - `packages/coding-agent/src/migrations.ts` (removed)
+   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+   - `packages/coding-agent/test/config-value-migration.test.ts` (removed)
+   - `packages/coding-agent/test/deleted-cwd.test.ts`
+   - `packages/coding-agent/test/keybindings-migration.test.ts` (removed)
+   - `packages/coding-agent/test/keybindings.test.ts`
+   - `packages/coding-agent/test/mcp-command.test.ts`
+   - `packages/coding-agent/test/model-registry.test.ts`
+   - `packages/coding-agent/test/session-manager/storage-backend.test.ts`
+   - `packages/coding-agent/test/suite/regressions/5661-uppercase-header-values.test.ts` (removed)
+  - `packages/coding-agent/docs/sdk.md`
+  - `packages/coding-agent/package.json`
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/cli/auth-command.ts`
+  - `packages/coding-agent/src/config.ts`
+  - `packages/coding-agent/src/core/agent-session-services.ts`
+  - `packages/coding-agent/src/core/auth-storage.ts`
+  - `packages/coding-agent/src/core/extensions/loader.ts`
+  - `packages/coding-agent/src/core/model-runtime.ts`
+  - `packages/coding-agent/src/core/package-manager.ts`
+  - `packages/coding-agent/src/core/project-trust.ts`
+  - `packages/coding-agent/src/core/prompt-templates.ts`
+  - `packages/coding-agent/src/core/radius-mcp.ts`
+  - `packages/coding-agent/src/core/resource-loader.ts`
+  - `packages/coding-agent/src/core/sdk.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
+  - `packages/coding-agent/src/core/skills.ts`
+  - `packages/coding-agent/src/core/trust-manager.ts`
+  - `packages/coding-agent/src/extensions/mcp/cli.ts`
+  - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/extensions/mcp/index.ts`
+  - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
+  - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/test/config-selector.test.ts`
+  - `packages/coding-agent/test/config.test.ts`
+  - `packages/coding-agent/test/rpc.test.ts`
+  - `packages/coding-agent/test/sdk-host-hooks.test.ts`
+  - `packages/coding-agent/test/sdk-session-manager.test.ts`
+  - `packages/coding-agent/test/session-manager/file-operations.test.ts`
+  - `packages/coding-agent/test/settings-manager.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
+  - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
+  - `packages/coding-agent/vitest.config.ts`
+  - `packages/evals/src/harness.ts`
+  - `packages/evals/test/harness.test.ts`
+- **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
+  Keep compatible resources in the selected shared agent folder. Route sessions,
+  daemon and kernel state, and changelog-notice markers to the private product
+  home. Resolve its locations in the fork-owned `locations.ts`. Honor native trust
+  before applying project settings in direct and SDK sessions. Do not persist
+  early trust decisions during direct session selection. Apply native remember
+  choices only once the initial session opens in that project. Do not use shared
+  settings to move the transcripts out of the private home. Keep inherited
+  location selectors out of eval runs.
+  Do not run pi startup migrations against shared or project files. Refuse daemon
+  commands before dispatch if the client's resolved locations differ. Do not let
+  a parent kernel select another product's harness state.
+- **Kind:** required integration.
+- **Removal condition:** Remove the carried path and startup changes when native
+  pi provides separate shared configuration and product-state roots, per-location
+  and trusted project selection, and migration-free and settings-preserving startup
+  under those roots. Keep the fork's distinct command and runtime prefix while both
+  products coexist.
+
 ## Change #0: Prime identity
 
 - **Files:**
@@ -59,7 +135,8 @@ New fork-only files are not changes to pi-owned files.
   - `scripts/profile-coding-agent-node.mjs`
   - `scripts/coding-agent-smoke.mjs`
 - **Reason:** Give the coding agent the Prime name and keep both user and project
-  configuration in `.prime/agent`. Normalize the product name for environment
+  configuration in `.prime/agent`. The Stage 2c rebrand entry above supersedes this
+  entry's original product name and `PRIME_AGENT_*` location names. Normalize the product name for environment
   variables and export the identity names for integrations. Tests follow the
   configured folders, variable names and product-name text. Credential test helpers
   resolve their folder through `getAgentDir()`. Test-only config mocks retain pi's

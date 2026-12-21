@@ -1,4 +1,4 @@
-- Changed the coding agent identity to Prime, with user and project `.prime/agent` folders and `PRIME_AGENT_CODING_AGENT_DIR` and `PRIME_AGENT_CODING_AGENT_SESSION_DIR` overrides. `PI_CODING_AGENT_DIR` and `~/.pi/agent` are no longer read for these folders; the live build's `PRIME_AGENT_SESSION_DIR` name was not carried.
+- Changed the coding agent identity to `pi-agent`, with shared user and project `.prime/agent` folders and private sessions in `~/.pi-agent` by default. The `PI_AGENT_CODING_AGENT_DIR` and `PI_AGENT_CODING_AGENT_SESSION_DIR` overrides replace the `PRIME_AGENT_*` names.
 - Added package exports for the product name and environment-variable names.
 - Added a CLI refusal when the project configuration folder is the user agent folder, including resumed HOME sessions and symlink or case-only aliases.
 - Fixed MCP and auth-help folder hints to follow the configured identity.

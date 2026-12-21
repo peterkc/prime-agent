@@ -54,7 +54,7 @@ beforeEach(() => {
 	mkdirSync(agentDir);
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
 	vi.stubEnv("PATH", dir);
-	vi.stubEnv("PRIME_AGENT_ORIGINAL_PI_OFFLINE", undefined);
+	vi.stubEnv("PI_AGENT_ORIGINAL_PI_OFFLINE", undefined);
 	vi.stubEnv("PI_SKIP_VERSION_CHECK", undefined);
 	vi.stubEnv("PI_CODING_AGENT", undefined);
 	vi.stubEnv("AI_AGENT", undefined);
@@ -92,7 +92,7 @@ afterEach(async () => {
 });
 
 function setScenario(scenario: (typeof scenarios)[number]): void {
-	vi.stubEnv("PRIME_AGENT_NETWORK", scenario.network);
+	vi.stubEnv("PI_AGENT_NETWORK", scenario.network);
 	vi.stubEnv("PI_OFFLINE", scenario.inherited);
 }
 
@@ -325,7 +325,7 @@ describe("AC-17 management network", () => {
 		);
 		expect(result.code, result.stderr).toBe(0);
 		expect(result.stdout).toContain('"command":"get_state"');
-		expect((result.stdout + result.stderr).includes("PRIME_AGENT_NETWORK=on")).toBe(scenario.offline);
+		expect((result.stdout + result.stderr).includes("PI_AGENT_NETWORK=on")).toBe(scenario.offline);
 		expect(fixture.requests.some((url) => url.startsWith("/api/models/providers/"))).toBe(!scenario.offline);
 	});
 
@@ -344,26 +344,26 @@ describe("AC-17 management network", () => {
 					url.includes(scenario.tool === "find" ? "/sharkdp/fd/" : "/BurntSushi/ripgrep/"),
 				),
 			).toBe(!scenario.offline);
-			expect(result.stderr.split("PRIME_AGENT_NETWORK=on").length - 1).toBe(scenario.offline ? 1 : 0);
+			expect(result.stderr.split("PI_AGENT_NETWORK=on").length - 1).toBe(scenario.offline ? 1 : 0);
 		},
 	);
 
 	it.each([["fd"], ["rg"], ["fd", "rg"], ["fdfind", "rg"]].map((present) => ({ present })))(
 		"startup notice with PATH tools $present",
 		async ({ present }) => {
-			vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+			vi.stubEnv("PI_AGENT_NETWORK", undefined);
 			vi.stubEnv("PI_OFFLINE", undefined);
 			for (const tool of present) writeFileSync(join(dir, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 			const model = await modelFixture();
 			configureModels("local", model.url);
 			const result = await cli(["--print", ...modelArgs, "test"]);
 			expect(result.code, result.stderr).toBe(0);
-			expect(result.stderr.split("PRIME_AGENT_NETWORK=on").length - 1).toBe(present.length === 1 ? 1 : 0);
+			expect(result.stderr.split("PI_AGENT_NETWORK=on").length - 1).toBe(present.length === 1 ? 1 : 0);
 		},
 	);
 
 	it("explicit --offline wins over network opt-in", async () => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", "on");
+		vi.stubEnv("PI_AGENT_NETWORK", "on");
 		vi.stubEnv("PI_OFFLINE", "0");
 		const fixture = await managementFixture();
 		const model = await modelFixture("find");
@@ -372,7 +372,7 @@ describe("AC-17 management network", () => {
 		expect(result.code, result.stderr).toBe(0);
 		expect(model.headers).toHaveLength(2);
 		expect(fixture.requests).toEqual([]);
-		expect(result.stderr.split("PRIME_AGENT_NETWORK=on").length - 1).toBe(1);
+		expect(result.stderr.split("PI_AGENT_NETWORK=on").length - 1).toBe(1);
 	});
 
 	it.each([
@@ -381,12 +381,12 @@ describe("AC-17 management network", () => {
 	])(
 		"explicit kernel setup $argv inherits PI_OFFLINE=$inherited without a Prime default",
 		async ({ argv, inherited }) => {
-			vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+			vi.stubEnv("PI_AGENT_NETWORK", undefined);
 			vi.stubEnv("PI_OFFLINE", inherited);
 			const log = join(dir, "uv.env");
 			writeFileSync(
 				join(dir, "uv"),
-				`#!/bin/sh\nprintf '%s\\n' "\${PI_OFFLINE-unset}" "\${PRIME_AGENT_ORIGINAL_PI_OFFLINE+x}" > '${log}'\n`,
+				`#!/bin/sh\nprintf '%s\\n' "\${PI_OFFLINE-unset}" "\${PI_AGENT_ORIGINAL_PI_OFFLINE+x}" > '${log}'\n`,
 				{ mode: 0o700 },
 			);
 			const result = await cli(argv);
@@ -415,13 +415,13 @@ describe("AC-17 management network", () => {
 			["--agent-dir", "agent", "update"],
 		].flatMap((argv) => [undefined, "0", "1"].map((inherited) => ({ argv, inherited }))),
 	)("explicit command $argv preserves $inherited", async ({ argv, inherited }) => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", inherited);
 		await run(argv, async () => expect(process.env.PI_OFFLINE).toBe(inherited));
 	});
 
 	it.each(["1", "true", "ON"])("network requires exact on, not %s", async (network) => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", network);
+		vi.stubEnv("PI_AGENT_NETWORK", network);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		await run([], async () => expect(process.env.PI_OFFLINE).toBe("1"));
 	});
@@ -435,13 +435,13 @@ describe("AC-17 management network", () => {
 			["--agent-dir", "update"],
 		].map((argv) => ({ argv })),
 	)("non-network arguments $argv stay offline", async ({ argv }) => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		await run(argv, async () => expect(process.env.PI_OFFLINE).toBe("1"));
 	});
 
 	it("explicit command retains false-like offline value even with opt-in", async () => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", "on");
+		vi.stubEnv("PI_AGENT_NETWORK", "on");
 		vi.stubEnv("PI_OFFLINE", "0");
 		await run(["install"], async () => expect(process.env.PI_OFFLINE).toBe("0"));
 	});
@@ -449,11 +449,11 @@ describe("AC-17 management network", () => {
 	it.each([undefined, "0", "1"].flatMap((inherited) => ["update", "opt-in"].map((mode) => ({ inherited, mode }))))(
 		"nested $mode restores user offline value $inherited",
 		async ({ inherited, mode }) => {
-			vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+			vi.stubEnv("PI_AGENT_NETWORK", undefined);
 			vi.stubEnv("PI_OFFLINE", inherited);
 			await run([], async () => {
 				expect(process.env.PI_OFFLINE).toBe("1");
-				if (mode === "opt-in") vi.stubEnv("PRIME_AGENT_NETWORK", "on");
+				if (mode === "opt-in") vi.stubEnv("PI_AGENT_NETWORK", "on");
 				applyNetworkDefault(mode === "update" ? ["update"] : []);
 				expect(process.env.PI_OFFLINE).toBe(mode === "opt-in" && inherited === "0" ? undefined : inherited);
 			});
@@ -461,19 +461,19 @@ describe("AC-17 management network", () => {
 	);
 
 	it.each(["true", "0", ""])("nested Prime keeps a newer user value '%s' and drops the marker", async (newer) => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		await run([], async () => {
-			expect(process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE).toBe("");
+			expect(process.env.PI_AGENT_ORIGINAL_PI_OFFLINE).toBe("");
 			process.env.PI_OFFLINE = newer;
 			applyNetworkDefault(["update"]);
 			expect(process.env.PI_OFFLINE).toBe(newer);
-			expect(process.env.PRIME_AGENT_ORIGINAL_PI_OFFLINE).toBeUndefined();
+			expect(process.env.PI_AGENT_ORIGINAL_PI_OFFLINE).toBeUndefined();
 		});
 	});
 
 	it("startup notice recognizes managed fd and rg outside PATH", async () => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		mkdirSync(join(agentDir, "bin"));
 		for (const tool of ["fd", "rg"])
@@ -482,7 +482,7 @@ describe("AC-17 management network", () => {
 		configureModels("local", model.url);
 		const result = await cli(["--print", ...modelArgs, "test"]);
 		expect(result.code, result.stderr).toBe(0);
-		expect(result.stderr).not.toContain("PRIME_AGENT_NETWORK=on");
+		expect(result.stderr).not.toContain("PI_AGENT_NETWORK=on");
 	});
 });
 
@@ -521,7 +521,7 @@ describe("AC-18 provider identity", () => {
 			[undefined, "provider", "model"].map((configured) => ({ provider, configured })),
 		),
 	)("$provider configured headers: $configured", async ({ provider, configured }) => {
-		vi.stubEnv("PRIME_AGENT_NETWORK", undefined);
+		vi.stubEnv("PI_AGENT_NETWORK", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);
 		const model = await modelFixture();
 		configureModels(

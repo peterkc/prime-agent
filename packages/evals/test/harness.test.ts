@@ -5,12 +5,15 @@ import { join } from "node:path";
 import {
 	ENV_AGENT_DIR,
 	getAgentDir,
+	getAuthPath,
 	getDocsPath,
 	getExamplesPath,
 	getReadmePath,
+	resolveLocations,
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { buildSystemPrompt } from "../../coding-agent/src/core/system-prompt.ts";
+import { requireEvalAuthFile } from "../src/docker.ts";
 import {
 	applyIsolatedEnvironment,
 	createPiDocumentationEvalHarness,
@@ -48,6 +51,65 @@ describe("resolveModelSelection", () => {
 });
 
 describe("isolateProcessEnvironment", () => {
+	it("keeps every inherited location outside the eval resolver", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-eval-locations-"));
+		const home = join(root, "home");
+		const agent = join(home, "agent");
+		const host = join(root, "outside");
+		const hostFile = join(host, "marker.json");
+		const fileKeys = ["SETTINGS_FILE", "AUTH_FILE", "MODELS_FILE", "MCP_CONFIG", "KERNEL_PYTHON"];
+		const directoryKeys = [
+			"HOME",
+			"CODING_AGENT_SESSION_DIR",
+			"PROJECT_DIR",
+			"MESH_DIR",
+			"SKILLS_DIR",
+			"EXTENSIONS_DIR",
+			"KERNEL_VENV",
+		];
+		try {
+			mkdirSync(host);
+			writeFileSync(hostFile, "{}");
+			for (const key of fileKeys) vi.stubEnv(`PI_AGENT_${key}`, hostFile);
+			for (const key of directoryKeys) vi.stubEnv(`PI_AGENT_${key}`, host);
+			vi.stubEnv(ENV_AGENT_DIR, host);
+			vi.stubEnv("PI_AGENT_NETWORK", "off");
+			const restore = applyIsolatedEnvironment(home, agent);
+			try {
+				const locations = resolveLocations();
+				const product = join(home, ".pi-agent");
+				expect(locations).toMatchObject({
+					agent: { path: agent },
+					product: { path: product },
+					sessionRoot: { path: join(product, "sessions") },
+					kernelVenv: { path: join(product, "kernel-venv") },
+					kernelPython: { source: "default" },
+					project: { source: "default" },
+					files: {
+						settings: { path: join(agent, "settings.json") },
+						auth: { path: join(agent, "auth.json") },
+						models: { path: join(agent, "models.json") },
+						mcp: { path: join(agent, "mcp.json") },
+						mesh: { path: join(agent, "mesh") },
+						skills: { path: join(agent, "skills") },
+						extensions: { path: join(agent, "extensions") },
+					},
+				});
+				for (const key of [...fileKeys, ...directoryKeys]) expect(process.env[`PI_AGENT_${key}`]).toBeUndefined();
+				expect(process.env.PI_AGENT_NETWORK).toBe("off");
+			} finally {
+				restore();
+			}
+			for (const key of fileKeys) expect(process.env[`PI_AGENT_${key}`]).toBe(hostFile);
+			for (const key of directoryKeys) expect(process.env[`PI_AGENT_${key}`]).toBe(host);
+			expect(getAgentDir()).toBe(host);
+			expect(readFileSync(hostFile, "utf8")).toBe("{}");
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("removes runner metadata and restores the process environment", () => {
 		vi.stubEnv("PI_EVAL_VARIANT", "with_docs");
 		vi.stubEnv("PI_EVAL_ARTIFACT_DIR", "/tmp/artifacts");
@@ -71,7 +133,24 @@ describe("isolateProcessEnvironment", () => {
 });
 
 describe("host credential isolation", () => {
-	it.each(["container copy", "host source"] as const)("handles the %s before the sandbox boundary", async (mode) => {
+	it("checks the selected Docker eval auth file rather than the shared default", () => {
+		const agent = mkdtempSync(join(tmpdir(), "pi-docker-eval-auth-"));
+		const selected = join(agent, "chosen.json");
+		try {
+			vi.stubEnv(ENV_AGENT_DIR, agent);
+			vi.stubEnv("PI_AGENT_AUTH_FILE", selected);
+			writeFileSync(join(agent, "auth.json"), '{"fixture":"default"}');
+			writeFileSync(selected, '{"fixture":"selected"}');
+			expect(requireEvalAuthFile("fixture")).toBe(selected);
+			rmSync(selected);
+			expect(() => requireEvalAuthFile("fixture")).toThrow(`Eval authentication file does not exist: ${selected}`);
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(agent, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["container copy", "host override"] as const)("handles the %s before the sandbox boundary", async (mode) => {
 		const root = mkdtempSync(join(tmpdir(), "pi-eval-credentials-"));
 		const home = join(root, "home");
 		const source = join(root, "source");
@@ -79,23 +158,27 @@ describe("host credential isolation", () => {
 		const bootstrap = join(temporary, "pi-eval-host-agent");
 		const isolated = join(root, "session-agent");
 		const synthetic = JSON.stringify({ synthetic: "not-a-real-credential" });
+		const alternate = join(source, "alternate-auth.json");
 		try {
 			for (const directory of [home, source, temporary, bootstrap, isolated])
 				mkdirSync(directory, { recursive: true });
 			writeFileSync(join(source, "auth.json"), synthetic);
 			writeFileSync(join(bootstrap, "auth.json"), synthetic);
+			writeFileSync(alternate, synthetic);
 			vi.stubEnv("HOME", home);
 			vi.stubEnv("TMPDIR", temporary);
 			vi.stubEnv(ENV_AGENT_DIR, mode === "container copy" ? bootstrap : source);
+			vi.stubEnv("PI_AGENT_AUTH_FILE", mode === "host override" ? alternate : undefined);
 			vi.stubEnv("PI_EVAL_CONTAINER", mode === "container copy" ? "1" : undefined);
 			vi.stubEnv("PI_EVAL_SANDBOX_UID", "65532");
 			vi.stubEnv("PI_EVAL_SANDBOX_GID", "65532");
 			const credentials = resolveHostCredentialFile();
-			expect(credentials.authPath).toBe(join(mode === "container copy" ? bootstrap : source, "auth.json"));
+			expect(credentials.authPath).toBe(mode === "container copy" ? join(bootstrap, "auth.json") : alternate);
 			expect(existsSync(credentials.authPath)).toBe(true);
 			const restore = applyIsolatedEnvironment(home, isolated);
 			try {
 				expect(getAgentDir()).toBe(isolated);
+				expect(getAuthPath()).toBe(join(isolated, "auth.json"));
 				const child = spawnSync(
 					process.execPath,
 					[
@@ -112,7 +195,7 @@ process.stdout.write(getAgentDir());
 				expect(child.stdout).toBe(isolated);
 				await credentials.removeBootstrapCopy();
 				// This is the point where runPiCodingAgent can enter its tool sandbox.
-				expect(existsSync(credentials.authPath)).toBe(mode === "host source");
+				expect(existsSync(credentials.authPath)).toBe(mode === "host override");
 				expect(readFileSync(join(source, "auth.json"), "utf8")).toBe(synthetic);
 				expect(existsSync(join(isolated, "auth.json"))).toBe(false);
 			} finally {
@@ -124,7 +207,7 @@ process.stdout.write(getAgentDir());
 		}
 	});
 
-	it.each(["wrong folder", "missing sandbox IDs"])(
+	it.each(["wrong folder", "missing sandbox IDs", "explicit auth override"])(
 		"refuses container settings with %s before removing anything",
 		(mode) => {
 			const root = mkdtempSync(join(tmpdir(), "pi-eval-invalid-credentials-"));
@@ -137,8 +220,12 @@ process.stdout.write(getAgentDir());
 				vi.stubEnv("TMPDIR", mode === "wrong folder" ? join(root, "other") : root);
 				vi.stubEnv(ENV_AGENT_DIR, bootstrap);
 				vi.stubEnv("PI_EVAL_CONTAINER", "1");
-				vi.stubEnv("PI_EVAL_SANDBOX_UID", mode === "wrong folder" ? "65532" : undefined);
-				vi.stubEnv("PI_EVAL_SANDBOX_GID", mode === "wrong folder" ? "65532" : undefined);
+				vi.stubEnv("PI_EVAL_SANDBOX_UID", mode === "missing sandbox IDs" ? undefined : "65532");
+				vi.stubEnv("PI_EVAL_SANDBOX_GID", mode === "missing sandbox IDs" ? undefined : "65532");
+				vi.stubEnv(
+					"PI_AGENT_AUTH_FILE",
+					mode === "explicit auth override" ? join(root, "outside.json") : undefined,
+				);
 				expect(() => resolveHostCredentialFile()).toThrow("entrypoint bootstrap copy and sandbox IDs");
 				expect(readFileSync(authPath, "utf8")).toBe("synthetic source");
 			} finally {

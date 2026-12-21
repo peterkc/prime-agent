@@ -74,6 +74,36 @@ describe("ModelRegistry", () => {
 		writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
 	}
 
+	test.each(["", '{"providers": {'])("reports invalid models.json content %j", async (content) => {
+		writeFileSync(modelsJsonPath, content);
+		const registry = await createModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.getError()).toContain("Failed to parse models.json");
+		expect(registry.getError()).toContain(`File: ${modelsJsonPath}`);
+	});
+
+	test("#5661: treats uppercase models.json credentials and headers as literals", async () => {
+		vi.stubEnv("CUSTOM_API_KEY", "from-env");
+		vi.stubEnv("BEARER", "from-env");
+		try {
+			writeRawModelsJson({
+				fixture: {
+					...providerConfig("https://example.com/v1", [{ id: "model" }], "openai-completions"),
+					apiKey: "CUSTOM_API_KEY",
+					headers: { Authorization: "BEARER" },
+				},
+			});
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("fixture", "model")!;
+			expect(await registry.getApiKeyAndHeaders(model)).toMatchObject({
+				ok: true,
+				apiKey: "CUSTOM_API_KEY",
+				headers: { Authorization: "BEARER" },
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	const openAiModel: Model<Api> = {
 		id: "test-openai-model",
 		name: "Test OpenAI Model",

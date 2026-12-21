@@ -59,12 +59,12 @@ import { spawn } from "child_process";
 import {
 	APP_NAME,
 	APP_TITLE,
-	CONFIG_DIR_NAME,
 	detectInstallChange,
 	getAgentDir,
 	getAuthPath,
 	getDebugLogPath,
 	getDocsPath,
+	getProjectConfigDir,
 	usesDefaultAgentDir,
 	VERSION,
 } from "../../config.ts";
@@ -489,8 +489,6 @@ function formatLoginProviderCompletionDescription(provider: LoginProviderComplet
  * Options for InteractiveMode initialization.
  */
 export interface InteractiveModeOptions {
-	/** Providers that were migrated to auth.json (shows warning) */
-	migratedProviders?: string[];
 	/** Diagnostics collected before the interactive TUI was initialized. */
 	startupDiagnostics?: AgentSessionRuntimeDiagnostic[];
 	/** Warning message if session model couldn't be restored */
@@ -1347,24 +1345,13 @@ export class InteractiveMode {
 		});
 
 		// Show startup warnings
-		const {
-			migratedProviders,
-			startupDiagnostics,
-			modelFallbackMessage,
-			initialMessage,
-			initialImages,
-			initialMessages,
-		} = this.options;
+		const { startupDiagnostics, modelFallbackMessage, initialMessage, initialImages, initialMessages } = this.options;
 
 		this.showRuntimeDiagnostics(startupDiagnostics ?? []);
 
 		const keybindingsError = this.keybindings.getLoadError();
 		if (keybindingsError) {
 			this.showWarning(keybindingsError);
-		}
-
-		if (migratedProviders && migratedProviders.length > 0) {
-			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
 		}
 
 		if (modelFallbackMessage) {
@@ -4515,19 +4502,21 @@ export class InteractiveMode {
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(this.sessionManager.getCwd())) {
+		const cwd = this.sessionManager.getCwd();
+		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(cwd)) {
 			return;
 		}
 
 		if (this.chatContainer.children.length > 0) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
+		const projectDir = shortenHomePath(getProjectConfigDir(cwd));
 		this.chatContainer.addChild(
 			new ThemedText(
 				() =>
 					theme.fg(
 						"warning",
-						`This project is not trusted. Project ${CONFIG_DIR_NAME} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
+						`This project is not trusted. Project ${projectDir} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
 					),
 				1,
 				0,

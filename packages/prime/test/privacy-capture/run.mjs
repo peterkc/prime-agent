@@ -221,7 +221,7 @@ function scenarioBrokerPort(scenario) {
 
 function appArgs(scenario, names, image, label, dnsIp, port) {
 	const daemon = scenario.startsWith("daemon-");
-	const appVariables = ["HOME=" + home, `PRIME_AGENT_CODING_AGENT_DIR=${agent}`, "TMPDIR=/tmp", "USER=node", "PRIME_AGENT_KERNEL_VENV=/opt/kernel-venv", "TERM=xterm-256color", "OPENAI_API_KEY=not-a-real-key"];
+	const appVariables = ["HOME=" + home, `PI_AGENT_CODING_AGENT_DIR=${agent}`, "TMPDIR=/tmp", "USER=node", "PI_AGENT_KERNEL_VENV=/opt/kernel-venv", "TERM=xterm-256color", "OPENAI_API_KEY=not-a-real-key"];
 	const optIn = scenario.startsWith("opt-in");
 	const interactive = scenario.endsWith("interactive");
 	const config = JSON.stringify({ providers: { capture: { baseUrl: `http://${host}:8080/v1`, api: "openai-completions", apiKey: "capture-dummy", models: [{ id: "capture-model" }] } } });
@@ -233,7 +233,7 @@ function appArgs(scenario, names, image, label, dnsIp, port) {
 	if (scenario === "forbidden") app = `${trace} node -e 'const socket = require("node:net").createConnection(8080, "${forbidden}"); socket.once("connect", () => process.exit(1)); socket.once("error", () => { require("node:fs").writeSync(1, "FORBIDDEN_REJECTED\\n"); process.exit(0); });'`;
 	if (scenario === "non-chat") app = `${trace} node -e 'fetch("http://${host}:8080/v1/models").then((res) => { console.log("NON_CHAT_STATUS", res.status); if (res.status !== 404) process.exitCode = 1; })'`;
 	if (port !== undefined) appVariables.push(`CAPTURE_BROKER_PORT=${port}`);
-	if (optIn) appVariables.push("PRIME_AGENT_NETWORK=on");
+	if (optIn) appVariables.push("PI_AGENT_NETWORK=on");
 	if (daemon) app = `${trace} node ${driver} ${scenario.slice(7)} ${home}/result.json http://${host}:8080/v1`;
 	// A link-local IPv6 address without a scope cannot route to an interface.
 	if (scenario === "no-packet") app = `${trace} python3 -c 'import errno, socket
@@ -252,7 +252,7 @@ with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as client:
 		});
 		app = `${trace} sh -ec '${[
 			...envChecks,
-			'test -z "${PRIME_AGENT_NETWORK+x}" || { echo "preflight env: PRIME_AGENT_NETWORK is set" >&2; exit 1; }',
+			'test -z "${PI_AGENT_NETWORK+x}" || { echo "preflight env: PI_AGENT_NETWORK is set" >&2; exit 1; }',
 			'test "$(id -un)" = node || { echo "preflight user: not node" >&2; exit 1; }',
 			'test -r /repo/packages/ai/dist/providers/data/amazon-bedrock.json || { echo "preflight catalog: unreadable" >&2; exit 1; }',
 			`grep -Fx "nameserver ${dnsIp}" /etc/resolv.conf || { echo "preflight resolver: wrong nameserver" >&2; exit 1; }`,
@@ -285,7 +285,7 @@ function checkLocal() {
 			assert.deepEqual(args.slice(1, 3), label, `${scenario}: missing resource label`);
 			assert.ok(!args.some((arg) => /^(?:--mount|--volume|-v)(?:$|=)/.test(arg)), `${scenario}: app must not mount host files`);
 			const env = args.flatMap((arg, i) => arg === "-e" ? [args[i + 1]] : []);
-			for (const variable of ["HOME=/capture-home", "TMPDIR=/tmp", "USER=node", "PRIME_AGENT_CODING_AGENT_DIR=/capture-agent", "PRIME_AGENT_KERNEL_VENV=/opt/kernel-venv"]) {
+			for (const variable of ["HOME=/capture-home", "TMPDIR=/tmp", "USER=node", "PI_AGENT_CODING_AGENT_DIR=/capture-agent", "PI_AGENT_KERNEL_VENV=/opt/kernel-venv"]) {
 				assert.ok(env.includes(variable), `${scenario}: missing docker -e ${variable}`);
 			}
 			assert.deepEqual(env.filter((arg) => arg.startsWith("CAPTURE_BROKER_PORT=")),

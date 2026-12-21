@@ -17,14 +17,17 @@ import { selectConfig } from "./cli/config-selector.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import {
 	APP_NAME,
-	CONFIG_DIR_NAME,
 	detectInstallChange,
 	detectInstallMethod,
 	getAgentDir,
+	getAuthPath,
 	getConfiguredSelfUpdateArgv,
+	getModelsPath,
 	getPackageDir,
+	getProjectConfigDir,
 	getSelfUpdateCommand,
 	getSelfUpdateUnavailableInstruction,
+	getSettingsPath,
 	makeConfiguredSelfUpdateCommand,
 	PACKAGE_NAME,
 	type SelfUpdateCommand,
@@ -334,11 +337,11 @@ function printConfigCommandHelp(): void {
   ${CONFIG_COMMAND_USAGE}
 
 Open the resource configuration TUI to enable or disable package resources.
-Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).
+Without -l, starts in global settings (${getSettingsPath()}).
 Press Tab in the TUI to switch between global and project-local modes.
 
 Options:
-  -l, --local       Edit project overrides (${CONFIG_DIR_NAME}/settings.json)
+  -l, --local       Edit project overrides (${join(getProjectConfigDir(process.cwd()), "settings.json")})
   -a, --approve     Trust project-local files for this command with -l
   -na, --no-approve Ignore project-local files for this command with -l
 `);
@@ -353,7 +356,7 @@ function printPackageCommandHelp(command: PackageCommand): void {
 Install a package and add it to settings.
 
 Options:
-  -l, --local       Install project-locally (${CONFIG_DIR_NAME}/settings.json)
+  -l, --local       Install project-locally (${join(getProjectConfigDir(process.cwd()), "settings.json")})
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
 
@@ -375,7 +378,7 @@ Remove a package and its source from settings.
 Alias: ${APP_NAME} uninstall <source> [-l]
 
 Options:
-  -l, --local       Remove from project settings (${CONFIG_DIR_NAME}/settings.json)
+  -l, --local       Remove from project settings (${join(getProjectConfigDir(process.cwd()), "settings.json")})
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
 
@@ -637,8 +640,8 @@ async function refreshModelCatalogs(agentDir: string): Promise<void> {
 	const timeout = setTimeout(() => controller.abort(), 15_000);
 	try {
 		const modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
+			authPath: getAuthPath(agentDir),
+			modelsPath: getModelsPath(agentDir),
 			allowModelNetwork: false,
 			signal: controller.signal,
 		});

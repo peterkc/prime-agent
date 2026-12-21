@@ -41,12 +41,16 @@ import { selectSession } from "./cli/session-picker.ts";
 import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
 import {
 	APP_NAME,
-	CONFIG_DIR_NAME,
+	ENV_PREFIX,
 	ENV_SESSION_DIR,
-	expandTildePath,
 	getAgentDir,
 	getPackageDir,
+	getProjectConfigDir,
+	type ResolvedLocations,
+	resolveLocations,
+	resolveSessionLocation,
 	VERSION,
+	withResolvedLocations,
 } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
@@ -56,14 +60,16 @@ import {
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
+import { createEventBus, type EventBus } from "./core/event-bus.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
-import type { InlineExtension } from "./core/extensions/types.ts";
+import type { InlineExtension, LoadExtensionsResult, ProjectTrustContext } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import type { ProgressEvent } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
+import { DefaultResourceLoader, type DefaultResourceLoaderOptions } from "./core/resource-loader.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import {
 	formatMissingSessionCwdPrompt,
@@ -75,16 +81,15 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore, type ProjectTrustUpdate } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
-import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
-import { isLocalPath, normalizePath, pathsEqual, resolvePath } from "./utils/paths.ts";
+import { canonicalizePath, isLocalPath, pathsEqual, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
@@ -611,6 +616,8 @@ function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | u
 
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
+	/** Already consumed by the outer CLI. */
+	agentDirFlag?: string;
 }
 
 /** Resolve symlinks in the existing prefix of a configuration folder that may not exist yet. */
@@ -631,7 +638,7 @@ function resolveConfigFolder(path: string): string {
 }
 
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
-	if (!pathsEqual(resolveConfigFolder(join(cwd, CONFIG_DIR_NAME)), resolveConfigFolder(agentDir))) return undefined;
+	if (!pathsEqual(resolveConfigFolder(getProjectConfigDir(cwd)), resolveConfigFolder(agentDir))) return undefined;
 	return `The project configuration folder is also your user agent folder: ${agentDir}. Start in a project folder instead.`;
 }
 
@@ -670,7 +677,28 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		);
 		process.exit(1);
 	}
-	const agentDir = getAgentDir();
+	const parsed = parseArgs(args);
+	const locations = resolveLocations({
+		agentDir: agentDirArg.agentDir ?? options?.agentDirFlag,
+		agentSource: "flag",
+		sessionDirFlag: parsed.sessionDir,
+		mcpConfigAccess: args[0] === "mcp" && (args[1] === "add" || args[1] === "remove") ? "write" : undefined,
+	});
+	return withResolvedLocations(locations, () =>
+		runMain(args, parsed, cwd, locations, extensionFactories, programResumeToken, offlineMode),
+	);
+}
+
+async function runMain(
+	args: string[],
+	parsed: Args,
+	cwd: string,
+	locations: ResolvedLocations,
+	extensionFactories: InlineExtension[],
+	programResumeToken: ReturnType<typeof takeProgramResumeToken>,
+	offlineMode: boolean,
+) {
+	const agentDir = locations.agent.path;
 	const startupFolderMessage = getConfigFolderCollisionMessage(cwd, agentDir);
 	if (startupFolderMessage) {
 		console.error(chalk.red(`Error: ${startupFolderMessage}`));
@@ -713,7 +741,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		return;
 	}
 
-	const parsed = parseArgs(args);
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
 			const color = d.type === "error" ? chalk.red : chalk.yellow;
@@ -758,12 +785,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
 
-	// Run migrations (pass cwd for project-local migrations)
-	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
-	time("runMigrations");
-
-	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
-	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
+	// Do not migrate files in a shared agent folder or project checkout on startup.
+	const trustStore = new ProjectTrustStore(agentDir);
+	const startupSettingsManager = bootstrapSettingsManager;
 
 	// Experimental first-time setup: analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
@@ -772,20 +796,122 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		time("firstTimeSetup");
 	}
 
-	if (appMode === "interactive" && parsed.useTheme !== undefined) {
-		startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+	function applyStartupTheme() {
+		if (appMode === "interactive" && parsed.useTheme !== undefined) {
+			startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+		}
 	}
+	applyStartupTheme();
 
-	// Decide the final runtime cwd before creating cwd-bound runtime services.
-	// --session and --resume may select a session from another project, so project-local
-	// settings, resources, provider registrations, and models must be resolved only after
-	// the target session cwd is known. The startup-cwd settings manager is used only for
-	// sessionDir lookup during session selection.
-	const envSessionDir = process.env[ENV_SESSION_DIR];
-	const sessionDir =
-		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
-		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
-		startupSettingsManager.getSessionDir();
+	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
+	const projectTrustByCwd = new Map<string, boolean>();
+	const startupTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+	function decideTrust(
+		cwd: string,
+		extensionsResult: LoadExtensionsResult,
+		context: ProjectTrustContext,
+		diagnostics: AgentSessionRuntimeDiagnostic[],
+		onRemember?: (updates: ProjectTrustUpdate[]) => void,
+	) {
+		return resolveProjectTrusted({
+			cwd,
+			trustStore,
+			onRemember,
+			extensionsResult,
+			projectTrustContext: context,
+			defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+			onExtensionError: (message) => diagnostics.push({ type: "warning", message }),
+		});
+	}
+	const packageCommandOutput = appMode === "interactive" ? "capture" : "inherit";
+	let announcePackageInstalls = packageCommandOutput === "capture";
+	const resourceLoaderOptions = {
+		packageCommandOutput,
+		onPackageProgress: (event: ProgressEvent) => {
+			if (announcePackageInstalls && event.type === "start" && event.message) {
+				console.error(chalk.dim(event.message));
+			}
+		},
+		additionalExtensionPaths: resolveCliPaths(cwd, parsed.extensions),
+		additionalSkillPaths: resolveCliPaths(cwd, parsed.skills),
+		additionalPromptTemplatePaths: resolveCliPaths(cwd, parsed.promptTemplates),
+		additionalThemePaths: resolveCliPaths(cwd, parsed.themes),
+		noExtensions: parsed.noExtensions,
+		disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+		noSkills: parsed.noSkills,
+		noPromptTemplates: parsed.noPromptTemplates,
+		noThemes: parsed.noThemes,
+		noContextFiles: parsed.noContextFiles,
+		systemPrompt: parsed.systemPrompt,
+		appendSystemPrompt: parsed.appendSystemPrompt,
+		extensionFactories,
+	} satisfies Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
+
+	// Select the transcript after native trust, but defer project resource loading until the target cwd is known.
+	let startupTrust: { extensions: LoadExtensionsResult; eventBus: EventBus; trusted: boolean } | undefined;
+	let startupTrustUpdates: ProjectTrustUpdate[] | undefined;
+	let startupTrusted = parsed.projectTrustOverride;
+	if (
+		locations.sessionRoot.layout !== "flat" &&
+		!parsed.noSession &&
+		!parsed.help &&
+		parsed.listModels === undefined &&
+		startupTrusted !== false &&
+		startupSettingsManager.hasProjectSessionDir()
+	) {
+		if (startupTrusted === undefined) {
+			const eventBus = createEventBus();
+			const loader = new DefaultResourceLoader({
+				...resourceLoaderOptions,
+				eventBus,
+				cwd,
+				agentDir,
+				settingsManager: startupSettingsManager,
+			});
+			const extensions = await loader.loadProjectTrustExtensions();
+			applyStartupTheme();
+			startupTrusted = await decideTrust(
+				cwd,
+				extensions,
+				createProjectTrustContext({
+					cwd,
+					mode: trustPromptMode,
+					settingsManager: startupSettingsManager,
+					hasUI: trustPromptMode === "interactive",
+				}),
+				startupTrustDiagnostics,
+				(updates) => {
+					startupTrustUpdates = updates;
+				},
+			);
+			startupTrust = { extensions, eventBus, trusted: startupTrusted };
+			projectTrustByCwd.set(cwd, startupTrusted);
+		}
+		if (startupTrusted) {
+			startupSettingsManager.setProjectTrusted(true);
+			await startupSettingsManager.reload();
+			applyStartupTheme();
+		}
+	}
+	const startupSettingsDiagnostics = [
+		...startupTrustDiagnostics,
+		...collectSettingsDiagnostics(startupSettingsManager),
+	];
+	if (
+		locations.files.settings.source === "default" &&
+		Object.hasOwn(startupSettingsManager.getGlobalSettings(), "sessionDir")
+	) {
+		startupSettingsDiagnostics.push({
+			type: "warning",
+			message: `Ignoring sessionDir in ${locations.files.settings.path}. Use --session-dir, ${ENV_SESSION_DIR}, or sessionDir in a file selected with ${ENV_PREFIX}_SETTINGS_FILE.`,
+		});
+	}
+	const sessionLocation = resolveSessionLocation(
+		locations,
+		cwd,
+		startupSettingsManager.getProjectSettings().sessionDir,
+	);
+	const sessionDir = sessionLocation.layout === "flat" ? sessionLocation.path : undefined;
 	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
 	if (selectedFolderMessage) {
@@ -827,29 +953,17 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	}
 	time("createSessionManager");
 
-	const trustStore = new ProjectTrustStore(agentDir);
 	const sessionCwd = sessionManager.getCwd();
 	const autoTrustOnReloadCwd =
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
 			? sessionCwd
 			: undefined;
-	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
-	const projectTrustByCwd = new Map<string, boolean>();
-
-	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
-	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
-	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
-	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
-	// Interactive mode installs and refreshes packages again on /reload, /new, /resume and /fork while the TUI
-	// draws on the terminal, where git and npm output would corrupt its screen (#11264). Their output is
-	// captured, and until the TUI starts each install is announced on stderr instead.
-	const packageCommandOutput = appMode === "interactive" ? "capture" : "inherit";
-	let announcePackageInstalls = packageCommandOutput === "capture";
-	const onPackageProgress = (event: ProgressEvent) => {
-		if (announcePackageInstalls && event.type === "start" && event.message) {
-			console.error(chalk.dim(event.message));
-		}
-	};
+	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
+	function takeStartupTrust(runtimeCwd: string) {
+		const prepared = startupTrust;
+		startupTrust = undefined;
+		return sameStartupProject(runtimeCwd) ? prepared : undefined;
+	}
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -861,7 +975,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		if (folderCollisionMessage) throw new Error(folderCollisionMessage);
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
-		const cachedProjectTrust = projectTrustByCwd.get(cwd);
+		const preparedTrust = isInitialRuntime ? takeStartupTrust(cwd) : undefined;
+		if (preparedTrust) projectTrustByCwd.set(cwd, preparedTrust.trusted);
+		const cachedProjectTrust = preparedTrust?.trusted ?? projectTrustByCwd.get(cwd);
 		const hasTrustRequiringResources = hasTrustRequiringProjectResources(cwd);
 		const shouldResolveProjectTrust =
 			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
@@ -878,43 +994,26 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			resourceLoaderReloadOptions: shouldResolveProjectTrust
 				? {
 						resolveProjectTrust: async ({ extensionsResult }) => {
-							const trusted = await resolveProjectTrusted({
+							const trusted = await decideTrust(
 								cwd,
-								trustStore,
-								trustOverride: parsed.projectTrustOverride,
-								defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
 								extensionsResult,
-								projectTrustContext:
-									projectTrustContext ??
+								projectTrustContext ??
 									createProjectTrustContext({
 										cwd,
 										mode: isInitialRuntime ? trustPromptMode : appMode,
 										settingsManager: startupSettingsManager,
 										hasUI: isInitialRuntime && trustPromptMode === "interactive",
 									}),
-								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
-							});
+								projectTrustDiagnostics,
+							);
 							projectTrustByCwd.set(cwd, trusted);
 							return trusted;
 						},
 					}
-				: undefined,
+				: { preTrustExtensions: preparedTrust?.extensions },
 			resourceLoaderOptions: {
-				packageCommandOutput,
-				onPackageProgress,
-				additionalExtensionPaths: resolvedExtensionPaths,
-				additionalSkillPaths: resolvedSkillPaths,
-				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
-				additionalThemePaths: resolvedThemePaths,
-				noExtensions: parsed.noExtensions,
-				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
-				noSkills: parsed.noSkills,
-				noPromptTemplates: parsed.noPromptTemplates,
-				noThemes: parsed.noThemes,
-				noContextFiles: parsed.noContextFiles,
-				systemPrompt: parsed.systemPrompt,
-				appendSystemPrompt: parsed.appendSystemPrompt,
-				extensionFactories,
+				...resourceLoaderOptions,
+				eventBus: preparedTrust?.eventBus,
 			},
 		});
 		const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -1046,11 +1145,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");
 
-	// Show deprecation warnings in interactive mode
-	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-		await showDeprecationWarnings(deprecationWarnings);
-	}
-
 	time("resolveModelScope");
 	if (appMode !== "interactive" || hasRuntimeErrors) {
 		writeDiagnosticsToStderr(startupDiagnostics);
@@ -1074,6 +1168,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 
+	// Remember only after the initial session opened and passed the startup refusal checks.
+	if (startupTrustUpdates && sameStartupProject(sessionCwd)) trustStore.setMany(startupTrustUpdates);
+
 	// RPC refreshes catalogs here in the background; interactive mode starts its refresh after TUI initialization.
 	if (!offlineMode && appMode === "rpc") {
 		const controller = new AbortController();
@@ -1090,7 +1187,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
 		const interactiveMode = new InteractiveMode(runtime, {
-			migratedProviders,
 			startupDiagnostics,
 			// A fallback to another model is already in startupDiagnostics.
 			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,

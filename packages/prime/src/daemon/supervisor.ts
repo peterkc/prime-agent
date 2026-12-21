@@ -5,7 +5,12 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync }
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	resolveLocations,
+	resolveProjectLocation,
+	resolveSessionLocation,
+	withResolvedLocations,
+} from "@earendil-works/pi-coding-agent";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
@@ -19,10 +24,11 @@ import {
 	greeting,
 	type OpenMode,
 	type Reply,
-	socketPath,
+	requiresMatchingLocations,
 	type WorkerCommand,
 	type WorkerOpened,
 	type WorkerOutbound,
+	workerLocationFrame,
 } from "./protocol.ts";
 import { childSessionPath, readChildLedger, writeAtomic } from "./storage.ts";
 
@@ -173,8 +179,11 @@ interface Root {
 export async function supervise(
 	launch = launchWorker,
 	ready: (pid: number, notice?: string) => void = (pid, notice) => process.send?.({ ready: true, pid, notice }),
+	agentDirFlag?: string,
 ) {
-	const path = socketPath(),
+	const locations = resolveLocations({ agentDir: agentDirFlag, agentSource: "flag" });
+	const { project: projectSelector, sessionSetting, ...selection } = workerLocationFrame(locations);
+	const path = locations.daemonSocket,
 		dir = dirname(path),
 		roster = join(dir, "roster.json");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -188,7 +197,7 @@ export async function supervise(
 		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
 		throw error;
 	}
-	const transport = selectMessageTransport(getAgentDir());
+	const transport = withResolvedLocations(locations, () => selectMessageTransport(locations.agent.path));
 	const mesh = transport.kind === "cotal" ? new CotalMesh(transport, path) : undefined;
 	const roots = new Map<string, Root>();
 	const familyWakes = new Set<Promise<void>>();
@@ -408,6 +417,8 @@ export async function supervise(
 					worker.send({
 						type: "open",
 						descriptor: root.descriptor,
+						locations,
+						sessionSetting: sessionSetting ?? null,
 						mode,
 						recovering,
 						...(transport.kind !== "native"
@@ -527,12 +538,7 @@ export async function supervise(
 				cwd = resolve(command.cwd);
 			const path = command.sessionPath
 				? resolve(cwd, command.sessionPath)
-				: join(
-						getAgentDir(),
-						"sessions",
-						`--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`,
-						`${id}.jsonl`,
-					);
+				: join(resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path, `${id}.jsonl`);
 			const name = normalizeStoredSessionName(command.name);
 			const root: Root = {
 				descriptor: {
@@ -606,7 +612,42 @@ export async function supervise(
 				const frame: unknown = JSON.parse(line);
 				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
 					id = frame.id;
-				const { command } = decodeCommand(frame);
+				const { command, locations: clientLocations } = decodeCommand(frame);
+				if (requiresMatchingLocations(command)) {
+					if (!clientLocations) {
+						throw new DaemonError("location_mismatch", "The client must provide its resolved daemon locations");
+					}
+					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
+					const project = clientLocations.project;
+					const clientSessionSetting = clientLocations.sessionSetting;
+					const paths: Readonly<Record<string, string>> = selection;
+					const selectorsMatch = (left: string | undefined, right: string | undefined) =>
+						left === right ||
+						(cwd !== undefined &&
+							left !== undefined &&
+							right !== undefined &&
+							canonicalSessionPath(resolve(cwd, left)) === canonicalSessionPath(resolve(cwd, right)));
+					const mismatch =
+						Object.keys(paths).find((key) => {
+							const left = paths[key];
+							const right = clientLocations[key];
+							return (
+								left !== right &&
+								(key === "sessionLayout" ||
+									right === undefined ||
+									canonicalSessionPath(left) !== canonicalSessionPath(right))
+							);
+						}) ??
+						(!selectorsMatch(clientSessionSetting, sessionSetting) ? "sessionSetting" : undefined) ??
+						(!selectorsMatch(project, projectSelector) ? "project" : undefined);
+					if (mismatch) {
+						throw new DaemonError(
+							"location_mismatch",
+							`Client and running daemon resolve ${mismatch} differently. Use the daemon's launch locations or a separate PI_AGENT_HOME.`,
+						);
+					}
+					if (cwd) resolveProjectLocation(locations.project, cwd);
+				}
 				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
 				if (command.type === "shutdown") {
 					stopping = true;
@@ -687,7 +728,7 @@ export async function supervise(
 }
 if (import.meta.main) {
 	try {
-		await supervise();
+		await supervise(undefined, undefined, process.argv[2]);
 	} catch (error) {
 		process.send?.({ error: String(error), code: (error as NodeJS.ErrnoException)?.code });
 		console.error(error);

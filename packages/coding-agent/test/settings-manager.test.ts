@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../src/core/settings-defaults.ts";
-import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
+import { InMemorySettingsStorage, type Settings, SettingsManager } from "../src/core/settings-manager.ts";
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -765,6 +765,65 @@ describe("SettingsManager", () => {
 				"write",
 				"codemode",
 			]);
+		});
+	});
+
+	describe("private changelog markers", () => {
+		it("marker reads do not create a missing product home", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLastChangelogVersion()).toBeUndefined();
+			expect(existsSync(product)).toBe(false);
+		});
+
+		it("warns once if a marker cannot be read or written", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			mkdirSync(join(product, "changelog-versions.json"), { recursive: true });
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const manager = SettingsManager.create(projectDir, agentDir);
+				expect(manager.getLastChangelogVersion()).toBeUndefined();
+				manager.setLastChangelogVersion("1.0.0");
+				expect(manager.getExtensionChangelogVersion("fixture")).toBeUndefined();
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn.mock.calls[0]?.[0]).toContain("changelog progress");
+			} finally {
+				warn.mockRestore();
+			}
+		});
+
+		it("keeps markers in the supplied memory storage", () => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			const storage = new InMemorySettingsStorage();
+			const manager = SettingsManager.fromStorage(storage);
+			manager.setLastChangelogVersion("1.0.0");
+			manager.setExtensionChangelogVersion("fixture", "2.0.0");
+			expect(SettingsManager.fromStorage(storage).getLastChangelogVersion()).toBe("1.0.0");
+			expect(SettingsManager.fromStorage(storage).getExtensionChangelogVersion("fixture")).toBe("2.0.0");
+			const independent = SettingsManager.inMemory();
+			expect(independent.getLastChangelogVersion()).toBeUndefined();
+			expect(independent.getExtensionChangelogVersion("fixture")).toBeUndefined();
+			expect(existsSync(product)).toBe(false);
+		});
+
+		it.each(["{", "null"])("ignores and replaces a corrupt marker (%s) without changing settings", (corrupt) => {
+			const product = join(testDir, "product");
+			vi.stubEnv("PI_AGENT_HOME", product);
+			mkdirSync(product);
+			const path = join(product, "changelog-versions.json");
+			const settings = join(agentDir, "settings.json");
+			const original = '{"lastChangelogVersion":"legacy"}';
+			writeFileSync(settings, original);
+			writeFileSync(path, corrupt);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLastChangelogVersion()).toBeUndefined();
+			expect(readFileSync(path, "utf8")).toBe(corrupt);
+			manager.setLastChangelogVersion("1.0.0");
+			expect(SettingsManager.create(projectDir, agentDir).getLastChangelogVersion()).toBe("1.0.0");
+			expect(readFileSync(settings, "utf8")).toBe(original);
 		});
 	});
 

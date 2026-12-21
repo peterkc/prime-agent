@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { delimiter, join, resolve } from "path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -548,7 +548,7 @@ describe("configured self-update command", () => {
 	});
 });
 
-describe("Prime identity", () => {
+describe("pi-agent identity", () => {
 	let identityDir: string;
 
 	beforeEach(() => {
@@ -556,18 +556,18 @@ describe("Prime identity", () => {
 		tempDir = identityDir;
 	});
 
-	test("exports the Prime identity and exact environment names", () => {
+	test("exports the pi-agent identity and exact environment names", () => {
 		expect({
 			APP_NAME: publicApi.APP_NAME,
 			ENV_PREFIX: publicApi.ENV_PREFIX,
 			ENV_AGENT_DIR: publicApi.ENV_AGENT_DIR,
 		}).toEqual({
-			APP_NAME: "prime-agent",
-			ENV_PREFIX: "PRIME_AGENT",
-			ENV_AGENT_DIR: "PRIME_AGENT_CODING_AGENT_DIR",
+			APP_NAME: "pi-agent",
+			ENV_PREFIX: "PI_AGENT",
+			ENV_AGENT_DIR: "PI_AGENT_CODING_AGENT_DIR",
 		});
 		expect(config.CONFIG_DIR_NAME).toBe(".prime/agent");
-		expect(config.ENV_SESSION_DIR).toBe("PRIME_AGENT_CODING_AGENT_SESSION_DIR");
+		expect(config.ENV_SESSION_DIR).toBe("PI_AGENT_CODING_AGENT_SESSION_DIR");
 	});
 
 	test.each([
@@ -575,15 +575,21 @@ describe("Prime identity", () => {
 		["Prime override", "~/custom-agent", undefined, "custom-agent"],
 		["legacy override ignored", undefined, "~/legacy-agent", ".prime/agent"],
 		["Prime override wins", "~/custom-agent", "~/legacy-agent", "custom-agent"],
-		["empty Prime override", "", "~/legacy-agent", ".prime/agent"],
 	] as const)("resolves the agent folder with %s", (_name, prime, legacy, expected) => {
 		vi.stubEnv("HOME", identityDir);
-		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", prime);
-		vi.stubEnv("PI_CODING_AGENT_DIR", legacy);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", prime);
+		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", legacy);
 		expect(config.getAgentDir()).toBe(join(homedir(), expected));
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", undefined);
 		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", undefined);
-		vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
 		expect(config.getAgentDir()).toBe(join(homedir(), ".prime", "agent"));
+	});
+
+	test.each(["", " "])("refuses a blank agent folder instead of selecting the default (%j)", (value) => {
+		vi.stubEnv("HOME", identityDir);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", value);
+		expect(() => config.getAgentDir()).toThrow("PI_AGENT_CODING_AGENT_DIR must name a directory");
+		expect(existsSync(join(identityDir, ".prime"))).toBe(false);
 	});
 
 	test.each([
@@ -614,16 +620,16 @@ console.log(JSON.stringify([config.ENV_PREFIX, config.ENV_AGENT_DIR, config.ENV_
 		]);
 	});
 
-	test("--agent-dir sets PRIME_AGENT_CODING_AGENT_DIR and leaves PI_CODING_AGENT_DIR untouched", () => {
+	test("--agent-dir sets PI_AGENT_CODING_AGENT_DIR and leaves PRIME_AGENT_CODING_AGENT_DIR untouched", () => {
 		const agentDir = join(identityDir, "cli-agent");
 		const legacyAgentDir = join(identityDir, "legacy-agent");
-		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", join(identityDir, "env-agent"));
-		vi.stubEnv("PI_CODING_AGENT_DIR", legacyAgentDir);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", join(identityDir, "env-agent"));
+		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", legacyAgentDir);
 
 		applyAgentDirArg(["--agent-dir", agentDir]);
 
-		expect(process.env.PRIME_AGENT_CODING_AGENT_DIR).toBe(agentDir);
-		expect(process.env.PI_CODING_AGENT_DIR).toBe(legacyAgentDir);
+		expect(process.env.PI_AGENT_CODING_AGENT_DIR).toBe(agentDir);
+		expect(process.env.PRIME_AGENT_CODING_AGENT_DIR).toBe(legacyAgentDir);
 	});
 
 	test("reads project settings from .prime/agent", () => {
@@ -636,7 +642,7 @@ console.log(JSON.stringify([config.ENV_PREFIX, config.ENV_AGENT_DIR, config.ENV_
 		expect(settings.getProjectSettings()).toMatchObject({ theme: "light" });
 	});
 
-	test("creates a session file under PRIME_AGENT_CODING_AGENT_SESSION_DIR", () => {
+	test("creates a session file under PI_AGENT_CODING_AGENT_SESSION_DIR", () => {
 		const projectDir = identityDir;
 		const sourceDir = join(projectDir, "source-sessions");
 		const sessionDir = join(projectDir, "override-sessions");
@@ -652,9 +658,9 @@ console.log(JSON.stringify([config.ENV_PREFIX, config.ENV_AGENT_DIR, config.ENV_
 				cwd: projectDir,
 				env: {
 					...process.env,
-					PRIME_AGENT_CODING_AGENT_DIR: agentDir,
+					PI_AGENT_CODING_AGENT_DIR: agentDir,
 					PI_CODING_AGENT_DIR: agentDir,
-					PRIME_AGENT_CODING_AGENT_SESSION_DIR: sessionDir,
+					PI_AGENT_CODING_AGENT_SESSION_DIR: sessionDir,
 					PI_OFFLINE: "1",
 				},
 				encoding: "utf8",
@@ -669,5 +675,159 @@ console.log(JSON.stringify([config.ENV_PREFIX, config.ENV_AGENT_DIR, config.ENV_
 		expect(sessionFile).toMatch(/\.jsonl$/);
 		expect(readFileSync(join(sessionDir, sessionFile), "utf8")).toContain("saved input");
 		expect(readdirSync(sourceDir)).toHaveLength(1);
+	});
+});
+
+test("AC-22: project settings follow only the independently configured folder and trust decision", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-agent-project-"));
+	tempDir = cwd;
+	const project = join(cwd, "alternative");
+	mkdirSync(project);
+	writeFileSync(join(project, "settings.json"), '{"theme":"light","sessionDir":"marked"}');
+	vi.stubEnv("PI_AGENT_PROJECT_DIR", "alternative");
+	const agent = join(cwd, "global");
+	const refused = publicApi.SettingsManager.create(cwd, agent, { projectTrusted: false });
+	expect(refused.getProjectSettings()).toEqual({});
+	expect(refused.getSessionDir()).toBeUndefined();
+	const trusted = publicApi.SettingsManager.create(cwd, agent, { projectTrusted: true });
+	expect(trusted.getProjectSettings()).toMatchObject({ theme: "light", sessionDir: "marked" });
+});
+
+describe("the location resolver", () => {
+	const overrides = [
+		["CODING_AGENT_DIR", "directory", (result: config.ResolvedLocations) => result.agent],
+		["HOME", "directory", (result: config.ResolvedLocations) => result.product],
+		["PROJECT_DIR", "directory", (result: config.ResolvedLocations) => result.project],
+		["CODING_AGENT_SESSION_DIR", "directory", (result: config.ResolvedLocations) => result.sessionRoot],
+		["SETTINGS_FILE", "output", (result: config.ResolvedLocations) => result.files.settings],
+		["AUTH_FILE", "output", (result: config.ResolvedLocations) => result.files.auth],
+		["MODELS_FILE", "input", (result: config.ResolvedLocations) => result.files.models],
+		["MCP_CONFIG", "input", (result: config.ResolvedLocations) => result.files.mcp],
+		["MESH_DIR", "directory", (result: config.ResolvedLocations) => result.files.mesh],
+		["SKILLS_DIR", "directory", (result: config.ResolvedLocations) => result.files.skills],
+		["EXTENSIONS_DIR", "directory", (result: config.ResolvedLocations) => result.files.extensions],
+		["KERNEL_VENV", "directory", (result: config.ResolvedLocations) => result.kernelVenv],
+		["KERNEL_PYTHON", "input", (result: config.ResolvedLocations) => result.kernelPython],
+	] as const;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "pi-location-"));
+		vi.stubEnv("HOME", tempDir);
+		for (const [suffix] of overrides) vi.stubEnv(`PI_AGENT_${suffix}`, undefined);
+	});
+	afterEach(() => vi.unstubAllEnvs());
+
+	test.each(overrides)("selects a valid %s override and refuses the wrong kind", (suffix, kind, get) => {
+		const path = join(tempDir!, "selected");
+		const wrong = join(tempDir!, "wrong");
+		const variable = `PI_AGENT_${suffix}`;
+		if (kind === "directory") writeFileSync(wrong, "not a directory");
+		else mkdirSync(wrong);
+		if (kind === "input") writeFileSync(path, "fixture");
+		vi.stubEnv(variable, path);
+		expect(get(config.resolveLocations())).toMatchObject({ path, source: "environment" });
+		if (kind !== "input") expect(existsSync(path)).toBe(false);
+		vi.stubEnv(variable, wrong);
+		expect(() => config.resolveLocations()).toThrow(variable);
+		vi.stubEnv(variable, " ");
+		expect(() => config.resolveLocations()).toThrow(variable);
+		if (kind === "input") {
+			vi.stubEnv(variable, join(tempDir!, "missing"));
+			expect(() => config.resolveLocations()).toThrow(variable);
+		}
+	});
+
+	test("keeps shared and private defaults apart and ignores the other build", () => {
+		for (const [suffix] of overrides) vi.stubEnv(`PRIME_AGENT_${suffix}`, join(tempDir!, "foreign"));
+		vi.stubEnv("RLM_AGENT_DIR", join(tempDir!, "foreign"));
+		const agent = join(tempDir!, ".prime", "agent");
+		const home = join(tempDir!, ".pi-agent");
+		const result = config.resolveLocations();
+		for (const [suffix, , get] of overrides) expect(get(result).source, suffix).toBe("default");
+		expect(result).toMatchObject({
+			agent: { path: agent },
+			product: { path: home },
+			project: { path: ".prime/agent" },
+			daemonSocket: join(home, "daemon", "sdk-v1.sock"),
+			sessionArtifacts: join(agent, "session-artifacts"),
+			harness: join(agent, "harness"),
+			kernelJournals: join(home, "kernel-journals"),
+			changelogVersions: join(home, "changelog-versions.json"),
+			kernelVenv: { path: join(home, "kernel-venv") },
+			sessionRoot: { path: join(home, "sessions"), layout: "per-project" },
+			files: {
+				settings: { path: join(agent, "settings.json") },
+				auth: { path: join(agent, "auth.json") },
+				models: { path: join(agent, "models.json") },
+				mcp: { path: join(agent, "mcp.json") },
+				mesh: { path: join(agent, "mesh") },
+				skills: { path: join(agent, "skills") },
+				extensions: { path: join(agent, "extensions") },
+			},
+		});
+	});
+
+	test("keeps flag winners and explicit layout even at the default pathname", () => {
+		const wrong = join(tempDir!, "file");
+		writeFileSync(wrong, "wrong kind");
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", wrong);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", wrong);
+		const agent = join(tempDir!, "flag-agent");
+		const defaultDir = join(tempDir!, ".pi-agent", "sessions");
+		const current = config.resolveLocations({ agentDir: agent, agentSource: "flag", sessionDirFlag: defaultDir });
+		expect(current.agent).toEqual({ path: agent, source: "flag" });
+		expect(current.sessionRoot).toEqual({ path: defaultDir, source: "flag", layout: "flat" });
+		expect(config.locationEnvironment(current).PI_AGENT_CODING_AGENT_SESSION_DIR).toBe(defaultDir);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", undefined);
+		expect(
+			config.locationEnvironment(config.resolveLocations({ agentDir: agent })).PI_AGENT_CODING_AGENT_SESSION_DIR,
+		).toBeUndefined();
+		expect(() => config.resolveLocations({ agentDir: agent, sessionDirFlag: wrong })).toThrow("--session-dir");
+		config.withResolvedLocations(current, () => {
+			expect(config.getAgentDir()).toBe(agent);
+			expect(config.getSessionDirOverride()).toBe(defaultDir);
+			expect(() => config.resolveLocations({ agentDir: agent, sessionDirFlag: "" })).toThrow(
+				"--session-dir must name a directory",
+			);
+		});
+	});
+
+	test.each([
+		["shared settings", undefined, undefined, undefined, "default"],
+		["env wins", "override", "local", "chosen", "environment"],
+		["project wins", undefined, "local", "chosen", "project settings"],
+		["blank project", undefined, " ", "chosen", "selected settings"],
+		["selected settings", undefined, undefined, "chosen", "selected settings"],
+	] as const)("uses the correct session source for %s", (_label, env, project, selected, source) => {
+		const cwd = join(tempDir!, "project");
+		const shared = join(tempDir!, ".prime", "agent");
+		mkdirSync(shared, { recursive: true });
+		writeFileSync(join(shared, "settings.json"), '{"sessionDir":"shared"}');
+		if (selected !== undefined) {
+			const file = join(tempDir!, "chosen.json");
+			writeFileSync(file, JSON.stringify({ sessionDir: selected }));
+			vi.stubEnv("PI_AGENT_SETTINGS_FILE", file);
+		}
+		if (env !== undefined) vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(cwd, env));
+		const actual = config.resolveSessionLocation(config.resolveLocations(), cwd, project);
+		expect(actual.source).toBe(source);
+		if (source === "default") expect(actual.layout).toBe("per-project");
+		else
+			expect(actual).toMatchObject({
+				layout: "flat",
+				path: join(cwd, env ?? (source === "project settings" ? "local" : "chosen")),
+			});
+	});
+
+	test("refuses a winning settings directory that names a file", () => {
+		const bad = join(tempDir!, "file");
+		const file = join(tempDir!, "settings.json");
+		writeFileSync(bad, "not a directory");
+		writeFileSync(file, '{"sessionDir":"./file"}');
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", file);
+		const locations = config.resolveLocations();
+		expect(() => config.resolveSessionLocation(locations, tempDir!)).toThrow("Selected settings sessionDir");
+		expect(() => config.resolveSessionLocation(locations, tempDir!, "./file")).toThrow("Project sessionDir");
+		expect(config.resolveSessionLocation(locations, tempDir!, "./usable").path).toBe(join(tempDir!, "usable"));
 	});
 });

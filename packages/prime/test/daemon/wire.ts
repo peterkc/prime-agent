@@ -21,8 +21,8 @@ export async function wire(path: string) {
 		return {
 			hello,
 			read,
-			send(id: string, command: object, requires?: string[]) {
-				socket.write(`${JSON.stringify({ type: "command", id, protocol, requires, command })}\n`);
+			send(id: string, command: object, requires?: string[], locations?: Record<string, string>) {
+				socket.write(`${JSON.stringify({ type: "command", id, protocol, requires, command, locations })}\n`);
 			},
 			close,
 		};

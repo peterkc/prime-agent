@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setKeybindings } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { ResolvedPaths } from "../src/core/package-manager.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
@@ -23,7 +23,41 @@ describe("config selector search", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("shows the selected settings file for each scope", () => {
+		const global = join(tempDir, "global.json");
+		const project = join(tempDir, "custom-project");
+		vi.stubEnv("PI_AGENT_SETTINGS_FILE", global);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", project);
+		const paths: ResolvedPaths = {
+			extensions: [
+				{
+					path: join(project, "extensions", "fixture.ts"),
+					enabled: true,
+					metadata: { source: "auto", scope: "project", origin: "top-level" },
+				},
+			],
+			skills: [],
+			prompts: [],
+			themes: [],
+		};
+		const selector = new ConfigSelectorComponent(
+			{ global: paths, project: paths },
+			SettingsManager.fromStorage(new InMemorySettingsStorage(), { projectTrusted: true }),
+			tempDir,
+			join(tempDir, "agent"),
+			() => {},
+			() => {},
+			() => {},
+		);
+		const render = () => stripAnsi(selector.render(240).join("\n"));
+		expect(render()).toContain(global);
+		selector.getResourceList().handleInput("\t");
+		expect(render()).toContain(join(project, "settings.json"));
+		expect(render()).toContain(`Project (${project.replace(/\\/g, "/")}/)`);
 	});
 
 	it("keeps the selection when a cursor key leaves the query unchanged", () => {
