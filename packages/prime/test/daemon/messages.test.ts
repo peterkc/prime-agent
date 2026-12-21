@@ -481,6 +481,7 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 		let turns = 0;
 		let endedRuns = 0;
 		let compactionAfterEnd = false;
+		let cutoffPendingInHook: boolean | undefined;
 		host.session.subscribe(({ type }) => {
 			if (type === "turn_start") turns++;
 			if (type === "agent_end") endedRuns++;
@@ -504,7 +505,11 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 		});
 		if (origin === "custom in session_compact")
 			fixture.hooks.extension!.on("session_compact", ({ reason }) => {
-				if (reason === "threshold" && compactionAfterEnd && endedRuns === 1) emitAfterRun();
+				if (reason !== "threshold" || !compactionAfterEnd || endedRuns !== 1) return;
+				// Hosted admission observes the epoch at settle either way. Sample it inside the hook.
+				// biome-ignore lint/complexity/useLiteralKeys: Test-only access to the private cutoff check.
+				cutoffPendingInHook = host.session["_compactionCutoffPending"]();
+				emitAfterRun();
 			});
 		await host.session.prompt("Read the pages before settling.");
 		await host.inputController.waitForIdle();
@@ -526,6 +531,7 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 		).toBe(true);
 		expect(faux.state.callCount).toBe(6);
 		expect(turns).toBe(6);
+		if (origin === "custom in session_compact") expect(cutoffPendingInHook).toBe(true);
 		fixture.assertCutoff();
 		expect(endedRuns).toBe(1);
 		const persisted = (type: string) =>

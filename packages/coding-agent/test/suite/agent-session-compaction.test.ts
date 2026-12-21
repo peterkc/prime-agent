@@ -581,6 +581,8 @@ describe("AgentSession compaction characterization", () => {
 		"pending cutoff public steer",
 		"pending cutoff public follow-up",
 		"pending cutoff session_compact",
+		"post-run extension queues",
+		"post-run shared ready message",
 		"fresh prompt pre-run trigger",
 		"typed command before cutoff",
 		"callback command before cutoff",
@@ -615,7 +617,9 @@ describe("AgentSession compaction characterization", () => {
 						? "followUp"
 						: undefined;
 			const compactHook = scenario === "pending cutoff session_compact";
-			const pendingExtension = pendingCommand || publicQueue !== undefined || compactHook;
+			const mixedQueues = scenario === "post-run shared ready message";
+			const postRunQueue = scenario === "post-run extension queues" || mixedQueues;
+			const pendingExtension = pendingCommand || publicQueue !== undefined || compactHook || postRunQueue;
 			const preRunTrigger = scenario === "fresh prompt pre-run trigger";
 			const localNote = scenario === "local custom and held note" || pendingExtension || preRunTrigger;
 			const typedCommand = scenario === "typed command before cutoff";
@@ -663,10 +667,26 @@ describe("AgentSession compaction characterization", () => {
 							});
 						}
 						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
-							if (
-								++attempts === (ordinaryAbort ? 1 : 4) &&
-								(queued || abortAtCompactionEnd || abortBeforePoll)
-							) {
+							attempts++;
+							if (postRunQueue && attempts === 4) {
+								await harness.session.sendCustomMessage(
+									{ customType: "precut-extension", content: "queued custom", display: true },
+									{ triggerTurn: true, deliverAs: "steer" },
+								);
+								await harness.session.followUp("queued extension user", undefined, { source: "extension" });
+								await harness.session.sendCustomMessage(
+									{ customType: "held", content: "local note", display: true },
+									{ deliverAs: "nextTurn" },
+								);
+								if (mixedQueues) {
+									const shared = { role: "user", content: "shared ready input", timestamp: 1000 } as const;
+									harness.session.agent.steer(shared);
+									await harness.session.steer("steering tail");
+									await harness.session.followUp("follow-up head");
+									harness.session.agent.followUp(shared);
+								}
+							}
+							if (attempts === (ordinaryAbort ? 1 : 4) && (queued || abortAtCompactionEnd || abortBeforePoll)) {
 								enqueue.resolve();
 								await release.promise;
 							}
@@ -779,7 +799,9 @@ describe("AgentSession compaction characterization", () => {
 					return fauxAssistantMessage("fresh command answer", { timestamp });
 				if (localNote && compactionsAtRequest.length === 6)
 					return fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, { timestamp: Number.MAX_SAFE_INTEGER });
-				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
+				if (users.includes(queuedInput) || (mixedQueues && compactionsAtRequest.length > 6)) {
+					return fauxAssistantMessage("queued answer", { timestamp });
+				}
 				if (users.includes("other branch input")) return fauxAssistantMessage("branch answer", { timestamp });
 				// The expanded skill includes its path and can change how many requests fit between cuts.
 				if (
@@ -910,6 +932,38 @@ describe("AgentSession compaction characterization", () => {
 								[queuedInput, "late steering on abort"].includes(getMessageText(entry.message)),
 						),
 				).toHaveLength(0);
+				return;
+			}
+
+			if (postRunQueue) {
+				const entries = harness.sessionManager.getEntries();
+				const custom = entries.filter((entry) => entry.type === "custom_message");
+				const userMessages = entries.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "user" ? [getMessageText(entry.message)] : [],
+				);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(mixedQueues ? 2 : 1);
+				expect(harness.faux.state.callCount).toBe(mixedQueues ? 10 : 6);
+				expect(userMessages).toEqual([
+					initial,
+					"queued extension user",
+					...(mixedQueues ? ["shared ready input", "steering tail", "follow-up head", "shared ready input"] : []),
+				]);
+				expect(custom.filter(({ customType }) => customType === "precut-extension")).toHaveLength(1);
+				expect(custom.filter(({ customType }) => customType === "held")).toHaveLength(0);
+				expect(notices()).toHaveLength(mixedQueues ? 0 : 1);
+				expect(harness.session.agent.steeringMode).toBe("one-at-a-time");
+				expect(harness.session.agent.followUpMode).toBe("one-at-a-time");
+				expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
+				let served: string[] | undefined;
+				harness.setResponses([
+					(context) => {
+						served = context.messages.filter(({ role }) => role === "user").map(getMessageText);
+						return fauxAssistantMessage("local user answer", { timestamp });
+					},
+				]);
+				await harness.session.prompt("real user work");
+				expect(served?.filter((text) => text === "local note")).toHaveLength(1);
+				expect(harness.session.getLastAssistantText()).toBe("local user answer");
 				return;
 			}
 
