@@ -1,0 +1,1 @@
+- Fixed mesh credential rotation and stop for indented launchd service plists ([#389](https://github.com/peterkc/prime-agent/issues/389)).
