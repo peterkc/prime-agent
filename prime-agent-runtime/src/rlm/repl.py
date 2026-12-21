@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 
 PROTOCOL_VERSION = 3
 HOST_REQUEST_CELL_ID = True
-HOST_REQUEST_CANCEL = True
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
@@ -1626,7 +1625,7 @@ def _setup_fds() -> int:
 
 def main() -> None:
     global _loop, _serve_task, _default_executor_type, _pgrep_path, _host_request_cancel_enabled
-    _host_request_cancel_enabled = os.environ.get("PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL") == "1"
+    _host_request_cancel_enabled = os.environ.pop("PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL", None) == "1"
     stdin_fd = _setup_fds()
     watchdog = _start_owner_watchdog()
 

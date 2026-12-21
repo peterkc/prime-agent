@@ -1552,6 +1552,56 @@ class ReplTest(unittest.TestCase):
         finally:
             repl.close()
 
+    def test_host_request_cancel_opt_in_is_not_inherited_by_child_processes(self):
+        repl = ReplProcess(env={"PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL": "1"})
+        try:
+            ready, _ = repl.ready()
+            self.assertEqual(ready["event"], "ready")
+            child_check = "\n".join(
+                [
+                    "import os, subprocess, sys",
+                    "out = subprocess.run(",
+                    "    [sys.executable, '-c', 'import os; print(\"PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL\" in os.environ)'],",
+                    "    capture_output=True,",
+                    "    text=True,",
+                    "    check=True,",
+                    ").stdout.strip()",
+                    "('PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL' in os.environ, out)",
+                ]
+            )
+            env_events = repl.execute("hr-env-check", child_check)
+            self.assertEqual(one(env_events, "done")["status"], "ok")
+            self.assertEqual(one(env_events, "result")["text"], "(False, 'False')")
+
+            cancel_code = "\n".join(
+                [
+                    "import asyncio",
+                    "from rlm.repl import host_request",
+                    "task = asyncio.create_task(host_request({'type': 'slow'}))",
+                    "await asyncio.sleep(0)",
+                    "task.cancel()",
+                    "try:",
+                    "    await task",
+                    "except asyncio.CancelledError:",
+                    "    result = 'cancelled'",
+                    "result",
+                ]
+            )
+            repl.send({"type": "execute", "id": "hr-after-env-check", "code": cancel_code})
+            request = repl.read_event()
+            while request.get("event") != "host_request":
+                request = repl.read_event()
+            events = repl.until_done("hr-after-env-check")
+            cancel = one(events, "host_request_cancel")
+            self.assertIsNotNone(cancel)
+            assert cancel is not None
+            self.assertEqual(cancel["id"], request["id"])
+            self.assertEqual(one(events, "done")["status"], "ok")
+            self.assertEqual(one(events, "result")["text"], "'cancelled'")
+            repl.shutdown()
+        finally:
+            repl.close()
+
     def test_display_from_detached_task_keeps_cell_id(self):
         code = "\n".join(
             [

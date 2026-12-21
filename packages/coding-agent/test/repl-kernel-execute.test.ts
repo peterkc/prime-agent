@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
 	ATTACHMENT_DISPLAY_MIME,
@@ -23,6 +23,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await manager?.shutdown({ snapshot: true, drainHostRequests: true });
 		manager = undefined;
 		if (dir) {
@@ -131,7 +132,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 			},
 			"test.fail-started": async () => {
 				await failStarted.promise;
-				return {};
+				return { marker: "fail-started" };
 			},
 			"test.abort-clean": async (_payload, cell) => {
 				abortStarted.resolve();
@@ -148,10 +149,21 @@ describe("ReplKernelManager execute (real runtime)", () => {
 			},
 			"test.abort-started": async () => {
 				await abortStarted.promise;
-				return {};
+				return { marker: "abort-started" };
 			},
 		};
 		manager = new ReplKernelManager({ python: python(), cwd: dir, hostHandlers });
+		const internals = manager as unknown as {
+			kernelStderr: string;
+			inFlightHostRequests: Set<Promise<void>>;
+			writeLine: (request: Record<string, unknown>) => Promise<void>;
+		};
+		const hostReplies: Record<string, unknown>[] = [];
+		const originalWriteLine = internals.writeLine.bind(manager);
+		vi.spyOn(internals, "writeLine").mockImplementation((request) => {
+			if (request.type === "host_reply") hostReplies.push(request);
+			return originalWriteLine(request);
+		});
 		try {
 			const result = await manager.execute(`
 import asyncio
@@ -177,10 +189,14 @@ except asyncio.CancelledError:
 			await abortSettled.promise;
 			releaseFail.resolve();
 			await failSettled.promise;
+			await Promise.all(internals.inFlightHostRequests);
+			expect(hostReplies.map((frame) => frame.data)).toEqual([
+				{ status: "ok", result: { marker: "fail-started" } },
+				{ status: "ok", result: { marker: "abort-started" } },
+			]);
 			const follow = await manager.execute("21 + 21");
 			expect(follow.status).toBe("ok");
 			expect(follow.result).toBe("42");
-			const internals = manager as unknown as { kernelStderr: string };
 			expect(internals.kernelStderr).toContain("background handler exploded");
 			expect(internals.kernelStderr).not.toContain("Host request cancelled");
 		} finally {
