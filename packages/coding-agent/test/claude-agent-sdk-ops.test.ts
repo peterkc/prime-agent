@@ -133,28 +133,38 @@ function versionFixture(version: string) {
 	const dir = fixture();
 	const path = join(dir, "fake-claude");
 	const starts = join(dir, "starts");
-	writeFileSync(
-		path,
-		`#!/bin/sh\nprintf '%s:%s\\n' "$1" "$ANTHROPIC_API_KEY" >> '${starts}'\nprintf '%s\\n' '${version}'\n`,
-		{ mode: 0o700 },
-	);
-	return { path, starts };
+	const writeVersion = (version: string) =>
+		writeFileSync(
+			path,
+			`#!/bin/sh\nprintf '%s:%s\\n' "$1" "$ANTHROPIC_API_KEY" >> '${starts}'\nprintf '%s\\n' '${version}'\n`,
+			{ mode: 0o700 },
+		);
+	writeVersion(version);
+	return { path, starts, writeVersion };
 }
 
 it("AC-50 caches each executable's version for ten minutes under the restricted environment", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.stubEnv("ANTHROPIC_API_KEY", "must-not-be-in-child");
-	const a = versionFixture("2.1.299 (Claude Code)");
-	const b = versionFixture("2.1.325 (Claude Code)");
-	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.299" });
-	expect(await readClaudeVersion(b.path)).toEqual({ version: "2.1.325" });
+	const a = versionFixture("2.1.327 (Claude Code)");
+	const b = versionFixture("2.1.347 (Claude Code)");
+	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.327" });
+	expect(await readClaudeVersion(b.path)).toEqual({ version: "2.1.347" });
 	vi.advanceTimersByTime(599_999);
-	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.299" });
+	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.327" });
 	expect(readFileSync(a.starts, "utf8")).toBe("--version:\n");
 	vi.advanceTimersByTime(1);
-	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.299" });
+	expect(await readClaudeVersion(a.path)).toEqual({ version: "2.1.327" });
 	expect(readFileSync(a.starts, "utf8")).toBe("--version:\n--version:\n");
 	expect(readFileSync(b.starts, "utf8")).toBe("--version:\n");
+});
+
+it("AC-50 re-probes the same executable after a below-minimum version", async () => {
+	const f = versionFixture("2.1.326");
+	expect(await readClaudeVersion(f.path)).toEqual({ version: "2.1.326" });
+	f.writeVersion("2.1.347");
+	expect(await readClaudeVersion(f.path)).toEqual({ version: "2.1.347" });
+	expect(readFileSync(f.starts, "utf8")).toBe("--version:\n--version:\n");
 });
 
 it("AC-50 reads the version from a wrapper that waits for stdin EOF", async () => {
@@ -164,6 +174,17 @@ it("AC-50 reads the version from a wrapper that waits for stdin EOF", async () =
 	const probe = readClaudeVersion(path);
 	vi.advanceTimersByTime(40_000);
 	expect(await probe).toEqual({ version: "2.1.330" });
+});
+
+it("AC-50 reports a synchronous version-probe launch error", async () => {
+	const spawn = vi.spyOn(processes, "spawnHidden").mockImplementation(() => {
+		throw Object.assign(Error("spawn ENOEXEC"), { code: "ENOEXEC" });
+	});
+	try {
+		await expect(readClaudeVersion("/fake-claude")).resolves.toEqual({ error: "spawn ENOEXEC" });
+	} finally {
+		spawn.mockRestore();
+	}
 });
 
 it("AC-50 refuses unparsable --version output with a diagnostic", async () => {
@@ -265,6 +286,38 @@ async function withProbe(run: (child: ChildProcess & { stdout: PassThrough; pid:
 		vi.useRealTimers();
 	}
 }
+
+it("AC-50 does not spawn an already-aborted version probe", async () => {
+	await withProbe(async (child) => {
+		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {
+			queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
+		});
+		vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
+		const stopped = readClaudeVersion("/fake-claude", AbortSignal.abort());
+		try {
+			expect(processes.spawnHidden).not.toHaveBeenCalled();
+			await expect(stopped).resolves.toHaveProperty("error");
+		} finally {
+			child.emit("close", 1);
+			await stopped;
+		}
+	});
+});
+
+it("AC-50 does not cache a successful probe aborted before it returns", async () => {
+	await withProbe(async (child) => {
+		const controller = new AbortController();
+		const first = readClaudeVersion("/aborted-version", controller.signal);
+		child.stdout.write("2.1.347");
+		child.emit("close", 0);
+		controller.abort();
+		await first;
+		const second = readClaudeVersion("/aborted-version");
+		child.emit("close", 0);
+		await second;
+		expect(processes.spawnHidden).toHaveBeenCalledTimes(2);
+	});
+});
 
 it.each(["close", "error", "timeout"])("AC-50 tracks the probe until %s and untracks once", async (end) => {
 	await withProbe(async (child) => {

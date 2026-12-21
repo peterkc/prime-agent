@@ -142,7 +142,7 @@ Prime Agent ships these built-in extensions:
 
 - **Claude Agent SDK** is off by default. To list Anthropic models under `claude-sdk`,
   set `"enabled": true` in the global agent folder's `claude-sdk.json` and run `/reload`. Select
-  `claude-sdk/<model ID>` to use Claude Code 2.1.248 or later with Prime tools.
+  `claude-sdk/<model ID>` to use Claude Code 2.1.327 or later with Prime tools.
   Follow your profile's login command below before your first turn. Prime loads the
   SDK on that turn, not when it lists models. By default Prime looks for `claude`
   on `PATH`. To select another executable, set `claudePath` in the global agent

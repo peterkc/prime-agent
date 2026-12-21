@@ -1,0 +1,1 @@
+- Updated the Claude SDK provider to Agent SDK 0.3.347 and changed it to send settings to Claude Code over stdin. Claude Code 2.1.327 or later is required. Versions 2.1.248–2.1.326 are no longer supported.

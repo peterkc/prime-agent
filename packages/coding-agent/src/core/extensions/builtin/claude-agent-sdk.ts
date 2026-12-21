@@ -82,6 +82,7 @@ import {
 	claudeChildEnv,
 	claudeQueryLimit,
 	minimumClaudeCodeVersion,
+	readClaudeVersion,
 	recordClaudeLimit,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
@@ -137,6 +138,13 @@ class ClaudeLimitRejection extends StreamFailureError {
 
 function emptyTurnError() {
 	return new StreamFailureError("Claude returned nothing.", { kind: "invalid_request" });
+}
+
+function unsupportedClaudeVersion(version?: string) {
+	return new StreamFailureError(
+		`Claude Code ${minimumClaudeCodeVersion} or later is required (${version ? `reported: ${version}` : "Prime cannot confirm the version"})`,
+		{ kind: "invalid_request" },
+	);
 }
 
 const modelVersionRefusal =
@@ -496,6 +504,12 @@ export class ClaudeSdkProvider {
 					...(from && from !== profile.name ? { move: { from, reason } } : {}),
 				};
 			};
+			const preflightPath = resolveClaudeExecutable(initialSettings.claudePath);
+			// Older clients can exit before acknowledging settings on stdin or reporting a version.
+			const preflight = await readClaudeVersion(preflightPath, ctrl.signal);
+			ctrl.signal.throwIfAborted();
+			if ("version" in preflight && (comparePackageVersions(preflight.version, minimumClaudeCodeVersion) ?? 0) < 0)
+				throw unsupportedClaudeVersion(preflight.version);
 			const slot = claudeQueryLimit.acquire(maxConcurrentQueries, ctrl.signal);
 			if (typeof slot === "function") releaseSlot = slot;
 			else {
@@ -597,6 +611,13 @@ export class ClaudeSdkProvider {
 				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
 				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 				const path = resolveClaudeExecutable(settings.claudePath);
+				const installed = path === preflightPath ? preflight : await readClaudeVersion(path, ctrl.signal);
+				ctrl.signal.throwIfAborted();
+				if (
+					"version" in installed &&
+					(comparePackageVersions(installed.version, minimumClaudeCodeVersion) ?? 0) < 0
+				)
+					throw unsupportedClaudeVersion(installed.version);
 				const debugFile = settings.debugLogging ? join(this.agentDir, "claude-sdk", "debug.log") : undefined;
 				if (debugFile) mkdirSync(join(this.agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 				const fallbackModel = settings.fallbackModel === model.id ? undefined : settings.fallbackModel;
@@ -636,6 +657,7 @@ export class ClaudeSdkProvider {
 					tools: [],
 					settingSources: [],
 					strictMcpConfig: true,
+					settingsDelivery: "initialize",
 					settings: {
 						disableClaudeAiConnectors: true,
 						...(settings.transcriptRetentionDays === undefined
@@ -755,10 +777,7 @@ export class ClaudeSdkProvider {
 						throw rejection ?? startupError;
 					}
 					if ((comparePackageVersions(version ?? "", minimumClaudeCodeVersion) ?? -1) < 0)
-						throw new StreamFailureError(
-							`Claude Code ${minimumClaudeCodeVersion} or later is required for verbatim prompts (${version ? `reported: ${version}` : "Prime cannot confirm the version"})`,
-							{ kind: "invalid_request" },
-						);
+						throw unsupportedClaudeVersion(version);
 					ctrl.signal.throwIfAborted();
 					allowPrompt(true);
 					for await (const m of guardClaudeStream(query, settings.idleTimeoutSeconds, abortIdleAttempt)) {

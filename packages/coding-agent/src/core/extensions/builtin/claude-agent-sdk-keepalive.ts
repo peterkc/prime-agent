@@ -43,6 +43,7 @@ import {
 	claudeBeatLimit,
 	claudeQueryLimit,
 	minimumClaudeCodeVersion,
+	readClaudeVersion,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
 import { claudeConfigDir, listedProfiles } from "./claude-agent-sdk-profiles.js";
@@ -166,6 +167,15 @@ export async function runCacheBeat(
 	signal.addEventListener("abort", abort, { once: true });
 	try {
 		signal.throwIfAborted();
+		const initial = eligibleSettings();
+		if (!initial) return;
+		const preflightPath = resolveClaudeExecutable(initial.claudePath);
+		const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, expiresAt - Date.now()))]);
+		const preflight = await readClaudeVersion(preflightPath, probeSignal);
+		signal.throwIfAborted();
+		if (Date.now() >= expiresAt) return;
+		if ("version" in preflight && (comparePackageVersions(preflight.version, minimumClaudeCodeVersion) ?? 0) < 0)
+			throw Error("Unsupported Claude Code version");
 		releaseBeat = await claudeBeatLimit.acquire(1, signal);
 		const settings = readClaudeSettings(agentDir);
 		if (!settings.enabled || !settings.cacheKeepalive || Date.now() >= expiresAt) return;
@@ -174,6 +184,11 @@ export async function runCacheBeat(
 		const current = eligibleSettings();
 		if (!current) return;
 		const path = resolveClaudeExecutable(current.claudePath);
+		const installed = path === preflightPath ? preflight : await readClaudeVersion(path, probeSignal);
+		signal.throwIfAborted();
+		if (Date.now() >= expiresAt) return;
+		if ("version" in installed && (comparePackageVersions(installed.version, minimumClaudeCodeVersion) ?? 0) < 0)
+			throw Error("Unsupported Claude Code version");
 		const debugFile = current.debugLogging ? join(agentDir, "claude-sdk", "debug.log") : undefined;
 		if (debugFile) mkdirSync(join(agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 		server = createServer();
@@ -188,6 +203,7 @@ export async function runCacheBeat(
 				maxBudgetUsd: current.maxBudgetUsd,
 				debug: debugFile ? true : undefined,
 				debugFile,
+				settingsDelivery: "initialize",
 				settings: {
 					disableClaudeAiConnectors: true,
 					...(current.transcriptRetentionDays === undefined
