@@ -627,6 +627,8 @@ New fork-only files are not changes to pi-owned files.
     earlier count of consecutive compactions without progress. Text the user
     enters, including a skill or template expanded by the session, resets the
     count on delivery.
+  - `packages/coding-agent/docs/compaction.md` describes the three-compaction
+    cutoff and explains which compactions count and what events a refusal emits.
   - `packages/coding-agent/docs/sdk.md` explains the `steer` and `followUp`
     dispositions for new and already queued extension input at the cutoff.
   - `packages/coding-agent/src/modes/print-mode.ts` sends the cutoff notice to
@@ -636,7 +638,7 @@ New fork-only files are not changes to pi-owned files.
     `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
-- **Accepted risk (R5):** Extension or SDK code that keeps resending, replays
+- **Limit:** Extension or SDK code that keeps resending, replays
   message objects, continues from handlers or writes directly into Agent queues
   after a refusal can keep refused runs going or buy another compaction budget.
 - **Kind:** intentional difference
