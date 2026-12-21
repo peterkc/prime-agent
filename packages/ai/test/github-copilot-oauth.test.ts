@@ -281,6 +281,7 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 
 		const credentials = await loginAnthropic({
+			callbackListenPort: 0,
 			onAuth: (info) => {
 				authUrl = info.url;
 			},
