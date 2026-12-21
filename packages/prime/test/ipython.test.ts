@@ -25,12 +25,14 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ENV_PRODUCT_HOME,
+	type ExtensionFactory,
 	getAgentDir,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
@@ -61,7 +63,7 @@ afterEach(async () => {
 	}
 });
 
-async function host(persisted = true) {
+async function host(persisted = true, extensions: ExtensionFactory[] = [], tools: string[] | null = ["ipython"]) {
 	vi.stubEnv(pythonVariable, python);
 	const dir = mkdtempSync(join(tmpdir(), "prime-ipython-"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -81,7 +83,7 @@ async function host(persisted = true) {
 			modelRuntime,
 			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" }),
 			resourceLoaderOptions: {
-				extensionFactories: [ipython],
+				extensionFactories: [ipython, ...extensions],
 				noExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
@@ -95,7 +97,7 @@ async function host(persisted = true) {
 				sessionManager,
 				sessionStartEvent,
 				model: faux.getModel(),
-				tools: ["ipython"],
+				...(tools ? { tools } : {}),
 			})),
 			services,
 			diagnostics: services.diagnostics,
@@ -1693,5 +1695,226 @@ sys.exit(os.WEXITSTATUS(status))
 		expect(restored?.restored).toContain("saved");
 		expect((await verifyManager.execute("(saved, 'after_busy' in globals())")).result).toBe("(41, False)");
 		expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["busy"]);
+	});
+
+	it("AC-6: rlm.tools.call executes registered typed tools through ctx.executeTool with native nested traces across cells", async () => {
+		const typedSpy = vi.fn(async (_id, params: { count: number; label: string }) => ({
+			content: [{ type: "text" as const, text: `${params.label}:${params.count * 2}` }],
+			structuredContent: { doubled: params.count * 2, tag: params.label },
+			details: {},
+		}));
+		const plainSpy = vi.fn(async (_id, params: { msg: string }) => ({
+			content: [{ type: "text" as const, text: `plain:${params.msg}` }],
+			details: {},
+		}));
+		const { runtime, cell } = await host(
+			false,
+			[
+				(pi) => {
+					pi.registerTool({
+						name: "typed_echo",
+						label: "Typed Echo",
+						description: "Doubles a count and returns typed output.",
+						parameters: Type.Object({ count: Type.Number(), label: Type.String() }),
+						outputSchema: Type.Object({ doubled: Type.Number(), tag: Type.String() }),
+						execute: typedSpy,
+					});
+					pi.registerTool({
+						name: "plain_echo",
+						label: "Plain Echo",
+						description: "Returns plain text.",
+						parameters: Type.Object({ msg: Type.String() }),
+						execute: plainSpy,
+					});
+				},
+			],
+			null,
+		);
+
+		const events: Array<{ type: string; toolName: string; toolCallId: string; parentToolCallId?: string }> = [];
+		runtime.session.subscribe((event) => {
+			if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+				events.push({
+					type: event.type,
+					toolName: event.toolName,
+					toolCallId: event.toolCallId,
+					parentToolCallId: event.parentToolCallId,
+				});
+			}
+		});
+
+		const first = await cell(`
+import json, rlm
+listed = [t["name"] for t in await rlm.tools.list()]
+typed_val = await rlm.tools.call("typed_echo", {"count": 21, "label": "ok"})
+plain_val = await rlm.tools.plain_echo(msg="hi")
+print(json.dumps({"listed": listed, "typed": typed_val, "plain": plain_val}))
+`);
+		expect(first.isError, text(first)).toBe(false);
+		const parsedFirst = JSON.parse(text(first).trim());
+		expect(parsedFirst.listed).toContain("typed_echo");
+		expect(parsedFirst.listed).toContain("plain_echo");
+		expect(parsedFirst.listed).not.toContain("ipython");
+		expect(parsedFirst.typed).toEqual({ doubled: 42, tag: "ok" });
+		expect(parsedFirst.plain).toBe("plain:hi");
+		expect(typedSpy).toHaveBeenCalledTimes(1);
+		expect(plainSpy).toHaveBeenCalledTimes(1);
+		expect(first.nestedCalls?.complete).toBe(true);
+		expect(first.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo", "plain_echo"]);
+		const firstNestedStarts = events.filter(
+			(e) => e.type === "tool_execution_start" && e.parentToolCallId === first.toolCallId,
+		);
+		expect(firstNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo", "plain_echo"]);
+
+		const second = await cell(`
+import json, rlm
+print(json.dumps(await rlm.tools.call("typed_echo", {"count": 3, "label": "two"})))
+`);
+		expect(second.isError, text(second)).toBe(false);
+		expect(JSON.parse(text(second).trim())).toEqual({ doubled: 6, tag: "two" });
+		expect(second.toolCallId).not.toBe(first.toolCallId);
+		expect(second.nestedCalls?.complete).toBe(true);
+		expect(second.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo"]);
+		const secondNestedStarts = events.filter(
+			(e) => e.type === "tool_execution_start" && e.parentToolCallId === second.toolCallId,
+		);
+		expect(secondNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo"]);
+	});
+
+	it("AC-6: rlm.tools.call rejects malformed args, approval blocks, error results, excluded/unknown tools, detached tasks, and abort", async () => {
+		const typedSpy = vi.fn(async (_id, params: { count: number }) => ({
+			content: [{ type: "text" as const, text: String(params.count) }],
+			structuredContent: { count: params.count },
+			details: {},
+		}));
+		const failWithStructuredSpy = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "structured failure" }],
+			structuredContent: { partial: true },
+			isError: true,
+			details: {},
+		}));
+		const slowStarted = Promise.withResolvers<void>();
+		const slowAborted = Promise.withResolvers<void>();
+		const { runtime, cell, faux } = await host(
+			false,
+			[
+				(pi) => {
+					pi.registerTool({
+						name: "typed_guard",
+						label: "Typed Guard",
+						description: "Guarded typed tool.",
+						parameters: Type.Object({ count: Type.Number() }),
+						outputSchema: Type.Object({ count: Type.Number() }),
+						execute: typedSpy,
+					});
+					pi.registerTool({
+						name: "fail_structured",
+						label: "Fail Structured",
+						description: "Returns isError with structuredContent.",
+						parameters: Type.Object({}),
+						outputSchema: Type.Object({ partial: Type.Boolean() }),
+						execute: failWithStructuredSpy,
+					});
+					pi.registerTool({
+						name: "slow_wait",
+						label: "Slow Wait",
+						description: "Waits for abort.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, signal) => {
+							slowStarted.resolve();
+							await new Promise<void>((resolve) => {
+								if (signal?.aborted) {
+									slowAborted.resolve();
+									resolve();
+									return;
+								}
+								signal?.addEventListener(
+									"abort",
+									() => {
+										slowAborted.resolve();
+										resolve();
+									},
+									{ once: true },
+								);
+							});
+							return { content: [{ type: "text", text: "cancelled" }], isError: true, details: {} };
+						},
+					});
+					pi.on("tool_call", (event) => {
+						if (event.toolName === "typed_guard" && (event.input as { count?: unknown }).count === 999) {
+							return { block: true, reason: "denied by approval hook" };
+						}
+						return undefined;
+					});
+				},
+			],
+			null,
+		);
+
+		// Malformed args, non-object args, approval denial, excluded self-call, unknown tool, and isError+structuredContent.
+		const rejections = await cell(`
+import json, rlm
+async def catch(coro):
+    try:
+        await coro
+        return "UNEXPECTED_OK"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+results = {
+    "bad_schema": await catch(rlm.tools.call("typed_guard", {"count": "not-a-number"})),
+    "bad_args_type": await catch(rlm.tools.call("typed_guard", "not-a-dict")),
+    "blocked": await catch(rlm.tools.call("typed_guard", {"count": 999})),
+    "self_ipython": await catch(rlm.tools.call("ipython", {"code": "1"})),
+    "unknown": await catch(rlm.tools.call("no_such_tool", {})),
+    "error_structured": await catch(rlm.tools.call("fail_structured", {})),
+}
+print(json.dumps(results))
+`);
+		expect(rejections.isError, text(rejections)).toBe(false);
+		const errs = JSON.parse(text(rejections).trim()) as Record<string, string>;
+		expect(errs.bad_schema).not.toBe("UNEXPECTED_OK");
+		expect(errs.bad_args_type).toMatch(/TypeError|object/);
+		expect(errs.blocked).toContain("denied by approval hook");
+		expect(errs.self_ipython).toContain("cannot be called from Python");
+		expect(errs.unknown).toContain("not available");
+		expect(errs.error_structured).toContain("structured failure");
+		expect(typedSpy).not.toHaveBeenCalled();
+		expect(failWithStructuredSpy).toHaveBeenCalledTimes(1);
+
+		// Detached background task after cell completion must be refused without executing the tool.
+		const scheduleDetached = await cell(`
+import asyncio, rlm
+_detached_gate = asyncio.Event()
+async def _detached():
+    await _detached_gate.wait()
+    try:
+        await rlm.tools.call("typed_guard", {"count": 1})
+        return "UNEXPECTED_OK"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+_detached_task = asyncio.create_task(_detached())
+"scheduled"
+`);
+		expect(scheduleDetached.isError, text(scheduleDetached)).toBe(false);
+		const detachedOutcome = await cell(`
+_detached_gate.set()
+await _detached_task
+`);
+		expect(detachedOutcome.isError, text(detachedOutcome)).toBe(false);
+		expect(text(detachedOutcome)).toContain("originating cell");
+		expect(typedSpy).not.toHaveBeenCalled();
+
+		// Aborting the outer ipython cell cancels an in-flight nested tool via its AbortSignal.
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code: 'await rlm.tools.call("slow_wait", {})' }), {
+				stopReason: "toolUse",
+			}),
+		]);
+		const prompt = runtime.session.prompt("Run cancellable nested tool");
+		await slowStarted.promise;
+		await runtime.session.abort();
+		await slowAborted.promise;
+		await prompt;
 	});
 });

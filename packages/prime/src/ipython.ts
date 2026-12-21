@@ -5,6 +5,7 @@ import {
 	ENV_PREFIX,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ExtensionToolContext,
 	locationEnvironment,
 	type ResolvedLocations,
 	resolveLocations,
@@ -34,6 +35,14 @@ const schema = Type.Object({
 const bootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+const excludedKernelTools = new Set(["ipython", "codemode"]);
+
+function resultText(content: readonly (TextContent | ImageContent)[]): string {
+	return content
+		.filter((block): block is TextContent => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
+}
 
 interface IpythonDetails {
 	readonly status: ExecuteResult["status"];
@@ -54,11 +63,16 @@ class IpythonKernelProvisioner {
 	private restoreNotice = "";
 	private replacingKernel = false;
 	private stopping = false;
+	private activeCell?: { readonly ctx: ExtensionToolContext; readonly signal: AbortSignal | undefined };
 
 	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
 		this.cwd = ctx.cwd;
 		this.locations = resolveLocations();
-		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.locations.agent.path) };
+		this.hostHandlers = {
+			...hostHandlers,
+			...mcpHostHandlers(ctx, this.locations.agent.path),
+			...this.toolHostHandlers(),
+		};
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
@@ -216,6 +230,69 @@ class IpythonKernelProvisioner {
 		}
 	}
 
+	async withActiveCell<T>(
+		ctx: ExtensionToolContext,
+		signal: AbortSignal | undefined,
+		run: () => Promise<T>,
+	): Promise<T> {
+		const previous = this.activeCell;
+		this.activeCell = { ctx, signal };
+		try {
+			return await run();
+		} finally {
+			this.activeCell = previous;
+		}
+	}
+
+	private toolHostHandlers(): HostRequestHandlers {
+		const callableTools = (ctx: ExtensionToolContext) =>
+			ctx.tools.filter((tool) => !excludedKernelTools.has(tool.name));
+		return {
+			"tool.list": async (_payload, context) => {
+				const active = this.activeCell;
+				if (!context?.isActiveCell || !active) {
+					throw new Error("Tool listing from Python requires their originating cell to be active");
+				}
+				return {
+					tools: callableTools(active.ctx).map(({ name, description, parameters }) => ({
+						name,
+						description,
+						parameters,
+					})),
+				};
+			},
+			"tool.call": async (payload, context) => {
+				const active = this.activeCell;
+				if (!context?.isActiveCell || !active) {
+					throw new Error("Tool calls from Python require their originating cell to be active");
+				}
+				const { name, args } = payload;
+				if (typeof name !== "string" || !name) {
+					throw new Error("Tool name must be a non-empty string");
+				}
+				if (!isRecord(args)) {
+					throw new Error("Tool arguments must be an object");
+				}
+				if (excludedKernelTools.has(name)) {
+					throw new Error(`Tool "${name}" cannot be called from Python`);
+				}
+				const tool = callableTools(active.ctx).find((candidate) => candidate.name === name);
+				if (!tool) {
+					throw new Error(`Tool "${name}" is not available`);
+				}
+				const outcome = await active.ctx.executeTool(name, args, { signal: active.signal });
+				const text = resultText(outcome.result.content);
+				if (outcome.isError) {
+					throw new Error(text || `Tool "${name}" failed`);
+				}
+				if (tool.outputSchema && outcome.result.structuredContent !== undefined) {
+					return { hasValue: true, value: outcome.result.structuredContent, text };
+				}
+				return { hasValue: false, text };
+			},
+		};
+	}
+
 	takeRestoreNotice(): string {
 		const notice = this.restoreNotice;
 		this.restoreNotice = "";
@@ -285,7 +362,7 @@ function createIpythonToolDefinition(
 		executionMode: "sequential",
 		parameters: schema,
 		description:
-			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
+			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Use await rlm.tools.list() and await rlm.tools.call(name, args) to call registered tools. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers
 				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send. Use await rlm_heartbeat.list() and rlm_heartbeat.create(instruction, interval=...) to manage recurring checks."
 				: "Daemon host services such as subagents are unavailable."),
@@ -323,7 +400,9 @@ function createIpythonToolDefinition(
 			}
 			let result: ExecuteResult;
 			try {
-				result = await manager.execute(params.code, { signal, onStream });
+				result = await provisioner.withActiveCell(ctx, signal, () =>
+					manager.execute(params.code, { signal, onStream }),
+				);
 			} catch (error) {
 				const notice = manager.takeSnapshotPreservationNotice();
 				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });

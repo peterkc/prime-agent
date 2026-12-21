@@ -22,11 +22,20 @@ export class KernelBusyAfterInterruptError extends Error {
 	}
 }
 
+/** Per-request cell attribution metadata supplied to host request handlers. */
+export interface HostRequestContext {
+	readonly cellId?: string;
+	readonly isActiveCell: boolean;
+}
+
 /**
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
  */
-export type HostRequestHandler = (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+export type HostRequestHandler = (
+	payload: Record<string, unknown>,
+	context?: HostRequestContext,
+) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */
 export type HostRequestHandlers = Record<string, HostRequestHandler>;
