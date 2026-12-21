@@ -608,11 +608,12 @@ New fork-only files are not changes to pi-owned files.
     batch is emitted after request preparation and before the aborted reply.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
-    Only request projection records a refusal. After that refusal, extension
-    input stays in context and only eligible session admission reopens the run.
-    Direct Agent queue entries wait for that admission and follow ordinary
-    queue order. Count a successful threshold epoch before notifying
-    `session_compact` handlers. Pending `nextTurn` notes never trigger a run.
+    Only request projection records a refusal. While held, extension input stays
+    in context. Eligible session admission opens the hold. Withdrawing queued
+    input closes it again unless a separate eligible run is starting. A held
+    context flush accounts for local input preparation before settling. Count a
+    successful threshold epoch before notifying `session_compact` handlers.
+    Pending `nextTurn` notes never trigger a run.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
   - `packages/coding-agent/src/core/extensions/types.ts` and
@@ -634,6 +635,9 @@ New fork-only files are not changes to pi-owned files.
     `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
+- **Accepted risk (R5):** Extension or SDK code that keeps resending, replays
+  message objects, continues from handlers or writes directly into Agent queues
+  after a refusal can keep refused runs going or buy another compaction budget.
 - **Kind:** intentional difference
 - **Removal condition:** Remove when pi ships an equivalent automatic
   compaction cycle cap and preserves admitted user and native daemon inputs

@@ -587,6 +587,10 @@ describe("AgentSession compaction characterization", () => {
 		"resend after every agent_end",
 		"steer from held resend",
 		"steer from held resend without settle handler",
+		"steer from held resend with input handler",
+		"steer from held resend handled by input hook",
+		"steer from held resend withdrawn during input hook",
+		"withdrawn RPC steer",
 		"unmarked public Agent queues",
 		"startup triggers after recorded refusal",
 		"terminating batch with novel result",
@@ -630,6 +634,12 @@ describe("AgentSession compaction characterization", () => {
 			const readyFollowUp = scenario === "post-run ready follow-up";
 			const steerFromNotice = scenario === "steer from cutoff notice";
 			const steerFromHeld = scenario.startsWith("steer from held resend");
+			const handledSteer = scenario === "steer from held resend handled by input hook";
+			const cancelledSteer = scenario === "steer from held resend withdrawn during input hook";
+			const withdrawRpcSteer = scenario === "withdrawn RPC steer";
+			const steerMayResume = steerFromHeld && !handledSteer && !cancelledSteer;
+			const enteredInput = Promise.withResolvers<void>();
+			const finishInput = Promise.withResolvers<void>();
 			const resendOnEnd = scenario === "resend after every agent_end" || steerFromHeld;
 			const rawQueues = scenario === "unmarked public Agent queues";
 			const startupAfterRefusal = scenario === "startup triggers after recorded refusal";
@@ -660,6 +670,14 @@ describe("AgentSession compaction characterization", () => {
 				initialActiveToolNames: terminating ? ["read", "write", "end_read"] : ["read", "write"],
 				extensionFactories: [
 					(pi) => {
+						if (scenario === "steer from held resend with input handler") pi.on("input", () => undefined);
+						if (handledSteer || cancelledSteer)
+							pi.on("input", async ({ text }) => {
+								if (text !== "steer from held context") return;
+								if (handledSteer) return { action: "handled" };
+								enteredInput.resolve();
+								await finishInput.promise;
+							});
 						if (terminating) {
 							pi.registerTool({
 								name: "end_read",
@@ -732,6 +750,7 @@ describe("AgentSession compaction characterization", () => {
 						if (preRunTrigger || startupAfterRefusal)
 							pi.on("before_agent_start", (event) => {
 								if (event.messageType === "user" && event.prompt === "real user work") {
+									if (startupAfterRefusal) harness.session.clearQueue();
 									pi.sendMessage(
 										{ customType: "pre-run", content: "queued at startup", display: true },
 										{ triggerTurn: true },
@@ -1013,6 +1032,17 @@ describe("AgentSession compaction characterization", () => {
 					resumePoll.resolve();
 				}
 			}
+			if (cancelledSteer) {
+				await Promise.race([
+					enteredInput.promise,
+					run.then(() => {
+						throw new Error("Run settled before the input hook");
+					}),
+				]);
+				harness.session.clearQueue();
+				await run;
+				finishInput.resolve();
+			}
 			await run;
 			await abort;
 			await pendingSubmission;
@@ -1091,13 +1121,17 @@ describe("AgentSession compaction characterization", () => {
 			}
 
 			if (endAtCutoff && !localNote) {
-				const resumes = readyFollowUp || steerFromNotice || steerFromHeld || novelTerminating;
+				const resumes = readyFollowUp || steerFromNotice || steerMayResume || novelTerminating;
 				expect(harness.faux.state.callCount).toBe(resumes ? 7 : 6);
-				expect(harness.eventsOfType("agent_start")).toHaveLength(steerFromNotice || steerFromHeld ? 3 : 2);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(steerFromNotice || steerMayResume ? 3 : 2);
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
 				expect(notices()).toHaveLength(readyFollowUp || novelTerminating ? 0 : 1);
 				if (resumes) expect(harness.session.getLastAssistantText()).toBe("continued answer");
-				if (steerFromNotice || steerFromHeld) {
+				if (handledSteer || cancelledSteer) {
+					expect(await noticeSteer).toBe("handled");
+					expect(harness.session.pendingMessageCount).toBe(0);
+				}
+				if (steerFromNotice || steerMayResume) {
 					expect(await noticeSteer).toBe("queued");
 					expect(callsAtStart).toEqual([0, 6, 6]);
 					const text = steerFromHeld ? "steer from held context" : "steer from the notice";
@@ -1109,7 +1143,7 @@ describe("AgentSession compaction characterization", () => {
 					expect(usersAtRequest[6]).toContain("queued extension follow-up");
 				}
 				const custom = harness.sessionManager.getEntries().filter((entry) => entry.type === "custom_message");
-				if (resendOnEnd || injected) expect(endResends).toBe(steerFromHeld ? 3 : 2);
+				if (resendOnEnd || injected) expect(endResends).toBe(steerMayResume ? 3 : 2);
 				if (resendOnEnd)
 					expect(
 						custom.filter((entry) => entry.customType === "resend-on-end").map(({ content }) => content),
@@ -1191,6 +1225,24 @@ describe("AgentSession compaction characterization", () => {
 					const input = served!.indexOf("real user work");
 					expect(served!.indexOf("queued at startup")).toBeGreaterThan(input);
 				}
+				return;
+			}
+
+			if (withdrawRpcSteer) {
+				expect(notices()).toHaveLength(1);
+				expect(await harness.session.steer("withdrawn RPC input", undefined, { source: "rpc" })).toBe("queued");
+				expect(harness.session.clearQueue()).toEqual({ steering: ["withdrawn RPC input"], followUp: [] });
+				await harness.session.sendCustomMessage(
+					{ customType: "after-withdrawal", content: "extension context", display: true },
+					{ triggerTurn: true },
+				);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(
+					harness.sessionManager
+						.getEntries()
+						.filter((entry) => entry.type === "custom_message" && entry.customType === "after-withdrawal"),
+				).toHaveLength(1);
 				return;
 			}
 
