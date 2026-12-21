@@ -692,6 +692,56 @@ it.each(["user", "custom"] as const)("#372 typed commands keep forwarded %s inpu
 	fixture.assertCutoff();
 });
 
+it("#372 settles a written context-only trigger when restart holds its note", async () => {
+	const { faux, runtime } = await models(cutoffModel);
+	const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+	const desc = descriptor("receiver");
+	const message = { customType: "generic-extension", content: "context-only work", display: true };
+	const trigger: SessionInput = { type: "custom", behavior: "followUp", triggerTurn: true, message };
+	const note: SessionInput = {
+		type: "custom",
+		behavior: "nextTurn",
+		message: { customType: "next-turn-note", content: "held note", display: true },
+	};
+	let closing: Promise<void> | undefined;
+	const inputController = new (class extends DaemonInput {
+		override delivered(input: SessionInput) {
+			super.delivered(input);
+			// Close after the durable append, before the scheduler sees the port's result.
+			if (input === trigger) closing = host.close("restart");
+		}
+	})();
+	const host = await openHostedSession({
+		descriptor: desc,
+		agentDir: agent,
+		modelRuntime: runtime,
+		mode: "create",
+		selection: { model: faux.getModel() },
+		inputController,
+	});
+	cleanups.push(() => host.close("restart"));
+	await fixture.bind(host);
+	await host.session.prompt("Read all three files before answering.");
+	fixture.assertCutoff();
+	await inputController.admit(note).accepted;
+	const ticket = inputController.admit(trigger);
+	const completed = vi.fn();
+	void ticket.completed.then(completed, completed);
+	await inputController.waitForIdle();
+	expect(closing).toBeDefined();
+	await closing;
+	expect(fixture.requests).toHaveLength(6);
+	expect(
+		SessionManager.open(desc.sessionPath)
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === message.customType),
+	).toMatchObject([message]);
+	expect(JSON.parse(readFileSync(`${desc.sessionPath}.held-inputs.json`, "utf8"))).toEqual([
+		{ kind: "local", id: expect.any(String), input: note, paused: false },
+	]);
+	expect(completed).toHaveBeenCalledExactlyOnceWith(undefined);
+});
+
 it("#372 answers the held user then a recovered custom trigger without another wake", async () => {
 	const { faux, runtime } = await models(cutoffModel);
 	const fixture = cutoffFixture(dir, agent, faux, false, cleanups);

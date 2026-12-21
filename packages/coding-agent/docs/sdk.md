@@ -71,7 +71,7 @@ If `clearQueue()` withdraws the queued input that ended the hold and no separate
 
 As with ordinary queueing, if a steer or follow-up reaches admission only after the session settles, it can wait for the next prompt.
 
-Accepted risk (R5): The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
+The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
 
 `abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
 

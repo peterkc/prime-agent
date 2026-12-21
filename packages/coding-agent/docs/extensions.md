@@ -1650,7 +1650,7 @@ pi.sendMessage({
 
 After automatic compaction refuses a request, extension messages stay in context without starting a turn while the hold is active. Admission of typed input (including skill or prompt-template expansion), or eligible native input from a host, ends the hold. A message already queued can enter the refused run, but that run sends no provider request. A `nextTurn` note never starts a run. It is added to context with the next run, even if that run is refused. Later compaction treats the note like other history.
 
-Accepted risk (R5): The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
+The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
 
 ### pi.sendUserMessage(content, options?)
 

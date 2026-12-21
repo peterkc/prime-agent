@@ -453,13 +453,13 @@ export class DaemonInput implements SessionInputController {
 						batch.every((a) => !a.custody.id.startsWith("heartbeat:") || this.actions.has(a.input)),
 				);
 				if (!chargeMiss) {
-					if (this.suspended === "restart") return;
 					// Pi already started and appended this context-only trigger. Only the held notes remain.
 					if (isWritten(trigger)) {
 						trigger.completed.resolve();
 						this.actions.delete(trigger.input);
 						continue;
 					}
+					if (this.suspended === "restart") return;
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
 					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error });
