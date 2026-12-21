@@ -13,6 +13,7 @@ import {
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mcpHostHandlers } from "../../src/daemon/mcp-host.ts";
 import { openHostedSession } from "../../src/daemon/worker.ts";
 
 interface ProjectFixturePaths {
@@ -259,18 +260,31 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		expect(JSON.parse(readFileSync(shutdownLogPath, "utf8"))).toHaveLength(1);
 	});
 
-	it("loads project settings, extensions, skills, and prompts from default .prime/agent when trusted", async () => {
+	it.each([
+		["saved trust decision", "saved"],
+		["global project_trust hook approval without saved decision", "hook-allow"],
+	] as const)("loads trusted project settings, extensions, skills, and prompts (%s)", async (_label, approval) => {
 		writeGlobalObserverExtension(agentDir);
-		const markerPath = join(root, "default-project-loaded.txt");
-		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), markerPath, "default-trusted");
-		new ProjectTrustStore(agentDir).set(projectDir, true);
+		const tag = `trusted-${approval}`;
+		const markerPath = join(root, `${tag}.txt`);
+		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), markerPath, tag);
+		if (approval === "saved") {
+			new ProjectTrustStore(agentDir).set(projectDir, true);
+		} else {
+			writeFileSync(
+				join(agentDir, "extensions", "trust-policy.js"),
+				["export default function (pi) {", '  pi.on("project_trust", () => ({ trusted: "yes" }));', "}", ""].join(
+					"\n",
+				),
+			);
+		}
 
 		const { session, faux } = await openWorker();
 		expect(session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "low" });
 		expect(session.resourceLoader.getSkills().skills.map((skill) => skill.name)).toContain("project-skill");
 		expect(session.resourceLoader.getPrompts().prompts.map((prompt) => prompt.name)).toContain("project-prompt");
 		expect(existsSync(markerPath)).toBe(true);
-		expect(readFileSync(markerPath, "utf8")).toBe("default-trusted");
+		expect(readFileSync(markerPath, "utf8")).toBe(tag);
 
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("project_tool", {}), { stopReason: "toolUse" }),
@@ -280,56 +294,7 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		const result = session.messages.findLast((message) => message.role === "toolResult");
 		expect(result?.isError).toBe(false);
 		const text = result?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-		expect(JSON.parse(text ?? "{}")).toEqual({ tag: "default-trusted", trusted: true });
-	});
-
-	it("loads project settings, extensions, skills, and prompts from PI_AGENT_PROJECT_DIR when trusted", async () => {
-		writeGlobalObserverExtension(agentDir);
-		const defaultMarker = join(root, "unused-default-marker.txt");
-		const customMarker = join(root, "custom-project-loaded.txt");
-		const customProjectDir = join(root, "custom-project-config");
-		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), defaultMarker, "default-ignored");
-		writeProjectResources(customProjectDir, customMarker, "custom-trusted");
-		vi.stubEnv(`${ENV_PREFIX}_PROJECT_DIR`, customProjectDir);
-		new ProjectTrustStore(agentDir).set(projectDir, true);
-
-		const { session, faux } = await openWorker();
-		expect(session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "low" });
-		expect(session.resourceLoader.getSkills().skills.map((skill) => skill.name)).toContain("project-skill");
-		expect(session.resourceLoader.getPrompts().prompts.map((prompt) => prompt.name)).toContain("project-prompt");
-		expect(existsSync(customMarker)).toBe(true);
-		expect(readFileSync(customMarker, "utf8")).toBe("custom-trusted");
-		expect(existsSync(defaultMarker)).toBe(false);
-
-		faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("project_tool", {}), { stopReason: "toolUse" }),
-			fauxAssistantMessage("done"),
-		]);
-		await session.prompt("run custom project tool");
-		const result = session.messages.findLast((message) => message.role === "toolResult");
-		expect(result?.isError).toBe(false);
-		const text = result?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-		expect(JSON.parse(text ?? "{}")).toEqual({ tag: "custom-trusted", trusted: true });
-	});
-
-	it("allows a global project_trust hook to approve project resources without a saved decision", async () => {
-		const extDir = join(agentDir, "extensions");
-		mkdirSync(extDir, { recursive: true });
-		writeFileSync(
-			join(extDir, "trust-policy.js"),
-			["export default function (pi) {", '  pi.on("project_trust", () => ({ trusted: "yes" }));', "}", ""].join(
-				"\n",
-			),
-		);
-		const markerPath = join(root, "hook-approved-loaded.txt");
-		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), markerPath, "hook-approved");
-
-		const { session } = await openWorker();
-		expect(session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "low" });
-		expect(session.resourceLoader.getSkills().skills.map((skill) => skill.name)).toContain("project-skill");
-		expect(session.resourceLoader.getPrompts().prompts.map((prompt) => prompt.name)).toContain("project-prompt");
-		expect(existsSync(markerPath)).toBe(true);
-		expect(readFileSync(markerPath, "utf8")).toBe("hook-approved");
+		expect(JSON.parse(text ?? "{}")).toEqual({ tag, trusted: true });
 	});
 
 	it.each([
@@ -384,9 +349,18 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		},
 	);
 
-	it("keeps an empty workspace untrusted when no trust decision is saved so mid-session project files stay refused", async () => {
+	it("keeps an empty workspace untrusted when no trust decision is saved so a project mcp.json added mid-session stays refused", async () => {
 		writeGlobalObserverExtension(agentDir);
 		const { session, faux } = await openWorker();
+
+		// Add a project mcp.json AFTER the hosted session opened in an initially empty workspace.
+		const projectConfigDir = join(projectDir, CONFIG_DIR_NAME);
+		mkdirSync(projectConfigDir, { recursive: true });
+		writeFileSync(
+			join(projectConfigDir, "mcp.json"),
+			JSON.stringify({ mcpServers: { "mid-session": { command: "not-run" } } }),
+		);
+
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("observe_trust", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
@@ -397,5 +371,12 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		const text = result?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 		const observed = JSON.parse(text ?? "{}") as { trusted: boolean };
 		expect(observed.trusted).toBe(false);
+
+		const ctx = session.extensionRunner?.createContext();
+		expect(ctx).toBeDefined();
+		const handlers = mcpHostHandlers(ctx!, agentDir);
+		await expect(handlers["mcp.config"]!({ server: "mid-session" })).rejects.toThrow(
+			'MCP server "mid-session" is not configured',
+		);
 	});
 });

@@ -820,7 +820,7 @@ else:
 		[
 			"failing stdio env command",
 			{ url: undefined, oauth: undefined, command: "not-run", env: { KEY: "!exit 1" } },
-			'Failed to resolve MCP server "oauth" env "KEY" from shell command: exit 1',
+			'Failed to resolve MCP server "oauth" env "KEY" from shell command',
 		],
 	] as const)(
 		"refuses invalid mcp.json references (%s) before transport contact",
@@ -1107,5 +1107,53 @@ for shadowed in ("ext_ns_clash", "unknown-ext"):
 			].join("\n"),
 		);
 		expect(f.stub.observedExtHeaders).toEqual([]);
+	});
+
+	it("AC-8 (D6): caches !command config resolution per server config and scrubs !command text from clientSecret errors", async () => {
+		const countFile = join(f.dir, "cmd-count.txt");
+		const cmdScript = join(f.dir, "emit-token.py");
+		writeFileSync(
+			cmdScript,
+			[
+				"from pathlib import Path",
+				`p = Path(${JSON.stringify(countFile)})`,
+				"n = int(p.read_text()) + 1 if p.exists() else 1",
+				"p.write_text(str(n))",
+				'print(f"Bearer fixture-static-header" if n == 1 else f"Bearer rotated-{n}")',
+			].join("\n"),
+		);
+		f.configureOAuth(
+			{},
+			{
+				"cached-cmd": {
+					url: `${f.stub.origin}/static`,
+					headers: { Authorization: `!${f.pythonExecutable} ${cmdScript}` },
+				},
+			},
+		);
+		expect(
+			await f.cell(`
+first = await rlm.mcp.call_tool("cached-cmd", "check")
+second = await rlm.mcp.call_tool("cached-cmd", "check")
+print(first, "|", second)`),
+		).toBe("static bearer | static bearer");
+		expect(readFileSync(countFile, "utf8").trim()).toBe("1");
+
+		// Failing !command in oauth.clientSecret must omit the shell command text from the error forwarded to Python.
+		const secretCmdMarker = `cmd-secret-leak-${randomUUID()}`;
+		f.stub.tokens.push(secretCmdMarker);
+		f.configureOAuth({
+			oauth: {
+				clientId: "fixture",
+				clientSecret: `!echo ${secretCmdMarker} >/dev/null && exit 1`,
+				authServerMetadataUrl: `${f.stub.origin}/metadata`,
+			},
+		});
+		await f.expire();
+		expect(await f.cell(signInError)).toBe(
+			'Failed to resolve MCP server "oauth" oauth.clientSecret from shell command',
+		);
+		expect(f.stub.arrivals.every((entry) => entry === "POST /static")).toBe(true);
+		assertNoLoggedCredential(f);
 	});
 });

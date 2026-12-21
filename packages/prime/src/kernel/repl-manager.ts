@@ -70,7 +70,7 @@ import {
 	type SnapshotResult,
 } from "./state-snapshot.ts";
 
-const REPL_PROTOCOL_VERSION = 3;
+const REPL_PROTOCOL_VERSION = 4;
 const READY_TIMEOUT_MS = 30_000;
 const REPAIR_STEP_TIMEOUT_MS = 30_000;
 // Runtime-minted host-request ids never repeat; the bound only guards a
@@ -152,7 +152,7 @@ interface ActiveExecution {
 	reject: (error: Error) => void;
 }
 
-// Complete event vocabulary of protocol version 2 (see packages/prime/runtime/src/rlm/repl.md).
+// Complete event vocabulary of protocol version 4 (see packages/prime/runtime/src/rlm/repl.md).
 // The version handshake is exact, so an unknown kind is corruption, not a newer runtime.
 const PROTOCOL_EVENT_KINDS = new Set([
 	"ready",
@@ -1154,6 +1154,7 @@ export class ReplKernelManager {
 
 		try {
 			this.activeExecution = execution;
+			opts.onExecutionStart?.(requestId);
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			if (opts.signal?.aborted) {
 				onAbort();
@@ -1417,7 +1418,11 @@ export class ReplKernelManager {
 		// the in-flight execution; detached spawns (asyncio.create_task) fire after
 		// the scheduling cell goes idle, so fall back to that last cell's source.
 		const cellSourceCode = capCellSourceCode(this.activeExecution?.code ?? this.lastCellCode);
-		const isActiveCell = cellId !== undefined && this.activeExecution?.requestId === cellId;
+		const isActiveCell =
+			cellId !== undefined &&
+			this.activeExecution !== undefined &&
+			!this.activeExecution.settled &&
+			this.activeExecution.requestId === cellId;
 		return handler({ ...data, cellSourceCode }, { cellId, isActiveCell });
 	}
 

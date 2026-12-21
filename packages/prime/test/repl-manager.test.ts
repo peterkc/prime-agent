@@ -497,7 +497,8 @@ it("AC-7: missing declared Python skill fails visibly with setup hint and trigge
 		expect(result.isError).toBe(true);
 		expect(output).toContain("ModuleNotFoundError");
 		expect(output).toContain("missing_tool");
-		expect(output).toContain("kernel setup");
+		expect(output).toContain(`${ENV_PREFIX}_KERNEL_PYTHON`);
+		expect(output).toContain(python);
 		expect(existsSync(uvMarker)).toBe(false);
 		expect(network).not.toHaveBeenCalled();
 		expect(tcp).not.toHaveBeenCalled();
@@ -507,6 +508,72 @@ it("AC-7: missing declared Python skill fails visibly with setup hint and trigge
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		vi.unstubAllGlobals();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-6: settled aborted cell reports isActiveCell=false for late host requests during cleanup", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-settled-hostreq-"));
+	const observed: Array<{ cellId?: string; isActiveCell: boolean }> = [];
+	const lateArrived = Promise.withResolvers<void>();
+	const connected = Promise.withResolvers<net.Socket>();
+	const gate = net.createServer((socket) => connected.resolve(socket));
+	await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+	const address = gate.address();
+	if (!address || typeof address === "string") throw new Error("Gate server did not bind a port");
+	const manager = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		hostHandlers: {
+			"probe.late": async (_payload, context) => {
+				observed.push({ cellId: context?.cellId, isActiveCell: context?.isActiveCell ?? false });
+				lateArrived.resolve();
+				return { ok: true };
+			},
+		},
+	});
+	try {
+		await manager.start();
+		const entered = Promise.withResolvers<void>();
+		const abort = new AbortController();
+		const run = manager.execute(
+			`import asyncio, rlm
+print("ENTERED", flush=True)
+try:
+    await asyncio.Event().wait()
+except BaseException:
+    reader, writer = await asyncio.open_connection("127.0.0.1", ${address.port})
+    try:
+        while True:
+            try:
+                data = await reader.read(1)
+                if data or data == b"":
+                    break
+            except BaseException:
+                pass
+    finally:
+        writer.close()
+    await rlm.host_request("probe.late", {})
+    raise`,
+			{
+				signal: abort.signal,
+				onStream: (chunk) => {
+					if (chunk.includes("ENTERED")) entered.resolve();
+				},
+			},
+		);
+		await entered.promise;
+		abort.abort();
+		const [settledResult, peer] = await Promise.all([run, connected.promise]);
+		expect(settledResult.status).toBe("aborted");
+		peer.end("g");
+		await lateArrived.promise;
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.isActiveCell).toBe(false);
+	} finally {
+		gate.close();
+		await manager.kill();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -83,6 +83,8 @@ export interface ExecuteOptions {
 	signal?: AbortSignal;
 	onStream?: (chunk: string, name: "stdout" | "stderr") => void;
 	onLateSentAgentMessage?: (message: KernelSentAgentMessage) => void;
+	/** Called when this execution actually becomes the active kernel cell with its wire request ID. */
+	onExecutionStart?: (requestId: string) => void;
 	/** Cap stdout / stderr / result at this many characters. Default 65536. */
 	maxOutputChars?: number;
 	/** Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution. */

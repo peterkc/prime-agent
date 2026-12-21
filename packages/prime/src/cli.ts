@@ -111,7 +111,7 @@ export async function run(
 		configureHttpDispatcher();
 		const setupExitCode =
 			args[0] === "kernel" && args[1] === "setup"
-				? withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
+				? await withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
 						runKernelSetup(args),
 					)
 				: undefined;

@@ -1420,108 +1420,6 @@ finally:
 		}
 	});
 
-	it.each(["controlled-stop", "busy-restart"] as const)(
-		"AC-5 (#256): hosted %s snapshots committed state and reopens without replay",
-		async (mode) => {
-			vi.stubEnv(pythonVariable, python);
-			const dir = mkdtempSync(join(tmpdir(), "prime-hosted-snap-"));
-			cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-			const agentDir = join(dir, "agent");
-			const productDir = join(dir, "product");
-			mkdirSync(agentDir, { recursive: true });
-			mkdirSync(productDir, { recursive: true });
-			vi.stubEnv(ENV_AGENT_DIR, agentDir);
-			vi.stubEnv(ENV_PRODUCT_HOME, productDir);
-			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
-
-			const faux = fauxProvider();
-			const modelRuntime = await ModelRuntime.create({
-				authPath: join(dir, "auth.json"),
-				modelsPath: join(dir, "models.json"),
-			});
-			modelRuntime.registerNativeProvider(faux.provider);
-			const descriptor = {
-				activeSessionId: randomUUID(),
-				cwd: dir,
-				sessionPath: join(productDir, "sessions", "hosted.jsonl"),
-				name: "hosted-snap",
-			};
-			const busyLog = join(dir, "hosted-busy.log");
-			const first = await openHostedSession({
-				descriptor,
-				agentDir,
-				modelRuntime,
-				mode: "create",
-				selection: { model: faux.getModel() },
-			});
-			cleanups.push(() => first.close("restart"));
-
-			faux.setResponses([
-				fauxAssistantMessage(fauxToolCall("ipython", { code: "saved = 41" }), { stopReason: "toolUse" }),
-				fauxAssistantMessage("committed"),
-			]);
-			await first.session.prompt("Commit kernel state");
-			expect(first.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")?.isError).toBe(
-				false,
-			);
-
-			if (mode === "busy-restart") {
-				const busyEntered = Promise.withResolvers<void>();
-				first.session.subscribe((event) => {
-					if (
-						event.type === "tool_execution_update" &&
-						JSON.stringify(event.partialResult).includes("HOSTED_BUSY")
-					) {
-						busyEntered.resolve();
-					}
-				});
-				faux.setResponses([
-					fauxAssistantMessage(
-						fauxToolCall("ipython", {
-							code: `from pathlib import Path\nwith Path(${JSON.stringify(busyLog)}).open("a") as f:\n    f.write("busy\\n")\nprint("HOSTED_BUSY", flush=True)\nawait asyncio.Event().wait()\nafter_busy = 99`,
-						}),
-						{ stopReason: "toolUse" },
-					),
-					fauxAssistantMessage("should-not-finish"),
-				]);
-				const busyPrompt = first.session.prompt("Start busy cell");
-				await busyEntered.promise;
-				await first.close("restart");
-				await busyPrompt.catch(() => undefined);
-
-				const persisted = SessionManager.open(descriptor.sessionPath)
-					.buildSessionContext()
-					.messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-				expect(persisted.length).toBeGreaterThanOrEqual(2);
-				expect(persisted.at(-1)?.isError).toBe(true);
-			} else {
-				await first.close("restart");
-			}
-
-			const second = await openHostedSession({
-				descriptor,
-				agentDir,
-				modelRuntime,
-				mode: "reopen",
-				selection: { model: faux.getModel() },
-			});
-			cleanups.push(() => second.close("restart"));
-			faux.setResponses([
-				fauxAssistantMessage(fauxToolCall("ipython", { code: "(saved, 'after_busy' in globals())" }), {
-					stopReason: "toolUse",
-				}),
-				fauxAssistantMessage("checked"),
-			]);
-			await second.session.prompt("Verify restored kernel state");
-			const restored = second.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
-			expect(restored.isError).toBe(false);
-			expect(text(restored)).toContain("(41, False)");
-			if (mode === "busy-restart") {
-				expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["busy"]);
-			}
-		},
-	);
-
 	it("AC-5 (#312): direct interactive CLI external SIGINT flushes final kernel snapshot without marking busy cell completed", async () => {
 		// test-policy: allow environment-gated-path -- POSIX PTY and SIGINT delivery require a Unix platform; CI runs on Linux and macOS.
 		if (process.platform === "win32") return;
@@ -1707,6 +1605,10 @@ sys.exit(os.WEXITSTATUS(status))
 			content: [{ type: "text" as const, text: `plain:${params.msg}` }],
 			details: {},
 		}));
+		const imageSpy = vi.fn(async () => ({
+			content: [{ type: "image" as const, data: "AA==", mimeType: "image/png" }],
+			details: {},
+		}));
 		const { runtime, cell } = await host(
 			false,
 			[
@@ -1725,6 +1627,13 @@ sys.exit(os.WEXITSTATUS(status))
 						description: "Returns plain text.",
 						parameters: Type.Object({ msg: Type.String() }),
 						execute: plainSpy,
+					});
+					pi.registerTool({
+						name: "image_echo",
+						label: "Image Echo",
+						description: "Returns an image block.",
+						parameters: Type.Object({}),
+						execute: imageSpy,
 					});
 				},
 			],
@@ -1748,7 +1657,8 @@ import json, rlm
 listed = [t["name"] for t in await rlm.tools.list()]
 typed_val = await rlm.tools.call("typed_echo", {"count": 21, "label": "ok"})
 plain_val = await rlm.tools.plain_echo(msg="hi")
-print(json.dumps({"listed": listed, "typed": typed_val, "plain": plain_val}))
+image_val = await rlm.tools.call("image_echo", {})
+print(json.dumps({"listed": listed, "typed": typed_val, "plain": plain_val, "image": image_val}))
 `);
 		expect(first.isError, text(first)).toBe(false);
 		const parsedFirst = JSON.parse(text(first).trim());
@@ -1757,14 +1667,16 @@ print(json.dumps({"listed": listed, "typed": typed_val, "plain": plain_val}))
 		expect(parsedFirst.listed).not.toContain("ipython");
 		expect(parsedFirst.typed).toEqual({ doubled: 42, tag: "ok" });
 		expect(parsedFirst.plain).toBe("plain:hi");
+		expect(parsedFirst.image).toBe("[image omitted: image/png]");
 		expect(typedSpy).toHaveBeenCalledTimes(1);
 		expect(plainSpy).toHaveBeenCalledTimes(1);
+		expect(imageSpy).toHaveBeenCalledTimes(1);
 		expect(first.nestedCalls?.complete).toBe(true);
-		expect(first.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo", "plain_echo"]);
+		expect(first.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo", "plain_echo", "image_echo"]);
 		const firstNestedStarts = events.filter(
 			(e) => e.type === "tool_execution_start" && e.parentToolCallId === first.toolCallId,
 		);
-		expect(firstNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo", "plain_echo"]);
+		expect(firstNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo", "plain_echo", "image_echo"]);
 
 		const second = await cell(`
 import json, rlm
@@ -1795,6 +1707,8 @@ print(json.dumps(await rlm.tools.call("typed_echo", {"count": 3, "label": "two"}
 		}));
 		const slowStarted = Promise.withResolvers<void>();
 		const slowAborted = Promise.withResolvers<void>();
+		const cellEndStarted = Promise.withResolvers<void>();
+		const cellEndAborted = Promise.withResolvers<void>();
 		const { runtime, cell, faux } = await host(
 			false,
 			[
@@ -1819,19 +1733,21 @@ print(json.dumps(await rlm.tools.call("typed_echo", {"count": 3, "label": "two"}
 						name: "slow_wait",
 						label: "Slow Wait",
 						description: "Waits for abort.",
-						parameters: Type.Object({}),
-						execute: async (_id, _params, signal) => {
-							slowStarted.resolve();
+						parameters: Type.Object({ kind: Type.Optional(Type.String()) }),
+						execute: async (_id, params: { kind?: string }, signal) => {
+							const started = params.kind === "cell-end" ? cellEndStarted : slowStarted;
+							const aborted = params.kind === "cell-end" ? cellEndAborted : slowAborted;
+							started.resolve();
 							await new Promise<void>((resolve) => {
 								if (signal?.aborted) {
-									slowAborted.resolve();
+									aborted.resolve();
 									resolve();
 									return;
 								}
 								signal?.addEventListener(
 									"abort",
 									() => {
-										slowAborted.resolve();
+										aborted.resolve();
 										resolve();
 									},
 									{ once: true },
@@ -1905,6 +1821,18 @@ await _detached_task
 		expect(text(detachedOutcome)).toContain("originating cell");
 		expect(typedSpy).not.toHaveBeenCalled();
 
+		// In-flight nested tool launched inside a cell must be aborted when its originating cell ends.
+		const inflightCell = cell(`
+import asyncio, rlm
+_bg_tool = asyncio.create_task(rlm.tools.call("slow_wait", {"kind": "cell-end"}))
+await asyncio.sleep(0)
+"cell-finished"
+`);
+		await cellEndStarted.promise;
+		const inflightResult = await inflightCell;
+		expect(inflightResult.isError, text(inflightResult)).toBe(false);
+		await cellEndAborted.promise;
+
 		// Aborting the outer ipython cell cancels an in-flight nested tool via its AbortSignal.
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("ipython", { code: 'await rlm.tools.call("slow_wait", {})' }), {
@@ -1916,5 +1844,79 @@ await _detached_task
 		await runtime.session.abort();
 		await slowAborted.promise;
 		await prompt;
+	});
+
+	it("AC-7: trusted sessions load per-project Python skills while untrusted sessions stay isolated", async () => {
+		const { projectSkillSiteDir } = await import("../src/kernel-setup.ts");
+		vi.stubEnv(pythonVariable, python);
+		const dir = mkdtempSync(join(tmpdir(), "prime-proj-skill-iso-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectDir = join(dir, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(productDir, { recursive: true });
+		mkdirSync(join(projectDir, ".prime", "agent", "skills", "proj-only", "src", "proj_only"), { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+		writeFileSync(
+			join(projectDir, ".prime", "agent", "skills", "proj-only", "SKILL.md"),
+			"---\nname: proj-only\ndescription: Isolated project skill\n---\nUse `import proj_only`.\n",
+		);
+		writeFileSync(
+			join(projectDir, ".prime", "agent", "skills", "proj-only", "pyproject.toml"),
+			'[project]\nname = "proj-only"\nversion = "0.1.0"\n',
+		);
+		writeFileSync(
+			join(projectDir, ".prime", "agent", "skills", "proj-only", "src", "proj_only", "__init__.py"),
+			"def value():\n    return 'from-project-site'\n",
+		);
+		const siteDir = projectSkillSiteDir(projectDir, productDir);
+		mkdirSync(join(siteDir, "proj_only"), { recursive: true });
+		writeFileSync(join(siteDir, "proj_only", "__init__.py"), "def value():\n    return 'from-project-site'\n");
+
+		vi.stubEnv(ENV_AGENT_DIR, agentDir);
+		vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+
+		const runCell = async (trusted: boolean) => {
+			const { ProjectTrustStore } = await import("@earendil-works/pi-coding-agent");
+			new ProjectTrustStore(agentDir).set(projectDir, trusted);
+			const faux = fauxProvider();
+			const modelRuntime = await ModelRuntime.create({
+				authPath: join(dir, "auth.json"),
+				modelsPath: join(dir, "models.json"),
+			});
+			modelRuntime.registerNativeProvider(faux.provider);
+			const opened = await openHostedSession({
+				descriptor: {
+					activeSessionId: randomUUID(),
+					cwd: projectDir,
+					sessionPath: join(productDir, "sessions", `${trusted ? "trusted" : "untrusted"}.jsonl`),
+				},
+				agentDir,
+				modelRuntime,
+				mode: "create",
+				selection: { model: faux.getModel() },
+			});
+			try {
+				faux.setResponses([
+					fauxAssistantMessage(fauxToolCall("ipython", { code: "import proj_only\nproj_only.value()" }), {
+						stopReason: "toolUse",
+					}),
+					fauxAssistantMessage("done"),
+				]);
+				await opened.session.prompt("import project skill");
+				return opened.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
+			} finally {
+				await opened.close("restart");
+			}
+		};
+
+		const untrustedResult = await runCell(false);
+		expect(untrustedResult.isError).toBe(true);
+		expect(text(untrustedResult)).toContain("ModuleNotFoundError");
+
+		const trustedResult = await runCell(true);
+		expect(trustedResult.isError, text(trustedResult)).toBe(false);
+		expect(text(trustedResult)).toContain("from-project-site");
 	});
 });

@@ -26,7 +26,13 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import { detectPythonSkills, kernelSetupHint, type PythonSkillSpec } from "./kernel-setup.ts";
+import {
+	detectPythonSkills,
+	kernelSetupHint,
+	type PythonSkillSpec,
+	projectSkillSiteDir,
+	pythonSkillSetupHint,
+} from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
@@ -40,8 +46,7 @@ const excludedKernelTools = new Set(["ipython", "codemode"]);
 
 function resultText(content: readonly (TextContent | ImageContent)[]): string {
 	return content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
+		.map((block) => (block.type === "text" ? block.text : `[image omitted: ${block.mimeType}]`))
 		.join("\n");
 }
 
@@ -57,6 +62,7 @@ class IpythonKernelProvisioner {
 	private readonly sessionId: string;
 	private readonly hostHandlers: HostRequestHandlers;
 	private readonly getSkills: () => PythonSkillSpec[];
+	private readonly isProjectTrusted: () => boolean;
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
 	private managerPromise?: Promise<ReplKernelManager>;
@@ -65,7 +71,10 @@ class IpythonKernelProvisioner {
 	private restoreNotice = "";
 	private replacingKernel = false;
 	private stopping = false;
-	private activeCell?: { readonly ctx: ExtensionToolContext; readonly signal: AbortSignal | undefined };
+	private readonly activeCells = new Map<
+		string,
+		{ readonly ctx: ExtensionToolContext; readonly abort: AbortController }
+	>();
 
 	constructor(
 		ctx: ExtensionContext,
@@ -76,6 +85,7 @@ class IpythonKernelProvisioner {
 		this.cwd = ctx.cwd;
 		this.locations = resolveLocations();
 		this.getSkills = getSkills;
+		this.isProjectTrusted = () => ctx.isProjectTrusted();
 		this.hostHandlers = {
 			...hostHandlers,
 			...mcpHostHandlers(ctx, this.locations.agent.path, getMcpServers),
@@ -169,13 +179,17 @@ class IpythonKernelProvisioner {
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
 		const skillNames = this.getSkills().map((skill) => skill.importName);
+		const projectSite = this.isProjectTrusted()
+			? projectSkillSiteDir(this.cwd, this.locations.product.path)
+			: undefined;
+		const extraPaths = projectSite && existsSync(projectSite) ? [projectSite] : [];
 		const bootstrapCode =
-			skillNames.length === 0
+			skillNames.length === 0 && extraPaths.length === 0
 				? baseBootstrapCode
 				: [
 						baseBootstrapCode,
 						"from rlm.skill import prepare_skills as _prime_prepare_skills",
-						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(kernelSetupHint())})`,
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(pythonSkillSetupHint(this.locations))}, ${JSON.stringify(extraPaths)})`,
 						"del _prime_prepare_skills",
 					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
@@ -248,27 +262,39 @@ class IpythonKernelProvisioner {
 		}
 	}
 
-	async withActiveCell<T>(
+	async runActiveCell<T>(
 		ctx: ExtensionToolContext,
 		signal: AbortSignal | undefined,
-		run: () => Promise<T>,
+		run: (onExecutionStart: (requestId: string) => void) => Promise<T>,
 	): Promise<T> {
-		const previous = this.activeCell;
-		this.activeCell = { ctx, signal };
+		const abort = new AbortController();
+		const onOuterAbort = () => abort.abort(signal?.reason);
+		if (signal?.aborted) abort.abort(signal.reason);
+		else signal?.addEventListener("abort", onOuterAbort, { once: true });
+		let registeredId: string | undefined;
 		try {
-			return await run();
+			return await run((requestId) => {
+				registeredId = requestId;
+				this.activeCells.set(requestId, { ctx, abort });
+			});
 		} finally {
-			this.activeCell = previous;
+			signal?.removeEventListener("abort", onOuterAbort);
+			if (registeredId !== undefined) this.activeCells.delete(registeredId);
+			abort.abort(new Error("Python cell ended"));
 		}
 	}
 
 	private toolHostHandlers(): HostRequestHandlers {
 		const callableTools = (ctx: ExtensionToolContext) =>
 			ctx.tools.filter((tool) => !excludedKernelTools.has(tool.name));
+		const activeCellFor = (context: { readonly cellId?: string; readonly isActiveCell: boolean } | undefined) => {
+			if (!context?.isActiveCell || !context.cellId) return undefined;
+			return this.activeCells.get(context.cellId);
+		};
 		return {
 			"tool.list": async (_payload, context) => {
-				const active = this.activeCell;
-				if (!context?.isActiveCell || !active) {
+				const active = activeCellFor(context);
+				if (!active) {
 					throw new Error("Tool listing from Python requires their originating cell to be active");
 				}
 				return {
@@ -280,8 +306,8 @@ class IpythonKernelProvisioner {
 				};
 			},
 			"tool.call": async (payload, context) => {
-				const active = this.activeCell;
-				if (!context?.isActiveCell || !active) {
+				const active = activeCellFor(context);
+				if (!active) {
 					throw new Error("Tool calls from Python require their originating cell to be active");
 				}
 				const { name, args } = payload;
@@ -298,7 +324,7 @@ class IpythonKernelProvisioner {
 				if (!tool) {
 					throw new Error(`Tool "${name}" is not available`);
 				}
-				const outcome = await active.ctx.executeTool(name, args, { signal: active.signal });
+				const outcome = await active.ctx.executeTool(name, args, { signal: active.abort.signal });
 				const text = resultText(outcome.result.content);
 				if (outcome.isError) {
 					throw new Error(text || `Tool "${name}" failed`);
@@ -418,8 +444,8 @@ function createIpythonToolDefinition(
 			}
 			let result: ExecuteResult;
 			try {
-				result = await provisioner.withActiveCell(ctx, signal, () =>
-					manager.execute(params.code, { signal, onStream }),
+				result = await provisioner.runActiveCell(ctx, signal, (onExecutionStart) =>
+					manager.execute(params.code, { signal, onStream, onExecutionStart }),
 				);
 			} catch (error) {
 				const notice = manager.takeSnapshotPreservationNotice();

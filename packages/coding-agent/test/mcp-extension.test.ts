@@ -972,6 +972,97 @@ for await (const line of createInterface({ input: process.stdin })) {
 		await connection.close();
 	});
 
+	it("preserves extension-registered headers, env, and oauth.clientSecret verbatim", async () => {
+		vi.stubEnv("MCP_NATIVE_EXT_SENTINEL", "expanded-must-not-appear");
+		const observedHeaders: Record<string, string | string[] | undefined>[] = [];
+		const server = createServer(async (req, res) => {
+			if (req.method !== "POST") {
+				res.writeHead(405).end();
+				return;
+			}
+			observedHeaders.push({ ...req.headers });
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) chunks.push(Buffer.from(chunk));
+			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method?: string };
+			if (body.id === undefined) {
+				res.writeHead(202).end();
+				return;
+			}
+			if (body.method === "initialize") {
+				res.writeHead(200, { "content-type": "application/json" }).end(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: body.id,
+						result: {
+							protocolVersion: "2025-11-25",
+							capabilities: { tools: {} },
+							serverInfo: { name: "ext-stub", version: "1" },
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json" }).end(
+				JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [] } }),
+			);
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const { port } = server.address() as AddressInfo;
+		try {
+			const extHttpEntry: McpServerEntry = {
+				name: "ext-http",
+				config: {
+					url: `http://127.0.0.1:${port}/mcp`,
+					headers: {
+						Authorization: `\${MCP_NATIVE_EXT_SENTINEL}`,
+						"X-Esc": "$$HOME",
+						"X-Bang": "!echo nope",
+					},
+				},
+				source: "ext.ts",
+				scope: "extension",
+			};
+			const httpConn = new McpServerConnection({
+				entry: extHttpEntry,
+				cwd: process.cwd(),
+				createTransport: createDefaultTransport,
+				credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+				onTools: () => {},
+			});
+			try {
+				await httpConn.getClient();
+			} finally {
+				await httpConn.close();
+			}
+			expect(observedHeaders.length).toBeGreaterThan(0);
+			expect(observedHeaders[0]?.authorization).toBe(`\${MCP_NATIVE_EXT_SENTINEL}`);
+			expect(observedHeaders[0]?.["x-esc"]).toBe("$$HOME");
+			expect(observedHeaders[0]?.["x-bang"]).toBe("!echo nope");
+
+			const extOAuthConn = new McpServerConnection({
+				entry: {
+					name: "ext-oauth",
+					config: {
+						url: "http://unused.invalid",
+						oauth: { clientSecret: `\${MCP_NATIVE_EXT_SENTINEL}` },
+					},
+					source: "ext.ts",
+					scope: "extension",
+				},
+				cwd: process.cwd(),
+				createTransport: () => createTransport(),
+				credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+				onTools: () => {},
+			});
+			expect(extOAuthConn.oauthSettings().clientSecret).toBe(`\${MCP_NATIVE_EXT_SENTINEL}`);
+			await extOAuthConn.close();
+		} finally {
+			server.closeAllConnections();
+			server.close();
+			vi.unstubAllEnvs();
+		}
+	});
+
 	// #10526: listing every resource can take long (a large drive), so connecting must not wait for it.
 	it("connects to servers with resources without listing them", async () => {
 		const methods: string[] = [];

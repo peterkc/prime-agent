@@ -39,9 +39,8 @@ import {
 	type OAuthChallenge,
 } from "@earendil-works/pi-mcp/oauth";
 import { VERSION } from "../../config.ts";
-import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
-import type { McpServerEntry } from "./config.ts";
+import { type McpServerEntry, resolveMcpOAuthClientSecret, resolveMcpServerConfigValues } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
 import { createMcpAuthProvider, type McpOAuthCredentialStore } from "./oauth.ts";
 import type { McpResourceServer } from "./resources.ts";
@@ -117,23 +116,19 @@ export function createDefaultTransport(
 	cwd: string,
 	authProvider: AuthProvider | undefined,
 ): McpTransport {
-	const { config, name } = entry;
+	const config = resolveMcpServerConfigValues(entry);
 	if ("url" in config) {
 		return new StreamableHttpTransport({
 			url: config.url,
-			headers: resolveHeadersOrThrow(config.headers, `MCP server "${name}"`),
+			headers: config.headers,
 			authProvider,
 		});
-	}
-	const env: Record<string, string> = {};
-	for (const [key, value] of Object.entries(config.env ?? {})) {
-		env[key] = resolveConfigValueOrThrow(value, `MCP server "${name}" env "${key}"`);
 	}
 	return new StdioTransport({
 		command: expandHome(config.command),
 		args: config.args?.map(expandHome),
 		cwd: resolve(cwd, expandHome(config.cwd ?? ".")),
-		env,
+		env: config.env ?? {},
 		stderr: "pipe",
 	});
 }
@@ -238,10 +233,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		if (!oauth) return {};
 		return {
 			clientId: oauth.clientId,
-			clientSecret:
-				oauth.clientSecret === undefined
-					? undefined
-					: resolveConfigValueOrThrow(oauth.clientSecret, `MCP server "${this.entry.name}" oauth.clientSecret`),
+			clientSecret: resolveMcpOAuthClientSecret(this.entry),
 			callbackPort: oauth.callbackPort,
 			callbackUrl: oauth.callbackUrl,
 			scope: oauth.scope,

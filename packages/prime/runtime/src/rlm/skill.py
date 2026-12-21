@@ -6,12 +6,11 @@ import asyncio
 import importlib.abc
 import importlib.util
 import inspect
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
-
-import tyro
 
 
 class _MissingSkillFinder(importlib.abc.MetaPathFinder):
@@ -42,11 +41,21 @@ class _MissingSkillFinder(importlib.abc.MetaPathFinder):
 _missing_finder: _MissingSkillFinder | None = None
 
 
-def prepare_skills(skill_names: Sequence[str], setup_hint: str) -> None:
-    """Register actionable missing-module hints for declared Python skills without installing anything."""
+def prepare_skills(
+    skill_names: Sequence[str],
+    setup_hint: str,
+    extra_paths: Sequence[str] = (),
+) -> None:
+    """Expose isolated trusted project skill paths and register missing-module setup hints."""
     global _missing_finder
     if _missing_finder is not None:
         _missing_finder.update({})
+
+    for extra in reversed(extra_paths):
+        if extra and os.path.isdir(extra):
+            if extra in sys.path:
+                sys.path.remove(extra)
+            sys.path.insert(0, extra)
 
     missing: dict[str, str] = {}
     for name in skill_names:
@@ -67,6 +76,8 @@ def prepare_skills(skill_names: Sequence[str], setup_hint: str) -> None:
 
 async def run_cli(func: Callable[..., Any], prog: str | None = None) -> None:
     """Parse CLI arguments for a skill function and print a non-None result."""
+    import tyro
+
     result = tyro.cli(func, prog=prog)  # ty: ignore[invalid-type-form] -- tyro accepts functions as CLI targets.
     if inspect.isawaitable(result):
         result = await result

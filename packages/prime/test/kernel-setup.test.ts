@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -15,7 +16,6 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 
 const entry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const runtime = fileURLToPath(new URL("../runtime", import.meta.url));
@@ -173,74 +173,7 @@ describe("kernel setup", () => {
 		return skillDir;
 	}
 
-	it("AC-7: explicit kernel setup installs user and trusted project Python skills in native precedence order and skips untrusted project skills", async () => {
-		const agentDir = join(dir, "agent");
-		const projectDir = join(dir, "project");
-		const venvDir = join(dir, "skill-venv");
-		mkdirSync(projectDir, { recursive: true });
-		seedPythonSkill(join(agentDir, "skills"), "sample-tool", "from-user");
-		seedPythonSkill(join(projectDir, ".prime", "agent", "skills"), "untrusted-tool", "from-untrusted");
-
-		const runRealSetup = () =>
-			spawnSync(process.execPath, [entry, "kernel", "setup"], {
-				cwd: projectDir,
-				env: {
-					...process.env,
-					HOME: join(dir, "home"),
-					[ENV_AGENT_DIR]: agentDir,
-					[ENV_PRODUCT_HOME]: join(dir, "product"),
-					[venvVariable]: venvDir,
-					UV_OFFLINE: "1",
-				},
-				encoding: "utf8",
-				timeout: 30_000,
-			});
-
-		const first = runRealSetup();
-		expect(first.status, first.stderr || first.stdout).toBe(0);
-
-		const venvPython = join(
-			venvDir,
-			process.platform === "win32" ? "Scripts" : "bin",
-			process.platform === "win32" ? "python.exe" : "python",
-		);
-		const firstKernel = new ReplKernelManager({ python: venvPython, cwd: projectDir, orphanJournalParent: dir });
-		try {
-			await firstKernel.start();
-			const ok = await firstKernel.execute("import sample_tool\nsample_tool.ping()");
-			expect(ok.status, ok.error?.evalue).toBe("ok");
-			expect(ok.result).toBe("'from-user'");
-			const blocked = await firstKernel.execute("import untrusted_tool");
-			expect(blocked.status).toBe("error");
-			expect(blocked.error?.ename).toBe("ModuleNotFoundError");
-		} finally {
-			await firstKernel.kill();
-		}
-
-		// Trust the project and add a project override with the same skill name; project precedence must win.
-		new ProjectTrustStore(agentDir).set(projectDir, true);
-		seedPythonSkill(join(projectDir, ".prime", "agent", "skills"), "sample-tool", "from-project");
-		const second = runRealSetup();
-		expect(second.status, second.stderr || second.stdout).toBe(0);
-
-		const secondKernel = new ReplKernelManager({ python: venvPython, cwd: projectDir, orphanJournalParent: dir });
-		try {
-			await secondKernel.start();
-			const override = await secondKernel.execute(
-				"import sample_tool, untrusted_tool\n(sample_tool.ping(), untrusted_tool.ping())",
-			);
-			expect(override.status, override.error?.evalue).toBe("ok");
-			expect(override.result).toBe("('from-project', 'from-untrusted')");
-		} finally {
-			await secondKernel.kill();
-		}
-	});
-
-	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {
-		const agentDir = join(dir, "agent");
-		const callsLog = join(dir, "uv-calls.log");
-		seedPythonSkill(join(agentDir, "skills"), "alpha-broken", "broken");
-		seedPythonSkill(join(agentDir, "skills"), "beta-good", "good");
+	function uvRecorderStub(callsLog: string, constraintsCopy: string, extraBody = "") {
 		writeFileSync(
 			join(path, "uv"),
 			`#!/bin/sh
@@ -250,15 +183,138 @@ if [ "$1" = "sync" ]; then
   : > "$UV_PROJECT_ENVIRONMENT/bin/python"
   exit 0
 fi
-case "$*" in
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  printf 'dill==0.4.1\\nmcp==2.0.0\\ntyro==0.9.0\\n'
+  exit 0
+fi
+prev=""
+target=""
+for arg in "$@"; do
+  if [ "$prev" = "--constraints" ]; then
+    /bin/cp "$arg" "${constraintsCopy}"
+  fi
+  if [ "$prev" = "--target" ]; then
+    target="$arg"
+  fi
+  prev="$arg"
+done
+if [ -n "$target" ]; then
+  /bin/mkdir -p "$target"
+  printf '%s\\n' "$*" >> "$target/installed.log"
+fi
+${extraBody}
+exit 0
+`,
+			{ mode: 0o700 },
+		);
+	}
+
+	it("AC-7: kernel setup resolves project trust via native hooks, matches session skill discovery, pins runtime constraints, and keeps project skills isolated across cwds", () => {
+		const homeDir = join(dir, "home");
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectA = join(dir, "project-a");
+		const projectB = join(dir, "project-b");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		mkdirSync(projectA, { recursive: true });
+		mkdirSync(projectB, { recursive: true });
+
+		// Global skills: user dir, ~/.agents/skills, relative settings path, and a disabled skill via ! pattern.
+		const userSkill = seedPythonSkill(join(agentDir, "skills"), "sample-tool", "from-user");
+		const agentsSkill = seedPythonSkill(join(homeDir, ".agents", "skills"), "agents-tool", "from-agents");
+		const customSkill = seedPythonSkill(join(agentDir, "extra-skills"), "settings-tool", "from-settings");
+		const disabledSkill = seedPythonSkill(join(agentDir, "skills"), "disabled-tool", "disabled");
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ skills: ["./extra-skills", "!skills/disabled-tool"] }),
+		);
+
+		// Project A skills: an override of sample-tool plus a project-only skill.
+		const projectAOverride = seedPythonSkill(join(projectA, ".prime", "agent", "skills"), "sample-tool", "from-a");
+		const projectASkill = seedPythonSkill(join(projectA, ".prime", "agent", "skills"), "proj-a-tool", "from-a");
+		// Project B skill.
+		const projectBSkill = seedPythonSkill(join(projectB, ".prime", "agent", "skills"), "proj-b-tool", "from-b");
+
+		uvRecorderStub(callsLog, constraintsCopy);
+
+		const runIn = (cwd: string) =>
+			spawnSync(process.execPath, [entry, "kernel", "setup"], {
+				cwd,
+				env: {
+					...process.env,
+					HOME: homeDir,
+					PATH: path,
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: productDir,
+					[venvVariable]: join(dir, "test-venv"),
+				},
+				encoding: "utf8",
+				timeout: 10_000,
+			});
+
+		// 1. Saved trust=true + denying global project_trust hook must refuse project A skills.
+		new ProjectTrustStore(agentDir).set(projectA, true);
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "trust-policy.js"),
+			'export default function (pi) { pi.on("project_trust", () => ({ trusted: "no" })); }\n',
+		);
+		const denied = runIn(projectA);
+		expect(denied.status, denied.stderr).toBe(0);
+		const deniedCalls = readFileSync(callsLog, "utf8");
+		expect(deniedCalls).toContain(`--editable ${userSkill}`);
+		expect(deniedCalls).toContain(`--editable ${agentsSkill}`);
+		expect(deniedCalls).toContain(`--editable ${customSkill}`);
+		expect(deniedCalls).not.toContain(disabledSkill);
+		expect(deniedCalls).not.toContain(projectAOverride);
+		expect(deniedCalls).not.toContain(projectASkill);
+		expect(deniedCalls).toContain("--constraints");
+		expect(readFileSync(constraintsCopy, "utf8")).toContain("mcp==2.0.0");
+
+		// 2. Approving global project_trust hook (even with no saved decision for project B) installs project B skills isolated.
+		rmSync(callsLog);
+		writeFileSync(
+			join(agentDir, "extensions", "trust-policy.js"),
+			'export default function (pi) { pi.on("project_trust", () => ({ trusted: "yes" })); }\n',
+		);
+		const approvedA = runIn(projectA);
+		expect(approvedA.status, approvedA.stderr).toBe(0);
+		const hashA = createHash("sha256").update(realpathSync(projectA)).digest("hex").slice(0, 16);
+		const targetA = join(productDir, "project-skills", hashA);
+		expect(existsSync(join(targetA, "installed.log"))).toBe(true);
+		const targetALog = readFileSync(join(targetA, "installed.log"), "utf8");
+		expect(targetALog).toContain(projectAOverride);
+		expect(targetALog).toContain(projectASkill);
+
+		// 3. Running setup in project B installs global skills + project B target without removing project A's target.
+		rmSync(callsLog);
+		const approvedB = runIn(projectB);
+		expect(approvedB.status, approvedB.stderr).toBe(0);
+		const hashB = createHash("sha256").update(realpathSync(projectB)).digest("hex").slice(0, 16);
+		const targetB = join(productDir, "project-skills", hashB);
+		expect(readFileSync(join(targetB, "installed.log"), "utf8")).toContain(projectBSkill);
+		expect(existsSync(join(targetA, "installed.log"))).toBe(true);
+		const callsB = readFileSync(callsLog, "utf8");
+		expect(callsB).toContain(`--editable ${userSkill}`);
+		expect(callsB).toContain(`--editable ${agentsSkill}`);
+	});
+
+	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {
+		const agentDir = join(dir, "agent");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		seedPythonSkill(join(agentDir, "skills"), "alpha-broken", "broken");
+		seedPythonSkill(join(agentDir, "skills"), "beta-good", "good");
+		uvRecorderStub(
+			callsLog,
+			constraintsCopy,
+			`case "$*" in
   *alpha-broken*)
     echo "simulated wheel build error" >&2
     exit 2
     ;;
-esac
-exit 0
-`,
-			{ mode: 0o700 },
+esac`,
 		);
 
 		const result = cli(["kernel", "setup"]);

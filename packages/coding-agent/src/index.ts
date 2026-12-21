@@ -449,7 +449,9 @@ export {
 	loadMcpConfig,
 	mcpNamespace,
 	resolveMcpOAuthClientSecret,
+	resolveMcpOAuthClientSecretAsync,
 	resolveMcpServerConfigValues,
+	resolveMcpServerConfigValuesAsync,
 } from "./extensions/mcp/config.ts";
 export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
 export { createMcpAuthProvider, McpOAuthCredentialStore } from "./extensions/mcp/oauth.ts";

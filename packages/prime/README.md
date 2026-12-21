@@ -25,7 +25,7 @@ Use the `activeSessionId` returned by `create` for `ID`. `prompt` reports admiss
 
 If a held-input file is invalid, the worker moves it to `<transcript>.held-inputs.json.rejected`, with a unique suffix if that name already exists. Diagnostics for rejected files and recovered-input failures go to the supervisor’s stderr, which `pi-agent daemon start` discards.
 
-Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They skip resources from the project: settings, extensions, skills (including `.prime/agent/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` and `APPEND_SYSTEM.md`.
+Hosted sessions load global resources, including Prime’s built-in Python extension, and context files such as `AGENTS.md` in the working directory and its parents. They evaluate native headless project trust (`ProjectTrustStore`, global `project_trust` hooks, and `defaultProjectTrust`) before loading project settings, extensions, skills (including `.prime/agent/skills` and ancestor `.agents/skills`), prompts, themes, `SYSTEM.md` and `APPEND_SYSTEM.md`. Untrusted projects — including workspaces with no project resources yet and no saved approval — load no project resources and execute no project extension code.
 
 If a global extension tries to create, fork or switch sessions, the hosted root becomes unusable until you restart it.
 
@@ -55,17 +55,19 @@ The `ipython` tool requires [uv](https://docs.astral.sh/uv/getting-started/insta
 pi-agent kernel setup
 ```
 
-This creates `kernel-venv` in the private product home, not the shared agent folder. Prime does not install the runtime when a session starts.
+This creates `kernel-venv` in the private product home, not the shared agent folder, and installs discovered local Python skills (`pyproject.toml` + `src/<import_name>/__init__.py` or `<import_name>/__init__.py`) with locked runtime package versions held as constraints. Global Python skills are installed editable into `kernel-venv`; trusted project Python skills are installed into an isolated per-project directory under private product state so running setup in one project does not remove or leak another project's skills. Prime does not install the runtime or skills when a session starts; importing an uninstalled declared skill raises `ModuleNotFoundError` with the setup command.
 
-If you set `PI_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prime uses. Setup uses `uv sync` in exact mode, which removes packages outside the locked runtime from an existing environment. A relative path resolves against the process working directory. `~` expands to the current home.
+Inside `ipython` cells, Python can list and call other session tools through `await rlm.tools.list()` and `await rlm.tools.call(name, args)` (or `await rlm.tools.<name>(...)`). Nested calls run through pi's native tool executor with schema validation, approval hooks, nested traces, and per-cell cancellation when the cell ends or aborts. Non-text image blocks returned by nested tools are marked as `[image omitted: <mimeType>]`.
+
+If you set `PI_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prime uses. Setup uses `uv sync` in exact mode, which removes packages outside the locked runtime from an existing environment before reinstalling global Python skills. A relative path resolves against the process working directory. `~` expands to the current home.
 
 Setup installs the Python runtime from the installed `@peterkc/prime-agent` package in editable mode, so the environment points to that package's runtime files. After updating `pi-agent`, rerun `pi-agent kernel setup` to sync its runtime and dependencies. An older runtime can still start without an error if its protocol version matches.
 
-To use an existing compatible Python interpreter instead, set `PI_AGENT_KERNEL_PYTHON`.
+To use an existing compatible Python interpreter instead, set `PI_AGENT_KERNEL_PYTHON`. When `PI_AGENT_KERNEL_PYTHON` is set, install any Python skills into that interpreter directly (or unset it and run `pi-agent kernel setup`).
 
 ### Python MCP
 
-Use `await rlm.mcp.list_tools("server")` or `await rlm.mcp.call_tool("server", "tool", arguments)` with a configured server. The helper uses pi's stored OAuth access token or a literal `Authorization` header. Use pi's own MCP tools for provider logins or for config references such as `${NAME}` or `!command` in headers and stdio environment values. Python refuses these references instead of sending them. The Python bridge also refuses to refresh an OAuth client secret that uses a reference. Use pi's `/mcp` to renew that sign-in.
+Use `await rlm.mcp.list_tools("server")` or `await rlm.mcp.call_tool("server", "tool", arguments)` with a configured server from `mcp.json` or an extension calling `pi.registerMcpServer(...)` (`mcp.json` takes precedence on name or namespace collisions). The helper uses pi's stored OAuth access token or configured HTTP headers. For `mcp.json` entries, headers, stdio `env`, and OAuth `clientSecret` resolve `${NAME}` and `!command` references natively (resolved asynchronously off the event loop and cached per server config version). For extension-registered entries, `headers`, `env`, and `oauth.clientSecret` are sent verbatim without reference expansion or escape decoding, matching pi's native MCP transport. Use pi's own MCP tools for provider logins (`auth.provider`).
 
 For stdio, use absolute paths for `command` and `cwd` if they depend on the session directory. The Python helper does not expand `~` in the command, arguments or working directory. Relative `cwd` resolves against the kernel's current working directory, which a cell can change.
 
@@ -73,4 +75,4 @@ For stdio, use absolute paths for `command` and `cwd` if they depend on the sess
 
 Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.
 
-**External SIGINT without a daemon:** Sending `SIGINT` to a standalone Prime Agent process ends it without a final Python kernel snapshot. A first `SIGTERM` in a running mode follows pi's normal shutdown and allows the final snapshot to flush.
+**External SIGINT without a daemon:** Sending `SIGINT` to an interactive Prime Agent process runs pi's normal graceful shutdown and flushes the final Python kernel snapshot before exiting (while Ctrl+Z suspend continues to ignore `SIGINT` until `SIGCONT`). Non-interactive runs without a daemon still rely on `SIGTERM` for graceful shutdown and snapshot flush.
