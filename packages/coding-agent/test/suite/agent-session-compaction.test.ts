@@ -585,6 +585,10 @@ describe("AgentSession compaction characterization", () => {
 		"post-run ready follow-up",
 		"steer from cutoff notice",
 		"resend after every agent_end",
+		"steer from held resend",
+		"steer from held resend without settle handler",
+		"unmarked public Agent queues",
+		"startup triggers after recorded refusal",
 		"terminating batch with novel result",
 		"terminating batch with repeated result",
 		"post-run controller-injected extension steer",
@@ -625,7 +629,10 @@ describe("AgentSession compaction characterization", () => {
 			const postRunQueue = scenario === "post-run extension queues";
 			const readyFollowUp = scenario === "post-run ready follow-up";
 			const steerFromNotice = scenario === "steer from cutoff notice";
-			const resendOnEnd = scenario === "resend after every agent_end";
+			const steerFromHeld = scenario.startsWith("steer from held resend");
+			const resendOnEnd = scenario === "resend after every agent_end" || steerFromHeld;
+			const rawQueues = scenario === "unmarked public Agent queues";
+			const startupAfterRefusal = scenario === "startup triggers after recorded refusal";
 			const terminating = scenario.startsWith("terminating batch");
 			const novelTerminating = scenario === "terminating batch with novel result";
 			const injected = scenario === "post-run controller-injected extension steer";
@@ -722,13 +729,15 @@ describe("AgentSession compaction characterization", () => {
 							}
 							return { compaction: { summary: "Earlier context compacted", firstKeptEntryId, tokensBefore } };
 						});
-						if (preRunTrigger)
+						if (preRunTrigger || startupAfterRefusal)
 							pi.on("before_agent_start", (event) => {
 								if (event.messageType === "user" && event.prompt === "real user work") {
 									pi.sendMessage(
 										{ customType: "pre-run", content: "queued at startup", display: true },
 										{ triggerTurn: true },
 									);
+									if (startupAfterRefusal)
+										pi.sendUserMessage("user-role startup trigger", { deliverAs: "steer" });
 								}
 							});
 						if (compactHook)
@@ -742,7 +751,7 @@ describe("AgentSession compaction characterization", () => {
 							});
 						if (resendOnEnd || injected)
 							pi.on("agent_end", () => {
-								if (++endResends > 3) return; // Bound the witness even if the hold is broken.
+								if (++endResends > (steerFromHeld ? 2 : 3)) return; // Bound the witness even if the hold is broken.
 								if (injected && endResends === 1) return;
 								pi.sendMessage(
 									{ customType: "resend-on-end", content: `resend ${endResends}`, display: true },
@@ -757,47 +766,48 @@ describe("AgentSession compaction characterization", () => {
 									{ triggerTurn: true, deliverAs: "steer" },
 								);
 							});
-						pi.on("agent_before_settle", async (event) => {
-							if ((steerFromNotice || terminating) && settleRequests++ === 0) {
-								return {
-									entries: steerFromNotice
-										? [
-												...event.entries,
-												{
-													type: "custom_message",
-													customType: "settle-reminder",
-													content: "one more turn",
-													display: false,
-												},
-											]
-										: event.entries,
-									continue: true,
-								};
-							}
-							if (!forwardedFromCallback && (pendingUser || callbackCommand || publicQueue)) {
-								forwardedFromCallback = true;
-								if (publicQueue) {
-									pi.sendMessage(
-										{ customType: "held", content: "local note", display: true },
-										{ deliverAs: "nextTurn" },
-									);
-									localDisposition = await harness.session[publicQueue](postRunTrigger, undefined, {
-										source: "extension",
-									});
-								} else if (pendingUser) {
-									await harness.session.sendCustomMessage(
-										{ customType: "held", content: "local note", display: true },
-										{ deliverAs: "nextTurn" },
-									);
-									await harness.session.prompt(`/forward372 ${postRunTrigger}`);
-								} else {
-									await harness.session.sendUserMessage("/forward372 extension callback input", {
-										expandPromptTemplates: true,
-									});
+						if (scenario !== "steer from held resend without settle handler")
+							pi.on("agent_before_settle", async (event) => {
+								if ((steerFromNotice || terminating) && settleRequests++ === 0) {
+									return {
+										entries: steerFromNotice
+											? [
+													...event.entries,
+													{
+														type: "custom_message",
+														customType: "settle-reminder",
+														content: "one more turn",
+														display: false,
+													},
+												]
+											: event.entries,
+										continue: true,
+									};
 								}
-							}
-							if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
-						});
+								if (!forwardedFromCallback && (pendingUser || callbackCommand || publicQueue)) {
+									forwardedFromCallback = true;
+									if (publicQueue) {
+										pi.sendMessage(
+											{ customType: "held", content: "local note", display: true },
+											{ deliverAs: "nextTurn" },
+										);
+										localDisposition = await harness.session[publicQueue](postRunTrigger, undefined, {
+											source: "extension",
+										});
+									} else if (pendingUser) {
+										await harness.session.sendCustomMessage(
+											{ customType: "held", content: "local note", display: true },
+											{ deliverAs: "nextTurn" },
+										);
+										await harness.session.prompt(`/forward372 ${postRunTrigger}`);
+									} else {
+										await harness.session.sendUserMessage("/forward372 extension callback input", {
+											expandPromptTemplates: true,
+										});
+									}
+								}
+								if (scenario === "cutoff" && settleRequests++ === 0) return { continue: true };
+							});
 						pi.on("context", async (event) => {
 							if (abortAtProjection && attempts === 4) {
 								enqueue.resolve();
@@ -940,18 +950,35 @@ describe("AgentSession compaction characterization", () => {
 				});
 			}
 			let noticeSteer: Promise<unknown> | undefined;
+			let rawSubs = 0;
+			let resumeRaw = false;
 			const callsAtStart: number[] = [];
-			if (steerFromNotice)
+			if (rawQueues)
+				harness.session.subscribe((event) => {
+					if (event.type !== "agent_end" || resumeRaw || notices().length === 0 || ++rawSubs > 2) return;
+					for (const behavior of ["steer", "followUp"] as const) {
+						harness.session.agent[behavior]({
+							role: "custom",
+							customType: "raw-sdk",
+							content: `raw ${behavior}`,
+							display: true,
+							timestamp,
+						});
+					}
+				});
+			if (steerFromNotice || steerFromHeld)
 				harness.session.subscribe((event) => {
 					if (event.type === "agent_start") callsAtStart.push(harness.faux.state.callCount);
-					if (
-						event.type !== "message_end" ||
-						event.message.role !== "custom" ||
-						event.message.customType !== COMPACTION_CUTOFF_MESSAGE_TYPE ||
-						noticeSteer
-					)
-						return;
-					noticeSteer = harness.session.steer("steer from the notice");
+					if (event.type !== "message_end" || event.message.role !== "custom" || noticeSteer) return;
+					if (steerFromNotice && event.message.customType === COMPACTION_CUTOFF_MESSAGE_TYPE) {
+						noticeSteer = harness.session.steer("steer from the notice");
+					} else if (
+						steerFromHeld &&
+						event.message.customType === "resend-on-end" &&
+						event.message.content === "resend 2"
+					) {
+						noticeSteer = harness.session.steer("steer from held context");
+					}
 				});
 			const initial = "Read alpha, beta and gamma before writing the answer.";
 			const run = harness.session.prompt(initial);
@@ -1064,16 +1091,17 @@ describe("AgentSession compaction characterization", () => {
 			}
 
 			if (endAtCutoff && !localNote) {
-				const resumes = readyFollowUp || steerFromNotice || novelTerminating;
+				const resumes = readyFollowUp || steerFromNotice || steerFromHeld || novelTerminating;
 				expect(harness.faux.state.callCount).toBe(resumes ? 7 : 6);
-				expect(harness.eventsOfType("agent_start")).toHaveLength(steerFromNotice ? 3 : 2);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(steerFromNotice || steerFromHeld ? 3 : 2);
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
 				expect(notices()).toHaveLength(readyFollowUp || novelTerminating ? 0 : 1);
 				if (resumes) expect(harness.session.getLastAssistantText()).toBe("continued answer");
-				if (steerFromNotice) {
+				if (steerFromNotice || steerFromHeld) {
 					expect(await noticeSteer).toBe("queued");
 					expect(callsAtStart).toEqual([0, 6, 6]);
-					expect(usersAtRequest[6].filter((text) => text === "steer from the notice")).toHaveLength(1);
+					const text = steerFromHeld ? "steer from held context" : "steer from the notice";
+					expect(usersAtRequest[6].filter((input) => input === text)).toHaveLength(1);
 					expect(harness.session.pendingMessageCount).toBe(0);
 				}
 				if (readyFollowUp) {
@@ -1081,7 +1109,7 @@ describe("AgentSession compaction characterization", () => {
 					expect(usersAtRequest[6]).toContain("queued extension follow-up");
 				}
 				const custom = harness.sessionManager.getEntries().filter((entry) => entry.type === "custom_message");
-				if (resendOnEnd || injected) expect(endResends).toBe(2);
+				if (resendOnEnd || injected) expect(endResends).toBe(steerFromHeld ? 3 : 2);
 				if (resendOnEnd)
 					expect(
 						custom.filter((entry) => entry.customType === "resend-on-end").map(({ content }) => content),
@@ -1162,6 +1190,46 @@ describe("AgentSession compaction characterization", () => {
 					expect(notices()).toHaveLength(0);
 					const input = served!.indexOf("real user work");
 					expect(served!.indexOf("queued at startup")).toBeGreaterThan(input);
+				}
+				return;
+			}
+
+			if (rawQueues || startupAfterRefusal) {
+				expect(notices()).toHaveLength(1);
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+				if (startupAfterRefusal) harness.session.agent.steeringMode = "all";
+				if (rawQueues) {
+					expect(rawSubs).toBe(1);
+					expect(
+						harness.sessionManager
+							.getEntries()
+							.filter((entry) => entry.type === "custom_message" && entry.customType === "raw-sdk"),
+					).toHaveLength(0);
+					resumeRaw = true;
+				}
+				const resumed: string[][] = [];
+				const answer = ({ messages }: TranscriptContext) => {
+					resumed.push(messages.filter(({ role }) => role === "user").map(getMessageText));
+					return fauxAssistantMessage("resumed answer", { timestamp });
+				};
+				harness.setResponses(rawQueues ? [answer, answer] : [answer]);
+				await harness.session.prompt("real user work");
+				expect(harness.session.getLastAssistantText()).toBe("resumed answer");
+				expect(harness.eventsOfType("agent_end")).toHaveLength(2);
+				expect(harness.faux.state.callCount).toBe(rawQueues ? 8 : 7);
+				const afterPrompt = resumed[0].slice(resumed[0].indexOf("real user work") + 1);
+				if (rawQueues) {
+					expect(afterPrompt).toContain("raw steer");
+					expect(resumed[1].filter((input) => input === "raw followUp")).toHaveLength(1);
+					expect(
+						harness.sessionManager
+							.getEntries()
+							.filter((entry) => entry.type === "custom_message" && entry.customType === "raw-sdk"),
+					).toHaveLength(2);
+				} else {
+					expect(afterPrompt).toContain("queued at startup");
+					expect(afterPrompt).toContain("user-role startup trigger");
 				}
 				return;
 			}

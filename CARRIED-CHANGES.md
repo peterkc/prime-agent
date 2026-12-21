@@ -608,10 +608,11 @@ New fork-only files are not changes to pi-owned files.
     batch is emitted after request preparation and before the aborted reply.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
-    Only request projection records a refusal. After that refusal, one shared
-    check holds extension input as context and allows a new run for eligible
-    input. Count a successful threshold epoch before notifying `session_compact`
-    handlers. Pending `nextTurn` notes never trigger a run.
+    Only request projection records a refusal. After that refusal, extension
+    input stays in context and only eligible session admission reopens the run.
+    Direct Agent queue entries wait for that admission and follow ordinary
+    queue order. Count a successful threshold epoch before notifying
+    `session_compact` handlers. Pending `nextTurn` notes never trigger a run.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
   - `packages/coding-agent/src/core/extensions/types.ts` and
