@@ -113,6 +113,81 @@ describe("ReplKernelManager execute (real runtime)", () => {
 		expect(capped.result).toBe("[2094, True, False]");
 	}, 30_000);
 
+	it("logs non-abort host handler failures after per-request cancel without sending a late reply", async () => {
+		const failStarted = createDeferred<void>();
+		const releaseFail = createDeferred<void>();
+		const abortStarted = createDeferred<void>();
+		const failSettled = createDeferred<void>();
+		const abortSettled = createDeferred<void>();
+		const hostHandlers: HostRequestHandlers = {
+			"test.late-fail": async () => {
+				failStarted.resolve();
+				await releaseFail.promise;
+				try {
+					throw new Error("background handler exploded");
+				} finally {
+					failSettled.resolve();
+				}
+			},
+			"test.fail-started": async () => {
+				await failStarted.promise;
+				return {};
+			},
+			"test.abort-clean": async (_payload, cell) => {
+				abortStarted.resolve();
+				const signal = cell?.requestSignal;
+				await new Promise<void>((resolve) => {
+					if (signal?.aborted) return resolve();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				try {
+					throw signal?.reason ?? new DOMException("Host request cancelled", "AbortError");
+				} finally {
+					abortSettled.resolve();
+				}
+			},
+			"test.abort-started": async () => {
+				await abortStarted.promise;
+				return {};
+			},
+		};
+		manager = new ReplKernelManager({ python: python(), cwd: dir, hostHandlers });
+		try {
+			const result = await manager.execute(`
+import asyncio
+from rlm import host_request
+fail_task = asyncio.create_task(host_request("test.late-fail"))
+await host_request("test.fail-started")
+fail_task.cancel()
+try:
+    await fail_task
+except asyncio.CancelledError:
+    pass
+abort_task = asyncio.create_task(host_request("test.abort-clean"))
+await host_request("test.abort-started")
+abort_task.cancel()
+try:
+    await abort_task
+except asyncio.CancelledError:
+    pass
+"done"
+`);
+			expect(result.status, result.error?.evalue).toBe("ok");
+			expect(result.result).toBe("'done'");
+			await abortSettled.promise;
+			releaseFail.resolve();
+			await failSettled.promise;
+			const follow = await manager.execute("21 + 21");
+			expect(follow.status).toBe("ok");
+			expect(follow.result).toBe("42");
+			const internals = manager as unknown as { kernelStderr: string };
+			expect(internals.kernelStderr).toContain("background handler exploded");
+			expect(internals.kernelStderr).not.toContain("Host request cancelled");
+		} finally {
+			releaseFail.resolve();
+		}
+	});
+
 	it("does not give a detached request ownership of a later cell", async () => {
 		manager = new ReplKernelManager({
 			python: python(),

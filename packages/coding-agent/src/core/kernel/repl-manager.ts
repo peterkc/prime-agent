@@ -447,6 +447,7 @@ export class ReplKernelManager {
 				...this.options.env,
 				...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}),
 				PRIME_AGENT_KERNEL_OWNER_PID: String(process.pid),
+				PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL: "1",
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -1526,6 +1527,12 @@ export class ReplKernelManager {
 		}
 	}
 
+	private isHostRequestAbortError(error: unknown, signal: AbortSignal): boolean {
+		if (!signal.aborted) return false;
+		if (error === signal.reason) return true;
+		return error instanceof Error && (error.name === "AbortError" || error.message === "Tool call aborted");
+	}
+
 	private cancelHostRequest(requestId: string): void {
 		const controller = this.inFlightHostRequestAborts.get(requestId);
 		if (!controller) return;
@@ -1559,8 +1566,11 @@ export class ReplKernelManager {
 					);
 				}
 			} catch (error) {
-				if (this.startStale(generation) || requestAbort.signal.aborted) return;
-				this.appendKernelDiagnostic(`host request failed for ${requestId}: ${errorMessage(error)}`);
+				if (this.startStale(generation)) return;
+				if (!this.isHostRequestAbortError(error, requestAbort.signal)) {
+					this.appendKernelDiagnostic(`host request failed for ${requestId}: ${errorMessage(error)}`);
+				}
+				if (requestAbort.signal.aborted) return;
 				try {
 					await this.writeLine({
 						type: "host_reply",

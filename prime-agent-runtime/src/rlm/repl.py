@@ -76,6 +76,7 @@ _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
 _runtime_threads: set[threading.Thread] = set()
 _pgrep_path: str | None = None
+_host_request_cancel_enabled = False
 
 
 def _create_default_executor_type() -> type[ThreadPoolExecutor]:
@@ -228,7 +229,7 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
         sent = True
         return await future
     except BaseException:
-        if sent and not _host_closed and (not future.done() or future.cancelled()):
+        if sent and _host_request_cancel_enabled and not _host_closed and (not future.done() or future.cancelled()):
             _send({"event": "host_request_cancel", "id": rid})
         raise
     finally:
@@ -1624,7 +1625,8 @@ def _setup_fds() -> int:
 
 
 def main() -> None:
-    global _loop, _serve_task, _default_executor_type, _pgrep_path
+    global _loop, _serve_task, _default_executor_type, _pgrep_path, _host_request_cancel_enabled
+    _host_request_cancel_enabled = os.environ.get("PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL") == "1"
     stdin_fd = _setup_fds()
     watchdog = _start_owner_watchdog()
 

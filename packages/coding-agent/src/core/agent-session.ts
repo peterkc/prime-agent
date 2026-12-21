@@ -12902,13 +12902,13 @@ export class AgentSession {
 					throw error;
 				} finally {
 					call.finish();
-					// An aborted checked call can return before its tool stops executing.
-					// Hold the slot/barrier until execution settles so a tool ignoring abort cannot overlap later calls.
 					if (execution && releaseSequential && waitForExecution) {
 						void execution.then(releaseSequential, releaseSequential);
 					} else {
 						releaseSequential?.();
 					}
+					// An aborted checked call can return before its tool stops executing.
+					// Hold the cell slot until execution settles so a tool ignoring abort cannot overlap later calls in the same cell.
 					if (execution && releaseCell && signal.aborted) {
 						void execution.then(releaseCell, releaseCell);
 					} else {

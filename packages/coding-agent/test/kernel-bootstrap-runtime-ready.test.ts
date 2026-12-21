@@ -22,6 +22,29 @@ describe("kernel bootstrap runtime ready check", () => {
 		expect(result.status).toBe(0);
 	});
 
+	it("accepts an older override runtime without HOST_REQUEST_CANCEL", () => {
+		const result = spawnSync(
+			python(),
+			[
+				"-c",
+				[
+					"import os, rlm.repl as _repl",
+					'if hasattr(_repl, "HOST_REQUEST_CANCEL"):',
+					'    delattr(_repl, "HOST_REQUEST_CANCEL")',
+					'assert not hasattr(_repl, "HOST_REQUEST_CANCEL")',
+					'exec(os.environ["PRIME_AGENT_TEST_READY_CHECK"])',
+				].join("\n"),
+			],
+			{
+				encoding: "utf8",
+				timeout: 30_000,
+				env: { ...process.env, PRIME_AGENT_TEST_READY_CHECK: RUNTIME_READY_CHECK },
+			},
+		);
+		expect(result.stderr, result.stderr).toBe("");
+		expect(result.status).toBe(0);
+	});
+
 	it("rejects a runtime missing rlm.tools", () => {
 		const result = spawnSync(
 			python(),

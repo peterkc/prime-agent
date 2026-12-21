@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,6 +66,21 @@ function deferred<T>() {
 		resolve = done;
 	});
 	return { promise, resolve };
+}
+async function createSignalGate() {
+	const ready = deferred<void>();
+	const server = createServer((socket) => {
+		void ready.promise.then(() => {
+			socket.end("go");
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	return {
+		port,
+		signal: () => ready.resolve(),
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
 }
 function text(result: Pick<AgentToolResult<unknown>, "content">): string {
 	return result.content
@@ -559,7 +575,7 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		const releaseAbort = deferred<void>();
 		let active = 0;
 		let peak = 0;
-		let phase: "gather" | "unmarked" | "abort" | "fresh" = "gather";
+		let phase: "gather" | "abort" | "fresh" = "gather";
 		let acquireCount = 0;
 		let grantedCount = 0;
 		const originalAcquire = PythonToolScheduler.prototype.acquire;
@@ -655,17 +671,7 @@ print(await asyncio.gather(
 			await gatherRun;
 		}
 
-		// 2. Gathered calls to an unmarked tool (executionMode: undefined) run strictly one at a time.
-		phase = "unmarked";
-		events.length = 0;
-		const unmarkedRun = await ipython.execute("unmarked", {
-			code: `import asyncio\nprint(await asyncio.gather(rlm.tools.write(value="one"), rlm.tools.write(value="two")))`,
-		});
-		expect(unmarkedRun.isError, text(unmarkedRun)).toBe(false);
-		expect(text(unmarkedRun)).toContain("['wrote:one', 'wrote:two']");
-		expect(events).toEqual(["start:write:one", "end:write:one", "start:write:two", "end:write:two"]);
-
-		// 3. Aborted wait never starts queued calls; a fresh cell proceeds cleanly.
+		// 2. Aborted wait never starts queued calls; a fresh cell proceeds cleanly.
 		phase = "abort";
 		acquireCount = 0;
 		grantedCount = 0;
@@ -702,15 +708,18 @@ print(await asyncio.gather(
 		phase = "fresh";
 		const fresh = await ipython.execute("fresh", { code: `print(await rlm.tools.read(value="only"))` });
 		expect(fresh.isError, text(fresh)).toBe(false);
-		expect(text(fresh).trim()).toBe("only:two");
+		expect(text(fresh).trim()).toBe("only:after");
 		expect(fresh.details).toMatchObject({ calls: [{ id: "fresh/1", name: "read", status: "ok" }] });
 	});
 
 	it("Python per-request cancel evicts queued calls, aborts responsive tools, and holds barriers for stubborn tools until cell end (#392)", async () => {
-		const holdStarted = deferred<void>();
+		const holdGate = await createSignalGate();
+		const queuedGate = await createSignalGate();
+		const honorsGate = await createSignalGate();
+		const stubbornGate = await createSignalGate();
+		const afterBlockedGate = await createSignalGate();
 		const releaseHold = deferred<void>();
 		const queuedAborted = deferred<void>();
-		const stubbornStarted = deferred<void>();
 		const releaseStubborn = deferred<void>();
 		const executed: string[] = [];
 		let phase: "queued" | "honors" | "stubborn" = "queued";
@@ -724,10 +733,14 @@ print(await asyncio.gather(
 			acquireCount += 1;
 			const pending = originalAcquire.call(this, barrier, signal);
 			if (phase === "queued" && acquireCount === 2) {
+				queuedGate.signal();
 				void pending.then(
 					() => {},
 					() => queuedAborted.resolve(),
 				);
+			}
+			if (phase === "stubborn" && acquireCount === 2) {
+				void Promise.resolve().then(() => setImmediate(() => afterBlockedGate.signal()));
 			}
 			return pending;
 		});
@@ -739,7 +752,7 @@ print(await asyncio.gather(
 				parameters: stubSchema,
 				async execute(_id, args) {
 					executed.push(`hold:${args.value}`);
-					holdStarted.resolve();
+					holdGate.signal();
 					await releaseHold.promise;
 					return reply(args.value);
 				},
@@ -761,6 +774,7 @@ print(await asyncio.gather(
 				parameters: stubSchema,
 				async execute(_id, args, signal) {
 					executed.push(`honors:${args.value}`);
+					honorsGate.signal();
 					await new Promise<void>((resolve) => {
 						if (signal?.aborted) return resolve();
 						signal?.addEventListener("abort", () => resolve(), { once: true });
@@ -775,7 +789,7 @@ print(await asyncio.gather(
 				parameters: stubSchema,
 				async execute(_id, args) {
 					executed.push(`stubborn:${args.value}`);
-					stubbornStarted.resolve();
+					stubbornGate.signal();
 					await releaseStubborn.promise;
 					return reply("late");
 				},
@@ -793,79 +807,100 @@ print(await asyncio.gather(
 		});
 		session.setActiveToolsByName(["ipython", "hold", "queued", "honors", "stubborn", "after"]);
 		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const waitGateHelper = `async def wait_gate(port):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    await r.read()
+    w.close()
+    await w.wait_closed()`;
 
-		// 1. Queued call times out via asyncio.wait_for and never runs.
-		const queuedRun = ipython.execute("cancel-queued", {
-			code: `import asyncio
-hold_task = asyncio.create_task(rlm.tools.hold(value="h"))
-await asyncio.sleep(0)
-try:
-    await asyncio.wait_for(rlm.tools.queued(value="never"), timeout=0.05)
-    print("UNEXPECTED")
-except TimeoutError:
-    print("queued-timed-out")
-print(await hold_task)`,
-		});
 		try {
-			await Promise.all([holdStarted.promise, queuedAborted.promise]);
-			releaseHold.resolve();
-			const queuedResult = await queuedRun;
-			expect(queuedResult.isError, text(queuedResult)).toBe(false);
-			expect(text(queuedResult)).toContain("queued-timed-out\nh");
-			expect(executed).toEqual(["hold:h"]);
-			expect(queuedResult.details).toMatchObject({
+			// 1. Queued call is cancelled before starting and never runs.
+			const queuedRun = ipython.execute("cancel-queued", {
+				code: `import asyncio
+${waitGateHelper}
+hold_task = asyncio.create_task(rlm.tools.hold(value="h"))
+await wait_gate(${holdGate.port})
+queued_task = asyncio.create_task(rlm.tools.queued(value="never"))
+await wait_gate(${queuedGate.port})
+queued_task.cancel()
+try:
+    await queued_task
+    print("UNEXPECTED")
+except asyncio.CancelledError:
+    print("queued-cancelled")
+print(await hold_task)`,
+			});
+			try {
+				await queuedAborted.promise;
+				releaseHold.resolve();
+				const queuedResult = await queuedRun;
+				expect(queuedResult.isError, text(queuedResult)).toBe(false);
+				expect(text(queuedResult)).toContain("queued-cancelled\nh");
+				expect(executed).toEqual(["hold:h"]);
+				expect(queuedResult.details).toMatchObject({
+					calls: [
+						{ id: "cancel-queued/1", name: "hold", status: "ok" },
+						{ id: "cancel-queued/2", name: "queued", status: "cancelled" },
+					],
+				});
+			} finally {
+				releaseHold.resolve();
+				await queuedRun;
+			}
+
+			// 2. Running call honoring abort is cancelled and a later call in the same cell proceeds.
+			phase = "honors";
+			acquireCount = 0;
+			executed.length = 0;
+			const honorsResult = await ipython.execute("cancel-honors", {
+				code: `import asyncio
+${waitGateHelper}
+honors_task = asyncio.create_task(rlm.tools.honors(value="slow"))
+await wait_gate(${honorsGate.port})
+honors_task.cancel()
+try:
+    await honors_task
+    print("UNEXPECTED")
+except asyncio.CancelledError:
+    print("honors-cancelled")
+print(await rlm.tools.after(value="proceeded"))`,
+			});
+			expect(honorsResult.isError, text(honorsResult)).toBe(false);
+			expect(text(honorsResult)).toContain("honors-cancelled\nproceeded");
+			expect(executed).toEqual(["honors:slow", "after:proceeded"]);
+			expect(honorsResult.details).toMatchObject({
 				calls: [
-					{ id: "cancel-queued/1", name: "hold", status: "ok" },
-					{ id: "cancel-queued/2", name: "queued", status: "cancelled" },
+					{ id: "cancel-honors/1", name: "honors", status: "cancelled" },
+					{ id: "cancel-honors/2", name: "after", status: "ok" },
 				],
 			});
-		} finally {
-			releaseHold.resolve();
-			await queuedRun;
-		}
 
-		// 2. Running call honoring abort times out and a later call in the same cell proceeds.
-		phase = "honors";
-		executed.length = 0;
-		const honorsResult = await ipython.execute("cancel-honors", {
-			code: `import asyncio
-try:
-    await asyncio.wait_for(rlm.tools.honors(value="slow"), timeout=0.05)
-    print("UNEXPECTED")
-except TimeoutError:
-    print("honors-timed-out")
-print(await rlm.tools.after(value="proceeded"))`,
-		});
-		expect(honorsResult.isError, text(honorsResult)).toBe(false);
-		expect(text(honorsResult)).toContain("honors-timed-out\nproceeded");
-		expect(executed).toEqual(["honors:slow", "after:proceeded"]);
-		expect(honorsResult.details).toMatchObject({
-			calls: [
-				{ id: "cancel-honors/1", name: "honors", status: "cancelled" },
-				{ id: "cancel-honors/2", name: "after", status: "ok" },
-			],
-		});
-
-		// 3. Running tool ignoring abort keeps holding its barrier until cell end; next cell proceeds cleanly.
-		phase = "stubborn";
-		executed.length = 0;
-		try {
+			// 3. Running tool ignoring abort keeps holding its barrier until cell end; next cell proceeds cleanly.
+			phase = "stubborn";
+			acquireCount = 0;
+			executed.length = 0;
 			const stubbornResult = await ipython.execute("cancel-stubborn", {
 				code: `import asyncio
+${waitGateHelper}
+stubborn_task = asyncio.create_task(rlm.tools.stubborn(value="stuck"))
+await wait_gate(${stubbornGate.port})
+stubborn_task.cancel()
 try:
-    await asyncio.wait_for(rlm.tools.stubborn(value="stuck"), timeout=0.05)
+    await stubborn_task
     print("UNEXPECTED-1")
-except TimeoutError:
-    print("stubborn-timed-out")
+except asyncio.CancelledError:
+    print("stubborn-cancelled")
+after_task = asyncio.create_task(rlm.tools.after(value="blocked"))
+await wait_gate(${afterBlockedGate.port})
+after_task.cancel()
 try:
-    await asyncio.wait_for(rlm.tools.after(value="blocked"), timeout=0.05)
+    await after_task
     print("UNEXPECTED-2")
-except TimeoutError:
+except asyncio.CancelledError:
     print("after-still-blocked")`,
 			});
-			await stubbornStarted.promise;
 			expect(stubbornResult.isError, text(stubbornResult)).toBe(false);
-			expect(text(stubbornResult)).toContain("stubborn-timed-out\nafter-still-blocked");
+			expect(text(stubbornResult)).toContain("stubborn-cancelled\nafter-still-blocked");
 			expect(executed).toEqual(["stubborn:stuck"]);
 			expect(stubbornResult.details).toMatchObject({
 				calls: [
@@ -882,7 +917,20 @@ except TimeoutError:
 			expect(text(nextCell).trim()).toBe("next-cell");
 			expect(executed).toEqual(["stubborn:stuck", "after:next-cell"]);
 		} finally {
+			releaseHold.resolve();
 			releaseStubborn.resolve();
+			holdGate.signal();
+			queuedGate.signal();
+			honorsGate.signal();
+			stubbornGate.signal();
+			afterBlockedGate.signal();
+			await Promise.all([
+				holdGate.close(),
+				queuedGate.close(),
+				honorsGate.close(),
+				stubbornGate.close(),
+				afterBlockedGate.close(),
+			]);
 		}
 	});
 

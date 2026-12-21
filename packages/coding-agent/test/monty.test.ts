@@ -687,25 +687,47 @@ except Exception as e:
 			await started.promise;
 			controller.abort();
 			expect((await first).details.calls).toMatchObject([{ id: "one/1", status: "cancelled" }]);
-			const oldWall = montyDefaults.wallMs;
-			try {
-				montyDefaults.wallMs = 200;
-				// Two consecutive timed-out waiters prove the first timeout does not drop
-				// the earlier unfinished execution from queue.tail.
-				for (const [id, value] of [
-					["waiting", "must-not-run"],
-					["waiting-again", "still-must-not-run"],
-				] as const) {
-					const waiting = await m.execute(id, { code: `await call('serial', {'value':'${value}'})` });
+			const originalAcquire = PythonToolScheduler.prototype.acquire;
+			// Cancel two consecutive calls while each is waiting on the cross-cell sequential queue
+			// (waitForQueue): each must reject without starting and must not drop the unfinished
+			// execution from queue.tail.
+			for (const [id, value] of [
+				["waiting", "must-not-run"],
+				["waiting-again", "still-must-not-run"],
+			] as const) {
+				const enteredQueue = createDeferred<void>();
+				vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementationOnce(function (
+					this: PythonToolScheduler,
+					barrier,
+					signal,
+				) {
+					const pending = originalAcquire.call(this, barrier, signal);
+					void pending.then(
+						() => enteredQueue.resolve(),
+						() => {},
+					);
+					return pending;
+				});
+				const waitController = new AbortController();
+				const waitingRun = m.execute(
+					id,
+					{ code: `await call('serial', {'value':'${value}'})` },
+					waitController.signal,
+				);
+				try {
+					await enteredQueue.promise;
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(order).toEqual(["first"]);
+					waitController.abort();
+					const waiting = await waitingRun;
 					expect(waiting.isError).toBe(true);
-					expect(text(waiting)).toContain("Monty wall deadline exceeded");
 					expect(waiting.details.calls).toMatchObject([{ id: `${id}/1`, status: "cancelled" }]);
 					expect(order).toEqual(["first"]);
+				} finally {
+					waitController.abort();
+					await waitingRun;
 				}
-			} finally {
-				montyDefaults.wallMs = oldWall;
 			}
-			const originalAcquire = PythonToolScheduler.prototype.acquire;
 			vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementationOnce(function (
 				this: PythonToolScheduler,
 				barrier,
@@ -720,6 +742,7 @@ except Exception as e:
 			});
 			const second = m.execute("two", { code: "await call('serial', {'value':'second'})" });
 			await queued.promise;
+			await new Promise<void>((resolve) => setImmediate(resolve));
 			expect(order).toEqual(["first"]);
 			release.resolve();
 			expect(text(await second)).toBe("second");
