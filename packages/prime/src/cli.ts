@@ -93,6 +93,8 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	);
 }
 
+let exitAfterKernelSetup = false;
+
 export async function run(
 	argv: string[],
 	entry: (args: string[], options: MainOptions) => Promise<void>,
@@ -117,6 +119,10 @@ export async function run(
 				: undefined;
 		if (setupExitCode !== undefined) {
 			process.exitCode = setupExitCode;
+			if (exitAfterKernelSetup) {
+				// Exit immediately after one-shot kernel setup so extension timers/watchers cannot keep it alive.
+				process.exit(setupExitCode);
+			}
 			return;
 		}
 		applyNetworkDefault(args);
@@ -132,5 +138,6 @@ export async function run(
 }
 
 if (import.meta.main) {
+	exitAfterKernelSetup = true;
 	await run(process.argv.slice(2), main);
 }

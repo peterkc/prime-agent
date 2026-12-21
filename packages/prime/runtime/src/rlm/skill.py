@@ -45,6 +45,7 @@ def prepare_skills(
     skill_names: Sequence[str],
     setup_hint: str,
     extra_paths: Sequence[str] = (),
+    dep_paths: Sequence[str] = (),
 ) -> None:
     """Expose isolated trusted project skill paths and register missing-module setup hints."""
     global _missing_finder
@@ -56,6 +57,12 @@ def prepare_skills(
             if extra in sys.path:
                 sys.path.remove(extra)
             sys.path.insert(0, extra)
+
+    for dep in dep_paths:
+        if dep and os.path.isdir(dep):
+            if dep in sys.path:
+                sys.path.remove(dep)
+            sys.path.append(dep)
 
     missing: dict[str, str] = {}
     for name in skill_names:

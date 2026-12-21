@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	clearConfigValueCache,
 	resolveConfigValue,
+	resolveConfigValueOrThrowAsync,
 	resolveConfigValueUncached,
+	resolveConfigValueUncachedAsync,
 } from "../src/core/resolve-config-value.ts";
 import * as shellModule from "../src/utils/shell.ts";
 
@@ -131,5 +133,91 @@ describe("resolveConfigValue", () => {
 
 		expect(resolveConfigValueUncached(`!# ${"a ".repeat(10_000)}\necho value`)).toBe("value");
 		expect(resolveConfigValueUncached("!true\nfalse")).toBeUndefined();
+	});
+
+	test("async command resolution returns typed resolution errors on sync spawn failures instead of ReferenceError", async () => {
+		for (const badCommand of ["!", "!echo secret\0value"]) {
+			let caught: unknown;
+			try {
+				await resolveConfigValueOrThrowAsync(badCommand, 'MCP server "demo" header "Authorization"');
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).name).toBe("ConfigValueResolutionError");
+			expect((caught as { safeMessage?: string }).safeMessage).toBe(
+				'Failed to resolve MCP server "demo" header "Authorization" from shell command',
+			);
+			expect((caught as Error).message).not.toContain("before initialization");
+		}
+	});
+
+	test("async stdin transport tolerates missing or early-exiting shells without unhandled stdin errors", async () => {
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		const spy = vi.spyOn(shellModule, "getShellConfig");
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+
+			spy.mockReturnValue({
+				shell: join(tempDir, "missing-shell-executable"),
+				args: ["-s"],
+				commandTransport: "stdin",
+			});
+			expect(await resolveConfigValueUncachedAsync("!echo fallback-ok")).toBeUndefined();
+
+			spy.mockReturnValue({
+				shell: process.execPath,
+				args: ["-e", "process.exit(0)"],
+				commandTransport: "stdin",
+			});
+			expect(await resolveConfigValueUncachedAsync(`!${"x".repeat(256 * 1024)}`)).toBeUndefined();
+		} finally {
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+		}
+	});
+
+	test("async command resolution bounds stdout like maxBuffer and destroys streams on timeout", async () => {
+		// Output over 1 MiB is rejected instead of buffering without limit.
+		const bigCmd = `!${JSON.stringify(process.execPath)} -e "process.stdout.write('x'.repeat(1024 * 1024 + 64))"`;
+		expect(await resolveConfigValueUncachedAsync(bigCmd)).toBeUndefined();
+
+		// Timeout destroys stdout immediately so a surviving grandchild cannot keep the pipe open.
+		const pidFile = join(tempDir, "grandchild.pid");
+		const spawnGrandchild = join(tempDir, "spawn-grandchild.mjs");
+		writeFileSync(
+			spawnGrandchild,
+			[
+				'import { spawn } from "node:child_process";',
+				'import { writeFileSync } from "node:fs";',
+				`const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", 1, "ignore"], detached: true });`,
+				`writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+				"child.unref();",
+				"setInterval(() => {}, 1000);",
+			].join("\n"),
+		);
+		const beforePipes = process.getActiveResourcesInfo().filter((r) => r === "PipeWrap").length;
+		vi.useFakeTimers();
+		let grandchildPid: number | undefined;
+		try {
+			const pending = resolveConfigValueUncachedAsync(
+				`!${JSON.stringify(process.execPath)} ${JSON.stringify(spawnGrandchild)}`,
+			);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(await pending).toBeUndefined();
+			if (existsSync(pidFile)) {
+				grandchildPid = Number(readFileSync(pidFile, "utf-8").trim());
+			}
+			const afterPipes = process.getActiveResourcesInfo().filter((r) => r === "PipeWrap").length;
+			expect(afterPipes).toBeLessThanOrEqual(beforePipes);
+		} finally {
+			vi.useRealTimers();
+			if (grandchildPid && Number.isFinite(grandchildPid)) {
+				try {
+					process.kill(grandchildPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
 	});
 });

@@ -1,4 +1,5 @@
 import {
+	ConfigValueResolutionError,
 	createMcpAuthProvider,
 	type ExtensionContext,
 	loadMcpConfig,
@@ -13,12 +14,10 @@ import {
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 
 function sanitizeResolutionError(error: unknown): Error {
-	const message = error instanceof Error ? error.message : String(error);
-	const commandMatch = /^(Failed to resolve .+ from shell command):/.exec(message);
-	if (commandMatch) {
-		return new Error(commandMatch[1]);
+	if (error instanceof ConfigValueResolutionError) {
+		return new Error(error.safeMessage);
 	}
-	return error instanceof Error ? error : new Error(message);
+	return error instanceof Error ? error : new Error(String(error));
 }
 
 export function mcpHostHandlers(
@@ -26,9 +25,9 @@ export function mcpHostHandlers(
 	agentDir: string,
 	getRegisteredServers?: () => readonly RegisteredMcpServer[],
 ): HostRequestHandlers {
-	// Cache resolved server configs per raw entry signature so !command headers/env
-	// run asynchronously off the event loop and at most once per server config version.
-	const resolvedCache = new Map<string, { readonly signature: string; readonly promise: Promise<McpServerConfig> }>();
+	// Deduplicate concurrent in-flight resolutions per server without caching resolved
+	// values across reconnects/reloads, so expiring !command tokens always refresh.
+	const inFlightResolutions = new Map<string, Promise<McpServerConfig>>();
 
 	function findServerEntry(request: string, name: unknown): McpServerEntry {
 		if (typeof name !== "string" || !name.trim()) throw new Error(`${request} requires a server`);
@@ -46,11 +45,9 @@ export function mcpHostHandlers(
 			}
 		}
 		if (!entry) {
-			resolvedCache.delete(name);
 			throw new Error(`MCP server "${name}" is not configured`);
 		}
 		if (entry.config.enabled === false) {
-			resolvedCache.delete(name);
 			throw new Error(`MCP server "${name}" is disabled`);
 		}
 		return entry;
@@ -58,18 +55,19 @@ export function mcpHostHandlers(
 
 	async function resolveServer(request: string, name: unknown) {
 		const entry = findServerEntry(request, name);
-		const signature = JSON.stringify({ scope: entry.scope ?? null, config: entry.config });
-		const cached = resolvedCache.get(entry.name);
-		if (cached && cached.signature === signature) {
-			return { entry, name: entry.name, config: await cached.promise };
+		let promise = inFlightResolutions.get(entry.name);
+		if (!promise) {
+			promise = resolveMcpServerConfigValuesAsync(entry).catch((error) => {
+				throw sanitizeResolutionError(error);
+			});
+			inFlightResolutions.set(entry.name, promise);
+			const cleanup = () => {
+				if (inFlightResolutions.get(entry.name) === promise) {
+					inFlightResolutions.delete(entry.name);
+				}
+			};
+			promise.then(cleanup, cleanup);
 		}
-		const promise = resolveMcpServerConfigValuesAsync(entry).catch((error) => {
-			if (resolvedCache.get(entry.name)?.promise === promise) {
-				resolvedCache.delete(entry.name);
-			}
-			throw sanitizeResolutionError(error);
-		});
-		resolvedCache.set(entry.name, { signature, promise });
 		return { entry, name: entry.name, config: await promise };
 	}
 

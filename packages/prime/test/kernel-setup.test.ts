@@ -173,7 +173,7 @@ describe("kernel setup", () => {
 		return skillDir;
 	}
 
-	function uvRecorderStub(callsLog: string, constraintsCopy: string, extraBody = "") {
+	function uvRecorderStub(callsLog: string, constraintsCopy: string, extraBody = "", excludesCopy = "") {
 		writeFileSync(
 			join(path, "uv"),
 			`#!/bin/sh
@@ -193,6 +193,9 @@ for arg in "$@"; do
   if [ "$prev" = "--constraints" ]; then
     /bin/cp "$arg" "${constraintsCopy}"
   fi
+  if [ "$prev" = "--excludes" ] && [ -n "${excludesCopy}" ]; then
+    /bin/cp "$arg" "${excludesCopy}"
+  fi
   if [ "$prev" = "--target" ]; then
     target="$arg"
   fi
@@ -209,7 +212,7 @@ exit 0
 		);
 	}
 
-	it("AC-7: kernel setup resolves project trust via native hooks, matches session skill discovery, pins runtime constraints, and keeps project skills isolated across cwds", () => {
+	it("AC-7: kernel setup resolves project trust via native hooks, matches session skill discovery, builds per-skill pkg/deps sites atomically, and prunes only missing baseDirs", () => {
 		const homeDir = join(dir, "home");
 		const agentDir = join(dir, "agent");
 		const productDir = join(dir, "product");
@@ -217,6 +220,7 @@ exit 0
 		const projectB = join(dir, "project-b");
 		const callsLog = join(dir, "uv-calls.log");
 		const constraintsCopy = join(dir, "constraints.txt");
+		const excludesCopy = join(dir, "excludes.txt");
 		mkdirSync(projectA, { recursive: true });
 		mkdirSync(projectB, { recursive: true });
 
@@ -236,7 +240,7 @@ exit 0
 		// Project B skill.
 		const projectBSkill = seedPythonSkill(join(projectB, ".prime", "agent", "skills"), "proj-b-tool", "from-b");
 
-		uvRecorderStub(callsLog, constraintsCopy);
+		uvRecorderStub(callsLog, constraintsCopy, "", excludesCopy);
 
 		const runIn = (cwd: string) =>
 			spawnSync(process.execPath, [entry, "kernel", "setup"], {
@@ -252,6 +256,11 @@ exit 0
 				encoding: "utf8",
 				timeout: 10_000,
 			});
+
+		const siteFor = (skillDir: string) => {
+			const hash = createHash("sha256").update(realpathSync(skillDir)).digest("hex").slice(0, 16);
+			return join(productDir, "project-skills", "py3.14", hash);
+		};
 
 		// 1. Saved trust=true + denying global project_trust hook must refuse project A skills.
 		new ProjectTrustStore(agentDir).set(projectA, true);
@@ -272,7 +281,7 @@ exit 0
 		expect(deniedCalls).toContain("--constraints");
 		expect(readFileSync(constraintsCopy, "utf8")).toContain("mcp==2.0.0");
 
-		// 2. Approving global project_trust hook (even with no saved decision for project B) installs project B skills isolated.
+		// 2. Approving global project_trust hook builds per-skill pkg/ (--no-deps) + deps/ (--constraints --excludes) with source.json={baseDir}.
 		rmSync(callsLog);
 		writeFileSync(
 			join(agentDir, "extensions", "trust-policy.js"),
@@ -280,24 +289,83 @@ exit 0
 		);
 		const approvedA = runIn(projectA);
 		expect(approvedA.status, approvedA.stderr).toBe(0);
-		const hashA = createHash("sha256").update(realpathSync(projectA)).digest("hex").slice(0, 16);
-		const targetA = join(productDir, "project-skills", hashA);
-		expect(existsSync(join(targetA, "installed.log"))).toBe(true);
-		const targetALog = readFileSync(join(targetA, "installed.log"), "utf8");
-		expect(targetALog).toContain(projectAOverride);
-		expect(targetALog).toContain(projectASkill);
+		const siteAOverride = siteFor(projectAOverride);
+		const siteASkill = siteFor(projectASkill);
+		expect(existsSync(join(siteAOverride, "pkg", "installed.log"))).toBe(true);
+		expect(readFileSync(join(siteAOverride, "pkg", "installed.log"), "utf8")).toContain("--no-deps");
+		expect(existsSync(join(siteAOverride, "deps", "installed.log"))).toBe(true);
+		expect(readFileSync(join(siteAOverride, "deps", "installed.log"), "utf8")).toContain("--excludes");
+		expect(readFileSync(excludesCopy, "utf8")).toContain("prime-agent-runtime");
+		expect(readFileSync(excludesCopy, "utf8")).toContain("mcp");
+		expect(JSON.parse(readFileSync(join(siteAOverride, "source.json"), "utf8"))).toEqual({
+			baseDir: realpathSync(projectAOverride),
+		});
+		expect(existsSync(join(siteASkill, "pkg", "installed.log"))).toBe(true);
 
-		// 3. Running setup in project B installs global skills + project B target without removing project A's target.
+		// 3. Running setup in project B installs project B per-skill site without removing project A's live sites.
 		rmSync(callsLog);
 		const approvedB = runIn(projectB);
 		expect(approvedB.status, approvedB.stderr).toBe(0);
-		const hashB = createHash("sha256").update(realpathSync(projectB)).digest("hex").slice(0, 16);
-		const targetB = join(productDir, "project-skills", hashB);
-		expect(readFileSync(join(targetB, "installed.log"), "utf8")).toContain(projectBSkill);
-		expect(existsSync(join(targetA, "installed.log"))).toBe(true);
+		const siteB = siteFor(projectBSkill);
+		expect(existsSync(join(siteB, "pkg", "installed.log"))).toBe(true);
+		expect(existsSync(join(siteAOverride, "pkg", "installed.log"))).toBe(true);
 		const callsB = readFileSync(callsLog, "utf8");
 		expect(callsB).toContain(`--editable ${userSkill}`);
 		expect(callsB).toContain(`--editable ${agentsSkill}`);
+
+		// 4. Removing projectBSkill's directory and rerunning setup (even with zero skills) prunes only the missing baseDir site.
+		rmSync(projectBSkill, { recursive: true, force: true });
+		rmSync(join(agentDir, "skills"), { recursive: true, force: true });
+		rmSync(join(agentDir, "extra-skills"), { recursive: true, force: true });
+		rmSync(join(homeDir, ".agents"), { recursive: true, force: true });
+		const pruned = runIn(projectB);
+		expect(pruned.status, pruned.stderr).toBe(0);
+		expect(existsSync(siteB)).toBe(false);
+		expect(existsSync(siteAOverride)).toBe(true);
+	});
+
+	it("AC-7: kernel setup exits promptly when an extension keeps a timer alive, reports extension load errors, and formats empty freeze stderr", () => {
+		const agentDir = join(dir, "agent");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		// Ref'd timer would hang the CLI forever unless kernel setup forces exit.
+		writeFileSync(
+			join(agentDir, "extensions", "keepalive.js"),
+			"export default function () { setInterval(() => {}, 60000); }\n",
+		);
+		writeFileSync(
+			join(agentDir, "extensions", "broken.js"),
+			'export default function () { throw new Error("boom-from-broken-ext"); }\n',
+		);
+		uvRecorderStub(callsLog, constraintsCopy);
+
+		const ok = cli(["kernel", "setup"], join(dir, "test-venv"));
+		expect(ok.error).toBeUndefined();
+		expect(ok.status, ok.stderr).toBe(0);
+		expect(ok.stderr).toContain("Failed to load extension");
+		expect(ok.stderr).toContain("boom-from-broken-ext");
+
+		// Empty stderr on uv pip freeze failure falls back to exit code instead of blank detail.
+		seedPythonSkill(join(agentDir, "skills"), "freeze-check", "ok");
+		writeFileSync(
+			join(path, "uv"),
+			`#!/bin/sh
+if [ "$1" = "sync" ]; then
+  /bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+  : > "$UV_PROJECT_ENVIRONMENT/bin/python"
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  exit 7
+fi
+exit 0
+`,
+			{ mode: 0o700 },
+		);
+		const freezeFailed = cli(["kernel", "setup"], join(dir, "test-venv"));
+		expect(freezeFailed.status).toBe(1);
+		expect(freezeFailed.stderr).toContain("uv exited with code 7");
 	});
 
 	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {

@@ -24,27 +24,25 @@ New fork-only files are not changes to pi-owned files.
   `resolveProjectTrusted` and `ResolveProjectTrustedOptions` from
   `@earendil-works/pi-coding-agent`.
 
-## Stage 2c: origin-aware MCP config value resolution (D6 / AC-8)
+## Stage 2c: origin-aware async MCP config value resolution (D6 / AC-8)
 
 - **Files:**
-  - `packages/coding-agent/src/core/extensions/types.ts`
   - `packages/coding-agent/src/core/resolve-config-value.ts`
   - `packages/coding-agent/src/extensions/mcp/config.ts`
-  - `packages/coding-agent/src/extensions/mcp/runtime.ts`
   - `packages/coding-agent/src/index.ts`
-  - `packages/coding-agent/test/mcp-extension.test.ts`
-- **Reason:** Add and export sync and async origin-aware MCP config value helpers
-  (`resolveMcpServerConfigValues`, `resolveMcpServerConfigValuesAsync`,
-  `resolveMcpOAuthClientSecret`, `resolveMcpOAuthClientSecretAsync`, and
-  `mcpNamespace`) keyed strictly on `entry.scope === "extension"` so both pi's
-  native MCP runtime (`runtime.ts`) and Prime's Python MCP host
-  (`packages/prime/src/daemon/mcp-host.ts`) send extension-registered `headers`,
+  - `packages/coding-agent/test/resolve-config-value.test.ts`
+- **Reason:** Add and export async origin-aware MCP config value helpers
+  (`resolveMcpServerConfigValuesAsync`, `resolveMcpOAuthClientSecretAsync`,
+  `mcpNamespace`, and typed `ConfigValueResolutionError`) keyed on
+  `entry.scope === "extension"` so Prime's Python MCP host
+  (`packages/prime/src/daemon/mcp-host.ts`) sends extension-registered `headers`,
   `env`, and `oauth.clientSecret` verbatim while resolving `mcp.json` references
-  natively (with async `!command` execution off the host event loop).
+  asynchronously off the host event loop without altering pi's native MCP
+  runtime (`runtime.ts`).
 - **Kind:** upstreamable hook.
-- **Removal condition:** Remove when upstream pi preserves extension-registered
-  MCP values verbatim by origin in its native runtime and exports sync/async
-  origin-aware MCP config value helpers from `@earendil-works/pi-coding-agent`.
+- **Removal condition:** Remove when upstream pi exports async origin-aware MCP
+  config value helpers and a typed config resolution error from
+  `@earendil-works/pi-coding-agent`.
 
 ## Stage 2c: direct interactive CLI external SIGINT shutdown (#312)
 

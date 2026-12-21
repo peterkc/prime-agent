@@ -1,3 +1,3 @@
 - Fixed `InteractiveMode` external `SIGINT` handling to run graceful `shutdown({ fromSignal: true })` so extensions flush on exit (including Python kernel snapshots) while keeping `Ctrl+Z` suspend ignoring `SIGINT` until `SIGCONT`.
-- Added origin-aware MCP config value resolution (`resolveMcpServerConfigValues`, `resolveMcpOAuthClientSecret`, async variants, and `mcpNamespace`) and wired them into native MCP transports so extension-registered `headers`, `env`, and `oauth.clientSecret` are sent verbatim while `mcp.json` entries resolve references natively.
+- Added async origin-aware MCP config value resolution (`resolveMcpServerConfigValuesAsync`, `resolveMcpOAuthClientSecretAsync`, `mcpNamespace`, and typed `ConfigValueResolutionError`) for downstream hosts without changing native MCP runtime behavior.
 - Exported `resolveProjectTrusted` and `ResolveProjectTrustedOptions` from `@earendil-works/pi-coding-agent` for hosted headless trust evaluation.

@@ -66,9 +66,12 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   context: an asyncio task spawned by a cell keeps that cell's id even after
   the cell finishes; user threads emit `null`.
 - `{"event":"host_request","id":str,"cell_id":str|null,"data":{...}}` — one typed request from
-  runtime code to the host; `cell_id` carries the originating cell's execution ID
-  (or `null` outside an active cell) so the host can enforce cell-scoped handlers
-  such as `tool.list` and `tool.call`. The host answers with a `host_reply`
+  runtime code to the host; `cell_id` rides task context (like `display` `id`), so
+  an asyncio task spawned by a cell keeps its originating cell's ID even after that
+  cell finishes, while user threads emit `null`. Hosts enforcing cell-scoped handlers
+  such as `tool.list` and `tool.call` must verify `cell_id` against the currently
+  active, unsettled cell rather than treating a non-null `cell_id` as proof of an
+  active cell. The host answers with a `host_reply`
   request carrying the same `id`. `data` is subject to the same encoding cap as a
   `display` payload: `host_request()` raises `ValueError` in the calling cell
   instead of sending an oversized request.

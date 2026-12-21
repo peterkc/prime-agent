@@ -277,6 +277,7 @@ export {
 	type ResolveProjectTrustedOptions,
 	resolveProjectTrusted,
 } from "./core/project-trust.ts";
+export { ConfigValueResolutionError } from "./core/resolve-config-value.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // SDK for programmatic usage
@@ -448,9 +449,7 @@ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } fr
 export {
 	loadMcpConfig,
 	mcpNamespace,
-	resolveMcpOAuthClientSecret,
 	resolveMcpOAuthClientSecretAsync,
-	resolveMcpServerConfigValues,
 	resolveMcpServerConfigValuesAsync,
 } from "./extensions/mcp/config.ts";
 export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";

@@ -1,11 +1,11 @@
-import childProcess from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,6 +28,7 @@ import {
 	type ExtensionFactory,
 	getAgentDir,
 	ModelRuntime,
+	ProjectTrustStore,
 	SessionManager,
 	SettingsManager,
 	VERSION,
@@ -1846,40 +1847,185 @@ await asyncio.sleep(0)
 		await prompt;
 	});
 
-	it("AC-7: trusted sessions load per-project Python skills while untrusted sessions stay isolated", async () => {
-		const { projectSkillSiteDir } = await import("../src/kernel-setup.ts");
-		vi.stubEnv(pythonVariable, python);
-		const dir = mkdtempSync(join(tmpdir(), "prime-proj-skill-iso-"));
+	function createOfflineSkillFixture() {
+		const realUv = (process.env.PATH ?? "")
+			.split(delimiter)
+			.map((entry) => join(entry, process.platform === "win32" ? "uv.exe" : "uv"))
+			.find((candidate) => existsSync(candidate));
+		expect(realUv, "uv must be on PATH").toBeTruthy();
+
+		const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+		const dir = mkdtempSync(join(tmpdir(), "prime-proj-skill-e2e-"));
 		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const homeDir = join(dir, "home");
 		const agentDir = join(dir, "agent");
 		const productDir = join(dir, "product");
 		const projectDir = join(dir, "project");
-		mkdirSync(agentDir, { recursive: true });
-		mkdirSync(productDir, { recursive: true });
-		mkdirSync(join(projectDir, ".prime", "agent", "skills", "proj-only", "src", "proj_only"), { recursive: true });
+		const subDir = join(projectDir, "packages", "sub");
+		const testVenv = join(dir, "test-venv");
+		const shimBin = join(dir, "shim-bin");
+		for (const p of [homeDir, agentDir, productDir, projectDir, subDir, shimBin]) {
+			mkdirSync(p, { recursive: true });
+		}
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
-		writeFileSync(
-			join(projectDir, ".prime", "agent", "skills", "proj-only", "SKILL.md"),
-			"---\nname: proj-only\ndescription: Isolated project skill\n---\nUse `import proj_only`.\n",
+
+		// Build a disposable venv inheriting the runtime venv's site-packages so real uv installs never mutate the shared venv.
+		const venvCreate = spawnSync(python, ["-m", "venv", "--without-pip", testVenv], {
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+		expect(venvCreate.status, venvCreate.stderr).toBe(0);
+		const testVenvPython = join(
+			testVenv,
+			process.platform === "win32" ? "Scripts" : "bin",
+			process.platform === "win32" ? "python.exe" : "python",
 		);
-		writeFileSync(
-			join(projectDir, ".prime", "agent", "skills", "proj-only", "pyproject.toml"),
-			'[project]\nname = "proj-only"\nversion = "0.1.0"\n',
+		const baseSiteRes = spawnSync(
+			python,
+			[
+				"-c",
+				"import site, pathlib, rlm; print(site.getsitepackages()[0]); print(pathlib.Path(rlm.__file__).resolve().parents[1])",
+			],
+			{ encoding: "utf8", timeout: 10_000 },
 		);
+		expect(baseSiteRes.status, baseSiteRes.stderr).toBe(0);
+		const testSiteRes = spawnSync(testVenvPython, ["-c", "import site; print(site.getsitepackages()[0])"], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		expect(testSiteRes.status, testSiteRes.stderr).toBe(0);
+		writeFileSync(join(testSiteRes.stdout.trim(), "_prime_runtime_base.pth"), `${baseSiteRes.stdout.trim()}\n`);
+
+		// Shim uv so `sync` keeps the disposable venv intact, `pip freeze` reads the real runtime venv's locked
+		// packages, and `pip install` runs real uv --offline against the disposable venv and per-skill target sites.
 		writeFileSync(
-			join(projectDir, ".prime", "agent", "skills", "proj-only", "src", "proj_only", "__init__.py"),
-			"def value():\n    return 'from-project-site'\n",
+			join(shimBin, "uv"),
+			`#!/bin/sh
+if [ "$1" = "sync" ]; then
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  exec "${realUv}" pip freeze --exclude-editable --python "${python}"
+fi
+if [ "$1" = "pip" ] && [ "$2" = "install" ]; then
+  shift 2
+  exec "${realUv}" pip install --offline "$@"
+fi
+exec "${realUv}" "$@"
+`,
+			{ mode: 0o700 },
 		);
-		const siteDir = projectSkillSiteDir(projectDir, productDir);
-		mkdirSync(join(siteDir, "proj_only"), { recursive: true });
-		writeFileSync(join(siteDir, "proj_only", "__init__.py"), "def value():\n    return 'from-project-site'\n");
+
+		const writeOfflineSkill = (
+			root: string,
+			name: string,
+			value: string,
+			deps: readonly string[] = [],
+			extraModules: Record<string, string> = {},
+		) => {
+			const importName = name.replaceAll("-", "_");
+			const skillDir = join(root, name);
+			mkdirSync(join(skillDir, "src", importName), { recursive: true });
+			writeFileSync(
+				join(skillDir, "SKILL.md"),
+				`---\nname: ${name}\ndescription: Offline Python skill ${name}\n---\nUse \`import ${importName}\`.\n`,
+			);
+			const depsToml = deps.map((d) => JSON.stringify(d)).join(", ");
+			writeFileSync(
+				join(skillDir, "pyproject.toml"),
+				[
+					"[project]",
+					`name = ${JSON.stringify(name)}`,
+					'version = "0.1.0"',
+					'requires-python = ">=3.11"',
+					`dependencies = [${depsToml}]`,
+					"",
+					"[build-system]",
+					"requires = []",
+					'build-backend = "_build"',
+					'backend-path = ["."]',
+				].join("\n"),
+			);
+			const requiresDist = deps.map((d) => `Requires-Dist: ${d}\\n`).join("");
+			writeFileSync(
+				join(skillDir, "_build.py"),
+				[
+					"from pathlib import Path",
+					"import zipfile",
+					`DIST = ${JSON.stringify(importName)}`,
+					`NAME = ${JSON.stringify(name)}`,
+					`REQ = "${requiresDist}"`,
+					"def _write_meta(zf):",
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/METADATA", f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: 0.1.0\\n{REQ}")',
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")',
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/RECORD", "")',
+					"def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):",
+					'    wheel = f"{DIST}-0.1.0-py3-none-any.whl"',
+					'    src = Path(__file__).parent / "src"',
+					'    with zipfile.ZipFile(Path(wheel_directory) / wheel, "w") as zf:',
+					'        for p in sorted(src.rglob("*.py")):',
+					"            zf.write(p, p.relative_to(src).as_posix())",
+					"        _write_meta(zf)",
+					"    return wheel",
+					"def build_editable(wheel_directory, config_settings=None, metadata_directory=None):",
+					'    wheel = f"{DIST}-0.1.0-py3-none-any.whl"',
+					'    src = str((Path(__file__).parent / "src").resolve())',
+					'    with zipfile.ZipFile(Path(wheel_directory) / wheel, "w") as zf:',
+					'        zf.writestr(f"{DIST}.pth", src + "\\n")',
+					"        _write_meta(zf)",
+					"    return wheel",
+				].join("\n"),
+			);
+			writeFileSync(
+				join(skillDir, "src", importName, "__init__.py"),
+				`def value():\n    return ${JSON.stringify(value)}\n`,
+			);
+			for (const [modName, content] of Object.entries(extraModules)) {
+				writeFileSync(join(skillDir, "src", importName, `${modName}.py`), content);
+			}
+			return skillDir;
+		};
+
+		writeOfflineSkill(join(agentDir, "skills"), "shared-skill", "from-global");
+		const projectSharedSkill = writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"shared-skill",
+			"from-project",
+			["prime-agent-runtime", "dill"],
+			{ stale_mod: "MARKER = 42\n" },
+		);
+		writeOfflineSkill(join(projectDir, ".agents", "skills"), "proj-only", "from-project-site", [
+			"prime-agent-runtime",
+		]);
+
+		const runSetup = () => {
+			new ProjectTrustStore(agentDir).set(projectDir, true);
+			const res = spawnSync(process.execPath, [cliEntry, "kernel", "setup"], {
+				cwd: projectDir,
+				env: {
+					...process.env,
+					HOME: homeDir,
+					PATH: `${shimBin}${delimiter}${process.env.PATH ?? ""}`,
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: productDir,
+					[venvVariable]: testVenv,
+					[pythonVariable]: undefined,
+				},
+				encoding: "utf8",
+				timeout: 30_000,
+			});
+			expect(res.status, res.stderr).toBe(0);
+		};
 
 		vi.stubEnv(ENV_AGENT_DIR, agentDir);
 		vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+		vi.stubEnv(venvVariable, testVenv);
+		vi.stubEnv(pythonVariable, "");
 
-		const runCell = async (trusted: boolean) => {
-			const { ProjectTrustStore } = await import("@earendil-works/pi-coding-agent");
-			new ProjectTrustStore(agentDir).set(projectDir, trusted);
+		const runCell = async (opts: { cwd: string; trusted: boolean; code: string; customPython?: string }) => {
+			if (opts.customPython) vi.stubEnv(pythonVariable, opts.customPython);
+			else delete process.env[pythonVariable];
+			new ProjectTrustStore(agentDir).set(projectDir, opts.trusted);
 			const faux = fauxProvider();
 			const modelRuntime = await ModelRuntime.create({
 				authPath: join(dir, "auth.json"),
@@ -1889,8 +2035,8 @@ await asyncio.sleep(0)
 			const opened = await openHostedSession({
 				descriptor: {
 					activeSessionId: randomUUID(),
-					cwd: projectDir,
-					sessionPath: join(productDir, "sessions", `${trusted ? "trusted" : "untrusted"}.jsonl`),
+					cwd: opts.cwd,
+					sessionPath: join(productDir, "sessions", `${randomUUID()}.jsonl`),
 				},
 				agentDir,
 				modelRuntime,
@@ -1899,24 +2045,80 @@ await asyncio.sleep(0)
 			});
 			try {
 				faux.setResponses([
-					fauxAssistantMessage(fauxToolCall("ipython", { code: "import proj_only\nproj_only.value()" }), {
-						stopReason: "toolUse",
-					}),
+					fauxAssistantMessage(fauxToolCall("ipython", { code: opts.code }), { stopReason: "toolUse" }),
 					fauxAssistantMessage("done"),
 				]);
-				await opened.session.prompt("import project skill");
+				await opened.session.prompt("run skill check");
 				return opened.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
 			} finally {
 				await opened.close("restart");
 			}
 		};
 
-		const untrustedResult = await runCell(false);
-		expect(untrustedResult.isError).toBe(true);
-		expect(text(untrustedResult)).toContain("ModuleNotFoundError");
+		return { projectDir, subDir, projectSharedSkill, runSetup, runCell };
+	}
 
-		const trustedResult = await runCell(true);
-		expect(trustedResult.isError, text(trustedResult)).toBe(false);
-		expect(text(trustedResult)).toContain("from-project-site");
+	it("AC-7: real uv --target project sites override global skills and reuse across subdirectories", async () => {
+		const { projectDir, subDir, runSetup, runCell } = createOfflineSkillFixture();
+		runSetup();
+
+		// Trusted root imports real --target skills (with prime-agent-runtime dep) and project overrides global.
+		const trustedRoot = await runCell({
+			cwd: projectDir,
+			trusted: true,
+			code: "import proj_only, shared_skill, shared_skill.stale_mod\nf'{proj_only.value()}|{shared_skill.value()}|{shared_skill.stale_mod.MARKER}'",
+		});
+		expect(trustedRoot.isError, text(trustedRoot)).toBe(false);
+		expect(text(trustedRoot)).toContain("from-project-site|from-project|42");
+
+		// Trusted subdirectory reuses the same per-skill sites without rerunning setup.
+		const trustedSub = await runCell({
+			cwd: subDir,
+			trusted: true,
+			code: "import proj_only, shared_skill\nf'{proj_only.value()}|{shared_skill.value()}'",
+		});
+		expect(trustedSub.isError, text(trustedSub)).toBe(false);
+		expect(text(trustedSub)).toContain("from-project-site|from-project");
+	});
+
+	it("AC-7: rerunning setup drops removed modules from rebuilt project sites", async () => {
+		const { projectDir, projectSharedSkill, runSetup, runCell } = createOfflineSkillFixture();
+		runSetup();
+		rmSync(join(projectSharedSkill, "src", "shared_skill", "stale_mod.py"));
+		runSetup();
+
+		const afterDelete = await runCell({
+			cwd: projectDir,
+			trusted: true,
+			code: "import shared_skill\ntry:\n    import shared_skill.stale_mod\n    m = 'lingered'\nexcept ModuleNotFoundError:\n    m = 'gone'\nf'{shared_skill.value()}|{m}'",
+		});
+		expect(afterDelete.isError, text(afterDelete)).toBe(false);
+		expect(text(afterDelete)).toContain("from-project|gone");
+	});
+
+	it("AC-7: untrusted sessions and custom interpreters skip existing managed project-skill sites", async () => {
+		const { projectDir, runSetup, runCell } = createOfflineSkillFixture();
+		runSetup();
+
+		// Untrusted session does not load existing project sites; global skill wins and project-only skill is blocked.
+		const untrusted = await runCell({
+			cwd: projectDir,
+			trusted: false,
+			code: "import shared_skill\ntry:\n    import proj_only\n    p = 'unexpected'\nexcept ModuleNotFoundError:\n    p = 'blocked'\nf'{shared_skill.value()}|{p}'",
+		});
+		expect(untrusted.isError, text(untrusted)).toBe(false);
+		expect(text(untrusted)).toContain("from-global|blocked");
+
+		// Custom interpreter (PI_AGENT_KERNEL_PYTHON) skips managed project-skill sites and prints the custom-interpreter hint.
+		const customInterp = await runCell({
+			cwd: projectDir,
+			trusted: true,
+			customPython: python,
+			code: "import proj_only",
+		});
+		expect(customInterp.isError).toBe(true);
+		expect(text(customInterp)).toContain("ModuleNotFoundError");
+		expect(text(customInterp)).toContain(pythonVariable);
+		expect(text(customInterp)).toContain(python);
 	});
 });

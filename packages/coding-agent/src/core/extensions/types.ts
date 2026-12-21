@@ -1945,12 +1945,10 @@ export interface ExtensionAPI {
 	// =========================================================================
 
 	/**
-	 * Register an MCP server for this session, with the same config shape as an `mcpServers` entry
-	 * in `mcp.json`. Unlike `mcp.json` entries, extension-registered `headers`, `env`, and
-	 * `oauth.clientSecret` values are sent verbatim without `${VAR}` / `!command` expansion or
-	 * `$$` / `$!` unescaping. The server connects next to the configured servers: on `session_start`
-	 * when registered during extension load, right away when registered later. Registering a name
-	 * again replaces the extension's earlier registration.
+	 * Register an MCP server for this session, with the same config as an `mcpServers` entry in
+	 * `mcp.json`. The server connects next to the configured servers: on `session_start` when
+	 * registered during extension load, right away when registered later. Registering a name again
+	 * replaces the extension's earlier registration.
 	 *
 	 * The registration is not saved; register again on every load. A server of the same name in
 	 * `mcp.json` takes precedence. Throws for invalid configs and for names another extension

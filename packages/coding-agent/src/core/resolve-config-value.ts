@@ -228,23 +228,59 @@ export function resolveConfigValueUncached(config: string, env?: Record<string, 
 	return resolveTemplate(reference.parts, env);
 }
 
-function formatResolveError(config: string, description: string, env?: Record<string, string>): Error {
+const CONFIG_COMMAND_MAX_BUFFER = 1024 * 1024;
+const CONFIG_COMMAND_TIMEOUT_MS = 10000;
+
+export class ConfigValueResolutionError extends Error {
+	readonly description: string;
+	readonly reason: "command" | "env" | "unknown";
+	readonly safeMessage: string;
+
+	constructor(
+		message: string,
+		options: {
+			readonly description: string;
+			readonly reason: "command" | "env" | "unknown";
+			readonly safeMessage: string;
+		},
+	) {
+		super(message);
+		this.name = "ConfigValueResolutionError";
+		this.description = options.description;
+		this.reason = options.reason;
+		this.safeMessage = options.safeMessage;
+	}
+}
+
+function formatResolveError(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+): ConfigValueResolutionError {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		return new Error(`Failed to resolve ${description} from shell command: ${reference.config.slice(1)}`);
+		const safeMessage = `Failed to resolve ${description} from shell command`;
+		return new ConfigValueResolutionError(`${safeMessage}: ${reference.config.slice(1)}`, {
+			description,
+			reason: "command",
+			safeMessage,
+		});
 	}
 
 	if (reference.type === "template") {
 		const missingEnvVars = getMissingConfigValueEnvVarNames(config, env);
 		if (missingEnvVars.length === 1) {
-			return new Error(`Failed to resolve ${description} from environment variable: ${missingEnvVars[0]}`);
+			const message = `Failed to resolve ${description} from environment variable: ${missingEnvVars[0]}`;
+			return new ConfigValueResolutionError(message, { description, reason: "env", safeMessage: message });
 		}
 		if (missingEnvVars.length > 1) {
-			return new Error(`Failed to resolve ${description} from environment variables: ${missingEnvVars.join(", ")}`);
+			const message = `Failed to resolve ${description} from environment variables: ${missingEnvVars.join(", ")}`;
+			return new ConfigValueResolutionError(message, { description, reason: "env", safeMessage: message });
 		}
 	}
 
-	return new Error(`Failed to resolve ${description}`);
+	const message = `Failed to resolve ${description}`;
+	return new ConfigValueResolutionError(message, { description, reason: "unknown", safeMessage: message });
 }
 
 function runCommandAsync(
@@ -254,13 +290,17 @@ function runCommandAsync(
 ): Promise<{ executed: boolean; value: string | undefined }> {
 	return new Promise((resolve) => {
 		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let child: ReturnType<typeof spawn> | undefined;
 		const finish = (result: { executed: boolean; value: string | undefined }) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
+			if (timer !== undefined) clearTimeout(timer);
+			child?.stdin?.destroy();
+			child?.stdout?.destroy();
+			child?.stderr?.destroy();
 			resolve(result);
 		};
-		let child: ReturnType<typeof spawn>;
 		try {
 			child = spawn(file, args, {
 				env: options.env,
@@ -273,14 +313,25 @@ function runCommandAsync(
 			return;
 		}
 		const chunks: Buffer[] = [];
-		child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+		let totalBytes = 0;
+		child.stdout?.on("error", () => {});
+		child.stdout?.on("data", (chunk: Buffer) => {
+			totalBytes += chunk.length;
+			if (totalBytes > CONFIG_COMMAND_MAX_BUFFER) {
+				child?.kill("SIGKILL");
+				finish({ executed: true, value: undefined });
+				return;
+			}
+			chunks.push(chunk);
+		});
 		if (options.input !== undefined && child.stdin) {
+			child.stdin.on("error", () => {});
 			child.stdin.end(options.input);
 		}
-		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
+		timer = setTimeout(() => {
+			child?.kill("SIGKILL");
 			finish({ executed: true, value: undefined });
-		}, 10000);
+		}, CONFIG_COMMAND_TIMEOUT_MS);
 		timer.unref?.();
 		child.once("error", (error: NodeJS.ErrnoException) => {
 			finish({ executed: error.code !== "ENOENT", value: undefined });

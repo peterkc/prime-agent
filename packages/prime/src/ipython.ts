@@ -178,18 +178,31 @@ class IpythonKernelProvisioner {
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
-		const skillNames = this.getSkills().map((skill) => skill.importName);
-		const projectSite = this.isProjectTrusted()
-			? projectSkillSiteDir(this.cwd, this.locations.product.path)
-			: undefined;
-		const extraPaths = projectSite && existsSync(projectSite) ? [projectSite] : [];
+		const discoveredSkills = this.getSkills();
+		const skillNames = discoveredSkills.map((skill) => skill.importName);
+		const projectSkills = discoveredSkills.filter((skill) => skill.scope === "project");
+		const extraPaths: string[] = [];
+		const depPaths: string[] = [];
+		if (this.isProjectTrusted() && !override) {
+			for (const skill of projectSkills) {
+				const siteDir = projectSkillSiteDir(skill.baseDir, this.locations.product.path);
+				const pkgDir = join(siteDir, "pkg");
+				const depsDir = join(siteDir, "deps");
+				if (existsSync(pkgDir)) extraPaths.push(pkgDir);
+				if (existsSync(depsDir)) depPaths.push(depsDir);
+			}
+		}
+		const setupHint = pythonSkillSetupHint(this.locations, {
+			cwd: this.cwd,
+			hasProjectSkills: projectSkills.length > 0,
+		});
 		const bootstrapCode =
-			skillNames.length === 0 && extraPaths.length === 0
+			skillNames.length === 0 && extraPaths.length === 0 && depPaths.length === 0
 				? baseBootstrapCode
 				: [
 						baseBootstrapCode,
 						"from rlm.skill import prepare_skills as _prime_prepare_skills",
-						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(pythonSkillSetupHint(this.locations))}, ${JSON.stringify(extraPaths)})`,
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)}, ${JSON.stringify(extraPaths)}, ${JSON.stringify(depPaths)})`,
 						"del _prime_prepare_skills",
 					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
@@ -479,12 +492,12 @@ function createIpythonToolDefinition(
 }
 
 function sessionPythonSkills(pi: ExtensionAPI): PythonSkillSpec[] {
-	const skills: Array<{ name: string; baseDir: string }> = [];
+	const skills: Array<{ name: string; baseDir: string; scope?: "user" | "project" | "temporary" }> = [];
 	for (const command of pi.getCommands()) {
 		if (command.source !== "skill" || !command.name.startsWith("skill:")) continue;
 		const baseDir = command.sourceInfo.path ? dirname(command.sourceInfo.path) : command.sourceInfo.baseDir;
 		if (!baseDir) continue;
-		skills.push({ name: command.name.slice("skill:".length), baseDir });
+		skills.push({ name: command.name.slice("skill:".length), baseDir, scope: command.sourceInfo.scope });
 	}
 	return detectPythonSkills(skills);
 }

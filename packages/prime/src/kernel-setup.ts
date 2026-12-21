@@ -5,13 +5,16 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
+	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	APP_NAME,
@@ -31,11 +34,14 @@ const uvInstall = "uv is missing from PATH. Install uv: https://docs.astral.sh/u
 const usage = `Usage: ${APP_NAME} [--agent-dir <dir>] kernel setup`;
 const PYTHON_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PINNED_REQUIREMENT = /^[A-Za-z0-9._-]+==/;
+const RUNTIME_PACKAGE_NAME = "prime-agent-runtime";
+export const KERNEL_PYTHON_MINOR = "3.14";
 
 export interface PythonSkillSpec {
 	readonly name: string;
 	readonly importName: string;
 	readonly baseDir: string;
+	readonly scope?: "user" | "project" | "temporary";
 }
 
 function isFile(path: string): boolean {
@@ -55,15 +61,27 @@ function canonicalDir(dir: string): string {
 	}
 }
 
-/** Per-project site directory under private product state so trusted project skills stay isolated across cwds. */
-export function projectSkillSiteDir(cwd: string, productHome = resolveLocations().product.path): string {
-	const hash = createHash("sha256").update(canonicalDir(cwd)).digest("hex").slice(0, 16);
-	return join(productHome, "project-skills", hash);
+function projectSkillsRoot(productHome: string, pythonMinor = KERNEL_PYTHON_MINOR): string {
+	return join(productHome, "project-skills", `py${pythonMinor}`);
+}
+
+/** Per-skill site directory keyed by canonical skill baseDir and Python minor ABI. */
+export function projectSkillSiteDir(
+	skillBaseDir: string,
+	productHome = resolveLocations().product.path,
+	pythonMinor = KERNEL_PYTHON_MINOR,
+): string {
+	const hash = createHash("sha256").update(canonicalDir(skillBaseDir)).digest("hex").slice(0, 16);
+	return join(projectSkillsRoot(productHome, pythonMinor), hash);
 }
 
 /** Detect local Python-backed skills in caller precedence order (first wins per import name). */
 export function detectPythonSkills(
-	skills: readonly { readonly name: string; readonly baseDir: string }[],
+	skills: readonly {
+		readonly name: string;
+		readonly baseDir: string;
+		readonly scope?: "user" | "project" | "temporary";
+	}[],
 ): PythonSkillSpec[] {
 	const seen = new Set<string>();
 	const detected: PythonSkillSpec[] = [];
@@ -76,9 +94,28 @@ export function detectPythonSkills(
 			isFile(join(skill.baseDir, importName, "__init__.py"));
 		if (!hasPackage) continue;
 		seen.add(importName);
-		detected.push({ name: skill.name, importName, baseDir: skill.baseDir });
+		detected.push({ name: skill.name, importName, baseDir: skill.baseDir, scope: skill.scope });
 	}
 	return detected;
+}
+
+function pruneMissingProjectSkillSites(productHome: string): void {
+	const root = projectSkillsRoot(productHome);
+	if (!existsSync(root)) return;
+	for (const entry of readdirSync(root, { withFileTypes: true })) {
+		if (!entry.isDirectory() || entry.name.startsWith(".tmp-")) continue;
+		const sitePath = join(root, entry.name);
+		const sourceFile = join(sitePath, "source.json");
+		if (!isFile(sourceFile)) continue;
+		try {
+			const parsed = JSON.parse(readFileSync(sourceFile, "utf8")) as { baseDir?: unknown };
+			if (typeof parsed.baseDir === "string" && parsed.baseDir && !existsSync(parsed.baseDir)) {
+				rmSync(sitePath, { recursive: true, force: true });
+			}
+		} catch {
+			// Leave unreadable site metadata untouched rather than guessing.
+		}
+	}
 }
 
 async function discoverSetupPythonSkills(
@@ -88,6 +125,15 @@ async function discoverSetupPythonSkills(
 	const agentDir = locations.agent.path;
 	const previousOffline = process.env.PI_OFFLINE;
 	process.env.PI_OFFLINE = "1";
+	const reportedExtensionErrors = new Set<string>();
+	const reportExtensionErrors = (errors: readonly { readonly path: string; readonly error: string }[]) => {
+		for (const { path, error } of errors) {
+			const message = `Failed to load extension "${path}": ${error}`;
+			if (reportedExtensionErrors.has(message)) continue;
+			reportedExtensionErrors.add(message);
+			console.error(message);
+		}
+	};
 	try {
 		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 		const resourceLoader = new DefaultResourceLoader({
@@ -98,11 +144,19 @@ async function discoverSetupPythonSkills(
 			noThemes: true,
 		});
 		await resourceLoader.reload();
-		const globalSkills = detectPythonSkills(resourceLoader.getSkills().skills);
 		const preTrustExtensions = resourceLoader.getExtensions();
+		reportExtensionErrors(preTrustExtensions.errors);
+		const globalSkills = detectPythonSkills(
+			resourceLoader.getSkills().skills.map((skill) => ({
+				name: skill.name,
+				baseDir: skill.baseDir,
+				scope: skill.sourceInfo.scope,
+			})),
+		);
 		const trustStore = new ProjectTrustStore(agentDir);
 		const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
-		const projectTrusted = hasTrustRequiringProjectResources(cwd)
+		const hasProjectResources = hasTrustRequiringProjectResources(cwd);
+		const projectTrusted = hasProjectResources
 			? await resolveProjectTrusted({
 					cwd,
 					trustStore,
@@ -123,12 +177,23 @@ async function discoverSetupPythonSkills(
 				})
 			: (trustStore.get(cwd) ?? defaultProjectTrust === "always");
 		if (!projectTrusted) {
+			if (hasProjectResources) {
+				console.error(`Project "${cwd}" is not persistently trusted; skipping project Python skills.`);
+			}
 			return { globalSkills, projectSkills: [] };
 		}
 		settingsManager.setProjectTrusted(true);
 		await resourceLoader.reload({ preTrustExtensions });
+		reportExtensionErrors(resourceLoader.getExtensions().errors);
 		const projectSkills = detectPythonSkills(
-			resourceLoader.getSkills().skills.filter((skill) => skill.sourceInfo.scope === "project"),
+			resourceLoader
+				.getSkills()
+				.skills.filter((skill) => skill.sourceInfo.scope === "project")
+				.map((skill) => ({
+					name: skill.name,
+					baseDir: skill.baseDir,
+					scope: skill.sourceInfo.scope,
+				})),
 		);
 		return { globalSkills, projectSkills };
 	} finally {
@@ -158,9 +223,16 @@ export function kernelSetupHint(): string {
 	return findUv() ? setup : `${setup} ${uvInstall}`;
 }
 
-export function pythonSkillSetupHint(locations: ResolvedLocations): string {
+export function pythonSkillSetupHint(
+	locations: ResolvedLocations,
+	options?: { readonly cwd?: string; readonly hasProjectSkills?: boolean },
+): string {
 	if (locations.kernelPython.source === "environment") {
 		return `Install the Python skill into ${locations.kernelPython.path}, or unset ${ENV_PREFIX}_KERNEL_PYTHON and run ${APP_NAME} kernel setup.`;
+	}
+	if (options?.hasProjectSkills && options.cwd) {
+		const setup = `Run ${APP_NAME} kernel setup from "${options.cwd}" after trusting this project (persistent trust or project_trust hook) with ${ENV_PREFIX}_KERNEL_VENV set to "${getKernelVenv()}".`;
+		return findUv() ? setup : `${setup} ${uvInstall}`;
 	}
 	return kernelSetupHint();
 }
@@ -178,9 +250,10 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 		return 1;
 	}
 	const venvDir = getKernelVenv();
+	const productHome = resolveLocations().product.path;
 	const env: NodeJS.ProcessEnv = { ...process.env, UV_PROJECT_ENVIRONMENT: venvDir };
 	delete env.OSC7577_TOKEN;
-	const result = spawnSyncHidden(uv, ["sync", "--locked", "--python", "3.14"], {
+	const result = spawnSyncHidden(uv, ["sync", "--locked", "--python", KERNEL_PYTHON_MINOR], {
 		cwd: fileURLToPath(new URL("../runtime/", import.meta.url)),
 		env,
 		stdio: "inherit",
@@ -189,6 +262,7 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 	else if (result.signal) console.error(`Kernel setup failed: uv was terminated by ${result.signal}`);
 	if ((result.status ?? 1) !== 0) return result.status ?? 1;
 
+	pruneMissingProjectSkillSites(productHome);
 	const { globalSkills, projectSkills } = await discoverSetupPythonSkills(process.cwd());
 	if (globalSkills.length === 0 && projectSkills.length === 0) return 0;
 
@@ -205,8 +279,8 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 	});
 	if (freeze.error || freeze.signal || (freeze.status ?? 1) !== 0) {
 		const detail =
-			freeze.error?.message ??
-			(freeze.signal ? `uv was terminated by ${freeze.signal}` : freeze.stderr?.trim()) ??
+			freeze.error?.message ||
+			(freeze.signal ? `uv was terminated by ${freeze.signal}` : freeze.stderr?.trim()) ||
 			`uv exited with code ${freeze.status ?? 1}`;
 		console.error(`Kernel setup failed to read locked runtime constraints: ${detail}`);
 		return 1;
@@ -215,13 +289,16 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 		.split(/\r?\n/)
 		.map((line) => line.trim())
 		.filter((line) => PINNED_REQUIREMENT.test(line));
+	const runtimeExcludes = [RUNTIME_PACKAGE_NAME, ...constraints.map((line) => line.split("==")[0]!)];
 	const tempDir = mkdtempSync(join(tmpdir(), "prime-kernel-constraints-"));
 	const constraintsFile = join(tempDir, "runtime-constraints.txt");
+	const excludesFile = join(tempDir, "runtime-excludes.txt");
 	writeFileSync(constraintsFile, `${constraints.join("\n")}\n`);
+	writeFileSync(excludesFile, `${runtimeExcludes.join("\n")}\n`);
 
 	const failures: Array<{ readonly skill: PythonSkillSpec; readonly detail: string }> = [];
 	try {
-		const runSkillInstall = (skill: PythonSkillSpec, args: string[]) => {
+		const runUvInstall = (skill: PythonSkillSpec, args: string[]): string | undefined => {
 			const install = spawnSyncHidden(uv, args, {
 				cwd: skill.baseDir,
 				env,
@@ -230,18 +307,16 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 			});
 			if (install.stdout) process.stdout.write(install.stdout);
 			if (install.stderr) process.stderr.write(install.stderr);
-			if (install.error) {
-				failures.push({ skill, detail: install.error.message });
-			} else if (install.signal) {
-				failures.push({ skill, detail: `uv was terminated by ${install.signal}` });
-			} else if ((install.status ?? 1) !== 0) {
-				const detail = install.stderr?.trim() || `uv exited with code ${install.status ?? 1}`;
-				failures.push({ skill, detail });
+			if (install.error) return install.error.message;
+			if (install.signal) return `uv was terminated by ${install.signal}`;
+			if ((install.status ?? 1) !== 0) {
+				return install.stderr?.trim() || `uv exited with code ${install.status ?? 1}`;
 			}
+			return undefined;
 		};
 
 		for (const skill of globalSkills) {
-			runSkillInstall(skill, [
+			const error = runUvInstall(skill, [
 				"pip",
 				"install",
 				"--python",
@@ -251,24 +326,57 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 				"--editable",
 				skill.baseDir,
 			]);
+			if (error) failures.push({ skill, detail: error });
 		}
 
-		if (projectSkills.length > 0) {
-			const targetDir = projectSkillSiteDir(process.cwd());
-			if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
-			mkdirSync(targetDir, { recursive: true });
-			for (const skill of projectSkills) {
-				runSkillInstall(skill, [
+		for (const skill of projectSkills) {
+			const siteDir = projectSkillSiteDir(skill.baseDir, productHome);
+			const sitesParent = dirname(siteDir);
+			mkdirSync(sitesParent, { recursive: true });
+			const stagingDir = mkdtempSync(join(sitesParent, ".tmp-"));
+			let swapped = false;
+			try {
+				const pkgDir = join(stagingDir, "pkg");
+				const depsDir = join(stagingDir, "deps");
+				const pkgError = runUvInstall(skill, [
+					"pip",
+					"install",
+					"--python",
+					venvPython,
+					"--no-deps",
+					"--target",
+					pkgDir,
+					skill.baseDir,
+				]);
+				if (pkgError) {
+					failures.push({ skill, detail: pkgError });
+					continue;
+				}
+				const depsError = runUvInstall(skill, [
 					"pip",
 					"install",
 					"--python",
 					venvPython,
 					"--constraints",
 					constraintsFile,
+					"--excludes",
+					excludesFile,
 					"--target",
-					targetDir,
+					depsDir,
 					skill.baseDir,
 				]);
+				if (depsError) {
+					failures.push({ skill, detail: depsError });
+					continue;
+				}
+				writeFileSync(join(stagingDir, "source.json"), JSON.stringify({ baseDir: canonicalDir(skill.baseDir) }));
+				if (existsSync(siteDir)) rmSync(siteDir, { recursive: true, force: true });
+				renameSync(stagingDir, siteDir);
+				swapped = true;
+			} finally {
+				if (!swapped && existsSync(stagingDir)) {
+					rmSync(stagingDir, { recursive: true, force: true });
+				}
 			}
 		}
 	} finally {

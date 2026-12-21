@@ -1109,9 +1109,11 @@ for shadowed in ("ext_ns_clash", "unknown-ext"):
 		expect(f.stub.observedExtHeaders).toEqual([]);
 	});
 
-	it("AC-8 (D6): caches !command config resolution per server config and scrubs !command text from clientSecret errors", async () => {
+	it("AC-8 (D6): deduplicates in-flight !command resolution, refreshes expiring tokens, and emits typed safe errors", async () => {
+		const tokenFile = join(f.dir, "token.txt");
 		const countFile = join(f.dir, "cmd-count.txt");
 		const cmdScript = join(f.dir, "emit-token.py");
+		writeFileSync(tokenFile, "Bearer expired-token-1");
 		writeFileSync(
 			cmdScript,
 			[
@@ -1119,7 +1121,7 @@ for shadowed in ("ext_ns_clash", "unknown-ext"):
 				`p = Path(${JSON.stringify(countFile)})`,
 				"n = int(p.read_text()) + 1 if p.exists() else 1",
 				"p.write_text(str(n))",
-				'print(f"Bearer fixture-static-header" if n == 1 else f"Bearer rotated-{n}")',
+				`print(Path(${JSON.stringify(tokenFile)}).read_text().strip())`,
 			].join("\n"),
 		);
 		f.configureOAuth(
@@ -1131,21 +1133,29 @@ for shadowed in ("ext_ns_clash", "unknown-ext"):
 				},
 			},
 		);
+		// Concurrent in-flight calls share one command execution.
 		expect(
 			await f.cell(`
-first = await rlm.mcp.call_tool("cached-cmd", "check")
-second = await rlm.mcp.call_tool("cached-cmd", "check")
-print(first, "|", second)`),
-		).toBe("static bearer | static bearer");
+c1, c2 = await asyncio.gather(
+    host_request("mcp.config", {"server": "cached-cmd"}),
+    host_request("mcp.config", {"server": "cached-cmd"}),
+)
+print(c1["headers"]["Authorization"], "|", c2["headers"]["Authorization"])`),
+		).toBe("Bearer expired-token-1 | Bearer expired-token-1");
 		expect(readFileSync(countFile, "utf8").trim()).toBe("1");
 
-		// Failing !command in oauth.clientSecret must omit the shell command text from the error forwarded to Python.
+		// When the expiring !command value rotates, the next call sees the fresh token instead of a stale cached one.
+		writeFileSync(tokenFile, staticAuthorization);
+		expect(await f.cell('print(await rlm.mcp.call_tool("cached-cmd", "check"))')).toBe("static bearer");
+		expect(readFileSync(countFile, "utf8").trim()).toBe("2");
+
+		// Failing !command in oauth.clientSecret must use the typed safe error even when the command contains "from shell command:".
 		const secretCmdMarker = `cmd-secret-leak-${randomUUID()}`;
 		f.stub.tokens.push(secretCmdMarker);
 		f.configureOAuth({
 			oauth: {
 				clientId: "fixture",
-				clientSecret: `!echo ${secretCmdMarker} >/dev/null && exit 1`,
+				clientSecret: `!echo "${secretCmdMarker} from shell command: inner" >/dev/null && exit 1`,
 				authServerMetadataUrl: `${f.stub.origin}/metadata`,
 			},
 		});
