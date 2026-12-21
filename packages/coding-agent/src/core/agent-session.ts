@@ -3405,7 +3405,15 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
-		this._heldInputPreparation?.abort.abort();
+		const batch = this._heldInputPreparation;
+		if (batch) {
+			batch.abort.abort();
+			if (batch.collecting && !this._agentRunAbortRequested) {
+				// A second clear can cancel replacement input, but the flush still observes
+				// the original cancellation and does not wait for that replacement.
+				this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
+			}
+		}
 		if (this._compactionRefusalRecorded && !this._eligibleCompactionStart) this._compactionRunHeld = true;
 		this._emitQueueUpdate();
 		return { steering, followUp };

@@ -592,6 +592,7 @@ describe("AgentSession compaction characterization", () => {
 		"steer from held resend withdrawn during input hook",
 		"steer from held resend aborted during input hook",
 		"steer from held resend after clearing the queue",
+		"steer from held resend withdrawn by a second clear",
 		"withdrawal after the post-run decision",
 		"withdrawn RPC steer",
 		"unmarked public Agent queues",
@@ -640,10 +641,11 @@ describe("AgentSession compaction characterization", () => {
 			const handledSteer = scenario === "steer from held resend handled by input hook";
 			const abortHeldFlush = scenario === "steer from held resend aborted during input hook";
 			const cancelledSteer = abortHeldFlush || scenario === "steer from held resend withdrawn during input hook";
-			const clearThenSteer = scenario === "steer from held resend after clearing the queue";
+			const secondClear = scenario === "steer from held resend withdrawn by a second clear";
+			const clearThenSteer = secondClear || scenario === "steer from held resend after clearing the queue";
 			const withdrawAfterDecision = scenario === "withdrawal after the post-run decision";
 			const withdrawRpcSteer = scenario === "withdrawn RPC steer";
-			const steerMayResume = steerFromHeld && !handledSteer && !cancelledSteer;
+			const steerMayResume = steerFromHeld && !handledSteer && !cancelledSteer && !secondClear;
 			const enteredInput = Promise.withResolvers<void>();
 			const finishInput = Promise.withResolvers<void>();
 			const resendOnEnd = scenario === "resend after every agent_end" || steerFromHeld;
@@ -1019,6 +1021,7 @@ describe("AgentSession compaction characterization", () => {
 					) {
 						if (clearThenSteer) withdrawn = harness.session.clearQueue();
 						noticeSteer = harness.session.steer("steer from held context");
+						if (secondClear) expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
 					}
 				});
 			const initial = "Read alpha, beta and gamma before writing the answer.";
@@ -1151,7 +1154,8 @@ describe("AgentSession compaction characterization", () => {
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
 				expect(notices()).toHaveLength(readyFollowUp || novelTerminating ? 0 : 1);
 				if (resumes) expect(harness.session.getLastAssistantText()).toBe("continued answer");
-				if (handledSteer || cancelledSteer) {
+				if (handledSteer || cancelledSteer || secondClear) {
+					if (secondClear) expect(withdrawn).toEqual({ steering: [], followUp: [] });
 					expect(await noticeSteer).toBe("handled");
 					expect(harness.session.pendingMessageCount).toBe(0);
 				}
