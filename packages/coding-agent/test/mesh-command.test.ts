@@ -1281,11 +1281,8 @@ describe("mesh command", () => {
 
 	it.each([
 		["rotate", "fully indented", true],
-		["rotate", "indented", true],
 		["stop", "indented", true],
-		["rotate", "compact", true],
-		["stop", "compact", true],
-		["rotate", "different", false],
+		["rotate", "indented path alias", false],
 		["stop", "escaped", true],
 		["stop", "missing", false],
 	] as const)("#389 checks the mesh home for %s with a %s plist", async (name, format, matches) => {
@@ -1293,11 +1290,10 @@ describe("mesh command", () => {
 		await command("install", "--mesh-home", mesh);
 		expect(process.exitCode).toBeUndefined();
 		const installed = readFileSync(plist, "utf8");
-		const service = installed.replace(/<key>WorkingDirectory<\/key><string>([^<]*)<\/string>/, (pair, value) => {
-			if (format === "missing") return "";
-			if (format === "compact") return pair;
-			return `<key>WorkingDirectory</key>\n\t<string>${format === "different" ? `${value}/.` : value}</string>`;
-		});
+		const workingDirectory = /(<key>WorkingDirectory<\/key>)(<string>[^<]*)(<\/string>)/;
+		const exact = "$1\n\t$2$3";
+		const replacement = format === "missing" ? "" : format === "indented path alias" ? "$1\n\t$2/.$3" : exact;
+		const service = installed.replace(workingDirectory, replacement);
 		writeFileSync(plist, format === "fully indented" ? indentPlist(installed) : service);
 		rmSync(join(root, "events.jsonl"));
 		now = Date.UTC(2026, 10, 1);
@@ -1316,6 +1312,11 @@ describe("mesh command", () => {
 		} else {
 			expect(output()).toContain("Mesh home differs from the installed service; use its --mesh-home");
 			expect(events().filter((event) => ["down", "bootout", "bootstrap"].includes(event.args[0]!))).toEqual([]);
+			if (format === "indented path alias") {
+				writeFileSync(plist, installed.replace(workingDirectory, exact));
+				await command(name, "--mesh-home", mesh);
+				expect(process.exitCode, output()).toBeUndefined();
+			}
 		}
 	});
 

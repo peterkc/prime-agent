@@ -125,6 +125,15 @@ function xml(value: string): string {
 		.replaceAll("'", "&apos;");
 }
 
+function decodeXml(value: string): string {
+	return value
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&apos;", "'")
+		.replaceAll("&amp;", "&");
+}
+
 // Cotal renews its 24-hour daemon creds only from its manager, which `--no-manager` omits. A second
 // job runs Cotal's documented repair every 10 minutes. It re-signs only creds past their renewal
 // point (75% of their lifetime), so a short interval keeps `cotal doctor auth` healthy.
@@ -275,12 +284,7 @@ async function waitForBootout(
 
 function requireMeshHome(service: string, options: MeshOptions): void {
 	const encodedHome = /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/.exec(service)?.[1];
-	const meshHome = encodedHome
-		?.replaceAll("&lt;", "<")
-		.replaceAll("&gt;", ">")
-		.replaceAll("&quot;", '"')
-		.replaceAll("&apos;", "'")
-		.replaceAll("&amp;", "&");
+	const meshHome = encodedHome === undefined ? undefined : decodeXml(encodedHome);
 	if (meshHome !== options.meshHome)
 		throw new Error("Mesh home differs from the installed service; use its --mesh-home");
 }
