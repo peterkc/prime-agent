@@ -44,9 +44,13 @@ under `asyncio.gather`, capped at 4 concurrent calls per cell. Tools marked
 `executionMode: "sequential"` or without an `executionMode` act as per-cell
 barriers: they wait for earlier calls in the cell to complete and hold later
 calls until they finish, so gathered calls to unmarked tools run one at a time.
-Tool calls are cancelled when their cell ends, stops, or the kernel shuts down.
-Asyncio tasks that outlive their cell and threads cannot call tools through
-`rlm.tools`.
+Tool calls are cancelled when their `await` is cancelled (for example via
+`asyncio.wait_for`), or when their cell ends, stops, or the kernel shuts down.
+A cancelled queued call never starts. A cancelled running tool frees its slot
+or barrier once it stops; a tool that ignores abort keeps holding its slot or
+barrier until it finishes or the cell ends, after which subsequent cells start
+fresh. Asyncio tasks that outlive their cell and threads cannot call tools
+through `rlm.tools`.
 `ipython`, `codemode`, `monty`, and ACP MCP wrappers
 are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
 MCP from Python. Configured OpenAPI tools remain codemode-only.

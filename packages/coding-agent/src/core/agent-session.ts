@@ -12857,7 +12857,8 @@ export class AgentSession {
 		return {
 			callableTools,
 			call: async (payload: Record<string, unknown>, context: PythonToolCallContext) => {
-				const { signal } = context;
+				const cellSignal = context.signal;
+				const signal = context.requestSignal ?? cellSignal;
 				const { name, args } = payload;
 				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
 				if (!isObjectRecord(args)) throw new Error("Tool arguments must be an object");
@@ -12870,7 +12871,7 @@ export class AgentSession {
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
 				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
-				const scheduler = schedulerFor(signal);
+				const scheduler = schedulerFor(cellSignal);
 				const isBarrier = tool.executionMode !== "parallel";
 				const isSequential = tool.executionMode === "sequential";
 				let releaseCell: (() => void) | undefined;
@@ -12887,13 +12888,9 @@ export class AgentSession {
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
-					const track =
-						releaseSequential && waitForExecution
-							? (task: Promise<unknown>) => {
-									execution = task;
-								}
-							: undefined;
-					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], track);
+					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], (task) => {
+						execution = task;
+					});
 					if (signal.aborted) throw new Error("Tool call aborted");
 					if (outcome.result.terminate) context.terminate();
 					const text = resultText(outcome.result);
@@ -12906,9 +12903,17 @@ export class AgentSession {
 				} finally {
 					call.finish();
 					// An aborted checked call can return before its tool stops executing.
-					if (execution && releaseSequential) void execution.then(releaseSequential, releaseSequential);
-					else releaseSequential?.();
-					releaseCell?.();
+					// Hold the slot/barrier until execution settles so a tool ignoring abort cannot overlap later calls.
+					if (execution && releaseSequential && waitForExecution) {
+						void execution.then(releaseSequential, releaseSequential);
+					} else {
+						releaseSequential?.();
+					}
+					if (execution && releaseCell && signal.aborted) {
+						void execution.then(releaseCell, releaseCell);
+					} else {
+						releaseCell?.();
+					}
 				}
 			},
 		};

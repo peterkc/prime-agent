@@ -189,14 +189,15 @@ const PROTOCOL_EVENT_KINDS = new Set([
 	"result",
 	"display",
 	"host_request",
+	"host_request_cancel",
 	"error",
 	"done",
 ]);
 
 /**
  * Reason a JSON object still isn't a valid protocol frame, or undefined.
- * `done` and `host_request` route strictly by non-empty string id (the runtime
- * mints uuid hex ids and echoes the host's uuids); silently dropping an id-less
+ * `done`, `host_request`, and `host_request_cancel` route strictly by non-empty string id
+ * (the runtime mints uuid hex ids and echoes the host's uuids); silently dropping an id-less
  * one would leave the awaiting request unsettled forever.
  */
 function invalidProtocolFrameReason(event: Record<string, unknown>): string | undefined {
@@ -204,7 +205,7 @@ function invalidProtocolFrameReason(event: Record<string, unknown>): string | un
 		return "unknown protocol event";
 	}
 	if (
-		(event.event === "done" || event.event === "host_request") &&
+		(event.event === "done" || event.event === "host_request" || event.event === "host_request_cancel") &&
 		(typeof event.id !== "string" || event.id === "")
 	) {
 		return `${event.event} frame without id`;
@@ -260,6 +261,7 @@ export class ReplKernelManager {
 	private pendingBackgroundOutput = "";
 	private pendingBackgroundOutputTruncated = false;
 	private readonly inFlightHostRequests = new Set<Promise<void>>();
+	private readonly inFlightHostRequestAborts = new Map<string, AbortController>();
 	private readonly backgroundBashHandles = new Map<string, number>();
 	private state: "idle" | "starting" | "running" | "shutdown" = "idle";
 	/** Bumped by every teardown so a stale in-flight doStart can never touch a newer kernel. */
@@ -1000,6 +1002,10 @@ export class ReplKernelManager {
 			if (typeof event.id === "string") this.startHostRequest(event.id, event.data, event.cellId);
 			return;
 		}
+		if (type === "host_request_cancel") {
+			if (typeof event.id === "string") this.cancelHostRequest(event.id);
+			return;
+		}
 
 		const id = typeof event.id === "string" ? event.id : undefined;
 		const execution = this.activeExecution;
@@ -1520,6 +1526,13 @@ export class ReplKernelManager {
 		}
 	}
 
+	private cancelHostRequest(requestId: string): void {
+		const controller = this.inFlightHostRequestAborts.get(requestId);
+		if (!controller) return;
+		this.inFlightHostRequestAborts.delete(requestId);
+		controller.abort(new DOMException("Host request cancelled", "AbortError"));
+	}
+
 	private startHostRequest(requestId: string, data: unknown, cellId: unknown): void {
 		if (this.handledHostRequestIds.has(requestId)) {
 			return;
@@ -1532,10 +1545,12 @@ export class ReplKernelManager {
 		}
 
 		const generation = this.startGeneration;
+		const requestAbort = new AbortController();
+		this.inFlightHostRequestAborts.set(requestId, requestAbort);
 		const task = (async () => {
 			try {
-				const result = await this.handleHostRequest(data, cellId);
-				if (this.startStale(generation)) return;
+				const result = await this.handleHostRequest(data, cellId, requestAbort.signal);
+				if (this.startStale(generation) || requestAbort.signal.aborted) return;
 				try {
 					await this.writeLine({ type: "host_reply", id: requestId, data: { status: "ok", result } });
 				} catch (replyError) {
@@ -1544,7 +1559,7 @@ export class ReplKernelManager {
 					);
 				}
 			} catch (error) {
-				if (this.startStale(generation)) return;
+				if (this.startStale(generation) || requestAbort.signal.aborted) return;
 				this.appendKernelDiagnostic(`host request failed for ${requestId}: ${errorMessage(error)}`);
 				try {
 					await this.writeLine({
@@ -1557,6 +1572,8 @@ export class ReplKernelManager {
 						`failed to send host request error reply for ${requestId}: ${errorMessage(replyError)}`,
 					);
 				}
+			} finally {
+				this.inFlightHostRequestAborts.delete(requestId);
 			}
 		})();
 		this.inFlightHostRequests.add(task);
@@ -1566,7 +1583,11 @@ export class ReplKernelManager {
 		});
 	}
 
-	private async handleHostRequest(data: unknown, cellId: unknown): Promise<Record<string, unknown>> {
+	private async handleHostRequest(
+		data: unknown,
+		cellId: unknown,
+		requestAbortSignal: AbortSignal,
+	): Promise<Record<string, unknown>> {
 		if (!isRecord(data)) {
 			throw new Error("host request payload must be an object");
 		}
@@ -1583,14 +1604,19 @@ export class ReplKernelManager {
 		// the scheduling cell goes idle, so fall back to that last cell's source.
 		const cellSourceCode = capCellSourceCode(this.activeExecution?.code ?? this.lastCellCode);
 		const active = this.activeExecution;
-		const cell =
+		const requestSignal =
 			active && active.requestId === cellId && !active.opts.internal && !this.teardownInFlight
+				? AbortSignal.any([active.toolCalls.signal, requestAbortSignal])
+				: undefined;
+		const cell =
+			active && requestSignal
 				? {
 						toolCallId: active.opts.toolCallId ?? active.requestId,
 						calls: active.calls,
 						signal: active.toolCalls.signal,
+						requestSignal,
 						terminate: () => {
-							if (!active.toolCalls.signal.aborted) active.terminate = true;
+							if (!requestSignal.aborted) active.terminate = true;
 						},
 					}
 				: undefined;
@@ -1609,6 +1635,10 @@ export class ReplKernelManager {
 		this.clearSnapshotTimer();
 		this.lateSentAgentMessageHandlers.clear();
 		this.pendingDoneWaiters.clear();
+		for (const controller of this.inFlightHostRequestAborts.values()) {
+			controller.abort();
+		}
+		this.inFlightHostRequestAborts.clear();
 		// Teardown kills the handles with the kernel, so owed continuations
 		// waiting on them must hear the settlement once before it is lost. A
 		// host callback failure must not abort the kernel teardown.

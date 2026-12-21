@@ -706,6 +706,186 @@ print(await asyncio.gather(
 		expect(fresh.details).toMatchObject({ calls: [{ id: "fresh/1", name: "read", status: "ok" }] });
 	});
 
+	it("Python per-request cancel evicts queued calls, aborts responsive tools, and holds barriers for stubborn tools until cell end (#392)", async () => {
+		const holdStarted = deferred<void>();
+		const releaseHold = deferred<void>();
+		const queuedAborted = deferred<void>();
+		const stubbornStarted = deferred<void>();
+		const releaseStubborn = deferred<void>();
+		const executed: string[] = [];
+		let phase: "queued" | "honors" | "stubborn" = "queued";
+		let acquireCount = 0;
+		const originalAcquire = PythonToolScheduler.prototype.acquire;
+		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+			this: PythonToolScheduler,
+			barrier,
+			signal,
+		) {
+			acquireCount += 1;
+			const pending = originalAcquire.call(this, barrier, signal);
+			if (phase === "queued" && acquireCount === 2) {
+				void pending.then(
+					() => {},
+					() => queuedAborted.resolve(),
+				);
+			}
+			return pending;
+		});
+		const { session } = await makeSession((pi) => {
+			pi.registerTool({
+				name: "hold",
+				label: "hold",
+				description: "Unmarked barrier holder",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`hold:${args.value}`);
+					holdStarted.resolve();
+					await releaseHold.promise;
+					return reply(args.value);
+				},
+			});
+			pi.registerTool({
+				name: "queued",
+				label: "queued",
+				description: "Unmarked queued call",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`queued:${args.value}`);
+					return reply(args.value);
+				},
+			});
+			pi.registerTool({
+				name: "honors",
+				label: "honors",
+				description: "Unmarked barrier honoring abort",
+				parameters: stubSchema,
+				async execute(_id, args, signal) {
+					executed.push(`honors:${args.value}`);
+					await new Promise<void>((resolve) => {
+						if (signal?.aborted) return resolve();
+						signal?.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return reply("stopped");
+				},
+			});
+			pi.registerTool({
+				name: "stubborn",
+				label: "stubborn",
+				description: "Unmarked barrier ignoring abort",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`stubborn:${args.value}`);
+					stubbornStarted.resolve();
+					await releaseStubborn.promise;
+					return reply("late");
+				},
+			});
+			pi.registerTool({
+				name: "after",
+				label: "after",
+				description: "Unmarked follow-up tool",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`after:${args.value}`);
+					return reply(args.value);
+				},
+			});
+		});
+		session.setActiveToolsByName(["ipython", "hold", "queued", "honors", "stubborn", "after"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+
+		// 1. Queued call times out via asyncio.wait_for and never runs.
+		const queuedRun = ipython.execute("cancel-queued", {
+			code: `import asyncio
+hold_task = asyncio.create_task(rlm.tools.hold(value="h"))
+await asyncio.sleep(0)
+try:
+    await asyncio.wait_for(rlm.tools.queued(value="never"), timeout=0.05)
+    print("UNEXPECTED")
+except TimeoutError:
+    print("queued-timed-out")
+print(await hold_task)`,
+		});
+		try {
+			await Promise.all([holdStarted.promise, queuedAborted.promise]);
+			releaseHold.resolve();
+			const queuedResult = await queuedRun;
+			expect(queuedResult.isError, text(queuedResult)).toBe(false);
+			expect(text(queuedResult)).toContain("queued-timed-out\nh");
+			expect(executed).toEqual(["hold:h"]);
+			expect(queuedResult.details).toMatchObject({
+				calls: [
+					{ id: "cancel-queued/1", name: "hold", status: "ok" },
+					{ id: "cancel-queued/2", name: "queued", status: "cancelled" },
+				],
+			});
+		} finally {
+			releaseHold.resolve();
+			await queuedRun;
+		}
+
+		// 2. Running call honoring abort times out and a later call in the same cell proceeds.
+		phase = "honors";
+		executed.length = 0;
+		const honorsResult = await ipython.execute("cancel-honors", {
+			code: `import asyncio
+try:
+    await asyncio.wait_for(rlm.tools.honors(value="slow"), timeout=0.05)
+    print("UNEXPECTED")
+except TimeoutError:
+    print("honors-timed-out")
+print(await rlm.tools.after(value="proceeded"))`,
+		});
+		expect(honorsResult.isError, text(honorsResult)).toBe(false);
+		expect(text(honorsResult)).toContain("honors-timed-out\nproceeded");
+		expect(executed).toEqual(["honors:slow", "after:proceeded"]);
+		expect(honorsResult.details).toMatchObject({
+			calls: [
+				{ id: "cancel-honors/1", name: "honors", status: "cancelled" },
+				{ id: "cancel-honors/2", name: "after", status: "ok" },
+			],
+		});
+
+		// 3. Running tool ignoring abort keeps holding its barrier until cell end; next cell proceeds cleanly.
+		phase = "stubborn";
+		executed.length = 0;
+		try {
+			const stubbornResult = await ipython.execute("cancel-stubborn", {
+				code: `import asyncio
+try:
+    await asyncio.wait_for(rlm.tools.stubborn(value="stuck"), timeout=0.05)
+    print("UNEXPECTED-1")
+except TimeoutError:
+    print("stubborn-timed-out")
+try:
+    await asyncio.wait_for(rlm.tools.after(value="blocked"), timeout=0.05)
+    print("UNEXPECTED-2")
+except TimeoutError:
+    print("after-still-blocked")`,
+			});
+			await stubbornStarted.promise;
+			expect(stubbornResult.isError, text(stubbornResult)).toBe(false);
+			expect(text(stubbornResult)).toContain("stubborn-timed-out\nafter-still-blocked");
+			expect(executed).toEqual(["stubborn:stuck"]);
+			expect(stubbornResult.details).toMatchObject({
+				calls: [
+					{ id: "cancel-stubborn/1", name: "stubborn", status: "cancelled" },
+					{ id: "cancel-stubborn/2", name: "after", status: "cancelled" },
+				],
+			});
+
+			// Ending the previous cell gave the next cell a fresh scheduler, even while stubborn is still running.
+			const nextCell = await ipython.execute("after-stubborn-cell", {
+				code: `print(await rlm.tools.after(value="next-cell"))`,
+			});
+			expect(nextCell.isError, text(nextCell)).toBe(false);
+			expect(text(nextCell).trim()).toBe("next-cell");
+			expect(executed).toEqual(["stubborn:stuck", "after:next-cell"]);
+		} finally {
+			releaseStubborn.resolve();
+		}
+	});
+
 	it("Python forwards a terminating nested result to the ipython result", async () => {
 		const { session } = await makeSession((pi) => {
 			pi.registerTool(stub("defer", async () => ({ ...reply("deferred"), terminate: true })));

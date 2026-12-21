@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 PROTOCOL_VERSION = 3
 HOST_REQUEST_CELL_ID = True
+HOST_REQUEST_CANCEL = True
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
@@ -214,6 +215,7 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     rid = uuid.uuid4().hex
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
+    sent = False
     try:
         _send(
             {
@@ -223,7 +225,12 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
                 "data": data,
             }
         )
+        sent = True
         return await future
+    except BaseException:
+        if sent and not _host_closed and (not future.done() or future.cancelled()):
+            _send({"event": "host_request_cancel", "id": rid})
+        raise
     finally:
         _pending_host.pop(rid, None)
 

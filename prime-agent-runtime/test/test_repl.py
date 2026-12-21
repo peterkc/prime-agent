@@ -1478,6 +1478,32 @@ class ReplTest(unittest.TestCase):
         follow = self.repl.execute("after-cancel", "8+8")
         self.assertEqual(one(follow, "result")["text"], "16")
 
+    def test_host_request_cancelled_await_emits_cancel_event(self):
+        code = "\n".join(
+            [
+                "import asyncio",
+                "from rlm.repl import host_request",
+                "try:",
+                "    await asyncio.wait_for(host_request({'type': 'slow'}), timeout=0.05)",
+                "except TimeoutError:",
+                "    result = 'timed-out'",
+                "result",
+            ]
+        )
+        self.repl.send({"type": "execute", "id": "hr-wait-for", "code": code})
+        request = self.repl.read_event()
+        while request.get("event") != "host_request":
+            request = self.repl.read_event()
+        events = self.repl.until_done("hr-wait-for")
+        cancel = one(events, "host_request_cancel")
+        self.assertEqual(cancel["id"], request["id"])
+        self.assertEqual(one(events, "done")["status"], "ok")
+        self.assertEqual(one(events, "result")["text"], "'timed-out'")
+        # A late reply after per-request cancel must be ignored cleanly.
+        self.repl.send({"type": "host_reply", "id": request["id"], "data": {"status": "ok"}})
+        follow = self.repl.execute("after-wait-for", "10+5")
+        self.assertEqual(one(follow, "result")["text"], "15")
+
     def test_display_from_detached_task_keeps_cell_id(self):
         code = "\n".join(
             [
