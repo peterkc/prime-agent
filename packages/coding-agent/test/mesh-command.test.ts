@@ -49,6 +49,21 @@ vi.mock("node:child_process", async (original) => {
 	};
 });
 
+// Match the one-tag-per-line layout used by plutil for the installer fixture.
+function indentPlist(plist: string): string {
+	let depth = 0;
+	return plist
+		.replaceAll(/>\s*(?=<(?!\/(?:key|string)>))/g, ">\n")
+		.split("\n")
+		.map((line) => {
+			if (/^<\/(dict|array)>/.test(line)) depth--;
+			const indented = line ? `${"\t".repeat(depth)}${line}` : line;
+			if (/^<(dict|array)>$/.test(line)) depth++;
+			return indented;
+		})
+		.join("\n");
+}
+
 const seed = `S${"A".repeat(57)}`;
 const fakeTool = String.raw`#!${process.execPath}
 const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } = require("node:fs");
@@ -61,7 +76,7 @@ const control = JSON.parse(readFileSync(join(root, "control.json"), "utf8"));
 let cotalRoot = process.cwd();
 while (!existsSync(join(cotalRoot, ".cotal")) && dirname(cotalRoot) !== cotalRoot) cotalRoot = dirname(cotalRoot);
 appendFileSync(join(root, "events.jsonl"), JSON.stringify({ tool, args, cotalRoot, cwd: process.cwd(), home: process.env.COTAL_HOME, skipSeed: process.env.COTAL_SKIP_CONNECTOR_SEED }) + "\n");
-const job = args[0] === "bootstrap" ? /<key>Label<\/key><string>(.*?)<\/string>/.exec(readFileSync(args[2], "utf8"))[1] : String(args.at(-1));
+const job = args[0] === "bootstrap" ? /<key>Label<\/key>\s*<string>(.*?)<\/string>/.exec(readFileSync(args[2], "utf8"))[1] : String(args.at(-1));
 const loaded = join(root, job.endsWith(".rotate") ? "loaded-rotate" : job.endsWith(".renew") ? "loaded-renew" : "loaded");
 const stalled = (control.stalledBootout === true && !job.endsWith(".rotate")) || (control.stalledBootout === "renew" && job.endsWith(".renew")) || (control.stalledBootout === "service" && job.endsWith(".test")) || (control.stalledBootout === "temporary" && existsSync(join(root, "rotated")) && job.endsWith(".test"));
 if (tool === "launchctl") {
@@ -75,10 +90,10 @@ if (tool === "launchctl") {
     const plistPath = args[0] === "bootstrap" ? args[2] : readFileSync(loaded, "utf8");
     const plist = readFileSync(plistPath, "utf8");
     if (plistPath.endsWith("rotation-boot.plist")) writeFileSync(join(root, "rotation-boot-copy.plist"), plist);
-    const decode = x => x.replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
-    const cwd = decode(/<key>WorkingDirectory<\/key><string>(.*?)<\/string>/.exec(plist)[1]);
-    const home = decode(/<key>COTAL_HOME<\/key><string>(.*?)<\/string>/.exec(plist)[1]);
-    const argv = [.../<key>ProgramArguments<\/key><array>(.*?)<\/array>/.exec(plist)[1].matchAll(/<string>(.*?)<\/string>/g)].map(m => decode(m[1]));
+    const decode = x => x.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+    const cwd = decode(/<key>WorkingDirectory<\/key>\s*<string>(.*?)<\/string>/.exec(plist)[1]);
+    const home = decode(/<key>COTAL_HOME<\/key>\s*<string>(.*?)<\/string>/.exec(plist)[1]);
+    const argv = [.../<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)[1].matchAll(/<string>(.*?)<\/string>/g)].map(m => decode(m[1]));
     if (!existsSync(join(cwd, "mesh.json")) || !existsSync(join(cwd, ".cotal"))) process.exit(3);
     if (!job.endsWith(".rotate")) execFileSync(argv[0], argv.slice(1), { cwd, env: { ...process.env, COTAL_HOME: home } });
     writeFileSync(loaded, plistPath);
@@ -1262,6 +1277,47 @@ describe("mesh command", () => {
 		expect(process.exitCode).toBe(1);
 		expect(output()).toContain("start rotation broker: launchctl bootstrap rotation boot failed");
 		expect(output()).toContain("Release mesh rotation lock");
+	});
+
+	it.each([
+		["rotate", "fully indented", true],
+		["stop", "indented", true],
+		["rotate", "indented path alias", false],
+		["stop", "escaped", true],
+		["stop", "missing", false],
+	] as const)("#389 checks the mesh home for %s with a %s plist", async (name, format, matches) => {
+		if (format === "escaped") mesh += `&lt;<>'"`;
+		await command("install", "--mesh-home", mesh);
+		expect(process.exitCode).toBeUndefined();
+		const installed = readFileSync(plist, "utf8");
+		const workingDirectory = /(<key>WorkingDirectory<\/key>)(<string>[^<]*)(<\/string>)/;
+		const exact = "$1\n\t$2$3";
+		const replacement = format === "missing" ? "" : format === "indented path alias" ? "$1\n\t$2/.$3" : exact;
+		const service = installed.replace(workingDirectory, replacement);
+		writeFileSync(plist, format === "fully indented" ? indentPlist(installed) : service);
+		rmSync(join(root, "events.jsonl"));
+		now = Date.UTC(2026, 10, 1);
+		await command(name, "--mesh-home", mesh);
+		expect(process.exitCode, output()).toBe(matches ? undefined : 1);
+		if (matches) {
+			expect(name === "rotate" ? existsSync(join(root, "rotated")) : existsSync(join(root, "stopped"))).toBe(true);
+			if (format === "fully indented") {
+				const boot = readFileSync(join(root, "rotation-boot-copy.plist"), "utf8");
+				expect(boot).toContain(
+					"\n\t\t<string>--foreground</string>\n\t\t<string>--rotate-sys</string>\n\t</array>",
+				);
+				expect(boot).not.toContain("<key>KeepAlive</key>");
+				expect(readFileSync(plist, "utf8")).toBe(indentPlist(installed));
+			}
+		} else {
+			expect(output()).toContain("Mesh home differs from the installed service; use its --mesh-home");
+			expect(events().filter((event) => ["down", "bootout", "bootstrap"].includes(event.args[0]!))).toEqual([]);
+			if (format === "indented path alias") {
+				writeFileSync(plist, installed.replace(workingDirectory, exact));
+				await command(name, "--mesh-home", mesh);
+				expect(process.exitCode, output()).toBeUndefined();
+			}
+		}
 	});
 
 	it("PR 198 rotation rejects a mismatched working directory before effects", async () => {

@@ -125,6 +125,15 @@ function xml(value: string): string {
 		.replaceAll("'", "&apos;");
 }
 
+function decodeXml(value: string): string {
+	return value
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&apos;", "'")
+		.replaceAll("&amp;", "&");
+}
+
 // Cotal renews its 24-hour daemon creds only from its manager, which `--no-manager` omits. A second
 // job runs Cotal's documented repair every 10 minutes. It re-signs only creds past their renewal
 // point (75% of their lifetime), so a short interval keeps `cotal doctor auth` healthy.
@@ -274,7 +283,9 @@ async function waitForBootout(
 }
 
 function requireMeshHome(service: string, options: MeshOptions): void {
-	if (!service.includes(`<key>WorkingDirectory</key><string>${xml(options.meshHome)}</string>`))
+	const encodedHome = /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/.exec(service)?.[1];
+	const meshHome = encodedHome === undefined ? undefined : decodeXml(encodedHome);
+	if (meshHome !== options.meshHome)
 		throw new Error("Mesh home differs from the installed service; use its --mesh-home");
 }
 
@@ -292,15 +303,17 @@ function rotationBootPath(options: MeshOptions): string {
 }
 
 function rotationBootPlist(service: string): string {
-	const keepAlive = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>";
+	const keepAlive = /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\s*\/>\s*<\/dict>/;
+	const programArguments = /(<key>ProgramArguments<\/key>\s*<array>)((?:\s*<string>[^<]*<\/string>)+)(\s*<\/array>)/;
+	const args = programArguments.exec(service)?.[2];
 	if (
-		!service.includes(keepAlive) ||
-		!service.includes("</array>") ||
-		!service.includes("<string>--foreground</string>") ||
+		!keepAlive.test(service) ||
+		!args?.includes("<string>--foreground</string>") ||
 		service.includes("<string>--rotate-sys</string>")
 	)
 		throw new Error("Unrecognized mesh service plist; reinstall the mesh before rotating");
-	return service.replace("</array>", "<string>--rotate-sys</string></array>").replace(keepAlive, "");
+	const indent = /^\s*/.exec(args)?.[0] ?? "";
+	return service.replace(programArguments, `$1$2${indent}<string>--rotate-sys</string>$3`).replace(keepAlive, "");
 }
 
 function processAlive(pid: number): boolean {
