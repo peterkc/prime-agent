@@ -430,6 +430,7 @@ import {
 	withoutIpythonVolatileBashFields,
 } from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
+import { PythonToolScheduler } from "./tools/python-tool-scheduler.js";
 import {
 	type DeferredQuestionnaires,
 	parseCommittedQuestionnaire,
@@ -12844,6 +12845,15 @@ export class AgentSession {
 				...this.settingsManager.getCodemodeExcludeTools(),
 				...kernelToolNames(),
 			]);
+		const cellSchedulers = new WeakMap<AbortSignal, PythonToolScheduler>();
+		const schedulerFor = (signal: AbortSignal): PythonToolScheduler => {
+			let scheduler = cellSchedulers.get(signal);
+			if (!scheduler) {
+				scheduler = new PythonToolScheduler();
+				cellSchedulers.set(signal, scheduler);
+			}
+			return scheduler;
+		};
 		return {
 			callableTools,
 			call: async (payload: Record<string, unknown>, context: PythonToolCallContext) => {
@@ -12860,20 +12870,25 @@ export class AgentSession {
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
 				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
-				let release: (() => void) | undefined;
+				const scheduler = schedulerFor(signal);
+				const isBarrier = tool.executionMode !== "parallel";
+				const isSequential = tool.executionMode === "sequential";
+				let releaseCell: (() => void) | undefined;
+				let releaseSequential: (() => void) | undefined;
 				let execution: Promise<unknown> | undefined;
 				try {
-					if (tool.executionMode === "sequential") {
+					releaseCell = await scheduler.acquire(isBarrier, signal);
+					if (isSequential) {
 						const previous = queue.tail;
 						const next = new Promise<void>((resolve) => {
-							release = resolve;
+							releaseSequential = resolve;
 						});
 						queue.tail = previous.then(() => next);
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
 					const track =
-						release && waitForExecution
+						releaseSequential && waitForExecution
 							? (task: Promise<unknown>) => {
 									execution = task;
 								}
@@ -12891,8 +12906,9 @@ export class AgentSession {
 				} finally {
 					call.finish();
 					// An aborted checked call can return before its tool stops executing.
-					if (execution && release) void execution.then(release, release);
-					else release?.();
+					if (execution && releaseSequential) void execution.then(releaseSequential, releaseSequential);
+					else releaseSequential?.();
+					releaseCell?.();
 				}
 			},
 		};
