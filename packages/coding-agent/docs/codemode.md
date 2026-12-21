@@ -39,10 +39,14 @@ The `ipython` result lists the cell’s nested tool calls in `details.calls`, ev
 Non-text content is dropped, so an image-only result becomes `""`.
 Use `await rlm.tools.echo(value="hi")` or `await rlm.tools["my-tool"](value="hi")`
 for keyword arguments. Use item access or `.call()` for names `list`, `call`, or
-names starting with `_`. Parallel tools can run together with `asyncio.gather`.
-Sequential tool calls wait for earlier sequential calls. Tool calls are cancelled
-when their cell ends, stops, or the kernel shuts down. Asyncio tasks that outlive
-their cell and threads cannot call tools through `rlm.tools`.
+names starting with `_`. Only tools marked `executionMode: "parallel"` overlap
+under `asyncio.gather`, capped at 4 concurrent calls per cell. Tools marked
+`executionMode: "sequential"` or without an `executionMode` act as per-cell
+barriers: they wait for earlier calls in the cell to complete and hold later
+calls until they finish, so gathered calls to unmarked tools run one at a time.
+Tool calls are cancelled when their cell ends, stops, or the kernel shuts down.
+Asyncio tasks that outlive their cell and threads cannot call tools through
+`rlm.tools`.
 `ipython`, `codemode`, `monty`, and ACP MCP wrappers
 are not callable through this bridge. Use `mcp.list_tools` and `mcp.call_tool` for
 MCP from Python. Configured OpenAPI tools remain codemode-only.

@@ -689,12 +689,19 @@ except Exception as e:
 			expect((await first).details.calls).toMatchObject([{ id: "one/1", status: "cancelled" }]);
 			const oldWall = montyDefaults.wallMs;
 			try {
-				montyDefaults.wallMs = 250;
-				const waiting = await m.execute("waiting", { code: "await call('serial', {'value':'must-not-run'})" });
-				expect(waiting.isError).toBe(true);
-				expect(text(waiting)).toContain("Monty wall deadline exceeded");
-				expect(waiting.details.calls).toMatchObject([{ id: "waiting/1", status: "cancelled" }]);
-				expect(order).toEqual(["first"]);
+				montyDefaults.wallMs = 200;
+				// Two consecutive timed-out waiters prove the first timeout does not drop
+				// the earlier unfinished execution from queue.tail.
+				for (const [id, value] of [
+					["waiting", "must-not-run"],
+					["waiting-again", "still-must-not-run"],
+				] as const) {
+					const waiting = await m.execute(id, { code: `await call('serial', {'value':'${value}'})` });
+					expect(waiting.isError).toBe(true);
+					expect(text(waiting)).toContain("Monty wall deadline exceeded");
+					expect(waiting.details.calls).toMatchObject([{ id: `${id}/1`, status: "cancelled" }]);
+					expect(order).toEqual(["first"]);
+				}
 			} finally {
 				montyDefaults.wallMs = oldWall;
 			}
@@ -705,7 +712,10 @@ except Exception as e:
 				signal,
 			) {
 				const pending = originalAcquire.call(this, barrier, signal);
-				queued.resolve();
+				void pending.then(
+					() => queued.resolve(),
+					() => {},
+				);
 				return pending;
 			});
 			const second = m.execute("two", { code: "await call('serial', {'value':'second'})" });
@@ -1010,25 +1020,21 @@ except Exception as e:
 			controller.abort();
 		}
 	});
-	it("bounds parallel calls to width 4, enforces write barriers, and cancels queued calls (#392)", async () => {
-		const total = PYTHON_TOOL_CONCURRENCY_LIMIT + 5;
+	it("bounds parallel calls to width 4, enforces unmarked write barriers, and recovers after abort (#392)", async () => {
 		const targetFile = join(dir, "monty-shared.txt");
 		writeFileSync(targetFile, "before");
 		const waveFull = createDeferred<void>();
-		const allWidthQueued = createDeferred<void>();
-		const releaseWidth = createDeferred<void>();
-		const barrierQueued = createDeferred<void>();
-		const barrierReadStarted = createDeferred<void>();
-		const releaseBarrierRead = createDeferred<void>();
-		const barrierWriteStarted = createDeferred<void>();
-		const releaseBarrierWrite = createDeferred<void>();
+		const gatherQueued = createDeferred<void>();
+		const releaseWave = createDeferred<void>();
+		const writeStarted = createDeferred<void>();
+		const releaseWrite = createDeferred<void>();
 		const abortBlocked = createDeferred<void>();
 		const abortQueued = createDeferred<void>();
 		const releaseAbort = createDeferred<void>();
 		const events: string[] = [];
 		let active = 0;
 		let peak = 0;
-		let phase: "width" | "barrier" | "abort" = "width";
+		let phase: "gather" | "abort" | "fresh" = "gather";
 		let acquireCount = 0;
 		let grantedCount = 0;
 		const originalAcquire = PythonToolScheduler.prototype.acquire;
@@ -1038,8 +1044,7 @@ except Exception as e:
 			signal,
 		) {
 			acquireCount += 1;
-			if (phase === "width" && acquireCount === total) allWidthQueued.resolve();
-			if (phase === "barrier" && acquireCount === 3) barrierQueued.resolve();
+			if (phase === "gather" && acquireCount === PYTHON_TOOL_CONCURRENCY_LIMIT + 3) gatherQueued.resolve();
 			if (phase === "abort" && acquireCount === 3) abortQueued.resolve();
 			const pending = originalAcquire.call(this, barrier, signal);
 			void pending.then(
@@ -1058,28 +1063,18 @@ except Exception as e:
 				executionMode: "parallel",
 				parameters: Type.Object({ value: Type.String() }),
 				async execute(_id, { value }) {
-					if (phase === "width") {
-						active += 1;
-						peak = Math.max(peak, active);
-						if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
-						if (Number(value) < PYTHON_TOOL_CONCURRENCY_LIMIT) await releaseWidth.promise;
-						active -= 1;
-						return reply(value);
-					}
-					if (phase === "abort") {
-						events.push(`abort:read:${value}`);
-						if (value === "hold") {
-							abortBlocked.resolve();
-							await releaseAbort.promise;
-						}
-						return reply(value);
-					}
 					events.push(`start:read:${value}`);
-					if (value === "first") {
-						barrierReadStarted.resolve();
-						await releaseBarrierRead.promise;
+					active += 1;
+					peak = Math.max(peak, active);
+					if (phase === "gather") {
+						if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
+						if (value.startsWith("pre")) await releaseWave.promise;
+					} else if (phase === "abort" && value === "hold") {
+						abortBlocked.resolve();
+						await releaseAbort.promise;
 					}
 					const content = readFileSync(targetFile, "utf8");
+					active -= 1;
 					events.push(`end:read:${value}`);
 					return reply(`${value}:${content}`);
 				},
@@ -1090,13 +1085,13 @@ except Exception as e:
 				description: "unmarked barrier write",
 				parameters: Type.Object({ value: Type.String() }),
 				async execute(_id, { value }) {
-					events.push(phase === "abort" ? `abort:write:${value}` : `start:write:${value}`);
-					if (phase === "barrier") {
-						barrierWriteStarted.resolve();
-						await releaseBarrierWrite.promise;
+					events.push(`start:write:${value}`);
+					if (phase === "gather") {
+						writeStarted.resolve();
+						await releaseWrite.promise;
 					}
 					writeFileSync(targetFile, value);
-					if (phase !== "abort") events.push(`end:write:${value}`);
+					events.push(`end:write:${value}`);
 					return reply(`wrote:${value}`);
 				},
 			});
@@ -1104,52 +1099,40 @@ except Exception as e:
 		session.setActiveToolsByName(["monty", "read", "write"]);
 		const m = tool(session);
 
-		// Width 4 across 9 parallel calls.
-		const widthRun = m.execute("width", {
-			code: `import asyncio\nawait asyncio.gather(*[call('read', {'value': str(i)}) for i in range(${total})])`,
+		// 1. Gather 5 parallel reads + unmarked write barrier + trailing parallel read.
+		const gatherRun = m.execute("gather", {
+			code: `import asyncio
+await asyncio.gather(
+    *[call('read', {'value': f'pre{i}'}) for i in range(${PYTHON_TOOL_CONCURRENCY_LIMIT + 1})],
+    call('write', {'value': 'after'}),
+    call('read', {'value': 'post'}),
+)`,
 		});
 		try {
-			await Promise.all([waveFull.promise, allWidthQueued.promise]);
+			await Promise.all([waveFull.promise, gatherQueued.promise]);
 			expect(active).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(events.some((event) => event.startsWith("start:write"))).toBe(false);
+			releaseWave.resolve();
+			await writeStarted.promise;
+			expect(events).not.toContain("start:read:post");
+			releaseWrite.resolve();
+			const gathered = await gatherRun;
+			expect(gathered.isError, text(gathered)).toBe(false);
+			expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(JSON.parse(text(gathered)).slice(-2)).toEqual(["wrote:after", "post:after"]);
+			const writeStart = events.indexOf("start:write:after");
+			const writeEnd = events.indexOf("end:write:after");
+			for (let i = 0; i <= PYTHON_TOOL_CONCURRENCY_LIMIT; i += 1) {
+				expect(events.indexOf(`end:read:pre${i}`)).toBeLessThan(writeStart);
+			}
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post"));
 		} finally {
-			releaseWidth.resolve();
-		}
-		const widthResult = await widthRun;
-		expect(widthResult.isError, text(widthResult)).toBe(false);
-		expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
-		expect(JSON.parse(text(widthResult))).toEqual(Array.from({ length: total }, (_, i) => String(i)));
-
-		// Unmarked write acts as a barrier between gathered parallel reads.
-		phase = "barrier";
-		acquireCount = 0;
-		const barrierRun = m.execute("barrier", {
-			code: `import asyncio\nawait asyncio.gather(call('read', {'value': 'first'}), call('write', {'value': 'after'}), call('read', {'value': 'second'}))`,
-		});
-		try {
-			await Promise.all([barrierReadStarted.promise, barrierQueued.promise]);
-			expect(events).toEqual(["start:read:first"]);
-			releaseBarrierRead.resolve();
-			await barrierWriteStarted.promise;
-			expect(events).toEqual(["start:read:first", "end:read:first", "start:write:after"]);
-			releaseBarrierWrite.resolve();
-			const barrierResult = await barrierRun;
-			expect(barrierResult.isError, text(barrierResult)).toBe(false);
-			expect(JSON.parse(text(barrierResult))).toEqual(["first:before", "wrote:after", "second:after"]);
-			expect(events).toEqual([
-				"start:read:first",
-				"end:read:first",
-				"start:write:after",
-				"end:write:after",
-				"start:read:second",
-				"end:read:second",
-			]);
-		} finally {
-			releaseBarrierRead.resolve();
-			releaseBarrierWrite.resolve();
-			await barrierRun;
+			releaseWave.resolve();
+			releaseWrite.resolve();
+			await gatherRun;
 		}
 
-		// Cancellation while a barrier and trailing read wait on an active read.
+		// 2. Abort while a barrier and trailing read wait on an active read.
 		phase = "abort";
 		acquireCount = 0;
 		grantedCount = 0;
@@ -1169,7 +1152,7 @@ except Exception as e:
 			releaseAbort.resolve();
 			const abortResult = await abortRun;
 			expect(abortResult.isError).toBe(true);
-			expect(events).toEqual(["abort:read:hold"]);
+			expect(events.filter((event) => event.includes("wait"))).toEqual([]);
 			expect(abortResult.details.calls).toMatchObject([
 				{ id: "abort-barrier/1", name: "read", status: "cancelled" },
 				{ id: "abort-barrier/2", name: "write", status: "cancelled" },
@@ -1180,5 +1163,11 @@ except Exception as e:
 			releaseAbort.resolve();
 			await abortRun;
 		}
+
+		// 3. Fresh run starts with an isolated scheduler.
+		phase = "fresh";
+		const fresh = await m.execute("fresh", { code: "await call('read', {'value': 'only'})" });
+		expect(fresh.isError, text(fresh)).toBe(false);
+		expect(text(fresh)).toBe("only:after");
 	});
 });

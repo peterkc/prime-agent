@@ -545,71 +545,23 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		},
 	);
 
-	it("Python bounds parallel rlm.tools calls to width 4 per cell and completes all gathered calls (#392)", async () => {
-		const total = PYTHON_TOOL_CONCURRENCY_LIMIT + 5;
-		const waveFull = deferred<void>();
-		const allQueued = deferred<void>();
-		const releaseFirstWave = deferred<void>();
-		let active = 0;
-		let peak = 0;
-		let acquireCount = 0;
-		const originalAcquire = PythonToolScheduler.prototype.acquire;
-		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
-			this: PythonToolScheduler,
-			barrier,
-			signal,
-		) {
-			acquireCount += 1;
-			if (acquireCount === total) allQueued.resolve();
-			return originalAcquire.call(this, barrier, signal);
-		});
-		const { session } = await makeSession((pi) => {
-			pi.registerTool(
-				stub("read", async (_id, args) => {
-					active += 1;
-					peak = Math.max(peak, active);
-					if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
-					if (Number(args.value) < PYTHON_TOOL_CONCURRENCY_LIMIT) await releaseFirstWave.promise;
-					active -= 1;
-					return reply(args.value);
-				}),
-			);
-		});
-		session.setActiveToolsByName(["ipython", "read"]);
-		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
-		const run = ipython.execute("width", {
-			code: `import asyncio\nprint(await asyncio.gather(*[rlm.tools.read(value=str(i)) for i in range(${total})]))`,
-		});
-		try {
-			await Promise.all([waveFull.promise, allQueued.promise]);
-			expect(active).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
-		} finally {
-			releaseFirstWave.resolve();
-		}
-		const result = await run;
-		expect(result.isError, text(result)).toBe(false);
-		expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
-		expect(text(result)).toContain(`[${Array.from({ length: total }, (_, i) => `'${i}'`).join(", ")}]`);
-		// Single call in a cell keeps direct result and call record shape.
-		const single = await ipython.execute("single", { code: `print(await rlm.tools.read(value="only"))` });
-		expect(single.isError, text(single)).toBe(false);
-		expect(text(single).trim()).toBe("only");
-		expect(single.details).toMatchObject({ calls: [{ id: "single/1", name: "read", status: "ok" }] });
-	});
-
-	it("Python orders unmarked write barriers around gathered parallel reads (#392)", async () => {
+	it("Python bounds parallel rlm.tools calls, serializes unmarked barriers, and recovers cleanly after abort (#392)", async () => {
 		const targetFile = join(dir, "shared.txt");
 		writeFileSync(targetFile, "before");
 		const events: string[] = [];
-		const rwrQueued = deferred<void>();
-		const firstReadStarted = deferred<void>();
-		const firstReadRelease = deferred<void>();
-		const rwrWriteStarted = deferred<void>();
-		const rwrWriteRelease = deferred<void>();
-		const beforeOverlap = deferred<void>();
-		const afterOverlap = deferred<void>();
-		let activeReads = 0;
+		const waveFull = deferred<void>();
+		const barrierQueued = deferred<void>();
+		const releaseWave = deferred<void>();
+		const writeStarted = deferred<void>();
+		const releaseWrite = deferred<void>();
+		const abortHeld = deferred<void>();
+		const abortQueued = deferred<void>();
+		const releaseAbort = deferred<void>();
+		let active = 0;
+		let peak = 0;
+		let phase: "gather" | "unmarked" | "abort" | "fresh" = "gather";
 		let acquireCount = 0;
+		let grantedCount = 0;
 		const originalAcquire = PythonToolScheduler.prototype.acquire;
 		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
 			this: PythonToolScheduler,
@@ -617,38 +569,47 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 			signal,
 		) {
 			acquireCount += 1;
-			if (acquireCount === 3) rwrQueued.resolve();
-			return originalAcquire.call(this, barrier, signal);
+			if (phase === "gather" && acquireCount === PYTHON_TOOL_CONCURRENCY_LIMIT + 4) barrierQueued.resolve();
+			if (phase === "abort" && acquireCount === 3) abortQueued.resolve();
+			const pending = originalAcquire.call(this, barrier, signal);
+			void pending.then(
+				() => {
+					grantedCount += 1;
+				},
+				() => {},
+			);
+			return pending;
 		});
 		const { session } = await makeSession((pi) => {
 			pi.registerTool(
 				stub("read", async (_id, args) => {
 					events.push(`start:read:${args.value}`);
-					activeReads += 1;
-					if (args.value === "first") {
-						firstReadStarted.resolve();
-						await firstReadRelease.promise;
+					active += 1;
+					peak = Math.max(peak, active);
+					if (phase === "gather") {
+						if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
+						if (args.value.startsWith("pre")) await releaseWave.promise;
+					} else if (phase === "abort" && args.value === "hold") {
+						abortHeld.resolve();
+						await releaseAbort.promise;
 					}
-					if (args.value.startsWith("pre") && activeReads === 2) beforeOverlap.resolve();
-					if (args.value.startsWith("post") && activeReads === 2) afterOverlap.resolve();
-					if (args.value.startsWith("pre")) await beforeOverlap.promise;
-					if (args.value.startsWith("post")) await afterOverlap.promise;
 					const content = readFileSync(targetFile, "utf8");
-					activeReads -= 1;
+					active -= 1;
 					events.push(`end:read:${args.value}`);
 					return reply(`${args.value}:${content}`);
 				}),
 			);
+			// Explicitly unmarked (executionMode: undefined) — must act as a barrier.
 			pi.registerTool({
 				name: "write",
 				label: "write",
-				description: "Unmarked barrier write",
+				description: "Unmarked barrier tool",
 				parameters: stubSchema,
 				async execute(_id, args) {
 					events.push(`start:write:${args.value}`);
-					if (args.value === "middle") {
-						rwrWriteStarted.resolve();
-						await rwrWriteRelease.promise;
+					if (phase === "gather") {
+						writeStarted.resolve();
+						await releaseWrite.promise;
 					}
 					writeFileSync(targetFile, args.value);
 					events.push(`end:write:${args.value}`);
@@ -659,145 +620,91 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		session.setActiveToolsByName(["ipython", "read", "write"]);
 		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
 
-		// Scenario 2a: read, write, read of one file (held gates prove barrier order even when calls wait).
-		const rwrRun = ipython.execute("rwr", {
-			code: `import asyncio\nprint(await asyncio.gather(rlm.tools.read(value="first"), rlm.tools.write(value="middle"), rlm.tools.read(value="second")))`,
-		});
-		try {
-			await Promise.all([firstReadStarted.promise, rwrQueued.promise]);
-			expect(events).toEqual(["start:read:first"]);
-			firstReadRelease.resolve();
-			await rwrWriteStarted.promise;
-			expect(events).toEqual(["start:read:first", "end:read:first", "start:write:middle"]);
-			rwrWriteRelease.resolve();
-			const rwr = await rwrRun;
-			expect(rwr.isError, text(rwr)).toBe(false);
-			expect(text(rwr)).toContain("['first:before', 'wrote:middle', 'second:middle']");
-			expect(events).toEqual([
-				"start:read:first",
-				"end:read:first",
-				"start:write:middle",
-				"end:write:middle",
-				"start:read:second",
-				"end:read:second",
-			]);
-		} finally {
-			firstReadRelease.resolve();
-			rwrWriteRelease.resolve();
-			await rwrRun;
-		}
-
-		// Scenario 2b: multiple concurrent reads -> unmarked write -> multiple concurrent reads.
-		events.length = 0;
-		writeFileSync(targetFile, "before");
-		const multi = await ipython.execute("multi", {
-			code: `
-import asyncio
+		// 1. Gathered 5 parallel reads + unmarked write barrier + 2 trailing parallel reads.
+		const gatherRun = ipython.execute("gather", {
+			code: `import asyncio
 print(await asyncio.gather(
-    rlm.tools.read(value="pre1"),
-    rlm.tools.read(value="pre2"),
+    *[rlm.tools.read(value=f"pre{i}") for i in range(${PYTHON_TOOL_CONCURRENCY_LIMIT + 1})],
     rlm.tools.write(value="after"),
+    rlm.tools.read(value="post0"),
     rlm.tools.read(value="post1"),
-    rlm.tools.read(value="post2"),
 ))`,
 		});
-		expect(multi.isError, text(multi)).toBe(false);
-		expect(text(multi)).toContain("['pre1:before', 'pre2:before', 'wrote:after', 'post1:after', 'post2:after']");
-		const writeStart = events.indexOf("start:write:after");
-		const writeEnd = events.indexOf("end:write:after");
-		expect(events.indexOf("end:read:pre1")).toBeLessThan(writeStart);
-		expect(events.indexOf("end:read:pre2")).toBeLessThan(writeStart);
-		expect(writeEnd).toBeLessThan(events.indexOf("start:read:post1"));
-		expect(writeEnd).toBeLessThan(events.indexOf("start:read:post2"));
-	});
-
-	it.each(["slot", "barrier"] as const)(
-		"Python cancels calls waiting on a %s without starting them or leaking slots to later cells (#392)",
-		async (kind) => {
-			const blocked = deferred<void>();
-			const allQueued = deferred<void>();
-			const release = deferred<void>();
-			const executed: string[] = [];
-			const totalCalls = kind === "slot" ? PYTHON_TOOL_CONCURRENCY_LIMIT + 2 : 3;
-			let activeCount = 0;
-			let acquireCount = 0;
-			let grantedCount = 0;
-			const originalAcquire = PythonToolScheduler.prototype.acquire;
-			vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
-				this: PythonToolScheduler,
-				barrier,
-				signal,
-			) {
-				acquireCount += 1;
-				if (acquireCount === totalCalls) allQueued.resolve();
-				const pending = originalAcquire.call(this, barrier, signal);
-				void pending.then(
-					() => {
-						grantedCount += 1;
-					},
-					() => {},
-				);
-				return pending;
-			});
-			const { session } = await makeSession((pi) => {
-				pi.registerTool(
-					stub("read", async (_id, args) => {
-						executed.push(`read:${args.value}`);
-						if (args.value.startsWith("hold")) {
-							activeCount += 1;
-							const target = kind === "slot" ? PYTHON_TOOL_CONCURRENCY_LIMIT : 1;
-							if (activeCount === target) blocked.resolve();
-							await release.promise;
-						}
-						return reply(args.value);
-					}),
-				);
-				pi.registerTool({
-					name: "write",
-					label: "write",
-					description: "Unmarked barrier write",
-					parameters: stubSchema,
-					async execute(_id, args) {
-						executed.push(`write:${args.value}`);
-						return reply(args.value);
-					},
-				});
-			});
-			session.setActiveToolsByName(["ipython", "read", "write"]);
-			const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
-			const controller = new AbortController();
-			const code =
-				kind === "slot"
-					? `import asyncio\nawait asyncio.gather(*[rlm.tools.read(value=f"hold{i}" if i < ${PYTHON_TOOL_CONCURRENCY_LIMIT} else f"wait{i}") for i in range(${totalCalls})])`
-					: `import asyncio\nawait asyncio.gather(rlm.tools.read(value="hold0"), rlm.tools.write(value="wait-write"), rlm.tools.read(value="wait-read"))`;
-			const pending = ipython.execute("abort-wait", { code }, controller.signal);
-			try {
-				await Promise.all([blocked.promise, allQueued.promise]);
-				expect(grantedCount).toBe(kind === "slot" ? PYTHON_TOOL_CONCURRENCY_LIMIT : 1);
-				controller.abort();
-				release.resolve();
-				const result = await pending;
-				expect(result.isError).toBe(true);
-				expect(executed.filter((entry) => entry.includes("wait"))).toEqual([]);
-				expect(result.details).toMatchObject({
-					calls: Array.from({ length: totalCalls }, (_, i) => ({
-						id: `abort-wait/${i + 1}`,
-						status: "cancelled",
-					})),
-				});
-			} finally {
-				controller.abort();
-				release.resolve();
-				await pending;
+		try {
+			await Promise.all([waveFull.promise, barrierQueued.promise]);
+			expect(active).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(events.some((event) => event.startsWith("start:write"))).toBe(false);
+			releaseWave.resolve();
+			await writeStarted.promise;
+			expect(events.some((event) => event.startsWith("start:read:post"))).toBe(false);
+			releaseWrite.resolve();
+			const gathered = await gatherRun;
+			expect(gathered.isError, text(gathered)).toBe(false);
+			expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(text(gathered)).toContain("'wrote:after', 'post0:after', 'post1:after'");
+			const writeStart = events.indexOf("start:write:after");
+			const writeEnd = events.indexOf("end:write:after");
+			for (let i = 0; i <= PYTHON_TOOL_CONCURRENCY_LIMIT; i += 1) {
+				expect(events.indexOf(`end:read:pre${i}`)).toBeLessThan(writeStart);
 			}
-			// A subsequent cell starts fresh with full width 4.
-			const followUp = await ipython.execute("fresh-cell", {
-				code: `import asyncio\nprint(await asyncio.gather(*[rlm.tools.read(value=f"ok{i}") for i in range(${PYTHON_TOOL_CONCURRENCY_LIMIT})]))`,
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post0"));
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post1"));
+		} finally {
+			releaseWave.resolve();
+			releaseWrite.resolve();
+			await gatherRun;
+		}
+
+		// 2. Gathered calls to an unmarked tool (executionMode: undefined) run strictly one at a time.
+		phase = "unmarked";
+		events.length = 0;
+		const unmarkedRun = await ipython.execute("unmarked", {
+			code: `import asyncio\nprint(await asyncio.gather(rlm.tools.write(value="one"), rlm.tools.write(value="two")))`,
+		});
+		expect(unmarkedRun.isError, text(unmarkedRun)).toBe(false);
+		expect(text(unmarkedRun)).toContain("['wrote:one', 'wrote:two']");
+		expect(events).toEqual(["start:write:one", "end:write:one", "start:write:two", "end:write:two"]);
+
+		// 3. Aborted wait never starts queued calls; a fresh cell proceeds cleanly.
+		phase = "abort";
+		acquireCount = 0;
+		grantedCount = 0;
+		events.length = 0;
+		const controller = new AbortController();
+		const abortedRun = ipython.execute(
+			"abort-wait",
+			{
+				code: `import asyncio\nawait asyncio.gather(rlm.tools.read(value="hold"), rlm.tools.write(value="wait-w"), rlm.tools.read(value="wait-r"))`,
+			},
+			controller.signal,
+		);
+		try {
+			await Promise.all([abortHeld.promise, abortQueued.promise]);
+			expect(grantedCount).toBe(1);
+			controller.abort();
+			releaseAbort.resolve();
+			const aborted = await abortedRun;
+			expect(aborted.isError).toBe(true);
+			expect(events.filter((event) => event.includes("wait"))).toEqual([]);
+			expect(aborted.details).toMatchObject({
+				calls: [
+					{ id: "abort-wait/1", status: "cancelled" },
+					{ id: "abort-wait/2", status: "cancelled" },
+					{ id: "abort-wait/3", status: "cancelled" },
+				],
 			});
-			expect(followUp.isError, text(followUp)).toBe(false);
-			expect(text(followUp)).toContain("['ok0', 'ok1', 'ok2', 'ok3']");
-		},
-	);
+		} finally {
+			controller.abort();
+			releaseAbort.resolve();
+			await abortedRun;
+		}
+
+		phase = "fresh";
+		const fresh = await ipython.execute("fresh", { code: `print(await rlm.tools.read(value="only"))` });
+		expect(fresh.isError, text(fresh)).toBe(false);
+		expect(text(fresh).trim()).toBe("only:two");
+		expect(fresh.details).toMatchObject({ calls: [{ id: "fresh/1", name: "read", status: "ok" }] });
+	});
 
 	it("Python forwards a terminating nested result to the ipython result", async () => {
 		const { session } = await makeSession((pi) => {

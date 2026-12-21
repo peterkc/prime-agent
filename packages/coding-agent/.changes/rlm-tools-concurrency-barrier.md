@@ -1,1 +1,1 @@
-- Changed `rlm.tools` and `monty` Python tool dispatch to cap concurrent `parallel` calls at 4 per cell and treat `sequential` and unmarked tools as per-cell barriers ([#392](https://github.com/peterkc/prime-agent/issues/392)).
+- Changed `rlm.tools` and `monty` Python tool dispatch to cap concurrent `executionMode: "parallel"` calls at 4 per cell and treat `sequential` and unmarked tools as per-cell barriers, so gathered calls to unmarked tools now run one at a time ([#392](https://github.com/peterkc/prime-agent/issues/392)).
