@@ -593,6 +593,8 @@ describe("AgentSession compaction characterization", () => {
 		"steer from held resend aborted during input hook",
 		"steer from held resend after clearing the queue",
 		"steer from held resend withdrawn by a second clear",
+		"steer from held resend withdrawn by a second clear while waiting",
+		"steer from held resend withdrawn by a second clear after abort",
 		"withdrawal after the post-run decision",
 		"withdrawn RPC steer",
 		"unmarked public Agent queues",
@@ -640,8 +642,14 @@ describe("AgentSession compaction characterization", () => {
 			const steerFromHeld = scenario.startsWith("steer from held resend");
 			const handledSteer = scenario === "steer from held resend handled by input hook";
 			const abortHeldFlush = scenario === "steer from held resend aborted during input hook";
-			const cancelledSteer = abortHeldFlush || scenario === "steer from held resend withdrawn during input hook";
-			const secondClear = scenario === "steer from held resend withdrawn by a second clear";
+			const secondClearWhileWaiting =
+				scenario === "steer from held resend withdrawn by a second clear while waiting";
+			const secondClearAfterAbort = scenario === "steer from held resend withdrawn by a second clear after abort";
+			const cancelledSteer =
+				abortHeldFlush ||
+				secondClearWhileWaiting ||
+				scenario === "steer from held resend withdrawn during input hook";
+			const secondClear = secondClearAfterAbort || scenario === "steer from held resend withdrawn by a second clear";
 			const clearThenSteer = secondClear || scenario === "steer from held resend after clearing the queue";
 			const withdrawAfterDecision = scenario === "withdrawal after the post-run decision";
 			const withdrawRpcSteer = scenario === "withdrawn RPC steer";
@@ -1019,6 +1027,7 @@ describe("AgentSession compaction characterization", () => {
 						event.message.customType === "resend-on-end" &&
 						event.message.content === "resend 2"
 					) {
+						if (secondClearAfterAbort) abort = harness.session.abort();
 						if (clearThenSteer) withdrawn = harness.session.clearQueue();
 						noticeSteer = harness.session.steer("steer from held context");
 						if (secondClear) expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
@@ -1064,14 +1073,26 @@ describe("AgentSession compaction characterization", () => {
 						throw new Error("Run settled before the input hook");
 					}),
 				]);
-				if (abortHeldFlush) await harness.session.abort();
-				else harness.session.clearQueue();
-				await run;
-				if (abortHeldFlush) expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
-				finishInput.resolve();
+				const originalSteer = noticeSteer;
+				try {
+					if (abortHeldFlush) await harness.session.abort();
+					else {
+						withdrawn = harness.session.clearQueue();
+						if (secondClearWhileWaiting) {
+							noticeSteer = harness.session.steer("replacement from held context");
+							expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
+						}
+					}
+					await run;
+				} finally {
+					finishInput.resolve();
+				}
+				if (secondClearWhileWaiting) expect(await originalSteer).toBe("handled");
 			}
 			await run;
 			await abort;
+			if (abortHeldFlush || secondClearAfterAbort)
+				expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
 			await pendingSubmission;
 			if (inputHost) await inputHost.waitForIdle();
 			if (beforeCutoff) {
@@ -1155,7 +1176,7 @@ describe("AgentSession compaction characterization", () => {
 				expect(notices()).toHaveLength(readyFollowUp || novelTerminating ? 0 : 1);
 				if (resumes) expect(harness.session.getLastAssistantText()).toBe("continued answer");
 				if (handledSteer || cancelledSteer || secondClear) {
-					if (secondClear) expect(withdrawn).toEqual({ steering: [], followUp: [] });
+					if (secondClear || secondClearWhileWaiting) expect(withdrawn).toEqual({ steering: [], followUp: [] });
 					expect(await noticeSteer).toBe("handled");
 					expect(harness.session.pendingMessageCount).toBe(0);
 				}

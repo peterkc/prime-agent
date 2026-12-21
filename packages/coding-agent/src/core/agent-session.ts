@@ -3408,11 +3408,9 @@ export class AgentSession {
 		const batch = this._heldInputPreparation;
 		if (batch) {
 			batch.abort.abort();
-			if (batch.collecting && !this._agentRunAbortRequested) {
-				// A second clear can cancel replacement input, but the flush still observes
-				// the original cancellation and does not wait for that replacement.
-				this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
-			}
+			// A second clear can cancel replacement input, but the flush still observes
+			// the original cancellation and does not wait for that replacement.
+			this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
 		}
 		if (this._compactionRefusalRecorded && !this._eligibleCompactionStart) this._compactionRunHeld = true;
 		this._emitQueueUpdate();
