@@ -321,7 +321,7 @@ for name, args in [("excluded", {"value": "x"}), ("inactive", {}), ("unknown", {
 		expect(result.isError, text(result)).toBe(false);
 		const lines = text(result).split("\n");
 		expect(JSON.parse(lines[0])).toEqual(
-			["echo", "my-tool", "fail", "blocked"].map((name) => ({
+			["blocked", "echo", "fail", "my-tool"].map((name) => ({
 				name,
 				description: `Stub ${name}`,
 				parameters: stubSchema,
@@ -675,7 +675,7 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 	);
 
 	it.each([
-		{ enabled: undefined, tools: undefined, active: ["ipython", "questionnaire", "codemode"] },
+		{ enabled: undefined, tools: undefined, active: ["codemode", "ipython", "questionnaire"] },
 		{ enabled: false, tools: undefined, active: ["ipython", "questionnaire"] },
 		{ enabled: true, tools: ["ipython"], active: ["ipython"] },
 		{ enabled: false, tools: ["codemode"], active: ["codemode"] },
@@ -683,7 +683,7 @@ print(await asyncio.gather(rlm.tools.serial(value="first"),
 		const settings = SettingsManager.inMemory(enabled === undefined ? {} : { codemode: enabled });
 		const setup = await makeSession(undefined, settings);
 		expect(setup.session.getActiveToolNames()).toEqual(
-			enabled === false ? ["ipython", "questionnaire"] : ["ipython", "questionnaire", "codemode"],
+			enabled === false ? ["ipython", "questionnaire"] : ["codemode", "ipython", "questionnaire"],
 		);
 		const { session } = await createAgentSession({
 			...setup,

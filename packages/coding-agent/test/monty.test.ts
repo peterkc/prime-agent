@@ -166,7 +166,7 @@ describe("monty", () => {
 			noTools: args.noTools ? "all" : undefined,
 		});
 		sessions.push(session);
-		const expected = args.tools ?? (args.noTools ? [] : ["ipython", "questionnaire", "codemode", "monty"]);
+		const expected = args.tools ?? (args.noTools ? [] : ["codemode", "ipython", "monty", "questionnaire"]);
 		expect(session.getActiveToolNames()).toEqual(expected);
 		vi.spyOn(opts.settingsManager, "getMonty").mockReturnValue(!enabled);
 		await session.reload();
