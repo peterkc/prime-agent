@@ -144,9 +144,20 @@ const versionTtlMs = 600_000;
 const versions = new Map<string, { readonly at: number; readonly version: string }>();
 
 type ProbeResult = { readonly stdout: string } | { readonly error: string };
-function probe(path: string, args: string[], timeoutMs: number, configDir?: string): Promise<ProbeResult> {
+function probe(
+	path: string,
+	args: string[],
+	timeoutMs: number,
+	configDir?: string,
+	signal?: AbortSignal,
+): Promise<ProbeResult> {
 	return new Promise((resolve) => {
 		const command = `claude ${args.join(" ")}`;
+		const failed = (reason: string | number) => ({ error: `${command} did not complete successfully (${reason}).` });
+		if (signal?.aborted) {
+			resolve(failed("aborted"));
+			return;
+		}
 		const child = spawnHidden(path, args, {
 			env: claudeChildEnv(undefined, configDir),
 			detached: true,
@@ -157,10 +168,11 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 		function complete(result: ProbeResult) {
 			if (settled) return;
 			settled = true;
+			signal?.removeEventListener("abort", onAbort);
 			if (child.pid) untrackDetachedChildPid(child.pid);
 			resolve(result);
 		}
-		const failed = (reason: string | number) => ({ error: `${command} did not complete successfully (${reason}).` });
+		const onAbort = () => stop(failed("aborted"));
 		let stopped = false;
 		function stop(error: { error: string }) {
 			if (stopped) return;
@@ -217,30 +229,35 @@ function probe(path: string, args: string[], timeoutMs: number, configDir?: stri
 			if (!stopped) complete(failed(error.code ?? "unknown error"));
 		}
 		child.once("error", onError);
-		child.once("close", (code, signal) => {
+		child.once("close", (code, childSignal) => {
 			child.off("error", onError);
 			clearTimeout(timer);
 			if (stopped) return;
 			if (code === 0 || (args[0] === "auth" && args[1] === "status" && code === 1))
 				complete({ stdout: Buffer.concat(stdout).toString() });
-			else complete(failed(code ?? signal ?? "unknown error"));
+			else complete(failed(code ?? childSignal ?? "unknown error"));
 		});
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
 	});
 }
 
 export async function readClaudeVersion(
 	path: string,
+	signal?: AbortSignal,
 ): Promise<{ readonly version: string } | { readonly error: string }> {
 	const remembered = versions.get(path);
-	if (remembered && Date.now() - remembered.at < versionTtlMs) return { version: remembered.version };
-	const answer = await probe(path, ["--version"], versionTimeoutMs).catch((error: unknown) => ({
+	if (!signal?.aborted && remembered && Date.now() - remembered.at < versionTtlMs)
+		return { version: remembered.version };
+	const answer = await probe(path, ["--version"], versionTimeoutMs, undefined, signal).catch((error: unknown) => ({
 		error: error instanceof Error ? error.message : String(error),
 	}));
 	if ("error" in answer) return answer;
 	const match = /^(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?$/.exec(answer.stdout.trim());
 	if (!match) return { error: "claude --version did not print a recognized Claude Code version." };
 	const version = match[1];
-	versions.set(path, { at: Date.now(), version });
+	if (!signal?.aborted && (comparePackageVersions(version, minimumClaudeCodeVersion) ?? -1) >= 0)
+		versions.set(path, { at: Date.now(), version });
 	return { version };
 }
 

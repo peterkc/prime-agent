@@ -504,6 +504,12 @@ export class ClaudeSdkProvider {
 					...(from && from !== profile.name ? { move: { from, reason } } : {}),
 				};
 			};
+			const preflightPath = resolveClaudeExecutable(initialSettings.claudePath);
+			// Older clients can exit before acknowledging settings on stdin or reporting a version.
+			const preflight = await readClaudeVersion(preflightPath, ctrl.signal);
+			ctrl.signal.throwIfAborted();
+			if ("version" in preflight && (comparePackageVersions(preflight.version, minimumClaudeCodeVersion) ?? 0) < 0)
+				throw unsupportedClaudeVersion(preflight.version);
 			const slot = claudeQueryLimit.acquire(maxConcurrentQueries, ctrl.signal);
 			if (typeof slot === "function") releaseSlot = slot;
 			else {
@@ -605,8 +611,7 @@ export class ClaudeSdkProvider {
 				const previousCost = recovery ? { ...msg.usage.cost } : undefined;
 				const attemptUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 				const path = resolveClaudeExecutable(settings.claudePath);
-				// Older clients can exit before acknowledging settings on stdin or reporting a version.
-				const installed = await readClaudeVersion(path);
+				const installed = path === preflightPath ? preflight : await readClaudeVersion(path, ctrl.signal);
 				ctrl.signal.throwIfAborted();
 				if (
 					"version" in installed &&

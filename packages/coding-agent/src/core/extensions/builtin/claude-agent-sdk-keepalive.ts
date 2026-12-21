@@ -167,6 +167,15 @@ export async function runCacheBeat(
 	signal.addEventListener("abort", abort, { once: true });
 	try {
 		signal.throwIfAborted();
+		const initial = eligibleSettings();
+		if (!initial) return;
+		const preflightPath = resolveClaudeExecutable(initial.claudePath);
+		const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, expiresAt - Date.now()))]);
+		const preflight = await readClaudeVersion(preflightPath, probeSignal);
+		signal.throwIfAborted();
+		if (Date.now() >= expiresAt) return;
+		if ("version" in preflight && (comparePackageVersions(preflight.version, minimumClaudeCodeVersion) ?? 0) < 0)
+			throw Error("Unsupported Claude Code version");
 		releaseBeat = await claudeBeatLimit.acquire(1, signal);
 		const settings = readClaudeSettings(agentDir);
 		if (!settings.enabled || !settings.cacheKeepalive || Date.now() >= expiresAt) return;
@@ -175,7 +184,7 @@ export async function runCacheBeat(
 		const current = eligibleSettings();
 		if (!current) return;
 		const path = resolveClaudeExecutable(current.claudePath);
-		const installed = await readClaudeVersion(path);
+		const installed = path === preflightPath ? preflight : await readClaudeVersion(path, probeSignal);
 		signal.throwIfAborted();
 		if (Date.now() >= expiresAt) return;
 		if ("version" in installed && (comparePackageVersions(installed.version, minimumClaudeCodeVersion) ?? 0) < 0)

@@ -1,7 +1,8 @@
-import { fork } from "node:child_process";
+import { ChildProcess, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type { HookInput, Options, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
 	type AssistantMessageEvent,
@@ -31,6 +32,8 @@ import { resolveCliModel } from "../src/core/model-resolver.js";
 import { providerStreamFailureDetails } from "../src/core/provider-retry.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import * as processes from "../src/utils/child-process.js";
+import * as shell from "../src/utils/shell.js";
 import { configure, pair, record, recordPath, seedRecord } from "./helpers/claude-sdk-profile.js";
 import { createHarness } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -383,35 +386,131 @@ it.each([
 	);
 	const msg = await f.provider.streamSimple(model, context).result();
 	expect(await input).toEqual([]);
+	expect(claudeOps.readClaudeVersion).toHaveBeenCalledTimes(1);
 	expect(msg.stopReason).toBe("error");
 	expect(msg.errorMessage).toBe(`Claude Code 2.1.327 or later is required (${detail})`);
 	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
 });
 it.each([
 	["2.1.326", 0, "invalid_request", "Claude Code 2.1.327 or later is required (reported: 2.1.326)"],
+	["2.1.327", 1, undefined, undefined],
 	["2.1.347", 1, "unknown", "Claude Code process exited with code 1"],
 ] as const)("AC-50 checks CLI %s before starting a turn query", async (version, starts, kind, errorMessage) => {
 	vi.mocked(claudeOps.readClaudeVersion).mockResolvedValueOnce({ version });
 	const query = vi.fn(async function* () {
-		yield* [];
+		yield* textTurn("end_turn");
 	});
 	const f = fixture(query, async () => {
-		throw Error("Claude Code process exited with code 1");
+		if (errorMessage) throw Error("Claude Code process exited with code 1");
+		return { claude_code_version: version };
 	});
 	const msg = await f.provider.streamSimple(model, context).result();
 	expect(query).toHaveBeenCalledTimes(starts);
-	expect(msg.stopReason).toBe("error");
+	expect(msg.stopReason).toBe(kind ? "error" : "stop");
 	expect(providerStreamFailureDetails(msg)?.kind).toBe(kind);
 	expect(msg.errorMessage).toBe(errorMessage);
 });
-it("AC-50 reuses the version probe across repeated turns", async () => {
+it.each([
+	{ initial: "2.1.347", stop: "stop", calls: "--version\n" },
+	{ initial: "2.1.326", stop: "error", calls: "--version\n--version\n" },
+])("AC-50 re-probes CLI $initial after an update only if it was refused", async ({ initial, stop, calls }) => {
 	vi.mocked(claudeOps.readClaudeVersion).mockRestore();
 	const f = fixture(async function* () {
 		yield* textTurn("end_turn");
 	});
-	writeFileSync(f.path, `#!/bin/sh\nprintf '%s\\n' "$1" >> "${f.path}.calls"\nprintf '2.1.347 (Claude Code)\\n'\n`);
-	for (let i = 0; i < 2; i++) expect((await f.provider.streamSimple(model, context).result()).stopReason).toBe("stop");
-	expect(readFileSync(`${f.path}.calls`, "utf8")).toBe("--version\n");
+	const writeVersion = (version: string) =>
+		writeFileSync(
+			f.path,
+			`#!/bin/sh\nprintf '%s\\n' "$1" >> "${f.path}.calls"\nprintf '${version} (Claude Code)\\n'\n`,
+		);
+	writeVersion(initial);
+	const turn = () => f.provider.streamSimple(model, context).result();
+	const first = await turn();
+	expect(first.stopReason).toBe(stop);
+	expect(providerStreamFailureDetails(first)?.kind).toBe(initial === "2.1.326" ? "invalid_request" : undefined);
+	writeVersion("2.1.347");
+	expect((await turn()).stopReason).toBe("stop");
+	expect(readFileSync(`${f.path}.calls`, "utf8")).toBe(calls);
+});
+
+it("AC-50 checks a changed CLI path again before starting a turn query", async () => {
+	const query = vi.fn(async function* () {
+		yield* textTurn("end_turn");
+	});
+	const f = fixture(query);
+	const replacement = join(f.dir, "old-claude");
+	writeFileSync(replacement, "fixture", { mode: 0o700 });
+	vi.mocked(claudeOps.readClaudeVersion)
+		.mockImplementationOnce(async () => {
+			configure(f, { claudePath: replacement });
+			return { version: "2.1.347" };
+		})
+		.mockResolvedValueOnce({ version: "2.1.326" });
+	const msg = await f.provider.streamSimple(model, context).result();
+	expect(msg).toMatchObject({
+		stopReason: "error",
+		errorMessage: "Claude Code 2.1.327 or later is required (reported: 2.1.326)",
+	});
+	expect(query).not.toHaveBeenCalled();
+	expect(vi.mocked(claudeOps.readClaudeVersion).mock.calls.map(([path]) => path)).toEqual([f.path, replacement]);
+});
+
+function stalledVersionProbe() {
+	const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), pid: 2_000_000_000 });
+	vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+	vi.mocked(claudeOps.readClaudeVersion).mockRestore();
+	const spawn = vi.spyOn(processes, "spawnHidden").mockReturnValueOnce(child);
+	vi.spyOn(shell, "trackDetachedChildPid").mockImplementation(() => {});
+	vi.spyOn(shell, "untrackDetachedChildPid").mockImplementation(() => {});
+	vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
+	const stop = vi.spyOn(shell, "killProcessTree").mockImplementation(() => {
+		queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
+	});
+	function close() {
+		child.emit("close", 1);
+		child.stdout.destroy();
+	}
+	return { child, spawn, stop, close };
+}
+
+async function expectFreeSlot(limit: typeof claudeOps.claudeQueryLimit) {
+	const controller = new AbortController();
+	const lease = limit.acquire(1, controller.signal);
+	if (typeof lease === "function") lease();
+	else {
+		controller.abort();
+		await expect(lease).rejects.toMatchObject({ name: "AbortError" });
+	}
+	expect(typeof lease).toBe("function");
+}
+
+it("AC-50 aborts a stuck turn version probe without holding a query slot", async () => {
+	const query = vi.fn(async function* () {
+		yield* textTurn("end_turn");
+	});
+	const f = fixture(query);
+	configure(f, { maxConcurrentQueries: 1 });
+	const probe = stalledVersionProbe();
+	const controller = new AbortController();
+	const turn = f.provider.streamSimple(model, context, { signal: controller.signal }).result();
+	try {
+		await vi.advanceTimersByTimeAsync(0);
+		expect(probe.spawn).toHaveBeenCalledExactlyOnceWith(f.path, ["--version"], expect.anything());
+		await expectFreeSlot(claudeOps.claudeQueryLimit);
+		controller.abort();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child.pid);
+		expect(await Promise.race([turn, "pending"])).toMatchObject({
+			stopReason: "aborted",
+			errorMessage: controller.signal.reason.message,
+		});
+		expect(query).not.toHaveBeenCalled();
+		writeFileSync(f.path, "#!/bin/sh\necho 2.1.347\n");
+		expect((await f.provider.streamSimple(model, context).result()).stopReason).toBe("stop");
+	} finally {
+		probe.close();
+		await turn;
+	}
 });
 const quietEnvironment = {
 	CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: "1",
@@ -1773,9 +1872,12 @@ it("FR-24 releases the only query slot after a failed turn", async () => {
 
 it("AC-38 uses settings saved while a turn waits for a slot", async () => {
 	const gate = createDeferred();
+	const started = createDeferred<true>();
+	const queued = createDeferred<boolean>();
 	const budgets: Array<number | undefined> = [];
 	const f = fixture(async function* ({ options }) {
 		budgets.push(options.maxBudgetUsd);
+		started.resolve(true);
 		await gate.promise;
 		yield* textTurn("end_turn");
 	});
@@ -1783,8 +1885,18 @@ it("AC-38 uses settings saved while a turn waits for a slot", async () => {
 	const config = { enabled: true, claudePath: f.path, maxConcurrentQueries: 1 };
 	writeFileSync(file, JSON.stringify(config));
 	const first = f.provider.streamSimple(model, context).result();
-	const next = f.provider.streamSimple(model, context).result();
+	let next: typeof first | undefined;
 	try {
+		expect(await Promise.race([started.promise, first])).toBe(true);
+		const limit = claudeOps.claudeQueryLimit;
+		const acquire = limit.acquire.bind(limit);
+		vi.spyOn(limit, "acquire").mockImplementationOnce((max, signal) => {
+			const lease = acquire(max, signal);
+			queued.resolve(typeof lease !== "function");
+			return lease;
+		});
+		next = f.provider.streamSimple(model, context).result();
+		expect(await Promise.race([queued.promise, next])).toBe(true);
 		writeFileSync(file, JSON.stringify({ ...config, maxBudgetUsd: 2 }));
 	} finally {
 		gate.resolve();
@@ -2320,6 +2432,7 @@ function keepaliveFixture(
 it.each([
 	{ probe: { version: "2.1.326" }, initialized: "2.1.347", starts: 0, hit: false },
 	{ probe: { error: "unrecognized version" }, initialized: "2.1.326", starts: 1, hit: false },
+	{ probe: { version: "2.1.327" }, initialized: "2.1.327", starts: 1, hit: true },
 	{ probe: { version: "2.1.347" }, initialized: "2.1.347", starts: 1, hit: true },
 ])("AC-35 AC-50 checks $probe before starting a cache beat query", async ({ probe, initialized, starts, hit }) => {
 	vi.mocked(claudeOps.readClaudeVersion).mockResolvedValueOnce(probe);
@@ -2349,6 +2462,7 @@ it.each([
 			new AbortController().signal,
 			Date.now() + beatInterval,
 		);
+		expect(claudeOps.readClaudeVersion).toHaveBeenCalledTimes(1);
 		expect(query).toHaveBeenCalledTimes(starts);
 		expect(query.mock.calls.map(([args]) => args.options.settingsDelivery)).toEqual(starts ? ["initialize"] : []);
 		expect(started).toEqual(hit ? expect.any(Number) : undefined);
@@ -2357,6 +2471,48 @@ it.each([
 		setLogSink(undefined);
 	}
 });
+
+it.each(["expiry", "cancellation"])(
+	"AC-50 joins a stuck cache beat probe on %s without holding either slot",
+	async (end) => {
+		const f = keepaliveFixture();
+		configure(f, { cacheKeepalive: true, profiles: pair, maxConcurrentQueries: 1 });
+		const probe = stalledVersionProbe();
+		const deadline = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		const controller = new AbortController();
+		const query = vi.fn<ClaudeQuery>();
+		const beat = runCacheBeat(
+			query,
+			f.dir,
+			{ model: model.id, env: { CLAUDE_CONFIG_DIR: "/two" } },
+			"two",
+			true,
+			() => true,
+			() => new McpServer({ name: "fixture", version: "1" }),
+			controller.signal,
+			Date.now() + 100,
+		);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(probe.spawn).toHaveBeenCalledExactlyOnceWith(f.path, ["--version"], expect.anything());
+			await expectFreeSlot(claudeOps.claudeBeatLimit);
+			await expectFreeSlot(claudeOps.claudeQueryLimit);
+			expect(timeout).toHaveBeenCalledExactlyOnceWith(100);
+			if (end === "expiry") {
+				vi.advanceTimersByTime(100);
+				deadline.abort();
+			} else controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child.pid);
+			expect(await Promise.race([beat, "pending"])).toBeUndefined();
+			expect(query).not.toHaveBeenCalled();
+		} finally {
+			probe.close();
+			await beat;
+		}
+	},
+);
 
 async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {
 	const h = await createHarness({ persistSession: true, extensionFactories: [f.provider.extension] });
