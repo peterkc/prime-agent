@@ -609,9 +609,10 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
     Only request projection records a refusal. While held, extension input stays
-    in context. Eligible session admission opens the hold. Withdrawing queued
-    input closes it again unless a separate eligible run is starting. A held
-    context flush accounts for local input preparation before settling. Count a
+    in context. Admission of user input or eligible native input ends the hold.
+    If that queued input is withdrawn, the hold applies again unless a separate
+    eligible run is starting. A held-context flush accounts for local input
+    preparation before settling. Count a
     successful threshold epoch before notifying `session_compact` handlers.
     Pending `nextTurn` notes never trigger a run.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest

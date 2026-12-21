@@ -1786,7 +1786,8 @@ export interface ExtensionAPI {
 	// =========================================================================
 
 	/** Send a custom message. While an automatic compaction hold is active, `triggerTurn` does not restart
-	 * the agent. Eligible input admission opens the hold. A `nextTurn` note can be carried by a refused run. */
+	 * the agent. Admission of typed input or eligible native input ends the hold. A `nextTurn` note can be
+	 * carried by a refused run. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },

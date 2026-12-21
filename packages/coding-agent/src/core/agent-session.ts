@@ -2312,7 +2312,7 @@ export class AgentSession {
 			while (!this._agentRunAbortRequested) {
 				const continueRun = await this._handlePostAgentRun();
 				if (this._agentRunAbortRequested) break;
-				if (!continueRun) {
+				if (!continueRun || this._compactionRunHeld) {
 					const heldBeforeSettle = this._compactionRunHeld;
 					const continueAfterSettle = await this._runBeforeSettleBoundary();
 					if (this._agentRunAbortRequested || this._compactionRunHeld) break;
@@ -3027,8 +3027,9 @@ export class AgentSession {
 			this._throwIfExtensionCommand(text);
 		}
 
+		const collecting = this._heldInputPreparation;
 		const batch =
-			source !== "extension" && this._heldInputPreparation?.collecting ? this._heldInputPreparation : undefined;
+			source !== "extension" && collecting?.collecting && !collecting.abort.signal.aborted ? collecting : undefined;
 		const prepared = batch ? Promise.withResolvers<void>() : undefined;
 		if (prepared) batch?.pending.push(prepared.promise);
 		try {
@@ -3067,7 +3068,8 @@ export class AgentSession {
 	 * Delivered after the current assistant turn finishes executing its tool calls,
 	 * before the next LLM call.
 	 * Without a host controller, extension input stays in context and returns "handled" while the
-	 * compaction hold is active.
+	 * compaction hold is active. If `clearQueue()` or `abort()` cancels preparation during the
+	 * held-context flush at settlement, this returns "handled" without queueing the input.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -3090,7 +3092,8 @@ export class AgentSession {
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
 	 * Without a host controller, extension input stays in context and returns "handled" while the
-	 * compaction hold is active.
+	 * compaction hold is active. If `clearQueue()` or `abort()` cancels preparation during the
+	 * held-context flush at settlement, this returns "handled" without queueing the input.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -3187,8 +3190,8 @@ export class AgentSession {
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
 	 * While the automatic compaction hold is active, extension messages stay in context without
-	 * starting a turn. Eligible input admission opens the hold. A `nextTurn` note never starts a
-	 * turn but can be carried by a refused run.
+	 * starting a turn. Admission of typed input or eligible native input ends the hold. A `nextTurn`
+	 * note never starts a turn but can be carried by a refused run.
 	 *
 	 * @param message Custom message with customType, content, display, details
 	 * @param options.triggerTurn If true and idle, starts a turn unless the compaction hold is active
@@ -3391,7 +3394,9 @@ export class AgentSession {
 
 	/**
 	 * Clear all queued messages and return them.
-	 * Useful for restoring to editor when user aborts.
+	 * Cancel input still in preparation from the held-context flush at settlement. The returned
+	 * arrays do not include unqueued input. After an automatic compaction refusal, the hold applies
+	 * again if no separate eligible run is starting.
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {

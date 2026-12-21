@@ -1648,7 +1648,7 @@ pi.sendMessage({
 - `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
 
-After automatic compaction refuses a request, extension messages stay in context without starting a turn while the hold is active. Admission of eligible input opens the hold. A message already queued can enter the refused run, but that run sends no provider request. A `nextTurn` note never starts a run. It is added to context with the next run, even if that run is refused. Later compaction treats the note like other history.
+After automatic compaction refuses a request, extension messages stay in context without starting a turn while the hold is active. Admission of typed input (including skill or prompt-template expansion), or eligible native input from a host, ends the hold. A message already queued can enter the refused run, but that run sends no provider request. A `nextTurn` note never starts a run. It is added to context with the next run, even if that run is refused. Later compaction treats the note like other history.
 
 Accepted risk (R5): The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
 

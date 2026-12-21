@@ -590,6 +590,9 @@ describe("AgentSession compaction characterization", () => {
 		"steer from held resend with input handler",
 		"steer from held resend handled by input hook",
 		"steer from held resend withdrawn during input hook",
+		"steer from held resend aborted during input hook",
+		"steer from held resend after clearing the queue",
+		"withdrawal after the post-run decision",
 		"withdrawn RPC steer",
 		"unmarked public Agent queues",
 		"startup triggers after recorded refusal",
@@ -635,7 +638,10 @@ describe("AgentSession compaction characterization", () => {
 			const steerFromNotice = scenario === "steer from cutoff notice";
 			const steerFromHeld = scenario.startsWith("steer from held resend");
 			const handledSteer = scenario === "steer from held resend handled by input hook";
-			const cancelledSteer = scenario === "steer from held resend withdrawn during input hook";
+			const abortHeldFlush = scenario === "steer from held resend aborted during input hook";
+			const cancelledSteer = abortHeldFlush || scenario === "steer from held resend withdrawn during input hook";
+			const clearThenSteer = scenario === "steer from held resend after clearing the queue";
+			const withdrawAfterDecision = scenario === "withdrawal after the post-run decision";
 			const withdrawRpcSteer = scenario === "withdrawn RPC steer";
 			const steerMayResume = steerFromHeld && !handledSteer && !cancelledSteer;
 			const enteredInput = Promise.withResolvers<void>();
@@ -969,6 +975,21 @@ describe("AgentSession compaction characterization", () => {
 				});
 			}
 			let noticeSteer: Promise<unknown> | undefined;
+			let latePrompt: Promise<void> | undefined;
+			let withdrawn: ReturnType<Harness["session"]["clearQueue"]> | undefined;
+			if (withdrawAfterDecision)
+				harness.session.subscribe((event) => {
+					if (event.type === "agent_end" && notices().length && !latePrompt) {
+						latePrompt = harness.session.agent
+							.waitForIdle()
+							.then(() => harness.session.prompt("withdraw after decision", { streamingBehavior: "steer" }));
+					}
+					if (event.type === "queue_update" && event.steering.includes("withdraw after decision")) {
+						queueMicrotask(() => {
+							withdrawn = harness.session.clearQueue();
+						});
+					}
+				});
 			let rawSubs = 0;
 			let resumeRaw = false;
 			const callsAtStart: number[] = [];
@@ -996,6 +1017,7 @@ describe("AgentSession compaction characterization", () => {
 						event.message.customType === "resend-on-end" &&
 						event.message.content === "resend 2"
 					) {
+						if (clearThenSteer) withdrawn = harness.session.clearQueue();
 						noticeSteer = harness.session.steer("steer from held context");
 					}
 				});
@@ -1039,8 +1061,10 @@ describe("AgentSession compaction characterization", () => {
 						throw new Error("Run settled before the input hook");
 					}),
 				]);
-				harness.session.clearQueue();
+				if (abortHeldFlush) await harness.session.abort();
+				else harness.session.clearQueue();
 				await run;
+				if (abortHeldFlush) expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
 				finishInput.resolve();
 			}
 			await run;
@@ -1133,6 +1157,7 @@ describe("AgentSession compaction characterization", () => {
 				}
 				if (steerFromNotice || steerMayResume) {
 					expect(await noticeSteer).toBe("queued");
+					if (clearThenSteer) expect(withdrawn).toEqual({ steering: [], followUp: [] });
 					expect(callsAtStart).toEqual([0, 6, 6]);
 					const text = steerFromHeld ? "steer from held context" : "steer from the notice";
 					expect(usersAtRequest[6].filter((input) => input === text)).toHaveLength(1);
@@ -1225,6 +1250,16 @@ describe("AgentSession compaction characterization", () => {
 					const input = served!.indexOf("real user work");
 					expect(served!.indexOf("queued at startup")).toBeGreaterThan(input);
 				}
+				return;
+			}
+
+			if (withdrawAfterDecision) {
+				await latePrompt;
+				expect(withdrawn).toEqual({ steering: ["withdraw after decision"], followUp: [] });
+				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+				expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(notices()).toHaveLength(1);
 				return;
 			}
 
