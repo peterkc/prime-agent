@@ -43,6 +43,7 @@ import {
 	claudeBeatLimit,
 	claudeQueryLimit,
 	minimumClaudeCodeVersion,
+	readClaudeVersion,
 	resolveClaudeExecutable,
 } from "./claude-agent-sdk-ops.js";
 import { claudeConfigDir, listedProfiles } from "./claude-agent-sdk-profiles.js";
@@ -174,6 +175,11 @@ export async function runCacheBeat(
 		const current = eligibleSettings();
 		if (!current) return;
 		const path = resolveClaudeExecutable(current.claudePath);
+		const installed = await readClaudeVersion(path);
+		signal.throwIfAborted();
+		if (Date.now() >= expiresAt) return;
+		if ("version" in installed && (comparePackageVersions(installed.version, minimumClaudeCodeVersion) ?? 0) < 0)
+			throw Error("Unsupported Claude Code version");
 		const debugFile = current.debugLogging ? join(agentDir, "claude-sdk", "debug.log") : undefined;
 		if (debugFile) mkdirSync(join(agentDir, "claude-sdk"), { recursive: true, mode: 0o700 });
 		server = createServer();

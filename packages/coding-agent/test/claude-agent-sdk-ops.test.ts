@@ -166,6 +166,17 @@ it("AC-50 reads the version from a wrapper that waits for stdin EOF", async () =
 	expect(await probe).toEqual({ version: "2.1.330" });
 });
 
+it("AC-50 reports a synchronous version-probe launch error", async () => {
+	const spawn = vi.spyOn(processes, "spawnHidden").mockImplementation(() => {
+		throw Object.assign(Error("spawn ENOEXEC"), { code: "ENOEXEC" });
+	});
+	try {
+		await expect(readClaudeVersion("/fake-claude")).resolves.toEqual({ error: "spawn ENOEXEC" });
+	} finally {
+		spawn.mockRestore();
+	}
+});
+
 it("AC-50 refuses unparsable --version output with a diagnostic", async () => {
 	const f = versionFixture("NOT A VERSION");
 	expect(await readClaudeVersion(f.path)).toEqual({

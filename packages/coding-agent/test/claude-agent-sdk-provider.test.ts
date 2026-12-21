@@ -25,6 +25,7 @@ import { AuthStorage } from "../src/core/auth-storage.js";
 import { ClaudeSdkProvider } from "../src/core/extensions/builtin/claude-agent-sdk.js";
 import { profileExhaustion } from "../src/core/extensions/builtin/claude-agent-sdk-fallback.js";
 import { type ClaudeQuery, runCacheBeat } from "../src/core/extensions/builtin/claude-agent-sdk-keepalive.js";
+import * as claudeOps from "../src/core/extensions/builtin/claude-agent-sdk-ops.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { resolveCliModel } from "../src/core/model-resolver.js";
 import { providerStreamFailureDetails } from "../src/core/provider-retry.js";
@@ -101,8 +102,10 @@ function fixture(
 beforeEach(() => {
 	resetApiProviders();
 	vi.stubEnv("PI_OFFLINE", "1");
+	vi.spyOn(claudeOps, "readClaudeVersion").mockResolvedValue({ version: "2.1.347" });
 });
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	vi.unstubAllGlobals();
 	vi.useRealTimers();
@@ -365,8 +368,9 @@ it.each(["bad settings", "unsupported image"])("reports %s as invalid input", as
 });
 it.each([
 	["2.1.326", "reported: 2.1.326"],
-	[undefined, "cannot confirm the version"],
-] as const)("refuses CLI version %s without yielding a prompt", async (version, detail) => {
+	[undefined, "Prime cannot confirm the version"],
+] as const)("AC-50 checks the initialized version %s when the probe cannot read it", async (version, detail) => {
+	vi.mocked(claudeOps.readClaudeVersion).mockResolvedValueOnce({ error: "unrecognized version" });
 	let input: Promise<SDKUserMessage[]> | undefined;
 	const f = fixture(
 		({ prompt }) => {
@@ -380,9 +384,34 @@ it.each([
 	const msg = await f.provider.streamSimple(model, context).result();
 	expect(await input).toEqual([]);
 	expect(msg.stopReason).toBe("error");
-	expect(msg.errorMessage).toContain("2.1.327");
-	expect(msg.errorMessage).toContain(detail);
+	expect(msg.errorMessage).toBe(`Claude Code 2.1.327 or later is required (${detail})`);
 	expect(providerStreamFailureDetails(msg)?.kind).toBe("invalid_request");
+});
+it.each([
+	["2.1.326", 0, "invalid_request", "Claude Code 2.1.327 or later is required (reported: 2.1.326)"],
+	["2.1.347", 1, "unknown", "Claude Code process exited with code 1"],
+] as const)("AC-50 checks CLI %s before starting a turn query", async (version, starts, kind, errorMessage) => {
+	vi.mocked(claudeOps.readClaudeVersion).mockResolvedValueOnce({ version });
+	const query = vi.fn(async function* () {
+		yield* [];
+	});
+	const f = fixture(query, async () => {
+		throw Error("Claude Code process exited with code 1");
+	});
+	const msg = await f.provider.streamSimple(model, context).result();
+	expect(query).toHaveBeenCalledTimes(starts);
+	expect(msg.stopReason).toBe("error");
+	expect(providerStreamFailureDetails(msg)?.kind).toBe(kind);
+	expect(msg.errorMessage).toBe(errorMessage);
+});
+it("AC-50 reuses the version probe across repeated turns", async () => {
+	vi.mocked(claudeOps.readClaudeVersion).mockRestore();
+	const f = fixture(async function* () {
+		yield* textTurn("end_turn");
+	});
+	writeFileSync(f.path, `#!/bin/sh\nprintf '%s\\n' "$1" >> "${f.path}.calls"\nprintf '2.1.347 (Claude Code)\\n'\n`);
+	for (let i = 0; i < 2; i++) expect((await f.provider.streamSimple(model, context).result()).stopReason).toBe("stop");
+	expect(readFileSync(`${f.path}.calls`, "utf8")).toBe("--version\n");
 });
 const quietEnvironment = {
 	CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: "1",
@@ -2288,26 +2317,45 @@ function keepaliveFixture(
 	configure(f, { cacheKeepalive: true, profiles: pair });
 	return { ...f, beats, init, answerModel };
 }
-it("uses explicit initialize settings delivery for a cache beat", async () => {
+it.each([
+	{ probe: { version: "2.1.326" }, initialized: "2.1.347", starts: 0, hit: false },
+	{ probe: { error: "unrecognized version" }, initialized: "2.1.326", starts: 1, hit: false },
+	{ probe: { version: "2.1.347" }, initialized: "2.1.347", starts: 1, hit: true },
+])("AC-35 AC-50 checks $probe before starting a cache beat query", async ({ probe, initialized, starts, hit }) => {
+	vi.mocked(claudeOps.readClaudeVersion).mockResolvedValueOnce(probe);
 	const f = keepaliveFixture();
 	const query = vi.fn<ClaudeQuery>(() => ({
-		initializationResult: f.init,
+		initializationResult: async () => ({ claude_code_version: initialized }),
 		async *[Symbol.asyncIterator]() {
-			yield* [];
+			yield {
+				type: "stream_event",
+				event: { type: "message_start", message: { usage: { cache_read_input_tokens: 5 } } },
+			} as SDKMessage;
 		},
 	}));
-	await runCacheBeat(
-		query,
-		f.dir,
-		{ model: model.id, env: { CLAUDE_CONFIG_DIR: "/two" } },
-		"two",
-		true,
-		() => true,
-		() => new McpServer({ name: "fixture", version: "1" }),
-		new AbortController().signal,
-		Date.now() + beatInterval,
-	);
-	expect(query.mock.calls[0]?.[0].options.settingsDelivery).toBe("initialize");
+	const warnings: unknown[] = [];
+	setLogSink((entry) => {
+		if (entry.component === "claude-sdk.keepalive") warnings.push(entry);
+	});
+	try {
+		const started = await runCacheBeat(
+			query,
+			f.dir,
+			{ model: model.id, env: { CLAUDE_CONFIG_DIR: "/two" } },
+			"two",
+			true,
+			() => true,
+			() => new McpServer({ name: "fixture", version: "1" }),
+			new AbortController().signal,
+			Date.now() + beatInterval,
+		);
+		expect(query).toHaveBeenCalledTimes(starts);
+		expect(query.mock.calls.map(([args]) => args.options.settingsDelivery)).toEqual(starts ? ["initialize"] : []);
+		expect(started).toEqual(hit ? expect.any(Number) : undefined);
+		expect(warnings).toEqual(hit ? [] : [expect.objectContaining({ msg: "Claude SDK cache keepalive failed" })]);
+	} finally {
+		setLogSink(undefined);
+	}
 });
 
 async function openKeepalive(f: ReturnType<typeof keepaliveFixture>) {

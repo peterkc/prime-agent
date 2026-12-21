@@ -233,7 +233,9 @@ export async function readClaudeVersion(
 ): Promise<{ readonly version: string } | { readonly error: string }> {
 	const remembered = versions.get(path);
 	if (remembered && Date.now() - remembered.at < versionTtlMs) return { version: remembered.version };
-	const answer = await probe(path, ["--version"], versionTimeoutMs);
+	const answer = await probe(path, ["--version"], versionTimeoutMs).catch((error: unknown) => ({
+		error: error instanceof Error ? error.message : String(error),
+	}));
 	if ("error" in answer) return answer;
 	const match = /^(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?$/.exec(answer.stdout.trim());
 	if (!match) return { error: "claude --version did not print a recognized Claude Code version." };
