@@ -67,7 +67,20 @@ const networkGlobals = [
 
 let dir: string;
 let initial: Agent;
-const cleanups: Array<() => Promise<void>> = [];
+type Cleanup = () => Promise<void>;
+const cleanups: Cleanup[] = [];
+
+async function runCleanups(pending: Cleanup[]): Promise<void> {
+	const errors: unknown[] = [];
+	while (pending.length) {
+		try {
+			await pending.pop()!();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length) throw new AggregateError(errors, "CLI fixture did not close");
+}
 
 beforeEach(() => {
 	dir = mkdtempSync(join(tmpdir(), "prime-cli-proxy-"));
@@ -94,9 +107,9 @@ afterEach(async () => {
 	try {
 		const dispatcher = getGlobalDispatcher();
 		setGlobalDispatcher(originalDispatcher);
-		if (dispatcher !== initial) await dispatcher.destroy();
-		await initial.destroy();
-		while (cleanups.length) await cleanups.pop()!();
+		cleanups.push(() => initial.destroy());
+		if (dispatcher !== initial) cleanups.push(() => dispatcher.destroy());
+		await runCleanups(cleanups);
 	} finally {
 		tls.setDefaultCACertificates(originalCertificates);
 		process.title = originalTitle;
@@ -107,6 +120,26 @@ afterEach(async () => {
 		vi.unstubAllGlobals();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("runs later fixture cleanups even if an earlier cleanup throws", async () => {
+	const ran: string[] = [];
+	const first = new Error("daemon stop failed");
+	const last = new Error("final cleanup failed");
+	await expect(
+		runCleanups([
+			async () => {
+				throw last;
+			},
+			async () => {
+				ran.push("broker stopped");
+			},
+			async () => {
+				throw first;
+			},
+		]),
+	).rejects.toMatchObject({ name: "AggregateError", errors: [first, last] });
+	expect(ran).toEqual(["broker stopped"]);
 });
 
 async function listen(server: http.Server | https.Server): Promise<number> {
@@ -1257,6 +1290,7 @@ export default (pi) => {
 			expect(status.meshError).toContain(join(mesh, "mesh.json"));
 			assertPreserved(shared, sharedBefore, ["auth.json", "models-store.json"]);
 			expect(snapshot(mesh)).toEqual(selectedBefore);
+			assertPreserved(project, projectBefore);
 			return;
 		}
 		expect(status.meshError).toBeUndefined();
