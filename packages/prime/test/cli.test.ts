@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -21,6 +22,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { createSpaceAuth } from "@cotal-ai/core";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import {
 	ENV_AGENT_DIR,
@@ -34,7 +36,9 @@ import {
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { readEnrollment } from "../src/daemon/cotal-names.ts";
 import { workerLocationFrame } from "../src/daemon/protocol.ts";
+import { bootstrapBroker, reserveLoopback, startBroker, writeMeshConfig } from "./daemon/fixtures.ts";
 
 const provider = "openai-codex";
 const freshCredential: OAuthCredential = {
@@ -63,7 +67,20 @@ const networkGlobals = [
 
 let dir: string;
 let initial: Agent;
-const cleanups: Array<() => Promise<void>> = [];
+type Cleanup = () => Promise<void>;
+const cleanups: Cleanup[] = [];
+
+async function runCleanups(pending: Cleanup[]): Promise<void> {
+	const errors: unknown[] = [];
+	while (pending.length) {
+		try {
+			await pending.pop()!();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length) throw new AggregateError(errors, "CLI fixture did not close");
+}
 
 beforeEach(() => {
 	dir = mkdtempSync(join(tmpdir(), "prime-cli-proxy-"));
@@ -90,9 +107,9 @@ afterEach(async () => {
 	try {
 		const dispatcher = getGlobalDispatcher();
 		setGlobalDispatcher(originalDispatcher);
-		if (dispatcher !== initial) await dispatcher.destroy();
-		await initial.destroy();
-		while (cleanups.length) await cleanups.pop()!();
+		cleanups.push(() => initial.destroy());
+		if (dispatcher !== initial) cleanups.push(() => dispatcher.destroy());
+		await runCleanups(cleanups);
 	} finally {
 		tls.setDefaultCACertificates(originalCertificates);
 		process.title = originalTitle;
@@ -103,6 +120,26 @@ afterEach(async () => {
 		vi.unstubAllGlobals();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("runs later fixture cleanups even if an earlier cleanup throws", async () => {
+	const ran: string[] = [];
+	const first = new Error("daemon stop failed");
+	const last = new Error("final cleanup failed");
+	await expect(
+		runCleanups([
+			async () => {
+				throw last;
+			},
+			async () => {
+				ran.push("broker stopped");
+			},
+			async () => {
+				throw first;
+			},
+		]),
+	).rejects.toMatchObject({ name: "AggregateError", errors: [first, last] });
+	expect(ran).toEqual(["broker stopped"]);
 });
 
 async function listen(server: http.Server | https.Server): Promise<number> {
@@ -474,7 +511,14 @@ function filesUnder(root: string): string[] {
 }
 
 function snapshot(root: string): Record<string, string> {
-	return Object.fromEntries(filesUnder(root).map((file) => [file, readFileSync(join(root, file), "utf8")]));
+	return Object.fromEntries(
+		filesUnder(root).map((file) => [
+			file,
+			createHash("sha256")
+				.update(readFileSync(join(root, file)))
+				.digest("hex"),
+		]),
+	);
 }
 
 function assertPreserved(root: string, before: Record<string, string>, created: string[] = []): void {
@@ -1120,7 +1164,7 @@ export default (pi) => {
 			expect(existsSync(join(dir, ".prime"))).toBe(false);
 		}
 	});
-	it.each(["models", "auth", "mcp", "extensions", "skills", "settings", "mesh"])(
+	it.each(["models", "auth", "mcp", "extensions", "skills", "settings"])(
 		"AC-22: native consumer selects the independent %s override instead of the default",
 		(mode) => {
 			const shared = join(dir, ".prime", "agent");
@@ -1174,7 +1218,7 @@ export default (pi) => {
 				const observation = hostedObservation(join(shared, "extensions"), { PI_AGENT_SKILLS_DIR: alternate });
 				expect(observation).toMatchObject({ commands: expect.arrayContaining(["skill:alternate-skill"]) });
 				expect(observation).not.toMatchObject({ commands: expect.arrayContaining(["skill:default-skill"]) });
-			} else if (mode === "settings") {
+			} else {
 				const selected = join(dir, "settings-sessions");
 				put(join(shared, "settings.json"), "deliberate parse error");
 				put(file, JSON.stringify({ agentMessageTransport: "native", sessionDir: selected }));
@@ -1185,20 +1229,101 @@ export default (pi) => {
 				});
 				const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env));
 				expect(opened.sessionPath).toContain(`${selected}/`);
-			} else {
-				put(join(alternate, "mesh.json"), "marked malformed mesh");
-				const executable = join(dir, "bin", "cotal");
-				put(executable, "#!/bin/sh\nexit 91\n");
-				chmodSync(executable, 0o700);
-				const env = { PATH: `${dirname(executable)}${delimiter}${process.env.PATH}`, PI_AGENT_MESH_DIR: alternate };
-				startDaemon(env);
-				expect(JSON.parse(successful(["daemon", "status"], env))).toMatchObject({
-					agentMessageTransport: "cotal",
-					meshError: expect.any(String),
-				});
 			}
 		},
 	);
+
+	it.each([
+		{ claim: "uses the selected mesh instead of the shared decoy", mode: "selected" },
+		{ claim: "adds only its own mesh records and leaves shared files unchanged", mode: "default" },
+		{ claim: "refuses a malformed selected mesh without falling back", mode: "malformed" },
+	])("AC-22: hosted startup $claim", async ({ mode }) => {
+		const override = mode !== "default";
+		const shared = join(dir, ".prime", "agent");
+		const project = join(dir, "project", ".prime", "agent");
+		const defaultMesh = join(shared, "mesh");
+		const mesh = override ? join(dir, "selected-mesh") : defaultMesh;
+		const product = join(dir, ".pi-agent");
+		seedModel(shared);
+		put(join(shared, "settings.json"), "{}");
+		put(join(shared, "oauth.json"), '{"openai-codex":{"access":"legacy-shape"}}');
+		put(join(project, "commands", "legacy.md"), "project decoy");
+		put(
+			join(defaultMesh, "directory", "other.json"),
+			JSON.stringify({
+				sessionId: "other",
+				name: "other",
+				principal: "local.other",
+				homeSocket: join(dir, "other.sock"),
+			}),
+		);
+		if (mode === "selected") put(join(defaultMesh, "mesh.json"), "invalid fallback mesh config");
+		mkdirSync(mesh, { recursive: true });
+		const auth = await createSpaceAuth("prime-fixture");
+		const port = await reserveLoopback();
+		const server = `nats://127.0.0.1:${port}`;
+		await startBroker(dir, auth, port, cleanups);
+		await bootstrapBroker(server, auth);
+		if (mode === "malformed") {
+			writeMeshConfig(defaultMesh, auth, server);
+			put(join(mesh, "mesh.json"), "invalid selected mesh config");
+		} else {
+			writeMeshConfig(mesh, auth, server);
+		}
+		const executable = join(dir, "bin", process.platform === "win32" ? "cotal.cmd" : "cotal");
+		// Transport detection checks for an executable. The SDK, not this sentinel, uses the selected mesh.
+		put(executable, "#!/bin/sh\nexit 91\n");
+		chmodSync(executable, 0o700);
+		const env = {
+			PATH: `${dirname(executable)}${delimiter}${process.env.PATH}`,
+			...(override ? { PI_AGENT_MESH_DIR: mesh } : {}),
+		};
+		const sharedBefore = snapshot(shared);
+		const projectBefore = snapshot(project);
+		const selectedBefore = override ? snapshot(mesh) : undefined;
+		startDaemon(env);
+		const name = "hosted-fixture";
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model", "--name", name], env));
+		const status = JSON.parse(successful(["daemon", "status"], env));
+		expect(status).toMatchObject({ agentMessageTransport: "cotal" });
+		if (mode === "malformed") {
+			expect(status.meshError).toContain(join(mesh, "mesh.json"));
+			assertPreserved(shared, sharedBefore, ["auth.json", "models-store.json"]);
+			expect(snapshot(mesh)).toEqual(selectedBefore);
+			assertPreserved(project, projectBefore);
+			return;
+		}
+		expect(status.meshError).toBeUndefined();
+		const sessionFile = realpathSync(opened.sessionPath);
+		const { id } = JSON.parse(readFileSync(sessionFile, "utf8").split("\n")[0]);
+		const directoryRow = join(mesh, "directory", `${id}.json`);
+		const enrollment = readEnrollment(mesh, id);
+		expect(enrollment?.sessionFile).toBe(sessionFile);
+		expect(JSON.parse(readFileSync(directoryRow, "utf8"))).toEqual({
+			sessionId: id,
+			name,
+			principal: `local.${enrollment?.identity.id}`,
+			homeSocket: join(product, "daemon", "sdk-v1.sock"),
+			idOnly: false,
+		});
+		const ownRows = [
+			directoryRow,
+			join(mesh, "enrollments", `${id}.json`),
+			join(mesh, "enrollments", `${id}.json.lock`, "owner.json"),
+		];
+		assertPreserved(shared, sharedBefore, [
+			"auth.json",
+			"models-store.json",
+			...(override ? [] : ownRows.map((path) => relative(shared, path))),
+		]);
+		assertPreserved(project, projectBefore);
+		if (selectedBefore)
+			assertPreserved(
+				mesh,
+				selectedBefore,
+				ownRows.map((path) => relative(mesh, path)),
+			);
+	});
 
 	it("AC-22: mcp add creates a missing explicitly selected file", () => {
 		const file = join(dir, "selected", "mcp.json");
