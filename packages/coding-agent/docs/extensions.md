@@ -1644,11 +1644,11 @@ pi.sendMessage({
 - `deliverAs` - Delivery mode:
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
-  - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
+  - `"nextTurn"` - Held for the next run. Does not interrupt or start a turn.
 - `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
 
-After the automatic compaction cutoff, messages sent with `triggerTurn: true` stay in context without starting a turn. This includes messages sent by extension commands. A `nextTurn` note still waits for the next eligible input.
+If automatic compaction refuses a request, later messages sent with `triggerTurn: true` stay in context without starting a turn. This includes messages sent by extension commands. A message already queued can enter the run that gets refused, but that run sends no provider request. A `nextTurn` note is added to context with the next run, even if it is refused. Later compaction treats the note like other history.
 
 ### pi.sendUserMessage(content, options?)
 
@@ -1678,7 +1678,7 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message normally starts a turn. After the automatic compaction cutoff, messages sent through `pi.sendUserMessage`, including from extension commands, stay in context without starting a turn. A prompt the user enters directly can start a new turn, including a skill or prompt template the session expands.
+When not streaming, the message normally starts a turn. Once automatic compaction has refused a request, messages sent through `pi.sendUserMessage`, including from extension commands, stay in context without starting another turn. A prompt the user enters directly can start a new turn, including a skill or prompt template the session expands.
 
 When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 

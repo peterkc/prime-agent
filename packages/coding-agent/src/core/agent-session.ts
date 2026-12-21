@@ -485,7 +485,7 @@ export class AgentSession {
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
-	private _agentRunPhase: "idle" | "preparing" | "running" | "post-run" = "idle";
+	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
 	private _pendingManualCompactions = 0;
 	private _agentRunAbortRequested = false;
@@ -493,9 +493,9 @@ export class AgentSession {
 	private _resolveIdleWait: (() => void) | undefined;
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private readonly _steeringMessages = new Map<UserMessage, string>();
+	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private readonly _followUpMessages = new Map<UserMessage, string>();
+	private _followUpMessages: string[] = [];
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -508,10 +508,10 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
 	private readonly _seenToolOutputs = new Set<string>();
-	private readonly _localExtensionMessages = new WeakSet<CustomMessage | UserMessage>();
+	private readonly _extensionUserMessages = new WeakSet<UserMessage>();
 	private _compactionMadeProgress = false;
 	private _unproductiveThresholdCompactions = 0;
-	private _reportedCompactionCutoff = false;
+	private _compactionRefusalRecorded = false;
 	private _pendingThresholdCompactions = 0;
 	private readonly _episodeToolResults = new Set<string>();
 	private readonly _requestInputs = new Map<string, RequestInputKind>();
@@ -955,7 +955,7 @@ export class AgentSession {
 		this._seenToolOutputs.clear();
 		this._compactionMadeProgress = false;
 		this._unproductiveThresholdCompactions = 0;
-		this._reportedCompactionCutoff = false;
+		this._compactionRefusalRecorded = false;
 		this._pendingThresholdCompactions = 0;
 		this._episodeToolResults.clear();
 	}
@@ -1005,7 +1005,7 @@ export class AgentSession {
 		resultOccurrences: Map<string, ResultOccurrence[]>,
 		signal?: AbortSignal,
 	): boolean {
-		if (!this._reportedCompactionCutoff) {
+		if (!this._compactionRefusalRecorded) {
 			// Select genuine results from the prepared transcript before the model transform
 			// can synthesize replies for tool calls whose results the hooks removed.
 			const genuine = this._genuineEpisodeResults(transcript, resultOccurrences);
@@ -1035,26 +1035,9 @@ export class AgentSession {
 		return previous + this._pendingThresholdCompactions >= MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS;
 	}
 
-	private _refuseExtensionOnlyRun(): boolean {
-		if (this._reportedCompactionCutoff) return true;
-		if (!this._compactionCutoffPending()) return false;
-		// A threshold compaction after agent_end may have left the final epoch pending.
-		this._countPendingCompactionEpochs();
-		return this._refuseCompactionContinuation(false);
-	}
-
-	private _refuseLocalExtensionAdmission(): boolean {
-		// A trigger sent during preparation belongs to the starting run. Only finish
-		// a pending cutoff when there is no live request to decide projected progress.
-		switch (this._agentRunPhase) {
-			case "preparing":
-				return false;
-			case "running":
-				return this._reportedCompactionCutoff;
-			case "idle":
-			case "post-run":
-				return this._refuseExtensionOnlyRun();
-		}
+	private _holdsCompactionRun(eligible: boolean): boolean {
+		// Only request projection may record a cutoff. Pending epochs do not hold input.
+		return this._compactionRefusalRecorded && !eligible;
 	}
 
 	private _refuseCompactionContinuation(outsideInputDelivered: boolean): boolean {
@@ -1063,8 +1046,8 @@ export class AgentSession {
 			this._resetCompactionProgress();
 			return false;
 		}
-		if (!this._reportedCompactionCutoff) {
-			this._reportedCompactionCutoff = true;
+		if (!this._compactionRefusalRecorded) {
+			this._compactionRefusalRecorded = true;
 			const notice = customMessage({
 				customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
 				content: "Stopped after three automatic compactions without progress. Send a new prompt to continue.",
@@ -1147,7 +1130,7 @@ export class AgentSession {
 						this._allowCompactionRequest(transcript, model, this._resultOccurrences(projection), signal),
 				);
 			const trigger = [...this._requestInputs.values()].some((kind) => kind !== "note");
-			if (this._reportedCompactionCutoff && !trigger) return update(model, thinkingLevel);
+			if (this._compactionRefusalRecorded && !trigger) return update(model, thinkingLevel);
 			if (!isVirtualModel(model)) {
 				// A follow-up selected by refusal arrives after normal turn preparation.
 				if (this._pendingCompactionCutoffNotice && this._exceedsCompactionThreshold(model, projection)) {
@@ -1394,8 +1377,8 @@ export class AgentSession {
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages.values()],
-			followUp: [...this._followUpMessages.values()],
+			steering: [...this._steeringMessages],
+			followUp: [...this._followUpMessages],
 		});
 	}
 
@@ -1426,7 +1409,7 @@ export class AgentSession {
 
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
-		this._agentRunPhase = "idle";
+		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
 		try {
 			const aborted = this._agentRunAbortRequested;
@@ -1481,8 +1464,19 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			if (this._steeringMessages.delete(event.message) || this._followUpMessages.delete(event.message)) {
+			const messageText = contentText(event.message.content, "");
+			// Check steering queue first
+			const steeringIndex = this._steeringMessages.indexOf(messageText);
+			if (steeringIndex !== -1) {
+				this._steeringMessages.splice(steeringIndex, 1);
 				this._emitQueueUpdate();
+			} else {
+				// Check follow-up queue
+				const followUpIndex = this._followUpMessages.indexOf(messageText);
+				if (followUpIndex !== -1) {
+					this._followUpMessages.splice(followUpIndex, 1);
+					this._emitQueueUpdate();
+				}
 			}
 			// Normalize queued images at delivery, before events and persistence see the message,
 			// so they get the same resize as idle prompts with the current model's limits (#11738).
@@ -1847,12 +1841,12 @@ export class AgentSession {
 
 	/** Whether the session is currently processing an agent run or post-run continuation. */
 	get isStreaming(): boolean {
-		return this._agentRunPhase !== "idle";
+		return this._isAgentRunActive;
 	}
 
 	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
-		return this._agentRunPhase === "idle" && !this.isCompacting;
+		return !this._isAgentRunActive && !this.isCompacting;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -2263,14 +2257,14 @@ export class AgentSession {
 		controlled?: { inputs: readonly SessionInput[]; valid: () => boolean },
 		localSource?: InputSource,
 	): Promise<boolean> {
-		this._agentRunPhase = "preparing";
+		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
 		try {
 			const prepared = await this._prepareRun(triggers, controlled?.inputs, localSource);
 			messages = prepared.messages;
 			if (controlled && !controlled.valid()) {
-				this._agentRunPhase = "idle";
+				this._isAgentRunActive = false;
 				this._runSystemPromptOptions = undefined;
 				prepared.rollback?.();
 				this._flushPendingBashMessages();
@@ -2279,7 +2273,7 @@ export class AgentSession {
 				return false;
 			}
 		} catch (error) {
-			this._agentRunPhase = "idle";
+			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2298,26 +2292,11 @@ export class AgentSession {
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
 		try {
-			this._agentRunPhase = "running";
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
-				this._agentRunPhase = "post-run";
-				let continueRun = await this._handlePostAgentRun();
-				if (this._agentRunAbortRequested) break;
-				if (continueRun && (this._reportedCompactionCutoff || this._compactionCutoffPending())) {
-					continueRun = await this._allowPostRunAtCutoff();
-				}
-				if (!continueRun) {
-					if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
-					if (this._agentRunAbortRequested) break;
-					if (
-						(this._reportedCompactionCutoff || this._compactionCutoffPending()) &&
-						!(await this._allowPostRunAtCutoff())
-					)
-						break;
-				}
-				if (this._agentRunAbortRequested) break;
-				this._agentRunPhase = "running";
+				const continueRun = await this._handlePostAgentRun();
+				if (this._agentRunAbortRequested || (!continueRun && !(await this._runBeforeSettleBoundary()))) break;
+				if (this._agentRunAbortRequested || this._holdsCompactionRun(this.agent.hasQueuedMessages())) break;
 				await this.agent.continue();
 			}
 		} finally {
@@ -2354,7 +2333,7 @@ export class AgentSession {
 		// Host-held nextTurn notes travel with the run but do not trigger it.
 		const anchor =
 			inputs?.findLastIndex((input) =>
-				this._reportedCompactionCutoff ? this._isCompactionResumeTrigger(input) : input.behavior !== "nextTurn",
+				this._compactionRefusalRecorded ? this._isCompactionResumeTrigger(input) : input.behavior !== "nextTurn",
 			) ?? triggers.length - 1;
 		const result = await this._extensionRunner.emitBeforeAgentStart(triggers[anchor], this._baseSystemPromptOptions);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
@@ -2369,7 +2348,7 @@ export class AgentSession {
 		for (const [index, item] of triggers.entries()) {
 			// Normalize images after before_agent_start so the selected model determines their resize profile.
 			const message = item.messageType === "custom" ? item.message : await this._createUserPromptMessage(item);
-			if (message.role === "user" && localSource === "extension") this._localExtensionMessages.add(message);
+			if (message.role === "user" && localSource === "extension") this._extensionUserMessages.add(message);
 			messages.push(message);
 			if (inputs) this._controlledInputs.set(message, inputs[index]);
 		}
@@ -2518,7 +2497,7 @@ export class AgentSession {
 		if (triggers.length === 0) return true;
 		// If preparation consumed all triggering inputs, leave the nextTurn notes with the host.
 		if (runnable.every((input) => input.behavior === "nextTurn")) return false;
-		if (!runnable.some((input) => this._isCompactionResumeTrigger(input)) && this._refuseExtensionOnlyRun()) {
+		if (this._holdsCompactionRun(runnable.some((input) => this._isCompactionResumeTrigger(input)))) {
 			const contextOnly: { input: SessionInput; message: CustomMessage | UserMessage }[] = [];
 			for (const [index, input] of runnable.entries()) {
 				if (input.behavior === "nextTurn") continue;
@@ -2569,7 +2548,14 @@ export class AgentSession {
 					if (trigger.images?.length) this._queuedMessagesWithImages.add(message);
 				}
 				this._controlledInputs.set(message, input);
-				this.agent.steer(message);
+				if (this._holdsCompactionRun(this._isCompactionResumeTrigger(input))) {
+					// The controller injects at turn_end, after the current tool results are saved.
+					if (message.role === "custom") this._appendCustomMessage(message);
+					else {
+						if (this._queuedMessagesWithImages.delete(message)) await this._normalizeQueuedMessageImages(message);
+						this._appendContextOnlyUserMessage(message);
+					}
+				} else this.agent.steer(message);
 			} catch (error) {
 				this._reportNotDelivered(input, { error });
 			}
@@ -2583,7 +2569,7 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (!message || this._reportedCompactionCutoff) return this.agent.hasQueuedMessages();
+		if (!message || this._compactionRefusalRecorded) return this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
@@ -2614,54 +2600,6 @@ export class AgentSession {
 		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
 	}
 
-	private async _allowPostRunAtCutoff(): Promise<boolean> {
-		if (!this.agent.hasQueuedMessages()) return !this._refuseExtensionOnlyRun();
-
-		const { steeringMode, followUpMode } = this.agent;
-		const asContext: (CustomMessage | UserMessage)[] = [];
-		let queueChanged = false;
-		const retain = (message: AgentMessage, view: Map<UserMessage, string>): boolean => {
-			if ((message.role !== "custom" && message.role !== "user") || !this._localExtensionMessages.has(message)) {
-				return true;
-			}
-			asContext.push(message);
-			if (message.role === "user" && view.delete(message)) queueChanged = true;
-			return false;
-		};
-
-		// No Agent loop is active. Peek prefers steering, so add a temporary marker
-		// to distinguish empty steering from follow-ups even when objects are shared.
-		const marker: UserMessage = { role: "user", content: "", timestamp: 0 };
-		this.agent.steeringMode = "all";
-		this.agent.followUpMode = "all";
-		let steering: AgentMessage[];
-		let followUp: AgentMessage[];
-		try {
-			this.agent.steer(marker);
-			steering = this.agent.peekQueuedMessages().filter((message) => message !== marker);
-			this.agent.clearSteeringQueue();
-			followUp = this.agent.peekQueuedMessages();
-			this.agent.clearFollowUpQueue();
-		} finally {
-			this.agent.steeringMode = steeringMode;
-			this.agent.followUpMode = followUpMode;
-		}
-
-		for (const message of steering) if (retain(message, this._steeringMessages)) this.agent.steer(message);
-		for (const message of followUp) if (retain(message, this._followUpMessages)) this.agent.followUp(message);
-
-		if (!this.agent.hasQueuedMessages()) this._refuseExtensionOnlyRun();
-		if (queueChanged) this._emitQueueUpdate();
-		for (const message of asContext) {
-			if (message.role === "custom") this._appendCustomMessage(message);
-			else {
-				if (this._queuedMessagesWithImages.delete(message)) await this._normalizeQueuedMessageImages(message);
-				this._appendContextOnlyUserMessage(message);
-			}
-		}
-		return this.agent.hasQueuedMessages();
-	}
-
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
 		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
 		this._isBeforeSettle = true;
@@ -2675,10 +2613,10 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
 			if (this._abortDuringBeforeSettle) return false;
-			if (this._reportedCompactionCutoff) return this.agent.hasQueuedMessages();
 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
 			if (shouldContinue && !finalContext.canContinue) {
-				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
+				if (result.continue && !this._compactionRefusalRecorded)
+					this._reportInvalidBoundaryContinuation("agent_before_settle");
 				return false;
 			}
 			return shouldContinue;
@@ -2859,7 +2797,7 @@ export class AgentSession {
 		}
 		const trigger = { messageType: "user", prompt: prepared.text, images: prepared.images } as const;
 		const extension = options?.source === "extension";
-		if (extension && this._refuseLocalExtensionAdmission()) {
+		if (this._holdsCompactionRun(!extension)) {
 			await this._keepExtensionPromptAsContext(trigger);
 			preflightResult?.("handled");
 			return;
@@ -2943,7 +2881,7 @@ export class AgentSession {
 			);
 		}
 		const extension = options.source === "extension";
-		if (extension && this._refuseLocalExtensionAdmission()) {
+		if (this._holdsCompactionRun(!extension)) {
 			await this._keepExtensionPromptAsContext({ messageType: "user", prompt: text, images });
 			options.preflightResult?.("handled");
 			return;
@@ -3049,7 +2987,7 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(processedInput.text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		if (source === "extension" && this._refuseLocalExtensionAdmission()) {
+		if (this._holdsCompactionRun(source !== "extension")) {
 			await this._keepExtensionPromptAsContext({
 				messageType: "user",
 				prompt: expandedText,
@@ -3069,8 +3007,8 @@ export class AgentSession {
 	 * Queue a steering message while the agent is running.
 	 * Delivered after the current assistant turn finishes executing its tool calls,
 	 * before the next LLM call.
-	 * Without a host controller, extension input at the automatic compaction cutoff stays in context and returns
-	 * "handled" without starting a turn.
+	 * Without a host controller, newly submitted extension input after a recorded cutoff stays in context and
+	 * returns "handled" without starting a turn.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -3092,8 +3030,8 @@ export class AgentSession {
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
-	 * Without a host controller, extension input at the automatic compaction cutoff stays in context and returns
-	 * "handled" without starting a turn.
+	 * Without a host controller, newly submitted extension input after a recorded cutoff stays in context and
+	 * returns "handled" without starting a turn.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -3122,15 +3060,15 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		this._steeringMessages.push(text);
+		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
-		if (source === "extension") this._localExtensionMessages.add(message);
+		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		if (source === "extension") this._extensionUserMessages.add(message);
 		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this._steeringMessages.set(message, text);
-		this._emitQueueUpdate();
 		this.agent.steer(message);
 	}
 
@@ -3138,15 +3076,15 @@ export class AgentSession {
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[], source?: InputSource): Promise<void> {
+		this._followUpMessages.push(text);
+		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		const message: UserMessage = { role: "user", content, timestamp: Date.now() };
-		if (source === "extension") this._localExtensionMessages.add(message);
+		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		if (source === "extension") this._extensionUserMessages.add(message);
 		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this._followUpMessages.set(message, text);
-		this._emitQueueUpdate();
 		this.agent.followUp(message);
 	}
 
@@ -3206,7 +3144,7 @@ export class AgentSession {
 			const input = {
 				type: "custom",
 				message,
-				triggerTurn: !this._reportedCompactionCutoff && triggerTurn,
+				triggerTurn: !this._holdsCompactionRun(false) && triggerTurn,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
 			const submit = async (admitted?: () => void) => {
@@ -3220,9 +3158,8 @@ export class AgentSession {
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
-		} else if (triggerTurn && !this._refuseLocalExtensionAdmission()) {
+		} else if (triggerTurn && !this._holdsCompactionRun(false)) {
 			if (this.isStreaming) {
-				this._localExtensionMessages.add(appMessage);
 				if (options?.deliverAs === "followUp") this.agent.followUp(appMessage);
 				else this.agent.steer(appMessage);
 			} else if (this._isEmittingAgentSettled) {
@@ -3246,7 +3183,7 @@ export class AgentSession {
 		if (entryId && !this._agentRunAbortRequested) {
 			const userInput =
 				message.role === "user" &&
-				(input?.type === "user" ? input.source !== "extension" : !this._localExtensionMessages.has(message));
+				(input?.type === "user" ? input.source !== "extension" : !this._extensionUserMessages.has(message));
 			if (userInput) {
 				this._resetCompactionProgress();
 				this._requestInputs.set(entryId, "user");
@@ -3293,7 +3230,7 @@ export class AgentSession {
 	): Promise<void> {
 		const message = await this._createUserPromptMessage(trigger);
 		// A fresh prompt may have resumed the session while these images were normalized.
-		if (!this._reportedCompactionCutoff && this.isStreaming) this._pendingCustomMessages.push(message);
+		if (!this._compactionRefusalRecorded && this.isStreaming) this._pendingCustomMessages.push(message);
 		else this._appendContextOnlyUserMessage(message);
 	}
 
@@ -3397,10 +3334,10 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages.values()];
-		const followUp = [...this._followUpMessages.values()];
-		this._steeringMessages.clear();
-		this._followUpMessages.clear();
+		const steering = [...this._steeringMessages];
+		const followUp = [...this._followUpMessages];
+		this._steeringMessages = [];
+		this._followUpMessages = [];
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -3408,17 +3345,17 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.size + this._followUpMessages.size;
+		return this._steeringMessages.length + this._followUpMessages.length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return [...this._steeringMessages.values()];
+		return this._steeringMessages;
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return [...this._followUpMessages.values()];
+		return this._followUpMessages;
 	}
 
 	get resourceLoader(): ResourceLoader {

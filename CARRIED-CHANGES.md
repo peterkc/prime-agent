@@ -608,11 +608,10 @@ New fork-only files are not changes to pi-owned files.
     batch is emitted after request preparation and before the aborted reply.
   - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
     in the shared model-aware projection and keeps new input by session entry.
-    Local extension submissions share one admission check: report a pending
-    cutoff when idle or after the Agent loop, not while preparing a new run.
-    Count a successful threshold epoch before notifying `session_compact`
-    handlers. At the post-run cutoff, keep queued local extension work as context
-    and continue only for ready input.
+    Only request projection records a refusal. After that refusal, one shared
+    check holds extension input as context and allows a new run for eligible
+    input. Count a successful threshold epoch before notifying `session_compact`
+    handlers. Pending `nextTurn` notes never trigger a run.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
   - `packages/coding-agent/src/core/extensions/types.ts` and
@@ -622,6 +621,8 @@ New fork-only files are not changes to pi-owned files.
     earlier count of consecutive compactions without progress. Text the user
     enters, including a skill or template expanded by the session, resets the
     count on delivery.
+  - `packages/coding-agent/docs/sdk.md` explains the `steer` and `followUp`
+    dispositions for new and already queued extension input at the cutoff.
   - `packages/coding-agent/src/core/messages.ts` applies image blocking during
     `convertToLlm`; `packages/coding-agent/src/core/sdk.ts` uses it instead of a
     separate wrapper.

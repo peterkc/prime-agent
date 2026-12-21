@@ -458,7 +458,7 @@ it.each([false, true])("#372 keeps a live extension lookalike without a wake (us
 });
 
 it.each(["custom", "user", "custom in session_compact"] as const)(
-	"#372 keeps a note queued when the third unproductive compaction occurs after agent_end (%s extension input)",
+	"#372 carries a held note across a refused post-run continuation (%s extension input)",
 	async (origin) => {
 		const { faux, runtime } = await models(cutoffModel);
 		const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
@@ -486,7 +486,13 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 			if (type === "turn_start") turns++;
 			if (type === "agent_end") endedRuns++;
 		});
-		const emitAfterRun = () => {
+		const emitAfterRun = async () => {
+			await host.session.sendCustomMessage(
+				{ customType: "held-note", content: "held until real input", display: true },
+				{ deliverAs: "nextTurn" },
+			);
+			expect(turns).toBe(6);
+			expect(faux.state.callCount).toBe(6);
 			if (origin === "user")
 				fixture.hooks.extension!.sendUserMessage("extension context", { deliverAs: "followUp" });
 			else
@@ -494,22 +500,18 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 					{ customType: "extension-trigger", content: "extension context", display: true },
 					{ triggerTurn: true, deliverAs: "followUp" },
 				);
-			fixture.hooks.extension!.sendMessage(
-				{ customType: "held-note", content: "held until real input", display: true },
-				{ deliverAs: "nextTurn" },
-			);
 		};
 		beforeFourthCompaction(fixture, async () => {
 			compactionAfterEnd = endedRuns === 1;
-			if (origin !== "custom in session_compact") emitAfterRun();
+			if (origin !== "custom in session_compact") await emitAfterRun();
 		});
 		if (origin === "custom in session_compact")
-			fixture.hooks.extension!.on("session_compact", ({ reason }) => {
+			fixture.hooks.extension!.on("session_compact", async ({ reason }) => {
 				if (reason !== "threshold" || !compactionAfterEnd || endedRuns !== 1) return;
 				// Hosted admission observes the epoch at settle either way. Sample it inside the hook.
 				// biome-ignore lint/complexity/useLiteralKeys: Test-only access to the private cutoff check.
 				cutoffPendingInHook = host.session["_compactionCutoffPending"]();
-				emitAfterRun();
+				await emitAfterRun();
 			});
 		await host.session.prompt("Read the pages before settling.");
 		await host.inputController.waitForIdle();
@@ -530,10 +532,10 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 			}),
 		).toBe(true);
 		expect(faux.state.callCount).toBe(6);
-		expect(turns).toBe(6);
+		expect(turns).toBe(7);
 		if (origin === "custom in session_compact") expect(cutoffPendingInHook).toBe(true);
 		fixture.assertCutoff();
-		expect(endedRuns).toBe(1);
+		expect(endedRuns).toBe(2);
 		const persisted = (type: string) =>
 			host.session.sessionManager
 				.getEntries()
@@ -550,7 +552,7 @@ it.each(["custom", "user", "custom in session_compact"] as const)(
 								JSON.stringify(entry.message.content).includes("extension context"),
 						);
 		expect(extensionEntries).toHaveLength(1);
-		expect(persisted("held-note")).toHaveLength(0);
+		expect(persisted("held-note")).toHaveLength(1);
 		let served: string[] = [];
 		faux.setResponses([
 			(context) => {

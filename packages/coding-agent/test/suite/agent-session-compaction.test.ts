@@ -582,7 +582,12 @@ describe("AgentSession compaction characterization", () => {
 		"pending cutoff public follow-up",
 		"pending cutoff session_compact",
 		"post-run extension queues",
-		"post-run shared ready message",
+		"post-run ready follow-up",
+		"steer from cutoff notice",
+		"resend after every agent_end",
+		"terminating batch with novel result",
+		"terminating batch with repeated result",
+		"post-run controller-injected extension steer",
 		"fresh prompt pre-run trigger",
 		"typed command before cutoff",
 		"callback command before cutoff",
@@ -617,11 +622,19 @@ describe("AgentSession compaction characterization", () => {
 						? "followUp"
 						: undefined;
 			const compactHook = scenario === "pending cutoff session_compact";
-			const mixedQueues = scenario === "post-run shared ready message";
-			const postRunQueue = scenario === "post-run extension queues" || mixedQueues;
+			const postRunQueue = scenario === "post-run extension queues";
+			const readyFollowUp = scenario === "post-run ready follow-up";
+			const steerFromNotice = scenario === "steer from cutoff notice";
+			const resendOnEnd = scenario === "resend after every agent_end";
+			const terminating = scenario.startsWith("terminating batch");
+			const novelTerminating = scenario === "terminating batch with novel result";
+			const injected = scenario === "post-run controller-injected extension steer";
+			const inputHost = injected ? new TestInputController() : undefined;
+			let repeatResult: ToolResultMessage["content"] = [];
 			const pendingExtension = pendingCommand || publicQueue !== undefined || compactHook || postRunQueue;
 			const preRunTrigger = scenario === "fresh prompt pre-run trigger";
 			const localNote = scenario === "local custom and held note" || pendingExtension || preRunTrigger;
+			const endAtCutoff = localNote || readyFollowUp || steerFromNotice || resendOnEnd || terminating || injected;
 			const typedCommand = scenario === "typed command before cutoff";
 			const callbackCommand = scenario === "callback command before cutoff";
 			const beforeCutoff = typedCommand || callbackCommand;
@@ -632,12 +645,29 @@ describe("AgentSession compaction characterization", () => {
 			let extensionSends = 0;
 			let attempts = 0;
 			let settleRequests = 0;
+			let endResends = 0;
 			const harness = await createHarness({
 				models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
 				settings: { compaction: { keepRecentTokens: 2100, reserveTokens: control ? 0 : 2500 } },
-				initialActiveToolNames: ["read", "write"],
+				inputController: inputHost,
+				initialActiveToolNames: terminating ? ["read", "write", "end_read"] : ["read", "write"],
 				extensionFactories: [
 					(pi) => {
+						if (terminating) {
+							pi.registerTool({
+								name: "end_read",
+								label: "Terminating read",
+								description: "Return a result and end the run",
+								parameters: Type.Object({}),
+								execute: async () => ({
+									content: novelTerminating
+										? [{ type: "text", text: "new terminating result" }]
+										: repeatResult,
+									details: {},
+									terminate: true,
+								}),
+							});
+						}
 						if (pendingCommand || compactHook || beforeCutoff) {
 							pi.registerCommand("forward372", {
 								handler: async (text) => {
@@ -678,13 +708,13 @@ describe("AgentSession compaction characterization", () => {
 									{ customType: "held", content: "local note", display: true },
 									{ deliverAs: "nextTurn" },
 								);
-								if (mixedQueues) {
-									const shared = { role: "user", content: "shared ready input", timestamp: 1000 } as const;
-									harness.session.agent.steer(shared);
-									await harness.session.steer("steering tail");
-									await harness.session.followUp("follow-up head");
-									harness.session.agent.followUp(shared);
-								}
+							}
+							if (readyFollowUp && attempts === 4) {
+								await harness.session.followUp("ready user follow-up");
+								await harness.session.sendCustomMessage(
+									{ customType: "queued-follow", content: "queued extension follow-up", display: true },
+									{ triggerTurn: true, deliverAs: "followUp" },
+								);
 							}
 							if (attempts === (ordinaryAbort ? 1 : 4) && (queued || abortAtCompactionEnd || abortBeforePoll)) {
 								enqueue.resolve();
@@ -710,7 +740,40 @@ describe("AgentSession compaction characterization", () => {
 								);
 								await harness.session.prompt(`/forward372 ${postRunTrigger}`);
 							});
-						pi.on("agent_before_settle", async () => {
+						if (resendOnEnd || injected)
+							pi.on("agent_end", () => {
+								if (++endResends > 3) return; // Bound the witness even if the hold is broken.
+								if (injected && endResends === 1) return;
+								pi.sendMessage(
+									{ customType: "resend-on-end", content: `resend ${endResends}`, display: true },
+									{ triggerTurn: true, deliverAs: "followUp" },
+								);
+							});
+						if (injected)
+							pi.on("turn_end", ({ message }) => {
+								if (message.timestamp !== Number.MAX_SAFE_INTEGER) return;
+								pi.sendMessage(
+									{ customType: "injected-extension", content: "injected at turn end", display: true },
+									{ triggerTurn: true, deliverAs: "steer" },
+								);
+							});
+						pi.on("agent_before_settle", async (event) => {
+							if ((steerFromNotice || terminating) && settleRequests++ === 0) {
+								return {
+									entries: steerFromNotice
+										? [
+												...event.entries,
+												{
+													type: "custom_message",
+													customType: "settle-reminder",
+													content: "one more turn",
+													display: false,
+												},
+											]
+										: event.entries,
+									continue: true,
+								};
+							}
 							if (!forwardedFromCallback && (pendingUser || callbackCommand || publicQueue)) {
 								forwardedFromCallback = true;
 								if (publicQueue) {
@@ -760,6 +823,15 @@ describe("AgentSession compaction characterization", () => {
 				],
 			});
 			harnesses.push(harness);
+			if (injected) {
+				const finish = harness.session.agent.finishTurn;
+				harness.session.agent.finishTurn = async (turn, signal) => {
+					if (turn.message.timestamp === Number.MAX_SAFE_INTEGER) return { action: "end" };
+					const decision = await finish?.(turn, signal);
+					return decision ?? undefined;
+				};
+			}
+			if (readyFollowUp) harness.session.agent.followUpMode = "all";
 			if (routed) {
 				const runtime = harness.session.modelRuntime;
 				harness.session.agent.streamFunction = (model, context, options) =>
@@ -785,6 +857,7 @@ describe("AgentSession compaction characterization", () => {
 			const respond = (context: TranscriptContext) => {
 				compactionsAtRequest.push(harness.eventsOfType("compaction_end").filter((event) => event.result).length);
 				const results = context.messages.filter((message) => message.role === "toolResult");
+				if (terminating && compactionsAtRequest.length === 2) repeatResult = results[0].content;
 				const visible = files.filter((file) =>
 					results.some((message) =>
 						message.content.some((part) => part.type === "text" && part.text.startsWith(`marker-${file} `)),
@@ -797,11 +870,25 @@ describe("AgentSession compaction characterization", () => {
 					return fauxAssistantMessage("seed complete", { timestamp });
 				if (beforeCutoff && compactionsAtRequest.at(-1) === 6)
 					return fauxAssistantMessage("fresh command answer", { timestamp });
-				if (localNote && compactionsAtRequest.length === 6)
-					return fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, { timestamp: Number.MAX_SAFE_INTEGER });
-				if (users.includes(queuedInput) || (mixedQueues && compactionsAtRequest.length > 6)) {
-					return fauxAssistantMessage("queued answer", { timestamp });
+				if (endAtCutoff && compactionsAtRequest.length === 6) {
+					const options = { timestamp: Number.MAX_SAFE_INTEGER };
+					return terminating
+						? fauxAssistantMessage([fauxText("x".repeat(4000)), fauxToolCall("end_read", {})], {
+								...options,
+								stopReason: "toolUse",
+							})
+						: fauxAssistantMessage(`final answer ${"x".repeat(4000)}`, options);
 				}
+				if (users.includes(queuedInput)) return fauxAssistantMessage("queued answer", { timestamp });
+				if (endAtCutoff && !localNote)
+					return compactionsAtRequest.length > 6
+						? fauxAssistantMessage("continued answer", { timestamp })
+						: fauxAssistantMessage(
+								fauxToolCall("read", {
+									path: `${files.find((file) => !visible.includes(file)) ?? "alpha"}.txt`,
+								}),
+								{ stopReason: "toolUse", timestamp },
+							);
 				if (users.includes("other branch input")) return fauxAssistantMessage("branch answer", { timestamp });
 				// The expanded skill includes its path and can change how many requests fit between cuts.
 				if (
@@ -852,6 +939,20 @@ describe("AgentSession compaction characterization", () => {
 					pendingSubmission = harness.session.prompt(`/forward372 ${postRunTrigger}`);
 				});
 			}
+			let noticeSteer: Promise<unknown> | undefined;
+			const callsAtStart: number[] = [];
+			if (steerFromNotice)
+				harness.session.subscribe((event) => {
+					if (event.type === "agent_start") callsAtStart.push(harness.faux.state.callCount);
+					if (
+						event.type !== "message_end" ||
+						event.message.role !== "custom" ||
+						event.message.customType !== COMPACTION_CUTOFF_MESSAGE_TYPE ||
+						noticeSteer
+					)
+						return;
+					noticeSteer = harness.session.steer("steer from the notice");
+				});
 			const initial = "Read alpha, beta and gamma before writing the answer.";
 			const run = harness.session.prompt(initial);
 			if (queued || aborting) {
@@ -888,6 +989,7 @@ describe("AgentSession compaction characterization", () => {
 			await run;
 			await abort;
 			await pendingSubmission;
+			if (inputHost) await inputHost.waitForIdle();
 			if (beforeCutoff) {
 				if (typedCommand) {
 					expect(harness.session.getLastAssistantText()).toBe("seed complete");
@@ -941,18 +1043,12 @@ describe("AgentSession compaction characterization", () => {
 				const userMessages = entries.flatMap((entry) =>
 					entry.type === "message" && entry.message.role === "user" ? [getMessageText(entry.message)] : [],
 				);
-				expect(harness.eventsOfType("agent_start")).toHaveLength(mixedQueues ? 2 : 1);
-				expect(harness.faux.state.callCount).toBe(mixedQueues ? 10 : 6);
-				expect(userMessages).toEqual([
-					initial,
-					"queued extension user",
-					...(mixedQueues ? ["shared ready input", "steering tail", "follow-up head", "shared ready input"] : []),
-				]);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(2);
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(userMessages).toEqual([initial, "queued extension user"]);
 				expect(custom.filter(({ customType }) => customType === "precut-extension")).toHaveLength(1);
 				expect(custom.filter(({ customType }) => customType === "held")).toHaveLength(0);
-				expect(notices()).toHaveLength(mixedQueues ? 0 : 1);
-				expect(harness.session.agent.steeringMode).toBe("one-at-a-time");
-				expect(harness.session.agent.followUpMode).toBe("one-at-a-time");
+				expect(notices()).toHaveLength(1);
 				expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
 				let served: string[] | undefined;
 				harness.setResponses([
@@ -967,6 +1063,41 @@ describe("AgentSession compaction characterization", () => {
 				return;
 			}
 
+			if (endAtCutoff && !localNote) {
+				const resumes = readyFollowUp || steerFromNotice || novelTerminating;
+				expect(harness.faux.state.callCount).toBe(resumes ? 7 : 6);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(steerFromNotice ? 3 : 2);
+				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
+				expect(notices()).toHaveLength(readyFollowUp || novelTerminating ? 0 : 1);
+				if (resumes) expect(harness.session.getLastAssistantText()).toBe("continued answer");
+				if (steerFromNotice) {
+					expect(await noticeSteer).toBe("queued");
+					expect(callsAtStart).toEqual([0, 6, 6]);
+					expect(usersAtRequest[6].filter((text) => text === "steer from the notice")).toHaveLength(1);
+					expect(harness.session.pendingMessageCount).toBe(0);
+				}
+				if (readyFollowUp) {
+					expect(usersAtRequest[6]).toContain("ready user follow-up");
+					expect(usersAtRequest[6]).toContain("queued extension follow-up");
+				}
+				const custom = harness.sessionManager.getEntries().filter((entry) => entry.type === "custom_message");
+				if (resendOnEnd || injected) expect(endResends).toBe(2);
+				if (resendOnEnd)
+					expect(
+						custom.filter((entry) => entry.customType === "resend-on-end").map(({ content }) => content),
+					).toEqual(["resend 1", "resend 2"]);
+				if (injected) {
+					expect(custom.filter((entry) => entry.customType === "injected-extension")).toHaveLength(1);
+					expect(custom.filter((entry) => entry.customType === "resend-on-end")).toHaveLength(1);
+					const action = inputHost!.actions.find(
+						({ input }) => input.type === "custom" && input.message.customType === "injected-extension",
+					);
+					expect(action?.state).toBe("completed");
+					expect(action?.delivered.settled).toBe(true);
+				}
+				return;
+			}
+
 			if (localNote) {
 				expect(harness.faux.state.callCount).toBe(6);
 				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
@@ -975,6 +1106,8 @@ describe("AgentSession compaction characterization", () => {
 						{ customType: "held", content: "local note", display: true },
 						{ deliverAs: "nextTurn" },
 					);
+					expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+					expect(harness.faux.state.callCount).toBe(6);
 					if (!preRunTrigger)
 						await harness.session.sendCustomMessage(
 							{ customType: "live", content: "local trigger", display: true },
@@ -982,8 +1115,9 @@ describe("AgentSession compaction characterization", () => {
 						);
 				}
 				const entries = () => harness.sessionManager.getEntries();
-				expect(harness.eventsOfType("agent_start")).toHaveLength(1);
-				expect(harness.eventsOfType("turn_start")).toHaveLength(6);
+				expect(harness.faux.state.callCount).toBe(6);
+				expect(harness.eventsOfType("agent_start")).toHaveLength(preRunTrigger ? 1 : 2);
+				expect(harness.eventsOfType("turn_start")).toHaveLength(preRunTrigger ? 6 : 7);
 				expect(
 					entries().filter((entry) =>
 						pendingUser || publicQueue
@@ -993,10 +1127,24 @@ describe("AgentSession compaction characterization", () => {
 							: entry.type === "custom_message" && entry.customType === "live",
 					),
 				).toHaveLength(preRunTrigger ? 0 : 1);
-				if (publicQueue) expect(localDisposition).toBe("handled");
+				if (publicQueue) {
+					expect(localDisposition).toBe("queued");
+					expect(await harness.session[publicQueue]("already held", undefined, { source: "extension" })).toBe(
+						"handled",
+					);
+					expect(
+						entries().filter(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "user" &&
+								getMessageText(entry.message) === "already held",
+						),
+					).toHaveLength(1);
+					expect(harness.eventsOfType("agent_start")).toHaveLength(2);
+				}
 				expect(
 					entries().filter((entry) => entry.type === "custom_message" && entry.customType === "held"),
-				).toHaveLength(0);
+				).toHaveLength(pendingExtension || preRunTrigger ? 0 : 1);
 				expect(notices()).toHaveLength(preRunTrigger ? 0 : 1);
 				let served: string[] | undefined;
 				harness.setResponses([
