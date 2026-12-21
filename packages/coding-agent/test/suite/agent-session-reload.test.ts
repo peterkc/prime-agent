@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionBusyError } from "../../src/core/agent-session.js";
 import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
@@ -375,6 +376,100 @@ describe("AgentSession guarded reload", () => {
 			} finally {
 				await internals._ipythonKernelProvisioner.dispose();
 			}
+		});
+	});
+
+	describe("regression #393: canonical direct tool order", () => {
+		function makeTool(name: string) {
+			return {
+				name,
+				label: name,
+				description: `Tool ${name}`,
+				promptGuidelines: [`Guideline for ${name}.`],
+				parameters: Type.Object({}),
+				async execute() {
+					return { content: [{ type: "text" as const, text: "ok" }], details: {} };
+				},
+			};
+		}
+
+		async function captureRequest(h: Harness) {
+			let captured: { toolsJson: string; toolNames: string[]; systemPrompt: string } | undefined;
+			h.setResponses([
+				(context) => {
+					captured = {
+						toolsJson: JSON.stringify(context.tools ?? []),
+						toolNames: (context.tools ?? []).map((t) => t.name),
+						systemPrompt: context.systemPrompt ?? "",
+					};
+					return fauxAssistantMessage("ok");
+				},
+			]);
+			await h.session.prompt("ping");
+			await h.session.waitForIdle();
+			return captured!;
+		}
+
+		it("sorts active tools by code point and keeps request tools and systemPrompt byte-identical across reload, add and toggle", async () => {
+			const root = mkdtempSync(join(tmpdir(), "tool-order-reload-"));
+			roots.push(root);
+			let reverse = false;
+			const loader = makeLoader(root, (pi) => {
+				const names = reverse ? ["tool_a", "tool_z", "tool_m", "tool_B"] : ["tool_z", "tool_B", "tool_m", "tool_a"];
+				for (const name of names) pi.registerTool(makeTool(name));
+				pi.on("session_start", () => {
+					pi.registerTool(makeTool("ask_jev"));
+				});
+			});
+			await loader.reload();
+			const h = await createHarness({ tools: [], resourceLoader: loader, settings: { codemode: false } });
+			harnesses.push(h);
+			await h.session.bindExtensions({ shutdownHandler: () => {} });
+			h.session.setActiveToolsByName(["tool_z", "tool_a", "tool_B", "ask_jev"]);
+
+			const before = await captureRequest(h);
+			expect(before.toolNames).toEqual(["ask_jev", "tool_B", "tool_a", "tool_z"]);
+
+			reverse = true;
+			const api = getApiProvider(h.faux.api)!;
+			await h.session.reload();
+			registerApiProvider(api);
+			h.session.setActiveToolsByName(h.session.getActiveToolNames().filter((n) => n !== "tool_m"));
+			const afterReload = await captureRequest(h);
+			expect(afterReload.toolsJson).toBe(before.toolsJson);
+			expect(afterReload.systemPrompt).toBe(before.systemPrompt);
+
+			// Adding a tool inserts only at its canonical slot; toggling off and back on restores exact bytes.
+			h.session.setActiveToolsByName([...h.session.getActiveToolNames(), "tool_m"]);
+			const withAdded = await captureRequest(h);
+			expect(withAdded.toolNames).toEqual(["ask_jev", "tool_B", "tool_a", "tool_m", "tool_z"]);
+			h.session.setActiveToolsByName(h.session.getActiveToolNames().filter((n) => n !== "tool_a"));
+			h.session.setActiveToolsByName([...h.session.getActiveToolNames(), "tool_a"]);
+			const restored = await captureRequest(h);
+			expect(restored.toolsJson).toBe(withAdded.toolsJson);
+			expect(restored.systemPrompt).toBe(withAdded.systemPrompt);
+		});
+
+		it("keeps context.tools in canonical order when _ensureGoalRuntimeActive inserts ipython", async () => {
+			const root = mkdtempSync(join(tmpdir(), "tool-order-goal-"));
+			roots.push(root);
+			const loader = makeLoader(root, (pi) => {
+				for (const name of ["tool_z", "tool_a"]) pi.registerTool(makeTool(name));
+			});
+			await loader.reload();
+			const h = await createHarness({ resourceLoader: loader, settings: { codemode: false } });
+			harnesses.push(h);
+			h.session.setActiveToolsByName(["tool_z", "tool_a"]);
+			const context = {
+				systemPrompt: h.session.systemPrompt,
+				messages: [],
+				tools: [...h.session.agent.state.tools],
+			};
+			(h.session as unknown as { _ensureGoalRuntimeActive(ctx?: typeof context): void })._ensureGoalRuntimeActive(
+				context,
+			);
+			expect(context.tools.map((t) => t.name)).toEqual(["ipython", "tool_a", "tool_z"]);
+			expect(h.session.getActiveToolNames()).toEqual(["ipython", "tool_a", "tool_z"]);
 		});
 	});
 });

@@ -1783,6 +1783,10 @@ function attributeChildUsage(parentUsage: Usage, childUsage: Usage): void {
 	parentUsage.totalTokens = parentContextTokens;
 }
 
+function compareToolNames(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -3256,8 +3260,9 @@ export class AgentSession {
 			const contextTools = [...(context.tools ?? [])];
 			if (!contextTools.some((tool) => tool.name === "ipython")) {
 				contextTools.push(ipythonTool);
-				context.tools = contextTools;
 			}
+			contextTools.sort((a, b) => compareToolNames(a.name, b.name));
+			context.tools = contextTools;
 		}
 	}
 
@@ -6336,18 +6341,23 @@ export class AgentSession {
 	}
 
 	setActiveToolsByName(toolNames: string[]): void {
-		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		const seenToolNames = new Set<string>();
 		for (const name of toolNames) {
 			if (seenToolNames.has(name)) {
 				continue;
 			}
+			if (this._toolRegistry.has(name)) {
+				seenToolNames.add(name);
+				validToolNames.push(name);
+			}
+		}
+		validToolNames.sort(compareToolNames);
+		const tools: AgentTool[] = [];
+		for (const name of validToolNames) {
 			const tool = this._toolRegistry.get(name);
 			if (tool) {
-				seenToolNames.add(name);
 				tools.push(tool);
-				validToolNames.push(name);
 			}
 		}
 		this.agent.state.tools = tools;

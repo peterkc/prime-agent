@@ -1,0 +1,1 @@
+- Changed active direct tools to be sorted in canonical code-point order by name so reloads, re-registrations and toggles keep prompt-cache prefixes stable; tool order changes once, so the first request after upgrading misses the prompt cache ([#393](https://github.com/peterkc/prime-agent/issues/393)).
