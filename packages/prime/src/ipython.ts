@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
 	ENV_PREFIX,
@@ -25,14 +25,14 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import { kernelSetupHint } from "./kernel-setup.ts";
+import { detectPythonSkills, kernelSetupHint, type PythonSkillSpec } from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
 const schema = Type.Object({
 	code: Type.String({ description: "Python code to execute in the persistent Python REPL." }),
 });
-const bootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
+const baseBootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 const excludedKernelTools = new Set(["ipython", "codemode"]);
@@ -55,6 +55,7 @@ class IpythonKernelProvisioner {
 	private readonly locations: ResolvedLocations;
 	private readonly sessionId: string;
 	private readonly hostHandlers: HostRequestHandlers;
+	private readonly getSkills: () => PythonSkillSpec[];
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
 	private managerPromise?: Promise<ReplKernelManager>;
@@ -65,9 +66,14 @@ class IpythonKernelProvisioner {
 	private stopping = false;
 	private activeCell?: { readonly ctx: ExtensionToolContext; readonly signal: AbortSignal | undefined };
 
-	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
+	constructor(
+		ctx: ExtensionContext,
+		hostHandlers: HostRequestHandlers | undefined,
+		getSkills: () => PythonSkillSpec[],
+	) {
 		this.cwd = ctx.cwd;
 		this.locations = resolveLocations();
+		this.getSkills = getSkills;
 		this.hostHandlers = {
 			...hostHandlers,
 			...mcpHostHandlers(ctx, this.locations.agent.path),
@@ -160,6 +166,16 @@ class IpythonKernelProvisioner {
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
+		const skillNames = this.getSkills().map((skill) => skill.importName);
+		const bootstrapCode =
+			skillNames.length === 0
+				? baseBootstrapCode
+				: [
+						baseBootstrapCode,
+						"from rlm.skill import prepare_skills as _prime_prepare_skills",
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(kernelSetupHint())})`,
+						"del _prime_prepare_skills",
+					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
 		const manager = new ReplKernelManager({
 			orphanJournalParent: this.locations.kernelJournals,
@@ -434,13 +450,24 @@ function createIpythonToolDefinition(
 	};
 }
 
+function sessionPythonSkills(pi: ExtensionAPI): PythonSkillSpec[] {
+	const skills: Array<{ name: string; baseDir: string }> = [];
+	for (const command of pi.getCommands()) {
+		if (command.source !== "skill" || !command.name.startsWith("skill:")) continue;
+		const baseDir = command.sourceInfo.path ? dirname(command.sourceInfo.path) : command.sourceInfo.baseDir;
+		if (!baseDir) continue;
+		skills.push({ name: command.name.slice("skill:".length), baseDir });
+	}
+	return detectPythonSkills(skills);
+}
+
 export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHandlers): void {
 	registerNetworkHooks(pi);
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let stopped = false;
 	function getProvisioner(ctx: ExtensionContext): IpythonKernelProvisioner {
 		if (stopped) throw new Error("Python kernel is shutting down");
-		provisioner ??= new IpythonKernelProvisioner(ctx, hostHandlers);
+		provisioner ??= new IpythonKernelProvisioner(ctx, hostHandlers, () => sessionPythonSkills(pi));
 		return provisioner;
 	}
 	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));

@@ -1,6 +1,7 @@
 import { type ChildProcess, spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,10 +12,25 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ENV_PRODUCT_HOME,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
+import ipython from "../src/ipython.ts";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 import { RESTORE_EXECUTION_TIMEOUT_MS } from "../src/kernel/shared.ts";
 
@@ -398,6 +414,99 @@ it("AC-5 (#256): busy shutdown interrupts the active cell, snapshots prior state
 	} finally {
 		await first.kill();
 		await reopened.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-7: missing declared Python skill fails visibly with setup hint and triggers no installer or network call", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-missing-skill-"));
+	const agentDir = join(dir, "agent");
+	const productDir = join(dir, "product");
+	const binDir = join(dir, "bin");
+	const uvMarker = join(dir, "uv-invoked");
+	const skillDir = join(agentDir, "skills", "missing-tool");
+	mkdirSync(join(skillDir, "src", "missing_tool"), { recursive: true });
+	mkdirSync(productDir, { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+	writeFileSync(
+		join(skillDir, "SKILL.md"),
+		"---\nname: missing-tool\ndescription: Uninstalled Python skill fixture\n---\nUse `import missing_tool`.\n",
+	);
+	writeFileSync(join(skillDir, "pyproject.toml"), '[project]\nname = "missing-tool"\nversion = "0.1.0"\n');
+	writeFileSync(join(skillDir, "src", "missing_tool", "__init__.py"), "def ping():\n    return 'pong'\n");
+	writeFileSync(join(binDir, "uv"), `#!/bin/sh\n: > "${uvMarker}"\nexit 99\n`, { mode: 0o700 });
+
+	vi.stubEnv(`${ENV_PREFIX}_KERNEL_PYTHON`, python);
+	vi.stubEnv(ENV_AGENT_DIR, agentDir);
+	vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+	vi.stubEnv("PATH", binDir);
+	const network = vi.fn(() => {
+		throw new Error("No network is allowed");
+	});
+	vi.stubGlobal("fetch", network);
+	const tcp = vi.spyOn(net, "connect");
+	const secure = vi.spyOn(tls, "connect");
+
+	const faux = fauxProvider();
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(dir, "auth.json"),
+		modelsPath: join(dir, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const runtime = await createAgentSessionRuntime(
+		async ({ sessionManager, sessionStartEvent }) => {
+			const services = await createAgentSessionServices({
+				cwd: dir,
+				agentDir,
+				modelRuntime,
+				settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" }),
+				resourceLoaderOptions: {
+					extensionFactories: [ipython],
+					noExtensions: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+				},
+			});
+			return {
+				...(await createAgentSessionFromServices({
+					services,
+					sessionManager,
+					sessionStartEvent,
+					model: faux.getModel(),
+					tools: ["ipython"],
+				})),
+				services,
+				diagnostics: services.diagnostics,
+			};
+		},
+		{ cwd: dir, agentDir, sessionManager: SessionManager.inMemory(dir) },
+	);
+	try {
+		await runtime.session.bindExtensions({});
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code: "import missing_tool" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await runtime.session.prompt("Import uninstalled Python skill");
+		const result = runtime.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
+		const output = result.content
+			.filter((b) => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		expect(result.isError).toBe(true);
+		expect(output).toContain("ModuleNotFoundError");
+		expect(output).toContain("missing_tool");
+		expect(output).toContain("kernel setup");
+		expect(existsSync(uvMarker)).toBe(false);
+		expect(network).not.toHaveBeenCalled();
+		expect(tcp).not.toHaveBeenCalled();
+		expect(secure).not.toHaveBeenCalled();
+	} finally {
+		await runtime.dispose();
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

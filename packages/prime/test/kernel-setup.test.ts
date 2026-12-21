@@ -13,8 +13,9 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 
 const entry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const runtime = fileURLToPath(new URL("../runtime", import.meta.url));
@@ -151,5 +152,121 @@ describe("kernel setup", () => {
 		expect(result.stdout + result.stderr).not.toMatch(/kernel setup|uv is missing|install.*uv/i);
 		expect(existsSync(log)).toBe(false);
 		expect(existsSync(join(dir, "home", ".pi-agent", "kernel-venv"))).toBe(false);
+	});
+
+	function seedPythonSkill(skillsRoot: string, name: string, returnValue: string) {
+		const importName = name.replaceAll("-", "_");
+		const skillDir = join(skillsRoot, name);
+		mkdirSync(join(skillDir, "src", importName), { recursive: true });
+		writeFileSync(
+			join(skillDir, "SKILL.md"),
+			`---\nname: ${name}\ndescription: Fixture Python skill ${name}\n---\nUse \`import ${importName}\`.\n`,
+		);
+		writeFileSync(
+			join(skillDir, "pyproject.toml"),
+			`[project]\nname = "${name}"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n\n[build-system]\nrequires = ["hatchling==1.33.0"]\nbuild-backend = "hatchling.build"\n\n[tool.hatch.build.targets.wheel]\npackages = ["src/${importName}"]\n`,
+		);
+		writeFileSync(
+			join(skillDir, "src", importName, "__init__.py"),
+			`def ping() -> str:\n    return ${JSON.stringify(returnValue)}\n`,
+		);
+		return skillDir;
+	}
+
+	it("AC-7: explicit kernel setup installs user and trusted project Python skills in native precedence order and skips untrusted project skills", async () => {
+		const agentDir = join(dir, "agent");
+		const projectDir = join(dir, "project");
+		const venvDir = join(dir, "skill-venv");
+		mkdirSync(projectDir, { recursive: true });
+		seedPythonSkill(join(agentDir, "skills"), "sample-tool", "from-user");
+		seedPythonSkill(join(projectDir, ".prime", "agent", "skills"), "untrusted-tool", "from-untrusted");
+
+		const runRealSetup = () =>
+			spawnSync(process.execPath, [entry, "kernel", "setup"], {
+				cwd: projectDir,
+				env: {
+					...process.env,
+					HOME: join(dir, "home"),
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: join(dir, "product"),
+					[venvVariable]: venvDir,
+					UV_OFFLINE: "1",
+				},
+				encoding: "utf8",
+				timeout: 30_000,
+			});
+
+		const first = runRealSetup();
+		expect(first.status, first.stderr || first.stdout).toBe(0);
+
+		const venvPython = join(
+			venvDir,
+			process.platform === "win32" ? "Scripts" : "bin",
+			process.platform === "win32" ? "python.exe" : "python",
+		);
+		const firstKernel = new ReplKernelManager({ python: venvPython, cwd: projectDir, orphanJournalParent: dir });
+		try {
+			await firstKernel.start();
+			const ok = await firstKernel.execute("import sample_tool\nsample_tool.ping()");
+			expect(ok.status, ok.error?.evalue).toBe("ok");
+			expect(ok.result).toBe("'from-user'");
+			const blocked = await firstKernel.execute("import untrusted_tool");
+			expect(blocked.status).toBe("error");
+			expect(blocked.error?.ename).toBe("ModuleNotFoundError");
+		} finally {
+			await firstKernel.kill();
+		}
+
+		// Trust the project and add a project override with the same skill name; project precedence must win.
+		new ProjectTrustStore(agentDir).set(projectDir, true);
+		seedPythonSkill(join(projectDir, ".prime", "agent", "skills"), "sample-tool", "from-project");
+		const second = runRealSetup();
+		expect(second.status, second.stderr || second.stdout).toBe(0);
+
+		const secondKernel = new ReplKernelManager({ python: venvPython, cwd: projectDir, orphanJournalParent: dir });
+		try {
+			await secondKernel.start();
+			const override = await secondKernel.execute(
+				"import sample_tool, untrusted_tool\n(sample_tool.ping(), untrusted_tool.ping())",
+			);
+			expect(override.status, override.error?.evalue).toBe("ok");
+			expect(override.result).toBe("('from-project', 'from-untrusted')");
+		} finally {
+			await secondKernel.kill();
+		}
+	});
+
+	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {
+		const agentDir = join(dir, "agent");
+		const callsLog = join(dir, "uv-calls.log");
+		seedPythonSkill(join(agentDir, "skills"), "alpha-broken", "broken");
+		seedPythonSkill(join(agentDir, "skills"), "beta-good", "good");
+		writeFileSync(
+			join(path, "uv"),
+			`#!/bin/sh
+printf '%s\\n' "$*" >> "${callsLog}"
+if [ "$1" = "sync" ]; then
+  /bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+  : > "$UV_PROJECT_ENVIRONMENT/bin/python"
+  exit 0
+fi
+case "$*" in
+  *alpha-broken*)
+    echo "simulated wheel build error" >&2
+    exit 2
+    ;;
+esac
+exit 0
+`,
+			{ mode: 0o700 },
+		);
+
+		const result = cli(["kernel", "setup"]);
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain("alpha-broken");
+		expect(result.stderr).toContain("simulated wheel build error");
+		const recorded = readFileSync(callsLog, "utf8");
+		expect(recorded).toContain("alpha-broken");
+		expect(recorded).toContain("beta-good");
 	});
 });
