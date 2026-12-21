@@ -95,7 +95,7 @@ function formatErrorDetails(error: unknown): string {
 	return String(error);
 }
 
-async function startCallbackServer(expectedState: string, listenPort: number): Promise<CallbackServerInfo> {
+async function startCallbackServer(expectedState: string): Promise<CallbackServerInfo> {
 	const { createServer } = await getNodeApis();
 
 	return new Promise((resolve, reject) => {
@@ -153,7 +153,7 @@ async function startCallbackServer(expectedState: string, listenPort: number): P
 			reject(err);
 		});
 
-		server.listen(listenPort, CALLBACK_HOST, () => {
+		server.listen(CALLBACK_PORT, CALLBACK_HOST, () => {
 			resolve({
 				server,
 				redirectUri: REDIRECT_URI,
@@ -228,15 +228,13 @@ async function exchangeAuthorizationCode(
  * Login with Anthropic OAuth (authorization code + PKCE)
  */
 export async function loginAnthropic(options: {
-	/** Local bind port only. The registered OAuth redirect URI stays fixed. */
-	callbackListenPort?: number;
 	onAuth: (info: { url: string; instructions?: string }) => void;
 	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 	onProgress?: (message: string) => void;
 	onManualCodeInput?: () => Promise<string>;
 }): Promise<OAuthCredentials> {
 	const { verifier, challenge } = await generatePKCE();
-	const server = await startCallbackServer(verifier, options.callbackListenPort ?? CALLBACK_PORT);
+	const server = await startCallbackServer(verifier);
 
 	let code: string | undefined;
 	let state: string | undefined;
