@@ -29,7 +29,9 @@ New fork-only files are not changes to pi-owned files.
    - `packages/coding-agent/test/session-manager/storage-backend.test.ts`
    - `packages/coding-agent/test/suite/regressions/5661-uppercase-header-values.test.ts` (removed)
   - `packages/coding-agent/docs/sdk.md`
+  - `package-lock.json` (generated Prime bin metadata only)
   - `packages/coding-agent/package.json`
+  - `packages/coding-agent/src/cli/agent-dir-arg.ts`
   - `packages/coding-agent/src/cli/args.ts`
   - `packages/coding-agent/src/cli/auth-command.ts`
   - `packages/coding-agent/src/config.ts`
@@ -54,6 +56,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
   - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/test/agent-dir-arg.test.ts`
   - `packages/coding-agent/test/config-selector.test.ts`
   - `packages/coding-agent/test/config.test.ts`
   - `packages/coding-agent/test/rpc.test.ts`
@@ -64,6 +67,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
   - `packages/coding-agent/test/suite/regressions/7497-session-discovery-symlink.test.ts`
   - `packages/coding-agent/vitest.config.ts`
+  - `packages/evals/src/docker.ts`
   - `packages/evals/src/harness.ts`
   - `packages/evals/test/harness.test.ts`
 - **Reason:** Expose the `pi-agent` identity without displacing `prime-agent`.
@@ -74,15 +78,18 @@ New fork-only files are not changes to pi-owned files.
   early trust decisions during direct session selection. Apply native remember
   choices only once the initial session opens in that project. Do not use shared
   settings to move the transcripts out of the private home. Keep inherited
-  location selectors out of eval runs.
+  location selectors out of eval runs. Docker eval preflight checks the explicitly
+  selected auth file, not the shared default. Reject blank, whitespace-only and
+  NUL-containing `--agent-dir` arguments before changing the selected agent folder.
   Do not run pi startup migrations against shared or project files. Refuse daemon
   commands before dispatch if the client's resolved locations differ. Do not let
   a parent kernel select another product's harness state.
 - **Kind:** required integration.
 - **Removal condition:** Remove the carried path and startup changes when native
   pi provides separate shared configuration and product-state roots, per-location
-  and trusted project selection, and migration-free and settings-preserving startup
-  under those roots. Keep the fork's distinct command and runtime prefix while both
+  and trusted project selection, migration-free and settings-preserving startup,
+  equivalent early agent-directory validation, and Docker eval auth preflight
+  that honors the selected auth file. Keep the fork's distinct command and runtime prefix while both
   products coexist.
 
 ## Change #0: Prime identity

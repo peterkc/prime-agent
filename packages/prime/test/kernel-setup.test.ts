@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,6 +65,15 @@ describe("kernel setup", () => {
 			mkdirSync(join(sharedVenv, "bin"), { recursive: true });
 			const marker = join(sharedVenv, "bin", "python");
 			writeFileSync(marker, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+			writeFileSync(join(sharedVenv, "pyvenv.cfg"), "shared venv marker");
+			const snapshot = () =>
+				readdirSync(sharedVenv, { recursive: true, withFileTypes: true })
+					.map((entry) => {
+						const path = join(entry.parentPath, entry.name);
+						return [path, statSync(path).mode, entry.isFile() ? readFileSync(path, "utf8") : null] as const;
+					})
+					.sort(([a], [b]) => a.localeCompare(b));
+			const before = snapshot();
 			const expected =
 				mode === "override"
 					? join(dir, "custom-venv")
@@ -67,7 +86,7 @@ describe("kernel setup", () => {
 				[ENV_AGENT_DIR]: undefined,
 				[ENV_PRODUCT_HOME]: mode === "product-home" ? join(dir, "alternate") : undefined,
 			});
-			expect(readFileSync(marker, "utf8")).toBe("#!/bin/sh\nexit 0\n");
+			expect(snapshot()).toEqual(before);
 			expect(result.status, result.stderr).toBe(0);
 			expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
 				runtime,
