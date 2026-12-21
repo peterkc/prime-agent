@@ -1785,14 +1785,17 @@ export interface ExtensionAPI {
 	// Actions
 	// =========================================================================
 
-	/** Send a custom message to the session. */
+	/** Send a custom message. While an automatic compaction hold is active, `triggerTurn` does not restart
+	 * the agent. Admission of typed input or eligible native input ends the hold. A `nextTurn` note can be
+	 * carried by a refused run. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): void;
 
 	/**
-	 * Send a user message to the agent. Always triggers a turn.
+	 * Send a user-role message. While the automatic compaction hold is active, new input from an
+	 * extension, including a command handler, stays in context without starting a turn.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
 	 */

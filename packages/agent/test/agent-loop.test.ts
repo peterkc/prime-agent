@@ -8,8 +8,14 @@ import {
 } from "@earendil-works/pi-ai";
 import { arr, obj, str } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
-import { agentLoop, agentLoopContinue, runAgentLoop, runToolCall } from "../src/agent-loop.ts";
-import { setDefaultStreamFn } from "../src/index.ts";
+import {
+	agentLoop,
+	agentLoopContinue,
+	runAgentLoop,
+	runToolCall,
+	withProjectedRequestPolicy,
+} from "../src/agent-loop.ts";
+import { Agent, setDefaultStreamFn } from "../src/index.ts";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -1577,6 +1583,205 @@ describe("agentLoop with AgentMessage", () => {
 
 		expect(prepareCalls).toBe(1);
 	});
+
+	it("#372 ends a refused request without contacting the provider or emitting a reply", async () => {
+		const prompt = createUserMessage("prompt");
+		const events: AgentEvent[] = [];
+		let calls = 0;
+		const messages = await runAgentLoop(
+			[prompt],
+			{ messages: [], tools: [] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				prepareRequest: () => withProjectedRequestPolicy({}, () => false),
+			},
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				calls++;
+				throw new Error("refused request reached the provider");
+			},
+		);
+
+		expect(calls).toBe(0);
+		expect(messages).toEqual([prompt]);
+		expect(events.filter((event) => event.type === "message_end").map((event) => event.message)).toEqual([prompt]);
+		expect(events.at(-1)).toEqual({ type: "agent_end", messages: [prompt] });
+	});
+
+	it("#372 resumes late steering after refusal without preparing or starting the turn twice", async () => {
+		const steering = createUserMessage("late steering");
+		const events: AgentEvent[] = [];
+		const dispatches: boolean[] = [];
+		let prepareNextCalls = 0;
+		let requestPreparations = 0;
+		let queued: AgentMessage[] = [];
+		await runAgentLoop(
+			[createUserMessage("prompt")],
+			{ messages: [], tools: [] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				prepareNextTurn: () => {
+					prepareNextCalls++;
+					return undefined;
+				},
+				finishTurn: () => (dispatches.length === 1 ? { action: "continue" } : undefined),
+				prepareRequest: () => {
+					if (++requestPreparations !== 2) return;
+					queued = [steering];
+					return withProjectedRequestPolicy({}, () => false);
+				},
+				getSteeringMessages: async () => queued.splice(0),
+			},
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			(_model, context) => {
+				dispatches.push(context.messages.includes(steering));
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() =>
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					}),
+				);
+				return stream;
+			},
+		);
+		expect(dispatches).toEqual([false, true]);
+		expect(requestPreparations).toBe(3);
+		expect(prepareNextCalls).toBe(1);
+		expect(
+			events.map((event) => event.type).filter((type) => type.startsWith("turn_") || type === "agent_end"),
+		).toEqual(["turn_start", "turn_end", "turn_start", "turn_end", "agent_end"]);
+	});
+
+	it.each(["blocked context", "prepareRequest", "prepareStreamContext"] as const)(
+		"#372 ordinary abort preserves steering order: %s",
+		async (point) => {
+			const steer = createUserMessage("steer on abort");
+			const hookStarted = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const requests: Message[][] = [];
+			let preparation: AgentMessage[] | undefined;
+			const agent = new Agent({
+				initialState: { model: createModel() },
+				finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
+				prepareNextTurn: () => {
+					if (point !== "blocked context") agent.steer(steer);
+					agent.abort();
+					return undefined;
+				},
+				prepareRequest: ({ context }, signal) => {
+					if (signal?.aborted && point === "prepareRequest") {
+						preparation = context.messages.slice();
+						signal.throwIfAborted();
+					}
+					return undefined;
+				},
+				transformContext: async (messages, signal) => {
+					if (signal?.aborted) {
+						preparation = messages.slice();
+						if (point === "prepareStreamContext") signal.throwIfAborted();
+						hookStarted.resolve();
+						await releaseHook.promise;
+					}
+					return messages;
+				},
+				streamFn: (_model, { messages }, options) => {
+					requests.push(messages);
+					const stream = createAssistantMessageEventStream();
+					if (options?.signal?.aborted) {
+						stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
+					} else {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+					}
+					return stream;
+				},
+			});
+			const run = agent.prompt("prompt");
+			if (point === "blocked context") {
+				try {
+					await Promise.race([
+						hookStarted.promise,
+						run.then(() => {
+							throw new Error("context hook did not run");
+						}),
+					]);
+					agent.steer(steer);
+				} finally {
+					releaseHook.resolve();
+				}
+			}
+			await run;
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			if (point === "blocked context") {
+				expect(agent.peekQueuedMessages()).toEqual([steer]);
+				expect(preparation).not.toContain(steer);
+				expect(requests).toHaveLength(2);
+				expect(requests[1]).not.toContain(steer);
+				expect(agent.state.messages).not.toContain(steer);
+			} else {
+				expect(agent.peekQueuedMessages()).toEqual([]);
+				expect(preparation?.at(-1)).toBe(steer);
+				expect(requests).toHaveLength(1);
+				expect(agent.state.messages.at(-2)).toBe(steer);
+			}
+		},
+	);
+
+	it.each(["append", "clear"] as const)(
+		"#372 a cutoff candidate allowed after abort preserves steering (%s)",
+		async (update) => {
+			const beforePoll = createUserMessage("queued during compaction");
+			const afterPoll = createUserMessage("queued during context preparation");
+			const requests: boolean[] = [];
+			const agent = new Agent({
+				initialState: { model: createModel() },
+				steeringMode: "all",
+				finishTurn: () => (requests.length === 1 ? { action: "continue" } : undefined),
+				prepareNextTurn: () => {
+					agent.steer(beforePoll);
+					agent.abort();
+					return { [Symbol.for("prime.compactionCutoff.pending")]: true, model: createModel() };
+				},
+				prepareRequest: (_request, signal) =>
+					signal?.aborted ? withProjectedRequestPolicy({}, () => true) : undefined,
+				transformContext: async (messages, signal) => {
+					if (signal?.aborted) {
+						if (update === "clear") agent.clearSteeringQueue();
+						agent.steer(afterPoll);
+					}
+					return messages;
+				},
+				streamFn: (_model, _context, options) => {
+					const aborted = options?.signal?.aborted === true;
+					requests.push(aborted);
+					const stream = createAssistantMessageEventStream();
+					if (aborted) {
+						stream.push({ type: "error", reason: "aborted", error: createAssistantMessage([], "aborted") });
+					} else {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage([]) });
+					}
+					return stream;
+				},
+			});
+
+			await agent.prompt("prompt");
+			expect(requests).toEqual([false, true]);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			if (update === "clear") expect(agent.state.messages).not.toContain(beforePoll);
+			else expect(agent.state.messages.at(-2)).toBe(beforePoll);
+			expect(agent.state.messages).not.toContain(afterPoll);
+			expect(agent.peekQueuedMessages()).toEqual([afterPoll]);
+		},
+	);
 
 	it("does not poll steering after prepareRequest", async () => {
 		const queued: AgentMessage[] = [];

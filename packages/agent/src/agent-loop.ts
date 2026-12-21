@@ -4,26 +4,31 @@
  */
 
 import {
+	type Api,
 	type AssistantMessage,
 	type ClientIdentity,
 	EventStream,
 	getCurrentTools,
 	getToolStateChanges,
+	type Model,
 	mergeClientIdentity,
 	normalizeContext,
 	PI_ATTRIBUTION,
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
+	type TranscriptContext,
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
+import { reserveSteering } from "./steering-reservation.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRequestUpdate,
 	AgentTool,
 	AgentToolCall,
 	AgentToolCallOutcome,
@@ -33,6 +38,18 @@ import type {
 } from "./types.ts";
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
+
+type ProjectedRequestPolicy = (context: TranscriptContext, model: Model<Api>) => boolean;
+const projectedRequestPolicies = new WeakMap<AgentRequestUpdate, ProjectedRequestPolicy>();
+
+/** @internal Prime fork request policy. The update and provider contracts carry no policy field. */
+export function withProjectedRequestPolicy(
+	update: AgentRequestUpdate,
+	policy: ProjectedRequestPolicy,
+): AgentRequestUpdate {
+	projectedRequestPolicies.set(update, policy);
+	return update;
+}
 
 /**
  * Request identity of agent loops: pi-ai's defaults with provider attribution to pi. `AgentLoopConfig.identity`
@@ -181,6 +198,14 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	const appendTurnMessages = async (messages: AgentMessage[]) => {
+		for (const message of messages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+			currentContext.messages.push(message);
+			newMessages.push(message);
+		}
+	};
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -191,6 +216,7 @@ async function runLoop(
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
+			let claimSteering: (() => AgentMessage[]) | undefined;
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
@@ -211,18 +237,24 @@ async function runLoop(
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
 				// otherwise one-at-a-time mode would deliver two messages in this turn.
 				if (pendingMessages.length === 0) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
+					// An already-aborted turn at a pending cutoff may be refused. Reserve only
+					// the batch available now. All other turns keep the ordinary drain here.
+					if (
+						signal?.aborted &&
+						nextTurnSnapshot &&
+						Object.hasOwn(nextTurnSnapshot, Symbol.for("prime.compactionCutoff.pending")) &&
+						config.getSteeringMessages
+					) {
+						claimSteering = reserveSteering.get(config.getSteeringMessages)?.();
+					}
+					if (!claimSteering) pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
 				await emit({ type: "turn_start" });
 			}
 
 			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
-			}
+			const turnMessages = declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages]);
+			if (turnMessages.length > 0) await appendTurnMessages(turnMessages);
 			pendingMessages = [];
 
 			const requestUpdate = await config.prepareRequest?.(
@@ -247,8 +279,31 @@ async function runLoop(
 				};
 			}
 
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const transcript = await prepareStreamContext(currentContext, config, signal);
+			const policy = requestUpdate && projectedRequestPolicies.get(requestUpdate);
+			if (policy?.(transcript, config.model) === false) {
+				if (signal?.aborted) {
+					await emit({ type: "agent_end", messages: newMessages });
+					return;
+				}
+				// A refusal ends the continuation, not inputs queued while preparation ran.
+				// Reuse the open turn for those inputs, without repeating preparation or turn_start.
+				lastCompletedTurn = undefined;
+				pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (pendingMessages.length > 0) continue;
+				break;
+			}
+
+			const reserved = claimSteering?.();
+			if (reserved?.length) await appendTurnMessages(declareToolChanges(currentContext, reserved));
+			const message = await streamAssistantResponse(
+				currentContext,
+				config,
+				signal,
+				emit,
+				streamFunction,
+				transcript,
+			);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -383,28 +438,26 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
-/**
- * Stream an assistant response from the LLM.
- * This is where AgentMessage[] gets transformed to Message[] for the LLM.
- */
+async function prepareStreamContext(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	signal: AbortSignal | undefined,
+): Promise<TranscriptContext> {
+	const messages = config.transformContext
+		? await config.transformContext(context.messages, signal)
+		: context.messages;
+	return normalizeContext({ messages: await config.convertToLlm(messages) });
+}
+
+/** Stream an assistant response from the LLM using the prepared transcript. */
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
+	llmContext: TranscriptContext,
 ): Promise<AssistantMessage> {
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	let messages = context.messages;
-	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
-	}
-
-	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
-	const llmMessages = await config.convertToLlm(messages);
-
-	const llmContext = normalizeContext({ messages: llmMessages });
-
 	// Resolve API key (important for expiring tokens)
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;

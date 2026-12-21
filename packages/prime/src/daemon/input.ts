@@ -21,6 +21,15 @@ export type HeartbeatActivity = Pick<
 >;
 
 const sessionDisposed = new Error("Session disposed");
+const compactionResumeInput = Symbol.for("peterkc/prime-agent.compaction-resume-input");
+
+/** Internal admission marker; never serialized with held input or a transcript. */
+export function markCompactionResumeInput<T extends SessionInput>(input: T): T {
+	if (input.type === "custom" && input.triggerTurn && input.behavior !== "nextTurn") {
+		Object.defineProperty(input, compactionResumeInput, { value: true });
+	}
+	return input;
+}
 
 type Disposition = Awaited<InputTicket["accepted"]>;
 function deferred<T>() {
@@ -207,7 +216,9 @@ export class DaemonInput implements SessionInputController {
 		if (pending >= 20)
 			throw new Error(`Target session has too many pending messages: ${pending} unfinished, limit is 20`);
 		const queued = this.running !== undefined || this.paused || this.port.busy();
-		const ticket = this.admit({ type: "custom", message, triggerTurn: true, behavior: "steer" });
+		const ticket = this.admit(
+			markCompactionResumeInput({ type: "custom", message, triggerTurn: true, behavior: "steer" }),
+		);
 		if (queued) return "queued";
 		// Steering admission alone is not proof that the idle recipient received it.
 		return Promise.race([
@@ -223,7 +234,11 @@ export class DaemonInput implements SessionInputController {
 	/** Broker custody ends only when pi reports its durable host append. */
 	async admitCotal(message: Extract<SessionInput, { type: "custom" }>["message"], behavior: "steer" | "followUp") {
 		if (this.pendingAgentMessages(message) >= 20) throw new Error("Target session has too many pending messages");
-		const ticket = this.admitLocal({ type: "custom", message, triggerTurn: true, behavior }, randomUUID(), true);
+		const ticket = this.admitLocal(
+			markCompactionResumeInput({ type: "custom", message, triggerTurn: true, behavior }),
+			randomUUID(),
+			true,
+		);
 		await ticket.delivered;
 	}
 	/** Capture outside activity before claiming a tick, so its own prompts cannot defer siblings. */
@@ -252,7 +267,7 @@ export class DaemonInput implements SessionInputController {
 		for (const a of this.actions.values()) if (a.custody.id === key && !isWritten(a)) return false;
 		const input = prepare();
 		if (!input) return false;
-		await this.admitLocal(input, key).accepted;
+		await this.admitLocal(markCompactionResumeInput(input), key).accepted;
 		return true;
 	}
 	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
@@ -387,7 +402,7 @@ export class DaemonInput implements SessionInputController {
 			let ticket: InputTicket;
 			try {
 				// Pi takes display as given at runtime, even when an untyped extension omits it.
-				ticket = this.admitLocal(item.input as SessionInput, item.id);
+				ticket = this.admitLocal(markCompactionResumeInput(item.input as SessionInput), item.id);
 			} catch (error) {
 				lease.assertHeld();
 				writeAtomic(path, JSON.stringify(held.items.slice(index)));
@@ -439,6 +454,12 @@ export class DaemonInput implements SessionInputController {
 				);
 				if (!chargeMiss) {
 					if (this.suspended === "restart") return;
+					// Pi already started and appended this context-only trigger. Only the held notes remain.
+					if (isWritten(trigger)) {
+						trigger.completed.resolve();
+						this.actions.delete(trigger.input);
+						continue;
+					}
 					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 					for (const a of this.injected) this.notDelivered(a.input, { error });
 					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error });

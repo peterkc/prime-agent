@@ -591,3 +591,55 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** intentional difference
 - **Removal condition:** Remove when `next` moves to a pi release whose Chord
   tests replace these rows, as upstream `main` did in `9f793c0398`.
+
+## Automatic compaction cutoff (#372)
+
+- **Files:**
+  - `packages/agent/src/agent-loop.ts` applies the fork request policy after
+    context hooks and conversion. Its `@internal` package export
+    `withProjectedRequestPolicy` associates the policy with a request update.
+    The base steering poll stays in place. When the cutoff is pending,
+    `packages/coding-agent/src/core/agent-session.ts` marks the next-turn
+    snapshot with the non-enumerable own property
+    `Symbol.for("prime.compactionCutoff.pending")`. Preserve the snapshot itself;
+    a spread copy drops the marker. Only if aborted at the poll do
+    `packages/agent/src/agent.ts` and `packages/agent/src/steering-reservation.ts`
+    reserve its current batch. Refusal leaves it queued. If allowed, only that
+    batch is emitted after request preparation and before the aborted reply.
+  - `packages/coding-agent/src/core/agent-session.ts` observes threshold progress
+    in the shared model-aware projection and keeps new input by session entry.
+    Only request projection records a refusal. While held, extension input stays
+    in context. Admission of user input or eligible native input ends the hold.
+    If that queued input is withdrawn, the hold applies again unless a separate
+    eligible run is starting. A held-context flush accounts for local input
+    preparation before settling. Count a
+    successful threshold epoch before notifying `session_compact` handlers.
+    Only threshold compactions count. Overflow recovery keeps its separate
+    one-retry guard. A refusal ends an active retry as unsuccessful. A refused
+    request can emit `turn_start` without `turn_end` and still runs context
+    hooks once. Pending `nextTurn` notes never trigger a run.
+  - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
+    admitted input batch together when selecting an automatic cut.
+  - `packages/coding-agent/src/core/extensions/types.ts` and
+    `packages/coding-agent/docs/extensions.md` describe the cutoff behavior:
+    extension-forwarded input, including from commands, stays in context
+    without restarting the stopped chain. A run started by a command shares the
+    earlier count of consecutive compactions without progress. Text the user
+    enters, including a skill or template expanded by the session, resets the
+    count on delivery.
+  - `packages/coding-agent/docs/sdk.md` explains the `steer` and `followUp`
+    dispositions for new and already queued extension input at the cutoff.
+  - `packages/coding-agent/src/modes/print-mode.ts` sends the cutoff notice to
+    stderr in text mode.
+  - `packages/agent/test/agent-loop.test.ts`,
+    `packages/coding-agent/test/print-mode.test.ts`, and
+    `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
+- **Reason:** Stop an automatic compaction and reread loop without ending the
+  user's ability to send a new prompt or deliver already queued input.
+- **Accepted risk (R5):** Extension or SDK code that keeps resending, replays
+  message objects, continues from handlers or writes directly into Agent queues
+  after a refusal can keep refused runs going or buy another compaction budget.
+- **Kind:** intentional difference
+- **Removal condition:** Remove when pi ships an equivalent automatic
+  compaction cycle cap and preserves admitted user and native daemon inputs
+  at the cutoff without treating live extension messages as new work.

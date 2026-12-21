@@ -36,6 +36,7 @@ import * as childStorage from "../../src/daemon/storage.ts";
 import { childSessionPath, readChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
+import { beforeFourthCompaction, cutoffFixture, cutoffModel } from "./compaction-fixture.ts";
 
 const provider = "faux-rlm";
 const parentModel = `${provider}/parent`;
@@ -112,8 +113,14 @@ async function supervisor(real = false) {
 	return { start, stop };
 }
 
-async function modelFixture() {
-	const faux = fauxProvider({ provider, models: [{ id: "parent" }, { id: "child", reasoning: true }] });
+async function modelFixture(parent: Partial<typeof cutoffModel> = {}) {
+	const faux = fauxProvider({
+		provider,
+		models: [
+			{ id: "parent", ...parent },
+			{ id: "child", reasoning: true },
+		],
+	});
 	const runtime = await ModelRuntime.create({
 		authPath: join(agent, "auth.json"),
 		modelsPath: join(agent, "models.json"),
@@ -145,10 +152,18 @@ function payload(text: string): unknown {
 const py = (code: string) =>
 	`import json\nfrom dataclasses import asdict\ndef pack(value):\n    return json.dumps(value, default=str)\n${code}`;
 
-async function host(options: { depth?: number; inherited?: number; settings?: Record<string, unknown> } = {}) {
+async function host(
+	options: {
+		depth?: number;
+		inherited?: number;
+		settings?: Record<string, unknown>;
+		beforeOpen?: (faux: ReturnType<typeof fauxProvider>) => void;
+	} = {},
+) {
 	setSettings(options.settings);
 	await supervisor();
-	const { faux, runtime } = await modelFixture();
+	const { faux, runtime } = await modelFixture(options.beforeOpen ? cutoffModel : {});
+	options.beforeOpen?.(faux);
 	const descriptor = { activeSessionId: randomUUID(), cwd: dir, sessionPath: join(dir, "lead.jsonl"), name: "lead" };
 	const open = async (
 		create?: { depth: number; maxDepth?: number },
@@ -1470,6 +1485,114 @@ print('RESULT=' + pack([rejected, by_name.session_name, deleted.session_name]))`
 	});
 });
 
+it.each(["idle", "routed", "re-emitted"] as const)("#372 native RLM child-terminal notice: %s", async (arrival) => {
+	let fixture!: ReturnType<typeof cutoffFixture>;
+	const f = await host({
+		beforeOpen: (faux) => {
+			fixture = cutoffFixture(dir, agent, faux, arrival === "routed", cleanups);
+		},
+	});
+	await f.runtime.setRuntimeApiKey(provider, "faux-fixture-key");
+	await f.close("restart");
+	let target = await reopenForHostRequests(f);
+	await fixture.bind(target);
+	const path = f.descriptor.sessionPath;
+	const marker = "[child-exited: no-reply child:worker-372]";
+	const notices = () =>
+		target.session.sessionManager
+			.getEntries()
+			.flatMap((entry) =>
+				entry.type === "custom_message" && entry.customType === "rlm_child_terminal_notice" ? [entry.content] : [],
+			);
+	const childStarted = Promise.withResolvers<void>();
+	const releaseChild = Promise.withResolvers<void>();
+	cleanups.push(releaseChild.resolve);
+	f.faux.setResponses([
+		async () => {
+			childStarted.resolve();
+			await releaseChild.promise;
+			return fauxAssistantMessage("child result");
+		},
+	]);
+	let notice = Promise.withResolvers<void>();
+	const admit = DaemonInput.prototype.admit;
+	const admitted = vi.spyOn(DaemonInput.prototype, "admit").mockImplementation(function (this: DaemonInput, input) {
+		const ticket = admit.call(this, input);
+		if (
+			this === target.inputController &&
+			input.type === "custom" &&
+			input.message.customType === "rlm_child_terminal_notice"
+		)
+			notice.resolve();
+		return ticket;
+	});
+	const write = childStorage.writeChildLedger;
+	const acked: string[] = [];
+	const persisted = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+		write(lease, records);
+		if (lease.sessionPath !== path) return;
+		for (const record of records) {
+			if (record.name !== "worker-372" || record.status !== "done" || record.noticePending) continue;
+			expect(readFileSync(path, "utf8")).toContain(marker);
+			acked.push(record.id);
+		}
+	});
+	try {
+		const child = await target.rlm.handlers["rlm.run"]({
+			prompt: "child work",
+			kwargs: { name: "worker-372", model: childModel },
+		});
+		await childStarted.promise;
+		fixture.arm();
+		let recover: (() => void) | undefined;
+		if (arrival === "re-emitted") {
+			target.inputController.suspend("user-stop");
+			releaseChild.resolve();
+			await notice.promise;
+			expect(readChildLedger(path)).toMatchObject([{ status: "done", noticePending: { name: "worker-372" } }]);
+			expect(terminalNotices(target.session)).toEqual([]);
+			await target.close("restart");
+			const held = `${path}.held-inputs.json`;
+			expect(JSON.parse(readFileSync(held, "utf8"))).toMatchObject([
+				{ input: { message: { content: expect.stringContaining(marker) } } },
+			]);
+			// Simulate a restart after the terminal ledger write but before a held-row snapshot.
+			rmSync(held);
+			notice = Promise.withResolvers<void>();
+			target = await reopenForHostRequests(f, undefined, (resume) => {
+				recover = resume;
+			});
+			await fixture.bind(target);
+		}
+		fixture.resumeBy(marker);
+		if (arrival === "routed")
+			beforeFourthCompaction(fixture, async () => {
+				releaseChild.resolve();
+				await notice.promise;
+				expect(terminalNotices(target.session)).toEqual([]);
+				expect(acked).toEqual([]);
+			});
+		await target.session.prompt("Read all three files before answering.");
+		if (arrival !== "routed") {
+			fixture.assertCutoff();
+			expect(fixture.requests).toHaveLength(6);
+			if (arrival === "re-emitted") recover!();
+			else releaseChild.resolve();
+		}
+		await notice.promise;
+		await target.inputController.waitForIdle();
+		fixture.expectInput(marker);
+		fixture.assertCutoff();
+		expect(notices()).toEqual([expect.stringContaining(marker)]);
+		expect(readChildLedger(path)[0].noticePending).toBeUndefined();
+		expect(acked).toEqual([(child as { rlm_child_id: string }).rlm_child_id]);
+	} finally {
+		releaseChild.resolve();
+		admitted.mockRestore();
+		persisted.mockRestore();
+	}
+});
+
 const requestBeforeSpy = request;
 function terminalNotices(session: AgentSession) {
 	return session.messages.flatMap((entry) =>
@@ -1497,12 +1620,17 @@ async function reopenWithNotice(f: Awaited<ReturnType<typeof host>>) {
 	return reopened;
 }
 
-async function reopenForHostRequests(f: Awaited<ReturnType<typeof host>>, schedule?: Parameters<typeof f.open>[1]) {
+async function reopenForHostRequests(
+	f: Awaited<ReturnType<typeof host>>,
+	schedule?: Parameters<typeof f.open>[1],
+	holdRecovery?: (resume: () => void) => void,
+) {
 	const recover = RlmHost.prototype.recover;
 	let rlm!: RlmHost;
 	const spy = vi.spyOn(RlmHost.prototype, "recover").mockImplementation(function (this: RlmHost, ...args) {
 		rlm = this;
-		return recover.apply(this, args);
+		if (holdRecovery) holdRecovery(() => recover.apply(this, args));
+		else recover.apply(this, args);
 	});
 	try {
 		return { ...(await f.open(undefined, schedule)), rlm };

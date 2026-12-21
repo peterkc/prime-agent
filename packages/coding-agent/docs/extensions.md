@@ -1644,9 +1644,13 @@ pi.sendMessage({
 - `deliverAs` - Delivery mode:
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
-  - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
-- `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). Without it, an idle session stores the message without starting a turn.
+  - `"nextTurn"` - Held for the next run. Does not interrupt or start a turn.
+- `triggerTurn: true` - Normally starts a turn when the agent is idle. It applies to `"steer"` and `"followUp"`, not `"nextTurn"`.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
+
+After automatic compaction refuses a request, extension messages stay in context without starting a turn while the hold is active. Admission of typed input (including skill or prompt-template expansion), or eligible native input from a host, ends the hold. A message already queued can enter the refused run, but that run sends no provider request. A `nextTurn` note never starts a run. It is added to context with the next run, even if that run is refused. Later compaction treats the note like other history.
+
+Accepted risk (R5): The hold does not protect against extension or SDK code that repeatedly submits work or requests continuation from handlers, replays message objects, or writes directly into Agent queues after a refusal.
 
 ### pi.sendUserMessage(content, options?)
 
@@ -1676,7 +1680,9 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
   - `"followUp"` - Waits for agent to finish all tools
 - `expandPromptTemplates` - Dispatch extension commands and expand skill commands and prompt templates. Defaults to `false`.
 
-When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
+When not streaming, the message normally starts a turn. While the automatic compaction hold is active, messages sent through `pi.sendUserMessage`, including from extension commands, stay in context without starting another turn. A prompt the user enters directly can start a new turn, including a skill or prompt template the session expands.
+
+When streaming without `deliverAs`, the message is rejected and Pi reports an extension error.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 
@@ -1753,7 +1759,7 @@ Labels persist in the session and survive restarts. Use them to mark important p
 
 ### pi.registerCommand(name, options)
 
-Register a command.
+Register a command. The no-progress count is the number of consecutive automatic compactions without new tool output or a confirmed file write. A run started by an extension command shares the earlier count, even when the user typed the command. A typed prompt resets the count when delivered. While the automatic compaction hold is active, input forwarded by extension commands stays in context without starting a turn.
 
 If multiple extensions register the same command name, Pi keeps them all and assigns numeric invocation suffixes in load order, for example `/review:1` and `/review:2`.
 

@@ -30,6 +30,7 @@ import { SessionHeartbeats, scheduledJobsPath } from "../../src/daemon/heartbeat
 import { DaemonInput, type HeartbeatActivity } from "../../src/daemon/input.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { openHostedSession } from "../../src/daemon/worker.ts";
+import { beforeFourthCompaction, cutoffFixture, cutoffModel } from "./compaction-fixture.ts";
 
 const start = Date.parse("2026-01-01T12:34:00Z");
 const venv = `${ENV_PREFIX}_KERNEL_VENV`;
@@ -100,9 +101,18 @@ class InputProbe extends DaemonInput {
 	}
 }
 
-async function open(name = "root", create = true, inputController?: DaemonInput) {
+async function open(
+	name = "root",
+	create = true,
+	inputController?: DaemonInput,
+	beforeOpen?: (faux: ReturnType<typeof fauxProvider>) => void,
+) {
 	const path = join(dir, `${name}.jsonl`);
-	const faux = fauxProvider({ provider: "faux-heartbeat", models: [{ id: "echo" }] });
+	const faux = fauxProvider({
+		provider: "faux-heartbeat",
+		models: [{ id: "echo", ...(beforeOpen ? cutoffModel : {}) }],
+	});
+	beforeOpen?.(faux);
 	const modelRuntime = await ModelRuntime.create({
 		authPath: join(agent, "auth.json"),
 		modelsPath: join(agent, "models.json"),
@@ -155,6 +165,62 @@ async function createJob(host: Fixture, delivery_mode: "steer" | "follow_up" = "
 	const reply = await host.request("create", { instruction: "check progress", interval: "10s", delivery_mode });
 	return (reply.heartbeat as { id: string }).id;
 }
+
+it.each([false, true])("#372 due heartbeat after cutoff (routed queue: %s)", async (routed) => {
+	let fixture!: ReturnType<typeof cutoffFixture>;
+	const host = await open("root", true, undefined, (faux) => {
+		fixture = cutoffFixture(dir, agent, faux, routed, cleanup);
+	});
+	await fixture.bind(host);
+	const marker = "check progress";
+	const id = await createJob(host);
+	fixture.resumeBy(marker);
+	const captured = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let due: Promise<void> | undefined;
+	if (routed) {
+		const admit = host.inputController.admitHeartbeat.bind(host.inputController);
+		vi.spyOn(host.inputController, "admitHeartbeat").mockImplementationOnce(async (...args) => {
+			captured.resolve();
+			await release.promise;
+			return admit(...args);
+		});
+		fixture.hooks.turnEnd = async (request) => {
+			if (request !== 6) return;
+			now = start + 10_000;
+			due = host.heartbeats.runDue();
+			await Promise.race([
+				captured.promise,
+				due.then(() => {
+					throw new Error("native scheduler deferred an allowed steer");
+				}),
+			]);
+		};
+		beforeFourthCompaction(fixture, async () => {
+			expect(host.session.isCompacting).toBe(true);
+			release.resolve();
+			await due;
+		});
+	}
+	try {
+		await host.session.prompt("Read all three files before answering.");
+	} finally {
+		release.resolve();
+	}
+	if (!routed) {
+		await host.inputController.waitForIdle();
+		fixture.assertCutoff();
+		expect(fixture.requests).toHaveLength(6);
+		now = start + 10_000;
+		await host.heartbeats.runDue();
+	}
+	await due;
+	await host.inputController.waitForIdle();
+	fixture.expectInput(marker);
+	fixture.assertCutoff();
+	expect(prompts(host.path)).toMatchObject([{ details: { jobId: id, runCount: 0 } }]);
+	expect(disk(host.path)).toMatchObject({ dispatches: [], jobs: [{ id, runCount: 1 }] });
+});
 
 it("round-trips Python CRUD and persists each mutation by private atomic replacement", async () => {
 	const host = await open();

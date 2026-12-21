@@ -1,5 +1,7 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type AgentSessionEvent, COMPACTION_CUTOFF_MESSAGE_TYPE } from "../src/core/agent-session.ts";
 import type { SessionShutdownEvent } from "../src/index.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 
@@ -13,7 +15,7 @@ type FakeExtensionRunner = {
 type FakeSession = {
 	sessionManager: { getHeader: () => object | undefined };
 	agent: { waitForIdle: () => Promise<void>; subscribe: ReturnType<typeof vi.fn> };
-	state: { messages: AssistantMessage[] };
+	state: { messages: AgentMessage[] };
 	extensionRunner: FakeExtensionRunner;
 	bindExtensions: ReturnType<typeof vi.fn>;
 	subscribe: ReturnType<typeof vi.fn>;
@@ -121,6 +123,56 @@ describe("runPrintMode", () => {
 		expect(session.prompt).toHaveBeenCalledWith("hello");
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+	});
+
+	it.each(["text", "json"] as const)("#372 surfaces one cutoff notice in %s mode", async (mode) => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "answer" }));
+		const { session } = runtimeHost;
+		const notice: AgentMessage = {
+			role: "custom",
+			customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
+			content: "test cutoff notice",
+			display: true,
+			timestamp: 1,
+		};
+		let emit: ((event: AgentSessionEvent) => void) | undefined;
+		session.subscribe.mockImplementation((listener) => {
+			emit = listener;
+			return () => {};
+		});
+		session.prompt.mockImplementation(async () => {
+			if (!emit) throw new Error("missing event subscription");
+			session.state.messages.push(notice);
+			emit({ type: "message_start", message: notice });
+			emit({ type: "message_end", message: notice });
+		});
+		const stdout: string[] = [];
+		vi.spyOn(process.stdout, "write").mockImplementation(
+			(chunk, encodingOrCallback: BufferEncoding | ((error?: Error | null) => void) | undefined, callback) => {
+				if (chunk.length) stdout.push(String(chunk));
+				(typeof encodingOrCallback === "function" ? encodingOrCallback : callback)?.();
+				return true;
+			},
+		);
+		const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		expect(
+			await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+				mode,
+				initialMessage: "go",
+			}),
+		).toBe(0);
+
+		if (mode === "text") {
+			expect(stderr.mock.calls).toEqual([[notice.content]]);
+			expect(stdout).toEqual(["answer\n"]);
+		} else {
+			expect(stderr).not.toHaveBeenCalled();
+			expect(stdout.map((line) => JSON.parse(line))).toEqual([
+				{ type: "message_start", message: notice },
+				{ type: "message_end", message: notice },
+			]);
+		}
 	});
 
 	it("emits session_shutdown and returns non-zero on assistant error", async () => {

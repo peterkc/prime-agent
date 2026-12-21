@@ -1,0 +1,2 @@
+- Fixed repeated automatic compaction without progress by stopping the loop and showing a notice.
+- Changed live extension messages to stay in context without starting another turn after the automatic compaction cutoff.

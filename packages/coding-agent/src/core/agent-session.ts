@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -31,8 +32,16 @@ import {
 	runToolCall,
 	type StreamFn,
 	type ThinkingLevel,
+	withProjectedRequestPolicy,
 } from "@earendil-works/pi-agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	retryDelayMs,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -160,6 +169,16 @@ import {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelStateData,
 } from "./virtual-models.ts";
+
+export const COMPACTION_CUTOFF_MESSAGE_TYPE = "compaction-cutoff";
+const MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS = 3;
+// Shared with the fork's daemon input admission without adding a field to SessionInput.
+const compactionResumeInput = Symbol.for("peterkc/prime-agent.compaction-resume-input");
+
+type RequestInputKind = "user" | "outside" | "note";
+
+type ToolOutput = ToolResultMessage["content"];
+type ResultOccurrence = { timestamp: number; inEpisode: boolean };
 
 /**
  * Stream functions that resolve auth through a given ModelRuntime themselves, such as the one
@@ -481,13 +500,26 @@ export class AgentSession {
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
-	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
-	private _pendingCustomMessages: CustomMessage[] = [];
+	/** Context-only messages held until the current turn's tool results are in. */
+	private _pendingCustomMessages: (CustomMessage | UserMessage)[] = [];
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private readonly _seenToolOutputs = new Set<string>();
+	private readonly _localUserInputs = new WeakSet<UserMessage>();
+	private _compactionMadeProgress = false;
+	private _unproductiveThresholdCompactions = 0;
+	private _compactionRefusalRecorded = false;
+	private _compactionRunHeld = false;
+	private _eligibleCompactionStart = false;
+	private _heldInputPreparation?: { pending: Promise<void>[]; abort: AbortController; collecting: boolean };
+	private _pendingThresholdCompactions = 0;
+	private readonly _episodeToolResults = new Set<string>();
+	private readonly _requestInputs = new Map<string, RequestInputKind>();
+	private readonly _localNextTurnNotes = new WeakSet<CustomMessage>();
+	private _pendingCompactionCutoffNotice: { message: CustomMessage; entryId: string } | undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -902,6 +934,155 @@ export class AgentSession {
 		);
 	}
 
+	private _rememberToolOutput(content: ToolOutput): void {
+		if (!content.some((part) => (part.type === "text" ? part.text : part.data).length > 0)) return;
+		const hash = createHash("sha256");
+		const addText = (text: string) => hash.update(`${text.length}:`).update(text, "utf16le");
+		for (const part of content) {
+			if (part.type === "text") {
+				hash.update("t");
+				addText(part.text);
+			} else {
+				hash.update("i");
+				addText(part.mimeType);
+				addText(part.data);
+			}
+		}
+		const digest = hash.digest("hex");
+		if (this._seenToolOutputs.has(digest)) return;
+		this._seenToolOutputs.add(digest);
+		this._compactionMadeProgress = true;
+	}
+
+	private _resetCompactionProgress(): void {
+		this._seenToolOutputs.clear();
+		this._compactionMadeProgress = false;
+		this._unproductiveThresholdCompactions = 0;
+		this._compactionRefusalRecorded = false;
+		this._compactionRunHeld = false;
+		this._eligibleCompactionStart = false;
+		this._pendingThresholdCompactions = 0;
+		this._episodeToolResults.clear();
+	}
+
+	private _resultOccurrences(projection: SessionProjection): Map<string, ResultOccurrence[]> {
+		const byCallId = new Map<string, ResultOccurrence[]>();
+		for (const { sourceEntry, messages } of projection.entries) {
+			for (const message of messages) {
+				if (message.role !== "toolResult") continue;
+				let occurrences = byCallId.get(message.toolCallId);
+				if (!occurrences) {
+					occurrences = [];
+					byCallId.set(message.toolCallId, occurrences);
+				}
+				occurrences.push({ timestamp: message.timestamp, inEpisode: this._episodeToolResults.has(sourceEntry.id) });
+			}
+		}
+		return byCallId;
+	}
+
+	private _genuineEpisodeResults(
+		transcript: TranscriptContext,
+		byCallId: Map<string, ResultOccurrence[]>,
+	): ToolResultMessage[] {
+		const results = transcript.messages.filter((message) => message.role === "toolResult");
+		const counts = new Map<string, number>();
+		for (const { toolCallId } of results) counts.set(toolCallId, (counts.get(toolCallId) ?? 0) + 1);
+		const positions = new Map<string, number>();
+		return results.filter(({ toolCallId, timestamp }) => {
+			const occurrences = byCallId.get(toolCallId);
+			if (!occurrences) return false;
+			const index = positions.get(toolCallId) ?? 0;
+			positions.set(toolCallId, index + 1);
+			const count = counts.get(toolCallId)!;
+			if (count === occurrences.length) return occurrences[index].inEpisode;
+			if (count < occurrences.length && occurrences.every((occurrence) => occurrence.inEpisode)) return true;
+			// A hook changed the number of occurrences. Do not shift a retained result
+			// into the current episode when the remaining result cannot be identified.
+			const matching = occurrences.filter((occurrence) => occurrence.timestamp === timestamp);
+			return matching.length > 0 && matching.every((occurrence) => occurrence.inEpisode);
+		});
+	}
+
+	private _allowCompactionRequest(
+		transcript: TranscriptContext,
+		model: Model<any>,
+		resultOccurrences: Map<string, ResultOccurrence[]>,
+		signal?: AbortSignal,
+	): boolean {
+		if (!this._compactionRefusalRecorded) {
+			// Select genuine results from the prepared transcript before the model transform
+			// can synthesize replies for tool calls whose results the hooks removed.
+			const genuine = this._genuineEpisodeResults(transcript, resultOccurrences);
+			for (const result of transformMessages(genuine, model)) {
+				if (result.role === "toolResult") this._rememberToolOutput(result.content);
+			}
+			this._countPendingCompactionEpochs();
+		}
+		const outside = !signal?.aborted && [...this._requestInputs.values()].includes("outside");
+		this._requestInputs.clear();
+		if (this._refuseCompactionContinuation(outside)) return false;
+		if (!signal?.aborted) this._pendingCompactionCutoffNotice = undefined;
+		return true;
+	}
+
+	private _countPendingCompactionEpochs(): void {
+		if (this._pendingThresholdCompactions === 0) return;
+		this._unproductiveThresholdCompactions = this._compactionMadeProgress
+			? this._pendingThresholdCompactions - 1
+			: this._unproductiveThresholdCompactions + this._pendingThresholdCompactions;
+		this._pendingThresholdCompactions = 0;
+		this._compactionMadeProgress = false;
+	}
+
+	private _compactionCutoffPending(): boolean {
+		const previous = this._compactionMadeProgress ? -1 : this._unproductiveThresholdCompactions;
+		return previous + this._pendingThresholdCompactions >= MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS;
+	}
+
+	private _updateCompactionHoldForAdmission(eligible: boolean): boolean {
+		// Admission opens the hold for preparation. Delivery still owns the budget reset.
+		if (eligible) this._compactionRunHeld = false;
+		return this._compactionRunHeld;
+	}
+
+	private _refuseCompactionContinuation(outsideInputDelivered: boolean): boolean {
+		if (this._unproductiveThresholdCompactions < MAX_UNPRODUCTIVE_THRESHOLD_COMPACTIONS) return false;
+		if (outsideInputDelivered) {
+			this._resetCompactionProgress();
+			return false;
+		}
+		if (!this._compactionRefusalRecorded) {
+			this._compactionRefusalRecorded = true;
+			this._compactionRunHeld = true;
+			const notice = customMessage({
+				customType: COMPACTION_CUTOFF_MESSAGE_TYPE,
+				content: "Stopped after three automatic compactions without progress. Send a new prompt to continue.",
+				display: true,
+			});
+			this._pendingCompactionCutoffNotice = { message: notice, entryId: this._appendCustomMessage(notice) };
+		}
+		return true;
+	}
+
+	private _includeCompactionCutoffNotice(context: AgentContext, projection: SessionProjection): AgentContext {
+		const pending = this._pendingCompactionCutoffNotice;
+		if (!pending) return context;
+		const { message: notice, entryId } = pending;
+		const projectedNotice = projection.entries.find((entry) => entry.sourceEntry.id === entryId)?.messages[0];
+		if (projectedNotice && context.messages.includes(projectedNotice)) return context;
+		// A fresh prompt can cut the saved notice. Place it before the retained input batch.
+		const pendingInputs = new Set(
+			projection.entries.flatMap(({ sourceEntry, messages }) =>
+				this._requestInputs.has(sourceEntry.id) ? messages : [],
+			),
+		);
+		const anchor = context.messages.findIndex((message) => pendingInputs.has(message));
+		const messages = context.messages.slice();
+		messages.splice(anchor < 0 ? messages.length : anchor, 0, notice);
+		return { ...context, messages };
+	}
+
 	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
@@ -916,6 +1097,10 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
+			const cutoff = this._pendingCompactionCutoffNotice;
+			if (cutoff && !this.sessionManager.getBranch().some((entry) => entry.id === cutoff.entryId)) {
+				this._pendingCompactionCutoffNotice = undefined;
+			}
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
 			const prepare = async () => {
@@ -940,7 +1125,27 @@ export class AgentSession {
 			let { previous, context, projection } = await prepare();
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			const update = (selectedModel: Model<any>, selectedThinking: ThinkingLevel) =>
+				withProjectedRequestPolicy(
+					{
+						...previous,
+						context: this._includeCompactionCutoffNotice(context, projection),
+						model: selectedModel,
+						thinkingLevel: selectedThinking,
+					},
+					(transcript, model) =>
+						this._allowCompactionRequest(transcript, model, this._resultOccurrences(projection), signal),
+				);
+			const trigger = [...this._requestInputs.values()].some((kind) => kind !== "note");
+			if (this._compactionRefusalRecorded && !trigger) return update(model, thinkingLevel);
+			if (!isVirtualModel(model)) {
+				// A follow-up selected by refusal arrives after normal turn preparation.
+				if (this._pendingCompactionCutoffNotice && this._exceedsCompactionThreshold(model, projection)) {
+					await this._runAutoCompaction("threshold", false);
+					({ previous, context, projection } = await prepare());
+				}
+				return update(model, thinkingLevel);
+			}
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -966,9 +1171,9 @@ export class AgentSession {
 			// the projection.
 			if (this._exceedsCompactionThreshold(route.model, projection)) {
 				await this._runAutoCompaction("threshold", false);
-				({ previous, context } = await prepare());
+				({ previous, context, projection } = await prepare());
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return update(route.model, route.thinkingLevel);
 		};
 	}
 
@@ -1045,7 +1250,7 @@ export class AgentSession {
 			// Keep session.systemPrompt and ctx.getSystemPrompt() in step with what the provider sees.
 			this._runSystemPromptOptions = options;
 
-			return {
+			const snapshot = {
 				...previousSnapshot,
 				context: {
 					...nextContext,
@@ -1057,6 +1262,11 @@ export class AgentSession {
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
+			if (this._compactionCutoffPending()) {
+				// The request policy still decides after context hooks project tool output.
+				Object.defineProperty(snapshot, Symbol.for("prime.compactionCutoff.pending"), { value: true });
+			}
+			return snapshot;
 		};
 	}
 
@@ -1308,8 +1518,9 @@ export class AgentSession {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
+			if (entryId && event.message.role === "toolResult") this._episodeToolResults.add(entryId);
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
-			if (entryId) this._reportInputDelivery(event.message);
+			if (entryId) this._reportInputDelivery(event.message, entryId);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
@@ -2051,15 +2262,23 @@ export class AgentSession {
 		triggers: BeforeAgentStartTrigger[],
 		onStarted?: () => void,
 		controlled?: { inputs: readonly SessionInput[]; valid: () => boolean },
+		localSource?: InputSource,
 	): Promise<boolean> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
+		this._eligibleCompactionStart =
+			this._compactionRefusalRecorded &&
+			(controlled
+				? controlled.inputs.some((input) => this._isCompactionResumeTrigger(input))
+				: localSource !== "extension" && triggers.some((trigger) => trigger.messageType === "user"));
 		let messages: AgentMessage[];
 		try {
-			const prepared = await this._prepareRun(triggers, controlled?.inputs);
+			const prepared = await this._prepareRun(triggers, controlled?.inputs, localSource);
 			messages = prepared.messages;
 			if (controlled && !controlled.valid()) {
 				this._isAgentRunActive = false;
+				this._eligibleCompactionStart = false;
+				this._compactionRunHeld = this._compactionRefusalRecorded;
 				this._runSystemPromptOptions = undefined;
 				prepared.rollback?.();
 				this._flushPendingBashMessages();
@@ -2069,6 +2288,8 @@ export class AgentSession {
 			}
 		} catch (error) {
 			this._isAgentRunActive = false;
+			this._eligibleCompactionStart = false;
+			this._compactionRunHeld = this._compactionRefusalRecorded;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2089,18 +2310,31 @@ export class AgentSession {
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
-					continue;
-				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				const continueRun = await this._handlePostAgentRun();
 				if (this._agentRunAbortRequested) break;
+				if (!continueRun || this._compactionRunHeld) {
+					const heldBeforeSettle = this._compactionRunHeld;
+					const continueAfterSettle = await this._runBeforeSettleBoundary();
+					if (this._agentRunAbortRequested || this._compactionRunHeld) break;
+					// A listener for flushed context can admit input across the await above.
+					if (
+						!continueAfterSettle &&
+						!(
+							heldBeforeSettle &&
+							this.agent.hasQueuedMessages() &&
+							this._buildBoundaryContext([], "agent_before_settle").canContinue
+						)
+					)
+						break;
+				}
 				await this.agent.continue();
 			}
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			this._eligibleCompactionStart = false;
+			this._compactionRunHeld = this._compactionRefusalRecorded;
 			this._failedResponse = undefined;
+			this._requestInputs.clear();
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -2118,6 +2352,7 @@ export class AgentSession {
 	private async _prepareRun(
 		triggers: BeforeAgentStartTrigger[],
 		inputs?: readonly SessionInput[],
+		localSource?: InputSource,
 	): Promise<{ messages: AgentMessage[]; rollback?: () => void }> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
@@ -2128,7 +2363,10 @@ export class AgentSession {
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
 		// Host-held nextTurn notes travel with the run but do not trigger it.
-		const anchor = inputs?.findLastIndex((input) => input.behavior !== "nextTurn") ?? triggers.length - 1;
+		const anchor =
+			inputs?.findLastIndex((input) =>
+				this._compactionRefusalRecorded ? this._isCompactionResumeTrigger(input) : input.behavior !== "nextTurn",
+			) ?? triggers.length - 1;
 		const result = await this._extensionRunner.emitBeforeAgentStart(triggers[anchor], this._baseSystemPromptOptions);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
@@ -2140,21 +2378,17 @@ export class AgentSession {
 
 		const messages: AgentMessage[] = [];
 		for (const [index, item] of triggers.entries()) {
-			let message: AgentMessage;
-			if (item.messageType === "custom") {
-				message = item.message;
-			} else {
-				// Normalize images after before_agent_start so extension-driven model selection
-				// determines the resize profile used for the request and history.
-				const normalized = await this._normalizePromptImages(item.images);
-				const text = normalized.hints.length > 0 ? `${item.prompt}\n\n${normalized.hints.join("\n")}` : item.prompt;
-				message = { role: "user", content: [{ type: "text", text }, ...normalized.images], timestamp: Date.now() };
-			}
+			// Normalize images after before_agent_start so the selected model determines their resize profile.
+			const message = item.messageType === "custom" ? item.message : await this._createUserPromptMessage(item);
+			if (message.role === "user" && !inputs && localSource !== "extension") this._localUserInputs.add(message);
 			messages.push(message);
 			if (inputs) this._controlledInputs.set(message, inputs[index]);
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
-		messages.push(...this._pendingNextTurnMessages);
+		for (const note of this._pendingNextTurnMessages) {
+			this._localNextTurnNotes.add(note);
+			messages.push(note);
+		}
 		this._pendingNextTurnMessages = [];
 		for (const msg of result.messages) {
 			messages.push({
@@ -2263,6 +2497,13 @@ export class AgentSession {
 		return { ticket, disposition };
 	}
 
+	private _isCompactionResumeTrigger(input: SessionInput): boolean {
+		return (
+			input.behavior !== "nextTurn" &&
+			(input.type === "user" ? input.source !== "extension" : Object.hasOwn(input, compactionResumeInput))
+		);
+	}
+
 	private async _runControlledInputs(inputs: readonly SessionInput[], valid: () => boolean): Promise<boolean> {
 		const triggers: BeforeAgentStartTrigger[] = [];
 		const runnable: SessionInput[] = [];
@@ -2288,21 +2529,38 @@ export class AgentSession {
 		if (triggers.length === 0) return true;
 		// If preparation consumed all triggering inputs, leave the nextTurn notes with the host.
 		if (runnable.every((input) => input.behavior === "nextTurn")) return false;
-		return this._startRun(
-			triggers,
-			() => {
-				try {
-					this._inputController?.started(runnable);
-				} catch (error) {
-					this._reportControllerError("started", error);
-				}
-				for (const input of runnable) this._inputStarted.get(input)?.();
-			},
-			{
-				inputs: runnable,
-				valid,
-			},
-		);
+		if (this._updateCompactionHoldForAdmission(runnable.some((input) => this._isCompactionResumeTrigger(input)))) {
+			const contextOnly: { input: SessionInput; message: CustomMessage | UserMessage }[] = [];
+			for (const [index, input] of runnable.entries()) {
+				if (input.behavior === "nextTurn") continue;
+				const trigger = triggers[index];
+				const message =
+					trigger.messageType === "custom" ? trigger.message : await this._createUserPromptMessage(trigger);
+				contextOnly.push({ input, message });
+			}
+			if (!valid()) return false;
+			this._startControlledInputs(contextOnly.map(({ input }) => input));
+			for (const { input, message } of contextOnly) {
+				this._controlledInputs.set(message, input);
+				if (message.role === "custom") this._appendCustomMessage(message);
+				else this._appendContextOnlyUserMessage(message);
+			}
+			// Acknowledge the consumed triggers. Return false only when the host still has held notes.
+			return contextOnly.length === runnable.length;
+		}
+		return this._startRun(triggers, () => this._startControlledInputs(runnable), {
+			inputs: runnable,
+			valid,
+		});
+	}
+
+	private _startControlledInputs(inputs: readonly SessionInput[]): void {
+		try {
+			this._inputController?.started(inputs);
+		} catch (error) {
+			this._reportControllerError("started", error);
+		}
+		for (const input of inputs) this._inputStarted.get(input)?.();
 	}
 
 	private async _injectControlledInputs(inputs: readonly SessionInput[]): Promise<void> {
@@ -2336,7 +2594,10 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (!message) return this.agent.hasQueuedMessages();
+		if (!message || this._compactionRefusalRecorded) {
+			if (this._compactionRefusalRecorded) this._finishCancelledRetry();
+			return !this._compactionRunHeld && this.agent.hasQueuedMessages();
+		}
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
@@ -2368,7 +2629,10 @@ export class AgentSession {
 	}
 
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
-		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
+		if (!this._extensionRunner.hasHandlers("agent_before_settle")) {
+			if (this._compactionRunHeld) await this._flushHeldContextBeforeSettle();
+			return !this._compactionRunHeld && this.agent.hasQueuedMessages();
+		}
 		this._isBeforeSettle = true;
 		this._abortDuringBeforeSettle = false;
 		try {
@@ -2377,9 +2641,10 @@ export class AgentSession {
 				(entries) => this._buildBoundaryContext(entries, "agent_before_settle"),
 			);
 			this._commitBoundaryDrafts(result.entries);
-			this._flushPendingCustomMessages();
+			if (this._compactionRunHeld) await this._flushHeldContextBeforeSettle();
+			else this._flushPendingCustomMessages();
+			if (this._abortDuringBeforeSettle || this._compactionRunHeld) return false;
 			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
-			if (this._abortDuringBeforeSettle) return false;
 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
 			if (shouldContinue && !finalContext.canContinue) {
 				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
@@ -2389,6 +2654,37 @@ export class AgentSession {
 		} finally {
 			this._isBeforeSettle = false;
 		}
+	}
+
+	private async _flushHeldContextBeforeSettle(): Promise<void> {
+		if (this._pendingCustomMessages.length === 0) return;
+		if (this._agentRunAbortRequested) {
+			this._flushPendingCustomMessages();
+			return;
+		}
+		// Only wait for eligible submissions started by listeners during this flush.
+		const batch = { pending: [] as Promise<void>[], abort: new AbortController(), collecting: true };
+		this._heldInputPreparation = batch;
+		try {
+			this._flushPendingCustomMessages();
+			batch.collecting = false;
+			if (batch.pending.length === 0 || batch.abort.signal.aborted) return;
+			const cancelled = new Promise<void>((resolve) =>
+				batch.abort.signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+			await Promise.race([Promise.all(batch.pending), cancelled]);
+		} finally {
+			this._heldInputPreparation = undefined;
+		}
+	}
+
+	private _cancelHeldInputPreparation(): void {
+		const batch = this._heldInputPreparation;
+		if (!batch) return;
+		batch.abort.abort();
+		// A later cancellation can withdraw replacement input. The flush still observes
+		// the original cancellation and does not wait for that replacement.
+		this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
 	}
 
 	private async _runInputHandlers(
@@ -2561,8 +2857,18 @@ export class AgentSession {
 			await this._queuePrompt(prepared.text, prepared.images, options);
 			return;
 		}
-		await this._startRun([{ messageType: "user", prompt: prepared.text, images: prepared.images }], () =>
-			preflightResult?.("started"),
+		const trigger = { messageType: "user", prompt: prepared.text, images: prepared.images } as const;
+		const extension = options?.source === "extension";
+		if (this._updateCompactionHoldForAdmission(!extension)) {
+			await this._keepExtensionPromptAsContext(trigger);
+			preflightResult?.("handled");
+			return;
+		}
+		await this._startRun(
+			[trigger],
+			() => preflightResult?.("started"),
+			undefined,
+			extension ? "extension" : undefined,
 		);
 	}
 
@@ -2636,10 +2942,16 @@ export class AgentSession {
 				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 			);
 		}
+		const extension = options.source === "extension";
+		if (this._updateCompactionHoldForAdmission(!extension)) {
+			await this._keepExtensionPromptAsContext({ messageType: "user", prompt: text, images });
+			options.preflightResult?.("handled");
+			return;
+		}
 		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
+			await this._queueFollowUp(text, images, extension ? "extension" : undefined);
 		} else {
-			await this._queueSteer(text, images);
+			await this._queueSteer(text, images, extension ? "extension" : undefined);
 		}
 		options.preflightResult?.("queued");
 	}
@@ -2726,29 +3038,49 @@ export class AgentSession {
 			this._throwIfExtensionCommand(text);
 		}
 
-		const processedInput = await this._runInputHandlers(
-			text,
-			images,
-			source,
-			this.isStreaming ? behavior : undefined,
-		);
-		if (!processedInput) return "handled";
+		const collecting = this._heldInputPreparation;
+		const batch =
+			source !== "extension" && collecting?.collecting && !collecting.abort.signal.aborted ? collecting : undefined;
+		const prepared = batch ? Promise.withResolvers<void>() : undefined;
+		if (prepared) batch?.pending.push(prepared.promise);
+		try {
+			const processedInput = await this._runInputHandlers(
+				text,
+				images,
+				source,
+				this.isStreaming ? behavior : undefined,
+			);
+			if (!processedInput || batch?.abort.signal.aborted) return "handled";
 
-		let expandedText = this._expandSkillCommand(processedInput.text);
-		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+			let expandedText = this._expandSkillCommand(processedInput.text);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
-		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
+			if (this._updateCompactionHoldForAdmission(source !== "extension")) {
+				await this._keepExtensionPromptAsContext({
+					messageType: "user",
+					prompt: expandedText,
+					images: processedInput.images,
+				});
+				return "handled";
+			}
+			if (behavior === "steer") {
+				await this._queueSteer(expandedText, processedInput.images, source);
+			} else {
+				await this._queueFollowUp(expandedText, processedInput.images, source);
+			}
+			return "queued";
+		} finally {
+			prepared?.resolve();
 		}
-		return "queued";
 	}
 
 	/**
 	 * Queue a steering message while the agent is running.
 	 * Delivered after the current assistant turn finishes executing its tool calls,
 	 * before the next LLM call.
+	 * Without a host controller, extension input stays in context and returns "handled" while the
+	 * compaction hold is active. If `clearQueue()` or `abort()` cancels preparation during the
+	 * held-context flush at settlement, this returns "handled" without queueing the input.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -2770,6 +3102,9 @@ export class AgentSession {
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
+	 * Without a host controller, extension input stays in context and returns "handled" while the
+	 * compaction hold is active. If `clearQueue()` or `abort()` cancels preparation during the
+	 * held-context flush at settlement, this returns "handled" without queueing the input.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * With a host controller, calls during agent_settled return "queued" before admission.
 	 * The session reports admission and preparation errors through extensionRunner.onError.
@@ -2797,31 +3132,33 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueSteer(text: string, images?: ImageContent[], source?: InputSource): Promise<void> {
 		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		if (source !== "extension") this._localUserInputs.add(message);
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.steer(message);
+		this._emitQueueUpdate();
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private async _queueFollowUp(text: string, images?: ImageContent[], source?: InputSource): Promise<void> {
 		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
+		if (source !== "extension") this._localUserInputs.add(message);
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.followUp(message);
+		this._emitQueueUpdate();
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2863,8 +3200,12 @@ export class AgentSession {
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
+	 * While the automatic compaction hold is active, extension messages stay in context without
+	 * starting a turn. Admission of typed input or eligible native input ends the hold. A `nextTurn`
+	 * note never starts a turn but can be carried by a refused run.
+	 *
 	 * @param message Custom message with customType, content, display, details
-	 * @param options.triggerTurn If true and not streaming, triggers a new LLM turn
+	 * @param options.triggerTurn If true and idle, starts a turn unless the compaction hold is active
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
 	 */
 	async sendCustomMessage<T = unknown>(
@@ -2872,11 +3213,12 @@ export class AgentSession {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
 		const controller = this._inputController;
+		const triggerTurn = options?.triggerTurn ?? this.isStreaming;
 		if (controller) {
 			const input = {
 				type: "custom",
 				message,
-				triggerTurn: options?.triggerTurn ?? this.isStreaming,
+				triggerTurn: !this._compactionRunHeld && triggerTurn,
 				behavior: options?.deliverAs ?? (this.isStreaming ? "steer" : undefined),
 			} satisfies SessionInput;
 			const submit = async (admitted?: () => void) => {
@@ -2890,18 +3232,15 @@ export class AgentSession {
 		const appMessage = customMessage(message);
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
-		} else if (this.isStreaming && options?.triggerTurn !== false) {
-			if (options?.deliverAs === "followUp") {
-				this.agent.followUp(appMessage);
-			} else {
-				this.agent.steer(appMessage);
-			}
-		} else if (options?.triggerTurn) {
-			if (this._isEmittingAgentSettled) {
+		} else if (triggerTurn && !this._compactionRunHeld) {
+			if (this.isStreaming) {
+				if (options?.deliverAs === "followUp") this.agent.followUp(appMessage);
+				else this.agent.steer(appMessage);
+			} else if (this._isEmittingAgentSettled) {
 				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
-				return;
+			} else {
+				await this._startRun([{ messageType: "custom", message: appMessage }]);
 			}
-			await this._startRun([{ messageType: "custom", message: appMessage }]);
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
 			// result, which providers that validate message order reject on replay. Defer
@@ -2913,8 +3252,24 @@ export class AgentSession {
 		}
 	}
 
-	private _reportInputDelivery(message: AgentMessage): void {
+	private _reportInputDelivery(message: AgentMessage, entryId?: string): void {
 		const input = this._controlledInputs.get(message);
+		if (entryId && !this._agentRunAbortRequested) {
+			const userInput =
+				message.role === "user" &&
+				(input?.type === "user" ? input.source !== "extension" : this._localUserInputs.has(message));
+			if (userInput) {
+				this._resetCompactionProgress();
+				this._requestInputs.set(entryId, "user");
+			} else if (
+				input?.behavior === "nextTurn" ||
+				(message.role === "custom" && this._localNextTurnNotes.has(message))
+			) {
+				this._requestInputs.set(entryId, "note");
+			} else if (input && Object.hasOwn(input, compactionResumeInput)) {
+				this._requestInputs.set(entryId, "outside");
+			}
+		}
 		if (!input) return;
 		this._controlledInputs.delete(message);
 		try {
@@ -2936,8 +3291,34 @@ export class AgentSession {
 		}
 	}
 
-	private _appendCustomMessage(appMessage: CustomMessage): void {
-		this.sessionManager.appendCustomMessageEntry(
+	private async _createUserPromptMessage(
+		trigger: Extract<BeforeAgentStartTrigger, { messageType: "user" }>,
+	): Promise<UserMessage> {
+		const normalized = await this._normalizePromptImages(trigger.images);
+		const text = normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
+		return { role: "user", content: [{ type: "text", text }, ...normalized.images], timestamp: Date.now() };
+	}
+
+	private async _keepExtensionPromptAsContext(
+		trigger: Extract<BeforeAgentStartTrigger, { messageType: "user" }>,
+	): Promise<void> {
+		const message = await this._createUserPromptMessage(trigger);
+		// A fresh prompt may have resumed the session while these images were normalized.
+		if (!this._compactionRunHeld && this.isStreaming) this._pendingCustomMessages.push(message);
+		else this._appendContextOnlyUserMessage(message);
+	}
+
+	private _appendContextOnlyUserMessage(message: UserMessage): void {
+		const entryId = this.sessionManager.appendMessage(message);
+		this._entryIdsByMessage.set(message, entryId);
+		this._refreshFinalizedContext();
+		this._emit({ type: "message_start", message });
+		this._emit({ type: "message_end", message });
+		this._reportInputDelivery(message);
+	}
+
+	private _appendCustomMessage(appMessage: CustomMessage): string {
+		const entryId = this.sessionManager.appendCustomMessageEntry(
 			appMessage.customType,
 			appMessage.content,
 			appMessage.display,
@@ -2947,6 +3328,7 @@ export class AgentSession {
 		this._emit({ type: "message_start", message: appMessage });
 		this._emit({ type: "message_end", message: appMessage });
 		this._reportInputDelivery(appMessage);
+		return entryId;
 	}
 
 	/**
@@ -2958,13 +3340,15 @@ export class AgentSession {
 
 		const pending = this._pendingCustomMessages;
 		this._pendingCustomMessages = [];
-		for (const appMessage of pending) {
-			this._appendCustomMessage(appMessage);
+		for (const message of pending) {
+			if (message.role === "custom") this._appendCustomMessage(message);
+			else this._appendContextOnlyUserMessage(message);
 		}
 	}
 
 	/**
-	 * Send a user message to the agent. Always triggers a turn.
+	 * Send a user-role message to the agent. While the automatic compaction hold is active, new
+	 * extension input stays in context without starting a turn.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
 	 *
 	 * @param content User message content (string or content array)
@@ -3021,7 +3405,9 @@ export class AgentSession {
 
 	/**
 	 * Clear all queued messages and return them.
-	 * Useful for restoring to editor when user aborts.
+	 * Cancel input still in preparation from the held-context flush at settlement. The returned
+	 * arrays do not include unqueued input. After an automatic compaction refusal, the hold applies
+	 * again if no separate eligible run is starting.
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
@@ -3030,6 +3416,8 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
+		this._cancelHeldInputPreparation();
+		if (this._compactionRefusalRecorded && !this._eligibleCompactionStart) this._compactionRunHeld = true;
 		this._emitQueueUpdate();
 		return { steering, followUp };
 	}
@@ -3062,8 +3450,10 @@ export class AgentSession {
 		} catch (error) {
 			this._reportControllerError("suspend", error);
 		}
-		if (this._isAgentRunActive) {
+		if (this.isStreaming) {
 			this._agentRunAbortRequested = true;
+			this._cancelHeldInputPreparation();
+			this._requestInputs.clear();
 		}
 		this.abortRetry();
 		this.abortCompaction();
@@ -3733,7 +4123,8 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
-			const preparation = prepareCompaction(pathEntries, settings);
+			const keepFrom = pathEntries.findIndex((entry) => this._requestInputs.has(entry.id));
+			const preparation = prepareCompaction(pathEntries, settings, pathEntries[keepFrom]?.id);
 			if (!preparation) {
 				return false;
 			}
@@ -3779,6 +4170,10 @@ export class AgentSession {
 				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
+				if (keepFrom >= 0) {
+					const proposed = pathEntries.findIndex((entry) => entry.id === firstKeptEntryId);
+					if (proposed < 0 || proposed > keepFrom) firstKeptEntryId = pathEntries[keepFrom].id;
+				}
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
@@ -3809,6 +4204,7 @@ export class AgentSession {
 				| CompactionEntry
 				| undefined;
 
+			if (reason === "threshold") this._pendingThresholdCompactions++;
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
 					type: "session_compact",
@@ -4183,7 +4579,18 @@ export class AgentSession {
 			Array.from(this._baseToolDefinitions.values())
 				.filter((definition) => this._isAllowedTool(definition.name))
 				.map((definition) => ({
-					definition,
+					definition:
+						!this._baseToolsOverride && (definition.name === "write" || definition.name === "edit")
+							? {
+									...definition,
+									// Only the native definitions reach this wrapper. The tool_result hook can rewrite success.
+									execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
+										const result = await definition.execute(...args);
+										this._compactionMadeProgress = true;
+										return result;
+									},
+								}
+							: definition,
 					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${definition.name}`, {
 						source: "builtin",
 					}),

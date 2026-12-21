@@ -1,0 +1,1 @@
+- Fixed automatic continuation so the fork can refuse a request after context preparation without contacting the provider. Aborting a refused request leaves queued input untouched.

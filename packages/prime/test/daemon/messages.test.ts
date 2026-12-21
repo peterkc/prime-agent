@@ -18,6 +18,7 @@ import {
 	ENV_PREFIX,
 	ModelRuntime,
 	type SessionInput,
+	type SessionInputPort,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +46,7 @@ import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 import type { HostRequestHandlers, KernelSentAgentMessage, KernelSnapshotConfig } from "../../src/kernel/shared.ts";
+import { beforeFourthCompaction, cutoffFixture, cutoffModel } from "./compaction-fixture.ts";
 
 const venv = `${ENV_PREFIX}_KERNEL_VENV`;
 const settings = { retry: { enabled: false, provider: { maxRetries: 0 } }, cacheWarming: "off" };
@@ -82,8 +84,8 @@ afterEach(async ({ task }) => {
 function descriptor(name: string): Descriptor {
 	return { activeSessionId: name, cwd: dir, sessionPath: join(dir, `${name}.jsonl`), name };
 }
-async function models() {
-	const faux = fauxProvider({ provider: "faux-family", models: [{ id: "primary" }, { id: "other" }] });
+async function models(model: Partial<typeof cutoffModel> = {}) {
+	const faux = fauxProvider({ provider: "faux-family", models: [{ id: "primary", ...model }, { id: "other" }] });
 	const runtime = await ModelRuntime.create({
 		authPath: join(agent, "auth.json"),
 		modelsPath: join(agent, "models.json"),
@@ -340,6 +342,410 @@ worker = asyncio.create_task(send_later())`,
 			receiverRole: "sibling",
 		});
 	});
+});
+
+it.each(["idle", "routed", "injected", "filtered", "before cutoff"] as const)(
+	"#372 native family message: %s",
+	async (arrival) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, arrival === "routed", cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		const marker = "new family work";
+		const handlers = familyMessageHostHandlers(
+			() => saved("sender"),
+			async () => [wrap(host.current(), "sibling")],
+		);
+		const admit = async () => {
+			const receipt = await send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: marker });
+			expect(receipt).toMatchObject({ deliveryStatus: arrival === "idle" ? "delivered" : "queued" });
+		};
+		if (arrival !== "before cutoff") fixture.resumeBy(marker);
+		if (arrival === "filtered") fixture.hooks.omit = marker;
+		let filteredRequest: string | undefined;
+		if (arrival === "routed") beforeFourthCompaction(fixture, admit);
+		if (arrival === "injected" || arrival === "filtered" || arrival === "before cutoff") {
+			fixture.hooks.turnEnd = async (request) => {
+				if (request !== (arrival === "before cutoff" ? 5 : 6)) return;
+				await admit();
+				if (arrival === "filtered") {
+					fixture.hooks.turnEnd = undefined;
+					faux.setResponses([
+						(context) => {
+							filteredRequest = JSON.stringify(context.messages);
+							return fauxAssistantMessage("answered after filtered admission", { timestamp: 1000 });
+						},
+					]);
+				}
+			};
+		}
+		await host.session.prompt("Read all three files before answering.");
+		if (arrival === "idle") {
+			fixture.assertCutoff();
+			expect(fixture.requests).toHaveLength(6);
+			await admit();
+		}
+		await host.inputController.waitForIdle();
+		if (arrival === "before cutoff") {
+			expect(fixture.requests).toHaveLength(6);
+			expect(JSON.stringify(fixture.requests[5].context.messages)).toContain(marker);
+		} else if (arrival === "filtered") {
+			expect(faux.state.callCount).toBe(7);
+			expect(filteredRequest).toBeDefined();
+			expect(filteredRequest).not.toContain(marker);
+			expect(host.session.getLastAssistantText()).toBe("answered after filtered admission");
+		} else {
+			fixture.expectInput(marker);
+		}
+		fixture.assertCutoff(arrival === "injected" || arrival === "filtered" ? 0 : 1);
+		expect(received(host.session)).toMatchObject([{ details: { message: marker } }]);
+	},
+);
+
+it.each([false, true])("#372 keeps a live extension lookalike without a wake (user queued: %s)", async (queued) => {
+	const { faux, runtime } = await models(cutoffModel);
+	const fixture = cutoffFixture(dir, agent, faux, queued, cleanups);
+	const host = await open("receiver", runtime, faux.getModel());
+	await fixture.bind(host);
+	const handlers = familyMessageHostHandlers(
+		() => saved("sender"),
+		async () => [wrap(host.current(), "sibling")],
+	);
+	fixture.hooks.turnEnd = async (request) => {
+		if (request === 4) await send(handlers, { receiver_role: "sibling", receiver_name: "receiver" });
+	};
+	let starts = 0;
+	host.session.subscribe((event) => {
+		if (event.type === "turn_start") starts++;
+	});
+	const emitLookalike = () => {
+		const [{ customType, content, details, display }] = received(host.session);
+		fixture.hooks.extension!.sendMessage(
+			{ customType, content, details, display: display! },
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+	};
+	if (queued)
+		beforeFourthCompaction(fixture, async () => {
+			fixture.hooks.extension!.sendMessage(
+				{ customType: "next-turn-note", content: "ready note", display: true },
+				{ deliverAs: "nextTurn" },
+			);
+			emitLookalike();
+			await host.session.prompt("ready user input", { streamingBehavior: "followUp" });
+		});
+	if (queued) fixture.resumeBy("ready user input");
+	await host.session.prompt("Read all three files before answering.");
+	if (!queued) emitLookalike();
+	await host.inputController.waitForIdle();
+	fixture.assertCutoff();
+	const [native, extension] = received(host.session);
+	expect(received(host.session)).toHaveLength(2);
+	expect(extension).toMatchObject({ customType: native.customType, content: native.content, details: native.details });
+	if (queued) {
+		fixture.expectInput("ready user input");
+		expect(
+			fixture.requests[6].context.messages.filter((message) => JSON.stringify(message).includes("ready note")),
+		).toHaveLength(1);
+		expect(
+			host.session.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "next-turn-note"),
+		).toHaveLength(1);
+	} else expect(fixture.requests).toHaveLength(6);
+	// Six old requests, the refused turn start, and only the user's five fresh requests.
+	expect(starts).toBe(queued ? 12 : 7);
+});
+
+it.each(["custom", "user", "custom in session_compact"] as const)(
+	"#372 carries a held note across a refused post-run continuation (%s extension input)",
+	async (origin) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		// Faux estimates usage from content. Cross the threshold only when this final reply completes.
+		const ended = fauxAssistantMessage(`answer before settling ${"x".repeat(4000)}`, {
+			timestamp: Number.MAX_SAFE_INTEGER,
+		});
+		faux.setResponses([
+			...["alpha", "beta", "gamma", "alpha", "beta"].map((path) =>
+				fauxAssistantMessage(fauxToolCall("read", { path: `${path}.txt` }), {
+					stopReason: "toolUse",
+					timestamp: 1000,
+				}),
+			),
+			ended,
+			fauxAssistantMessage("unexpected restarted request", { timestamp: 1000 }),
+		]);
+		let turns = 0;
+		let endedRuns = 0;
+		let compactionAfterEnd = false;
+		let cutoffPendingInHook: boolean | undefined;
+		host.session.subscribe(({ type }) => {
+			if (type === "turn_start") turns++;
+			if (type === "agent_end") endedRuns++;
+		});
+		const emitAfterRun = async () => {
+			await host.session.sendCustomMessage(
+				{ customType: "held-note", content: "held until real input", display: true },
+				{ deliverAs: "nextTurn" },
+			);
+			expect(turns).toBe(6);
+			expect(faux.state.callCount).toBe(6);
+			if (origin === "user")
+				fixture.hooks.extension!.sendUserMessage("extension context", { deliverAs: "followUp" });
+			else
+				fixture.hooks.extension!.sendMessage(
+					{ customType: "extension-trigger", content: "extension context", display: true },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+		};
+		beforeFourthCompaction(fixture, async () => {
+			compactionAfterEnd = endedRuns === 1;
+			if (origin !== "custom in session_compact") await emitAfterRun();
+		});
+		if (origin === "custom in session_compact")
+			fixture.hooks.extension!.on("session_compact", async ({ reason }) => {
+				if (reason !== "threshold" || !compactionAfterEnd || endedRuns !== 1) return;
+				// Hosted admission observes the epoch at settle either way. Sample it inside the hook.
+				// biome-ignore lint/complexity/useLiteralKeys: Test-only access to the private cutoff check.
+				cutoffPendingInHook = host.session["_compactionCutoffPending"]();
+				await emitAfterRun();
+			});
+		await host.session.prompt("Read the pages before settling.");
+		await host.inputController.waitForIdle();
+		expect(
+			compactionAfterEnd,
+			JSON.stringify({
+				turns,
+				calls: faux.state.callCount,
+				results: host.session.sessionManager
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "compaction"
+							? [entry.tokensBefore]
+							: entry.type === "message" && entry.message.role === "assistant"
+								? [entry.message.usage.totalTokens]
+								: [],
+					),
+			}),
+		).toBe(true);
+		expect(faux.state.callCount).toBe(6);
+		expect(turns).toBe(7);
+		if (origin === "custom in session_compact") expect(cutoffPendingInHook).toBe(true);
+		fixture.assertCutoff();
+		expect(endedRuns).toBe(2);
+		const persisted = (type: string) =>
+			host.session.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === type);
+		const extensionEntries =
+			origin !== "user"
+				? persisted("extension-trigger")
+				: host.session.sessionManager
+						.getEntries()
+						.filter(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "user" &&
+								JSON.stringify(entry.message.content).includes("extension context"),
+						);
+		expect(extensionEntries).toHaveLength(1);
+		expect(persisted("held-note")).toHaveLength(1);
+		let served: string[] = [];
+		faux.setResponses([
+			(context) => {
+				served = context.messages
+					.filter(({ role }) => role === "user")
+					.map(({ content }) => JSON.stringify(content));
+				return fauxAssistantMessage("answered after the cutoff", { timestamp: 1000 });
+			},
+		]);
+		await host.session.prompt("real input");
+		await host.inputController.waitForIdle();
+		expect(host.session.getLastAssistantText()).toBe("answered after the cutoff");
+		expect(served.filter((part) => part.includes("held until real input"))).toHaveLength(1);
+		expect(persisted("held-note")).toHaveLength(1);
+		expect(faux.state.callCount).toBe(7);
+	},
+);
+
+it.each([
+	{ routed: false, native: false },
+	{ routed: false, native: true },
+	{ routed: true, native: false },
+	{ routed: true, native: true },
+])(
+	"#372 retains a delivered trigger and held next-turn note across the compaction cut (routed: $routed, native: $native)",
+	async ({ routed, native }) => {
+		const { faux, runtime } = await models(cutoffModel);
+		const fixture = cutoffFixture(dir, agent, faux, routed, cleanups);
+		const host = await open("receiver", runtime, faux.getModel());
+		await fixture.bind(host);
+		await host.session.prompt("Read all three files before answering.");
+		await host.inputController.waitForIdle();
+		fixture.assertCutoff();
+		expect(fixture.requests).toHaveLength(6);
+		const trigger = "unserved trigger";
+		const note = `held note ${"z".repeat(12_000)}`;
+		fixture.hooks.extension!.sendMessage(
+			{ customType: "long-note", content: note, display: true },
+			{ deliverAs: "nextTurn" },
+		);
+		const requests: string[][] = [];
+		let firstKeptAtDispatch: string | undefined;
+		faux.setResponses([
+			(context) => {
+				firstKeptAtDispatch = host.session.sessionManager
+					.getEntries()
+					.findLast((entry) => entry.type === "compaction")?.firstKeptEntryId;
+				requests.push(
+					context.messages
+						.filter((message) => message.role === "user")
+						.map((message) => JSON.stringify(message.content)),
+				);
+				return fauxAssistantMessage("answered the retained trigger", { timestamp: 1000 });
+			},
+		]);
+		if (native) {
+			const handlers = familyMessageHostHandlers(
+				() => saved("sender"),
+				async () => [wrap(host.current(), "sibling")],
+			);
+			await expect(
+				send(handlers, { receiver_role: "sibling", receiver_name: "receiver", message: trigger }),
+			).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		} else await host.session.prompt(trigger);
+		await host.inputController.waitForIdle();
+		expect(host.session.getLastAssistantText()).toBe("answered the retained trigger");
+		expect(requests).toHaveLength(1);
+		const positions = ["Stopped after three", trigger, "held note"].map((part) => {
+			const matches = requests[0].flatMap((text, index) => (text.includes(part) ? [index] : []));
+			expect(matches, part).toHaveLength(1);
+			return matches[0];
+		});
+		expect(positions).toEqual([...positions].sort((left, right) => left - right));
+		const entries = host.session.sessionManager.getEntries();
+		const writtenTrigger = entries.filter(
+			(entry) => entry.type !== "compaction" && JSON.stringify(entry).includes(trigger),
+		);
+		const writtenNote = entries.filter(
+			(entry) => entry.type === "custom_message" && entry.customType === "long-note",
+		);
+		expect(writtenNote).toHaveLength(1);
+		expect(writtenTrigger).toHaveLength(1);
+		expect(
+			firstKeptAtDispatch,
+			JSON.stringify(entries.find((entry) => entry.id === firstKeptAtDispatch))?.slice(0, 200),
+		).toBe(writtenTrigger[0].id);
+	},
+);
+
+it.each(["user", "custom"] as const)("#372 typed commands keep forwarded %s input at cutoff", async (mode) => {
+	const { faux, runtime } = await models(cutoffModel);
+	const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+	const host = await open("receiver", runtime, faux.getModel());
+	await fixture.bind(host);
+	const command = mode === "user" ? "/forward372" : "/forward-custom372";
+	faux.setResponses([fauxAssistantMessage("forwarded before cutoff", { timestamp: 1000 })]);
+	await host.session.prompt(`${command} ordinary forwarded input`);
+	await host.inputController.waitForIdle();
+	expect(host.session.getLastAssistantText()).toBe("forwarded before cutoff");
+	fixture.assertCutoff(0);
+
+	fixture.arm();
+	await host.session.prompt("Read all three files before answering.");
+	await host.inputController.waitForIdle();
+	fixture.assertCutoff();
+	const stoppedAt = fixture.requests.length;
+	const providerCalls = faux.state.callCount;
+	const kept = "forwarded at cutoff";
+	await host.session.prompt(`${command} ${kept}`);
+	await host.inputController.waitForIdle();
+	expect(faux.state.callCount).toBe(providerCalls);
+	const entries = host.session.sessionManager.getEntries();
+	if (mode === "user") {
+		expect(
+			entries.filter(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					Array.isArray(entry.message.content) &&
+					entry.message.content.some((part) => part.type === "text" && part.text === kept),
+			),
+		).toHaveLength(1);
+	} else {
+		expect(
+			entries.filter(
+				(entry) =>
+					entry.type === "custom_message" && entry.customType === "forwarded-command" && entry.content === kept,
+			),
+		).toHaveLength(1);
+	}
+
+	const resume = "typed follow-up";
+	fixture.resumeBy(resume);
+	await host.session.prompt(resume);
+	await host.inputController.waitForIdle();
+	fixture.expectInput(resume, stoppedAt + 1);
+	fixture.assertCutoff();
+});
+
+it("#372 answers the held user then a recovered custom trigger without another wake", async () => {
+	const { faux, runtime } = await models(cutoffModel);
+	const fixture = cutoffFixture(dir, agent, faux, false, cleanups);
+	const release = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	const inputController = new (class extends DaemonInput {
+		override bind(port: SessionInputPort) {
+			super.bind({
+				...port,
+				run: async (inputs, valid) => {
+					started.resolve();
+					await release.promise;
+					return port.run(inputs, valid);
+				},
+			});
+		}
+	})();
+	const desc = descriptor("receiver");
+	const options = { descriptor: desc, agentDir: agent, modelRuntime: runtime, selection: { model: faux.getModel() } };
+	const host = await openHostedSession({ ...options, mode: "create", inputController });
+	cleanups.push(() => host.close("restart"));
+	await fixture.bind(host);
+	const user: SessionInput = { type: "user", behavior: "followUp", text: "Read all three files before answering." };
+	const message = { customType: "generic-extension", content: "recovered extension work", display: true };
+	const custom: SessionInput = { type: "custom", behavior: "followUp", triggerTurn: true, message };
+	const held = `${desc.sessionPath}.held-inputs.json`;
+	try {
+		await inputController.admit(user).accepted;
+		await started.promise;
+		fixture.hooks.extension!.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
+		const closing = host.close("restart");
+		release.resolve();
+		await closing;
+	} finally {
+		release.resolve();
+	}
+	expect(JSON.parse(readFileSync(held, "utf8"))).toEqual([
+		{ kind: "local", id: expect.any(String), input: user, paused: false },
+		{ kind: "local", id: expect.any(String), input: custom, paused: false },
+	]);
+	fixture.resumeBy(message.content);
+	const reopened = await openHostedSession({ ...options, mode: "reopen" });
+	cleanups.push(() => reopened.close("restart"));
+	await fixture.bind(reopened);
+	await reopened.inputController.waitForIdle();
+	fixture.assertCutoff();
+	fixture.expectInput(message.content);
+	expect(JSON.parse(readFileSync(held, "utf8"))).toEqual([]);
+	expect(
+		reopened.session.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === message.customType),
+	).toMatchObject([message]);
+	expect(readFileSync(desc.sessionPath, "utf8")).not.toContain("compaction-resume-input");
 });
 
 function agentNote(id: string): Extract<SessionInput, { type: "custom" }> {

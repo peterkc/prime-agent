@@ -6,7 +6,8 @@
  * - `pi --mode json "prompt"` - JSON event stream
  */
 
-import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { type AssistantMessage, contentText, type ImageContent } from "@earendil-works/pi-ai";
+import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
@@ -85,6 +86,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		unsubscribe = session.subscribe((event) => {
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			} else if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === COMPACTION_CUTOFF_MESSAGE_TYPE
+			) {
+				console.error(contentText(event.message.content, ""));
 			}
 		});
 		unsubscribeBackpressure =
@@ -144,7 +151,9 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		if (mode === "text") {
 			const state = session.state;
-			const lastMessage = state.messages[state.messages.length - 1];
+			const lastMessage = state.messages.findLast(
+				(message) => message.role !== "custom" || message.customType !== COMPACTION_CUTOFF_MESSAGE_TYPE,
+			);
 
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;
