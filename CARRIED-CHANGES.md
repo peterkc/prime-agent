@@ -614,7 +614,10 @@ New fork-only files are not changes to pi-owned files.
     eligible run is starting. A held-context flush accounts for local input
     preparation before settling. Count a
     successful threshold epoch before notifying `session_compact` handlers.
-    Pending `nextTurn` notes never trigger a run.
+    Only threshold compactions count. Overflow recovery keeps its separate
+    one-retry guard. A refusal ends an active retry as unsuccessful. A refused
+    request can emit `turn_start` without `turn_end` and still runs context
+    hooks once. Pending `nextTurn` notes never trigger a run.
   - `packages/coding-agent/src/core/compaction/compaction.ts` keeps the newest
     admitted input batch together when selecting an automatic cut.
   - `packages/coding-agent/src/core/extensions/types.ts` and
@@ -626,9 +629,6 @@ New fork-only files are not changes to pi-owned files.
     count on delivery.
   - `packages/coding-agent/docs/sdk.md` explains the `steer` and `followUp`
     dispositions for new and already queued extension input at the cutoff.
-  - `packages/coding-agent/src/core/messages.ts` applies image blocking during
-    `convertToLlm`; `packages/coding-agent/src/core/sdk.ts` uses it instead of a
-    separate wrapper.
   - `packages/coding-agent/src/modes/print-mode.ts` sends the cutoff notice to
     stderr in text mode.
   - `packages/agent/test/agent-loop.test.ts`,

@@ -2594,8 +2594,10 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return false;
 		}
-		if (!message || this._compactionRefusalRecorded)
+		if (!message || this._compactionRefusalRecorded) {
+			if (this._compactionRefusalRecorded) this._finishCancelledRetry();
 			return !this._compactionRunHeld && this.agent.hasQueuedMessages();
+		}
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
@@ -2674,6 +2676,15 @@ export class AgentSession {
 		} finally {
 			this._heldInputPreparation = undefined;
 		}
+	}
+
+	private _cancelHeldInputPreparation(): void {
+		const batch = this._heldInputPreparation;
+		if (!batch) return;
+		batch.abort.abort();
+		// A later cancellation can withdraw replacement input. The flush still observes
+		// the original cancellation and does not wait for that replacement.
+		this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
 	}
 
 	private async _runInputHandlers(
@@ -3405,13 +3416,7 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
-		const batch = this._heldInputPreparation;
-		if (batch) {
-			batch.abort.abort();
-			// A second clear can cancel replacement input, but the flush still observes
-			// the original cancellation and does not wait for that replacement.
-			this._heldInputPreparation = { pending: [], abort: new AbortController(), collecting: true };
-		}
+		this._cancelHeldInputPreparation();
 		if (this._compactionRefusalRecorded && !this._eligibleCompactionStart) this._compactionRunHeld = true;
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -3447,7 +3452,7 @@ export class AgentSession {
 		}
 		if (this.isStreaming) {
 			this._agentRunAbortRequested = true;
-			this._heldInputPreparation?.abort.abort();
+			this._cancelHeldInputPreparation();
 			this._requestInputs.clear();
 		}
 		this.abortRetry();

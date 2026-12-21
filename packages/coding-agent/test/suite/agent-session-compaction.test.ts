@@ -20,8 +20,10 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPACTION_CUTOFF_MESSAGE_TYPE } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
-import { convertToLlm } from "../../src/core/messages.ts";
+import { createAgentSession } from "../../src/core/sdk.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
+import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 import { TestInputController } from "./input-controller-host.ts";
 
@@ -565,6 +567,7 @@ describe("AgentSession compaction characterization", () => {
 		"steering",
 		"direct follow-up",
 		"routed follow-up",
+		"routed retry at cutoff",
 		"other branch",
 		"timestamp rewrite",
 		"string rewrite",
@@ -594,7 +597,8 @@ describe("AgentSession compaction characterization", () => {
 		"steer from held resend after clearing the queue",
 		"steer from held resend withdrawn by a second clear",
 		"steer from held resend withdrawn by a second clear while waiting",
-		"steer from held resend withdrawn by a second clear after abort",
+		"steer from held resend withdrawn by a second clear after abort then clear",
+		"steer from held resend withdrawn by a second clear after clear then abort",
 		"withdrawal after the post-run decision",
 		"withdrawn RPC steer",
 		"unmarked public Agent queues",
@@ -613,8 +617,9 @@ describe("AgentSession compaction characterization", () => {
 		"#372 three-file fixture: %s",
 		async (scenario) => {
 			const control = scenario === "larger threshold";
-			const routed = scenario === "routed follow-up";
-			const followUp = scenario === "direct follow-up" || routed;
+			const routedRetry = scenario === "routed retry at cutoff";
+			const routed = scenario === "routed follow-up" || routedRetry;
+			const followUp = scenario === "direct follow-up" || scenario === "routed follow-up";
 			const queued = scenario === "steering" || followUp;
 			// Follow-up input triggers a new compaction that cuts the saved notice.
 			const queuedInput = followUp ? `queued input ${"q".repeat(9000)}` : "queued input";
@@ -644,12 +649,16 @@ describe("AgentSession compaction characterization", () => {
 			const abortHeldFlush = scenario === "steer from held resend aborted during input hook";
 			const secondClearWhileWaiting =
 				scenario === "steer from held resend withdrawn by a second clear while waiting";
-			const secondClearAfterAbort = scenario === "steer from held resend withdrawn by a second clear after abort";
+			const abortThenClear =
+				scenario === "steer from held resend withdrawn by a second clear after abort then clear";
+			const clearThenAbort =
+				scenario === "steer from held resend withdrawn by a second clear after clear then abort";
 			const cancelledSteer =
 				abortHeldFlush ||
 				secondClearWhileWaiting ||
 				scenario === "steer from held resend withdrawn during input hook";
-			const secondClear = secondClearAfterAbort || scenario === "steer from held resend withdrawn by a second clear";
+			const secondClear =
+				abortThenClear || clearThenAbort || scenario === "steer from held resend withdrawn by a second clear";
 			const clearThenSteer = secondClear || scenario === "steer from held resend after clearing the queue";
 			const withdrawAfterDecision = scenario === "withdrawal after the post-run decision";
 			const withdrawRpcSteer = scenario === "withdrawn RPC steer";
@@ -679,9 +688,16 @@ describe("AgentSession compaction characterization", () => {
 			let attempts = 0;
 			let settleRequests = 0;
 			let endResends = 0;
+			const retryRoutes: string[] = [];
 			const harness = await createHarness({
-				models: [{ id: "faux-1", contextWindow: 5500, maxTokens: 100 }],
-				settings: { compaction: { keepRecentTokens: 2100, reserveTokens: control ? 0 : 2500 } },
+				models: [
+					{ id: "faux-1", contextWindow: 5500, maxTokens: 100 },
+					...(routedRetry ? [{ id: "faux-small", contextWindow: 3000, maxTokens: 100 }] : []),
+				],
+				settings: {
+					compaction: { keepRecentTokens: 2100, reserveTokens: control ? 0 : 2500 },
+					...(routedRetry ? { retry: { enabled: true, maxRetries: 2, baseDelayMs: 0 } } : {}),
+				},
 				inputController: inputHost,
 				initialActiveToolNames: terminating ? ["read", "write", "end_read"] : ["read", "write"],
 				extensionFactories: [
@@ -731,10 +747,19 @@ describe("AgentSession compaction characterization", () => {
 								name: "Auto",
 								contextWindow: 5500,
 								thinkingLevels: ["low"],
-								route: (_request, ctx) => ({
-									model: ctx.modelRegistry.find("faux", "faux-1")!,
-									thinkingLevel: "off",
-								}),
+								route: (request, ctx) => {
+									const id = routedRetry && request.reason === "retry" ? "faux-small" : "faux-1";
+									if (request.reason === "retry") retryRoutes.push(id);
+									return { model: ctx.modelRegistry.find("faux", id)!, thinkingLevel: "off" };
+								},
+							});
+						}
+						if (routedRetry) {
+							pi.on("turn_end", ({ message }) => {
+								if (retryRoutes.length || message.role !== "assistant" || message.stopReason !== "error")
+									return;
+								// The smaller retry route can compact the new note without seeing new tool output.
+								pi.sendMessage({ customType: "retry context", content: "x".repeat(5000), display: false });
 							});
 						}
 						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
@@ -899,6 +924,8 @@ describe("AgentSession compaction characterization", () => {
 			let fresh = false;
 			// Older timestamps exercise the stale-usage guard deterministically after compaction.
 			const timestamp = 1000;
+			const transientError = () =>
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error", timestamp });
 			const respond = (context: TranscriptContext) => {
 				compactionsAtRequest.push(harness.eventsOfType("compaction_end").filter((event) => event.result).length);
 				const results = context.messages.filter((message) => message.role === "toolResult");
@@ -915,6 +942,7 @@ describe("AgentSession compaction characterization", () => {
 					return fauxAssistantMessage("seed complete", { timestamp });
 				if (beforeCutoff && compactionsAtRequest.at(-1) === 6)
 					return fauxAssistantMessage("fresh command answer", { timestamp });
+				if (routedRetry && compactionsAtRequest.length === 6) return transientError();
 				if (endAtCutoff && compactionsAtRequest.length === 6) {
 					const options = { timestamp: Number.MAX_SAFE_INTEGER };
 					return terminating
@@ -1027,8 +1055,9 @@ describe("AgentSession compaction characterization", () => {
 						event.message.customType === "resend-on-end" &&
 						event.message.content === "resend 2"
 					) {
-						if (secondClearAfterAbort) abort = harness.session.abort();
+						if (abortThenClear) abort = harness.session.abort();
 						if (clearThenSteer) withdrawn = harness.session.clearQueue();
+						if (clearThenAbort) abort = harness.session.abort();
 						noticeSteer = harness.session.steer("steer from held context");
 						if (secondClear) expect(harness.session.clearQueue()).toEqual({ steering: [], followUp: [] });
 					}
@@ -1091,7 +1120,7 @@ describe("AgentSession compaction characterization", () => {
 			}
 			await run;
 			await abort;
-			if (abortHeldFlush || secondClearAfterAbort)
+			if (abortHeldFlush || abortThenClear || clearThenAbort)
 				expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
 			await pendingSubmission;
 			if (inputHost) await inputHost.waitForIdle();
@@ -1139,6 +1168,33 @@ describe("AgentSession compaction characterization", () => {
 								[queuedInput, "late steering on abort"].includes(getMessageText(entry.message)),
 						),
 				).toHaveLength(0);
+				return;
+			}
+
+			if (routedRetry) {
+				const retryStarts = () => harness.eventsOfType("auto_retry_start").map(({ attempt }) => attempt);
+				const retryEnds = () => harness.eventsOfType("auto_retry_end");
+				expect(retryRoutes).toEqual(["faux-small"]);
+				expect(compactionsAtRequest).toEqual([0, 0, 0, 1, 2, 3]);
+				expect(harness.eventsOfType("compaction_end").filter(({ result }) => result)).toHaveLength(4);
+				expect(notices()).toHaveLength(1);
+				expect(retryStarts()).toEqual([1]);
+				expect(retryEnds()).toMatchObject([{ success: false, attempt: 1 }]);
+				expect(harness.session.retryAttempt).toBe(0);
+
+				harness.setResponses([fauxAssistantMessage("fresh answer")]);
+				await harness.session.prompt("Answer without tools.");
+				expect(harness.session.getLastAssistantText()).toBe("fresh answer");
+				expect(retryEnds()).toHaveLength(1);
+
+				harness.setResponses([transientError(), transientError(), fauxAssistantMessage("recovered")]);
+				await harness.session.prompt("Try again.");
+				expect(harness.session.getLastAssistantText()).toBe("recovered");
+				expect(retryStarts()).toEqual([1, 1, 2]);
+				expect(retryEnds()).toMatchObject([
+					{ success: false, attempt: 1 },
+					{ success: true, attempt: 2 },
+				]);
 				return;
 			}
 
@@ -1900,7 +1956,17 @@ describe("AgentSession compaction characterization", () => {
 		});
 		harnesses.push(harness);
 		const agent = harness.session.agent;
-		agent.convertToLlm = (messages) => convertToLlm(messages, blockImages);
+		const { session: sdkSession } = await createAgentSession({
+			cwd: harness.tempDir,
+			agentDir: harness.tempDir,
+			model: harness.getModel(),
+			modelRuntime: harness.session.modelRuntime,
+			settingsManager: harness.settingsManager,
+			sessionManager: SessionManager.inMemory(harness.tempDir),
+			resourceLoader: createTestResourceLoader(),
+		});
+		agent.convertToLlm = sdkSession.agent.convertToLlm;
+		sdkSession.dispose();
 		const stream = agent.streamFunction;
 		// The faux adapter applies the same model transform as a built-in adapter.
 		agent.streamFunction = (model, context, options) =>
@@ -1928,6 +1994,10 @@ describe("AgentSession compaction characterization", () => {
 		expect(requests).toBe(novel ? 9 : rewrite === "edit-redact" ? 6 : rewrite === "orphan" ? 4 : 5);
 		expect(new Set(visible.map((content) => JSON.stringify(content))).size).toBe(novel ? 8 : 1);
 		if (rewrite === "orphan") expect(visible[0]).toEqual([{ type: "text", text: "No result provided" }]);
+		if (vision && rewrite === "none") {
+			expect(visible[0].some((part) => part.type === "image")).toBe(!blockImages);
+			if (blockImages) expect(visible[0]).toContainEqual({ type: "text", text: "Image reading is disabled." });
+		}
 		const dispatched = Array.from({ length: requests }, () => ["context", "system", "provider"]).flat();
 		expect(trace).toEqual(novel ? dispatched : [...dispatched, "context", "system"]);
 		if (novel) expect(harness.session.getLastAssistantText()).toBe("projection script complete");

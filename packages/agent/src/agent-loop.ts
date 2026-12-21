@@ -438,10 +438,6 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
-/**
- * Stream an assistant response from the LLM.
- * This is where AgentMessage[] gets transformed to Message[] for the LLM.
- */
 async function prepareStreamContext(
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -453,6 +449,7 @@ async function prepareStreamContext(
 	return normalizeContext({ messages: await config.convertToLlm(messages) });
 }
 
+/** Stream an assistant response from the LLM using the prepared transcript. */
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
