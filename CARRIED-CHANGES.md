@@ -10,6 +10,20 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files.
 
 
+## Stage 2c: hosted worker project trust export (AC-9)
+
+- **Files:**
+  - `packages/coding-agent/src/index.ts`
+- **Reason:** Export `resolveProjectTrusted` and `ResolveProjectTrustedOptions`
+  from `@earendil-works/pi-coding-agent` so Prime's hosted worker resource
+  loader (`packages/prime/src/daemon/worker.ts`) evaluates headless project
+  trust through the same native path as `sdk.ts` instead of hardcoding
+  `projectTrusted: false`.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi exports
+  `resolveProjectTrusted` and `ResolveProjectTrustedOptions` from
+  `@earendil-works/pi-coding-agent`.
+
 ## Stage 2c: origin-aware MCP config value resolution (D6 / AC-8)
 
 - **Files:**

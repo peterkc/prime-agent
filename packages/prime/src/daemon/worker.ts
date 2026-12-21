@@ -5,9 +5,12 @@ import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
+	hasTrustRequiringProjectResources,
 	ModelRuntime,
+	ProjectTrustStore,
 	type ResolvedLocations,
 	resolveCliModel,
+	resolveProjectTrusted,
 	SessionManager,
 	SettingsManager,
 	withResolvedLocations,
@@ -54,7 +57,37 @@ export async function loadWorkerResources(cwd: string, agentDir: string, hostHan
 		settingsManager,
 		extensionFactories: [(pi) => ipython(pi, hostHandlers)],
 	});
-	await resourceLoader.reload();
+	await resourceLoader.reload({
+		resolveProjectTrust: async ({ extensionsResult }) => {
+			const trustStore = new ProjectTrustStore(agentDir);
+			const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
+			// Stay fail-closed in headless workers when no project resources exist yet:
+			// otherwise an untrusted project mcp.json created mid-session would be trusted.
+			if (!hasTrustRequiringProjectResources(cwd)) {
+				const decision = trustStore.get(cwd);
+				if (decision !== null) return decision;
+				return defaultProjectTrust === "always";
+			}
+			return resolveProjectTrusted({
+				cwd,
+				trustStore,
+				defaultProjectTrust,
+				extensionsResult,
+				projectTrustContext: {
+					cwd,
+					mode: "rpc",
+					hasUI: false,
+					ui: {
+						select: async () => undefined,
+						confirm: async () => false,
+						input: async () => undefined,
+						notify: () => undefined,
+					},
+				},
+				onExtensionError: console.error,
+			});
+		},
+	});
 	return { settingsManager, resourceLoader };
 }
 
