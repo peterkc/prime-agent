@@ -5314,7 +5314,8 @@ export class AgentSession {
 		}
 
 		// Retries and post-compaction continuations do not redeliver the parent message.
-		if (event.type === "agent_start" && !this._agentStartContinues) {
+		// Other queued input can supply the next turn before the continuation runs.
+		if (event.type === "agent_start" && !this._agentStartContinues && !this._postCompactionContinuationScheduled) {
 			this._rlmParentFollowUpConsumed = false;
 		}
 		if (event.type === "message_start" && startsAgentRun(event.message)) {
@@ -8066,16 +8067,11 @@ export class AgentSession {
 		if (options.parkedPrefixCount) this._pendingNextTurnMessages.splice(0, options.parkedPrefixCount);
 		if (options.parkedRecoveredCount) this._recoveredNextTurnMessages.splice(0, options.parkedRecoveredCount);
 		const spawn = this._rlmSpawnRun;
-		if (
-			spawn &&
-			spawn.childSessionId === this.sessionId &&
-			!spawn.parentTaskAccepted &&
-			!options.restore &&
-			action.payload.kind === "turn"
-		) {
+		if (spawn && spawn.childSessionId === this.sessionId && !options.restore && action.payload.kind === "turn") {
 			const message = primaryDeliveryRecord(action).message;
 			if (this._isRlmParentFollowUp(spawn, message) && action.agentMessageId === message.details.id) {
 				spawn.parentTaskAccepted = true;
+				touchRlmChildActivity(spawn);
 			}
 		}
 		let disposition: "starts_when_admitted" | "queued" = "queued";
@@ -13877,30 +13873,33 @@ export class AgentSession {
 				runs.set(matches[0].id, matches[0]);
 			}
 		}
-		if (timeoutMs > 0) {
-			const deadline = Date.now() + timeoutMs;
-			await Promise.all(
-				[...runs.values()].map((run) => {
-					const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
-					if (run.settled && this._reportedRlmChildStatus(run, child) !== "running") return undefined;
-					const remainingMs = deadline - Date.now();
-					if (remainingMs <= 0) return undefined;
-					const cancellation = new AbortController();
-					let timer: NodeJS.Timeout | undefined;
-					const timeout = new Promise<void>((resolve) => {
-						timer = setTimeout(() => {
-							cancellation.abort();
-							resolve();
-						}, remainingMs);
-						timer.unref?.();
+		if (timeoutMs > 0 && runs.size > 0) {
+			const cancellation = new AbortController();
+			let timer: NodeJS.Timeout | undefined;
+			const timeout = new Promise<void>((resolve) => {
+				timer = setTimeout(() => {
+					cancellation.abort();
+					resolve();
+				}, timeoutMs);
+				timer.unref?.();
+			});
+			try {
+				const settled = Promise.all(
+					[...runs.values()].map((run) => this._waitForRlmCollectSettlement(run, cancellation.signal)),
+				);
+				await Promise.race([settled, timeout]);
+				// A delete can start for an already settled target while collect waits for another target.
+				while (!cancellation.signal.aborted) {
+					const deletions = [...runs.values()].flatMap((run) => {
+						const pending = this._deletingRlmChildren.get(run.id);
+						return pending && !run.detachedDeletion ? [pending.promise] : [];
 					});
-					return Promise.race([this._waitForRlmCollectSettlement(run, cancellation.signal), timeout]).finally(
-						() => {
-							clearTimeout(timer);
-						},
-					);
-				}),
-			);
+					if (deletions.length === 0) break;
+					await Promise.race([Promise.allSettled(deletions), timeout]);
+				}
+			} finally {
+				clearTimeout(timer);
+			}
 		}
 		return {
 			results: [
@@ -13925,12 +13924,10 @@ export class AgentSession {
 			try {
 				await child._waitForRlmQuiescence(signal, "collect");
 			} catch (error) {
-				if (!(error instanceof RlmQuiescenceWaitCancelledError)) throw error;
+				if (!(error instanceof RlmQuiescenceWaitCancelledError)) break;
 				// A child or descendant abort cancels this wait, not the collect deadline.
 			}
 		}
-		// Disposal can wake the wait before a concurrent delete publishes its receipt.
-		if (!signal.aborted) await this._deletingRlmChildren.get(run.id)?.promise.catch(() => undefined);
 	}
 
 	private _rlmChildRunMatchesTarget(run: RlmChildRun, target: string): boolean {

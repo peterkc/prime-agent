@@ -146,8 +146,8 @@ describe("rlm.collect typed fan-in", () => {
 		});
 	}
 
-	async function settledChild(parent: AgentSession) {
-		const { rlm_child_id: id } = await parent.runRlmChild("first task", { name: "worker" });
+	async function settledChild(parent: AgentSession, name = "worker") {
+		const { rlm_child_id: id } = await parent.runRlmChild("first task", { name });
 		await parent.collectRlmChildren([id], 10_000);
 		const child = parent.getRlmChildSession(id);
 		if (!child) throw new Error("Expected the spawned child session");
@@ -253,6 +253,28 @@ describe("rlm.collect typed fan-in", () => {
 		expect(child.hasPendingAdmissionWaiters).toBe(false);
 	}
 
+	it("peterkc/prime-agent#416 starts the activity clock when a stopped child accepts a follow-up", async () => {
+		const parent = makeParent();
+		const { child } = await settledChild(parent);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+		try {
+			await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+			await queueStoppedFollowUp(parent, child);
+			const acceptedAt = Date.now();
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: "running", last_activity_at: acceptedAt, activity_stale_ms: undefined },
+			]);
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: "running", last_activity_at: acceptedAt, activity_stale_ms: 10 * 60_000 },
+			]);
+		} finally {
+			vi.useRealTimers();
+			child.resumeQueuedWork();
+			await parent.waitForRlmQuiescence();
+		}
+	});
+
 	it.each([false, true])(
 		"peterkc/prime-agent#416 removes timed-out collect waiters (grandchild: %s)",
 		async (nested) => {
@@ -307,6 +329,45 @@ describe("rlm.collect typed fan-in", () => {
 				vi.useRealTimers();
 				await parent.waitForRlmQuiescence();
 			}
+		}
+	});
+
+	it("peterkc/prime-agent#416 returns the other target when a child's quiescence wait fails", async () => {
+		const parent = makeParent();
+		const failed = await settledChild(parent, "failed-worker");
+		const healthy = await settledChild(parent, "healthy-worker");
+		const failedGate = gateAnswer(failed.child);
+		const healthyGate = gateAnswer(healthy.child);
+		const failure = new Error("Could not read session history");
+		const readHistory = vi.spyOn(failed.child.sessionManager, "getBranch");
+		const unsubscribe = failed.child.subscribe((event) => {
+			if (event.type === "agent_end") {
+				readHistory.mockImplementationOnce(() => {
+					throw failure;
+				});
+			}
+		});
+		try {
+			await sendFollowUp(parent, failed.child);
+			await sendFollowUp(parent, healthy.child);
+			await Promise.all([failedGate.started, healthyGate.started]);
+			const collected = parent.collectRlmChildren([failed.id, healthy.id], 10_000);
+			void collected.catch(() => undefined);
+			failedGate.finish(streamAnswer("first answer"));
+			await expect(failed.child.waitForIdle()).rejects.toBe(failure);
+			healthyGate.finish(streamAnswer("healthy answer"));
+			await expect(collected).resolves.toMatchObject({
+				results: [
+					{ rlm_child_id: failed.id, answer_preview: "first answer" },
+					{ rlm_child_id: healthy.id, status: "done", settled: true, answer_preview: "healthy answer" },
+				],
+			});
+		} finally {
+			unsubscribe();
+			readHistory.mockRestore();
+			failedGate.finish(streamAnswer("released on cleanup"));
+			healthyGate.finish(streamAnswer("released on cleanup"));
+			await Promise.allSettled([failed.child.waitForIdle(), healthy.child.waitForIdle()]);
 		}
 	});
 
@@ -396,7 +457,14 @@ describe("rlm.collect typed fan-in", () => {
 	it.each([
 		{ name: "reports a follow-up error after retry exhaustion", fault: "overloaded_error", recovery: false },
 		{ name: "clears a follow-up overflow after compaction", fault: "prompt is too long", recovery: true },
-	])("peterkc/prime-agent#416 $name before spawn bookkeeping settles", async ({ fault, recovery }) => {
+		{
+			name: "handles input before overflow recovery",
+			fault: "prompt is too long",
+			recovery: true,
+			interposedInput: true,
+		},
+	])("peterkc/prime-agent#416 $name before spawn bookkeeping settles", async (scenario) => {
+		const { fault, recovery, interposedInput } = scenario;
 		const parent = makeParent();
 		const started = deferred<void>();
 		const reply = deferred<ReturnType<typeof streamAnswer>>();
@@ -434,6 +502,9 @@ describe("rlm.collect typed fan-in", () => {
 					recoveryEvents.push(`retry:${event.success}`);
 					unrelatedTurn = child.followUp("independent input");
 				}
+				if (event.type === "compaction_start" && interposedInput) {
+					unrelatedTurn = child.followUp("independent input");
+				}
 				if (event.type === "compaction_end" && event.result) recoveryEvents.push(event.reason);
 			});
 			try {
@@ -441,9 +512,9 @@ describe("rlm.collect typed fan-in", () => {
 				expect(await child.queueAgentMessagePrompt(followUp.content, "followUp", followUp)).toBe(true);
 				reply.resolve(streamAnswer("spawn task done"));
 				await parent.waitForRlmQuiescence();
-				expect(attempts).toBe(2);
+				expect(attempts).toBe(interposedInput ? 1 : 2);
 				expect(recoveryEvents).toEqual(recovery ? ["overflow"] : ["retry:false"]);
-				if (!recovery) {
+				if (!recovery || interposedInput) {
 					expect(await unrelatedTurn).toBe(true);
 					expect(child.getLastAssistantText()).toBe("independent answer");
 				}
@@ -536,6 +607,47 @@ describe("rlm.collect typed fan-in", () => {
 			unsubscribe();
 			gate.finish(streamAnswer("released on cleanup"));
 			await child.waitForIdle();
+		}
+	});
+
+	it("peterkc/prime-agent#416 waits for a settled target's delete while collecting multiple targets", async () => {
+		const parent = makeParent();
+		const idle = await settledChild(parent, "idle-worker");
+		const active = await settledChild(parent, "active-worker");
+		const disposed = deferred<void>();
+		const cleanup = deferred<void>();
+		const unregister = idle.child.registerDisposeCallback(() => {
+			disposed.resolve();
+			return cleanup.promise;
+		});
+		const gate = gateAnswer(active.child);
+		let deleting: ReturnType<AgentSession["deleteRlmSubagent"]> | undefined;
+		try {
+			await sendFollowUp(parent, active.child);
+			await gate.started;
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+			const collected = parent.collectRlmChildren([idle.id, active.id], 100);
+			const returned = vi.fn();
+			void collected.then(returned, returned);
+			deleting = parent.deleteRlmSubagent(idle.id);
+			await disposed.promise;
+			gate.finish(streamAnswer("peer finished"));
+			await active.child.waitForIdle();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(returned).not.toHaveBeenCalled();
+			cleanup.resolve();
+			await deleting;
+			expect((await collected).results).toMatchObject([
+				{ rlm_child_id: idle.id, status: "cancelled", settled: true },
+				{ rlm_child_id: active.id, status: "done", settled: true, answer_preview: "peer finished" },
+			]);
+		} finally {
+			vi.useRealTimers();
+			unregister();
+			gate.finish(streamAnswer("released on cleanup"));
+			cleanup.resolve();
+			await deleting;
+			await active.child.waitForIdle();
 		}
 	});
 
