@@ -392,10 +392,13 @@ function imageBlocksFromAttachments(attachments: readonly KernelAttachment[] | u
 		.map((attachment) => ({ type: "image", data: attachment.data, mimeType: attachment.mimeType }));
 }
 
-const RLM_TOOLS_ACCESS = /\brlm\s*\.\s*tools\b/;
+const TOOLS_LIST_CALL = /\btools\s*\.\s*list\s*\(/;
+const MCP_TOOL_NAME = /\bmcp__[\w-]+/g;
 
 function getPythonToolReach(code: unknown): "all" | readonly string[] {
-	return typeof code === "string" && RLM_TOOLS_ACCESS.test(code) ? "all" : [];
+	if (typeof code !== "string") return [];
+	if (TOOLS_LIST_CALL.test(code)) return "all";
+	return code.match(MCP_TOOL_NAME) ?? [];
 }
 
 function createIpythonToolDefinition(
