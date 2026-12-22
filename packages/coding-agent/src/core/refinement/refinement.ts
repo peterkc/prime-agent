@@ -513,8 +513,12 @@ export const AUTO_REFINE_EDIT_DROPPED = "not saved, ask the user";
 
 export function formatDroppedRefinementEdit(edit: AppliedRefinementEdit): string | undefined {
 	if (edit.applied || edit.error !== AUTO_REFINE_EDIT_DROPPED) return undefined;
-	const title = typeof edit.title === "string" ? compactText(edit.title, DEFAULT_OVERVIEW_CONTENT_LIMIT) : edit.id;
-	return `${edit.action} ${edit.kind} ${title || edit.id}: ${edit.error}`;
+	// A delete carries no content of its own, so describe the stored entry.
+	const { title, content } = edit.action === "delete" ? (edit.before ?? edit) : edit;
+	const compact = (value: unknown) =>
+		typeof value === "string" ? compactText(value, DEFAULT_OVERVIEW_CONTENT_LIMIT) : "";
+	const id = compact(edit.id);
+	return `${edit.action} ${edit.kind} [${id}] ${compact(title) || id}: ${compact(content)} (${edit.error})`;
 }
 
 /** Notice body in digest notation: trigger line, applied edits, and edits dropped by auto-refine. */
@@ -894,7 +898,11 @@ function historyForPrompt(history: RefinementResult[]): string {
 		.slice(-20)
 		.map((item) => {
 			const edits = item.appliedEdits
-				.map((edit) => `${edit.applied ? "applied" : "failed"} ${edit.action} ${edit.kind}:${edit.id}`)
+				.map((edit) => {
+					const dropped = edit.error === AUTO_REFINE_EDIT_DROPPED;
+					const outcome = edit.applied ? "applied" : dropped ? "not saved (the user must approve)" : "failed";
+					return `${outcome} ${edit.action} ${edit.kind}:${edit.id}`;
+				})
 				.join(", ");
 			const rollback = item.rollbackOf ? ` rollbackOf=${item.rollbackOf}` : "";
 			return `[${item.id}]${rollback} ${item.summary}\n${edits}\nExpected outcome: ${item.expectedOutcome}`;
@@ -1091,11 +1099,6 @@ export function applyRefinementProposal(
 	for (const edit of proposal.edits) {
 		const computedId = edit.id ?? (edit.action === "create" ? slug(edit.title ?? edit.kind, edit.kind) : undefined);
 		const id = computedId ?? "";
-		if (options.memoryOnly && edit.kind !== "memory") {
-			const title = edit.title ?? state.entries[edit.kind]?.[id]?.title;
-			appliedEdits.push({ ...edit, id, title, applied: false, error: AUTO_REFINE_EDIT_DROPPED });
-			continue;
-		}
 		const validationError = validateEdit(edit, id);
 		if (validationError) {
 			appliedEdits.push({ ...edit, id, applied: false, error: validationError });
@@ -1104,6 +1107,10 @@ export function applyRefinementProposal(
 
 		const records = state.entries[edit.kind];
 		const before = cloneEntry(records[id]);
+		if (options.memoryOnly && edit.kind !== "memory") {
+			appliedEdits.push({ ...edit, id, before, applied: false, error: AUTO_REFINE_EDIT_DROPPED });
+			continue;
+		}
 		const entryKey = `${edit.kind}:${id}`;
 		const baseline = cloneEntry(options.baselineState?.entries[edit.kind][id]);
 		if (

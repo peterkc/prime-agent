@@ -3,7 +3,6 @@ import type { RefinementOutcomeMessage } from "../../../core/messages.js";
 import {
 	type AppliedRefinementEdit,
 	AUTO_REFINE_EDIT_DROPPED,
-	formatDroppedRefinementEdit,
 	type HarnessEntry,
 } from "../../../core/refinement/refinement.js";
 import { generateDiffString } from "../../../core/tools/edit-diff.js";
@@ -38,8 +37,9 @@ function editScope(edit: AppliedRefinementEdit, fallback: "local" | "global"): "
 function editLabel(edit: AppliedRefinementEdit, fallbackScope: "local" | "global"): string {
 	const scope = editScope(edit, fallbackScope);
 	if (!edit.applied) {
-		const dropped = formatDroppedRefinementEdit(edit);
-		if (dropped) return theme.fg("warning", dropped);
+		if (edit.error === AUTO_REFINE_EDIT_DROPPED) {
+			return theme.fg("warning", `${edit.action} ${scope} ${edit.kind} \`${edit.id}\`: ${edit.error}`);
+		}
 		const error = edit.error ? `: ${edit.error}` : "";
 		return theme.fg("error", `Failed to ${edit.action} ${scope} ${edit.kind} \`${edit.id}\`${error}`);
 	}

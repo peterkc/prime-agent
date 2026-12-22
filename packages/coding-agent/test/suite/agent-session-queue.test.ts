@@ -2156,6 +2156,7 @@ describe("AgentSession scheduler scenarios", () => {
 				fauxAssistantMessage(
 					refinePlanJson("First auto refine", [
 						{ action: "create", kind: "memory", id: "auto_one", title: "One", content: "First lesson." },
+						{ action: "create", kind: "prompt", id: "auto_rule", title: "Rule", content: "New rule." },
 					]),
 				),
 				fauxAssistantMessage("second done"),
@@ -2174,6 +2175,8 @@ describe("AgentSession scheduler scenarios", () => {
 			// Phase 1: interval review approves and the refine applies durably.
 			await harness.session.prompt("first");
 			await vi.waitFor(() => expect(memoryIds()).toContain("auto_one"));
+			// peterkc/prime-agent#432: this path is not serialized, unlike the other automatic tests.
+			expect(loadHarnessState(localDir, "local").entries.prompt).toEqual({});
 			expect(reviewer).toHaveBeenCalledTimes(1);
 			expect(reviewer.mock.calls[0]![0]).toEqual({ reason: "turn_interval", turnsSinceLastReview: 1 });
 

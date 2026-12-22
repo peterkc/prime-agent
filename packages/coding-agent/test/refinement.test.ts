@@ -687,6 +687,32 @@ describe("harness refinement", () => {
 		expect(state.entries.memory.native_validation.content).toBe(edit.content);
 	});
 
+	it("tells later planners that a dropped automatic edit needs the user, not that it failed (peterkc/prime-agent#432)", async () => {
+		const state = loadHarnessState(makeTempDir());
+		const round = applyRefinementProposal(
+			state,
+			proposal("Automatic round", [
+				{ action: "create", kind: "prompt", id: "rule", title: "Rule", content: "New rule." },
+				{ action: "create", kind: "Memory" as never, id: "typo", title: "Typo", content: "Unknown kind." },
+			]),
+			{ id: "refine_auto", memoryOnly: true },
+		);
+		// An invalid edit could not be saved even with the user's yes.
+		expect(round.appliedEdits.map(({ error }) => error)).toEqual([
+			"not saved, ask the user",
+			"unsupported kind Memory",
+		]);
+		completeSimpleMock.mockResolvedValueOnce(
+			assistantText(JSON.stringify({ summary: "s", rationale: "r", expectedOutcome: "o", edits: [] })),
+		);
+
+		await refineHarness([], state, [round], createRefineModel(false), "api-key", {});
+
+		expect(JSON.stringify(completeSimpleMock.mock.calls[0][1])).toContain(
+			"not saved (the user must approve) create prompt:rule, failed create Memory:typo",
+		);
+	});
+
 	it("caps the refinement output budget by the policy ceiling for wide models", async () => {
 		const state = loadHarnessState(makeTempDir());
 		completeSimpleMock.mockResolvedValueOnce(

@@ -349,8 +349,12 @@ describe("Serialized refine", () => {
 			["memory", true],
 		]);
 		const outcome = harness.session.messages.find(isRefinementOutcomeMessage);
-		for (const title of ["Working rule", "Utility skill", "Worker role"]) {
-			expect(outcome?.content).toContain(`${title}: not saved, ask the user`);
+		for (const dropped of [
+			"create prompt [rule] Working rule: Rule content",
+			"create skill [utility] Utility skill: Skill content",
+			"create subagent [role] Worker role: Role content",
+		]) {
+			expect(outcome?.content).toContain(`${dropped} (not saved, ask the user)`);
 		}
 
 		planner.mockRestore();
@@ -413,11 +417,14 @@ describe("Serialized refine", () => {
 		const render = () => stripAnsi(view.render(120).join("\n"));
 		expect(render()).toContain("2 changes not saved, ask the user");
 		view.setExpanded(true);
+		for (const action of ["update", "delete"]) {
+			expect(render()).toContain(`${action} local prompt \`rule\`: not saved, ask the user`);
+		}
+		expect(render()).toContain("New instructions");
 		const dropped = [
-			"update prompt Proposed rule: not saved, ask the user",
-			"delete prompt Working rule: not saved, ask the user",
+			"update prompt [rule] Proposed rule: New instructions (not saved, ask the user)",
+			"delete prompt [rule] Working rule: Rule content (not saved, ask the user)",
 		];
-		for (const text of dropped) expect(render()).toContain(text);
 
 		let modelInput: string[] = [];
 		harness.setResponses([
