@@ -1,0 +1,1 @@
+- Fixed child agents reporting success when their first run ends with a provider error before replying to the latest parent task ([peterkc/prime-agent#426](https://github.com/peterkc/prime-agent/issues/426)).

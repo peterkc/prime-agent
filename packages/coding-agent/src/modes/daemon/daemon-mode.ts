@@ -2829,6 +2829,8 @@ export class AgentDaemon {
 				);
 				if (!state?.runtime.session.sessionFile) return false;
 				if (state.runtime.metadata.rehydratedCompleted) return true;
+				// Keep the admission row: passive children without a completion are listed as errors.
+				if (parentState.runtime.session.getRlmChildRunStatus(childId) === "error") return true;
 				const metadata = state.runtime.metadata;
 				const model = session.model;
 				return this.recordRlmSubagentState(parentState, {
@@ -3580,7 +3582,12 @@ export class AgentDaemon {
 			);
 			// The session transcript is authoritative for mutable metadata such as a
 			// later user-assigned name; the registry value is only the spawn snapshot.
-			if (!parentState.runtime.session.registerRlmChildSession(entry.childId, runtime.session)) {
+			const parent = parentState.runtime.session;
+			const registered =
+				entry.status === "completed"
+					? parent.registerRlmChildSession(entry.childId, runtime.session)
+					: parent.registerRlmChildSession(entry.childId, runtime.session, undefined, "error");
+			if (!registered) {
 				await this.closeSession(state, "replaced");
 				throw new RuntimeOpenCancelledError();
 			}
