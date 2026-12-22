@@ -455,8 +455,9 @@ function setupErrorDetail(stderrTail: string): string {
 	return (
 		sanitizeBinaryOutput(stripAnsi(whole))
 			.replace(/\r/g, "")
-			// uv repeats an index URL that it cannot parse. Mask up to the last "@": a password can hold "/".
-			.replace(/:\/\/[^\s'"`]+@/g, "://***@")
+			// uv repeats an index URL that it cannot parse, and a password can hold any character.
+			// Mask up to the last "@" of the line, even if that also hides text between two URLs.
+			.replace(/:\/\/[^\n]*@/g, "://***@")
 			.trim()
 	);
 }

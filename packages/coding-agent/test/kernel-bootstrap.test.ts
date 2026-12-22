@@ -593,7 +593,10 @@ describe("kernel bootstrap", () => {
 		{ name: "keeps the old text for empty stderr", uv: "echo ignored; exit 2", end: "exit code 2" },
 		{
 			name: "masks the credentials of an index URL",
-			uv: `echo "error: invalid value 'http://user:FAKE/p@w#1@127.0.0.1:1/simple': invalid port number" >&2; exit 2`,
+			uv: `cat >&2 <<'END'
+error: invalid value 'http://user:FAKE/p@w#1 '"\`x@127.0.0.1:1/simple': invalid port number
+END
+exit 2`,
 			end: "exit code 2:\nerror: invalid value 'http://***@127.0.0.1:1/simple': invalid port number",
 		},
 		{ name: "names the signal", uv: "echo dying >&2; kill -TERM $$", end: "signal SIGTERM:\ndying" },
