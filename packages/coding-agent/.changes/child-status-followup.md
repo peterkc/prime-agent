@@ -1,0 +1,3 @@
+- Fixed `rlm.list_subagents()` and `rlm.collect()` reporting a child as settled while it was working on a follow-up ([peterkc/prime-agent#416](https://github.com/peterkc/prime-agent/issues/416)).
+- Fixed a session freezing while a `bash` command ran when a heartbeat arrived just as the command started ([peterkc/prime-agent#416](https://github.com/peterkc/prime-agent/issues/416)).
+- Fixed an autonomous ACP run that could be reported as finished while its quality gates were still running ([peterkc/prime-agent#416](https://github.com/peterkc/prime-agent/issues/416)).

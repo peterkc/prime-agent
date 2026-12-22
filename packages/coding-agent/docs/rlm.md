@@ -108,6 +108,10 @@ for child in children:
     print(child.session_name, child.status, child.active_session_id)
 ```
 
+A live child is `running` while follow-up work is queued or active. After it settles, the child is `completed` or `error`. An unread message alone does not make it `running`.
+
+For a child with a recorded run, `rlm.collect()` reports the same current work. A zero timeout returns a snapshot. A positive timeout waits up to that limit and returns `settled=False` if the work is still active. The collect status for a successful child is `done` rather than `completed`.
+
 Successfully completed daemon-backed children remain addressable while their parent session is open. Delete a child only when its context is no longer needed:
 
 ```python

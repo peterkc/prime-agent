@@ -1280,6 +1280,8 @@ type AutonomousRuntimeSnapshot = Pick<
 	"continuationsUsed" | "gateAttempts" | "lastGateFailure" | "lastGateFailureSnapshot"
 >;
 
+class RlmQuiescenceWaitCancelledError extends Error {}
+
 interface RlmChildRun {
 	id: string;
 	// Only live spawns carry a session binding; delete tombstones do not.
@@ -2062,6 +2064,8 @@ export class AgentSession {
 	private _repliedToParentSinceTask: boolean | undefined;
 	private _parentReplyCount = 0;
 	private _rlmSpawnRun?: RlmChildRun;
+	private _rlmParentFollowUpConsumed = false;
+	private _rlmFollowUpError?: string;
 	private _subagentRuntimeHost?: SubagentRuntimeHost;
 	// Shared by children charged to the same assistant; excludes usage not yet attributed on disk.
 	private _rlmDurableParentUsage = new WeakMap<AssistantMessage, Usage>();
@@ -5309,6 +5313,11 @@ export class AgentSession {
 			}
 		}
 
+		// Retries and post-compaction continuations do not redeliver the parent message.
+		// Other queued input can supply the next turn before the continuation runs.
+		if (event.type === "agent_start" && !this._agentStartContinues && !this._postCompactionContinuationScheduled) {
+			this._rlmParentFollowUpConsumed = false;
+		}
 		if (event.type === "message_start" && startsAgentRun(event.message)) {
 			this._overflowRecovery = "idle";
 		}
@@ -5332,6 +5341,10 @@ export class AgentSession {
 
 		if (event.type === "message_end") {
 			if (event.message.role === "custom") {
+				const spawn = this._rlmSpawnRun;
+				if (spawn?.parentTaskAccepted && this._isRlmParentFollowUp(spawn, event.message)) {
+					this._rlmParentFollowUpConsumed = true;
+				}
 				this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
 					event.message.content,
@@ -5435,6 +5448,9 @@ export class AgentSession {
 			if (compaction === "retry" && this._retryAttempt > 0) {
 				return;
 			}
+			this._recordRlmFollowUpError(
+				msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
+			);
 			this._finishActiveRetryWithFailure(msg);
 			this._resolveRetry();
 			if (compaction !== "retry") {
@@ -8046,27 +8062,18 @@ export class AgentSession {
 			: options.restore || options.preserveOrder
 				? "tail"
 				: "priority";
+		const spawn = this._rlmSpawnRun;
+		const hadFollowUpWork = spawn !== undefined && this._hasRlmFollowUpWork();
 		this._actionStore.enqueue(action, placement);
 		// Only the store can restore these prefixes after it takes ownership.
 		if (options.parkedPrefixCount) this._pendingNextTurnMessages.splice(0, options.parkedPrefixCount);
 		if (options.parkedRecoveredCount) this._recoveredNextTurnMessages.splice(0, options.parkedRecoveredCount);
-		const spawn = this._rlmSpawnRun;
-		if (
-			spawn &&
-			spawn.childSessionId === this.sessionId &&
-			!spawn.parentTaskAccepted &&
-			!options.restore &&
-			action.payload.kind === "turn"
-		) {
+		if (spawn && spawn.childSessionId === this.sessionId && !options.restore && action.payload.kind === "turn") {
 			const message = primaryDeliveryRecord(action).message;
-			if (
-				isAgentSessionMessage(message) &&
-				action.agentMessageId === message.details.id &&
-				message.details.id !== `spawn:${spawn.id}` &&
-				message.details.fromRelationship === "parent" &&
-				message.details.from?.sessionId === spawn.ownerSessionId
-			) {
+			if (this._isRlmParentFollowUp(spawn, message) && action.agentMessageId === message.details.id) {
 				spawn.parentTaskAccepted = true;
+				// A message to a busy child is not progress, so it must not hide a hang.
+				if (!hadFollowUpWork) touchRlmChildActivity(spawn);
 			}
 		}
 		let disposition: "starts_when_admitted" | "queued" = "queued";
@@ -8347,6 +8354,12 @@ export class AgentSession {
 					}
 				} finally {
 					for (const action of actions) {
+						if (action.lifecycle.state === "failed") {
+							this._recordRlmFollowUpError(
+								action.lifecycle.error.message,
+								primaryDeliveryRecord(action).message,
+							);
+						}
 						const retainedCancelledDispatch =
 							action.lifecycle.state === "cancelled" &&
 							action.payload.kind === "turn" &&
@@ -9609,9 +9622,15 @@ export class AgentSession {
 	 * waiter registered (a leaked waiter holds hasPendingAdmissionWaiters true and
 	 * blocks daemon passivation).
 	 */
-	private async _waitForIdleOrSettlement(settlement?: PostCompactionContinuationSettlement): Promise<void> {
-		while (settlement === undefined || this._postCompactionContinuationSettlement === settlement) {
-			if (this._actionStore.queuedActions().length > 0) {
+	private async _waitForIdleOrSettlement(
+		settlement?: PostCompactionContinuationSettlement,
+		signal?: AbortSignal,
+	): Promise<void> {
+		while (
+			!signal?.aborted &&
+			(settlement === undefined || this._postCompactionContinuationSettlement === settlement)
+		) {
+			if (this._hasSelectableSessionInput()) {
 				// Park while the pump would refuse scheduling or selection: rescheduling
 				// a blocked pump completes on already-resolved promises, so looping here
 				// would spin on the microtask queue and starve the IO that ends the busy state.
@@ -9621,9 +9640,11 @@ export class AgentSession {
 						wake = resolve;
 						this._sessionInputCheckpointWaiters.add(resolve);
 					});
+					signal?.addEventListener("abort", wake, { once: true });
 					try {
 						await (settlement ? Promise.race([changed, settlement.promise]) : changed);
 					} finally {
+						signal?.removeEventListener("abort", wake);
 						this._sessionInputCheckpointWaiters.delete(wake);
 					}
 					continue;
@@ -10726,8 +10747,10 @@ export class AgentSession {
 		if (!settlement || settlement.settled) return;
 		settlement.settled = true;
 		this._postCompactionContinuationSettlement = undefined;
-		if (error) settlement.reject(error);
-		else settlement.resolve();
+		if (error) {
+			this._recordRlmFollowUpError(error.message);
+			settlement.reject(error);
+		} else settlement.resolve();
 		this._notifySessionInputCheckpointChange();
 	}
 
@@ -12680,6 +12703,7 @@ export class AgentSession {
 					: undefined,
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {
+					this._notifySessionInputCheckpointChange();
 					this._maybeResumeGoalContinuationAfterRlmWork();
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				},
@@ -13602,6 +13626,42 @@ export class AgentSession {
 		};
 	}
 
+	private _recordRlmFollowUpError(error: string | undefined, actionMessage?: AgentMessage): void {
+		if (this._rlmDepth === 0) return;
+		const spawn = this._rlmSpawnRun;
+		// A follow-up can run while the spawn is still waiting for quiescence.
+		// Use the action's own message if it failed before delivery.
+		if (
+			!spawn ||
+			spawn.status === "done" ||
+			(spawn.parentTaskAccepted &&
+				(actionMessage ? this._isRlmParentFollowUp(spawn, actionMessage) : this._rlmParentFollowUpConsumed))
+		) {
+			this._rlmFollowUpError = error;
+		}
+	}
+
+	private _isRlmParentFollowUp(spawn: RlmChildRun, message: AgentMessage): message is AgentSessionMessage {
+		return (
+			isAgentSessionMessage(message) &&
+			message.details.id !== `spawn:${spawn.id}` &&
+			message.details.fromRelationship === "parent" &&
+			message.details.from?.sessionId === spawn.ownerSessionId
+		);
+	}
+
+	private _hasRlmFollowUpWork(): boolean {
+		return !this._disposing && !this._disposed && (this.isSessionActive || this._hasUnsettledRlmQuiescenceWork());
+	}
+
+	// Parent-facing status only. The spawn record owns first-run completion, not later turns.
+	private _reportedRlmChildStatus(run: RlmChildRun | undefined, child: AgentSession | undefined): RlmChildAgentStatus {
+		const initialStatus = run?.status ?? "done";
+		if (initialStatus !== "done" || !child) return initialStatus;
+		if (child._hasRlmFollowUpWork()) return "running";
+		return child._rlmFollowUpError === undefined ? "done" : "error";
+	}
+
 	private _buildRlmSubagentList(listedAgents?: AgentSessionMessageListResult): RlmListSubagentsResult {
 		const daemonChildren = new Map<string, AgentSessionMessageAgentSummary>();
 		const parentActiveSessionId = listedAgents?.current?.activeSessionId;
@@ -13624,14 +13684,15 @@ export class AgentSession {
 				continue;
 			}
 			const daemonChild = daemonChildren.get(run.id);
+			const status = this._reportedRlmChildStatus(run, run.session);
 			subagents.push({
 				rlm_child_id: run.id,
 				active_session_id: daemonChild?.activeSessionId ?? null,
 				session_id: daemonChild?.sessionId ?? run.session?.sessionId ?? null,
 				session_name: daemonChild?.sessionName ?? run.session?.sessionName ?? run.sessionName,
 				session_dir: run.sessionDir,
-				status: run.status === "done" ? "completed" : run.status === "error" ? "error" : "running",
-				...this._rlmRegistryExtrasFromSnapshot(this._rlmChildSnapshotForRun(run)),
+				status: status === "done" ? "completed" : status === "error" ? "error" : "running",
+				...this._rlmRegistryExtrasFromSnapshot(this._rlmChildSnapshotForRun(run, run.session, status)),
 			});
 			recorded.add(run.id);
 		}
@@ -13648,8 +13709,9 @@ export class AgentSession {
 			if (!sessionDir) {
 				continue;
 			}
+			const status = this._reportedRlmChildStatus(retainedRun, childSession);
 			const extrasSnapshot = retainedRun
-				? this._rlmChildSnapshotForRun(retainedRun, childSession)
+				? this._rlmChildSnapshotForRun(retainedRun, childSession, status)
 				: this._rlmChildSnapshotForSession(childId, childSession);
 			subagents.push({
 				rlm_child_id: childId,
@@ -13658,7 +13720,7 @@ export class AgentSession {
 				session_name:
 					daemonChild?.sessionName ?? childSession.sessionName ?? createDefaultRlmSubagentSessionName("", childId),
 				session_dir: sessionDir,
-				status: "completed",
+				status: status === "done" ? "completed" : status === "error" ? "error" : "running",
 				...this._rlmRegistryExtrasFromSnapshot(extrasSnapshot),
 			});
 			recorded.add(childId);
@@ -13814,37 +13876,61 @@ export class AgentSession {
 				runs.set(matches[0].id, matches[0]);
 			}
 		}
-		if (timeoutMs > 0) {
-			const deadline = Date.now() + timeoutMs;
-			await Promise.all(
-				[...runs.values()].map((run) => {
-					if (run.settled) return undefined;
-					const remainingMs = deadline - Date.now();
-					if (remainingMs <= 0) return undefined;
-					let timer: NodeJS.Timeout | undefined;
-					const timeout = new Promise<void>((resolve) => {
-						timer = setTimeout(resolve, remainingMs);
-						timer.unref?.();
+		if (timeoutMs > 0 && runs.size > 0) {
+			const cancellation = new AbortController();
+			let timer: NodeJS.Timeout | undefined;
+			const timeout = new Promise<void>((resolve) => {
+				timer = setTimeout(() => {
+					cancellation.abort();
+					resolve();
+				}, timeoutMs);
+				timer.unref?.();
+			});
+			try {
+				const settled = Promise.all(
+					[...runs.values()].map((run) => this._waitForRlmCollectSettlement(run, cancellation.signal)),
+				);
+				await Promise.race([settled, timeout]);
+				// A delete can start for an already settled target while collect waits for another target.
+				while (!cancellation.signal.aborted) {
+					const deletions = [...runs.values()].flatMap((run) => {
+						const pending = this._deletingRlmChildren.get(run.id);
+						return pending && !run.detachedDeletion ? [pending.promise] : [];
 					});
-					return Promise.race([
-						// A settled failure is terminal state, not a collect error.
-						run.settlement.promise.then(
-							() => undefined,
-							() => undefined,
-						),
-						timeout,
-					]).finally(() => {
-						clearTimeout(timer);
-					});
-				}),
-			);
+					if (deletions.length === 0) break;
+					await Promise.race([Promise.allSettled(deletions), timeout]);
+				}
+			} finally {
+				clearTimeout(timer);
+			}
 		}
 		return {
 			results: [
-				...[...runs.values()].map((run) => this._rlmCollectEntryForRun(run)),
+				...[...runs.values()].map((run) => {
+					const deleted =
+						this._deletedRlmChildRuns.get(run.id) ?? (this._deletedRlmChildIds.has(run.id) ? run : undefined);
+					return deleted ? this._rlmDeletedCollectEntryForRun(deleted) : this._rlmCollectEntryForRun(run);
+				}),
 				...[...deletedRuns.values()].map((run) => this._rlmDeletedCollectEntryForRun(run)),
 			],
 		};
+	}
+
+	private async _waitForRlmCollectSettlement(run: RlmChildRun, signal: AbortSignal): Promise<void> {
+		if (!run.settled) {
+			// A settled failure is terminal state, not a collect error.
+			await run.settlement.promise.catch(() => undefined);
+		}
+		if (signal.aborted || run.status !== "done" || run.detachedDeletion) return;
+		const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
+		while (!signal.aborted && child?._hasRlmFollowUpWork()) {
+			try {
+				await child._waitForRlmQuiescence(signal, "collect");
+			} catch (error) {
+				if (!(error instanceof RlmQuiescenceWaitCancelledError)) break;
+				// A child or descendant abort cancels this wait, not the collect deadline.
+			}
+		}
 	}
 
 	private _rlmChildRunMatchesTarget(run: RlmChildRun, target: string): boolean {
@@ -13869,15 +13955,18 @@ export class AgentSession {
 	}
 
 	private _rlmCollectEntryForRun(run: RlmChildRun): RlmCollectResultEntry {
-		const snapshot = this._rlmChildSnapshotForRun(run);
+		const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
+		const snapshot = this._rlmChildSnapshotForRun(run, child);
+		// A retained child's disposal can finish its work before the delete receipt is published.
+		const status = this._deletingRlmChildren.has(run.id) ? "running" : this._reportedRlmChildStatus(run, child);
 		return {
 			rlm_child_id: snapshot.id,
 			session_name: snapshot.sessionName,
 			session_dir: snapshot.sessionDir,
-			status: snapshot.status,
-			settled: run.settled,
+			status,
+			settled: run.settled && status !== "running",
 			answer_preview: snapshot.answerPreview,
-			error: snapshot.error,
+			error: status === "error" && run.status === "done" ? child?._rlmFollowUpError : snapshot.error,
 			duration_ms: snapshot.durationMs,
 			tool_use_count: snapshot.toolUseCount,
 			replied_since_task: snapshot.repliedSinceTask,
@@ -13896,7 +13985,7 @@ export class AgentSession {
 			...entry,
 			status: "cancelled",
 			settled: true,
-			error: entry.error ?? "Deleted by parent orchestrator",
+			error: run.error ?? "Deleted by parent orchestrator",
 		};
 	}
 
@@ -14364,11 +14453,17 @@ export class AgentSession {
 	private _rlmChildSnapshotForRun(
 		run: RlmChildRun,
 		child = run.session ?? this._rlmChildSessions.get(run.id)?.session,
+		activityStatus = run.status,
 	): RlmChildAgentSnapshot {
 		return {
 			...this._rlmChildStableSnapshotForRun(run, child),
 			lastActivityAt: run.lastActivityAt,
-			activityStaleMs: rlmActivityStaleMs(run.status, run.activity, run.lastActivityAt, run.lastActivityMonotonicAt),
+			activityStaleMs: rlmActivityStaleMs(
+				activityStatus,
+				run.activity,
+				run.lastActivityAt,
+				run.lastActivityMonotonicAt,
+			),
 		};
 	}
 
@@ -14485,7 +14580,14 @@ export class AgentSession {
 	 * message and for the resulting parent turns to drain. Re-snapshotting after
 	 * each drain includes descendants spawned while earlier results were consumed.
 	 */
-	async waitForRlmQuiescence(externalSignal?: AbortSignal): Promise<void> {
+	waitForRlmQuiescence(externalSignal?: AbortSignal): Promise<void> {
+		return this._waitForRlmQuiescence(externalSignal, "execution");
+	}
+
+	private async _waitForRlmQuiescence(
+		externalSignal: AbortSignal | undefined,
+		mode: "execution" | "collect",
+	): Promise<void> {
 		const cancellation = new AbortController();
 		const cancelFromParent = () => cancellation.abort();
 		if (externalSignal?.aborted) cancellation.abort();
@@ -14495,16 +14597,26 @@ export class AgentSession {
 		const cancelled = new Promise<never>((_resolve, reject) => {
 			rejectCancelled = reject;
 		});
-		const onCancelled = () => rejectCancelled(new Error("RLM quiescence wait cancelled"));
+		const onCancelled = () => rejectCancelled(new RlmQuiescenceWaitCancelledError("RLM quiescence wait cancelled"));
 		cancellation.signal.addEventListener("abort", onCancelled, { once: true });
 		if (cancellation.signal.aborted) onCancelled();
 		const wait = <T>(operation: Promise<T>): Promise<T> => Promise.race([operation, cancelled]);
 		try {
 			while (true) {
-				await wait(this.waitForHeadlessIdle());
+				await wait(
+					mode === "collect"
+						? this._waitForIdleOrSettlement(undefined, cancellation.signal)
+						: this.waitForHeadlessIdle(),
+				);
 				// Strong RLM quiescence also owns work that interactive waitForIdle ignores.
 				if (this.isSessionActive || this._hasDeferredRlmTerminalNotices()) {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
+					continue;
+				}
+				const resume = this._autonomousContinuationResumeTask;
+				if (resume) {
+					// A gate can still admit another turn. The task clears itself before settling.
+					await wait(resume.catch(() => undefined));
 					continue;
 				}
 				const unsettledRuns = [...this._unsettledRlmChildRuns].filter((run) => !run.settled);
@@ -14513,7 +14625,11 @@ export class AgentSession {
 				await wait(
 					Promise.all([
 						...unsettledRuns.map((run) => run.settlement.promise),
-						...childSessions.map((child) => child.waitForRlmQuiescence(cancellation.signal)),
+						...childSessions.map((child) =>
+							mode === "collect"
+								? child._waitForRlmQuiescence(cancellation.signal, mode)
+								: child.waitForRlmQuiescence(cancellation.signal),
+						),
 					]),
 				);
 				// Always loop through the self-active/deferred checks again. Work may
@@ -15686,13 +15802,15 @@ export class AgentSession {
 				this._retryAttempt = 0;
 				this._providerWait = undefined;
 				this._retryAuthFailureSources = [];
+				const finalError = error instanceof Error ? error.message : String(error);
 				this._emit({
 					type: "auto_retry_end",
 					success: false,
 					attempt,
-					finalError: error instanceof Error ? error.message : String(error),
+					finalError,
 					...(restoredModel ? { restoredModel } : {}),
 				});
+				this._recordRlmFollowUpError(finalError);
 				this._resolveRetry();
 			});
 		}, 0);
