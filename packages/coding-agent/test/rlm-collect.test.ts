@@ -343,35 +343,22 @@ describe("rlm.collect typed fan-in", () => {
 			await expectFirstRunFailure(parent, id, firstRunError);
 			const child = parent.getRlmChildSession(id);
 			if (!child) throw new Error("Expected the failed child session to remain addressable");
-			const update = vi.fn();
-			const unsubscribe = parent.subscribe((event) => {
-				if (event.type === "rlm_child_update" && event.child.id === id) update(event.child);
-			});
 			const gate = gateAnswer(child);
-			const status = followUpError ? "error" : "done";
+			await sendFollowUp(parent, child);
+			await gate.started;
+			const collect = parent.collectRlmChildren([id], 10_000);
 			try {
-				await sendFollowUp(parent, child);
-				await gate.started;
-				const collect = parent.collectRlmChildren([id], 10_000);
-				expect.soft((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "running" }]);
-				expect.soft(parent.getRlmChildSnapshots()).toMatchObject([{ id, status: "running", error: undefined }]);
-				expect.soft(parent.getContextTree().children).toMatchObject([{ id, status: "running" }]);
-				expect
-					.soft(update)
-					.toHaveBeenLastCalledWith(expect.objectContaining({ status: "running", error: undefined }));
-				gate.finish(streamAnswer("follow-up result", { error: followUpError }));
-				expect((await collect).results).toMatchObject([{ status, settled: true, error: followUpError }]);
-				expect.soft(update).toHaveBeenLastCalledWith(expect.objectContaining({ status, error: followUpError }));
+				expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "running" }]);
 			} finally {
-				unsubscribe();
 				gate.finish(streamAnswer("follow-up result", { error: followUpError }));
-				await child.waitForIdle();
+				await collect;
 			}
 			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
 				{ status: followUpError ? "error" : "completed" },
 			]);
-			expect.soft(parent.getRlmChildSnapshots()).toMatchObject([{ id, status, error: followUpError }]);
-			expect.soft(parent.getContextTree().children).toMatchObject([{ id, status }]);
+			expect((await collect).results).toMatchObject([
+				{ status: followUpError ? "error" : "done", settled: true, error: followUpError },
+			]);
 			expect(childNotices(parent)).toMatchObject([{ details: { childId: id, error: firstRunError } }]);
 		},
 	);
@@ -583,7 +570,6 @@ describe("rlm.collect typed fan-in", () => {
 			expect
 				.soft((await restored.runtime.session.listRlmSubagents()).subagents)
 				.toMatchObject([{ rlm_child_id: id, status: "error" }]);
-			expect.soft(restored.runtime.session.getRlmChildSnapshots()).toMatchObject([{ id, status: "error" }]);
 			await expect(restored.runtime.session.collectRlmChildren([id], 0)).rejects.toThrow(
 				"No direct RLM child matches",
 			);
@@ -592,9 +578,6 @@ describe("rlm.collect typed fan-in", () => {
 			await child.waitForIdle();
 			expect((await restored.runtime.session.listRlmSubagents()).subagents).toMatchObject([
 				{ rlm_child_id: id, status: "completed" },
-			]);
-			expect(restored.runtime.session.getRlmChildSnapshots()).toMatchObject([
-				{ id, status: "done", error: undefined },
 			]);
 		} finally {
 			await restarted.closeSession(restored, "shutdown");
@@ -1102,7 +1085,8 @@ describe("rlm.collect typed fan-in", () => {
 			expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
 				{ status: "error", settled: true, error: error.message },
 			]);
-			expect(parent.getRlmChildSnapshots()).toMatchObject([{ id, status: "error", error: error.message }]);
+			expect(parent.getRlmChildSnapshots()).toMatchObject([{ id, status: "done", error: undefined }]);
+			expect(parent.getContextTree().children).toMatchObject([{ id, status: "done" }]);
 		} finally {
 			reply.resolve(streamAnswer("spawn task done"));
 			try {

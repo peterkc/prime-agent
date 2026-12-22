@@ -1,1 +1,1 @@
-- Fixed provider errors on a child agent’s first run being reported as successful completions ([peterkc/prime-agent#426](https://github.com/peterkc/prime-agent/issues/426)).
+- Fixed child agents reporting success when their first run ends with a provider error before replying to the latest parent task ([peterkc/prime-agent#426](https://github.com/peterkc/prime-agent/issues/426)).

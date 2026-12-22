@@ -1154,9 +1154,21 @@ describe("AgentSession rlm recursion", () => {
 		expect(terminalNotices(root)).toHaveLength(0);
 	});
 
-	it("peterkc/prime-agent#426 keeps a delivered reply when the first run's last model response fails", async () => {
+	it.each([
+		{
+			name: "keeps a delivered reply when the first run's last model response fails",
+			schedule: undefined,
+			fails: true,
+		},
+		{ name: "reports failure after a reply and queued follow-up", schedule: "followUp", fails: true },
+		{ name: "reports failure after a reply and steer", schedule: "steer", fails: true },
+		{ name: "does not send a notice after a reply and successful follow-up", schedule: "followUp", fails: false },
+	] as const)("peterkc/prime-agent#426 $name", async ({ schedule, fails }) => {
 		let root: AgentSession;
+		const task = "send the result";
 		const reply = "The requested result is ready.";
+		const followUp = "verify the result";
+		const turnError = "Provider failed after the reply";
 		const child = createSession({
 			depth: 1,
 			agentMessageController: {
@@ -1175,13 +1187,28 @@ describe("AgentSession rlm recursion", () => {
 					return receipt;
 				},
 			},
-			streamFn: async () => {
-				await hostHandler(child, "agent_message.send")({ message: reply, receiver_role: "parent" });
+			streamFn: async (_model, context) => {
+				if (userText(context) === task) {
+					await hostHandler(child, "agent_message.send")({ message: reply, receiver_role: "parent" });
+					if (schedule) {
+						const message = createAgentSessionMessage({
+							id: "parent-follow-up",
+							source: "agent_message",
+							message: followUp,
+							from: { sessionId: root.sessionId },
+							fromRelationship: "parent",
+							target: { activeSessionId: "child-active", sessionId: child.sessionId },
+						});
+						expect(await child.queueAgentMessagePrompt(message.content, schedule, message)).toBe(true);
+						return streamAnswer("result sent");
+					}
+				}
+				if (!fails) return streamAnswer("result verified");
 				const stream = createAssistantMessageEventStream();
 				stream.push({
 					type: "error",
 					reason: "error",
-					error: { ...assistantMessage(""), stopReason: "error", errorMessage: "Provider failed after the reply" },
+					error: { ...assistantMessage(""), stopReason: "error", errorMessage: turnError },
 				});
 				return stream;
 			},
@@ -1193,14 +1220,25 @@ describe("AgentSession rlm recursion", () => {
 				deleteRlmSubagentRuntime: async () => {},
 			},
 		});
-		const { rlm_child_id: id } = await root.runRlmChild("send the result", { name: "worker" });
+		const { rlm_child_id: id } = await root.runRlmChild(task, { name: "worker" });
 		await root.waitForRlmQuiescence();
 		expect(root.messages.filter(isAgentSessionMessage)).toMatchObject([{ details: { message: reply } }]);
-		expect((await root.listRlmSubagents()).subagents).toMatchObject([{ rlm_child_id: id, status: "completed" }]);
-		expect((await root.collectRlmChildren([id], 0)).results).toMatchObject([
-			{ status: "done", settled: true, replied_since_task: true, error: undefined },
+		if (schedule) expect(child.messages.filter(isAgentSessionMessage).at(-1)?.details.message).toBe(followUp);
+		if (!fails) expect(child.getLastAssistantText()).toBe("result verified");
+		const failed = schedule !== undefined && fails;
+		expect
+			.soft((await root.listRlmSubagents()).subagents)
+			.toMatchObject([{ rlm_child_id: id, status: failed ? "error" : "completed" }]);
+		expect.soft((await root.collectRlmChildren([id], 0)).results).toMatchObject([
+			{
+				status: failed ? "error" : "done",
+				settled: true,
+				replied_since_task: !schedule,
+				error: failed ? turnError : undefined,
+			},
 		]);
-		expect([...failureNotices(root), ...terminalNotices(root)]).toHaveLength(0);
+		expect.soft(failureNotices(root)).toMatchObject(failed ? [{ details: { childId: id, error: turnError } }] : []);
+		expect(terminalNotices(root)).toHaveLength(0);
 	});
 
 	it("notifies after detached startup deletion cleanup settles", async () => {
