@@ -392,6 +392,12 @@ function imageBlocksFromAttachments(attachments: readonly KernelAttachment[] | u
 		.map((attachment) => ({ type: "image", data: attachment.data, mimeType: attachment.mimeType }));
 }
 
+const RLM_TOOLS_ACCESS = /\brlm\s*\.\s*tools\b/;
+
+function getPythonToolReach(code: unknown): "all" | readonly string[] {
+	return typeof code === "string" && RLM_TOOLS_ACCESS.test(code) ? "all" : [];
+}
+
 function createIpythonToolDefinition(
 	getProvisioner: (ctx: ExtensionContext) => IpythonKernelProvisioner,
 	hostHandlers: HostRequestHandlers | undefined,
@@ -401,6 +407,7 @@ function createIpythonToolDefinition(
 		label: "ipython",
 		executionMode: "sequential",
 		parameters: schema,
+		reachesTools: (input) => getPythonToolReach(input.code),
 		description:
 			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Use await rlm.tools.list() and await rlm.tools.call(name, args) to call registered tools. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers

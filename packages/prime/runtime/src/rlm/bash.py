@@ -771,6 +771,7 @@ class BashHandle:
             {
                 "event": "host_request",
                 "id": uuid.uuid4().hex,
+                "cell_id": repl._current_cell.get(),
                 "data": {"type": "bash.consumed", "pid": self._pid, "command": command},
             }
         )

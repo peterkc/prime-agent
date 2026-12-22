@@ -577,3 +577,42 @@ except BaseException:
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("AC-7: _MissingSkillFinder hints on missing top-level skills but ignores missing submodules", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-missing-submodule-"));
+	const manager = new ReplKernelManager({ python, cwd: dir, orphanJournalParent: dir });
+	try {
+		await manager.start();
+		const result = await manager.execute(`
+import sys, types
+from rlm.skill import prepare_skills
+
+prepare_skills(["missing_top_skill"], "Run pi-agent kernel setup.")
+try:
+    import missing_top_skill
+    top_err = "unexpected"
+except ModuleNotFoundError as exc:
+    top_err = str(exc)
+
+pkg = types.ModuleType("missing_top_skill")
+pkg.__path__ = []
+sys.modules["missing_top_skill"] = pkg
+try:
+    import missing_top_skill.nonexistent_sub
+    sub_err = "unexpected"
+except ModuleNotFoundError as exc:
+    sub_err = str(exc)
+
+f"{top_err}|||{sub_err}"
+`);
+		expect(result.status, result.error?.evalue).toBe("ok");
+		const [topErr, subErr] = (result.result ?? "").replace(/^'|'$/g, "").split("|||");
+		expect(topErr).toContain("Python skill 'missing_top_skill' is not installed");
+		expect(topErr).toContain("Run pi-agent kernel setup.");
+		expect(subErr).toContain("No module named 'missing_top_skill.nonexistent_sub'");
+		expect(subErr).not.toContain("not installed in the kernel environment");
+	} finally {
+		await manager.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -153,6 +153,7 @@ describe("resolveConfigValue", () => {
 	});
 
 	test("async stdin transport tolerates missing or early-exiting shells without unhandled stdin errors", async () => {
+		const realPlatform = process.platform;
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		const spy = vi.spyOn(shellModule, "getShellConfig");
 		try {
@@ -163,7 +164,9 @@ describe("resolveConfigValue", () => {
 				args: ["-s"],
 				commandTransport: "stdin",
 			});
-			expect(await resolveConfigValueUncachedAsync("!echo fallback-ok")).toBeUndefined();
+			expect(await resolveConfigValueUncachedAsync("!echo fallback-ok")).toBe(
+				realPlatform === "win32" ? "fallback-ok" : undefined,
+			);
 
 			spy.mockReturnValue({
 				shell: process.execPath,

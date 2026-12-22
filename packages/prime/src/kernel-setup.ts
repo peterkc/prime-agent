@@ -75,6 +75,7 @@ async function discoverUserPythonSkills(cwd: string): Promise<PythonSkillSpec[]>
 			noExtensions: true,
 			noPromptTemplates: true,
 			noThemes: true,
+			noContextFiles: true,
 		});
 		await resourceLoader.reload();
 		return detectPythonSkills(
@@ -173,10 +174,10 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 		.filter((line) => PINNED_REQUIREMENT.test(line));
 	const tempDir = mkdtempSync(join(tmpdir(), "prime-kernel-constraints-"));
 	const constraintsFile = join(tempDir, "runtime-constraints.txt");
-	writeFileSync(constraintsFile, `${constraints.join("\n")}\n`);
 
 	const failures: Array<{ readonly skill: PythonSkillSpec; readonly detail: string }> = [];
 	try {
+		writeFileSync(constraintsFile, `${constraints.join("\n")}\n`);
 		for (const skill of userSkills) {
 			const install = spawnSyncHidden(
 				uv,

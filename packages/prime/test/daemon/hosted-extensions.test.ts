@@ -379,4 +379,61 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 			'MCP server "mid-session" is not configured',
 		);
 	});
+
+	it.each([
+		["trusted parent with denying hook", "trusted-parent"],
+		["defaultProjectTrust=always with denying hook", "always"],
+	] as const)(
+		"keeps an empty workspace untrusted under %s so a project mcp.json added mid-session stays refused",
+		async (_label, mode) => {
+			writeGlobalObserverExtension(agentDir);
+			writeFileSync(
+				join(agentDir, "extensions", "deny-trust.js"),
+				["export default function (pi) {", '  pi.on("project_trust", () => ({ trusted: "no" }));', "}", ""].join(
+					"\n",
+				),
+			);
+			const emptyChild = join(projectDir, "empty-child");
+			mkdirSync(emptyChild, { recursive: true });
+			if (mode === "trusted-parent") {
+				new ProjectTrustStore(agentDir).set(projectDir, true);
+			} else {
+				writeFileSync(
+					join(agentDir, "settings.json"),
+					JSON.stringify({
+						retry: { enabled: false, provider: { maxRetries: 0 } },
+						cacheWarming: "off",
+						defaultProjectTrust: "always",
+					}),
+				);
+			}
+
+			const { session, faux } = await openWorker(emptyChild);
+
+			const projectConfigDir = join(emptyChild, CONFIG_DIR_NAME);
+			mkdirSync(projectConfigDir, { recursive: true });
+			writeFileSync(
+				join(projectConfigDir, "mcp.json"),
+				JSON.stringify({ mcpServers: { "mid-session": { command: "not-run" } } }),
+			);
+
+			faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("observe_trust", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await session.prompt("check empty trust");
+			const result = session.messages.findLast((message) => message.role === "toolResult");
+			expect(result?.isError).toBe(false);
+			const text = result?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+			const observed = JSON.parse(text ?? "{}") as { trusted: boolean };
+			expect(observed.trusted).toBe(false);
+
+			const ctx = session.extensionRunner?.createContext();
+			expect(ctx).toBeDefined();
+			const handlers = mcpHostHandlers(ctx!, agentDir);
+			await expect(handlers["mcp.config"]!({ server: "mid-session" })).rejects.toThrow(
+				'MCP server "mid-session" is not configured',
+			);
+		},
+	);
 });

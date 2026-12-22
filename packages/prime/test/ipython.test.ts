@@ -22,6 +22,7 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
+	createMcpExtension,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ENV_PRODUCT_HOME,
@@ -1846,6 +1847,125 @@ await asyncio.sleep(0)
 		await runtime.session.abort();
 		await slowAborted.promise;
 		await prompt;
+	});
+
+	it("AC-6: ipython reachesTools waits on slow MCP servers only when code references rlm.tools", async () => {
+		const initArrived = Promise.withResolvers<void>();
+		const releaseInit = Promise.withResolvers<void>();
+		const toolsCallEntered = Promise.withResolvers<void>();
+		cleanups.push(() => releaseInit.resolve());
+
+		const mcpExt = createMcpExtension({
+			loadConfig: () => ({
+				servers: [{ name: "slow", config: { url: "http://unused.invalid", exposure: "codemode" }, source: "test" }],
+				errors: [],
+			}),
+			createTransport: () => {
+				const listeners = new Set<(message: unknown) => void>();
+				const closeListeners = new Set<() => void>();
+				const emit = (message: unknown) => {
+					for (const listener of listeners) listener(message);
+				};
+				return {
+					async start() {},
+					async send(message) {
+						const req = message as {
+							id?: number | string;
+							method?: string;
+							params?: { protocolVersion?: string };
+						};
+						if (req.id === undefined) return;
+						if (req.method === "initialize") {
+							initArrived.resolve();
+							void releaseInit.promise.then(() =>
+								emit({
+									jsonrpc: "2.0",
+									id: req.id,
+									result: {
+										protocolVersion: req.params?.protocolVersion ?? "2025-11-25",
+										capabilities: { tools: {} },
+										serverInfo: { name: "slow", version: "1.0.0" },
+									},
+								}),
+							);
+							return;
+						}
+						if (req.method === "tools/list") {
+							emit({
+								jsonrpc: "2.0",
+								id: req.id,
+								result: {
+									tools: [
+										{
+											name: "ping",
+											description: "Ping slow server.",
+											inputSchema: { type: "object", properties: {} },
+										},
+									],
+								},
+							});
+							return;
+						}
+						if (req.method === "tools/call") {
+							emit({
+								jsonrpc: "2.0",
+								id: req.id,
+								result: { content: [{ type: "text", text: "pong-from-slow" }] },
+							});
+						}
+					},
+					async close() {
+						for (const listener of closeListeners) listener();
+					},
+					onMessage(listener) {
+						listeners.add(listener as (message: unknown) => void);
+						return () => listeners.delete(listener as (message: unknown) => void);
+					},
+					onError() {
+						return () => {};
+					},
+					onClose(listener) {
+						closeListeners.add(listener);
+						return () => closeListeners.delete(listener);
+					},
+				};
+			},
+		});
+
+		let toolsAtPostMcpHook: string[] = [];
+		const beforeMcpExt: ExtensionFactory = (pi) => {
+			pi.on("tool_call", (event) => {
+				if (event.toolName === "ipython" && String(event.input.code ?? "").includes("rlm.tools")) {
+					toolsCallEntered.resolve();
+				}
+			});
+		};
+		const afterMcpExt: ExtensionFactory = (pi) => {
+			pi.on("tool_call", (event) => {
+				if (event.toolName === "ipython" && String(event.input.code ?? "").includes("rlm.tools")) {
+					toolsAtPostMcpHook = pi.getAllTools().map((tool) => tool.name);
+				}
+			});
+		};
+
+		const { runtime, cell } = await host(false, [beforeMcpExt, mcpExt, afterMcpExt], null);
+		await initArrived.promise;
+
+		// Ordinary cell without rlm.tools must not wait on the connecting MCP server.
+		const ordinary = await cell("1 + 1");
+		expect(ordinary.isError, text(ordinary)).toBe(false);
+		expect(text(ordinary).trim()).toBe("2");
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slow__ping");
+
+		// Cell referencing rlm.tools waits for the connecting MCP server before running.
+		const reaching = cell('import rlm\nawait rlm.tools.call("mcp__slow__ping", {})');
+		await toolsCallEntered.promise;
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slow__ping");
+		releaseInit.resolve();
+		const result = await reaching;
+		expect(toolsAtPostMcpHook).toContain("mcp__slow__ping");
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result)).toContain("pong-from-slow");
 	});
 
 	function createOfflineSkillFixture() {

@@ -28,6 +28,8 @@ class _MissingSkillFinder(importlib.abc.MetaPathFinder):
         path: Sequence[str] | None,
         target: Any = None,
     ) -> Any:
+        if path is not None:
+            return None
         root = fullname.split(".", 1)[0]
         hint = self._missing.get(root)
         if hint is not None:
