@@ -93,8 +93,6 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 	);
 }
 
-let exitAfterKernelSetup = false;
-
 export async function run(
 	argv: string[],
 	entry: (args: string[], options: MainOptions) => Promise<void>,
@@ -105,19 +103,18 @@ export async function run(
 	delete process.env.RLM_MAX_DEPTH;
 	process.emitWarning = (() => {}) as typeof process.emitWarning;
 	let daemonCommand = false;
-	let kernelSetupCommand = false;
 	try {
 		const parsed = applyAgentDirArg(argv);
 		if (parsed.kind === "error") throw new LocationError(parsed.message);
 		const { args } = parsed;
 		daemonCommand = args[0] === "daemon";
-		kernelSetupCommand = args[0] === "kernel" && args[1] === "setup";
 		configureHttpDispatcher();
-		const setupExitCode = kernelSetupCommand
-			? await withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
-					runKernelSetup(args),
-				)
-			: undefined;
+		const setupExitCode =
+			args[0] === "kernel" && args[1] === "setup"
+				? await withResolvedLocations(resolveLocations({ agentDir: parsed.agentDir, agentSource: "flag" }), () =>
+						runKernelSetup(args),
+					)
+				: undefined;
 		if (setupExitCode !== undefined) {
 			process.exitCode = setupExitCode;
 			return;
@@ -131,15 +128,9 @@ export async function run(
 			console.error(error.code === "usage" ? error.message : `${error.code}: ${error.message}`);
 		else if (error instanceof LocationError) console.error(error.message);
 		else console.error(daemonCommand ? String(error) : error);
-	} finally {
-		if (kernelSetupCommand && exitAfterKernelSetup) {
-			// Exit immediately after one-shot kernel setup (including throw paths) so extension timers/watchers cannot hang.
-			process.exit(typeof process.exitCode === "number" ? process.exitCode : 0);
-		}
 	}
 }
 
 if (import.meta.main) {
-	exitAfterKernelSetup = true;
 	await run(process.argv.slice(2), main);
 }

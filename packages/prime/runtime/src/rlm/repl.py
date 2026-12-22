@@ -1502,6 +1502,11 @@ def main() -> None:
     # The host starts with -P. Restore project imports for cells and saved
     # values without letting the project shadow installed modules.
     sys.path.append(os.getcwd())
+    project_skill_paths = os.environ.pop("PI_AGENT_KERNEL_PROJECT_SKILL_PATHS", "")
+    if project_skill_paths:
+        from .skill import _add_project_skill_paths
+
+        _add_project_skill_paths(json.loads(project_skill_paths))
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 

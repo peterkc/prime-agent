@@ -72,13 +72,11 @@ async function discoverUserPythonSkills(cwd: string): Promise<PythonSkillSpec[]>
 			cwd,
 			agentDir,
 			settingsManager,
+			noExtensions: true,
 			noPromptTemplates: true,
 			noThemes: true,
 		});
 		await resourceLoader.reload();
-		for (const { path, error } of resourceLoader.getExtensions().errors) {
-			console.error(`Failed to load extension "${path}": ${error}`);
-		}
 		return detectPythonSkills(
 			resourceLoader
 				.getSkills()

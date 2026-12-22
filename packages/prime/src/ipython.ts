@@ -179,12 +179,12 @@ class IpythonKernelProvisioner {
 			: [];
 		const setupHint = pythonSkillSetupHint(this.locations);
 		const bootstrapCode =
-			skillNames.length === 0 && extraPaths.length === 0
+			skillNames.length === 0
 				? baseBootstrapCode
 				: [
 						baseBootstrapCode,
 						"from rlm.skill import prepare_skills as _prime_prepare_skills",
-						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)}, ${JSON.stringify(extraPaths)})`,
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)})`,
 						"del _prime_prepare_skills",
 					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
@@ -201,6 +201,7 @@ class IpythonKernelProvisioner {
 				RLM_SESSION_DIR: this.snapshotDir,
 				RLM_HARNESS_STATE_DIR: undefined,
 				RLM_MAX_DEPTH: undefined,
+				PI_AGENT_KERNEL_PROJECT_SKILL_PATHS: extraPaths.length > 0 ? JSON.stringify(extraPaths) : undefined,
 				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
 				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
 				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),

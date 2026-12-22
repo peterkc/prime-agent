@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import {
 	ConfigValueResolutionError,
 	createMcpAuthProvider,
@@ -21,25 +20,11 @@ function sanitizeResolutionError(error: unknown): Error {
 	return error instanceof Error ? error : new Error(String(error));
 }
 
-function sameServerEntry(a: McpServerEntry, b: McpServerEntry): boolean {
-	return a.name === b.name && a.scope === b.scope && isDeepStrictEqual(a.config, b.config);
-}
-
-interface InFlightResolution {
-	readonly entry: McpServerEntry;
-	readonly promise: Promise<McpServerConfig>;
-}
-
 export function mcpHostHandlers(
 	ctx: ExtensionContext,
 	agentDir: string,
 	getRegisteredServers?: () => readonly RegisteredMcpServer[],
 ): HostRequestHandlers {
-	// Deduplicate concurrent in-flight resolutions per (name, scope, config) without caching
-	// resolved values across reconnects/reloads, so expiring !command tokens always refresh
-	// and mid-flight config changes never reuse a stale resolution.
-	const inFlightResolutions = new Map<string, InFlightResolution[]>();
-
 	function findServerEntry(request: string, name: unknown): McpServerEntry {
 		if (typeof name !== "string" || !name.trim()) throw new Error(`${request} requires a server`);
 		const { servers } = loadMcpConfig({ agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
@@ -66,26 +51,10 @@ export function mcpHostHandlers(
 
 	async function resolveServer(request: string, name: unknown) {
 		const entry = findServerEntry(request, name);
-		const active = inFlightResolutions.get(entry.name);
-		const existing = active?.find((item) => sameServerEntry(item.entry, entry));
-		let promise = existing?.promise;
-		if (!promise) {
-			promise = resolveMcpServerConfigValuesAsync(entry).catch((error) => {
-				throw sanitizeResolutionError(error);
-			});
-			const record: InFlightResolution = { entry, promise };
-			if (active) active.push(record);
-			else inFlightResolutions.set(entry.name, [record]);
-			const cleanup = () => {
-				const list = inFlightResolutions.get(entry.name);
-				if (!list) return;
-				const index = list.indexOf(record);
-				if (index >= 0) list.splice(index, 1);
-				if (list.length === 0) inFlightResolutions.delete(entry.name);
-			};
-			promise.then(cleanup, cleanup);
-		}
-		return { entry, name: entry.name, config: await promise };
+		const config = await resolveMcpServerConfigValuesAsync(entry).catch((error) => {
+			throw sanitizeResolutionError(error);
+		});
+		return { name: entry.name, config };
 	}
 
 	async function loadOAuthTokenFields(name: string, url: string) {

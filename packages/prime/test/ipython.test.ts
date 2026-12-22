@@ -1922,11 +1922,10 @@ exec "${realUv}" "$@"
 			root: string,
 			name: string,
 			initSource: string,
-			options: { readonly layout?: "src" | "flat"; readonly deps?: readonly string[] } = {},
+			options: { readonly layout?: "src" | "flat" } = {},
 		) => {
 			const importName = name.replaceAll("-", "_");
 			const layout = options.layout ?? "src";
-			const deps = options.deps ?? [];
 			const skillDir = join(root, name);
 			const pkgDir = layout === "src" ? join(skillDir, "src", importName) : join(skillDir, importName);
 			mkdirSync(pkgDir, { recursive: true });
@@ -1934,7 +1933,6 @@ exec "${realUv}" "$@"
 				join(skillDir, "SKILL.md"),
 				`---\nname: ${name}\ndescription: Offline Python skill ${name}\n---\nUse \`import ${importName}\`.\n`,
 			);
-			const depsToml = deps.map((d) => JSON.stringify(d)).join(", ");
 			writeFileSync(
 				join(skillDir, "pyproject.toml"),
 				[
@@ -1942,7 +1940,6 @@ exec "${realUv}" "$@"
 					`name = ${JSON.stringify(name)}`,
 					'version = "0.1.0"',
 					'requires-python = ">=3.11"',
-					`dependencies = [${depsToml}]`,
 					"",
 					"[build-system]",
 					"requires = []",
@@ -1950,7 +1947,6 @@ exec "${realUv}" "$@"
 					'backend-path = ["."]',
 				].join("\n"),
 			);
-			const requiresDist = deps.map((d) => `Requires-Dist: ${d}\\n`).join("");
 			const editableRootExpr =
 				layout === "src"
 					? 'str((Path(__file__).parent / "src").resolve())'
@@ -1962,9 +1958,8 @@ exec "${realUv}" "$@"
 					"import zipfile",
 					`DIST = ${JSON.stringify(importName)}`,
 					`NAME = ${JSON.stringify(name)}`,
-					`REQ = "${requiresDist}"`,
 					"def _write_meta(zf):",
-					'    zf.writestr(f"{DIST}-0.1.0.dist-info/METADATA", f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: 0.1.0\\n{REQ}")',
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/METADATA", f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: 0.1.0\\n")',
 					'    zf.writestr(f"{DIST}-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")',
 					'    zf.writestr(f"{DIST}-0.1.0.dist-info/RECORD", "")',
 					"def build_editable(wheel_directory, config_settings=None, metadata_directory=None):",
@@ -1981,13 +1976,17 @@ exec "${realUv}" "$@"
 		};
 
 		// User skill (installed editable by kernel setup).
-		writeOfflineSkill(join(agentDir, "skills"), "shared-skill", 'def value():\n    return "from-user"\n');
+		writeOfflineSkill(
+			join(agentDir, "skills"),
+			"shared-skill",
+			'class SharedBox:\n    ORIGIN = "user"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return "from-user"\n',
+		);
 
 		// Project skills (never installed by kernel setup).
 		const projOnlyDir = writeOfflineSkill(
 			join(projectDir, ".agents", "skills"),
 			"proj-only",
-			'import dill\ndef value():\n    return f"from-project-only:{bool(dill.dumps(1))}"\n',
+			'import dill\nclass ProjBox:\n    ORIGIN = "project-only"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return f"from-project-only:{bool(dill.dumps(1))}"\n',
 		);
 		const flatSkillDir = writeOfflineSkill(
 			join(projectDir, ".agents", "skills"),
@@ -1998,7 +1997,7 @@ exec "${realUv}" "$@"
 		writeOfflineSkill(
 			join(projectDir, ".agents", "skills"),
 			"shared-skill",
-			'def value():\n    return "from-project"\n',
+			'class SharedBox:\n    ORIGIN = "project"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return "from-project"\n',
 		);
 		writeOfflineSkill(
 			join(projectDir, ".agents", "skills"),
@@ -2035,7 +2034,15 @@ exec "${realUv}" "$@"
 		vi.stubEnv(venvVariable, testVenv);
 		vi.stubEnv(pythonVariable, "");
 
-		const runCell = async (opts: { cwd: string; trusted: boolean; code: string; customPython?: string }) => {
+		const runCell = async (opts: {
+			cwd: string;
+			trusted: boolean;
+			code: string;
+			customPython?: string;
+			sessionId?: string;
+			sessionPath?: string;
+			mode?: "create" | "reopen";
+		}) => {
 			if (opts.customPython) vi.stubEnv(pythonVariable, opts.customPython);
 			else delete process.env[pythonVariable];
 			new ProjectTrustStore(agentDir).set(projectDir, opts.trusted);
@@ -2045,15 +2052,16 @@ exec "${realUv}" "$@"
 				modelsPath: join(dir, "models.json"),
 			});
 			modelRuntime.registerNativeProvider(faux.provider);
+			const sessionId = opts.sessionId ?? randomUUID();
 			const opened = await openHostedSession({
 				descriptor: {
-					activeSessionId: randomUUID(),
+					activeSessionId: sessionId,
 					cwd: opts.cwd,
-					sessionPath: join(productDir, "sessions", `${randomUUID()}.jsonl`),
+					sessionPath: opts.sessionPath ?? join(productDir, "sessions", `${sessionId}.jsonl`),
 				},
 				agentDir,
 				modelRuntime,
-				mode: "create",
+				mode: opts.mode ?? "create",
 				selection: { model: faux.getModel() },
 			});
 			try {
@@ -2068,7 +2076,7 @@ exec "${realUv}" "$@"
 			}
 		};
 
-		return { projectDir, subDir, otherDir, projOnlyDir, flatSkillDir, runSetup, runCell };
+		return { productDir, projectDir, subDir, otherDir, projOnlyDir, flatSkillDir, runSetup, runCell };
 	}
 
 	it("AC-7: trusted project skills (src and flat) import without setup, keep runtime packages ahead, and report missing deps plainly", async () => {
@@ -2110,6 +2118,16 @@ f"{proj_only.value()}|{flat_skill.value()}|{mcp_shadowed}|{site_idx < runtime_id
 		});
 		expect(trustedSub.isError, text(trustedSub)).toBe(false);
 		expect(text(trustedSub)).toContain("from-project-only:True|from-flat-project");
+
+		// Custom interpreter (PI_AGENT_KERNEL_PYTHON) also loads trusted project skills from sys.path.
+		const customInterp = await runCell({
+			cwd: projectDir,
+			trusted: true,
+			customPython: python,
+			code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+		});
+		expect(customInterp.isError, text(customInterp)).toBe(false);
+		expect(text(customInterp)).toContain("from-project-only:True|from-flat-project");
 	});
 
 	it("AC-7: untrusted sessions add no project paths and refuse project-only skills", async () => {
@@ -2134,17 +2152,40 @@ f"{in_path}|{imported}"`,
 	});
 
 	it("AC-7: trusted project skill overrides installed user skill of the same name while user copy wins elsewhere and setup installs no project skill", async () => {
-		const { projectDir, otherDir, runSetup, runCell } = createOfflineSkillFixture();
+		const { productDir, projectDir, otherDir, runSetup, runCell } = createOfflineSkillFixture();
 		runSetup();
 
-		// Trusted project overrides the user skill installed editable in kernel-venv.
+		// Trusted project overrides the user skill installed editable in kernel-venv, and saved variables survive restart with project classes.
+		const sessionId = randomUUID();
+		const sessionPath = join(productDir, "sessions", `${sessionId}.jsonl`);
 		const inProject = await runCell({
 			cwd: projectDir,
 			trusted: true,
-			code: "import shared_skill, proj_only\nf'{shared_skill.value()}|{proj_only.value()}'",
+			sessionId,
+			sessionPath,
+			mode: "create",
+			code: `import shared_skill, proj_only
+pbox = proj_only.ProjBox(1)
+sbox = shared_skill.SharedBox(2)
+f"{shared_skill.value()}|{proj_only.value()}|{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}"`,
 		});
 		expect(inProject.isError, text(inProject)).toBe(false);
-		expect(text(inProject)).toContain("from-project|from-project-only:True");
+		expect(text(inProject)).toContain("from-project|from-project-only:True|project-only:1|project:2");
+
+		// Reopening the session restores both project-only and overridden skill instances before bootstrapCode runs.
+		const afterRestart = await runCell({
+			cwd: projectDir,
+			trusted: true,
+			sessionId,
+			sessionPath,
+			mode: "reopen",
+			code: `import os, proj_only, shared_skill
+env_leaked = "PI_AGENT_KERNEL_PROJECT_SKILL_PATHS" in os.environ
+f"{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}|{isinstance(pbox, proj_only.ProjBox)}|{isinstance(sbox, shared_skill.SharedBox)}|{env_leaked}"`,
+		});
+		expect(afterRestart.isError, text(afterRestart)).toBe(false);
+		expect(text(afterRestart)).not.toContain("Failed to revive");
+		expect(text(afterRestart)).toContain("project-only:1|project:2|True|True|False");
 
 		// Elsewhere (outside the project), the user copy wins and project-only skills were NOT installed by kernel setup.
 		const elsewhere = await runCell({

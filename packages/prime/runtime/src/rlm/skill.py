@@ -45,27 +45,22 @@ def _add_project_skill_paths(roots: Sequence[str]) -> None:
     if not roots:
         return
     sites = set(site.getsitepackages())
+
+    def is_site(entry: str) -> bool:
+        return entry in sites or Path(entry).name == "site-packages"
+
     runtime = str(Path(__file__).resolve().parents[1])
-    first = [*([] if runtime in sites else [runtime]), *roots]
+    first = [*([] if is_site(runtime) else [runtime]), *roots]
     rest = [entry for entry in sys.path if entry not in first]
-    last_site = max(
-        (i for i, entry in enumerate(rest) if entry in sites or Path(entry).name == "site-packages"),
-        default=len(rest) - 1,
-    )
+    last_site = max((i for i, entry in enumerate(rest) if is_site(entry)), default=len(rest) - 1)
     sys.path[:] = [*rest[: last_site + 1], *first, *rest[last_site + 1 :]]
 
 
-def prepare_skills(
-    skill_names: Sequence[str],
-    setup_hint: str,
-    extra_paths: Sequence[str] = (),
-) -> None:
-    """Add trusted project skill roots after site-packages and register missing-skill hints."""
+def prepare_skills(skill_names: Sequence[str], setup_hint: str) -> None:
+    """Register missing-skill setup hints for declared Python skills."""
     global _missing_finder
     if _missing_finder is not None:
         _missing_finder.update({})
-
-    _add_project_skill_paths(extra_paths)
 
     missing: dict[str, str] = {}
     for name in skill_names:

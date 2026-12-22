@@ -15,6 +15,7 @@ New fork-only files are not changes to pi-owned files.
 - **Files:**
   - `packages/prime/src/kernel-setup.ts`
   - `packages/prime/src/ipython.ts`
+  - `packages/prime/runtime/src/rlm/repl.py`
   - `packages/prime/runtime/src/rlm/skill.py`
   - `packages/prime/README.md`
   - `packages/prime/docs/privacy.md`
@@ -23,9 +24,9 @@ New fork-only files are not changes to pi-owned files.
   local Python skills editable into `kernel-venv` with locked runtime
   constraints. Trusted project Python skills are not installed or copied; their
   package roots (`<skill>/src`, or `<skill>` for flat layout) are inserted on
-  `sys.path` right after `site-packages` (and Prime's editable runtime root) and
-  ahead of user skills' editable `.pth` paths, while untrusted projects add no
-  paths. **Limits:** packages and console scripts of project skills are not
+  `sys.path` when the kernel starts (before saved variables are restored), right
+  after `site-packages` (and Prime's editable runtime root) and ahead of
+  editable user skills' `.pth` paths, while untrusted projects add no paths. **Limits:** packages and console scripts of project skills are not
   installed, declared versions are not checked, and a missing package raises
   Python's normal `ModuleNotFoundError`. A skill that needs another package goes
   in the user's own skills folder, followed by `pi-agent kernel setup`.

@@ -259,27 +259,23 @@ exit 0
 		expect(existsSync(join(productDir, "project-skills"))).toBe(false);
 	});
 
-	it("AC-7: kernel setup exits promptly when an extension keeps a timer alive, reports extension load errors, and formats empty freeze stderr", () => {
+	it("AC-7: kernel setup does not load user extensions and formats empty freeze stderr", () => {
 		const agentDir = join(dir, "agent");
 		const callsLog = join(dir, "uv-calls.log");
 		const constraintsCopy = join(dir, "constraints.txt");
+		const ranMarker = join(dir, "extension-ran");
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
-		// Ref'd timer would hang the CLI forever unless kernel setup forces exit.
+		// If kernel setup loaded extensions, this would both write ranMarker and hang the process on a ref'd timer.
 		writeFileSync(
 			join(agentDir, "extensions", "keepalive.js"),
-			"export default function () { setInterval(() => {}, 60000); }\n",
-		);
-		writeFileSync(
-			join(agentDir, "extensions", "broken.js"),
-			'export default function () { throw new Error("boom-from-broken-ext"); }\n',
+			`import { writeFileSync } from "node:fs"; export default function () { writeFileSync(${JSON.stringify(ranMarker)}, "ran"); setInterval(() => {}, 60000); }\n`,
 		);
 		uvRecorderStub(callsLog, constraintsCopy);
 
 		const ok = cli(["kernel", "setup"], join(dir, "test-venv"));
 		expect(ok.error).toBeUndefined();
 		expect(ok.status, ok.stderr).toBe(0);
-		expect(ok.stderr).toContain("Failed to load extension");
-		expect(ok.stderr).toContain("boom-from-broken-ext");
+		expect(existsSync(ranMarker)).toBe(false);
 
 		// Empty stderr on uv pip freeze failure falls back to exit code instead of blank detail.
 		seedPythonSkill(join(agentDir, "skills"), "freeze-check", "ok");
@@ -301,14 +297,6 @@ exit 0
 		const freezeFailed = cli(["kernel", "setup"], join(dir, "test-venv"));
 		expect(freezeFailed.status).toBe(1);
 		expect(freezeFailed.stderr).toContain("uv exited with code 7");
-
-		// Throwing after extensions load (e.g. non-directory TMPDIR) must still exit promptly instead of hanging on extension timers.
-		const notADir = join(dir, "not-a-dir");
-		writeFileSync(notADir, "file");
-		uvRecorderStub(callsLog, constraintsCopy);
-		const threwAfterLoad = cli(["kernel", "setup"], join(dir, "test-venv"), "", { TMPDIR: notADir });
-		expect(threwAfterLoad.error).toBeUndefined();
-		expect(threwAfterLoad.status).toBe(1);
 	});
 
 	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {
