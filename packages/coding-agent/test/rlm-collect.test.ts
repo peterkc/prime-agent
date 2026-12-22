@@ -6,6 +6,7 @@ import {
 	type AssistantMessage,
 	type Context,
 	createAssistantMessageEventStream,
+	recordStreamFailure,
 	type TextContent,
 	type Usage,
 } from "@earendil-works/pi-ai";
@@ -13,17 +14,20 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentSessionMessage } from "../src/core/agent-messages.js";
 import { AgentSession } from "../src/core/agent-session.js";
+import type { CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import * as compaction from "../src/core/compaction/compaction.js";
 import { BASH_ACTIVITY_DISPLAY_MIME, ReplKernelManager } from "../src/core/kernel/index.js";
 import { convertToLlm } from "../src/core/messages.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
-import { createRlmCollectHostHandler, type SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
+import { createRlmCollectHostHandler } from "../src/core/rlm-runtime.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import type { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
+import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
+import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
-import { createTestResourceLoader } from "./utilities.js";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
 const model = getCodingAgentFixtureModel("anthropic", "claude-sonnet-4-5");
 
@@ -58,7 +62,7 @@ function usage(input = 7, output = 3): Usage {
 
 function streamAnswer(
 	text: string,
-	options: { error?: string; tool?: string } = {},
+	options: { error?: string; tool?: string; safeguard?: boolean; overloaded?: boolean; retryAfterMs?: number } = {},
 ): ReturnType<typeof createAssistantMessageEventStream> {
 	const stream = createAssistantMessageEventStream();
 	queueMicrotask(() => {
@@ -75,6 +79,23 @@ function streamAnswer(
 			errorMessage: options.error,
 			timestamp: Date.now(),
 		};
+		if (options.safeguard) {
+			const error = Object.assign(new Error(options.error), {
+				error: { type: "api_error", message: options.error },
+			});
+			recordStreamFailure(model, message, error);
+		}
+		if (options.overloaded || options.retryAfterMs !== undefined) {
+			message.diagnostics = [
+				{
+					type: "provider_stream_failure",
+					timestamp: Date.now(),
+					details: options.overloaded
+						? { kind: "overloaded", status: 529 }
+						: { kind: "rate_limit", status: 429, retryAfterMs: options.retryAfterMs },
+				},
+			];
+		}
 		if (options.error) stream.push({ type: "error", reason: "error", error: message });
 		else stream.push({ type: "done", reason: options.tool ? "toolUse" : "stop", message });
 	});
@@ -97,11 +118,12 @@ describe("rlm.collect typed fan-in", () => {
 	});
 
 	function makeSession(
-		options: {
-			subagentRuntimeHost?: SubagentRuntimeHost;
-			rlmSessionDir?: string;
-			sessionManager?: SessionManager;
-		} = {},
+		options: Partial<
+			Pick<
+				ConstructorParameters<typeof AgentSession>[0],
+				"agentMessageController" | "subagentRuntimeHost" | "rlmSessionDir" | "rlmDepth" | "sessionManager"
+			>
+		> = {},
 	): AgentSession {
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
@@ -112,14 +134,13 @@ describe("rlm.collect typed fan-in", () => {
 			streamFn: (_model, context) => streamAnswer(`child answer: ${userText(context)}`),
 		});
 		return new AgentSession({
+			...options,
 			agent,
 			sessionManager: options.sessionManager ?? SessionManager.create(tempDir, join(tempDir, "sessions")),
 			settingsManager: SettingsManager.create(tempDir, tempDir),
 			cwd: tempDir,
 			modelRegistry: ModelRegistry.create(authStorage, join(tempDir, "models.json")),
 			resourceLoader: createTestResourceLoader(),
-			subagentRuntimeHost: options.subagentRuntimeHost,
-			rlmSessionDir: options.rlmSessionDir,
 		});
 	}
 
@@ -170,6 +191,284 @@ describe("rlm.collect typed fan-in", () => {
 		const message = parentFollowUp(parent, child, id);
 		await child.acceptAgentMessagePrompt(message.content, { customMessage: message, streamingBehavior: "followUp" });
 	}
+
+	function childNotices(parent: AgentSession) {
+		return parent.messages.filter(isChildNotice);
+	}
+
+	function isChildNotice(message: AgentSession["messages"][number]) {
+		return (
+			message.role === "custom" &&
+			(message.customType === "rlm_child_failure" || message.customType === "rlm_child_terminal_notice")
+		);
+	}
+
+	const firstRunError = "Provider could not complete the request";
+	const safeguardError = "API Error: Model safeguards flagged this session";
+
+	async function expectFirstRunFailure(parent: AgentSession, id: string, error: string) {
+		await parent.waitForRlmQuiescence();
+		expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ rlm_child_id: id, status: "error" }]);
+		expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+			{ status: "error", settled: true, error },
+		]);
+		expect(childNotices(parent)).toMatchObject([
+			{ customType: "rlm_child_failure", content: expect.stringContaining(error), details: { childId: id, error } },
+		]);
+	}
+
+	it.each([
+		{ name: "a plain provider error", retry: false, calls: 1, error: firstRunError },
+		{ name: "an exhausted retry", retry: true, calls: 2, error: "Provider overloaded" },
+		{ name: "a safeguard block without retry", retry: true, calls: 1, error: safeguardError },
+	])("peterkc/prime-agent#426 reports $name on the first run", async ({ retry, calls, error }) => {
+		const parent = makeParent();
+		parent.settingsManager.applyOverrides({
+			retry: { enabled: retry, maxRetries: 1, baseDelayMs: 1, provider: { waitForUsage: { enabled: false } } },
+		});
+		let requests = 0;
+		parent.agent.streamFn = (_model, context) => {
+			if (!userText(context).includes("spawn task")) return streamAnswer("notice consumed");
+			requests++;
+			return streamAnswer("", { error, safeguard: error === safeguardError });
+		};
+		const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+		await expectFirstRunFailure(parent, id, error);
+		expect(requests).toBe(calls);
+	});
+
+	it.each(["retry", "compaction", "backup"])(
+		"peterkc/prime-agent#426 completes after first-run %s recovery",
+		async (mode) => {
+			const parent = makeParent();
+			const backup = getCodingAgentFixtureModel("anthropic", "claude-haiku-4-5");
+			parent.settingsManager.applyOverrides({
+				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
+				compaction: { enabled: mode === "compaction", keepRecentTokens: 1 },
+				...(mode === "backup" ? { providerBackupModel: `anthropic/${backup.id}` } : {}),
+			});
+			const available = vi.spyOn(parent.modelRegistry, "getAvailable").mockReturnValue([model, backup]);
+			const summarize = vi.spyOn(compaction, "compact").mockImplementation(async (preparation) => ({
+				summary: "compacted spawn history",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			const requests: string[] = [];
+			parent.agent.streamFn = (requestModel, context) => {
+				if (userText(context).includes("[child-")) return streamAnswer("notice consumed");
+				requests.push(requestModel.id);
+				return requests.length === 1
+					? streamAnswer("partial answer", {
+							error: mode === "compaction" ? "prompt is too long" : "Provider overloaded",
+							overloaded: mode === "backup",
+						})
+					: streamAnswer("recovered");
+			};
+			try {
+				const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+				await parent.waitForRlmQuiescence();
+				expect(requests).toEqual([model.id, mode === "backup" ? backup.id : model.id]);
+				expect(summarize).toHaveBeenCalledTimes(mode === "compaction" ? 1 : 0);
+				expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+					{ rlm_child_id: id, status: "completed" },
+				]);
+				expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+					{ status: "done", settled: true, answer_preview: "recovered", error: undefined },
+				]);
+				expect(childNotices(parent)).toMatchObject([{ details: { kind: "completed_without_reply" } }]);
+			} finally {
+				available.mockRestore();
+				summarize.mockRestore();
+			}
+		},
+	);
+
+	it.each(["rejected retry", "user stop during retry"])(
+		"peterkc/prime-agent#426 handles a first-run %s",
+		async (mode) => {
+			const parent = makeParent();
+			parent.settingsManager.applyOverrides({
+				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, provider: { waitForUsage: { enabled: false } } },
+			});
+			const started = deferred<void>();
+			const reply = deferred<ReturnType<typeof streamAnswer>>();
+			parent.agent.streamFn = (_model, context) => {
+				if (!userText(context).includes("spawn task")) return streamAnswer("notice consumed");
+				started.resolve();
+				return reply.promise;
+			};
+			const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+			await started.promise;
+			const child = parent.getRlmChildSession(id);
+			if (!child) throw new Error("Expected the spawned child session");
+			const retryStarted = deferred<void>();
+			const retryError = new Error("Could not start the retry");
+			const unsubscribe = child.subscribe((event) => {
+				if (event.type === "auto_retry_start") retryStarted.resolve();
+			});
+			const resume = vi.spyOn(child.agent, "continue").mockRejectedValueOnce(retryError);
+			try {
+				reply.resolve(streamAnswer("", { error: "Provider overloaded" }));
+				await retryStarted.promise;
+				if (mode === "rejected retry") {
+					await expectFirstRunFailure(parent, id, retryError.message);
+					expect(resume).toHaveBeenCalledTimes(1);
+				} else {
+					await child.abort({ userStop: true });
+					await parent.waitForRlmQuiescence();
+					expect(child.isUserStopped).toBe(true);
+					expect(resume).not.toHaveBeenCalled();
+					expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+						{ status: "done", settled: true, error: undefined },
+					]);
+					expect(childNotices(parent)).toMatchObject([{ details: { kind: "completed_without_reply" } }]);
+				}
+			} finally {
+				unsubscribe();
+				resume.mockRestore();
+			}
+		},
+	);
+
+	it.each([undefined, "Follow-up provider error"])(
+		"peterkc/prime-agent#426 updates live status after a failed first run and follow-up result %s",
+		async (followUpError) => {
+			const parent = makeParent();
+			parent.settingsManager.setRetryEnabled(false);
+			parent.agent.streamFn = (_model, context) =>
+				userText(context).includes("spawn task")
+					? streamAnswer("", { error: firstRunError })
+					: streamAnswer("notice consumed");
+			const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+			await expectFirstRunFailure(parent, id, firstRunError);
+			const child = parent.getRlmChildSession(id);
+			if (!child) throw new Error("Expected the failed child session to remain addressable");
+			const gate = gateAnswer(child);
+			await sendFollowUp(parent, child);
+			await gate.started;
+			const collect = parent.collectRlmChildren([id], 10_000);
+			try {
+				expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "running" }]);
+			} finally {
+				gate.finish(streamAnswer("follow-up result", { error: followUpError }));
+				await collect;
+			}
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: followUpError ? "error" : "completed" },
+			]);
+			expect((await collect).results).toMatchObject([
+				{ status: followUpError ? "error" : "done", settled: true, error: followUpError },
+			]);
+			expect(childNotices(parent)).toMatchObject([{ details: { childId: id, error: firstRunError } }]);
+		},
+	);
+
+	it("peterkc/prime-agent#426 does not report a parked first turn as a failure before or after the quota wake", async () => {
+		const parent = makeParent();
+		const resetMs = 3_600_000;
+		parent.settingsManager.applyOverrides({
+			retry: {
+				enabled: true,
+				provider: { waitForUsage: { enabled: true, maxWaitMs: 1_000, pauseUntilReset: true, maxPauseMs: 2_000 } },
+			},
+		});
+		const wake = deferred<void>();
+		parent.agent.streamFn = (_model, context) => {
+			const prompt = userText(context);
+			if (prompt.includes("spawn task")) {
+				return streamAnswer("", { error: "429 You have hit your ChatGPT usage limit", retryAfterMs: resetMs });
+			}
+			if (!prompt.includes("[child-")) wake.resolve();
+			return streamAnswer("resumed");
+		};
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		try {
+			const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+			await parent.waitForRlmQuiescence();
+			const child = parent.getRlmChildSession(id);
+			if (!child) throw new Error("Expected the parked child session");
+			expect(child.isQuotaParked).toBe(true);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "completed" }]);
+			expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+				{ status: "done", error: undefined },
+			]);
+			await vi.advanceTimersByTimeAsync(2_000);
+			await wake.promise;
+			await parent.waitForRlmQuiescence();
+			expect(child.isQuotaParked).toBe(false);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "completed" }]);
+			expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+				{ status: "done", settled: true, error: undefined, answer_preview: "resumed" },
+			]);
+			expect(childNotices(parent)).toMatchObject([{ details: { kind: "completed_without_reply" } }]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("peterkc/prime-agent#426 lists a failed first run from the durable registry after restart", async () => {
+		const sessionDir = join(tempDir, "sessions");
+		const manager = SessionManager.create(tempDir, sessionDir);
+		manager.materializeSessionFile();
+		const sessionPath = manager.getSessionFile();
+		if (!sessionPath) throw new Error("Expected a durable parent session");
+		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
+			sessionManager,
+			sessionOptions,
+			agentDir,
+			cwd,
+		}) => {
+			const live = makeSession({
+				sessionManager,
+				rlmDepth: sessionOptions?.rlmDepth,
+				rlmSessionDir: sessionOptions?.rlmSessionDir,
+				agentMessageController: sessionOptions?.agentMessageController,
+			});
+			live.settingsManager.setRetryEnabled(false);
+			if (live.rlmDepth > 0) live.agent.streamFn = () => streamAnswer("", { error: firstRunError });
+			const services = {
+				cwd,
+				agentDir,
+				authStorage: AuthStorage.inMemory(),
+				modelRegistry: live.modelRegistry,
+			} as Awaited<ReturnType<CreateAgentSessionRuntimeFactory>>["services"];
+			return {
+				session: live,
+				services,
+				diagnostics: [],
+				extensionsResult: await createTestExtensionsResult([], cwd),
+			};
+		};
+		const daemon = () =>
+			new AgentDaemon(join(tempDir, "daemon.sock"), {
+				defaultSessionConfig: { agentDir: tempDir, cwd: tempDir, sessionDir },
+				createRuntime,
+			}) as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				createRuntime(command: { type: "create"; sessionPath: string }): Promise<ActiveSessionState>;
+				closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			};
+		const original = daemon();
+		const parent = await original.createRuntime({ type: "create", sessionPath });
+		let id: string;
+		try {
+			await parent.runtime.session.promptAndWait("Initialize the parent");
+			({ rlm_child_id: id } = await parent.runtime.session.runRlmChild("spawn task", { name: "worker" }));
+			await parent.runtime.session.waitForRlmQuiescence();
+		} finally {
+			await original.closeSession(parent, "shutdown");
+		}
+		const restarted = daemon();
+		const restored = await restarted.createRuntime({ type: "create", sessionPath });
+		try {
+			expect((await restored.runtime.session.listRlmSubagents()).subagents).toMatchObject([
+				{ rlm_child_id: id, status: "error" },
+			]);
+			expect([...restarted.sessions.values()]).toEqual([restored]);
+		} finally {
+			await restarted.closeSession(restored, "shutdown");
+		}
+	});
 
 	it("peterkc/prime-agent#416 reports a running follow-up in list and zero-timeout collect", async () => {
 		const parent = makeParent();

@@ -112,7 +112,9 @@ A live child is `running` while follow-up work is queued or active. After it set
 
 For a child with a recorded run, `rlm.collect()` reports the same current work. A zero timeout returns a snapshot. A positive timeout waits up to that limit and returns `settled=False` if the work is still active. The collect status for a successful child is `done` rather than `completed`.
 
-Successfully completed daemon-backed children remain addressable while their parent session is open. Delete a child only when its context is no longer needed:
+If a child's first run ends in a provider error without replying, the parent gets one failure notice with the error. `rlm.collect()` also returns the error. A child that already replied keeps its reply and sends no extra notice. A quota park is not a final error.
+
+Daemon-backed children remain addressable after success or a provider error while their parent session is open. Delete a child only when its context is no longer needed:
 
 ```python
 await rlm.delete_subagent(children[0])

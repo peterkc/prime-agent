@@ -171,7 +171,9 @@ A live child remains `running` while it has queued or active follow-up work, a l
 
 `await rlm.collect(targets, timeout_ms=...)` reports live follow-up status for children with a run record. It uses `done` for successful completion. When the timeout expires, children still working are returned as unsettled. A restored child without a run record is listed but cannot be collected. Follow-ups do not create new terminal notices.
 
-This registry survives kernel restart, compaction, and parent restore. Successfully completed daemon-backed children are rehydrated from the parent artifact registry. Inline children remain inspectable in the current process but have no active-session ID.
+If the first run settles with a provider error and the child has not replied, the parent gets one `child-failed` notice. A quota park still settles the first run as completed and schedules its own wake. A successful wake does not send another notice.
+
+This registry survives kernel restart, compaction, and parent restore. A passive daemon-backed child can be rehydrated on demand. Inline children remain inspectable in the current process but have no active-session ID.
 
 The parent can continue a retained daemon child with `await agent_message.send(..., receiver_role="child", receiver_name=child.session_name)`. `rlm.delete_subagent()` accepts an exact child ID, active-session ID, session ID, or unique name. Deletion cancels or closes the runtime, writes a durable tombstone, and removes the child from messaging and observation. It does not erase the transcript or artifacts on disk.
 

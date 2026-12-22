@@ -1,0 +1,1 @@
+- Fixed provider errors on a child agent’s first run being reported as successful completions ([peterkc/prime-agent#426](https://github.com/peterkc/prime-agent/issues/426)).

@@ -2829,6 +2829,8 @@ export class AgentDaemon {
 				);
 				if (!state?.runtime.session.sessionFile) return false;
 				if (state.runtime.metadata.rehydratedCompleted) return true;
+				// Keep the admission row: passive children without a completion are listed as errors.
+				if (parentState.runtime.session.getRlmChildRunStatus(childId) === "error") return true;
 				const metadata = state.runtime.metadata;
 				const model = session.model;
 				return this.recordRlmSubagentState(parentState, {

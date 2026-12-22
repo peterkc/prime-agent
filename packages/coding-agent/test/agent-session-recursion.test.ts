@@ -1154,6 +1154,55 @@ describe("AgentSession rlm recursion", () => {
 		expect(terminalNotices(root)).toHaveLength(0);
 	});
 
+	it("peterkc/prime-agent#426 keeps a delivered reply when the first run's last model response fails", async () => {
+		let root: AgentSession;
+		const reply = "The requested result is ready.";
+		const child = createSession({
+			depth: 1,
+			agentMessageController: {
+				listAgents: () => ({ agents: [] }),
+				family: async () => [{ relationship: "parent", entry: { id: root.sessionId, depth: 0, status: "idle" } }],
+				sendAgentMessage: async ({ message }) => {
+					const receipt = {
+						source: "agent_message",
+						id: "reported-result",
+						message,
+						target: { activeSessionId: "parent-active", sessionId: root.sessionId },
+						deliveryStatus: "delivered",
+					} as const;
+					const delivered = createAgentSessionMessage({ ...receipt, fromRelationship: "child" });
+					await root.acceptAgentMessagePrompt(delivered.content, { customMessage: delivered });
+					return receipt;
+				},
+			},
+			streamFn: async () => {
+				await hostHandler(child, "agent_message.send")({ message: reply, receiver_role: "parent" });
+				const stream = createAssistantMessageEventStream();
+				stream.push({
+					type: "error",
+					reason: "error",
+					error: { ...assistantMessage(""), stopReason: "error", errorMessage: "Provider failed after the reply" },
+				});
+				return stream;
+			},
+		});
+		child.settingsManager.setRetryEnabled(false);
+		root = createSession({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		const { rlm_child_id: id } = await root.runRlmChild("send the result", { name: "worker" });
+		await root.waitForRlmQuiescence();
+		expect(root.messages.filter(isAgentSessionMessage)).toMatchObject([{ details: { message: reply } }]);
+		expect((await root.listRlmSubagents()).subagents).toMatchObject([{ rlm_child_id: id, status: "completed" }]);
+		expect((await root.collectRlmChildren([id], 0)).results).toMatchObject([
+			{ status: "done", settled: true, replied_since_task: true, error: undefined },
+		]);
+		expect([...failureNotices(root), ...terminalNotices(root)]).toHaveLength(0);
+	});
+
 	it("notifies after detached startup deletion cleanup settles", async () => {
 		const { root, releaseStartup, hasStarted } = createStartupGatedRoot();
 
