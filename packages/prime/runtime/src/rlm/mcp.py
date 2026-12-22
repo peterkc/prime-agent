@@ -905,7 +905,7 @@ def _oauth_client(server: str, url: str, headers: dict[str, str] | None, timeout
         async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
             try:
                 async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-                    reply = await host_request("mcp.config", {"server": server})
+                    reply = await host_request("mcp.config", {"server": server, "tokenOnly": True})
                     token = _endpoint_token(reply, url)
                     expires = reply.get("expiresAt")
                     if (

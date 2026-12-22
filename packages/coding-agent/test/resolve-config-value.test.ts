@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -183,35 +183,55 @@ describe("resolveConfigValue", () => {
 
 		// Timeout destroys stdout immediately so a surviving grandchild cannot keep the pipe open.
 		const pidFile = join(tempDir, "grandchild.pid");
+		const pidTmpFile = join(tempDir, "grandchild.pid.tmp");
 		const spawnGrandchild = join(tempDir, "spawn-grandchild.mjs");
 		writeFileSync(
 			spawnGrandchild,
 			[
 				'import { spawn } from "node:child_process";',
-				'import { writeFileSync } from "node:fs";',
+				'import { renameSync, writeFileSync } from "node:fs";',
 				`const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", 1, "ignore"], detached: true });`,
-				`writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+				`writeFileSync(${JSON.stringify(pidTmpFile)}, String(child.pid));`,
+				`renameSync(${JSON.stringify(pidTmpFile)}, ${JSON.stringify(pidFile)});`,
 				"child.unref();",
 				"setInterval(() => {}, 1000);",
 			].join("\n"),
 		);
+		const readPid = () => {
+			if (!existsSync(pidFile)) return undefined;
+			const parsed = Number(readFileSync(pidFile, "utf-8").trim());
+			return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+		};
 		const beforePipes = process.getActiveResourcesInfo().filter((r) => r === "PipeWrap").length;
-		vi.useFakeTimers();
-		let grandchildPid: number | undefined;
+		// Fake only setTimeout/clearTimeout so real OS fs.watch detects the grandchild PID file deterministically.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let watcher: ReturnType<typeof watch> | undefined;
 		try {
+			const pidReady = new Promise<number>((resolvePid) => {
+				const check = () => {
+					const pid = readPid();
+					if (pid !== undefined) resolvePid(pid);
+				};
+				watcher = watch(tempDir, check);
+				check();
+			});
 			const pending = resolveConfigValueUncachedAsync(
 				`!${JSON.stringify(process.execPath)} ${JSON.stringify(spawnGrandchild)}`,
 			);
+			const grandchildPid = await pidReady;
+			watcher?.close();
+			watcher = undefined;
+			// Confirm the detached grandchild is live and holding stdout open before triggering timeout.
+			expect(() => process.kill(grandchildPid, 0)).not.toThrow();
 			await vi.advanceTimersByTimeAsync(10_000);
 			expect(await pending).toBeUndefined();
-			if (existsSync(pidFile)) {
-				grandchildPid = Number(readFileSync(pidFile, "utf-8").trim());
-			}
 			const afterPipes = process.getActiveResourcesInfo().filter((r) => r === "PipeWrap").length;
 			expect(afterPipes).toBeLessThanOrEqual(beforePipes);
 		} finally {
+			watcher?.close();
 			vi.useRealTimers();
-			if (grandchildPid && Number.isFinite(grandchildPid)) {
+			const grandchildPid = readPid();
+			if (grandchildPid !== undefined) {
 				try {
 					process.kill(grandchildPid, "SIGKILL");
 				} catch {

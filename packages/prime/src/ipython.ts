@@ -26,13 +26,7 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import {
-	detectPythonSkills,
-	kernelSetupHint,
-	type PythonSkillSpec,
-	projectSkillSiteDir,
-	pythonSkillSetupHint,
-} from "./kernel-setup.ts";
+import { detectPythonSkills, kernelSetupHint, type PythonSkillSpec, pythonSkillSetupHint } from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
@@ -180,29 +174,17 @@ class IpythonKernelProvisioner {
 		const shellPath = resolveKernelBashShell();
 		const discoveredSkills = this.getSkills();
 		const skillNames = discoveredSkills.map((skill) => skill.importName);
-		const projectSkills = discoveredSkills.filter((skill) => skill.scope === "project");
-		const extraPaths: string[] = [];
-		const depPaths: string[] = [];
-		if (this.isProjectTrusted() && !override) {
-			for (const skill of projectSkills) {
-				const siteDir = projectSkillSiteDir(skill.baseDir, this.locations.product.path);
-				const pkgDir = join(siteDir, "pkg");
-				const depsDir = join(siteDir, "deps");
-				if (existsSync(pkgDir)) extraPaths.push(pkgDir);
-				if (existsSync(depsDir)) depPaths.push(depsDir);
-			}
-		}
-		const setupHint = pythonSkillSetupHint(this.locations, {
-			cwd: this.cwd,
-			hasProjectSkills: projectSkills.length > 0,
-		});
+		const extraPaths = this.isProjectTrusted()
+			? discoveredSkills.filter((skill) => skill.scope === "project").map((skill) => skill.packageRoot)
+			: [];
+		const setupHint = pythonSkillSetupHint(this.locations);
 		const bootstrapCode =
-			skillNames.length === 0 && extraPaths.length === 0 && depPaths.length === 0
+			skillNames.length === 0 && extraPaths.length === 0
 				? baseBootstrapCode
 				: [
 						baseBootstrapCode,
 						"from rlm.skill import prepare_skills as _prime_prepare_skills",
-						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)}, ${JSON.stringify(extraPaths)}, ${JSON.stringify(depPaths)})`,
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)}, ${JSON.stringify(extraPaths)})`,
 						"del _prime_prepare_skills",
 					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.

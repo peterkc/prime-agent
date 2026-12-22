@@ -10,6 +10,29 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files.
 
 
+## Stage 2c: project Python skills on `sys.path` (AC-7)
+
+- **Files:**
+  - `packages/prime/src/kernel-setup.ts`
+  - `packages/prime/src/ipython.ts`
+  - `packages/prime/runtime/src/rlm/skill.py`
+  - `packages/prime/README.md`
+  - `packages/prime/docs/privacy.md`
+- **Reason:** Unlike fork `main` (which installs project Python skills into the
+  shared kernel venv), `pi-agent kernel setup` installs only the user's own
+  local Python skills editable into `kernel-venv` with locked runtime
+  constraints. Trusted project Python skills are not installed or copied; their
+  package roots (`<skill>/src`, or `<skill>` for flat layout) are inserted on
+  `sys.path` right after `site-packages` (and Prime's editable runtime root) and
+  ahead of user skills' editable `.pth` paths, while untrusted projects add no
+  paths. **Limits:** packages and console scripts of project skills are not
+  installed, declared versions are not checked, and a missing package raises
+  Python's normal `ModuleNotFoundError`. A skill that needs another package goes
+  in the user's own skills folder, followed by `pi-agent kernel setup`.
+- **Kind:** intentional difference (differs from fork `main`; Prime-only files).
+- **Removal condition:** Remove if project-scoped Python skill installation is
+  later adopted or upstream pi defines a unified Python skill lifecycle.
+
 ## Stage 2c: hosted worker project trust export (AC-9)
 
 - **Files:**

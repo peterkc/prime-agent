@@ -6,7 +6,7 @@ import asyncio
 import importlib.abc
 import importlib.util
 import inspect
-import os
+import site
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,28 +41,31 @@ class _MissingSkillFinder(importlib.abc.MetaPathFinder):
 _missing_finder: _MissingSkillFinder | None = None
 
 
+def _add_project_skill_paths(roots: Sequence[str]) -> None:
+    if not roots:
+        return
+    sites = set(site.getsitepackages())
+    runtime = str(Path(__file__).resolve().parents[1])
+    first = [*([] if runtime in sites else [runtime]), *roots]
+    rest = [entry for entry in sys.path if entry not in first]
+    last_site = max(
+        (i for i, entry in enumerate(rest) if entry in sites or Path(entry).name == "site-packages"),
+        default=len(rest) - 1,
+    )
+    sys.path[:] = [*rest[: last_site + 1], *first, *rest[last_site + 1 :]]
+
+
 def prepare_skills(
     skill_names: Sequence[str],
     setup_hint: str,
     extra_paths: Sequence[str] = (),
-    dep_paths: Sequence[str] = (),
 ) -> None:
-    """Expose isolated trusted project skill paths and register missing-module setup hints."""
+    """Add trusted project skill roots after site-packages and register missing-skill hints."""
     global _missing_finder
     if _missing_finder is not None:
         _missing_finder.update({})
 
-    for extra in reversed(extra_paths):
-        if extra and os.path.isdir(extra):
-            if extra in sys.path:
-                sys.path.remove(extra)
-            sys.path.insert(0, extra)
-
-    for dep in dep_paths:
-        if dep and os.path.isdir(dep):
-            if dep in sys.path:
-                sys.path.remove(dep)
-            sys.path.append(dep)
+    _add_project_skill_paths(extra_paths)
 
     missing: dict[str, str] = {}
     for name in skill_names:

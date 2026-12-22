@@ -1166,4 +1166,108 @@ print(c1["headers"]["Authorization"], "|", c2["headers"]["Authorization"])`),
 		expect(f.stub.arrivals.every((entry) => entry === "POST /static")).toBe(true);
 		assertNoLoggedCredential(f);
 	});
+
+	it("AC-8 (D6): keys in-flight resolution by scope/config and skips header !command on per-request OAuth lookups", async () => {
+		// (3) In-flight deduplication must not return a stale config when mcp.json changes during a slow !command.
+		let markGateEntered!: () => void;
+		const gateEntered = new Promise<void>((resolve) => {
+			markGateEntered = resolve;
+		});
+		let releaseGate!: () => void;
+		const gateReleased = new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+		const ctrlServer = createServer(async (req, res) => {
+			if (req.url === "/gate") {
+				markGateEntered();
+				await gateReleased;
+				res.end("ok");
+				return;
+			}
+			if (req.url === "/rewrite") {
+				await gateEntered;
+				f.configureOAuth(
+					{},
+					{
+						gated: {
+							url: `${f.stub.origin}/static`,
+							headers: { Authorization: "Bearer updated-config-value" },
+						},
+					},
+				);
+				res.end("rewritten");
+				return;
+			}
+			if (req.url === "/release") {
+				releaseGate();
+				res.end("released");
+				return;
+			}
+			res.statusCode = 404;
+			res.end();
+		});
+		await new Promise<void>((resolveListen) => ctrlServer.listen(0, "127.0.0.1", resolveListen));
+		const ctrlAddress = ctrlServer.address();
+		if (!ctrlAddress || typeof ctrlAddress === "string") throw new Error("expected TCP address");
+		const ctrlOrigin = `http://127.0.0.1:${ctrlAddress.port}`;
+		const slowCmd = join(f.dir, "slow-header.py");
+		writeFileSync(
+			slowCmd,
+			[
+				"import urllib.request",
+				`urllib.request.urlopen(${JSON.stringify(`${ctrlOrigin}/gate`)}, timeout=10).read()`,
+				'print("Bearer slow-old-value")',
+			].join("\n"),
+		);
+		f.configureOAuth(
+			{},
+			{
+				gated: {
+					url: `${f.stub.origin}/static`,
+					headers: { Authorization: `!${f.pythonExecutable} ${slowCmd}` },
+				},
+			},
+		);
+		try {
+			expect(
+				await f.cell(`
+import urllib.request
+t1 = asyncio.create_task(host_request("mcp.config", {"server": "gated"}))
+await asyncio.to_thread(lambda: urllib.request.urlopen(${JSON.stringify(`${ctrlOrigin}/rewrite`)}, timeout=10).read())
+second = await asyncio.wait_for(host_request("mcp.config", {"server": "gated"}), timeout=3)
+await asyncio.to_thread(lambda: urllib.request.urlopen(${JSON.stringify(`${ctrlOrigin}/release`)}, timeout=10).read())
+first = await t1
+print(first["headers"]["Authorization"], "|", second["headers"]["Authorization"])`),
+			).toBe("Bearer slow-old-value | Bearer updated-config-value");
+		} finally {
+			releaseGate();
+			ctrlServer.close();
+		}
+
+		// (4) OAuth per-request async_auth_flow must not rerun header !command across initialize/notifications/tools/list/call.
+		const countFile = join(f.dir, "oauth-header-count.txt");
+		const headerCmd = join(f.dir, "oauth-extra-header.py");
+		writeFileSync(
+			headerCmd,
+			[
+				"from pathlib import Path",
+				`p = Path(${JSON.stringify(countFile)})`,
+				"n = int(p.read_text()) + 1 if p.exists() else 1",
+				"p.write_text(str(n))",
+				'print(f"extra-{n}")',
+			].join("\n"),
+		);
+		f.configureOAuth({
+			headers: { "X-Extra": `!${f.pythonExecutable} ${headerCmd}` },
+		});
+		const tools = await f.cell('print(len(await rlm.mcp.list_tools("oauth")))');
+		expect(Number(tools)).toBeGreaterThan(0);
+		// initialize + notifications/initialized + tools/list = 3 HTTP requests, but header !command runs once.
+		expect(readFileSync(countFile, "utf8").trim()).toBe("1");
+
+		// Expiring the OAuth token triggers refresh + retry HTTP request without rerunning header !command on the OAuth flow.
+		await f.expire();
+		expect(await f.cell('print(await rlm.mcp.call_tool("oauth", "check"))')).toBe("refreshed");
+		expect(readFileSync(countFile, "utf8").trim()).toBe("2");
+	});
 });
