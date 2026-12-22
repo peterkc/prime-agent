@@ -19,7 +19,7 @@ import type {
 import type { RefinementResult } from "../../core/refinement/index.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import { spawnHidden } from "../../utils/child-process.js";
-import type { AgentConnectionHeartbeat } from "../agent-connection/types.js";
+import type { AgentConnectionHeartbeat, HeartbeatCatalog } from "../agent-connection/types.js";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.js";
 import type {
 	RpcCommand,
@@ -476,8 +476,11 @@ export class RpcClient {
 	}
 
 	async listHeartbeats(): Promise<AgentConnectionHeartbeat[]> {
-		const response = await this.send({ type: "list_heartbeats" });
-		return this.getData<{ heartbeats: AgentConnectionHeartbeat[] }>(response).heartbeats;
+		return (await this.listHeartbeatCatalog()).heartbeats;
+	}
+
+	async listHeartbeatCatalog(): Promise<HeartbeatCatalog> {
+		return this.getData<HeartbeatCatalog>(await this.send({ type: "list_heartbeats" }));
 	}
 
 	async getHeartbeat(): Promise<AgentCronJob | null> {

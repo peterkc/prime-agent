@@ -100,7 +100,11 @@ import {
 	signalProcessGroupOrProcess,
 	spawnHidden,
 } from "../../utils/child-process.js";
-import type { AgentConnectionHeartbeat } from "../agent-connection/types.js";
+import type {
+	AgentConnectionHeartbeat,
+	HeartbeatCatalog,
+	HeartbeatCatalogUnavailableWorker,
+} from "../agent-connection/types.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../rpc/jsonl.js";
 import type { PrivateFrame } from "../session-worker/private-framing.js";
 import { createActiveSessionId, type DaemonSocketClient } from "./active-session-state.js";
@@ -284,6 +288,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"restart_readiness",
 	"restart_policy",
 	"worker_source_auth",
+	"heartbeat_catalog_partial",
 ];
 const PEER_TRANSPORT_GRANT_TTL_MS = 10_000;
 const WORKER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -1355,34 +1360,36 @@ export class DaemonSupervisor {
 		this.passiveScheduledJobsScan = undefined;
 	}
 
-	/**
-	 * Serves each worker from its cached snapshot so repeated lists don't fan out; a
-	 * worker that cannot answer fails the list rather than serving a partial catalog.
-	 */
-	private async workerHeartbeatsForList(
-		worker: ResidentWorker,
-		command: Extract<DaemonCommand, { type: "heartbeats_list" }>,
-	): Promise<{ heartbeats?: AgentConnectionHeartbeat[]; response?: DaemonResponse }> {
-		if (worker.client && worker.descriptor.lifecycle === "ready") {
+	/** Healthy cached snapshots keep repeated lists from fanning out. */
+	private async workerHeartbeatsForList(worker: ResidentWorker): Promise<{
+		heartbeats: AgentConnectionHeartbeat[];
+		unavailable?: HeartbeatCatalogUnavailableWorker;
+	}> {
+		let error: string | undefined;
+		if (worker.client && worker.client.isConnected !== false && worker.descriptor.lifecycle === "ready") {
 			if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
 				this.maybeRefreshAgedWorkerHeartbeatSnapshot(worker);
 				return { heartbeats: worker.heartbeatSnapshot };
 			}
 			try {
 				await this.refreshWorkerHeartbeatSnapshot(worker);
-			} catch (error: unknown) {
-				return { response: failure(command.id, command.type, error, serializeDaemonError(error)) };
+				if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
+					return { heartbeats: worker.heartbeatSnapshot };
+				}
+			} catch (cause: unknown) {
+				error = cause instanceof Error ? cause.message : String(cause);
 			}
-			if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
-				return { heartbeats: worker.heartbeatSnapshot };
-			}
-		}
-		if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
-			return { heartbeats: worker.heartbeatSnapshot };
 		}
 		const state = worker.descriptor.lifecycle === "ready" ? "disconnected" : worker.descriptor.lifecycle;
-		const error = new Error(`Cannot list heartbeats while session worker is ${state}`);
-		return { response: failure(command.id, command.type, error, serializeDaemonError(error)) };
+		const heartbeats = worker.heartbeatSnapshot ?? [];
+		return {
+			heartbeats,
+			unavailable: {
+				activeSessionId: worker.descriptor.rootActiveSessionId,
+				error: error ?? `Cannot list heartbeats while session worker is ${state}`,
+				servedStale: heartbeats.length > 0,
+			},
+		};
 	}
 
 	/**
@@ -1416,6 +1423,7 @@ export class DaemonSupervisor {
 					worker.heartbeatSnapshotStale = false;
 					worker.heartbeatSnapshotAt = Date.now();
 				} else {
+					worker.heartbeatSnapshotStale = true;
 					this.log(`Could not list heartbeats from a worker: ${response.error}`);
 					throw new Error(String(response.error));
 				}
@@ -3230,14 +3238,11 @@ export class DaemonSupervisor {
 						selectedWorkers.has(worker) && this.isLiveWorker(worker) && worker.descriptor.lifecycle !== "failed",
 				);
 				const heartbeats = new Map<string, AgentConnectionHeartbeat>();
-				const snapshots: Array<{ heartbeats?: AgentConnectionHeartbeat[]; response?: DaemonResponse }> =
-					await Promise.all(workers.map((worker) => this.workerHeartbeatsForList(worker, command)));
-				const failed = snapshots.find((snapshot) => snapshot.response)?.response;
-				if (failed) {
-					return failed;
-				}
+				const unavailableWorkers: HeartbeatCatalogUnavailableWorker[] = [];
+				const snapshots = await Promise.all(workers.map((worker) => this.workerHeartbeatsForList(worker)));
 				for (const snapshot of snapshots) {
-					for (const heartbeat of snapshot.heartbeats ?? []) {
+					if (snapshot.unavailable) unavailableWorkers.push(snapshot.unavailable);
+					for (const heartbeat of snapshot.heartbeats) {
 						heartbeats.set(heartbeat.job.id, heartbeat);
 					}
 				}
@@ -3250,7 +3255,10 @@ export class DaemonSupervisor {
 						...(info.firstMessage !== undefined ? { firstMessage: info.firstMessage } : {}),
 					});
 				}
-				return success(command.id, "heartbeats_list", { heartbeats: [...heartbeats.values()] });
+				return success(command.id, "heartbeats_list", {
+					heartbeats: [...heartbeats.values()],
+					...(unavailableWorkers.length > 0 ? { unavailableWorkers } : {}),
+				} satisfies HeartbeatCatalog);
 			}
 			case "heartbeat_manage": {
 				const cachedWorker = [...this.workers.values()].find((worker) =>

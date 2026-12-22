@@ -1,0 +1,1 @@
+- Fixed the global heartbeat list so one unresponsive worker no longer hides other sessions’ heartbeats. The heartbeat manager and Agents View warn when rows may be missing or out of date. ([peterkc/prime-agent#221](https://github.com/peterkc/prime-agent/issues/221))

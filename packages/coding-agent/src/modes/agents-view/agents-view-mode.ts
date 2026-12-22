@@ -48,7 +48,7 @@ import {
 } from "../daemon/daemon-protocol.js";
 import { DaemonControlPlaneTransportError } from "../daemon/daemon-routed-client.js";
 import { resolveAttachModelFallbackMessage, type SessionSummary } from "../daemon/daemon-session-list.js";
-import { listDaemonHeartbeats } from "../daemon/heartbeat-catalog.js";
+import { listDaemonHeartbeatCatalog, PARTIAL_HEARTBEAT_CATALOG_NOTICE } from "../daemon/heartbeat-catalog.js";
 import {
 	type DaemonSavedSessionCatalogContext,
 	deleteDaemonSavedSession,
@@ -198,6 +198,7 @@ export type AgentsViewPersistentState = {
 	lastSuccessfulLiveSummaries?: SessionSummary[];
 	savedCatalogGeneration?: number;
 	heartbeats?: AgentConnectionHeartbeat[];
+	heartbeatCatalogPartial?: boolean;
 };
 
 type PromptCommand = Extract<DaemonCommand, { type: "prompt" }>;
@@ -2542,10 +2543,11 @@ export class AgentsViewMode implements Component, Focusable {
 		if ((!options.duringReconnect && this.reconnectPromise) || this.daemonShutdownReceived) return false;
 		const generation = ++this.heartbeatCatalogGeneration;
 		try {
-			const heartbeats = await listDaemonHeartbeats(this.requireClient());
+			const { heartbeats, unavailableWorkers } = await listDaemonHeartbeatCatalog(this.requireClient());
 			if (generation !== this.heartbeatCatalogGeneration) return false;
 			this.heartbeats = heartbeats;
 			this.persistentState.heartbeats = heartbeats;
+			this.persistentState.heartbeatCatalogPartial = Boolean(unavailableWorkers?.length);
 			this.reconcileCatalogs();
 			return true;
 		} catch (error) {
@@ -2954,6 +2956,9 @@ export class AgentsViewMode implements Component, Focusable {
 		}
 		if (this.replyTarget) {
 			return truncateToWidth(theme.fg("muted", this.renderReplyComposerHints()), width);
+		}
+		if (this.persistentState.heartbeatCatalogPartial) {
+			return truncateToWidth(theme.fg("warning", PARTIAL_HEARTBEAT_CATALOG_NOTICE), width);
 		}
 		const selected = this.rows[this.selectedIndex];
 		// Enter and Right both toggle the list on a summary row and open everywhere

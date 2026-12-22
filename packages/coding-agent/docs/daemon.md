@@ -679,6 +679,18 @@ Due ticks are claimed and advanced before prompt delivery. A crash therefore doe
 
 Resident workers keep scheduling across supervisor replacement. Worker recovery marks uncertain claims interrupted, keeps the advanced schedule, and resumes future ticks only. The supervisor routes schedule commands and merges worker summaries for global listing.
 
+The global `heartbeats_list` keeps returning rows when a starting, recovering, or ready
+resident worker cannot answer.
+If the worker has a snapshot, the daemon includes its last rows, which may be out of date.
+Otherwise the worker contributes no rows. The Agents View and `/heartbeats` manager warn
+that some rows may be missing or out of date.
+
+With schema revision 49 and the `heartbeat_catalog_partial` capability, a partial reply includes
+`unavailableWorkers`. Each entry contains the worker’s root `activeSessionId`, `error`, and `servedStale`
+(`true` when cached rows were included for that worker). Complete replies omit the field.
+A session-scoped `heartbeats_list` with `activeSessionId` still reports an error when that
+worker cannot answer.
+
 ## Automatic Runtime Reload
 
 Set `"autoReload": "idle"` in global `settings.json` to reload runtime files automatically.

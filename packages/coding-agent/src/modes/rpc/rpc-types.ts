@@ -20,7 +20,7 @@ import type { GoalState } from "../../core/goals.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
 import type { SessionActionSnapshot } from "../../core/session-action-store.js";
 import type { SessionStats } from "../../core/session-stats.js";
-import type { AgentConnectionHeartbeat, AgentConnectionSourceInfo } from "../agent-connection/types.js";
+import type { AgentConnectionSourceInfo, HeartbeatCatalog } from "../agent-connection/types.js";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -260,7 +260,7 @@ export type RpcResponse =
 			type: "response";
 			command: "list_heartbeats";
 			success: true;
-			data: { heartbeats: AgentConnectionHeartbeat[] };
+			data: HeartbeatCatalog;
 	  }
 	| {
 			id?: string;

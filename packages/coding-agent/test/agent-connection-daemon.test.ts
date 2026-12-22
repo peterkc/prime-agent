@@ -3680,6 +3680,34 @@ describe("DaemonAgentConnection", () => {
 		});
 	});
 
+	it.each([
+		{ daemon: "old", schemaRevision: 48, partial: false },
+		{ daemon: "new", schemaRevision: 49, partial: true },
+	])(
+		"peterkc/prime-agent#221 keeps the heartbeat catalog compatible with a $daemon daemon",
+		async ({ schemaRevision, partial }) => {
+			const client = new FakeDaemonClient();
+			client.serverCapabilities.add("heartbeat_catalog");
+			client.hello = {
+				...client.hello!,
+				schemaRevision,
+				serverCapabilities: partial ? ["heartbeat_catalog", "heartbeat_catalog_partial"] : ["heartbeat_catalog"],
+			};
+			const heartbeats = [{ job: { id: "heartbeat" } }];
+			const unavailableWorkers = [{ activeSessionId: "other", error: "busy", servedStale: false }];
+			const data = partial ? { heartbeats, unavailableWorkers } : { heartbeats };
+			const request = vi.spyOn(client, "request").mockResolvedValue(success(undefined, "heartbeats_list", data));
+			const connection = new DaemonAgentConnection(asDaemonClient(client), "active");
+			try {
+				await expect(connection.listHeartbeatCatalog()).resolves.toStrictEqual(data);
+				await expect(connection.listHeartbeats()).resolves.toStrictEqual(heartbeats);
+				expect(request.mock.calls).toEqual([[{ type: "heartbeats_list" }], [{ type: "heartbeats_list" }]]);
+			} finally {
+				await connection.dispose();
+			}
+		},
+	);
+
 	it("advertises the heartbeat_catalog capability on attach only when it tracks heartbeats", async () => {
 		const attach = async (tracksHeartbeats?: boolean) => {
 			const client = new FakeDaemonClient();

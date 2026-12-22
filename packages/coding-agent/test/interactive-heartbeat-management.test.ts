@@ -6,6 +6,7 @@ import { KeybindingsManager } from "../src/core/keybindings.js";
 import type {
 	AgentConnectionHeartbeat,
 	AgentConnectionRlmChildAgentSnapshot,
+	HeartbeatCatalog,
 } from "../src/modes/agent-connection/types.js";
 import type { HeartbeatManagerComponent } from "../src/modes/interactive/components/heartbeat-manager.js";
 import {
@@ -26,7 +27,7 @@ interface HeartbeatManagementHarness {
 	};
 	connectionState: { activeSessionId: string };
 	patchConnectionState(patch: { heartbeat: AgentCronJob | null }): void;
-	applyHeartbeatCatalog(heartbeats: AgentConnectionHeartbeat[]): void;
+	applyHeartbeatCatalog(catalog: HeartbeatCatalog): void;
 	refreshHeartbeatCatalog(): Promise<void>;
 	manageHeartbeat(heartbeat: AgentConnectionHeartbeat, action: AgentHeartbeatManagementAction): Promise<void>;
 }
@@ -38,7 +39,7 @@ interface HeartbeatScopeHarness {
 	ui: { requestRender(): void };
 	scheduleHeartbeatManagerRefresh(): void;
 	updateSubagentSummaryLine(): void;
-	applyHeartbeatCatalog(heartbeats: AgentConnectionHeartbeat[]): void;
+	applyHeartbeatCatalog(catalog: HeartbeatCatalog): void;
 	getScopedHeartbeats(): AgentConnectionHeartbeat[];
 }
 
@@ -107,9 +108,9 @@ describe("interactive heartbeat management", () => {
 		await expect(harness.manageHeartbeat(entry, action)).resolves.toBe(undefined);
 
 		expect(seen).toEqual([{ heartbeat: action === "stop" ? null : updated }]);
-		expect(harness.applyHeartbeatCatalog).toHaveBeenCalledWith(
-			action === "stop" ? [] : [{ job: updated, sessionName: "Primary session" }],
-		);
+		expect(harness.applyHeartbeatCatalog).toHaveBeenCalledWith({
+			heartbeats: action === "stop" ? [] : [{ job: updated, sessionName: "Primary session" }],
+		});
 		expect(harness.refreshHeartbeatCatalog).toHaveBeenCalledOnce();
 	});
 
@@ -140,7 +141,7 @@ describe("interactive heartbeat management", () => {
 		harness.scheduleHeartbeatManagerRefresh = vi.fn();
 		harness.updateSubagentSummaryLine = vi.fn();
 
-		harness.applyHeartbeatCatalog([own, child, unrelated]);
+		harness.applyHeartbeatCatalog({ heartbeats: [own, child, unrelated] });
 
 		expect(harness.heartbeatCatalog).toEqual([own, child, unrelated]);
 		expect(harness.getScopedHeartbeats()).toEqual([own, child]);
@@ -242,6 +243,7 @@ interface HeartbeatManagerOpenHarness {
 	subagentSnapshots: Map<string, AgentConnectionRlmChildAgentSnapshot>;
 	agentConnection: {
 		listHeartbeats(): Promise<AgentConnectionHeartbeat[]>;
+		listHeartbeatCatalog?(): Promise<HeartbeatCatalog>;
 		manageHeartbeat?(
 			activeSessionId: string,
 			jobId: string,
@@ -260,6 +262,7 @@ interface HeartbeatManagerOpenHarness {
 	updateSubagentSummaryLine(): void;
 	refreshHeartbeatCatalog(): Promise<void>;
 	showHeartbeatManager(): void;
+	closeHeartbeatManager(): void;
 	manageHeartbeat(heartbeat: AgentConnectionHeartbeat, action: AgentHeartbeatManagementAction): Promise<void>;
 }
 
@@ -582,6 +585,32 @@ describe("interactive heartbeat manager open (stale-while-revalidate)", () => {
 			expect(recovered).toContain("1 heartbeat.");
 		} finally {
 			vi.useRealTimers();
+		}
+	});
+
+	it("peterkc/prime-agent#221 shows the partial catalog warning and clears it after a complete refresh", async () => {
+		const { harness } = makeOpenHarness();
+		const heartbeats = [{ job: heartbeat({ prompt: "visible heartbeat" }) }];
+		harness.agentConnection.listHeartbeatCatalog = vi
+			.fn<() => Promise<HeartbeatCatalog>>()
+			.mockResolvedValueOnce({
+				heartbeats,
+				unavailableWorkers: [{ activeSessionId: "unavailable", error: "busy", servedStale: false }],
+			})
+			.mockResolvedValue({ heartbeats });
+		try {
+			harness.showHeartbeatManager();
+			await harness.heartbeatRefreshPromise;
+			const warning = /some sessions.*answer.*heartbeats may be missing or outdated/i;
+			const manager = harness.heartbeatManager!;
+			expect(renderedManager(manager)).toMatch(warning);
+			expect(renderedManager(manager)).toContain("visible heartbeat");
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeDefined();
+			await harness.refreshHeartbeatCatalog();
+			expect(renderedManager(manager)).not.toMatch(warning);
+			expect(renderedManager(manager)).toContain("visible heartbeat");
+		} finally {
+			harness.closeHeartbeatManager();
 		}
 	});
 

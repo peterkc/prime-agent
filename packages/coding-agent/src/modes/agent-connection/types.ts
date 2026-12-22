@@ -542,6 +542,17 @@ export interface AgentConnectionHeartbeat {
 	firstMessage?: string;
 }
 
+export interface HeartbeatCatalogUnavailableWorker {
+	readonly activeSessionId: string;
+	readonly error: string;
+	readonly servedStale: boolean;
+}
+
+export interface HeartbeatCatalog {
+	readonly heartbeats: AgentConnectionHeartbeat[];
+	readonly unavailableWorkers?: readonly HeartbeatCatalogUnavailableWorker[];
+}
+
 export type AgentConnectionExtensionUiResponse =
 	| { value: string }
 	| { confirmed: boolean }
@@ -723,6 +734,7 @@ export interface AgentConnection {
 	acquireSessionInputPause(leaseKey: string): Promise<AgentConnectionSessionInputPause>;
 	listCronJobs(options?: { includeInactive?: boolean }): Promise<AgentCronJob[]>;
 	listHeartbeats(): Promise<AgentConnectionHeartbeat[]>;
+	listHeartbeatCatalog?(): Promise<HeartbeatCatalog>;
 	manageHeartbeat(
 		activeSessionId: string,
 		jobId: string,
