@@ -427,31 +427,38 @@ function isBatchShim(command: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 }
 
-function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
-	return new Promise((resolve, reject) => {
-		// CPython must read UTF-8 .pth files even under a Windows legacy code page.
-		const env = { ...process.env, ...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}) };
-		const batch = isBatchShim(command) ? buildBatchShimInvocation(command, args, env) : undefined;
-		const child = spawnHidden(batch ? (process.env.ComSpec ?? "cmd.exe") : command, batch?.args ?? args, {
-			env: batch?.env ?? env,
-			stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
-			...(batch ? { windowsVerbatimArguments: true } : {}),
-		});
-		let stderrTail = "";
-		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-			stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
-		});
-		// Not "close": a surviving grandchild can hold stderr open indefinitely.
-		waitForChildProcess(child).then((code) => {
-			if (code === 0) {
-				resolve();
-				return;
-			}
-			const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
-			const detail = sanitizeBinaryOutput(stripAnsi(stderrTail)).replace(/\r/g, "").trim();
-			reject(new Error(`${command} ${args.join(" ")} failed with ${reason}${detail ? `:\n${detail}` : ""}`));
-		}, reject);
+async function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
+	// CPython must read UTF-8 .pth files even under a Windows legacy code page.
+	const env = { ...process.env, ...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}) };
+	const batch = isBatchShim(command) ? buildBatchShimInvocation(command, args, env) : undefined;
+	const child = spawnHidden(batch ? (process.env.ComSpec ?? "cmd.exe") : command, batch?.args ?? args, {
+		env: batch?.env ?? env,
+		stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
+		...(batch ? { windowsVerbatimArguments: true } : {}),
 	});
+	let stderrTail = "";
+	child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+		// One character over the limit marks a cut tail.
+		stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS - 1);
+	});
+	// Not "close": a surviving grandchild can hold stderr open indefinitely.
+	const code = await waitForChildProcess(child);
+	if (code === 0) return;
+	const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
+	const detail = setupErrorDetail(stderrTail);
+	throw new Error(`${command} ${args.join(" ")} failed with ${reason}${detail ? `:\n${detail}` : ""}`);
+}
+
+function setupErrorDetail(stderrTail: string): string {
+	// A cut can fall inside a URL and hide the "://" that the mask below needs.
+	const whole = stderrTail.length > STDERR_TAIL_CHARS ? stderrTail.replace(/^[^\n]*\n?/, "") : stderrTail;
+	return (
+		sanitizeBinaryOutput(stripAnsi(whole))
+			.replace(/\r/g, "")
+			// uv repeats an index URL that it cannot parse. Mask up to the last "@": a password can hold "/".
+			.replace(/:\/\/[^\s'"`]+@/g, "://***@")
+			.trim()
+	);
 }
 
 async function pythonImports(python: string, moduleName: string): Promise<boolean> {

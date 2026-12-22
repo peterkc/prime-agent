@@ -591,6 +591,11 @@ describe("kernel bootstrap", () => {
 			end: "exit code 2:\nerror: boom",
 		},
 		{ name: "keeps the old text for empty stderr", uv: "echo ignored; exit 2", end: "exit code 2" },
+		{
+			name: "masks the credentials of an index URL",
+			uv: `echo "error: invalid value 'http://user:FAKE/p@w#1@127.0.0.1:1/simple': invalid port number" >&2; exit 2`,
+			end: "exit code 2:\nerror: invalid value 'http://***@127.0.0.1:1/simple': invalid port number",
+		},
 		{ name: "names the signal", uv: "echo dying >&2; kill -TERM $$", end: "signal SIGTERM:\ndying" },
 		{
 			name: "does not wait for a grandchild holding stderr",
@@ -612,6 +617,18 @@ describe("kernel bootstrap", () => {
 		expect(message).toContain("line 20000\nFirst-time setup");
 		expect(message).not.toContain("line 1\n");
 		expect(message.length).toBeLessThan(5000);
+	});
+
+	it("drops a URL that the stderr limit cuts before its password (peterkc/prime-agent#400)", async () => {
+		// 4,096 characters are kept: the padding puts the cut between "://" and the password.
+		const url = "http://user:FAKEPASS@127.0.0.1/simple";
+		const afterCut = "FAKEPASS@127.0.0.1/simple\n".length;
+		const message = await failSetup(
+			`echo '${url}' >&2; printf '%${4096 - afterCut - 5}s' x | tr ' ' x >&2; printf '\\nend\\n' >&2; exit 2`,
+		);
+
+		expect(message).toContain("x\nend\nFirst-time setup");
+		expect(message).not.toContain("FAKEPASS");
 	});
 
 	it("resolves the venv python under Scripts\\python.exe on win32 (uv layout)", () => {
