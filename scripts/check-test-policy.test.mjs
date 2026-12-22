@@ -8,9 +8,15 @@ import test from "node:test";
 const script = new URL("./check-test-policy.mjs", import.meta.url);
 const testFile = "packages/example/test/policy.test.ts";
 
-function cleanGitEnv(overrides = {}) {
-	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-	return { ...env, ...overrides };
+function cleanGitEnv(root, overrides = {}) {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^git_/i.test(key)));
+	return {
+		...env,
+		HOME: root,
+		XDG_CONFIG_HOME: join(root, ".xdg-config"),
+		GIT_CONFIG_NOSYSTEM: "1",
+		...overrides,
+	};
 }
 
 function git(root, ...args) {
@@ -27,7 +33,7 @@ function git(root, ...args) {
 			"commit.gpgsign=false",
 			...args,
 		],
-		{ encoding: "utf8", env: cleanGitEnv(), stdio: ["ignore", "pipe", "pipe"] },
+		{ encoding: "utf8", env: cleanGitEnv(root), stdio: ["ignore", "pipe", "pipe"] },
 	).trim();
 }
 
@@ -38,14 +44,14 @@ async function commitTestFile(root, content, message) {
 	return git(root, "rev-parse", "HEAD");
 }
 
-async function fixture(t, initialContent = 'it("existing test", () => {});\n') {
+async function fixture(t) {
 	const root = await mkdtemp(join(tmpdir(), "pi-test-policy-"));
 	t.after(() => rm(root, { recursive: true, force: true }));
 	await mkdir(join(root, "scripts"));
 	await mkdir(join(root, "packages/example/test"), { recursive: true });
 	await mkdir(join(root, "prime-agent-runtime/test"), { recursive: true });
 	await copyFile(script, join(root, "scripts/check-test-policy.mjs"));
-	await writeFile(join(root, testFile), initialContent);
+	await writeFile(join(root, testFile), 'it("existing test", () => {});\n');
 	git(root, "init", "--initial-branch=main");
 	git(root, "add", "scripts/check-test-policy.mjs", testFile);
 	git(root, "commit", "-m", "Baseline");
@@ -56,7 +62,7 @@ function check(root, env = {}) {
 	return spawnSync(process.execPath, [join(root, "scripts/check-test-policy.mjs")], {
 		cwd: root,
 		encoding: "utf8",
-		env: cleanGitEnv({ TEST_POLICY_BASE: "", GITHUB_BASE_REF: "", ...env }),
+		env: cleanGitEnv(root, { TEST_POLICY_BASE: "", GITHUB_BASE_REF: "", ...env }),
 	});
 }
 
