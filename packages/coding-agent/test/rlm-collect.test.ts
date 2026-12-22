@@ -299,6 +299,66 @@ describe("rlm.collect typed fan-in", () => {
 		},
 	);
 
+	it("peterkc/prime-agent#416 lets collect time out while bash blocks a selected heartbeat", async () => {
+		const parent = makeParent();
+		const { id, child } = await settledChild(parent);
+		const admitted = deferred<void>();
+		const releaseBash = deferred<{ exitCode: number }>();
+		child.agent.streamFn = () => streamAnswer("heartbeat finished");
+		const heartbeat = child.promptHeartbeat(
+			{
+				id: "heartbeat-test",
+				status: "active",
+				source: "rlm_heartbeat",
+				activeSessionId: "worker-active",
+				sessionId: child.sessionId,
+				sessionFile: child.sessionManager.getSessionFile() ?? "",
+				cwd: tempDir,
+				prompt: "check progress",
+				schedule: { kind: "interval", expression: "every 5m", intervalMs: 300_000 },
+				createdAt: new Date().toISOString(),
+				updatedAt: new Date().toISOString(),
+				runCount: 0,
+			},
+			{ source: "rpc", streamingBehavior: "steer", admissionCommitted: admitted.resolve },
+		);
+		const bash = child.executeBash("blocked", undefined, {
+			operations: { exec: () => releaseBash.promise },
+			transient: true,
+		});
+		const waitForAgentIdle = child.agent.waitForIdle.bind(child.agent);
+		let waits = 0;
+		const idle = vi.spyOn(child.agent, "waitForIdle").mockImplementation(() => {
+			// Bail out on a microtask spin so even a broken collect lets this test fail.
+			if (++waits > 64) throw new Error("Collect spun while bash was blocking the heartbeat");
+			return waitForAgentIdle();
+		});
+		try {
+			await Promise.race([admitted.promise, heartbeat]);
+			await child.waitForSessionInputIdle();
+			expect(child.describeSessionInputCheckpointBlockers()).toEqual(["turn selected"]);
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+			const collected = parent.collectRlmChildren([id], 100);
+			const returned = vi.fn();
+			void collected.then(returned, returned);
+			await vi.advanceTimersByTimeAsync(99);
+			expect(returned).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect((await collected).results).toMatchObject([{ status: "running", settled: false }]);
+		} finally {
+			idle.mockRestore();
+			vi.useRealTimers();
+			releaseBash.resolve({ exitCode: 0 });
+			await bash;
+			child.resumeQueuedWork();
+			await child.waitForIdle();
+			await heartbeat;
+		}
+		expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+			{ status: "done", settled: true, answer_preview: "heartbeat finished" },
+		]);
+	});
+
 	it("peterkc/prime-agent#416 keeps collecting after a grandchild aborts with queued work", async () => {
 		const parent = makeParent();
 		const { id, child } = await settledChild(parent);

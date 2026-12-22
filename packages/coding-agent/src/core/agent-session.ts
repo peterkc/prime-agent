@@ -9628,7 +9628,7 @@ export class AgentSession {
 			!signal?.aborted &&
 			(settlement === undefined || this._postCompactionContinuationSettlement === settlement)
 		) {
-			if (this._actionStore.queuedActions().length > 0) {
+			if (this._hasSelectableSessionInput()) {
 				// Park while the pump would refuse scheduling or selection: rescheduling
 				// a blocked pump completes on already-resolved promises, so looping here
 				// would spin on the microtask queue and starve the IO that ends the busy state.
