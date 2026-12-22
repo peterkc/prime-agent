@@ -17,6 +17,7 @@ import {
 	createDaemonReplayInfo,
 	DAEMON_COMMAND_COMPATIBILITY,
 	DAEMON_COMMAND_PLANE,
+	DAEMON_COMMAND_RESPONSE_COMPATIBILITY,
 	DAEMON_COMMAND_TYPES,
 	DAEMON_DEFAULT_SERVER_CAPABILITIES,
 	DAEMON_EXTENSION_UI_COMPATIBILITY,
@@ -33,6 +34,7 @@ import {
 	isSessionPlaneDaemonCommand,
 	isSessionSummary,
 	isSocketBoundGoalUiCommand,
+	meetsDaemonCommandCompatibility,
 	salvageDaemonCommandId,
 	success,
 	WORKER_DAEMON_COMMAND_TYPES,
@@ -302,8 +304,8 @@ describe("daemon protocol helpers", () => {
 	});
 
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(48);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-48-rpc-input-stop");
+		expect(DAEMON_SCHEMA_REVISION).toBe(49);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-49-partial-heartbeats");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [
@@ -692,6 +694,23 @@ describe("daemon protocol helpers", () => {
 		const capability = (expected as { capability: string }).capability;
 		if (advertised) expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain(capability);
 		else expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).not.toContain(capability);
+	});
+
+	it("peterkc/prime-agent#221 negotiates partial heartbeat metadata without gating the legacy command", () => {
+		const previous = {
+			protocol: DAEMON_PROTOCOL_INFO,
+			schemaRevision: 48,
+			serverCapabilities: ["heartbeat_catalog"],
+		} as const;
+		const current = {
+			protocol: DAEMON_PROTOCOL_INFO,
+			schemaRevision: DAEMON_SCHEMA_REVISION,
+			serverCapabilities: ["heartbeat_catalog", "heartbeat_catalog_partial"],
+		} as const;
+		const metadata = DAEMON_COMMAND_RESPONSE_COMPATIBILITY.heartbeats_list.unavailableWorkers;
+		expect(meetsDaemonCommandCompatibility(previous, DAEMON_COMMAND_COMPATIBILITY.heartbeats_list)).toBe(true);
+		expect(meetsDaemonCommandCompatibility(previous, metadata)).toBe(false);
+		expect(meetsDaemonCommandCompatibility(current, metadata)).toBe(true);
 	});
 
 	// Field-conditional gates: the same command carries a higher floor only when an opt-in field is present.

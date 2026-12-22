@@ -61,7 +61,7 @@ import {
 	DaemonRoutedClient,
 } from "../daemon/daemon-routed-client.js";
 import type { SessionSummary } from "../daemon/daemon-session-list.js";
-import { listDaemonHeartbeats } from "../daemon/heartbeat-catalog.js";
+import { listDaemonHeartbeatCatalog } from "../daemon/heartbeat-catalog.js";
 import {
 	deleteDaemonSavedSession,
 	listDaemonSavedSessions,
@@ -109,6 +109,7 @@ import type {
 	AgentConnectionSwitchSessionOptions,
 	AgentConnectionToolDefinition,
 	AgentConnectionUserMessage,
+	HeartbeatCatalog,
 } from "./types.js";
 import { AgentConnectionPromptAdmissionError } from "./types.js";
 
@@ -1123,7 +1124,11 @@ export class DaemonAgentConnection implements AgentConnection {
 	}
 
 	async listHeartbeats(): Promise<AgentConnectionHeartbeat[]> {
-		return listDaemonHeartbeats(this.client, this.options.ownedSession ? this.activeSessionId : undefined);
+		return (await this.listHeartbeatCatalog()).heartbeats;
+	}
+
+	listHeartbeatCatalog(): Promise<HeartbeatCatalog> {
+		return listDaemonHeartbeatCatalog(this.client, this.options.ownedSession ? this.activeSessionId : undefined);
 	}
 
 	async manageHeartbeat(

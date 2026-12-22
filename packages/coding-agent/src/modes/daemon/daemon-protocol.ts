@@ -89,8 +89,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 46 adds staged next-turn recovery (separate ordinary context) and optional pending-context residency metadata.
 // Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
 // Revision 48 adds capability-gated RPC source markers for steer, follow_up, and abort.
-export const DAEMON_SCHEMA_REVISION = 48;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-48-rpc-input-stop";
+// Revision 49 adds optional worker availability details to the global heartbeat list.
+export const DAEMON_SCHEMA_REVISION = 49;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-49-partial-heartbeats";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
@@ -156,7 +157,8 @@ export type DaemonServerCapability =
 	| "restart_policy"
 	| "worker_source_auth"
 	| "staged_next_turn_recovery"
-	| "rpc_input_stop";
+	| "rpc_input_stop"
+	| "heartbeat_catalog_partial";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -989,6 +991,13 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	restart: LEGACY_DAEMON_COMMAND,
 	shutdown: LEGACY_DAEMON_COMMAND,
 } as const satisfies Record<DaemonCommandName, DaemonCommandCompatibility>;
+
+// Optional response fields do not raise the minimum for sending the command.
+export const DAEMON_COMMAND_RESPONSE_COMPATIBILITY = {
+	heartbeats_list: {
+		unavailableWorkers: { minProtocol: 7, minSchemaRevision: 49, capability: "heartbeat_catalog_partial" },
+	},
+} as const;
 
 /** Commands only the supervisor serves; a worker rejects them as unknown. */
 const SUPERVISOR_ONLY_DAEMON_COMMANDS: ReadonlySet<string> = new Set([

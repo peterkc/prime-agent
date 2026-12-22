@@ -671,7 +671,7 @@ describe("ENG-4685 daemon-backed client modes", () => {
 		]);
 	});
 
-	it("exposes daemon schedules, heartbeats, messaging, and observation", async () => {
+	it("peterkc/prime-agent#221 exposes partial heartbeat metadata alongside schedules, messaging, and observation", async () => {
 		const result = await runRpc([
 			{ id: "schedules", type: "list_schedules" },
 			{ id: "heartbeats", type: "list_heartbeats" },
@@ -691,7 +691,10 @@ describe("ENG-4685 daemon-backed client modes", () => {
 				expect.objectContaining({
 					id: "heartbeats",
 					success: true,
-					data: expect.objectContaining({ heartbeats: expect.arrayContaining([expect.any(Object)]) }),
+					data: {
+						heartbeats: [expect.objectContaining({ job: expect.objectContaining({ id: "heartbeat-1" }) })],
+						unavailableWorkers: [{ activeSessionId: "other-session", error: "busy", servedStale: false }],
+					},
 				}),
 				expect.objectContaining({
 					id: "status",

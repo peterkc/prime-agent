@@ -228,7 +228,9 @@ import type {
 	AgentConnectionToolDefinition,
 } from "../agent-connection/index.js";
 import { AgentConnectionPromptAdmissionError } from "../agent-connection/index.js";
+import type { HeartbeatCatalog } from "../agent-connection/types.js";
 import type { SessionSummary } from "../daemon/daemon-session-list.js";
+import { listConnectionHeartbeatCatalog, PARTIAL_HEARTBEAT_CATALOG_NOTICE } from "../daemon/heartbeat-catalog.js";
 import { getModelArgumentCompletions } from "../model-autocomplete.js";
 import {
 	checkForPackageUpdates,
@@ -808,9 +810,7 @@ export const HEARTBEAT_REFRESH_FETCH_TIMEOUT_MS = 10_000;
 export const HEARTBEAT_REFRESH_RETRY_DELAY_MS = 5_000;
 
 /** Race a catalog fetch against the refresh deadline; resolves undefined on expiry. */
-async function fetchHeartbeatsWithinDeadline(
-	fetch: Promise<AgentConnectionHeartbeat[]>,
-): Promise<AgentConnectionHeartbeat[] | undefined> {
+async function fetchHeartbeatsWithinDeadline(fetch: Promise<HeartbeatCatalog>): Promise<HeartbeatCatalog | undefined> {
 	// The deadline can settle first; a late failure must not surface as an
 	// unhandled rejection after this refresh has moved on.
 	void fetch.catch(() => undefined);
@@ -1435,6 +1435,7 @@ export class InteractiveMode {
 	// Last catalog fetch failure surfaced in the open manager view; cleared by
 	// the next successful apply and on manager open.
 	private heartbeatCatalogFetchError: string | undefined;
+	private heartbeatCatalogPartial = false;
 	// Monotonic issue-order sequence for catalog writes (fetches and heartbeat
 	// management actions). A fetch write sequenced behind an already-applied
 	// newer one is dropped, so a late/older snapshot cannot revert newer state.
@@ -3217,10 +3218,10 @@ export class InteractiveMode {
 			for (let drain = 0; drain <= HEARTBEAT_REFRESH_DRAIN_LIMIT; drain++) {
 				this.heartbeatRefreshRequested = false;
 				const fetchSeq = ++this.heartbeatCatalogSeq;
-				const fetch = connection.listHeartbeats();
-				const heartbeats = await fetchHeartbeatsWithinDeadline(fetch);
+				const fetch = listConnectionHeartbeatCatalog(connection);
+				const catalog = await fetchHeartbeatsWithinDeadline(fetch);
 				if (this.isShuttingDown || this.isReturningToAgentsView || this.agentConnection !== connection) return;
-				if (heartbeats === undefined) {
+				if (catalog === undefined) {
 					// The fetch deadline expired: keep the last catalog, retain the
 					// in-flight result so the open view still converges when the
 					// late answer lands, and arm a bounded retry so the open view
@@ -3231,7 +3232,7 @@ export class InteractiveMode {
 					this.armHeartbeatManagerFetchRetry();
 					return;
 				}
-				this.applyHeartbeatCatalog(heartbeats, fetchSeq);
+				this.applyHeartbeatCatalog(catalog, fetchSeq);
 				if (!this.heartbeatRefreshRequested) return;
 			}
 		})().finally(() => {
@@ -3249,18 +3250,40 @@ export class InteractiveMode {
 		return refresh;
 	}
 
-	private applyHeartbeatCatalog(heartbeats: AgentConnectionHeartbeat[], seq?: number): void {
+	private applyHeartbeatCatalog(catalog: HeartbeatCatalog, seq?: number): void {
 		// A sequenced fetch write that lost the race to a newer catalog write
 		// (a later fetch or a management action) must not revert it.
 		if (seq !== undefined) {
 			if (seq < this.heartbeatCatalogAppliedSeq) return;
 			this.heartbeatCatalogAppliedSeq = seq;
+			const rootId = catalog.unavailableWorkers?.length ? this.heartbeatWorkerRootId() : undefined;
+			this.heartbeatCatalogPartial =
+				catalog.unavailableWorkers?.some((worker) => worker.activeSessionId === rootId) ?? false;
+			if (this.heartbeatCatalogPartial) this.armHeartbeatManagerFetchRetry();
+			// A late answer must not cancel the retry that a newer failed fetch armed.
+			else if (seq === this.heartbeatCatalogSeq) this.clearHeartbeatManagerFetchRetryTimer();
 		}
-		this.heartbeatCatalog = heartbeats;
+		this.heartbeatCatalog = catalog.heartbeats;
 		this.heartbeatCatalogFetchError = undefined;
 		this.scheduleHeartbeatManagerRefresh();
 		this.updateSubagentSummaryLine();
 		this.ui.requestRender();
+	}
+
+	private heartbeatWorkerRootId(): string | undefined {
+		let id = this.connectionState?.activeSessionId;
+		const roster = this.rosterBar?.summaries();
+		if (!id || !roster) return id;
+		// Active session IDs are opaque. Resolve an attached subagent's worker through its roster ancestry.
+		const parents = new Map(roster.map((row) => [row.activeSessionId ?? row.id, row.parentActiveSessionId]));
+		const seen = new Set<string>();
+		while (id && !seen.has(id)) {
+			seen.add(id);
+			const parent = parents.get(id);
+			if (!parent) return id;
+			id = parent;
+		}
+		return undefined;
 	}
 
 	private getScopedHeartbeats(): AgentConnectionHeartbeat[] {
@@ -12610,7 +12633,7 @@ export class InteractiveMode {
 				case "status": {
 					const heartbeat = await this.agentConnection.getHeartbeat();
 					this.patchConnectionState({ heartbeat: heartbeat ?? null });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showHeartbeat(heartbeat);
 					return;
 				}
@@ -12621,7 +12644,7 @@ export class InteractiveMode {
 						command.deliveryMode,
 					);
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus(
 						`Heartbeat set\nDelivery: ${heartbeat.deliveryMode ?? DEFAULT_HEARTBEAT_DELIVERY_MODE}\nNext run: ${heartbeat.nextRunAt ?? "-"}`,
 					);
@@ -12634,7 +12657,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus("Heartbeat paused");
 					return;
 				}
@@ -12645,7 +12668,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus(`Heartbeat resumed\nNext run: ${heartbeat.nextRunAt ?? "-"}`);
 					return;
 				}
@@ -12656,7 +12679,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat: null });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus("Heartbeat cleared");
 					return;
 				}
@@ -12682,6 +12705,7 @@ export class InteractiveMode {
 		const manager = new HeartbeatManagerComponent({
 			getHeartbeats: () => this.getScopedHeartbeats(),
 			getFetchError: () => this.heartbeatCatalogFetchError,
+			getCatalogNotice: () => (this.heartbeatCatalogPartial ? PARTIAL_HEARTBEAT_CATALOG_NOTICE : undefined),
 			getRows: () => this.ui.terminal.rows,
 			onAction: (heartbeat, action) => this.manageHeartbeat(heartbeat, action),
 			onClose: () => this.closeHeartbeatManager(),
@@ -12753,7 +12777,7 @@ export class InteractiveMode {
 	}
 
 	private retainHeartbeatCatalogFetch(
-		fetch: Promise<AgentConnectionHeartbeat[]>,
+		fetch: Promise<HeartbeatCatalog>,
 		connection: AgentConnection,
 		seq: number,
 	): void {
@@ -12764,11 +12788,11 @@ export class InteractiveMode {
 		// cannot revert newer catalog state; a late failure is swallowed (the
 		// retry chain owns recovery from it).
 		void fetch
-			.then((heartbeats) => {
+			.then((catalog) => {
 				if (this.isShuttingDown || this.isReturningToAgentsView || this.agentConnection !== connection) {
 					return;
 				}
-				this.applyHeartbeatCatalog(heartbeats, seq);
+				this.applyHeartbeatCatalog(catalog, seq);
 			})
 			.catch(() => undefined);
 	}
@@ -12820,11 +12844,12 @@ export class InteractiveMode {
 		}
 		this.heartbeatCatalogAppliedSeq = Math.max(this.heartbeatCatalogAppliedSeq, actionSeq);
 		const remaining = this.heartbeatCatalog.filter((entry) => entry.job.id !== updated.id);
-		this.applyHeartbeatCatalog(
-			updated.status === "active" || updated.status === "paused"
-				? [...remaining, { ...heartbeat, job: updated }]
-				: remaining,
-		);
+		this.applyHeartbeatCatalog({
+			heartbeats:
+				updated.status === "active" || updated.status === "paused"
+					? [...remaining, { ...heartbeat, job: updated }]
+					: remaining,
+		});
 		void this.refreshHeartbeatCatalog().catch(() => undefined);
 	}
 

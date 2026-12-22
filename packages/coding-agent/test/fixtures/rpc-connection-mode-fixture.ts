@@ -78,6 +78,12 @@ const connection = {
 	async listHeartbeats() {
 		return [{ job: heartbeat }];
 	},
+	async listHeartbeatCatalog() {
+		return {
+			heartbeats: [{ job: heartbeat }],
+			unavailableWorkers: [{ activeSessionId: "other-session", error: "busy", servedStale: false }],
+		};
+	},
 	async getAgentMessageStatus() {
 		return {
 			paused: false,

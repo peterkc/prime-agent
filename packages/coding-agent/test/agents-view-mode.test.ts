@@ -21,6 +21,7 @@ import {
 	type UnifiedSessionRecord,
 } from "../src/modes/agents-view/agents-view-state.js";
 import { DaemonSessionRecoveringError, DaemonUpdateRestartingError } from "../src/modes/daemon/daemon-errors.js";
+import { DAEMON_PROTOCOL_INFO, DAEMON_SCHEMA_REVISION } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonControlPlaneTransportError } from "../src/modes/daemon/daemon-routed-client.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import * as savedSessionCatalog from "../src/modes/daemon/saved-session-catalog.js";
@@ -669,6 +670,49 @@ describe("AgentsViewMode persistent catalog state", () => {
 		await expect(invoke("refreshHeartbeats", sticky)).resolves.toBe(false);
 		expect(sticky.startClientReconnect).not.toHaveBeenCalled();
 		expect(sticky.setStatusMessage).not.toHaveBeenCalled();
+	});
+
+	it("peterkc/prime-agent#221 shows and clears the partial heartbeat notice without hiding Agents view hints", async () => {
+		initTheme("dark");
+		setKeybindings(new KeybindingsManager());
+		const complete = { success: true, data: { heartbeats: [] } };
+		const client = {
+			hello: {
+				protocol: DAEMON_PROTOCOL_INFO,
+				schemaRevision: DAEMON_SCHEMA_REVISION,
+				serverCapabilities: ["heartbeat_catalog", "heartbeat_catalog_partial"],
+			},
+			supportsServerCapability: () => true,
+			request: vi
+				.fn()
+				.mockResolvedValueOnce({
+					success: true,
+					data: {
+						heartbeats: [],
+						unavailableWorkers: [{ activeSessionId: "unavailable", error: "busy", servedStale: false }],
+					},
+				})
+				.mockResolvedValue(complete),
+		};
+		const view = Object.assign(Object.create(AgentsViewMode.prototype), catalogHarness(), {
+			requireClient: () => client,
+			isCtrlCExitHintVisible: () => false,
+			splash: { render: () => [] },
+			renderPrompt: () => [],
+			renderSessionRows: () => [],
+		});
+		const content = () => (invoke("renderContent", view, 100, 20) as string[]).map(stripAnsi).join("\n");
+		const hints = () => stripAnsi(String(invoke("renderHints", view, 100)));
+		const warning = /some sessions.*answer.*heartbeats may be missing or outdated/i;
+		try {
+			await expect(invoke("refreshHeartbeats", view)).resolves.toBe(true);
+			expect(content()).toMatch(warning);
+			expect(hints()).toMatch(/navigate.*open.*new/);
+			await expect(invoke("refreshHeartbeats", view)).resolves.toBe(true);
+			expect(content()).not.toMatch(warning);
+		} finally {
+			stopThemeWatcher();
+		}
 	});
 
 	it("keeps a live-only scope after a fresh instance's first live poll fails", async () => {

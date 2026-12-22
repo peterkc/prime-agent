@@ -11,6 +11,7 @@ import type {
 	AgentConnectionExtensionUiResponse,
 	AgentConnectionSessionWatcher,
 } from "../agent-connection/types.js";
+import { listConnectionHeartbeatCatalog } from "../daemon/heartbeat-catalog.js";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.js";
 import { createRpcExtensionUiBridge } from "./rpc-extension-ui-context.js";
 import type {
@@ -359,7 +360,7 @@ async function runRpcModeWithConnectionInternal(
 			case "cancel_schedule":
 				return success(id, command.type, { job: await connection.cancelCronJob(command.jobId) });
 			case "list_heartbeats":
-				return success(id, command.type, { heartbeats: await connection.listHeartbeats() });
+				return success(id, command.type, await listConnectionHeartbeatCatalog(connection));
 			case "get_heartbeat":
 				return success(id, command.type, { heartbeat: (await connection.getHeartbeat()) ?? null });
 			case "set_heartbeat":

@@ -4,8 +4,10 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentCronJob, AgentHeartbeatManagementAction } from "../src/core/cron-jobs.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type {
+	AgentConnection,
 	AgentConnectionHeartbeat,
 	AgentConnectionRlmChildAgentSnapshot,
+	HeartbeatCatalog,
 } from "../src/modes/agent-connection/types.js";
 import type { HeartbeatManagerComponent } from "../src/modes/interactive/components/heartbeat-manager.js";
 import {
@@ -14,6 +16,7 @@ import {
 	InteractiveMode,
 } from "../src/modes/interactive/interactive-mode.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 interface HeartbeatManagementHarness {
 	heartbeatCatalog: AgentConnectionHeartbeat[];
@@ -26,7 +29,7 @@ interface HeartbeatManagementHarness {
 	};
 	connectionState: { activeSessionId: string };
 	patchConnectionState(patch: { heartbeat: AgentCronJob | null }): void;
-	applyHeartbeatCatalog(heartbeats: AgentConnectionHeartbeat[]): void;
+	applyHeartbeatCatalog(catalog: HeartbeatCatalog): void;
 	refreshHeartbeatCatalog(): Promise<void>;
 	manageHeartbeat(heartbeat: AgentConnectionHeartbeat, action: AgentHeartbeatManagementAction): Promise<void>;
 }
@@ -38,7 +41,7 @@ interface HeartbeatScopeHarness {
 	ui: { requestRender(): void };
 	scheduleHeartbeatManagerRefresh(): void;
 	updateSubagentSummaryLine(): void;
-	applyHeartbeatCatalog(heartbeats: AgentConnectionHeartbeat[]): void;
+	applyHeartbeatCatalog(catalog: HeartbeatCatalog): void;
 	getScopedHeartbeats(): AgentConnectionHeartbeat[];
 }
 
@@ -83,6 +86,49 @@ function heartbeat(overrides: Partial<AgentCronJob> = {}): AgentCronJob {
 }
 
 describe("interactive heartbeat management", () => {
+	it.each([
+		["status", undefined, "active"],
+		["--every 5m check the session", "set", "active"],
+		["pause", "paused", "paused"],
+		["resume", "resumed", "active"],
+		["clear", "cleared", "cancelled"],
+	] as const)(
+		"peterkc/prime-agent#221 reports /heartbeat %s before the global catalog answers",
+		async (input, verb, status) => {
+			vi.useFakeTimers();
+			const blockedFetch = createDeferred();
+			const updated = heartbeat({ status });
+			const mode = Object.assign(Object.create(InteractiveMode.prototype) as HeartbeatShortcutHarness, {
+				agentConnection: {
+					getHeartbeat: vi.fn(async () => updated),
+					setHeartbeat: vi.fn(async () => updated),
+					updateHeartbeat: vi.fn(async () => updated),
+				},
+				patchConnectionState: vi.fn(),
+				refreshHeartbeatCatalog: vi.fn(() => blockedFetch.promise),
+				showHeartbeat: vi.fn(),
+				showStatus: vi.fn(),
+				showError: vi.fn(),
+			});
+			const command = mode.handleHeartbeatCommand(`/heartbeat ${input}`);
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(mode.refreshHeartbeatCatalog).toHaveBeenCalledOnce();
+				expect(mode.patchConnectionState).toHaveBeenCalledWith({ heartbeat: input === "clear" ? null : updated });
+				if (verb) {
+					expect(mode.showStatus).toHaveBeenCalledWith(expect.stringContaining(`Heartbeat ${verb}`));
+				} else {
+					expect(mode.showHeartbeat).toHaveBeenCalledWith(updated);
+				}
+				expect(mode.showError).not.toHaveBeenCalled();
+			} finally {
+				blockedFetch.resolve();
+				await command;
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	// [action, resulting status, refresh outcome] - stop clears the local heartbeat,
 	// pause keeps the updated job on the connection state.
 	it.each([
@@ -107,9 +153,9 @@ describe("interactive heartbeat management", () => {
 		await expect(harness.manageHeartbeat(entry, action)).resolves.toBe(undefined);
 
 		expect(seen).toEqual([{ heartbeat: action === "stop" ? null : updated }]);
-		expect(harness.applyHeartbeatCatalog).toHaveBeenCalledWith(
-			action === "stop" ? [] : [{ job: updated, sessionName: "Primary session" }],
-		);
+		expect(harness.applyHeartbeatCatalog).toHaveBeenCalledWith({
+			heartbeats: action === "stop" ? [] : [{ job: updated, sessionName: "Primary session" }],
+		});
 		expect(harness.refreshHeartbeatCatalog).toHaveBeenCalledOnce();
 	});
 
@@ -140,7 +186,7 @@ describe("interactive heartbeat management", () => {
 		harness.scheduleHeartbeatManagerRefresh = vi.fn();
 		harness.updateSubagentSummaryLine = vi.fn();
 
-		harness.applyHeartbeatCatalog([own, child, unrelated]);
+		harness.applyHeartbeatCatalog({ heartbeats: [own, child, unrelated] });
 
 		expect(harness.heartbeatCatalog).toEqual([own, child, unrelated]);
 		expect(harness.getScopedHeartbeats()).toEqual([own, child]);
@@ -236,12 +282,14 @@ interface HeartbeatManagerOpenHarness {
 	heartbeatManagerFetchRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	heartbeatManagerRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	heartbeatManagerRefreshAt: number | undefined;
+	rosterBar?: { summaries(): Array<{ id: string; activeSessionId: string; parentActiveSessionId?: string }> };
 	heartbeatCatalogSeq: number;
 	heartbeatCatalogAppliedSeq: number;
 	connectionState: { activeSessionId: string; sessionId: string };
 	subagentSnapshots: Map<string, AgentConnectionRlmChildAgentSnapshot>;
 	agentConnection: {
 		listHeartbeats(): Promise<AgentConnectionHeartbeat[]>;
+		listHeartbeatCatalog?(): Promise<HeartbeatCatalog>;
 		manageHeartbeat?(
 			activeSessionId: string,
 			jobId: string,
@@ -260,7 +308,18 @@ interface HeartbeatManagerOpenHarness {
 	updateSubagentSummaryLine(): void;
 	refreshHeartbeatCatalog(): Promise<void>;
 	showHeartbeatManager(): void;
+	closeHeartbeatManager(): void;
 	manageHeartbeat(heartbeat: AgentConnectionHeartbeat, action: AgentHeartbeatManagementAction): Promise<void>;
+}
+
+interface HeartbeatShortcutHarness {
+	agentConnection: Pick<AgentConnection, "getHeartbeat" | "setHeartbeat" | "updateHeartbeat">;
+	patchConnectionState(patch: { heartbeat: AgentCronJob | null }): void;
+	refreshHeartbeatCatalog(): Promise<void>;
+	handleHeartbeatCommand(text: string): Promise<void>;
+	showHeartbeat(job: AgentCronJob | undefined): void;
+	showStatus(message: string): void;
+	showError(message: string): void;
 }
 
 interface HeartbeatCommandHarness {
@@ -585,6 +644,50 @@ describe("interactive heartbeat manager open (stale-while-revalidate)", () => {
 		}
 	});
 
+	it.each([
+		{ case: "foreign worker", session: "active-1", worker: "unavailable", warns: false },
+		{ case: "own root worker", session: "active-1", worker: "active-1", warns: true },
+		{ case: "nested subagent's worker", session: "nested", worker: "active-1", warns: true },
+	])(
+		"peterkc/prime-agent#221 scopes the partial catalog warning and retry: $case",
+		async ({ session, worker, warns }) => {
+			vi.useFakeTimers();
+			const { harness } = makeOpenHarness();
+			harness.connectionState.activeSessionId = session;
+			harness.rosterBar = {
+				summaries: () => [
+					{ id: "nested", activeSessionId: "nested", parentActiveSessionId: "child" },
+					{ id: "child", activeSessionId: "child", parentActiveSessionId: "active-1" },
+					{ id: "active-1", activeSessionId: "active-1" },
+				],
+			};
+			const heartbeats = [{ job: heartbeat({ prompt: "visible heartbeat" }) }];
+			harness.agentConnection.listHeartbeatCatalog = vi
+				.fn<() => Promise<HeartbeatCatalog>>()
+				.mockResolvedValueOnce({
+					heartbeats,
+					unavailableWorkers: [{ activeSessionId: worker, error: "busy", servedStale: false }],
+				})
+				.mockResolvedValue({ heartbeats });
+			try {
+				harness.showHeartbeatManager();
+				await harness.heartbeatRefreshPromise;
+				const warning = /some sessions.*answer.*heartbeats may be missing or outdated/i;
+				const manager = harness.heartbeatManager!;
+				expect(warning.test(renderedManager(manager))).toBe(warns);
+				expect(renderedManager(manager)).toContain("visible heartbeat");
+				expect(harness.heartbeatManagerFetchRetryTimer !== undefined).toBe(warns);
+				await harness.refreshHeartbeatCatalog();
+				expect(renderedManager(manager)).not.toMatch(warning);
+				expect(renderedManager(manager)).toContain("visible heartbeat");
+				expect(harness.heartbeatManagerFetchRetryTimer).toBeUndefined();
+			} finally {
+				harness.closeHeartbeatManager();
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it("keeps a next retrieval scheduled after a timed-out poll", { timeout: 10_000 }, async () => {
 		vi.useFakeTimers();
 		try {
@@ -619,6 +722,37 @@ describe("interactive heartbeat manager open (stale-while-revalidate)", () => {
 			expect(harness.heartbeatCatalog).toEqual([{ job: heartbeat() }]);
 			expect(harness.updateSubagentSummaryLine).not.toHaveBeenCalled();
 		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("peterkc/prime-agent#221 keeps a newer failed fetch's retry when an older fetch answers late", async () => {
+		vi.useFakeTimers();
+		const rows = [{ job: heartbeat() }];
+		const lateFetch = createDeferred<AgentConnectionHeartbeat[]>();
+		const listHeartbeats = vi
+			.fn<() => Promise<AgentConnectionHeartbeat[]>>()
+			.mockImplementationOnce(() => lateFetch.promise)
+			.mockRejectedValueOnce(new Error("worker recovering"))
+			.mockResolvedValue(rows);
+		const { harness } = makeOpenHarness({ listHeartbeats });
+		try {
+			harness.showHeartbeatManager();
+			await vi.advanceTimersByTimeAsync(HEARTBEAT_REFRESH_FETCH_TIMEOUT_MS + 10);
+			await vi.advanceTimersByTimeAsync(5_010);
+			expect(listHeartbeats).toHaveBeenCalledTimes(2);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeDefined();
+
+			lateFetch.resolve(rows);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(harness.heartbeatCatalog).toEqual(rows);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeDefined();
+
+			await vi.advanceTimersByTimeAsync(5_010);
+			expect(listHeartbeats).toHaveBeenCalledTimes(3);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeUndefined();
+		} finally {
+			harness.closeHeartbeatManager();
 			vi.useRealTimers();
 		}
 	});

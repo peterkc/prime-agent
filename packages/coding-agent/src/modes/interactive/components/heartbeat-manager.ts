@@ -17,6 +17,7 @@ export interface HeartbeatManagerOptions {
 	getHeartbeats: () => readonly AgentConnectionHeartbeat[];
 	/** Last catalog fetch failure to surface in the list view, if any. */
 	getFetchError?: () => string | undefined;
+	getCatalogNotice?: () => string | undefined;
 	getRows: () => number;
 	onAction: (heartbeat: AgentConnectionHeartbeat, action: AgentHeartbeatManagementAction) => Promise<void>;
 	onClose: () => void;
@@ -114,11 +115,12 @@ export class HeartbeatManagerComponent implements Component, Focusable {
 		this.populateHeartbeatList(list);
 		panel.addChild(list);
 		const fetchError = this.options.getFetchError?.();
-		if (fetchError) {
+		const notice = fetchError
+			? `Heartbeat refresh failed: ${this.singleLine(fetchError)}`
+			: this.options.getCatalogNotice?.();
+		if (notice) {
 			panel.addChild(new Spacer(1));
-			panel.addChild(
-				new TruncatedText(theme.fg("warning", `Heartbeat refresh failed: ${this.singleLine(fetchError)}`)),
-			);
+			panel.addChild(new TruncatedText(theme.fg("warning", notice)));
 		}
 		if (this.error) {
 			panel.addChild(new Spacer(1));
@@ -279,7 +281,9 @@ export class HeartbeatManagerComponent implements Component, Focusable {
 			getRows: this.options.getRows,
 			preferredVisibleItems: PREFERRED_VISIBLE_HEARTBEATS,
 			totalItems: this.heartbeats.length,
-			reservedRows: HEARTBEAT_LIST_RESERVED_ROWS + (this.error || this.options.getFetchError?.() ? 2 : 0),
+			reservedRows:
+				HEARTBEAT_LIST_RESERVED_ROWS +
+				(this.error || this.options.getFetchError?.() || this.options.getCatalogNotice?.() ? 2 : 0),
 			comfortableItemRows: 3,
 			compactItemRows: 2,
 			scrollIndicatorRows: HEARTBEAT_SCROLL_INDICATOR_ROWS,

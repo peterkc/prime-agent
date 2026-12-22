@@ -12,7 +12,7 @@ import {
 	DAEMON_SCHEMA_REVISION,
 } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
-import { listDaemonHeartbeats } from "../src/modes/daemon/heartbeat-catalog.js";
+import { listDaemonHeartbeatCatalog } from "../src/modes/daemon/heartbeat-catalog.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 const netMock = vi.hoisted(() => {
@@ -1189,7 +1189,7 @@ describe("daemon heartbeat catalog", () => {
 			})),
 		} as unknown as DaemonClient;
 
-		await expect(listDaemonHeartbeats(client)).resolves.toEqual([heartbeat]);
+		await expect(listDaemonHeartbeatCatalog(client)).resolves.toEqual({ heartbeats: [heartbeat] });
 		expect(client.waitForHello).toHaveBeenCalledOnce();
 		expect(client.request).toHaveBeenCalledWith({ type: "heartbeats_list" });
 	});

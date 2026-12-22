@@ -48,7 +48,7 @@ import {
 } from "../daemon/daemon-protocol.js";
 import { DaemonControlPlaneTransportError } from "../daemon/daemon-routed-client.js";
 import { resolveAttachModelFallbackMessage, type SessionSummary } from "../daemon/daemon-session-list.js";
-import { listDaemonHeartbeats } from "../daemon/heartbeat-catalog.js";
+import { listDaemonHeartbeatCatalog, PARTIAL_HEARTBEAT_CATALOG_NOTICE } from "../daemon/heartbeat-catalog.js";
 import {
 	type DaemonSavedSessionCatalogContext,
 	deleteDaemonSavedSession,
@@ -198,6 +198,7 @@ export type AgentsViewPersistentState = {
 	lastSuccessfulLiveSummaries?: SessionSummary[];
 	savedCatalogGeneration?: number;
 	heartbeats?: AgentConnectionHeartbeat[];
+	heartbeatCatalogPartial?: boolean;
 };
 
 type PromptCommand = Extract<DaemonCommand, { type: "prompt" }>;
@@ -1231,7 +1232,12 @@ export class AgentsViewMode implements Component, Focusable {
 			return [];
 		}
 		const headerLines = this.splash.render(width);
-		const noticeLines = [...this.renderIncidentNotice(width), ...this.renderStartupNotices(width)];
+		const noticeLines = [...this.renderIncidentNotice(width)];
+		if (this.persistentState.heartbeatCatalogPartial) {
+			const notice = theme.fg("warning", PARTIAL_HEARTBEAT_CATALOG_NOTICE);
+			noticeLines.push(...wrapTextWithAnsi(notice, Math.max(1, width - 1)).map((line) => ` ${line}`));
+		}
+		noticeLines.push(...this.renderStartupNotices(width));
 		if (noticeLines.length > 0) {
 			headerLines.push("", ...noticeLines);
 		}
@@ -2542,10 +2548,11 @@ export class AgentsViewMode implements Component, Focusable {
 		if ((!options.duringReconnect && this.reconnectPromise) || this.daemonShutdownReceived) return false;
 		const generation = ++this.heartbeatCatalogGeneration;
 		try {
-			const heartbeats = await listDaemonHeartbeats(this.requireClient());
+			const { heartbeats, unavailableWorkers } = await listDaemonHeartbeatCatalog(this.requireClient());
 			if (generation !== this.heartbeatCatalogGeneration) return false;
 			this.heartbeats = heartbeats;
 			this.persistentState.heartbeats = heartbeats;
+			this.persistentState.heartbeatCatalogPartial = Boolean(unavailableWorkers?.length);
 			this.reconcileCatalogs();
 			return true;
 		} catch (error) {
