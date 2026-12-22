@@ -171,7 +171,7 @@ A live child remains `running` while it has queued or active follow-up work, a l
 
 `await rlm.collect(targets, timeout_ms=...)` reports live follow-up status for children with a run record. It uses `done` for successful completion. When the timeout expires, children still working are returned as unsettled. A restored child without a run record is listed but cannot be collected. Follow-ups do not create new terminal notices.
 
-If the first run settles with a provider error and the child has not replied, the parent gets one `child-failed` notice. A quota park still settles the first run as completed and schedules its own wake. A successful wake does not send another notice.
+The last delivered turn before the first run settles decides its result. A follow-up that fails before delivery appears in live status but does not change that result. If the first run settles with a provider error and the child has not replied, the parent gets one `child-failed` notice. A child still parked at settlement completes its first run and keeps its scheduled wake. If the wake gives up before settlement, its error counts toward the first run.
 
 This registry survives kernel restart, compaction, and parent restore. A passive daemon-backed child can be rehydrated on demand. Inline children remain inspectable in the current process but have no active-session ID.
 

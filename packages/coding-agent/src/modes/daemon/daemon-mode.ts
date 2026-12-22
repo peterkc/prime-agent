@@ -3582,7 +3582,12 @@ export class AgentDaemon {
 			);
 			// The session transcript is authoritative for mutable metadata such as a
 			// later user-assigned name; the registry value is only the spawn snapshot.
-			if (!parentState.runtime.session.registerRlmChildSession(entry.childId, runtime.session)) {
+			const parent = parentState.runtime.session;
+			const registered =
+				entry.status === "completed"
+					? parent.registerRlmChildSession(entry.childId, runtime.session)
+					: parent.registerRlmChildSession(entry.childId, runtime.session, undefined, "error");
+			if (!registered) {
 				await this.closeSession(state, "replaced");
 				throw new RuntimeOpenCancelledError();
 			}

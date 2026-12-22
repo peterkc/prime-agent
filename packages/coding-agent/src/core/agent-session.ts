@@ -455,6 +455,7 @@ export type { SessionStats } from "./session-stats.js";
 export { type ParsedSkillBlock, parseSkillBlock } from "./skill-blocks.js";
 
 export type RlmChildAgentStatus = "queued" | "running" | "done" | "error" | "cancelled";
+type RlmChildOutcome = { status: RlmChildAgentStatus; error?: string };
 
 export interface RlmChildAgentActivity {
 	kind: "waiting" | "writing" | "executing";
@@ -2065,8 +2066,7 @@ export class AgentSession {
 	private _repliedToParentSinceTask: boolean | undefined;
 	private _parentReplyCount = 0;
 	private _rlmSpawnRun?: RlmChildRun;
-	private _rlmParentFollowUpConsumed = false;
-	private _rlmFollowUpResult?: { error: string | undefined };
+	private _rlmFollowUpResult?: { status: "done" } | { status: "error"; error?: string };
 	private _subagentRuntimeHost?: SubagentRuntimeHost;
 	// Shared by children charged to the same assistant; excludes usage not yet attributed on disk.
 	private _rlmDurableParentUsage = new WeakMap<AssistantMessage, Usage>();
@@ -5314,11 +5314,6 @@ export class AgentSession {
 			}
 		}
 
-		// Retries and post-compaction continuations do not redeliver the parent message.
-		// Other queued input can supply the next turn before the continuation runs.
-		if (event.type === "agent_start" && !this._agentStartContinues && !this._postCompactionContinuationScheduled) {
-			this._rlmParentFollowUpConsumed = false;
-		}
 		if (event.type === "message_start" && startsAgentRun(event.message)) {
 			this._overflowRecovery = "idle";
 		}
@@ -5342,10 +5337,6 @@ export class AgentSession {
 
 		if (event.type === "message_end") {
 			if (event.message.role === "custom") {
-				const spawn = this._rlmSpawnRun;
-				if (spawn?.parentTaskAccepted && this._isRlmParentFollowUp(spawn, event.message)) {
-					this._rlmParentFollowUpConsumed = true;
-				}
 				this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
 					event.message.content,
@@ -5449,13 +5440,13 @@ export class AgentSession {
 			if (compaction === "retry" && this._retryAttempt > 0) {
 				return;
 			}
+			if (compaction !== "retry") await this._handleErroredQuotaParkProbe(msg);
 			this._recordRlmTurnError(
 				msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
 			);
 			this._finishActiveRetryWithFailure(msg);
 			this._resolveRetry();
 			if (compaction !== "retry") {
-				await this._handleErroredQuotaParkProbe(msg);
 				if (compaction !== "stopped") this._finishGoalForTerminalAssistantMessage(msg);
 				// In serialized mode, agent-callable refine.run is serviced
 				// at the shouldStopAfterTurn boundary, not here at agent_end.
@@ -8356,7 +8347,11 @@ export class AgentSession {
 				} finally {
 					for (const action of actions) {
 						if (action.lifecycle.state === "failed") {
-							this._recordRlmTurnError(action.lifecycle.error.message, primaryDeliveryRecord(action).message);
+							const record = primaryDeliveryRecord(action);
+							this._recordRlmTurnError(
+								action.lifecycle.error.message,
+								record.durable ? undefined : record.message,
+							);
 						}
 						const retainedCancelledDispatch =
 							action.lifecycle.state === "cancelled" &&
@@ -13624,21 +13619,21 @@ export class AgentSession {
 		};
 	}
 
-	private _recordRlmTurnError(error: string | undefined, actionMessage?: AgentMessage): void {
+	private _recordRlmTurnError(error: string | undefined, undeliveredMessage?: AgentMessage): void {
 		if (this._rlmDepth === 0) return;
 		const spawn = this._rlmSpawnRun;
-		// A parent follow-up can run before the initial task reaches quiescence.
-		// A dispatch failure needs its own message because it was not delivered.
-		if (
+		if (spawn?.status === "running" && !undeliveredMessage) {
+			// The last delivered turn decides the first run, even if it came from the parent.
+			this._rlmFollowUpResult = undefined;
+			if (!this.isQueuedWorkSuspended) spawn.initialTurnError = this.isQuotaParked ? undefined : error;
+		} else if (
 			!spawn ||
 			spawn.status === "done" ||
 			spawn.status === "error" ||
-			(spawn.parentTaskAccepted &&
-				(actionMessage ? this._isRlmParentFollowUp(spawn, actionMessage) : this._rlmParentFollowUpConsumed))
+			(spawn.parentTaskAccepted && undeliveredMessage && this._isRlmParentFollowUp(spawn, undeliveredMessage))
 		) {
-			this._rlmFollowUpResult = { error };
-		} else if (spawn.status === "running" && !actionMessage && !this.isQuotaParked && !this.isQueuedWorkSuspended) {
-			spawn.initialTurnError = error;
+			// A failed dispatch is visible in live status but did not run a turn.
+			this._rlmFollowUpResult = error === undefined ? { status: "done" } : { status: "error", error };
 		}
 	}
 
@@ -13655,13 +13650,14 @@ export class AgentSession {
 		return !this._disposing && !this._disposed && (this.isSessionActive || this._hasUnsettledRlmQuiescenceWork());
 	}
 
-	// Parent-facing status only. The spawn record owns first-run completion, not later turns.
-	private _reportedRlmChildStatus(run: RlmChildRun | undefined, child: AgentSession | undefined): RlmChildAgentStatus {
-		const initialStatus = run?.status ?? "done";
-		if (!child || (initialStatus !== "done" && !(run && this._rlmChildSessions.has(run.id)))) return initialStatus;
-		if (child._hasRlmFollowUpWork()) return "running";
-		const result = child._rlmFollowUpResult;
-		return result ? (result.error === undefined ? "done" : "error") : initialStatus;
+	// The initial result stays on the run; a resident session can have a later result.
+	private _reportedRlmChildOutcome(run: RlmChildRun | undefined, child: AgentSession | undefined): RlmChildOutcome {
+		const status = run?.status ?? "done";
+		if (child && (status === "done" || (status === "error" && run && this._rlmChildSessions.has(run.id)))) {
+			if (child._hasRlmFollowUpWork()) return { status: "running" };
+			if (child._rlmFollowUpResult) return child._rlmFollowUpResult;
+		}
+		return { status, error: run?.error };
 	}
 
 	private _buildRlmSubagentList(listedAgents?: AgentSessionMessageListResult): RlmListSubagentsResult {
@@ -13686,7 +13682,8 @@ export class AgentSession {
 				continue;
 			}
 			const daemonChild = daemonChildren.get(run.id);
-			const status = this._reportedRlmChildStatus(run, run.session);
+			const snapshot = this._rlmChildSnapshotForRun(run, run.session);
+			const status = snapshot.status;
 			subagents.push({
 				rlm_child_id: run.id,
 				active_session_id: daemonChild?.activeSessionId ?? null,
@@ -13694,7 +13691,7 @@ export class AgentSession {
 				session_name: daemonChild?.sessionName ?? run.session?.sessionName ?? run.sessionName,
 				session_dir: run.sessionDir,
 				status: status === "done" ? "completed" : status === "error" ? "error" : "running",
-				...this._rlmRegistryExtrasFromSnapshot(this._rlmChildSnapshotForRun(run, run.session, status)),
+				...this._rlmRegistryExtrasFromSnapshot(snapshot),
 			});
 			recorded.add(run.id);
 		}
@@ -13711,10 +13708,10 @@ export class AgentSession {
 			if (!sessionDir) {
 				continue;
 			}
-			const status = this._reportedRlmChildStatus(retainedRun, childSession);
-			const extrasSnapshot = retainedRun
-				? this._rlmChildSnapshotForRun(retainedRun, childSession, status)
+			const snapshot = retainedRun
+				? this._rlmChildSnapshotForRun(retainedRun, childSession)
 				: this._rlmChildSnapshotForSession(childId, childSession);
+			const status = snapshot.status;
 			subagents.push({
 				rlm_child_id: childId,
 				active_session_id: daemonChild?.activeSessionId ?? null,
@@ -13723,7 +13720,7 @@ export class AgentSession {
 					daemonChild?.sessionName ?? childSession.sessionName ?? createDefaultRlmSubagentSessionName("", childId),
 				session_dir: sessionDir,
 				status: status === "done" ? "completed" : status === "error" ? "error" : "running",
-				...this._rlmRegistryExtrasFromSnapshot(extrasSnapshot),
+				...this._rlmRegistryExtrasFromSnapshot(snapshot),
 			});
 			recorded.add(childId);
 		}
@@ -13960,7 +13957,7 @@ export class AgentSession {
 		const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
 		const snapshot = this._rlmChildSnapshotForRun(run, child);
 		// A retained child's disposal can finish its work before the delete receipt is published.
-		const status = this._deletingRlmChildren.has(run.id) ? "running" : this._reportedRlmChildStatus(run, child);
+		const status = this._deletingRlmChildren.has(run.id) ? "running" : snapshot.status;
 		return {
 			rlm_child_id: snapshot.id,
 			session_name: snapshot.sessionName,
@@ -13968,12 +13965,7 @@ export class AgentSession {
 			status,
 			settled: run.settled && status !== "running",
 			answer_preview: snapshot.answerPreview,
-			error:
-				status === "error"
-					? (child?._rlmFollowUpResult?.error ?? snapshot.error)
-					: run.status === "error"
-						? undefined
-						: snapshot.error,
+			error: status === "error" || status === "cancelled" ? snapshot.error : undefined,
 			duration_ms: snapshot.durationMs,
 			tool_use_count: snapshot.toolUseCount,
 			replied_since_task: snapshot.repliedSinceTask,
@@ -14396,7 +14388,12 @@ export class AgentSession {
 	 * the child) when the parent is already tearing down, so the caller can drop the
 	 * matching event forwarder too.
 	 */
-	registerRlmChildSession(childId: string, session: AgentSession, unsubscribe?: () => void): boolean {
+	registerRlmChildSession(
+		childId: string,
+		session: AgentSession,
+		unsubscribe?: () => void,
+		initialStatus?: "done" | "error",
+	): boolean {
 		// A child can finish concurrently while the parent is (or has) torn down; don't
 		// resurrect the map (it would never be disposed), just drop the child now.
 		if (this._deletingRlmChildren.has(childId) || this._deletedRlmChildIds.has(childId)) {
@@ -14409,6 +14406,8 @@ export class AgentSession {
 			void session.disposeAsync().catch(() => undefined);
 			return false;
 		}
+		// The durable registry has a status but no error text. Do not replace a turn result.
+		if (initialStatus !== undefined) session._rlmFollowUpResult ??= { status: initialStatus };
 		this._rlmChildSessions.set(childId, { session, run: this._activeRlmChildRuns.get(childId) });
 		if (unsubscribe) {
 			this._rlmChildUnsubscribes.set(childId, unsubscribe);
@@ -14437,13 +14436,14 @@ export class AgentSession {
 
 	private _rlmChildStableSnapshotForRun(run: RlmChildRun, child: AgentSession | undefined): RlmChildStableSnapshot {
 		const model = child?.model ?? run.model;
+		const { status, error } = this._reportedRlmChildOutcome(run, child);
 		return {
 			id: run.id,
 			parentId: this._rlmParentNodeId,
 			sessionName: child?.sessionName ?? run.sessionName,
 			model: `${model.provider}/${model.id}`,
 			label: run.label,
-			status: run.status,
+			status,
 			durationMs: run.durationMs,
 			answerPreview: run.answerPreview,
 			toolUseCount: run.toolUseCount > 0 ? run.toolUseCount : undefined,
@@ -14453,20 +14453,20 @@ export class AgentSession {
 			activity: run.activity,
 			repliedSinceTask: child?._repliedToParentSinceTask,
 			progressNote: run.progressNotes.at(-1),
-			error: run.error,
+			error,
 		};
 	}
 
 	private _rlmChildSnapshotForRun(
 		run: RlmChildRun,
 		child = run.session ?? this._rlmChildSessions.get(run.id)?.session,
-		activityStatus = run.status,
 	): RlmChildAgentSnapshot {
+		const snapshot = this._rlmChildStableSnapshotForRun(run, child);
 		return {
-			...this._rlmChildStableSnapshotForRun(run, child),
+			...snapshot,
 			lastActivityAt: run.lastActivityAt,
 			activityStaleMs: rlmActivityStaleMs(
-				activityStatus,
+				snapshot.status,
 				run.activity,
 				run.lastActivityAt,
 				run.lastActivityMonotonicAt,
@@ -14487,22 +14487,20 @@ export class AgentSession {
 			if (text) answerPreview = text;
 			toolUseCount += message.content.filter((block) => block.type === "toolCall").length;
 		}
+		const { status, error } = this._reportedRlmChildOutcome(undefined, child);
 		return {
 			id: childId,
 			parentId: this._rlmParentNodeId,
 			sessionName: child.sessionName,
 			model: child.model ? `${child.model.provider}/${child.model.id}` : undefined,
 			label: child.sessionName ?? "child agent",
-			status: "done",
+			status,
+			error,
 			answerPreview,
 			toolUseCount: toolUseCount > 0 ? toolUseCount : undefined,
 			tokenCount: child._contextTokensForCurrentMessages(),
 			recap: child.getCurrentRecap(),
 			sessionDir: child._rlmSessionDir ?? child.sessionManager.getSessionDir(),
-			// No run exists (e.g. a child rehydrated after daemon recovery), so live
-			// session state is the only source for in-flight follow-up work. Mirror
-			// the run projection's convention: status stays "done" (the recorded task
-			// finished) and current work surfaces through activity.
 			activity: child.isSessionActive ? { kind: child.isStreaming ? "writing" : "waiting" } : undefined,
 			repliedSinceTask: child._repliedToParentSinceTask,
 		};
@@ -15160,6 +15158,7 @@ export class AgentSession {
 				const unsubscribeChildEvents = child.subscribe((event) => {
 					if (event.type === "rlm_child_update") {
 						this._emit(event);
+						if (run.settled) emitChildUpdate();
 						return;
 					}
 					if (event.type === "agent_start") {
@@ -15248,7 +15247,14 @@ export class AgentSession {
 						emitChildUpdate();
 					}
 				});
-				run.unsubscribe = unsubscribeChildEvents;
+				// agent_end arrives before retry bookkeeping and the delivered action finish.
+				const unsubscribeCheckpoint = child.subscribeSessionInputCheckpoint(() => {
+					if (run.settled) emitChildUpdate();
+				});
+				run.unsubscribe = () => {
+					unsubscribeChildEvents();
+					unsubscribeCheckpoint();
+				};
 				const content = `[task from parent]\n\n${prompt}`;
 				run.ownerActiveSessionId = await this._currentActiveSessionId();
 				const spawnMessage: AgentSessionMessage = {
@@ -15429,6 +15435,7 @@ export class AgentSession {
 					run.settled = true;
 					run.settlement.resolve();
 					this._unsettledRlmChildRuns.delete(run);
+					this._notifySessionInputCheckpointChange();
 					this._maybeResumeGoalContinuationAfterRlmWork();
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				}
@@ -17285,7 +17292,7 @@ export class AgentSession {
 				}),
 				id: run.id,
 				label: run.label,
-				status: run.status,
+				status: this._reportedRlmChildOutcome(run, run.session).status,
 			});
 		}
 		// Resident finished children project from their live sessions: usage
@@ -17310,8 +17317,7 @@ export class AgentSession {
 				...retained.session.getContextTree(),
 				id: childId,
 				label: retained.run ? rlmChildLabel(retained.run.prompt) : (retained.session.sessionName ?? "child agent"),
-				// Without a run, status stays "done", matching _rlmChildSnapshotForSession.
-				status: retained.run?.status ?? "done",
+				status: this._reportedRlmChildOutcome(retained.run, retained.session).status,
 			});
 		}
 		children.push(
