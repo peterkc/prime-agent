@@ -29,9 +29,13 @@ function resolveBase() {
 		const remote = `origin/${process.env.GITHUB_BASE_REF}`;
 		if (git(["rev-parse", "--verify", remote], true)) return git(["merge-base", "HEAD", remote], true) || remote;
 	}
-	const originMain = git(["rev-parse", "--verify", "origin/main"], true);
 	const head = git(["rev-parse", "HEAD"]);
-	if (originMain && originMain !== head) return git(["merge-base", "HEAD", "origin/main"], true) || "origin/main";
+	for (const ref of ["fork/main", "origin/main"]) {
+		const base = git(["rev-parse", "--verify", ref], true);
+		if (!base) continue;
+		if (base !== head) return git(["merge-base", "HEAD", ref], true) || ref;
+		break;
+	}
 	return git(["rev-parse", "--verify", "HEAD^"], true) ? "HEAD^" : undefined;
 }
 
