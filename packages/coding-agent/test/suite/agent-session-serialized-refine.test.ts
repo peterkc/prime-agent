@@ -1,7 +1,17 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import stripAnsi from "strip-ansi";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
-import { createHarness, getMessageText, type Harness } from "./harness.js";
+import { isRefinementOutcomeMessage } from "../../src/core/messages.js";
+import {
+	getLocalHarnessStateDir,
+	loadHarnessState,
+	type RefinementEdit,
+	type RefinementProposal,
+	saveHarnessState,
+} from "../../src/core/refinement/index.js";
+import { RefinementOutcomeMessageComponent } from "../../src/modes/interactive/components/refinement-outcome-message.js";
+import { initTheme } from "../../src/modes/interactive/theme/theme.js";
+import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.js";
 
 type SerializedInternals = {
 	_shouldStopAfterTurn(context: {
@@ -64,6 +74,31 @@ function makeCtx(text: string) {
 	};
 }
 
+function proposedEdits(edits: RefinementEdit[]): RefinementProposal {
+	return { summary: "Record results", rationale: "Observed results", expectedOutcome: "Keep useful context", edits };
+}
+
+const allEntryKinds: RefinementEdit[] = [
+	{ action: "create", kind: "memory", id: "fact", title: "Known fact", content: "Observed content" },
+	{ action: "create", kind: "prompt", id: "rule", title: "Working rule", content: "Rule content" },
+	{
+		action: "create",
+		kind: "skill",
+		id: "utility",
+		title: "Utility skill",
+		content: "Skill content",
+		reference: { type: "python", import: "example", callable: "run" },
+		arguments: {},
+	},
+	{ action: "create", kind: "subagent", id: "role", title: "Worker role", content: "Role content" },
+];
+
+function localEntries(harness: Harness) {
+	const dir = getLocalHarnessStateDir(harness.sessionManager.getSessionArtifactDir());
+	if (!dir) throw new Error("Expected a persisted session");
+	return loadHarnessState(dir, "local").entries;
+}
+
 describe("Serialized refine", () => {
 	const harnesses: Harness[] = [];
 
@@ -74,12 +109,26 @@ describe("Serialized refine", () => {
 		}
 	});
 
-	async function serialized(options: { turnInterval?: number } = {}) {
+	async function serialized(
+		options: { turnInterval?: number; compact?: boolean; cooldownMs?: number } & Pick<
+			HarnessOptions,
+			"extensionFactories"
+		> = {},
+	) {
 		const reviewer = vi.fn(async () => ({ shouldRefine: true, rationale: "test", instructions: "test" }));
 		const harness = await createHarness({
 			persistSession: true,
 			serializedRefine: true,
-			settings: { autoRefine: { enabled: true, turnInterval: options.turnInterval ?? 1, cooldownMs: 0 } },
+			settings: {
+				...(options.compact ? { compaction: { keepRecentTokens: 1 } } : {}),
+				autoRefine: {
+					enabled: true,
+					turnInterval: options.turnInterval ?? 1,
+					compact: options.compact,
+					cooldownMs: options.cooldownMs ?? 0,
+				},
+			},
+			extensionFactories: options.extensionFactories,
 			autoRefineReviewer: reviewer,
 		});
 		harnesses.push(harness);
@@ -265,6 +314,165 @@ describe("Serialized refine", () => {
 		expect(refineCompleteEmitted).toBe(true);
 		expect(extensionEmit).toHaveBeenCalledWith(expect.objectContaining({ type: "refine_complete", appliedEdits: 1 }));
 	});
+
+	it("saves and rolls back only facts from a mixed interval background plan (peterkc/prime-agent#432)", async () => {
+		const { harness, internals, reviewer } = await serialized();
+		const before = localEntries(harness);
+		const planner = vi.spyOn(internals, "_planRefine").mockResolvedValue({
+			id: "mixed-plan",
+			proposal: proposedEdits([
+				...allEntryKinds,
+				{ action: "update", kind: "memory", id: "fact", title: "Known fact", content: "Updated fact" },
+				{ action: "create", kind: "memory", id: "old", title: "Old fact", content: "Old content" },
+				{ action: "delete", kind: "memory", id: "old" },
+			]),
+		});
+		harness.setResponses([fauxAssistantMessage("Ready")]);
+		await harness.session.prompt("Record what we learned");
+
+		expect(reviewer).toHaveBeenCalledWith(
+			expect.objectContaining({ reason: "turn_interval" }),
+			expect.any(AbortSignal),
+		);
+		expect(localEntries(harness)).toEqual({
+			...before,
+			memory: { fact: expect.objectContaining({ content: "Updated fact" }) },
+		});
+		const [round] = harness.eventsOfType("refine_complete");
+		expect(round?.result.appliedEdits.map(({ kind, applied }) => [kind, applied])).toEqual([
+			["memory", true],
+			["prompt", false],
+			["skill", false],
+			["subagent", false],
+			["memory", true],
+			["memory", true],
+			["memory", true],
+		]);
+		const outcome = harness.session.messages.find(isRefinementOutcomeMessage);
+		for (const title of ["Working rule", "Utility skill", "Worker role"]) {
+			expect(outcome?.content).toContain(`${title}: not saved, ask the user`);
+		}
+
+		planner.mockRestore();
+		const rollback = await harness.session.refine({ rollbackId: "mixed-plan" });
+		expect(rollback.appliedEdits.map(({ kind }) => kind)).toEqual(["memory", "memory", "memory", "memory"]);
+		expect(localEntries(harness)).toEqual(before);
+	});
+
+	it("reports extension-replaced compaction proposals with only dropped edits and keeps working (peterkc/prime-agent#432)", async () => {
+		const { harness, internals, reviewer } = await serialized({
+			compact: true,
+			turnInterval: 5,
+			cooldownMs: 60_000,
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_refine", ({ preparation }) => ({
+						proposal: proposedEdits(
+							preparation.trigger === "auto"
+								? [
+										{
+											action: "update",
+											kind: "prompt",
+											id: "local:rule",
+											title: "Proposed rule",
+											content: "New instructions",
+										},
+										{ action: "delete", kind: "prompt", id: "rule" },
+									]
+								: [allEntryKinds[1]!],
+						),
+					}));
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "Earlier work",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		await harness.session.refine();
+		const before = localEntries(harness);
+		harness.setResponses([
+			fauxAssistantMessage("First"),
+			fauxAssistantMessage("Second"),
+			fauxAssistantMessage("After compaction"),
+		]);
+		await harness.session.prompt("Start");
+		await harness.session.prompt("Continue");
+		await harness.session.compact();
+		await harness.session.prompt("Continue after compaction");
+
+		expect(reviewer).toHaveBeenCalledWith(expect.objectContaining({ reason: "compact" }), expect.any(AbortSignal));
+		expect(localEntries(harness)).toEqual(before);
+		const outcome = harness.session.messages.filter(isRefinementOutcomeMessage).at(-1);
+		if (!outcome) throw new Error("Expected the automatic refinement outcome");
+		initTheme("dark");
+		const view = new RefinementOutcomeMessageComponent(outcome);
+		const render = () => stripAnsi(view.render(120).join("\n"));
+		expect(render()).toContain("2 changes not saved, ask the user");
+		view.setExpanded(true);
+		const dropped = [
+			"update prompt Proposed rule: not saved, ask the user",
+			"delete prompt Working rule: not saved, ask the user",
+		];
+		for (const text of dropped) expect(render()).toContain(text);
+
+		let modelInput: string[] = [];
+		harness.setResponses([
+			(context) => {
+				modelInput = context.messages.map(getMessageText);
+				return fauxAssistantMessage("Back to work");
+			},
+		]);
+		await harness.session.prompt("Next task");
+		expect(modelInput.filter((text) => text.startsWith("[auto-refinement]"))).toEqual([
+			expect.stringContaining(dropped.map((text) => `- ${text}`).join("\n")),
+		]);
+		expect(getMessageText(harness.session.messages.filter((message) => message.role === "assistant").at(-1))).toBe(
+			"Back to work",
+		);
+		expect(internals._lastAutoRefineReviewAt).toBeGreaterThan(0);
+		expect(reviewer).toHaveBeenCalledTimes(1);
+		expect(harness.eventsOfType("refine_failed")).toEqual([]);
+	});
+
+	it.each(["user", "self"] as const)(
+		"still saves and deletes every kind for %s refinement (peterkc/prime-agent#432)",
+		async (source) => {
+			const { harness, internals } = await serialized({ turnInterval: 99 });
+			const plan = vi.spyOn(internals, "_planRefine");
+			const before = localEntries(harness);
+			for (const action of ["create", "delete"] as const) {
+				plan.mockResolvedValue({
+					id: `${source}-${action}`,
+					proposal: proposedEdits(allEntryKinds.map((edit) => ({ ...edit, action }))),
+				});
+				if (source === "user") {
+					await harness.session.refine();
+				} else {
+					harness.setResponses([
+						() => {
+							expect(harness.session.handleRefineHostRequest("refine.run").scheduled).toBe(true);
+							return fauxAssistantMessage("Ready");
+						},
+					]);
+					await harness.session.prompt(`Please ${action} the entries`);
+				}
+				const expected = action === "create" ? allEntryKinds.map(({ id }) => id).sort() : [];
+				expect(Object.values(localEntries(harness)).flatMap(Object.keys).sort()).toEqual(expected);
+			}
+			expect(localEntries(harness)).toEqual(before);
+			const notices = harness.session.messages.filter(
+				(message) => message.role === "custom" && message.customType === "refinement_notice",
+			);
+			expect(notices.map((notice) => getMessageText(notice).split("\n")[0])).toEqual([
+				`[${source}-refinement]`,
+				`[${source}-refinement]`,
+			]);
+		},
+	);
 
 	it("serialized same-entry harness write: concurrent kernel write rejected via baselineState", async () => {
 		const { harness, internals } = await serialized();

@@ -1,6 +1,11 @@
 import { Clickable, type Component, Spacer, Text } from "@earendil-works/pi-tui";
 import type { RefinementOutcomeMessage } from "../../../core/messages.js";
-import type { AppliedRefinementEdit, HarnessEntry } from "../../../core/refinement/refinement.js";
+import {
+	type AppliedRefinementEdit,
+	AUTO_REFINE_EDIT_DROPPED,
+	formatDroppedRefinementEdit,
+	type HarnessEntry,
+} from "../../../core/refinement/refinement.js";
 import { generateDiffString } from "../../../core/tools/edit-diff.js";
 import { theme } from "../theme/theme.js";
 import { renderRichDiff } from "./diff.js";
@@ -33,6 +38,8 @@ function editScope(edit: AppliedRefinementEdit, fallback: "local" | "global"): "
 function editLabel(edit: AppliedRefinementEdit, fallbackScope: "local" | "global"): string {
 	const scope = editScope(edit, fallbackScope);
 	if (!edit.applied) {
+		const dropped = formatDroppedRefinementEdit(edit);
+		if (dropped) return theme.fg("warning", dropped);
 		const error = edit.error ? `: ${edit.error}` : "";
 		return theme.fg("error", `Failed to ${edit.action} ${scope} ${edit.kind} \`${edit.id}\`${error}`);
 	}
@@ -44,7 +51,7 @@ function refinementHeader(message: RefinementOutcomeMessage): string {
 	const { edits, rollbackOf } = message.details;
 	const applied = edits.filter((edit) => edit.applied);
 	const operation = rollbackOf ? "Harness rollback" : "Harness refinement";
-	if (edits.length === 0)
+	if (edits.every((edit) => !edit.applied && edit.error === AUTO_REFINE_EDIT_DROPPED))
 		return `${rollbackOf ? "Harness rollback unchanged" : "Harness unchanged"} · no edits applied`;
 	if (applied.length === 0) return `${operation} failed · 0/${edits.length} edits applied`;
 	if (applied.length < edits.length) {
@@ -198,9 +205,10 @@ export class RefinementOutcomeMessageComponent extends ExpandableEventMessage {
 		this.addChild(
 			new Clickable(new Text(theme.fg("refinementHeader", `◆ ${header}`), 1, 0), () => this.toggleExpanded()),
 		);
+		const dropped = edits.filter((edit) => !edit.applied && edit.error === AUTO_REFINE_EDIT_DROPPED).length;
 		this.addSummary(
 			summary.trim() || "No summary was recorded for this harness change.",
-			undefined,
+			dropped ? `${dropped} ${dropped === 1 ? "change" : "changes"} ${AUTO_REFINE_EDIT_DROPPED}` : undefined,
 			"refinementSummary",
 		);
 		if (this.expanded) {

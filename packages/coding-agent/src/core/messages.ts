@@ -10,6 +10,7 @@ import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 import type { AgentCronJob } from "./cron-jobs.js";
 import {
 	type AppliedRefinementEdit,
+	formatDroppedRefinementEdit,
 	formatRefinementNoticeBody,
 	type HarnessScope,
 	type RefinementResult,
@@ -526,7 +527,10 @@ export function createRefinementOutcomeMessage(
 	return {
 		role: "custom",
 		customType: REFINEMENT_OUTCOME_CUSTOM_TYPE,
-		content: `Refinement complete: ${result.summary}`,
+		content: [
+			`Refinement complete: ${result.summary}`,
+			...result.appliedEdits.map(formatDroppedRefinementEdit).filter((line) => line !== undefined),
+		].join("\n"),
 		display,
 		details: {
 			refinementId: result.id,

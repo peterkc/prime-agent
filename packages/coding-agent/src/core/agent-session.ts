@@ -285,6 +285,7 @@ import {
 	providerWaitDecision,
 } from "./provider-retry.js";
 import {
+	AUTO_REFINE_EDIT_DROPPED,
 	type AutoRefineReason,
 	type AutoRefineReview,
 	appendGlobalRefinement,
@@ -1458,7 +1459,7 @@ function autoRefineInstructions(reason: AutoRefineReason, review: AutoRefineRevi
 		? `
 Reviewer instructions: ${review.instructions}`
 		: "";
-	return `Automatic refine review triggered by ${reason}. Only create/update/delete local harness entries if there is clear evidence that should help this session continue. Prefer an empty edits array over speculative or one-off memories. Do not promote anything global unless explicitly requested. Reviewer rationale: ${review.rationale}${detail}`;
+	return `Automatic refine review triggered by ${reason}. Only create/update/delete local memory entries when there is clear factual evidence that should help this session continue. Never propose changes to prompt, skill, or subagent entries. Prefer an empty edits array over speculative or one-off memories. Reviewer rationale: ${review.rationale}${detail}`;
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -11680,9 +11681,9 @@ export class AgentSession {
 		this._appendDurableRefineMessage(createRefinementOutcomeMessage(result));
 	}
 
-	/** In-context notice for an applied refinement. Refinements with zero applied edits emit nothing. */
+	/** In-context notice for applied edits and edits dropped by auto-refine. */
 	private _recordRefinementNotice(result: RefinementResult, source: RefinementSource): void {
-		if (!result.appliedEdits.some((edit) => edit.applied)) return;
+		if (!result.appliedEdits.some((edit) => edit.applied || edit.error === AUTO_REFINE_EDIT_DROPPED)) return;
 		this._appendDurableRefineMessage(createRefinementNoticeMessage(result, source));
 	}
 
@@ -11771,6 +11772,7 @@ export class AgentSession {
 				rollbackOf: plan.rollbackOf,
 				scope: targetScope,
 				baselineState: plan.baselineState,
+				memoryOnly: source === "auto",
 			});
 			result.harnessStatePath = saveHarnessState(targetHarnessStateDir, state);
 			if (targetScope === "global") {

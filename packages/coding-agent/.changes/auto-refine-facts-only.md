@@ -1,0 +1,1 @@
+- Changed automatic refinement to save only facts and report proposed rule, skill, and worker role changes without saving them. [peterkc/prime-agent#432](https://github.com/peterkc/prime-agent/issues/432)

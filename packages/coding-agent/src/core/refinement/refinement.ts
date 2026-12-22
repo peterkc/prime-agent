@@ -180,8 +180,8 @@ JSON only with this exact shape:
 
 const AUTO_REFINE_REVIEW_SYSTEM_PROMPT = `You are Prime Agent's automatic /refine review gate.
 
-Decide whether this checkpoint should run /refine. Auto /refine writes local continual harness state by default, so approve when the trajectory contains evidence useful to this session's future turns.
-Reject one-off noise, unsupported hypotheses, and transient tool outputs. Ask for global refinement only for durable cross-session lessons or explicitly project-qualified lessons likely to be reused in future sessions.
+Decide whether this checkpoint should run /refine. Auto /refine can only change memory entries, so approve when the trajectory contains factual evidence useful to this session's future turns.
+Reject one-off noise, unsupported hypotheses, transient tool outputs, and proposals to change rules, skills, or worker roles.
 
 Return JSON only:
 {
@@ -509,11 +509,23 @@ function compactText(text: string, maxLength: number): string {
 	return `${normalized.slice(0, Math.max(0, maxLength - 3))}...`;
 }
 
-/** Notice body in digest notation: trigger line plus applied edits as `action kind [scope:id] title: content`; rollbacks print via their rollback summaries. */
+export const AUTO_REFINE_EDIT_DROPPED = "not saved, ask the user";
+
+export function formatDroppedRefinementEdit(edit: AppliedRefinementEdit): string | undefined {
+	if (edit.applied || edit.error !== AUTO_REFINE_EDIT_DROPPED) return undefined;
+	const title = typeof edit.title === "string" ? compactText(edit.title, DEFAULT_OVERVIEW_CONTENT_LIMIT) : edit.id;
+	return `${edit.action} ${edit.kind} ${title || edit.id}: ${edit.error}`;
+}
+
+/** Notice body in digest notation: trigger line, applied edits, and edits dropped by auto-refine. */
 export function formatRefinementNoticeBody(result: RefinementResult): string {
 	const lines = [compactText(result.summary, DEFAULT_OVERVIEW_CONTENT_LIMIT)];
 	for (const edit of result.appliedEdits) {
-		if (!edit.applied) continue;
+		if (!edit.applied) {
+			const dropped = formatDroppedRefinementEdit(edit);
+			if (dropped) lines.push(`- ${dropped}`);
+			continue;
+		}
 		const entry = edit.after ?? edit.before;
 		const scope = entry?.scope ?? result.scope ?? "local";
 		const malformation = entry ? harnessEntryMalformation(entry) : undefined;
@@ -1066,13 +1078,24 @@ function validateEdit(edit: RefinementEdit, computedId?: string): string | undef
 export function applyRefinementProposal(
 	state: HarnessState,
 	proposal: RefinementProposal,
-	options: { id: string; rollbackOf?: string; scope?: HarnessScope; baselineState?: HarnessState },
+	options: {
+		id: string;
+		rollbackOf?: string;
+		scope?: HarnessScope;
+		baselineState?: HarnessState;
+		memoryOnly?: boolean;
+	},
 ): RefinementResult {
 	const appliedEdits: AppliedRefinementEdit[] = [];
 	const proposalModifiedKeys = new Set<string>();
 	for (const edit of proposal.edits) {
 		const computedId = edit.id ?? (edit.action === "create" ? slug(edit.title ?? edit.kind, edit.kind) : undefined);
 		const id = computedId ?? "";
+		if (options.memoryOnly && edit.kind !== "memory") {
+			const title = edit.title ?? state.entries[edit.kind]?.[id]?.title;
+			appliedEdits.push({ ...edit, id, title, applied: false, error: AUTO_REFINE_EDIT_DROPPED });
+			continue;
+		}
 		const validationError = validateEdit(edit, id);
 		if (validationError) {
 			appliedEdits.push({ ...edit, id, applied: false, error: validationError });
@@ -1356,7 +1379,7 @@ ${historyForPrompt(history)}
 			`<conversation>
 ${conversation}
 </conversation>`,
-			"Return shouldRefine=true when the trajectory contains evidence useful to this session's future turns. Prefer local harness edits for current task progress, temporary blockers, and current-run coordination. Ask for global refinement only for durable cross-session lessons or explicitly project-qualified facts likely to be reused in future sessions.",
+			"Return shouldRefine=true when the trajectory contains facts useful to this session's future turns. Suggest only memory edits for current task progress, temporary blockers, and current-run coordination.",
 		].join("\n\n");
 	const reasoning = getAuxiliaryThinkingLevel(model, thinkingLevel);
 	const { model: requestModel, userPrompt } = refinementRequest(
