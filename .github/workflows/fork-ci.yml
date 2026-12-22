@@ -90,6 +90,12 @@ jobs:
           - name: coding-agent process smoke
             package: packages/coding-agent
             command: npm run test:process
+          - name: coding-agent kernel
+            package: packages/coding-agent
+            command: npm run test:kernel
+          - name: runtime python
+            package: prime-agent-runtime
+            command: uv run --locked python -m unittest discover -s test
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -127,14 +133,14 @@ jobs:
           fi
 
       - name: Setup Node.js
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           cache: npm
 
       - name: Install system dependencies
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         timeout-minutes: 3
         run: |
           # These dependencies come from Ubuntu, not the runner's third-party repositories.
@@ -150,11 +156,11 @@ jobs:
           sudo ln -s $(which fdfind) /usr/local/bin/fd
 
       - name: Install dependencies
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         run: npm ci
 
       - name: Checkout catalog assets
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: PrimeIntellect-ai/prime-agent-catalog
@@ -164,15 +170,15 @@ jobs:
           persist-credentials: false
 
       - name: Generate catalog assets
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         run: npm run catalog:assets -- --catalog-dir prime-agent-catalog
 
       - name: Build
-        if: steps.daemon-scope.outputs.skip != 'true'
+        if: matrix.package != 'prime-agent-runtime' && steps.daemon-scope.outputs.skip != 'true'
         run: npm run build
 
       - name: Install uv
-        if: matrix.package == 'packages/coding-agent' && steps.daemon-scope.outputs.skip != 'true'
+        if: (matrix.package == 'packages/coding-agent' || matrix.package == 'prime-agent-runtime') && steps.daemon-scope.outputs.skip != 'true'
         uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
 
       - name: Install NATS server for process smoke

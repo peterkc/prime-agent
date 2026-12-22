@@ -547,53 +547,45 @@ describe("goal skill over the kernel host bridge", { tags: ["kernel-heavy"] }, (
 		rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	it("round-trips goal.create and goal.complete through a live kernel", async () => {
+	it("round-trips goal.get through a live kernel", async () => {
 		const requests: Array<{ type: string; payload: Record<string, unknown> }> = [];
 		provisioner = new IpythonKernelProvisioner(tempDir, {
 			pythonSkills: [bundledSkill("goal", "goal")],
 			hostHandlers: {
-				"goal.create": async (payload) => {
-					requests.push({ type: "goal.create", payload });
+				"goal.get": async (payload) => {
+					requests.push({ type: "goal.get", payload });
 					return {
-						goal: { objective: payload.objective, status: "active", tokens_used: 0 },
-						remaining_tokens: payload.token_budget ?? null,
+						goal: { objective: "ship it", status: "active", tokens_used: 7 },
+						remaining_tokens: 3,
 						completion_budget_report: null,
 					};
-				},
-				"goal.complete": async (payload) => {
-					requests.push({ type: "goal.complete", payload });
-					return { goal: { objective: "ship it", status: "complete", tokens_used: 7 }, remaining_tokens: 3 };
 				},
 			},
 		});
 
 		const manager = await provisioner.ensure();
-		const created = await manager.execute(`
+		const current = await manager.execute(`
 import json
-_created = await goal.create("ship it", token_budget=10)
-print(json.dumps(_created, sort_keys=True))
+_current = await goal.get()
+print(json.dumps(_current, sort_keys=True))
 `);
-		expect(created.status).toBe("ok");
-		expect(JSON.parse(created.stdout.trim())).toEqual({
-			goal: { objective: "ship it", status: "active", tokens_used: 0 },
-			remaining_tokens: 10,
+		expect(current.status).toBe("ok");
+		expect(JSON.parse(current.stdout.trim())).toEqual({
+			goal: { objective: "ship it", status: "active", tokens_used: 7 },
+			remaining_tokens: 3,
 			completion_budget_report: null,
 		});
-
-		const completed = await manager.execute(`
-_completed = await goal.complete()
-print(_completed["goal"]["status"], _completed["remaining_tokens"])
-`);
-		expect(completed.status).toBe("ok");
-		expect(completed.stdout.trim()).toBe("complete 3");
-		expect(requests.map((request) => request.type)).toEqual(["goal.create", "goal.complete"]);
-		expect(requests[0].payload).toMatchObject({ type: "goal.create", objective: "ship it", token_budget: 10 });
+		expect(requests.map((request) => request.type)).toEqual(["goal.get"]);
+		expect(requests[0].payload).toMatchObject({ type: "goal.get" });
 	});
 
 	it("surfaces host errors and missing handlers as Python exceptions", async () => {
 		provisioner = new IpythonKernelProvisioner(tempDir, {
 			pythonSkills: [bundledSkill("goal", "goal")],
 			hostHandlers: {
+				"goal.create": async () => {
+					throw new Error("cannot create goal from the kernel; use /goal");
+				},
 				"goal.complete": async () => {
 					throw new Error("cannot complete goal because this thread has no goal");
 				},
@@ -603,7 +595,12 @@ print(_completed["goal"]["status"], _completed["remaining_tokens"])
 		const manager = await provisioner.ensure();
 		const result = await manager.execute(`
 import rlm as _rlm
-for call in (goal.complete(), goal.get(), _rlm.host_request("goal.get", {"type": "goal.complete"})):
+for call in (
+    goal.create("ship it", token_budget=10),
+    goal.complete(),
+    goal.get(),
+    _rlm.host_request("goal.get", {"type": "goal.complete"}),
+):
     try:
         await call
     except RuntimeError as error:
@@ -612,6 +609,7 @@ for call in (goal.complete(), goal.get(), _rlm.host_request("goal.get", {"type":
 		expect(result.status).toBe("ok");
 		// A missing handler cannot be rerouted by putting another type in the payload.
 		expect(result.stdout.trim().split("\n")).toEqual([
+			"RuntimeError: cannot create goal from the kernel; use /goal",
 			"RuntimeError: cannot complete goal because this thread has no goal",
 			'RuntimeError: host request type "goal.get" is not available in this session',
 			'RuntimeError: host request type "goal.get" is not available in this session',
