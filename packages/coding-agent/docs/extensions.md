@@ -608,7 +608,7 @@ pi.on("session_compact", async (event, ctx) => {
 
 #### session_before_refine / refine_complete
 
-Fired around continual-harness refinement (`/refine` and auto-refine). `session_before_refine` runs before the planning LLM call and can skip the round or replace the planner; rollback refinements bypass it. Proposal edits from extensions go through the same apply-time validation as built-in plans.
+Fired around continual-harness refinement (`/refine` and auto-refine). `session_before_refine` runs before the planning LLM call and can skip the round or replace the planner; rollback refinements bypass it. Proposal edits from extensions go through the same apply-time validation as built-in plans. Automatic refinement saves only memory edits. It reports proposed prompt, skill, and subagent edits as not saved, even when an extension proposes them.
 
 The built-in refinement planner, the auto-refine reviewer, and the event's `preparation.conversationText` omit assistant thinking blocks from the conversation text. Session history and later model turns are unchanged.
 
