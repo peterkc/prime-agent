@@ -14613,6 +14613,12 @@ export class AgentSession {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}
+				const resume = this._autonomousContinuationResumeTask;
+				if (resume) {
+					// A gate can still admit another turn. The task clears itself before settling.
+					await wait(resume.catch(() => undefined));
+					continue;
+				}
 				const unsettledRuns = [...this._unsettledRlmChildRuns].filter((run) => !run.settled);
 				const childSessions = this._rlmChildSessionSnapshot();
 				if (unsettledRuns.length === 0 && !this._hasUnsettledRlmQuiescenceWork()) return;

@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as autonomous from "../../src/core/autonomous.js";
 import {
 	addAutonomousUsage,
 	createAutonomousRuntimeState,
@@ -12,7 +14,11 @@ import {
 	shouldAutonomouslyContinue,
 	UNLIMITED_AUTONOMOUS_LIMIT,
 } from "../../src/core/autonomous.js";
+import { BASH_ACTIVITY_DISPLAY_MIME, ReplKernelManager } from "../../src/core/kernel/index.js";
+import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 const CONTINUATION = `[autonomous-continuation]\n\n${DEFAULT_AUTONOMOUS_CONTINUATION_PROMPT}`;
 
@@ -369,6 +375,156 @@ describe("AgentSession autonomous mode", () => {
 		expect(getUserTexts(harness)).toEqual(["make the change"]);
 		expect(harness.session.getAutonomousStatus().continuationsUsed).toBe(0);
 	});
+
+	it.each([
+		"pass",
+		"fail",
+		"foreground bash",
+		"late wait",
+		"cancel wait",
+		"dispose",
+		"user stop",
+		"reject",
+		"disabled",
+	] as const)(
+		"peterkc/prime-agent#416 waits for the owed gate after a silent bash settlement: %s",
+		async (outcome) => {
+			const command = `"${process.execPath}" -e "process.exit(${outcome === "pass" ? 0 : 1})"`;
+			const harness = await createHarness({
+				autonomous: { enabled: outcome !== "disabled", maxContinuations: 1, gates: { commands: [command] } },
+			});
+			harnesses.push(harness);
+			const { session } = harness;
+			const fixture = session as unknown as {
+				_ipythonKernelProvisioner: IpythonKernelProvisioner;
+				_autonomousContinuationResumeTask: Promise<void> | undefined;
+				_resumeOwedAutonomousContinuation(): Promise<void>;
+			};
+			// Exercise the real bash activity protocol without starting Python or admitting a notice.
+			const start = vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
+			const restore = vi.spyOn(ReplKernelManager.prototype, "restoreState").mockResolvedValue(null);
+			const execute = vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
+				status: "ok",
+				stdout: "",
+				stderr: "",
+				durationMs: 0,
+			});
+			const provisioner = fixture._ipythonKernelProvisioner;
+			let manager: Awaited<ReturnType<IpythonKernelProvisioner["ensure"]>>;
+			try {
+				manager = await provisioner.ensure();
+			} finally {
+				start.mockRestore();
+				restore.mockRestore();
+				execute.mockRestore();
+			}
+			const deliver = (active: boolean) =>
+				(manager as unknown as { handleEvent(event: Record<string, unknown>): void }).handleEvent({
+					event: "display",
+					data: { [BASH_ACTIVITY_DISPLAY_MIME]: { id: "a".repeat(32), pid: 42, active } },
+				});
+			try {
+				deliver(true);
+				expect(manager.hasBackgroundWork).toBe(true);
+				harness.setResponses([
+					fauxAssistantMessage("Initial turn."),
+					fauxAssistantMessage("Continued after gate."),
+				]);
+				await session.prompt("start");
+				await session.waitForHeadlessIdle();
+				expect(getAssistantTexts(harness)).toEqual(["Initial turn."]);
+
+				const reached = createDeferred();
+				const releaseGate = createDeferred();
+				const decide = autonomous.shouldAutonomouslyContinue;
+				const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+					reached.resolve();
+					await releaseGate.promise;
+					return decide(...args);
+				});
+				const rejectResume = createDeferred();
+				const resumeSpy =
+					outcome === "reject"
+						? vi.spyOn(fixture, "_resumeOwedAutonomousContinuation").mockImplementationOnce(() => {
+								reached.resolve();
+								return rejectResume.promise;
+							})
+						: undefined;
+				const releaseBash = createDeferred<{ exitCode: number }>();
+				const bash =
+					outcome === "foreground bash"
+						? session.executeBash("held", undefined, {
+								operations: { exec: () => releaseBash.promise },
+								transient: true,
+							})
+						: undefined;
+				const abort = new AbortController();
+				const finished = vi.fn();
+				const wait = () =>
+					outcome === "cancel wait"
+						? session.waitForRlmQuiescence(abort.signal).then(() => session.getAutonomousStatus())
+						: waitForHeadlessCompletion(session, { waitForRlmQuiescence: true });
+				let completion = outcome === "late wait" ? undefined : wait();
+				let observed = completion?.then(finished, finished);
+				try {
+					if (completion) {
+						await setImmediate();
+						expect(session.hasPendingAdmissionWaiters).toBe(true);
+					}
+					deliver(false);
+					if (outcome !== "disabled") {
+						await reached.promise;
+						if (!completion) {
+							completion = wait();
+							observed = completion.then(finished, finished);
+						}
+						if (bash) {
+							// The foreground command keeps the wait parked after the background notification.
+							await setImmediate();
+							expect(session.hasPendingAdmissionWaiters).toBe(true);
+							releaseBash.resolve({ exitCode: 0 });
+							await bash;
+						}
+						// Drain checkpoint promise reactions while the gate is still held.
+						await setImmediate();
+						expect(finished, "headless wait finished before the gate decided").not.toHaveBeenCalled();
+					}
+
+					if (outcome === "dispose" || outcome === "user stop" || outcome === "cancel wait") {
+						if (outcome === "dispose") session.dispose();
+						else if (outcome === "user stop") session.requestAbort({ userStop: true, persistUserStop: false });
+						else abort.abort();
+						await expect(completion).rejects.toThrow("RLM quiescence wait cancelled");
+						expect(session.hasPendingAdmissionWaiters).toBe(false);
+					} else {
+						if (outcome === "reject") rejectResume.reject(new Error("autonomous resume failed"));
+						else releaseGate.resolve();
+						const continued = outcome === "fail" || outcome === "foreground bash" || outcome === "late wait";
+						await expect(completion).resolves.toMatchObject({ continuationsUsed: continued ? 1 : 0 });
+						expect(getAssistantTexts(harness)).toEqual(
+							continued ? ["Initial turn.", "Continued after gate."] : ["Initial turn."],
+						);
+					}
+				} finally {
+					const resumed = fixture._autonomousContinuationResumeTask;
+					session.dispose();
+					releaseGate.resolve();
+					rejectResume.resolve();
+					releaseBash.resolve({ exitCode: 0 });
+					try {
+						await bash;
+						await resumed;
+						await observed;
+					} finally {
+						gate.mockRestore();
+						resumeSpy?.mockRestore();
+					}
+				}
+			} finally {
+				await provisioner.dispose({ snapshot: false });
+			}
+		},
+	);
 
 	it("feeds failing autonomous gate output back into the session", async () => {
 		const harness = await createHarness({
