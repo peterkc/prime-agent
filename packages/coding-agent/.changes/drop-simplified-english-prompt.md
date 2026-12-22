@@ -1,0 +1,1 @@
+- Removed the built-in instruction to use simplified technical English ([peterkc/prime-agent#437](https://github.com/peterkc/prime-agent/issues/437)).

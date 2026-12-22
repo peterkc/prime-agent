@@ -20,13 +20,6 @@ const LONG_RUNNING_WORK_PROMPT = [
 const USER_PROGRESS_PROMPT =
 	"As the user-facing root agent, when work follows a plan, uses many subagents, or spans multiple turns, proactively give regular concise progress updates so the user does not have to ask. State the current plan, what has completed, any blockers, the proposed fixes, and the next actions. Lead with user-visible outcomes rather than internal process or gate names. Mention internal details only when they explain a blocker or decision. Send an update at meaningful milestones and before ending a turn while work is still running. Do not repeat unchanged status or interrupt short work with unnecessary updates.";
 
-const SIMPLIFIED_TECHNICAL_ENGLISH_PROMPT = [
-	"Use simplified technical English by default for user-facing prose.",
-	"Prefer short sentences, common words, and concrete verbs. State one main action or fact per sentence when practical. Use lists for steps or conditions.",
-	"Keep necessary technical terms, names, commands, code, paths, and exact quoted text unchanged. State uncertainty directly.",
-	"Treat this as clarity guidance, not a claim of formal ASD-STE100 compliance. Preserve a user-requested format, tone, terminology, and necessary precision.",
-].join("\n");
-
 const MONTY_BATCH_ROUTING =
 	"Call a single tool directly. Use monty for batches of tool calls, filtering results, or reading mounted files.";
 export const MONTY_ROUTING = `${MONTY_BATCH_ROUTING} When ipython is active, use it for edits, shell commands, packages, Python skills, MCP, data analysis, long-running work, or Python state that must persist.`;
@@ -106,8 +99,6 @@ export function buildRlmPrompt(options: RlmPromptOptions): string {
 		LONG_RUNNING_WORK_PROMPT,
 		"",
 		...(depth === 0 ? [USER_PROGRESS_PROMPT, ""] : []),
-		SIMPLIFIED_TECHNICAL_ENGLISH_PROMPT,
-		"",
 		`Working directory: ${cwd}`,
 		`Conversation log: ${messagesPath}`,
 		`Recursive agent depth: ${depth}`,
