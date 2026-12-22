@@ -539,8 +539,8 @@ it("AC-6: settled aborted cell reports isActiveCell=false for late host requests
 		const abort = new AbortController();
 		const run = manager.execute(
 			`import asyncio, rlm
-print("ENTERED", flush=True)
 try:
+    print("ENTERED", flush=True)
     await asyncio.Event().wait()
 except BaseException:
     reader, writer = await asyncio.open_connection("127.0.0.1", ${address.port})
