@@ -36,7 +36,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
 import { openHostedSession } from "../src/daemon/worker.ts";
 import ipython from "../src/ipython.ts";
@@ -1977,7 +1977,6 @@ await asyncio.sleep(0)
 
 		const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 		const dir = mkdtempSync(join(tmpdir(), "prime-proj-skill-e2e-"));
-		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 		const homeDir = join(dir, "home");
 		const agentDir = join(dir, "agent");
 		const productDir = join(dir, "product");
@@ -2149,11 +2148,6 @@ exec "${realUv}" "$@"
 			expect(res.status, res.stderr).toBe(0);
 		};
 
-		vi.stubEnv(ENV_AGENT_DIR, agentDir);
-		vi.stubEnv(ENV_PRODUCT_HOME, productDir);
-		vi.stubEnv(venvVariable, testVenv);
-		vi.stubEnv(pythonVariable, "");
-
 		const runCell = async (opts: {
 			cwd: string;
 			trusted: boolean;
@@ -2163,8 +2157,11 @@ exec "${realUv}" "$@"
 			sessionPath?: string;
 			mode?: "create" | "reopen";
 		}) => {
+			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+			vi.stubEnv(venvVariable, testVenv);
 			if (opts.customPython) vi.stubEnv(pythonVariable, opts.customPython);
-			else delete process.env[pythonVariable];
+			else vi.stubEnv(pythonVariable, undefined);
 			new ProjectTrustStore(agentDir).set(projectDir, opts.trusted);
 			const faux = fauxProvider();
 			const modelRuntime = await ModelRuntime.create({
@@ -2196,20 +2193,28 @@ exec "${realUv}" "$@"
 			}
 		};
 
-		return { productDir, projectDir, subDir, otherDir, projOnlyDir, flatSkillDir, runSetup, runCell };
+		const dispose = () => rmSync(dir, { recursive: true, force: true });
+
+		return { productDir, projectDir, subDir, otherDir, projOnlyDir, flatSkillDir, runSetup, runCell, dispose };
 	}
 
-	it("AC-7: trusted project skills (src and flat) import without setup, keep runtime packages ahead, and report missing deps plainly", async () => {
-		const { projectDir, subDir, projOnlyDir, flatSkillDir, runCell } = createOfflineSkillFixture();
+	describe("AC-7: project skills without kernel setup", () => {
+		let fixture: ReturnType<typeof createOfflineSkillFixture>;
+		beforeAll(() => {
+			fixture = createOfflineSkillFixture();
+		});
+		afterAll(() => {
+			fixture?.dispose();
+		});
 
-		// No kernel setup has been run: project-only src/ (using runtime dill) and flat skills import directly in a trusted hosted session.
-		const trustedRoot = await runCell({
-			cwd: projectDir,
-			trusted: true,
-			code: `import mcp, proj_only, flat_skill, rlm, sys
+		it("AC-7: trusted project skills (src and flat) import without setup, keep runtime packages ahead, and report missing deps plainly", async () => {
+			const trustedRoot = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				code: `import mcp, proj_only, flat_skill, rlm, sys
 from pathlib import Path
-proj_src = str((Path(${JSON.stringify(projOnlyDir)}) / "src").resolve())
-flat_root = str(Path(${JSON.stringify(flatSkillDir)}).resolve())
+proj_src = str((Path(${JSON.stringify(fixture.projOnlyDir)}) / "src").resolve())
+flat_root = str(Path(${JSON.stringify(fixture.flatSkillDir)}).resolve())
 runtime_root = str(Path(rlm.__file__).resolve().parents[1])
 resolved_path = [str(Path(p).resolve()) if p else "" for p in sys.path]
 site_idx = max(i for i, p in enumerate(resolved_path) if Path(p).name in ("site-packages", "dist-packages"))
@@ -2223,42 +2228,42 @@ try:
 except ModuleNotFoundError as exc:
     missing_err = f"{exc.name}|{exc}"
 f"{proj_only.value()}|{flat_skill.value()}|{mcp_shadowed}|{site_idx < runtime_idx < flat_idx < proj_idx}|{missing_err}"`,
+			});
+			expect(trustedRoot.isError, text(trustedRoot)).toBe(false);
+			expect(text(trustedRoot)).toContain(
+				"from-project-only:True|from-flat-project|False|True|definitely_missing_pkg_xyz|",
+			);
+			expect(text(trustedRoot)).not.toContain("not installed in the kernel environment");
 		});
-		expect(trustedRoot.isError, text(trustedRoot)).toBe(false);
-		expect(text(trustedRoot)).toContain(
-			"from-project-only:True|from-flat-project|False|True|definitely_missing_pkg_xyz|",
-		);
-		expect(text(trustedRoot)).not.toContain("not installed in the kernel environment");
 
-		// Trusted subdirectory discovers ancestor project skills without setup.
-		const trustedSub = await runCell({
-			cwd: subDir,
-			trusted: true,
-			code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+		it("AC-7: trusted subdirectory discovers ancestor project skills without setup", async () => {
+			const trustedSub = await fixture.runCell({
+				cwd: fixture.subDir,
+				trusted: true,
+				code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+			});
+			expect(trustedSub.isError, text(trustedSub)).toBe(false);
+			expect(text(trustedSub)).toContain("from-project-only:True|from-flat-project");
 		});
-		expect(trustedSub.isError, text(trustedSub)).toBe(false);
-		expect(text(trustedSub)).toContain("from-project-only:True|from-flat-project");
 
-		// Custom interpreter (PI_AGENT_KERNEL_PYTHON) also loads trusted project skills from sys.path.
-		const customInterp = await runCell({
-			cwd: projectDir,
-			trusted: true,
-			customPython: python,
-			code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+		it("AC-7: custom interpreter loads trusted project skills from sys.path without setup", async () => {
+			const customInterp = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				customPython: python,
+				code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+			});
+			expect(customInterp.isError, text(customInterp)).toBe(false);
+			expect(text(customInterp)).toContain("from-project-only:True|from-flat-project");
 		});
-		expect(customInterp.isError, text(customInterp)).toBe(false);
-		expect(text(customInterp)).toContain("from-project-only:True|from-flat-project");
-	});
 
-	it("AC-7: untrusted sessions add no project paths and refuse project-only skills", async () => {
-		const { projectDir, projOnlyDir, runCell } = createOfflineSkillFixture();
-
-		const untrusted = await runCell({
-			cwd: projectDir,
-			trusted: false,
-			code: `import sys
+		it("AC-7: untrusted sessions add no project paths and refuse project-only skills", async () => {
+			const untrusted = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: false,
+				code: `import sys
 from pathlib import Path
-proj_src = str((Path(${JSON.stringify(projOnlyDir)}) / "src").resolve())
+proj_src = str((Path(${JSON.stringify(fixture.projOnlyDir)}) / "src").resolve())
 in_path = any(p and str(Path(p).resolve()) == proj_src for p in sys.path)
 try:
     import proj_only
@@ -2266,75 +2271,84 @@ try:
 except ModuleNotFoundError:
     imported = "blocked"
 f"{in_path}|{imported}"`,
+			});
+			expect(untrusted.isError, text(untrusted)).toBe(false);
+			expect(text(untrusted)).toContain("False|blocked");
 		});
-		expect(untrusted.isError, text(untrusted)).toBe(false);
-		expect(text(untrusted)).toContain("False|blocked");
 	});
 
-	it("AC-7: trusted project skill overrides installed user skill of the same name while user copy wins elsewhere and setup installs no project skill", async () => {
-		const { productDir, projectDir, otherDir, runSetup, runCell } = createOfflineSkillFixture();
-		runSetup();
+	describe("AC-7: project skills after kernel setup", () => {
+		let fixture: ReturnType<typeof createOfflineSkillFixture>;
+		beforeAll(() => {
+			fixture = createOfflineSkillFixture();
+			fixture.runSetup();
+		});
+		afterAll(() => {
+			fixture?.dispose();
+		});
 
-		// Trusted project overrides the user skill installed editable in kernel-venv, and saved variables survive restart with project classes.
-		const sessionId = randomUUID();
-		const sessionPath = join(productDir, "sessions", `${sessionId}.jsonl`);
-		const inProject = await runCell({
-			cwd: projectDir,
-			trusted: true,
-			sessionId,
-			sessionPath,
-			mode: "create",
-			code: `import shared_skill, proj_only
+		it("AC-7: trusted project skill overrides installed user skill and revives saved project instances across reopen", async () => {
+			const sessionId = randomUUID();
+			const sessionPath = join(fixture.productDir, "sessions", `${sessionId}.jsonl`);
+			const inProject = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				sessionId,
+				sessionPath,
+				mode: "create",
+				code: `import shared_skill, proj_only
 pbox = proj_only.ProjBox(1)
 sbox = shared_skill.SharedBox(2)
 f"{shared_skill.value()}|{proj_only.value()}|{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}"`,
-		});
-		expect(inProject.isError, text(inProject)).toBe(false);
-		expect(text(inProject)).toContain("from-project|from-project-only:True|project-only:1|project:2");
+			});
+			expect(inProject.isError, text(inProject)).toBe(false);
+			expect(text(inProject)).toContain("from-project|from-project-only:True|project-only:1|project:2");
 
-		// Reopening the session restores both project-only and overridden skill instances before bootstrapCode runs.
-		const afterRestart = await runCell({
-			cwd: projectDir,
-			trusted: true,
-			sessionId,
-			sessionPath,
-			mode: "reopen",
-			code: `import os, proj_only, shared_skill
+			const afterRestart = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				sessionId,
+				sessionPath,
+				mode: "reopen",
+				code: `import os, proj_only, shared_skill
 env_leaked = "PI_AGENT_KERNEL_PROJECT_SKILL_PATHS" in os.environ
 f"{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}|{isinstance(pbox, proj_only.ProjBox)}|{isinstance(sbox, shared_skill.SharedBox)}|{env_leaked}"`,
+			});
+			expect(afterRestart.isError, text(afterRestart)).toBe(false);
+			expect(text(afterRestart)).not.toContain("Failed to revive");
+			expect(text(afterRestart)).toContain("project-only:1|project:2|True|True|False");
 		});
-		expect(afterRestart.isError, text(afterRestart)).toBe(false);
-		expect(text(afterRestart)).not.toContain("Failed to revive");
-		expect(text(afterRestart)).toContain("project-only:1|project:2|True|True|False");
 
-		// Elsewhere (outside the project), the user copy wins and project-only skills were NOT installed by kernel setup.
-		const elsewhere = await runCell({
-			cwd: otherDir,
-			trusted: true,
-			code: `import shared_skill
+		it("AC-7: outside the project the installed user skill wins and project-only skills are absent", async () => {
+			const elsewhere = await fixture.runCell({
+				cwd: fixture.otherDir,
+				trusted: true,
+				code: `import shared_skill
 try:
     import proj_only
     p = "leaked"
 except ModuleNotFoundError:
     p = "absent"
 f"{shared_skill.value()}|{p}"`,
+			});
+			expect(elsewhere.isError, text(elsewhere)).toBe(false);
+			expect(text(elsewhere)).toContain("from-user|absent");
 		});
-		expect(elsewhere.isError, text(elsewhere)).toBe(false);
-		expect(text(elsewhere)).toContain("from-user|absent");
 
-		// Untrusted inside the project also falls back to the user copy and blocks project-only skills.
-		const untrusted = await runCell({
-			cwd: projectDir,
-			trusted: false,
-			code: `import shared_skill
+		it("AC-7: untrusted session inside the project falls back to installed user skill and blocks project-only skills", async () => {
+			const untrusted = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: false,
+				code: `import shared_skill
 try:
     import proj_only
     p = "unexpected"
 except ModuleNotFoundError:
     p = "blocked"
 f"{shared_skill.value()}|{p}"`,
+			});
+			expect(untrusted.isError, text(untrusted)).toBe(false);
+			expect(text(untrusted)).toContain("from-user|blocked");
 		});
-		expect(untrusted.isError, text(untrusted)).toBe(false);
-		expect(text(untrusted)).toContain("from-user|blocked");
 	});
 });
