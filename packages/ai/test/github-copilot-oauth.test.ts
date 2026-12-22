@@ -1,3 +1,4 @@
+import { Server } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loginAnthropic, refreshAnthropicToken } from "../src/utils/oauth/anthropic.js";
 import { loginGitHubCopilot } from "../src/utils/oauth/github-copilot.js";
@@ -265,9 +266,21 @@ function getJsonBody(init?: RequestInit): Record<string, string> {
 describe.sequential("Anthropic OAuth", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
 	});
 
 	it("keeps the localhost redirect_uri for manual callback login", async () => {
+		// Another process can hold the registered port 53692, so bind a free port instead.
+		type Listen = (port: number, host: string, onListening: () => void) => Server;
+		const listen = Server.prototype.listen as Listen;
+		const listenSpy = vi.spyOn(Server.prototype as { listen: Listen }, "listen").mockImplementation(function (
+			this: Server,
+			_port,
+			host,
+			onListening,
+		) {
+			return listen.call(this, 0, host, onListening);
+		});
 		let authUrl = "";
 		const requests: Record<string, string>[] = [];
 		vi.stubGlobal(
@@ -294,6 +307,7 @@ describe.sequential("Anthropic OAuth", () => {
 			},
 		});
 
+		expect(listenSpy).toHaveBeenCalledExactlyOnceWith(53692, expect.any(String), expect.any(Function));
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).toMatchObject({
 			grant_type: "authorization_code",
