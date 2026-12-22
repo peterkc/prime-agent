@@ -335,6 +335,8 @@ it.each([
 	["model_not_found", ["This model is unavailable.", "Choose a different model."], false, "invalid_request"],
 	["invalid_request", ["Prompt is too long"], true, "invalid_request"],
 	["server_error", ["API Error: Opus 5.6's safeguards flagged this session"], false, "safety"],
+	["unknown", ["API Error: Opus 5.6's safeguards flagged this session"], false, "safety"],
+	["server_error", ["This model's safeguards flagged this message."], false, "safety"],
 ] as const)("#408: preserves Claude Code error text for %s", async (error, text, overflow, kind) => {
 	const f = fixture(async function* () {
 		yield { type: "assistant", error, message: { content: text.map((text) => ({ type: "text", text })) } };

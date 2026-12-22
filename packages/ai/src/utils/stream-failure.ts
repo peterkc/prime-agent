@@ -68,7 +68,7 @@ export function streamFailureMessage(info: StreamFailureInfo, detail?: string): 
 }
 
 function isClaudeSafeguardBlock(message: string | undefined): boolean {
-	return typeof message === "string" && /\bsafeguards flagged this session\b/.test(message);
+	return typeof message === "string" && /\bsafeguards flagged this (?:session|message)\b/.test(message);
 }
 
 export function classifyStreamFailure(
@@ -93,14 +93,15 @@ export function classifyStreamFailure(
 		return "invalid_request";
 	}
 	if (type.includes("malformed")) return "malformed_response";
+	// Claude may label a safeguard block as a generic or unknown error instead of a refusal.
+	if (isClaudeSafeguardBlock(providerMessage)) return "safety";
 	if (
 		type.includes("api_error") ||
 		type.includes("server_error") ||
 		type.includes("unavailable") ||
 		(status !== undefined && status >= 500)
 	) {
-		// Claude may use a generic API error instead of a refusal for a safeguards block.
-		return isClaudeSafeguardBlock(providerMessage) ? "safety" : "server_error";
+		return "server_error";
 	}
 	return "unknown";
 }
