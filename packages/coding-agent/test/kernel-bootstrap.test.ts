@@ -192,6 +192,16 @@ function installFakeUv(): string {
 	return logPath;
 }
 
+async function failSetup(uvBody: string): Promise<string> {
+	installFakeUv();
+	writeExecutable(join(tempDir, "bin", "uv"), `#!/bin/sh\n${uvBody}\n`);
+	process.env.PRIME_AGENT_KERNEL_VENV = join(tempDir, "kernel-venv");
+	return ensureKernelPython().then(
+		() => "resolved",
+		(error: Error) => error.message,
+	);
+}
+
 describe("kernel bootstrap", () => {
 	beforeEach(async () => {
 		runtimeIdentity = await resolveRuntimeIdentity();
@@ -572,6 +582,56 @@ describe("kernel bootstrap", () => {
 		} else {
 			await expect(ensureKernelPython(options)).resolves.toBe(overridePython);
 		}
+	});
+
+	it.each([
+		{
+			name: "appends stderr without colors",
+			uv: "printf '\\033[31merror: boom\\033[0m\\r\\n' >&2; exit 2",
+			end: "exit code 2:\nerror: boom",
+		},
+		{ name: "keeps the old text for empty stderr", uv: "echo ignored; exit 2", end: "exit code 2" },
+		{
+			name: "masks the credentials of an index URL",
+			uv: `cat >&2 <<'END'
+error: invalid value 'http://user:FAKE/p@w#1 '"\`x@127.0.0.1:1/simple': invalid port number
+END
+exit 2`,
+			end: "exit code 2:\nerror: invalid value 'http://***@127.0.0.1:1/simple': invalid port number",
+		},
+		{ name: "names the signal", uv: "echo dying >&2; kill -TERM $$", end: "signal SIGTERM:\ndying" },
+		{
+			name: "does not wait for a grandchild holding stderr",
+			uv: 'sleep 30 & echo $! > "$HOME/grandchild"; echo held >&2; exit 2',
+			end: "exit code 2:\nheld",
+		},
+	])("setup failure $name (peterkc/prime-agent#400)", async ({ uv, end }) => {
+		try {
+			await expect(failSetup(uv)).resolves.toContain(`python install 3.14 failed with ${end}\nFirst-time setup`);
+		} finally {
+			const pidFile = join(tempDir, "grandchild");
+			if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, "utf8")));
+		}
+	});
+
+	it("keeps only the last lines of a long setup stderr (peterkc/prime-agent#400)", async () => {
+		const message = await failSetup("seq -f 'line %g' 20000 >&2; exit 2");
+
+		expect(message).toContain("line 20000\nFirst-time setup");
+		expect(message).not.toContain("line 1\n");
+		expect(message.length).toBeLessThan(5000);
+	});
+
+	it("drops a URL that the stderr limit cuts before its password (peterkc/prime-agent#400)", async () => {
+		// 4,096 characters are kept: the padding puts the cut between "://" and the password.
+		const url = "http://user:FAKEPASS@127.0.0.1/simple";
+		const afterCut = "FAKEPASS@127.0.0.1/simple\n".length;
+		const message = await failSetup(
+			`echo '${url}' >&2; printf '%${4096 - afterCut - 5}s' x | tr ' ' x >&2; printf '\\nend\\n' >&2; exit 2`,
+		);
+
+		expect(message).toContain("x\nend\nFirst-time setup");
+		expect(message).not.toContain("FAKEPASS");
 	});
 
 	it("resolves the venv python under Scripts\\python.exe on win32 (uv layout)", () => {

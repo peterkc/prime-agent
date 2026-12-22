@@ -182,7 +182,11 @@ describe("Windows kernel subprocesses", () => {
 
 		const call = spawn.mock.calls.at(-1);
 		expect(call?.[0]).toBe(process.env.ComSpec ?? "cmd.exe");
-		expect(call?.[2]).toMatchObject({ windowsHide: true, windowsVerbatimArguments: true, stdio: "ignore" });
+		expect(call?.[2]).toMatchObject({
+			windowsHide: true,
+			windowsVerbatimArguments: true,
+			stdio: ["ignore", "ignore", "pipe"],
+		});
 		expect(Object.values(call?.[2]?.env ?? {})).toContain(uv);
 	});
 
