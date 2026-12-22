@@ -2064,6 +2064,7 @@ export class AgentSession {
 	private _repliedToParentSinceTask: boolean | undefined;
 	private _parentReplyCount = 0;
 	private _rlmSpawnRun?: RlmChildRun;
+	private _rlmParentFollowUpConsumed = false;
 	private _rlmFollowUpError?: string;
 	private _subagentRuntimeHost?: SubagentRuntimeHost;
 	// Shared by children charged to the same assistant; excludes usage not yet attributed on disk.
@@ -5312,6 +5313,10 @@ export class AgentSession {
 			}
 		}
 
+		// Retries and post-compaction continuations do not redeliver the parent message.
+		if (event.type === "agent_start" && !this._agentStartContinues) {
+			this._rlmParentFollowUpConsumed = false;
+		}
 		if (event.type === "message_start" && startsAgentRun(event.message)) {
 			this._overflowRecovery = "idle";
 		}
@@ -5335,6 +5340,10 @@ export class AgentSession {
 
 		if (event.type === "message_end") {
 			if (event.message.role === "custom") {
+				const spawn = this._rlmSpawnRun;
+				if (spawn?.parentTaskAccepted && this._isRlmParentFollowUp(spawn, event.message)) {
+					this._rlmParentFollowUpConsumed = true;
+				}
 				this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
 					event.message.content,
@@ -5440,7 +5449,6 @@ export class AgentSession {
 			}
 			this._recordRlmFollowUpError(
 				msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
-				event.messages,
 			);
 			this._finishActiveRetryWithFailure(msg);
 			this._resolveRetry();
@@ -8349,9 +8357,10 @@ export class AgentSession {
 				} finally {
 					for (const action of actions) {
 						if (action.lifecycle.state === "failed") {
-							this._recordRlmFollowUpError(action.lifecycle.error.message, [
+							this._recordRlmFollowUpError(
+								action.lifecycle.error.message,
 								primaryDeliveryRecord(action).message,
-							]);
+							);
 						}
 						const retainedCancelledDispatch =
 							action.lifecycle.state === "cancelled" &&
@@ -13618,15 +13627,16 @@ export class AgentSession {
 		};
 	}
 
-	private _recordRlmFollowUpError(error: string | undefined, messages: readonly AgentMessage[] = []): void {
+	private _recordRlmFollowUpError(error: string | undefined, actionMessage?: AgentMessage): void {
 		if (this._rlmDepth === 0) return;
 		const spawn = this._rlmSpawnRun;
 		// A follow-up can run while the spawn is still waiting for quiescence.
-		// Only count a turn in that window if it actually consumed a message from the parent.
+		// Use the action's own message if it failed before delivery.
 		if (
 			!spawn ||
 			spawn.status === "done" ||
-			(spawn.parentTaskAccepted && messages.some((message) => this._isRlmParentFollowUp(spawn, message)))
+			(spawn.parentTaskAccepted &&
+				(actionMessage ? this._isRlmParentFollowUp(spawn, actionMessage) : this._rlmParentFollowUpConsumed))
 		) {
 			this._rlmFollowUpError = error;
 		}
@@ -13683,7 +13693,7 @@ export class AgentSession {
 				session_name: daemonChild?.sessionName ?? run.session?.sessionName ?? run.sessionName,
 				session_dir: run.sessionDir,
 				status: status === "done" ? "completed" : status === "error" ? "error" : "running",
-				...this._rlmRegistryExtrasFromSnapshot(this._rlmChildSnapshotForRun(run)),
+				...this._rlmRegistryExtrasFromSnapshot(this._rlmChildSnapshotForRun(run, run.session, status)),
 			});
 			recorded.add(run.id);
 		}
@@ -13702,7 +13712,7 @@ export class AgentSession {
 			}
 			const status = this._reportedRlmChildStatus(retainedRun, childSession);
 			const extrasSnapshot = retainedRun
-				? this._rlmChildSnapshotForRun(retainedRun, childSession)
+				? this._rlmChildSnapshotForRun(retainedRun, childSession, status)
 				: this._rlmChildSnapshotForSession(childId, childSession);
 			subagents.push({
 				rlm_child_id: childId,
@@ -13911,11 +13921,13 @@ export class AgentSession {
 		}
 		if (signal.aborted || run.status !== "done" || run.detachedDeletion) return;
 		const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
-		if (!child?._hasRlmFollowUpWork()) return;
-		try {
-			await child._waitForRlmQuiescence(signal, "collect");
-		} catch (error) {
-			if (!(error instanceof RlmQuiescenceWaitCancelledError)) throw error;
+		while (!signal.aborted && child?._hasRlmFollowUpWork()) {
+			try {
+				await child._waitForRlmQuiescence(signal, "collect");
+			} catch (error) {
+				if (!(error instanceof RlmQuiescenceWaitCancelledError)) throw error;
+				// A child or descendant abort cancels this wait, not the collect deadline.
+			}
 		}
 		// Disposal can wake the wait before a concurrent delete publishes its receipt.
 		if (!signal.aborted) await this._deletingRlmChildren.get(run.id)?.promise.catch(() => undefined);
@@ -13945,7 +13957,8 @@ export class AgentSession {
 	private _rlmCollectEntryForRun(run: RlmChildRun): RlmCollectResultEntry {
 		const child = run.session ?? this._rlmChildSessions.get(run.id)?.session;
 		const snapshot = this._rlmChildSnapshotForRun(run, child);
-		const status = this._reportedRlmChildStatus(run, child);
+		// A retained child's disposal can finish its work before the delete receipt is published.
+		const status = this._deletingRlmChildren.has(run.id) ? "running" : this._reportedRlmChildStatus(run, child);
 		return {
 			rlm_child_id: snapshot.id,
 			session_name: snapshot.sessionName,
@@ -14440,11 +14453,17 @@ export class AgentSession {
 	private _rlmChildSnapshotForRun(
 		run: RlmChildRun,
 		child = run.session ?? this._rlmChildSessions.get(run.id)?.session,
+		activityStatus = run.status,
 	): RlmChildAgentSnapshot {
 		return {
 			...this._rlmChildStableSnapshotForRun(run, child),
 			lastActivityAt: run.lastActivityAt,
-			activityStaleMs: rlmActivityStaleMs(run.status, run.activity, run.lastActivityAt, run.lastActivityMonotonicAt),
+			activityStaleMs: rlmActivityStaleMs(
+				activityStatus,
+				run.activity,
+				run.lastActivityAt,
+				run.lastActivityMonotonicAt,
+			),
 		};
 	}
 

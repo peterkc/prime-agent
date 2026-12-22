@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentSessionMessage } from "../src/core/agent-messages.js";
 import { AgentSession } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import * as compaction from "../src/core/compaction/compaction.js";
 import { convertToLlm } from "../src/core/messages.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { createRlmCollectHostHandler, type SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
@@ -172,17 +173,28 @@ describe("rlm.collect typed fan-in", () => {
 		const parent = makeParent();
 		const { id, child } = await settledChild(parent);
 		const gate = gateAnswer(child);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
 		try {
 			await sendFollowUp(parent, child);
 			await gate.started;
-			expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "running" }]);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: "running", activity_stale_ms: undefined },
+			]);
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: "running", activity_stale_ms: 10 * 60_000 },
+			]);
 			expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
 				{ status: "running", settled: false },
 			]);
 		} finally {
+			vi.useRealTimers();
 			gate.finish(streamAnswer("follow-up answer"));
 			await child.waitForIdle();
 		}
+		const [completed] = (await parent.listRlmSubagents()).subagents;
+		expect(completed.status).toBe("completed");
+		expect(completed.activity_stale_ms).toBeUndefined();
 	});
 
 	it.each([
@@ -230,6 +242,71 @@ describe("rlm.collect typed fan-in", () => {
 			vi.useRealTimers();
 			gate.finish(streamAnswer("after the deadline"));
 			await child.waitForIdle();
+		}
+	});
+
+	async function queueStoppedFollowUp(parent: AgentSession, child: AgentSession) {
+		child.requestAbort({ userStop: true, persistUserStop: false });
+		const followUp = parentFollowUp(parent, child);
+		expect(await child.queueAgentMessagePrompt(followUp.content, "followUp", followUp)).toBe(true);
+		expect(child.isUserStopped).toBe(true);
+		expect(child.hasPendingAdmissionWaiters).toBe(false);
+	}
+
+	it.each([false, true])(
+		"peterkc/prime-agent#416 removes timed-out collect waiters (grandchild: %s)",
+		async (nested) => {
+			const parent = makeParent();
+			const { id, child } = await settledChild(parent);
+			const waiting = nested ? (await settledChild(child)).child : child;
+			await queueStoppedFollowUp(nested ? child : parent, waiting);
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+			try {
+				const collected = parent.collectRlmChildren([id], 100);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(waiting.hasPendingAdmissionWaiters).toBe(true);
+				await vi.advanceTimersByTimeAsync(100);
+				expect((await collected).results).toMatchObject([{ status: "running", settled: false }]);
+				expect(waiting.hasPendingAdmissionWaiters).toBe(false);
+				expect(child.hasPendingAdmissionWaiters).toBe(false);
+			} finally {
+				vi.useRealTimers();
+				waiting.resumeQueuedWork();
+				await parent.waitForRlmQuiescence();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#416 keeps collecting after a grandchild aborts with queued work", async () => {
+		const parent = makeParent();
+		const { id, child } = await settledChild(parent);
+		const { child: grandchild } = await settledChild(child);
+		await queueStoppedFollowUp(child, grandchild);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		const collected = parent.collectRlmChildren([id], 100);
+		const returned = vi.fn();
+		void collected.then(returned, returned);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(grandchild.hasPendingAdmissionWaiters).toBe(true);
+			grandchild.requestAbort();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(returned).not.toHaveBeenCalled();
+			grandchild.resumeQueuedWork();
+			await parent.waitForRlmQuiescence();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(returned).toHaveBeenCalledWith({
+				results: [expect.objectContaining({ status: "done", settled: true })],
+			});
+		} finally {
+			grandchild.resumeQueuedWork();
+			try {
+				await vi.advanceTimersByTimeAsync(100);
+				await collected;
+			} finally {
+				vi.useRealTimers();
+				await parent.waitForRlmQuiescence();
+			}
 		}
 	});
 
@@ -316,6 +393,79 @@ describe("rlm.collect typed fan-in", () => {
 		]);
 	});
 
+	it.each([
+		{ name: "reports a follow-up error after retry exhaustion", fault: "overloaded_error", recovery: false },
+		{ name: "clears a follow-up overflow after compaction", fault: "prompt is too long", recovery: true },
+	])("peterkc/prime-agent#416 $name before spawn bookkeeping settles", async ({ fault, recovery }) => {
+		const parent = makeParent();
+		const started = deferred<void>();
+		const reply = deferred<ReturnType<typeof streamAnswer>>();
+		parent.agent.streamFn = (_model, context) => {
+			if (userText(context).includes("spawn task")) {
+				started.resolve();
+				return reply.promise;
+			}
+			return streamAnswer("notice consumed");
+		};
+		const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+		const summarize = vi.spyOn(compaction, "compact").mockImplementation(async (preparation) => ({
+			summary: "compacted spawn history",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		let attempts = 0;
+		let unrelatedTurn: Promise<boolean> | undefined;
+		const recoveryEvents: string[] = [];
+		try {
+			await started.promise;
+			const child = parent.getRlmChildSession(id);
+			if (!child) throw new Error("Expected the spawned child session");
+			child.settingsManager.applyOverrides({
+				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, provider: { waitForUsage: { enabled: false } } },
+				compaction: { enabled: true, keepRecentTokens: 1 },
+			});
+			child.agent.streamFn = (_model, context) => {
+				if (userText(context) === "independent input") return streamAnswer("independent answer");
+				attempts++;
+				return recovery && attempts === 2 ? streamAnswer("recovered") : streamAnswer("", { error: fault });
+			};
+			const unsubscribe = child.subscribe((event) => {
+				if (event.type === "auto_retry_end") {
+					recoveryEvents.push(`retry:${event.success}`);
+					unrelatedTurn = child.followUp("independent input");
+				}
+				if (event.type === "compaction_end" && event.result) recoveryEvents.push(event.reason);
+			});
+			try {
+				const followUp = parentFollowUp(parent, child);
+				expect(await child.queueAgentMessagePrompt(followUp.content, "followUp", followUp)).toBe(true);
+				reply.resolve(streamAnswer("spawn task done"));
+				await parent.waitForRlmQuiescence();
+				expect(attempts).toBe(2);
+				expect(recoveryEvents).toEqual(recovery ? ["overflow"] : ["retry:false"]);
+				if (!recovery) {
+					expect(await unrelatedTurn).toBe(true);
+					expect(child.getLastAssistantText()).toBe("independent answer");
+				}
+				expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+					{ status: recovery ? "done" : "error", settled: true, error: recovery ? undefined : fault },
+				]);
+				expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+					{ status: recovery ? "completed" : "error" },
+				]);
+			} finally {
+				unsubscribe();
+			}
+		} finally {
+			reply.resolve(streamAnswer("spawn task done"));
+			try {
+				await parent.waitForRlmQuiescence();
+			} finally {
+				summarize.mockRestore();
+			}
+		}
+	});
+
 	it("peterkc/prime-agent#416 tracks a second follow-up after the first fails", async () => {
 		const parent = makeParent();
 		const { id, child } = await settledChild(parent);
@@ -387,6 +537,40 @@ describe("rlm.collect typed fan-in", () => {
 			gate.finish(streamAnswer("released on cleanup"));
 			await child.waitForIdle();
 		}
+	});
+
+	it("peterkc/prime-agent#416 reports unsettled at a collect deadline before a delete receipt", async () => {
+		const parent = makeParent();
+		const { id, child } = await settledChild(parent);
+		const gate = gateAnswer(child);
+		const disposed = deferred<void>();
+		const cleanup = deferred<void>();
+		const unregister = child.registerDisposeCallback(() => {
+			disposed.resolve();
+			return cleanup.promise;
+		});
+		let deleting: ReturnType<AgentSession["deleteRlmSubagent"]> | undefined;
+		try {
+			await sendFollowUp(parent, child);
+			await gate.started;
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+			const collected = parent.collectRlmChildren([id], 100);
+			deleting = parent.deleteRlmSubagent(id);
+			await disposed.promise;
+			await vi.advanceTimersByTimeAsync(100);
+			expect((await collected).results).toMatchObject([{ status: "running", settled: false }]);
+			await expect(parent.collectRlmChildren([id], 0)).rejects.toThrow("No direct RLM child matches");
+		} finally {
+			vi.useRealTimers();
+			unregister();
+			gate.finish(streamAnswer("released on cleanup"));
+			cleanup.resolve();
+			await deleting;
+			await child.waitForIdle();
+		}
+		expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+			{ status: "cancelled", settled: true },
+		]);
 	});
 
 	it.each([false, true])(

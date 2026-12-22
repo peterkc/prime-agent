@@ -167,7 +167,7 @@ End the turn instead of waiting for completion. Children send requested answers 
 
 The TypeScript parent maintains the authoritative direct-child registry. `await rlm.list_subagents()` returns stable child IDs, active-session IDs when daemon-backed, session IDs, names, directories, and a `running`, `completed`, or `error` status.
 
-For a live child, status includes queued or active follow-up work and any descendants it is still waiting for. The durable registry records the initial run, not later turns. A passive child without a live session still uses the durable registry status.
+A live child remains `running` while it has queued or active follow-up work, a live background `bash()` handle, or descendants still working. After a user stops a child, queued work and deferred child notices can keep it `running` until input resumes. The durable registry records the initial run, not later turns. A passive child without a live session still uses the durable registry status.
 
 `await rlm.collect(targets, timeout_ms=...)` reports live follow-up status for children with a run record. It uses `done` for successful completion. When the timeout expires, children still working are returned as unsettled. A restored child without a run record is listed but cannot be collected. Follow-ups do not create new terminal notices.
 
