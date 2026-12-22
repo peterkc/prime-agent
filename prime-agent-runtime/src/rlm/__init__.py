@@ -322,7 +322,11 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
 
 
 async def list_subagents() -> list[RLMSubagent]:
-    """List direct RLM children retained by the current parent session."""
+    """List direct RLM children retained by the current parent session.
+
+    Live children are running while follow-up work is queued or active.
+    When the work settles, they are completed or error.
+    """
     payload = await host_request("rlm.list_subagents")
     entries = payload.get("subagents")
     if not isinstance(entries, list):
@@ -398,15 +402,15 @@ async def collect(
     """Collect typed results from direct RLM children.
 
     ``targets`` selects children: spawn handles, subagent rows, name strings,
-    or a list mixing all three. ``None`` (or an empty list) selects every
-    direct child that is not being deleted.
+    or a list mixing all three. ``None`` (or an empty list) selects direct
+    children with a run record that are not being deleted. A restored child
+    without a run record can be listed but not collected.
 
-    ``timeout_ms`` bounds the wait for the selected children to settle:
-    0 returns a non-blocking snapshot immediately; a positive value blocks
-    only this kernel call until the runs settle or the timeout elapses —
-    a timeout returns current snapshots, never an error, and the parent
-    session is never steered. Completed children keep their result until
-    deleted, so a later ``collect`` re-reads them without waiting.
+    ``timeout_ms`` bounds the wait for current work, including follow-ups.
+    Zero returns a snapshot immediately. A positive timeout blocks only
+    this kernel call. It returns current snapshots when the work settles
+    or the timeout elapses, without steering the parent session. A child
+    still working at the deadline is unsettled.
     """
     if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
         raise TypeError("timeout_ms must be a non-negative int")

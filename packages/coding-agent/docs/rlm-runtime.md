@@ -117,6 +117,7 @@ rlm
 spawn(prompt: str, *, name: str, model: str | None = None, thinking: str | None = None)
 find_models(query: str = "", limit: int = 8)
 list_subagents()
+collect(targets = None, *, timeout_ms: int = 0)
 delete_subagent(selector)
 host_request(request_type: str, payload: dict | None = None)
 RLMSpawnHandle
@@ -164,7 +165,11 @@ End the turn instead of waiting for completion. Children send requested answers 
 
 ## Parent-Scoped Sub-Agent Registry
 
-The TypeScript parent maintains the authoritative direct-child registry. `await rlm.list_subagents()` returns stable child IDs, active-session IDs when daemon-backed, session IDs, names, directories, and running/completed status.
+The TypeScript parent maintains the authoritative direct-child registry. `await rlm.list_subagents()` returns stable child IDs, active-session IDs when daemon-backed, session IDs, names, directories, and a `running`, `completed`, or `error` status.
+
+For a live child, status includes queued or active follow-up work and any descendants it is still waiting for. The durable registry records the initial run, not later turns. A passive child without a live session still uses the durable registry status.
+
+`await rlm.collect(targets, timeout_ms=...)` reports live follow-up status for children with a run record. It uses `done` for successful completion. When the timeout expires, children still working are returned as unsettled. A restored child without a run record is listed but cannot be collected. Follow-ups do not create new terminal notices.
 
 This registry survives kernel restart, compaction, and parent restore. Successfully completed daemon-backed children are rehydrated from the parent artifact registry. Inline children remain inspectable in the current process but have no active-session ID.
 
