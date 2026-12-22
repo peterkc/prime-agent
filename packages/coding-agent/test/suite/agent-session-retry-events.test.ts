@@ -6,7 +6,9 @@ import {
 	fauxAssistantMessage,
 	fauxThinking,
 	fauxToolCall,
+	formatStreamFailureMessage,
 	type Model,
+	recordStreamFailure,
 	type ServiceTier,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -371,6 +373,38 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.eventsOfType("auto_retry_start").map((event) => event.attempt)).toEqual([1]);
 		expect(harness.eventsOfType("auto_retry_end").map((event) => event.success)).toEqual([false]);
 		expect(harness.session.isRetrying).toBe(false);
+	});
+
+	const safeguardBlock = "API Error: Opus 5.6's safeguards flagged this session";
+	it.each([
+		["api_error", "Internal server error", 3, 2],
+		["overloaded_error", "Provider overloaded", 3, 2],
+		["api_error", "Service unavailable after a safeguards update", 3, 2],
+		["api_error", `${safeguardBlock}. [category: trun`, 3, 1],
+		["api_error", safeguardBlock, 0, 1],
+	])("#408: %s (%s) with %i quick retries makes %i requests", async (type, reason, maxRetries, requests) => {
+		const harness = await createHarness({
+			settings: {
+				retry: {
+					enabled: true,
+					maxRetries,
+					baseDelayMs: 1,
+					provider: { waitForUsage: { enabled: true, baseDelayMs: 1 } },
+				},
+			},
+		});
+		harnesses.push(harness);
+		const error = Object.assign(new Error(reason), { error: { type, message: reason } });
+		const failure = fauxAssistantMessage("", {
+			stopReason: "error",
+			errorMessage: formatStreamFailureMessage(error),
+		});
+		recordStreamFailure({ provider: failure.provider, id: failure.model, api: failure.api }, failure, error);
+		harness.setResponses([failure, fauxAssistantMessage("recovered")]);
+
+		await harness.session.prompt("test");
+		expect(harness.faux.state.callCount).toBe(requests);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(requests - 1);
 	});
 
 	for (const kind of ["invalid_request", "refusal", "permission"] as const) {

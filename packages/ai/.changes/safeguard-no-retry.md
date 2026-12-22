@@ -1,0 +1,1 @@
+- Fixed Claude safeguard blocks being reported as server errors. The error still shows Claude’s reason.

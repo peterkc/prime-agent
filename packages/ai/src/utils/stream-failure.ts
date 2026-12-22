@@ -67,7 +67,15 @@ export function streamFailureMessage(info: StreamFailureInfo, detail?: string): 
 	return message;
 }
 
-export function classifyStreamFailure(providerErrorType?: string, status?: number): StreamFailureKind {
+function isClaudeSafeguardBlock(message: string | undefined): boolean {
+	return typeof message === "string" && /\bsafeguards flagged this (?:session|message)\b/.test(message);
+}
+
+export function classifyStreamFailure(
+	providerErrorType?: string,
+	status?: number,
+	providerMessage?: string,
+): StreamFailureKind {
 	const type = providerErrorType?.toLowerCase() ?? "";
 	if (type === "refusal") return "refusal";
 	if (/sensitive|safety|prohibited_content|blocklist|spii|recitation|content.?filter|guardrail|flagged/.test(type)) {
@@ -85,6 +93,8 @@ export function classifyStreamFailure(providerErrorType?: string, status?: numbe
 		return "invalid_request";
 	}
 	if (type.includes("malformed")) return "malformed_response";
+	// Claude may label a safeguard block as a generic or unknown error instead of a refusal.
+	if (isClaudeSafeguardBlock(providerMessage)) return "safety";
 	if (
 		type.includes("api_error") ||
 		type.includes("server_error") ||
@@ -166,7 +176,8 @@ function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; d
 	const retryAfterMs =
 		typeof err.retryAfterMs === "number" && err.retryAfterMs >= 0 ? err.retryAfterMs : parseRetryAfterMs(headers);
 
-	let kind = classifyStreamFailure(providerErrorType ?? error.message, status);
+	const detail = typeof bodyMessage === "string" ? bodyMessage : undefined;
+	let kind = classifyStreamFailure(providerErrorType ?? error.message, status, detail ?? error.message);
 	// Message text is too weak for these verdicts: without a structured type, only the status decides.
 	if ((kind === "auth" || kind === "permission") && providerErrorType === undefined) {
 		kind = classifyStreamFailure(undefined, status);
@@ -180,7 +191,7 @@ function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; d
 			requestId,
 			...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
 		},
-		detail: typeof bodyMessage === "string" ? bodyMessage : undefined,
+		detail: detail ?? (kind === "safety" && isClaudeSafeguardBlock(error.message) ? error.message : undefined),
 	};
 }
 

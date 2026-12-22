@@ -134,6 +134,20 @@ function createCacheUsageEvents(
 }
 
 describe("Anthropic raw SSE parsing", () => {
+	it("#408: reports a safeguard block in an api_error frame as safety, not a server error", async () => {
+		const message = "API Error: Opus 5.6's safeguards flagged this session (https://www.anthropic.com/legal/aup).";
+		const data = JSON.stringify({ type: "error", error: { type: "api_error", message } });
+		const result = await streamAnthropic(
+			getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5"),
+			{ messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+			{ client: createFakeAnthropicClient(createSseResponse([{ event: "error", data }])) },
+		).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.diagnostics?.[0]).toMatchObject({ details: { kind: "safety", providerErrorType: "api_error" } });
+		expect(result.errorMessage).toContain(message);
+		expect(result.errorMessage).not.toContain("Provider server error");
+	});
+
 	it.each([...malformedToolArguments, repairedToolArguments])(
 		"finalizes tool arguments %s (pi #10897)",
 		async (raw) => {

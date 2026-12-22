@@ -1,0 +1,1 @@
+- Fixed automatic retries after Claude blocks a session with its safeguards.
