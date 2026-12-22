@@ -12703,6 +12703,7 @@ export class AgentSession {
 					: undefined,
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {
+					this._notifySessionInputCheckpointChange();
 					this._maybeResumeGoalContinuationAfterRlmWork();
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				},
@@ -15795,13 +15796,15 @@ export class AgentSession {
 				this._retryAttempt = 0;
 				this._providerWait = undefined;
 				this._retryAuthFailureSources = [];
+				const finalError = error instanceof Error ? error.message : String(error);
 				this._emit({
 					type: "auto_retry_end",
 					success: false,
 					attempt,
-					finalError: error instanceof Error ? error.message : String(error),
+					finalError,
 					...(restoredModel ? { restoredModel } : {}),
 				});
+				this._recordRlmFollowUpError(finalError);
 				this._resolveRetry();
 			});
 		}, 0);
