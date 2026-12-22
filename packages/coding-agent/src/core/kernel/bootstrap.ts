@@ -7,13 +7,17 @@ import { stderr, stdin } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import stripAnsi from "strip-ansi";
 import { getPackageDir } from "../../config.js";
-import { isProcessAlive, spawnHidden } from "../../utils/child-process.js";
+import { isProcessAlive, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import { tryAcquireDirLock } from "../../utils/dir-lock.js";
+import { sanitizeBinaryOutput } from "../../utils/shell.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 
 const BOOTSTRAP_SCHEMA = 10;
 const PYTHON_VERSION = "3.14";
+// How much of a failed setup command's stderr is kept for its error message.
+const STDERR_TAIL_CHARS = 4096;
 const RUNTIME_REQUIREMENT = "prime-agent-runtime";
 // Serializes the kernel's user namespace so it can be revived across session
 // resume. Internal-only; intentionally not surfaced to the model as an import.
@@ -430,18 +434,23 @@ function run(command: string, args: string[], options: { stdio?: "ignore" | "inh
 		const batch = isBatchShim(command) ? buildBatchShimInvocation(command, args, env) : undefined;
 		const child = spawnHidden(batch ? (process.env.ComSpec ?? "cmd.exe") : command, batch?.args ?? args, {
 			env: batch?.env ?? env,
-			stdio: options.stdio ?? "ignore",
+			stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
 			...(batch ? { windowsVerbatimArguments: true } : {}),
 		});
-		child.on("error", reject);
-		child.on("exit", (code, signal) => {
+		let stderrTail = "";
+		child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+			stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+		});
+		// Not "close": a surviving grandchild can hold stderr open indefinitely.
+		waitForChildProcess(child).then((code) => {
 			if (code === 0) {
 				resolve();
 				return;
 			}
-			const reason = signal ? `signal ${signal}` : `exit code ${code}`;
-			reject(new Error(`${command} ${args.join(" ")} failed with ${reason}`));
-		});
+			const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
+			const detail = sanitizeBinaryOutput(stripAnsi(stderrTail)).replace(/\r/g, "").trim();
+			reject(new Error(`${command} ${args.join(" ")} failed with ${reason}${detail ? `:\n${detail}` : ""}`));
+		}, reject);
 	});
 }
 

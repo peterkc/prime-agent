@@ -1,0 +1,1 @@
+- Fixed Python kernel setup errors not saying why a setup command failed; they now include the end of its stderr ([peterkc/prime-agent#400](https://github.com/peterkc/prime-agent/issues/400)).
