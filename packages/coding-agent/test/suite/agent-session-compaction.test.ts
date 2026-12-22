@@ -709,7 +709,7 @@ describe("AgentSession compaction", () => {
 			...entries.slice(1).map(([k, v]) => `${k}: ${v}`.slice(0, 120)),
 		]);
 		expect(live).toContain(
-			"The scratch_index maps scratch-file names to their purpose so you can choose which files to reopen.",
+			"The scratch_index maps kernel names to their purpose so you can choose which values to reuse.",
 		);
 		expect(live).toContain("and 5 more");
 		expect(restored).not.toContain("scratch_index");
@@ -799,7 +799,7 @@ describe("AgentSession compaction", () => {
 			const [text] = blocks;
 			expect(text).toMatch(/dir\(\).*ipython/);
 			expect(text.length).toBeLessThanOrEqual(3000);
-			expect(text).not.toContain("maps scratch-file names");
+			expect(text).not.toContain("maps kernel names");
 			if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
 			if (mode === "listing timeout") {
 				expect(text).toMatch(/name listing is unavailable/i);

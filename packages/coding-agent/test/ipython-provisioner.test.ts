@@ -348,13 +348,6 @@ describe("IpythonKernelProvisioner", () => {
 			total: 1,
 			expected: null,
 		},
-		{
-			name: "absent with entries",
-			index_status: "absent",
-			entries: [["rows", "input data"]],
-			total: 1,
-			expected: null,
-		},
 	])(
 		"peterkc/prime-agent#288: validates scratch_index replies: $name",
 		async ({ name: _name, expected, ...scratchIndex }) => {

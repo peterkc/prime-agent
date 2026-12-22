@@ -37,9 +37,7 @@ export function kernelNotice(
 			lines.push("scratch_index was ignored: it must be a plain dict of str to str.");
 		else if (index?.total) {
 			if (entries.length)
-				lines.push(
-					"The scratch_index maps scratch-file names to their purpose so you can choose which files to reopen.",
-				);
+				lines.push("The scratch_index maps kernel names to their purpose so you can choose which values to reuse.");
 			lines.push("scratch_index:", ...entries);
 			if (index.total > entries.length) lines.push(`and ${index.total - entries.length} more`);
 		}
