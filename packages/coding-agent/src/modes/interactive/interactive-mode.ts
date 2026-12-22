@@ -3260,7 +3260,8 @@ export class InteractiveMode {
 			this.heartbeatCatalogPartial =
 				catalog.unavailableWorkers?.some((worker) => worker.activeSessionId === rootId) ?? false;
 			if (this.heartbeatCatalogPartial) this.armHeartbeatManagerFetchRetry();
-			else this.clearHeartbeatManagerFetchRetryTimer();
+			// A late answer must not cancel the retry that a newer failed fetch armed.
+			else if (seq === this.heartbeatCatalogSeq) this.clearHeartbeatManagerFetchRetryTimer();
 		}
 		this.heartbeatCatalog = catalog.heartbeats;
 		this.heartbeatCatalogFetchError = undefined;
@@ -12632,7 +12633,7 @@ export class InteractiveMode {
 				case "status": {
 					const heartbeat = await this.agentConnection.getHeartbeat();
 					this.patchConnectionState({ heartbeat: heartbeat ?? null });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showHeartbeat(heartbeat);
 					return;
 				}

@@ -87,6 +87,7 @@ function heartbeat(overrides: Partial<AgentCronJob> = {}): AgentCronJob {
 
 describe("interactive heartbeat management", () => {
 	it.each([
+		["status", undefined, "active"],
 		["--every 5m check the session", "set", "active"],
 		["pause", "paused", "paused"],
 		["resume", "resumed", "active"],
@@ -98,9 +99,14 @@ describe("interactive heartbeat management", () => {
 			const blockedFetch = createDeferred();
 			const updated = heartbeat({ status });
 			const mode = Object.assign(Object.create(InteractiveMode.prototype) as HeartbeatShortcutHarness, {
-				agentConnection: { setHeartbeat: vi.fn(async () => updated), updateHeartbeat: vi.fn(async () => updated) },
+				agentConnection: {
+					getHeartbeat: vi.fn(async () => updated),
+					setHeartbeat: vi.fn(async () => updated),
+					updateHeartbeat: vi.fn(async () => updated),
+				},
 				patchConnectionState: vi.fn(),
 				refreshHeartbeatCatalog: vi.fn(() => blockedFetch.promise),
+				showHeartbeat: vi.fn(),
 				showStatus: vi.fn(),
 				showError: vi.fn(),
 			});
@@ -109,7 +115,11 @@ describe("interactive heartbeat management", () => {
 				await vi.advanceTimersByTimeAsync(0);
 				expect(mode.refreshHeartbeatCatalog).toHaveBeenCalledOnce();
 				expect(mode.patchConnectionState).toHaveBeenCalledWith({ heartbeat: input === "clear" ? null : updated });
-				expect(mode.showStatus).toHaveBeenCalledWith(expect.stringContaining(`Heartbeat ${verb}`));
+				if (verb) {
+					expect(mode.showStatus).toHaveBeenCalledWith(expect.stringContaining(`Heartbeat ${verb}`));
+				} else {
+					expect(mode.showHeartbeat).toHaveBeenCalledWith(updated);
+				}
 				expect(mode.showError).not.toHaveBeenCalled();
 			} finally {
 				blockedFetch.resolve();
@@ -303,10 +313,11 @@ interface HeartbeatManagerOpenHarness {
 }
 
 interface HeartbeatShortcutHarness {
-	agentConnection: Pick<AgentConnection, "setHeartbeat" | "updateHeartbeat">;
+	agentConnection: Pick<AgentConnection, "getHeartbeat" | "setHeartbeat" | "updateHeartbeat">;
 	patchConnectionState(patch: { heartbeat: AgentCronJob | null }): void;
 	refreshHeartbeatCatalog(): Promise<void>;
 	handleHeartbeatCommand(text: string): Promise<void>;
+	showHeartbeat(job: AgentCronJob | undefined): void;
 	showStatus(message: string): void;
 	showError(message: string): void;
 }
@@ -711,6 +722,37 @@ describe("interactive heartbeat manager open (stale-while-revalidate)", () => {
 			expect(harness.heartbeatCatalog).toEqual([{ job: heartbeat() }]);
 			expect(harness.updateSubagentSummaryLine).not.toHaveBeenCalled();
 		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("peterkc/prime-agent#221 keeps a newer failed fetch's retry when an older fetch answers late", async () => {
+		vi.useFakeTimers();
+		const rows = [{ job: heartbeat() }];
+		const lateFetch = createDeferred<AgentConnectionHeartbeat[]>();
+		const listHeartbeats = vi
+			.fn<() => Promise<AgentConnectionHeartbeat[]>>()
+			.mockImplementationOnce(() => lateFetch.promise)
+			.mockRejectedValueOnce(new Error("worker recovering"))
+			.mockResolvedValue(rows);
+		const { harness } = makeOpenHarness({ listHeartbeats });
+		try {
+			harness.showHeartbeatManager();
+			await vi.advanceTimersByTimeAsync(HEARTBEAT_REFRESH_FETCH_TIMEOUT_MS + 10);
+			await vi.advanceTimersByTimeAsync(5_010);
+			expect(listHeartbeats).toHaveBeenCalledTimes(2);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeDefined();
+
+			lateFetch.resolve(rows);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(harness.heartbeatCatalog).toEqual(rows);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeDefined();
+
+			await vi.advanceTimersByTimeAsync(5_010);
+			expect(listHeartbeats).toHaveBeenCalledTimes(3);
+			expect(harness.heartbeatManagerFetchRetryTimer).toBeUndefined();
+		} finally {
+			harness.closeHeartbeatManager();
 			vi.useRealTimers();
 		}
 	});

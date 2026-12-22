@@ -241,8 +241,9 @@ RPC clients can use the same daemon-owned coordination features as the interacti
 `send_message` is refused in Cotal mode and has no mesh path. See [Mesh Agent Messaging](daemon.md#mesh-agent-messaging).
 
 On a partial global list, each `unavailableWorkers` entry contains `activeSessionId`, `error`,
-and `servedStale`. `servedStale` means the list includes cached rows for that worker. Otherwise its rows
-are missing. Complete lists and session-scoped lists omit this field. The TypeScript RPC client
+and `servedStale`. `servedStale` is `true` when the list includes cached rows for that worker. When it is
+`false`, the worker had no cached rows, or newer rows replaced all of them. Complete lists and
+session-scoped lists omit this field. The TypeScript RPC client
 exposes it through `listHeartbeatCatalog()`; `listHeartbeats()` still returns only the rows.
 
 Adding a schedule or heartbeat promotes an invocation-local RPC session to a resident daemon session so the scheduled work remains available after RPC stdin closes.
