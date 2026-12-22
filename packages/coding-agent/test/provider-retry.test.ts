@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, extractStreamFailureInfo, formatStreamFailureMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import {
 	completeWithProviderRetry,
@@ -14,7 +14,7 @@ import {
 	providerWaitPingDelay,
 } from "../src/core/provider-retry.js";
 
-function providerError(kind?: string): AssistantMessage {
+function providerError(error?: Error): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -30,9 +30,11 @@ function providerError(kind?: string): AssistantMessage {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "error",
-		errorMessage: "500 Internal Server Error",
+		errorMessage: error ? formatStreamFailureMessage(error) : "500 Internal Server Error",
 		timestamp: Date.now(),
-		diagnostics: kind ? [{ type: "provider_stream_failure", timestamp: Date.now(), details: { kind } }] : undefined,
+		diagnostics: error
+			? [{ type: "provider_stream_failure", timestamp: Date.now(), details: { ...extractStreamFailureInfo(error) } }]
+			: undefined,
 	};
 }
 
@@ -58,11 +60,17 @@ describe("completeWithProviderRetry", () => {
 	});
 
 	it.each([
-		{ kind: undefined, policy: { enabled: false, maxRetries: 3, baseDelayMs: 1, maxRetryDelayMs: 60_000 } },
-		{ kind: "safety", policy: { enabled: true, maxRetries: 3, baseDelayMs: 1, maxRetryDelayMs: 60_000 } },
-	])("PR#2472: single attempt when retries are disabled or the failure is permanent", async ({ kind, policy }) => {
-		const attempt = vi.fn(async () => providerError(kind));
-		const result = await completeWithProviderRetry(attempt, { policy });
+		["retries are disabled", false, undefined],
+		[
+			"Claude safeguards block the session",
+			true,
+			Object.assign(new Error("Opus 5.6's safeguards flagged this session"), { code: "api_error" }),
+		],
+	] as const)("#408: one completion call when %s", async (_name, enabled, error) => {
+		const attempt = vi.fn(async () => providerError(error));
+		const result = await completeWithProviderRetry(attempt, {
+			policy: { enabled, maxRetries: 3, baseDelayMs: 1, maxRetryDelayMs: 60_000 },
+		});
 		expect(result.stopReason).toBe("error");
 		expect(attempt).toHaveBeenCalledTimes(1);
 	});

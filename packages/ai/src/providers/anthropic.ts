@@ -404,7 +404,7 @@ function anthropicSseError(data: string, requestId?: string): StreamFailureError
 		detail = data;
 	}
 	const info = {
-		kind: classifyStreamFailure(errorType),
+		kind: classifyStreamFailure(errorType, undefined, detail),
 		providerErrorType: errorType,
 		requestId,
 		raw: truncateRawPayload(data),

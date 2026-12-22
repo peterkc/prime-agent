@@ -796,6 +796,9 @@ export class ClaudeSdkProvider {
 						}
 						if (m.type === "assistant" && m.error) {
 							const error = m.error;
+							const text = m.message.content
+								.flatMap((block) => (block.type === "text" ? [block.text] : []))
+								.join("\n");
 							// Claude owns login. Prime's one auth retry cannot refresh it.
 							const kind = [
 								"authentication_failed",
@@ -807,10 +810,7 @@ export class ClaudeSdkProvider {
 								? "permission"
 								: error === "model_not_found"
 									? "invalid_request"
-									: classifyStreamFailure(error);
-							const text = m.message.content
-								.flatMap((block) => (block.type === "text" ? [block.text] : []))
-								.join("\n");
+									: classifyStreamFailure(error, undefined, text);
 							throw new StreamFailureError(
 								error === "authentication_failed"
 									? loginError(profile)

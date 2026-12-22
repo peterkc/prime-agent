@@ -153,6 +153,20 @@ describe("extractStreamFailureInfo", () => {
 });
 
 describe("formatStreamFailureMessage", () => {
+	test.each(["HTTP error body", "message only"])("#408: preserves the Claude safeguard reason from %s", (shape) => {
+		const reason = "Claude Code returned an error result: API Error: Opus 5.6's safeguards flagged this session";
+		const error =
+			shape === "HTTP error body"
+				? Object.assign(new Error("500"), {
+						status: 500,
+						error: { type: "error", error: { type: "api_error", message: reason } },
+					})
+				: new Error(reason);
+		expect(extractStreamFailureInfo(error).kind).toBe("safety");
+		expect(formatStreamFailureMessage(error)).toContain(reason);
+		expect(formatStreamFailureMessage(error)).not.toContain("Provider server error");
+	});
+
 	test("condenses a classified SDK error to a one-liner instead of the raw payload", () => {
 		const sdkError = Object.assign(
 			new Error('401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'),
