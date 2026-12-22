@@ -1347,21 +1347,38 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(done["total"], total)
                 self.assertEqual(done["entries"], [[str(i), "x" * 120] for i in range(min(20, total))])
 
-    def test_read_scratch_index_ignores_non_string_namespace_keys(self):
-        import rlm.repl as repl
+    def test_read_scratch_index_ignores_str_subclass_namespace_key(self):
+        # peterkc/prime-agent#288
+        setup = """
+class HookedName(str):
+    def __eq__(self, other):
+        raise AssertionError("namespace comparison called the key hook")
 
-        key = mock.MagicMock()
-        ns = mock.MagicMock(spec=dict)
-        ns.items.return_value = [(key, {"bad": "ignored"})]
-        ns.get.return_value = None
-        with mock.patch.object(repl, "_send") as send:
-            asyncio.run(repl._handle_read_scratch_index({"id": "idx"}, ns))
-        self.assertEqual(send.call_args.args[0]["entries"], [])
-        self.assertEqual(send.call_args.args[0]["total"], 0)
-        self.assertEqual(send.call_args.args[0]["index_status"], "absent")
-        key.__eq__.assert_not_called()
-        key.__hash__.assert_not_called()
-        ns.get.assert_not_called()  # A hash lookup could call a key's hooks.
+    def __hash__(self):
+        assert not getattr(self, "inserted", False), "namespace read hashed the key"
+        return super().__hash__()
+
+key = HookedName("scratch_index")
+globals()[key] = {"rows": "input data"}
+key.inserted = True
+"""
+        self.assertEqual(one(self.repl.execute("set", setup), "done")["status"], "ok")
+        self.repl.send({"type": "read_scratch_index", "id": "idx"})
+        events = self.repl.until_done("idx")
+        done = one(events, "done")
+        self.assertEqual(done["status"], "ok", events)
+        self.assertEqual((done["index_status"], done["total"], done["entries"]), ("absent", 0, []))
+
+    def test_read_scratch_index_truncates_long_keys(self):
+        # peterkc/prime-agent#288
+        self.assertEqual(
+            one(self.repl.execute("set", "scratch_index = {'x' * 121: 'purpose'}"), "done")["status"], "ok"
+        )
+        self.repl.send({"type": "read_scratch_index", "id": "idx"})
+        done = one(self.repl.until_done("idx"), "done")
+        self.assertEqual(done["index_status"], "ok")
+        self.assertEqual(done["total"], 1)
+        self.assertEqual(done["entries"], [["x" * 120, "purpose"]])
 
     def test_list_names(self):
         self.repl.execute(

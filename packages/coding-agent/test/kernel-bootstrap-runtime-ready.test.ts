@@ -57,6 +57,27 @@ describe("kernel bootstrap runtime ready check", () => {
 		expect(result.stderr).toContain("AssertionError");
 	});
 
+	it("peterkc/prime-agent#288: rejects a runtime without read_scratch_index", () => {
+		const result = spawnSync(
+			python(),
+			[
+				"-c",
+				[
+					"import os, rlm.repl as repl",
+					'del repl._REQUIRED_FIELDS["read_scratch_index"]',
+					'exec(os.environ["PRIME_AGENT_TEST_READY_CHECK"])',
+				].join("; "),
+			],
+			{
+				encoding: "utf8",
+				timeout: 30_000,
+				env: { ...process.env, PRIME_AGENT_TEST_READY_CHECK: RUNTIME_READY_CHECK },
+			},
+		);
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain("rlm.repl is missing read_scratch_index");
+	});
+
 	it("rejects a runtime missing any MCP discovery method", () => {
 		for (const method of ["list_plugins", "search_plugins", "list_connections", "search_tools", "describe_tool"]) {
 			// Simulate an old runtime: delete one discovery method from the

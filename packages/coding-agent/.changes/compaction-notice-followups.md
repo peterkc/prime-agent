@@ -1,0 +1,3 @@
+- Explained that displayed `scratch_index` entries map kernel names to their purpose, so the agent can choose which values to reuse after compaction (peterkc/prime-agent#280).
+- Limited the two Python state reads after compaction to five seconds total and kept the name count if only the index read timed out (peterkc/prime-agent#288).
+- Kept pruned and failed Python names on one line by replacing line separators and control characters in state notices (peterkc/prime-agent#288).

@@ -98,9 +98,13 @@ function createBusyKernelContext(
 
 function writeFakeReplRuntime(
 	markerPath: string,
-	options: { gatedExecute?: { startedPath: string; gatePath: string } } = {},
+	options: {
+		gatedExecute?: { startedPath: string; gatePath: string };
+		scratchIndex?: { index_status?: string; entries: string[][]; total: number };
+	} = {},
 ): string {
 	const python = join(tempDir, "python-repl");
+	const scratchIndex = options.scratchIndex ?? { index_status: "ok", entries: [["rows", "input data"]], total: 1 };
 	const refuse = `emit({ event: "error", id: request.id, ename: "RuntimeError", evalue: "bootstrap refused", traceback: [] });
 		emit({ event: "done", id: request.id, status: "error" });`;
 	const executeBranch = options.gatedExecute
@@ -122,7 +126,7 @@ const input = readline.createInterface({ input: process.stdin });
 input.on("line", (line) => {
 	const request = JSON.parse(line);
 	if (request.type === "read_scratch_index") {
-		emit({ event: "done", id: request.id, status: "ok", index_status: "ok", entries: [["rows", "input data"]], total: 1 });
+		emit({ event: "done", id: request.id, status: "ok", ...${JSON.stringify(scratchIndex)} });
 		return;
 	}
 	if (request.type === "restore") {
@@ -326,6 +330,37 @@ describe("IpythonKernelProvisioner", () => {
 			await manager.shutdown({ snapshot: false });
 		}
 	});
+
+	it.each([
+		{
+			name: "ignored",
+			index_status: "ignored",
+			entries: [],
+			total: 0,
+			expected: { status: "ignored", entries: [], total: 0 },
+		},
+		{ name: "unknown status", index_status: "unknown", entries: [], total: 0, expected: null },
+		{ name: "missing status", entries: [], total: 0, expected: null },
+		{
+			name: "ignored with entries",
+			index_status: "ignored",
+			entries: [["rows", "input data"]],
+			total: 1,
+			expected: null,
+		},
+	])(
+		"peterkc/prime-agent#288: validates scratch_index replies: $name",
+		async ({ name: _name, expected, ...scratchIndex }) => {
+			const python = writeFakeReplRuntime(join(tempDir, "snapshot"), { scratchIndex });
+			const manager = new ReplKernelManager({ cwd: tempDir, python });
+			try {
+				await manager.start();
+				expect(await manager.readScratchIndex()).toEqual(expected);
+			} finally {
+				await manager.shutdown({ snapshot: false });
+			}
+		},
+	);
 
 	it("namespace maintenance returns null when no kernel is running", async () => {
 		const provisioner = new IpythonKernelProvisioner(tempDir, {});
