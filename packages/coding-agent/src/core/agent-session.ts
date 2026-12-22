@@ -8062,16 +8062,18 @@ export class AgentSession {
 			: options.restore || options.preserveOrder
 				? "tail"
 				: "priority";
+		const spawn = this._rlmSpawnRun;
+		const hadFollowUpWork = spawn !== undefined && this._hasRlmFollowUpWork();
 		this._actionStore.enqueue(action, placement);
 		// Only the store can restore these prefixes after it takes ownership.
 		if (options.parkedPrefixCount) this._pendingNextTurnMessages.splice(0, options.parkedPrefixCount);
 		if (options.parkedRecoveredCount) this._recoveredNextTurnMessages.splice(0, options.parkedRecoveredCount);
-		const spawn = this._rlmSpawnRun;
 		if (spawn && spawn.childSessionId === this.sessionId && !options.restore && action.payload.kind === "turn") {
 			const message = primaryDeliveryRecord(action).message;
 			if (this._isRlmParentFollowUp(spawn, message) && action.agentMessageId === message.details.id) {
 				spawn.parentTaskAccepted = true;
-				touchRlmChildActivity(spawn);
+				// A message to a busy child is not progress, so it must not hide a hang.
+				if (!hadFollowUpWork) touchRlmChildActivity(spawn);
 			}
 		}
 		let disposition: "starts_when_admitted" | "queued" = "queued";

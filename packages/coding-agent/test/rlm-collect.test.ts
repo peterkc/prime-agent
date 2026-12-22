@@ -268,6 +268,12 @@ describe("rlm.collect typed fan-in", () => {
 			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
 				{ status: "running", last_activity_at: acceptedAt, activity_stale_ms: 10 * 60_000 },
 			]);
+			// A message to a child that already has work must not hide that it made no progress.
+			const second = parentFollowUp(parent, child, "second follow-up");
+			expect(await child.queueAgentMessagePrompt(second.content, "followUp", second)).toBe(true);
+			expect((await parent.listRlmSubagents()).subagents).toMatchObject([
+				{ status: "running", last_activity_at: acceptedAt, activity_stale_ms: 10 * 60_000 },
+			]);
 		} finally {
 			vi.useRealTimers();
 			child.resumeQueuedWork();
