@@ -23,7 +23,7 @@
 ## Commands
 
 - After code changes (not documentation changes): `npm run check` (get full output, no tail). Fix all errors, warnings, and infos before committing.
-- Note: `npm run check` does not run workspace package tests (only script policy checks).
+- Note: `npm run check` does not run workspace package tests (only root script checks).
 - NEVER run: `npm run dev`, `npm run build`, `npm test`
 - Run targeted tests for changed modules: `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts` (or, from `packages/tui`, `node --test --import tsx test/specific.test.ts`).
 - Run tests from the package root, not the repo root.
@@ -249,6 +249,7 @@ These commands can destroy work or bypass required checks:
 - `git stash` - stashes are shared by all worktrees
 - `git add -A` / `git add .` - stages unintended or untracked files
 - `git commit --no-verify` - bypasses required checks and is never allowed
+- `git push --force`, `git push -f` and `--force-with-lease` without a pinned OID - can overwrite commits on the remote
 - Pushing directly to `main` or to the upstream remote
 
 ### Safe Workflow
@@ -275,7 +276,7 @@ git push --force-with-lease=<your-task-branch>:<remote OID you verified> fork <y
 
 - Resolve conflicts in YOUR files only
 - If conflict is in a file you didn't modify, run `git rebase --abort` and ask the owner or user
-- Use `--force-with-lease` only on your own task branch on `fork`, never on any branch you do not own
+- Never force push, except `git push --force-with-lease=<your-task-branch>:<remote OID you verified>` to your own task branch on `fork`
 
 ### User override
 
