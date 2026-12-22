@@ -27,7 +27,7 @@ export async function listDaemonHeartbeatCatalog(
 		}
 		const { heartbeats, unavailableWorkers } = response.data as HeartbeatCatalog;
 		const supportsPartial = meetsDaemonCommandCompatibility(
-			hello,
+			client.hello ?? hello,
 			DAEMON_COMMAND_RESPONSE_COMPATIBILITY.heartbeats_list.unavailableWorkers,
 		);
 		return { heartbeats, ...(supportsPartial && unavailableWorkers ? { unavailableWorkers } : {}) };

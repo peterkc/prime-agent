@@ -3695,18 +3695,59 @@ describe("DaemonAgentConnection", () => {
 			};
 			const heartbeats = [{ job: { id: "heartbeat" } }];
 			const unavailableWorkers = [{ activeSessionId: "other", error: "busy", servedStale: false }];
-			const data = partial ? { heartbeats, unavailableWorkers } : { heartbeats };
+			const data = { heartbeats, unavailableWorkers };
 			const request = vi.spyOn(client, "request").mockResolvedValue(success(undefined, "heartbeats_list", data));
 			const connection = new DaemonAgentConnection(asDaemonClient(client), "active");
 			try {
-				await expect(connection.listHeartbeatCatalog()).resolves.toStrictEqual(data);
+				await expect(connection.listHeartbeatCatalog()).resolves.toStrictEqual(partial ? data : { heartbeats });
 				await expect(connection.listHeartbeats()).resolves.toStrictEqual(heartbeats);
 				expect(request.mock.calls).toEqual([[{ type: "heartbeats_list" }], [{ type: "heartbeats_list" }]]);
 			} finally {
+				request.mockRestore();
 				await connection.dispose();
 			}
 		},
 	);
+
+	it("peterkc/prime-agent#221 uses the supervisor hello that arrives during the first routed heartbeat list", async () => {
+		const supervisor = new FakeDaemonClient();
+		const worker = new FakeDaemonClient();
+		worker.hello = { ...worker.hello!, serverCapabilities: ["heartbeat_catalog"] };
+		worker.serverCapabilities.add("heartbeat_catalog");
+		const supervisorHello: DaemonHello = {
+			...supervisor.hello!,
+			serverCapabilities: ["heartbeat_catalog", "heartbeat_catalog_partial"],
+		};
+		supervisor.hello = undefined;
+		const started = createDeferred();
+		const handshake = createDeferred();
+		const data = {
+			heartbeats: [{ job: { id: "heartbeat" } }],
+			unavailableWorkers: [{ activeSessionId: "other", error: "busy", servedStale: false }],
+		};
+		const request = vi.spyOn(supervisor, "request").mockImplementationOnce(async () => {
+			started.resolve();
+			await handshake.promise;
+			supervisor.hello = supervisorHello;
+			return success(undefined, "heartbeats_list", data);
+		});
+		const routed = new DaemonRoutedClient(asDaemonClient(supervisor), worker as unknown as DaemonWorkerClient);
+		const connection = new DaemonAgentConnection(routed, "active", { closeClientOnDispose: true });
+		const pending = connection.listHeartbeatCatalog();
+		try {
+			await started.promise;
+			expect(routed.hello).toBe(worker.hello);
+			handshake.resolve();
+			await expect(pending).resolves.toStrictEqual(data);
+			expect(request.mock.calls.map(([command]) => command)).toEqual([{ type: "heartbeats_list" }]);
+			expect(worker.requests).toEqual([]);
+		} finally {
+			handshake.resolve();
+			await Promise.allSettled([pending]);
+			request.mockRestore();
+			await connection.dispose();
+		}
+	});
 
 	it("advertises the heartbeat_catalog capability on attach only when it tracks heartbeats", async () => {
 		const attach = async (tracksHeartbeats?: boolean) => {

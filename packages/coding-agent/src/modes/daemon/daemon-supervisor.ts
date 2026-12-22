@@ -1428,9 +1428,10 @@ export class DaemonSupervisor {
 					if (!worker.heartbeatSnapshotRefreshQueued) worker.heartbeatSnapshotStatus = undefined;
 					worker.heartbeatSnapshotAt = Date.now();
 				} else {
-					const error = String(response.error);
-					if (!worker.heartbeatSnapshotRefreshQueued) worker.heartbeatSnapshotStatus = { kind: "failed", error };
 					this.log(`Could not list heartbeats from a worker: ${response.error}`);
+					if (worker.heartbeatSnapshotRefreshQueued) continue;
+					const error = String(response.error);
+					worker.heartbeatSnapshotStatus = { kind: "failed", error };
 					throw new Error(error);
 				}
 			}

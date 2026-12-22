@@ -404,7 +404,13 @@ describe("daemon supervisor heartbeat aggregation", () => {
 		const supervisor = createSupervisorHarness();
 		supervisor.workers.set("recovering", worker("recovering", false, "recovering-session"));
 		supervisor.workers.set("disconnected", worker("ready", false, "disconnected-session"));
-		supervisor.forwardToWorker = vi.fn();
+		supervisor.workers.set("closed-socket", {
+			...worker("ready", true, "closed-socket-session"),
+			client: { isConnected: false },
+		});
+		supervisor.forwardToWorker = vi.fn(async (_worker, command) =>
+			success(command.id, command.type, { heartbeats: [{ job: { id: "unexpected" } }] }),
+		);
 
 		const response = await supervisor.handleCommand({} as DaemonSocketClient, {
 			id: "list-3",
@@ -421,6 +427,11 @@ describe("daemon supervisor heartbeat aggregation", () => {
 					},
 					{
 						activeSessionId: "disconnected-session",
+						error: "Cannot list heartbeats while session worker is disconnected",
+						servedStale: false,
+					},
+					{
+						activeSessionId: "closed-socket-session",
 						error: "Cannot list heartbeats while session worker is disconnected",
 						servedStale: false,
 					},
@@ -544,6 +555,66 @@ describe("daemon supervisor heartbeat aggregation", () => {
 				eventRefresh.resolve(recovered);
 				await Promise.allSettled([...pending, target.heartbeatSnapshotRefresh]);
 				vi.useRealTimers();
+			}
+		},
+	);
+
+	it.each(["success", "failure"])(
+		"peterkc/prime-agent#221 drains a queued refresh after residency changes and the old worker fails (replacement: %s)",
+		async (outcome) => {
+			const supervisor = createSupervisorHarness();
+			const target = worker("ready");
+			supervisor.workers.set("target", target);
+			supervisor.passiveScheduledJobs = { scannedAt: Date.now(), rows: [] };
+			const family = vi.spyOn(supervisor.rlmSpawnLedger(), "family").mockResolvedValue([]);
+			const started = createDeferred();
+			const oldRefresh = createDeferred<DaemonResponse>();
+			const heartbeats = [{ job: { id: "fresh" } }];
+			const forward = vi
+				.fn<SupervisorHarness["forwardToWorker"]>()
+				.mockImplementationOnce(() => {
+					started.resolve();
+					return oldRefresh.promise;
+				})
+				.mockResolvedValueOnce(
+					outcome === "success"
+						? success(undefined, "heartbeats_list", { heartbeats })
+						: failure(undefined, "heartbeats_list", "replacement unavailable"),
+				);
+			supervisor.forwardToWorker = forward;
+			const pending = supervisor.handleCommand({} as DaemonSocketClient, { id: "list", type: "heartbeats_list" });
+			try {
+				await started.promise;
+				target.client = {};
+				supervisor.onWorkerResidencyGained(target);
+				oldRefresh.reject(new Error("old worker disconnected"));
+
+				await expect(pending).resolves.toStrictEqual(
+					success(
+						"list",
+						"heartbeats_list",
+						outcome === "success"
+							? { heartbeats }
+							: {
+									heartbeats: [],
+									unavailableWorkers: [
+										{
+											activeSessionId: "active-session",
+											error: "replacement unavailable",
+											servedStale: false,
+										},
+									],
+								},
+					),
+				);
+				expect(forward.mock.calls).toEqual([
+					[target, { type: "heartbeats_list" }, 5_000],
+					[target, { type: "heartbeats_list" }, 5_000],
+				]);
+			} finally {
+				oldRefresh.resolve(success(undefined, "heartbeats_list", { heartbeats }));
+				await Promise.allSettled([pending]);
+				family.mockRestore();
 			}
 		},
 	);
