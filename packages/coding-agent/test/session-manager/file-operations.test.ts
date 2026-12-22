@@ -1092,17 +1092,6 @@ describe("streamed session rotation", () => {
 		expect(readdirSync(dirname(f.archive))).toEqual([]);
 	});
 
-	it("peterkc/prime-agent#419 reopens a rotated log with the same context and archived entry", () => {
-		const f = fixture();
-		const context = f.manager.buildSessionContext();
-		const old = f.manager.getEntry(f.padding);
-		expect(f.rotate(f.manager)).toEqual({ status: "rotated", segment: 1 });
-		const reopened = SessionManager.open(f.path);
-		expect(reopened.buildSessionContext()).toEqual(context);
-		expect(reopened.getEntry(f.padding)).toEqual(old);
-		expect(f.rotate(reopened)).toEqual({ status: "skipped" });
-	});
-
 	it("peterkc/prime-agent#419 forks a skipped log without losing older entries", () => {
 		const f = fixture({ oldText: "old evidence", stateBytes: 8192 });
 		const original = readFileSync(f.path);

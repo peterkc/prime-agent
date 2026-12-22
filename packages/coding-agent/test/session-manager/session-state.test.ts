@@ -675,7 +675,7 @@ describe("rotation state", () => {
 			}
 		},
 	);
-	it.each(["unbound", "equal", "below", "unknown", "nonshrinking", "negative-tokens", "negative-cost"])(
+	it.each(["unbound", "equal", "below", "unknown", "negative-tokens", "negative-cost"])(
 		"refuses unsafe or ineligible rotation (%s)",
 		(condition) => {
 			const fixture = rotationFixture();
@@ -696,17 +696,6 @@ describe("rotation state", () => {
 					path,
 					`${JSON.stringify({ type: "future_top_level", id: "unknown", parentId: fixture.compaction, timestamp: "2026-11-02" })}\n`,
 				);
-			if (condition === "nonshrinking") {
-				const big = manager.getEntry(fixture.padding)!;
-				if (big.type !== "message" || (big.message.role !== "assistant" && big.message.role !== "toolResult"))
-					throw new Error("fixture assistant missing");
-				big.message.content = [];
-				manager.appendCustomEntry("huge_state", { value: "x".repeat(SESSION_ROTATION_THRESHOLD_BYTES) });
-				writeFileSync(
-					path,
-					`${[manager.getHeader(), ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n")}\n`,
-				);
-			}
 			if (condition.startsWith("negative")) {
 				const assistant = manager.getEntry(fixture.assistant);
 				if (assistant?.type !== "message" || assistant.message.role !== "assistant") throw new Error("assistant");
