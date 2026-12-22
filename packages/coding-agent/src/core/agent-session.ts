@@ -5443,15 +5443,23 @@ export class AgentSession {
 
 			const compaction = await this._checkCompaction(msg);
 			this._compactionStopNoticeShown = false;
+			const recoveringFirstRun = compaction === "retry" && this._rlmSpawnRun?.status === "running";
+			// A scheduled continuation can be stopped before it produces an assistant message.
+			if (recoveringFirstRun) this._recordRlmTurnError(undefined);
 			if (compaction === "retry" && this._retryAttempt > 0) {
 				return;
 			}
-			if (compaction !== "retry") await this._handleErroredQuotaParkProbe(msg);
-			this._recordRlmTurnError(
-				msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
-			);
-			this._finishActiveRetryWithFailure(msg);
-			this._resolveRetry();
+			try {
+				if (compaction !== "retry") await this._handleErroredQuotaParkProbe(msg);
+			} finally {
+				if (!recoveringFirstRun) {
+					this._recordRlmTurnError(
+						msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
+					);
+				}
+				this._finishActiveRetryWithFailure(msg);
+				this._resolveRetry();
+			}
 			if (compaction !== "retry") {
 				if (compaction !== "stopped") this._finishGoalForTerminalAssistantMessage(msg);
 				// In serialized mode, agent-callable refine.run is serviced
@@ -13631,7 +13639,7 @@ export class AgentSession {
 		if (spawn?.status === "running" && !undeliveredMessage) {
 			// The last delivered turn decides the first run, even if it came from the parent.
 			this._rlmFollowUpResult = undefined;
-			if (!this.isQueuedWorkSuspended) spawn.initialTurnError = this.isQuotaParked ? undefined : error;
+			spawn.initialTurnError = this.isQuotaParked || this.isQueuedWorkSuspended ? undefined : error;
 		} else if (
 			!spawn ||
 			spawn.status === "done" ||

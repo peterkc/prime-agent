@@ -283,6 +283,61 @@ describe("rlm.collect typed fan-in", () => {
 		},
 	);
 
+	it("peterkc/prime-agent#426 clears the first-run overflow when the user stops the continuation", async () => {
+		const parent = makeParent();
+		parent.settingsManager.applyOverrides({ compaction: { enabled: true, keepRecentTokens: 1 } });
+		const started = deferred<void>();
+		const reply = deferred<ReturnType<typeof streamAnswer>>();
+		const overflow = () => streamAnswer("partial answer", { error: "prompt is too long" });
+		const summarize = vi.spyOn(compaction, "compact").mockImplementation(async (preparation) => ({
+			summary: "compacted spawn history",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		let requests = 0;
+		parent.agent.streamFn = (_model, context) => {
+			if (userText(context).includes("[child-")) return streamAnswer("notice consumed");
+			if (++requests > 1) return streamAnswer("unexpected continuation");
+			started.resolve();
+			return reply.promise;
+		};
+		try {
+			const { rlm_child_id: id } = await parent.runRlmChild("spawn task", { name: "worker" });
+			await started.promise;
+			const child = parent.getRlmChildSession(id);
+			if (!child) throw new Error("Expected the spawned child session");
+			let compacted = false;
+			const unsubscribe = child.subscribe((event) => {
+				if (event.type === "compaction_end" && event.result && event.willRetry) compacted = true;
+			});
+			const unsubscribeCheckpoint = child.subscribeSessionInputCheckpoint(() => {
+				if (compacted && !child.isUserStopped && child.unfinishedActionCount === 0) {
+					child.requestAbort({ userStop: true });
+				}
+			});
+			try {
+				reply.resolve(overflow());
+				const result = await parent.collectRlmChildren([id], 10_000);
+				await parent.waitForRlmQuiescence();
+				expect(child.isUserStopped).toBe(true);
+				expect(requests).toBe(1);
+				expect(result.results).toMatchObject([{ status: "done", settled: true, error: undefined }]);
+				expect((await parent.listRlmSubagents()).subagents).toMatchObject([{ status: "completed" }]);
+				expect(childNotices(parent)).toMatchObject([{ details: { kind: "completed_without_reply" } }]);
+			} finally {
+				unsubscribeCheckpoint();
+				unsubscribe();
+			}
+		} finally {
+			reply.resolve(overflow());
+			try {
+				await parent.waitForRlmQuiescence();
+			} finally {
+				summarize.mockRestore();
+			}
+		}
+	});
+
 	it.each(["rejected retry", "user stop during retry"])(
 		"peterkc/prime-agent#426 handles a first-run %s",
 		async (mode) => {
@@ -406,19 +461,20 @@ describe("rlm.collect typed fan-in", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#426 reports an exhausted quota wake before the first run settles", async () => {
+	async function checkFirstRunQuotaWake(appendError?: Error) {
 		const parent = makeParent();
 		const pauseMs = 2_000;
 		parent.settingsManager.applyOverrides({
 			retry: {
 				enabled: true,
-				maxRetries: 0,
+				maxRetries: appendError ? 1 : 0,
+				baseDelayMs: 10,
 				provider: { waitForUsage: { enabled: true, maxWaitMs: 1_000, pauseUntilReset: true, maxPauseMs: pauseMs } },
 			},
 		});
 		const started = deferred<void>();
 		const reply = deferred<ReturnType<typeof streamAnswer>>();
-		const wakeError = "Quota wake probe failed";
+		const wakeError = appendError ? safeguardError : "Quota wake probe failed";
 		let probes = 0;
 		let probeStarted = deferred<void>();
 		parent.agent.streamFn = (_model, context) => {
@@ -429,8 +485,11 @@ describe("rlm.collect typed fan-in", () => {
 			}
 			if (prompt.includes("<provider_quota_resumed>")) {
 				probes++;
+				if (appendError && probes === 1) {
+					return streamAnswer("", { error: "Provider overloaded", overloaded: true });
+				}
 				probeStarted.resolve();
-				return streamAnswer("", { error: wakeError });
+				return streamAnswer("", { error: wakeError, safeguard: Boolean(appendError) });
 			}
 			return streamAnswer("notice consumed");
 		};
@@ -473,25 +532,70 @@ describe("rlm.collect typed fan-in", () => {
 			reply.resolve(quotaError());
 			await child.waitForIdle();
 			expect(child.isQuotaParked).toBe(true);
-			for (const delay of [pauseMs, 60_000, 60_000, 60_000]) {
-				expect(child.isQuotaParked).toBe(true);
-				probeStarted = deferred<void>();
-				await vi.advanceTimersByTimeAsync(delay);
-				await probeStarted.promise;
-				await child.waitForIdle();
+			if (appendError) {
+				const { appendCustomEntry } = child.sessionManager;
+				const append = vi.spyOn(child.sessionManager, "appendCustomEntry").mockImplementation(function (
+					this: SessionManager,
+					type,
+					data,
+				) {
+					if (type === "provider_quota_park") throw appendError;
+					return appendCustomEntry.call(this, type, data);
+				});
+				const retryStarted = deferred<number>();
+				const retryErrors: (string | undefined)[] = [];
+				const unsubscribe = child.subscribe((event) => {
+					if (event.type === "auto_retry_start") retryStarted.resolve(event.delayMs);
+					if (event.type === "auto_retry_end") retryErrors.push(event.finalError);
+				});
+				try {
+					await vi.advanceTimersByTimeAsync(pauseMs);
+					const delay = await retryStarted.promise;
+					expect(child.isRetrying).toBe(true);
+					await vi.advanceTimersByTimeAsync(delay + 1);
+					await probeStarted.promise;
+					await child.agent.waitForIdle();
+					await expect(child.waitForAgentEventPublication()).rejects.toBe(appendError);
+					expect(child.isRetrying).toBe(false);
+					expect(retryErrors).toEqual([wakeError]);
+				} finally {
+					unsubscribe();
+					child.abortRetry();
+					try {
+						await child.waitForSessionInputIdle();
+					} finally {
+						append.mockRestore();
+					}
+				}
+			} else {
+				for (const delay of [pauseMs, 60_000, 60_000, 60_000]) {
+					expect(child.isQuotaParked).toBe(true);
+					probeStarted = deferred<void>();
+					await vi.advanceTimersByTimeAsync(delay);
+					await probeStarted.promise;
+					await child.waitForIdle();
+				}
+				expect(probes).toBe(4);
+				expect(child.isQuotaParked).toBe(false);
+				expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
+					{ status: "running", settled: false },
+				]);
 			}
-			expect(probes).toBe(4);
-			expect(child.isQuotaParked).toBe(false);
-			expect((await parent.collectRlmChildren([id], 0)).results).toMatchObject([
-				{ status: "running", settled: false },
-			]);
 		} finally {
 			reply.resolve(quotaError());
 			releaseBackgroundWork();
 			vi.useRealTimers();
-			await parent.waitForRlmQuiescence();
+			await parent.collectRlmChildren([id], 10_000);
 		}
-		await expectFirstRunFailure(parent, id, wakeError);
+		await expectFirstRunFailure(parent, id, appendError?.message ?? wakeError);
+	}
+
+	it("peterkc/prime-agent#426 reports an exhausted quota wake before the first run settles", async () => {
+		await checkFirstRunQuotaWake();
+	});
+
+	it("peterkc/prime-agent#426 settles a quota wake retry when the park append throws", async () => {
+		await checkFirstRunQuotaWake(new Error("Could not append quota park: disk full"));
 	});
 
 	it("peterkc/prime-agent#426 lists a failed first run from the durable registry after restart", async () => {
