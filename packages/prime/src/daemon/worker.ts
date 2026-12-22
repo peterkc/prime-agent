@@ -60,8 +60,8 @@ export async function loadWorkerResources(cwd: string, agentDir: string, hostHan
 	await resourceLoader.reload({
 		resolveProjectTrust: async ({ extensionsResult }) => {
 			// Fail closed when no project resources exist at session open: resources added
-			// to an initially empty workspace load only in a new session, so an empty
-			// workspace is never trusted and never bypasses global project_trust hooks.
+			// later load only after the session is reopened, or in a new session, so an
+			// empty workspace is never trusted and never bypasses global project_trust hooks.
 			if (!hasTrustRequiringProjectResources(cwd)) return false;
 			const trustStore = new ProjectTrustStore(agentDir);
 			const defaultProjectTrust = settingsManager.getDefaultProjectTrust();

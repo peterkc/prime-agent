@@ -383,20 +383,25 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 	it.each([
 		["trusted parent with denying hook", "trusted-parent"],
 		["defaultProjectTrust=always with denying hook", "always"],
+		["saved approval without hook", "saved-no-hook"],
 	] as const)(
 		"keeps an empty workspace untrusted under %s so a project mcp.json added mid-session stays refused",
 		async (_label, mode) => {
 			writeGlobalObserverExtension(agentDir);
-			writeFileSync(
-				join(agentDir, "extensions", "deny-trust.js"),
-				["export default function (pi) {", '  pi.on("project_trust", () => ({ trusted: "no" }));', "}", ""].join(
-					"\n",
-				),
-			);
+			if (mode !== "saved-no-hook") {
+				writeFileSync(
+					join(agentDir, "extensions", "deny-trust.js"),
+					["export default function (pi) {", '  pi.on("project_trust", () => ({ trusted: "no" }));', "}", ""].join(
+						"\n",
+					),
+				);
+			}
 			const emptyChild = join(projectDir, "empty-child");
 			mkdirSync(emptyChild, { recursive: true });
 			if (mode === "trusted-parent") {
 				new ProjectTrustStore(agentDir).set(projectDir, true);
+			} else if (mode === "saved-no-hook") {
+				new ProjectTrustStore(agentDir).set(emptyChild, true);
 			} else {
 				writeFileSync(
 					join(agentDir, "settings.json"),

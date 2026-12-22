@@ -30,12 +30,11 @@ class _MissingSkillFinder(importlib.abc.MetaPathFinder):
     ) -> Any:
         if path is not None:
             return None
-        root = fullname.split(".", 1)[0]
-        hint = self._missing.get(root)
+        hint = self._missing.get(fullname)
         if hint is not None:
             raise ModuleNotFoundError(
-                f"Python skill {root!r} is not installed in the kernel environment. {hint}",
-                name=root,
+                f"Python skill {fullname!r} is not installed in the kernel environment. {hint}",
+                name=fullname,
             )
         return None
 
