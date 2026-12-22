@@ -19,7 +19,7 @@ import {
 	writeSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join, relative } from "path";
+import { dirname, join, relative } from "path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	acquireSessionLease,
@@ -991,17 +991,18 @@ function lookupFixture(directory: string, count: number) {
 	return { path: manager.getSessionFile()!, id: manager.getSessionId(), first: ids[0], last: ids.at(-1)!, keep };
 }
 describe("streamed session rotation", () => {
-	function fixture() {
+	function fixture({ oldText = "x".repeat(70 * 1024), stateBytes = 0, realThreshold = false } = {}) {
 		const directory = mkdtempSync(join(tmpdir(), "streamed-rotation-"));
 		onTestFinished(() => {
 			streaming.threshold = undefined;
 			rmSync(directory, { recursive: true, force: true });
 		});
-		streaming.threshold = 4096;
+		if (!realThreshold) streaming.threshold = 4096;
 		const manager = SessionManager.create(directory, join(directory, "sessions"));
 		manager.appendMessage(userMsg("start"));
 		manager.appendMessage(assistantMsg("answer"));
-		const padding = manager.appendMessage(userMsg("x".repeat(70 * 1024)));
+		const padding = manager.appendMessage(userMsg(oldText));
+		if (stateBytes > 0) manager.appendCustomEntry("retained state", { padding: "x".repeat(stateBytes) });
 		const kept = manager.appendMessage(userMsg("keep"));
 		manager.appendMessage(assistantMsg("last answer"));
 		const compaction = manager.appendCompaction("summary", kept, 100);
@@ -1010,12 +1011,121 @@ describe("streamed session rotation", () => {
 		const agentDir = join(directory, "agent");
 		const lease = acquireSessionLease(path, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
 		onTestFinished(() => lease?.release());
-		function rotate(opened: SessionManager) {
+		function rotate(opened: SessionManager, compactionId = compaction) {
 			bindSessionWriterLease(opened, lease);
-			return opened.rotateAfterCompaction(compaction, agentDir);
+			return opened.rotateAfterCompaction(compactionId, agentDir);
 		}
-		return { manager, path, padding, archive, rotate };
+		return { manager, path, padding, kept, archive, rotate, directory };
 	}
+
+	it("peterkc/prime-agent#419 skips a mostly retained log over 32 MiB without changing files", () => {
+		const f = fixture({ realThreshold: true, stateBytes: SESSION_ROTATION_THRESHOLD_BYTES });
+		const original = readFileSync(f.path);
+		const diagnostic = vi.spyOn(console, "error");
+		onTestFinished(() => diagnostic.mockRestore());
+		expect(original.length).toBeGreaterThan(32 * 1024 * 1024);
+		expect(f.rotate(f.manager)).toMatchObject({ status: "skipped", reason: expect.stringContaining("25%") });
+		expect(readFileSync(f.path).equals(original)).toBe(true);
+		expect(existsSync(join(f.manager.getSessionDir(), "archive"))).toBe(false);
+		expect(diagnostic).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ label: "one byte below", extra: 1, status: "skipped" },
+		{ label: "exactly at", extra: 0, status: "rotated" },
+	])("peterkc/prime-agent#419 checks rotation $label the 25% limit", ({ extra, status }) => {
+		const f = fixture({ oldText: "x".repeat(2048), stateBytes: 1 });
+		const raw = readFileSync(f.path, "utf8");
+		let cut = false;
+		let removableBytes = 0;
+		for (const line of raw.trimEnd().split("\n")) {
+			const row = JSON.parse(line);
+			if (row.id === f.kept) cut = true;
+			if (!cut && row.type === "message") removableBytes += Buffer.byteLength(`${line}\n`);
+		}
+		const wantedSize = 4 * removableBytes + extra;
+		const padding = "x".repeat(wantedSize - Buffer.byteLength(raw) + 1);
+		writeFileSync(f.path, raw.replace('"padding":"x"', `"padding":"${padding}"`));
+		expect(statSync(f.path).size).toBe(wantedSize);
+		expect(f.rotate(SessionManager.open(f.path)).status).toBe(status);
+		expect(existsSync(f.archive)).toBe(status === "rotated");
+	});
+
+	it("peterkc/prime-agent#419 rotates when multibyte text supplies enough removable bytes", () => {
+		const f = fixture({ oldText: "\u{1f4a1}".repeat(1024), stateBytes: 8192 });
+		const original = readFileSync(f.path);
+		expect(f.rotate(f.manager)).toEqual({ status: "rotated", segment: 1 });
+		expect(readFileSync(f.archive).equals(original)).toBe(true);
+		expect(f.manager.getEntries().some((entry) => entry.id === f.padding)).toBe(false);
+	});
+
+	it("peterkc/prime-agent#419 rotates after repeated compactions build up enough old messages", () => {
+		const f = fixture({ oldText: "short", stateBytes: 8192 });
+		const { manager } = f;
+		expect(f.rotate(manager).status).toBe("skipped");
+		manager.appendMessage(userMsg("short again"));
+		expect(f.rotate(manager, manager.appendCompaction("next", f.kept, 100)).status).toBe("skipped");
+		const old = manager.appendMessage(userMsg("x".repeat(8192)));
+		const kept = manager.appendMessage(userMsg("keep next"));
+		const compact = manager.appendCompaction("next", kept, 100);
+		const original = readFileSync(f.path);
+		expect(f.rotate(manager, compact)).toEqual({ status: "rotated", segment: 1 });
+		expect(readFileSync(f.archive).equals(original)).toBe(true);
+		expect(manager.getEntries().some((entry) => entry.id === old)).toBe(false);
+	});
+
+	it("peterkc/prime-agent#419 skips without reading a missing archive but still refuses an eligible rotation", () => {
+		const f = fixture({ stateBytes: 8192 });
+		const { manager } = f;
+		expect(f.rotate(manager).status).toBe("rotated");
+		rmSync(f.archive);
+		const small = manager.appendCompaction("next", f.kept, 100);
+		const original = readFileSync(f.path);
+		expect(f.rotate(manager, small)).toMatchObject({ status: "skipped", reason: expect.stringContaining("25%") });
+		expect(readFileSync(f.path).equals(original)).toBe(true);
+		manager.appendMessage(userMsg("x".repeat(8192)));
+		const kept = manager.appendMessage(userMsg("keep next"));
+		const big = manager.appendCompaction("next", kept, 100);
+		const beforeRefusal = readFileSync(f.path);
+		expect(f.rotate(manager, big)).toMatchObject({ status: "failed", reason: expect.stringContaining("archive") });
+		expect(readFileSync(f.path).equals(beforeRefusal)).toBe(true);
+		expect(readdirSync(dirname(f.archive))).toEqual([]);
+	});
+
+	it("peterkc/prime-agent#419 reopens a rotated log with the same context and archived entry", () => {
+		const f = fixture();
+		const context = f.manager.buildSessionContext();
+		const old = f.manager.getEntry(f.padding);
+		expect(f.rotate(f.manager)).toEqual({ status: "rotated", segment: 1 });
+		const reopened = SessionManager.open(f.path);
+		expect(reopened.buildSessionContext()).toEqual(context);
+		expect(reopened.getEntry(f.padding)).toEqual(old);
+		expect(f.rotate(reopened)).toEqual({ status: "skipped" });
+	});
+
+	it("peterkc/prime-agent#419 forks a skipped log without losing older entries", () => {
+		const f = fixture({ oldText: "old evidence", stateBytes: 8192 });
+		const original = readFileSync(f.path);
+		expect(f.rotate(f.manager).status).toBe("skipped");
+		const fork = SessionManager.forkFrom(f.path, f.directory, join(f.directory, "fork"));
+		expect(fork.getEntry(f.padding)).toEqual(f.manager.getEntry(f.padding));
+		expect(fork.buildSessionContext()).toEqual(f.manager.buildSessionContext());
+		expect(readFileSync(f.path).equals(original)).toBe(true);
+	});
+
+	it("still refuses a nonshrinking replacement when restart accounting exceeds the removed rows", () => {
+		const f = fixture({ oldText: "short" });
+		for (let i = 0; i < 24; i++) f.manager.appendMessage({ ...assistantMsg(""), content: [] });
+		const keep = f.manager.appendMessage(userMsg("keep next"));
+		const compact = f.manager.appendCompaction("next", keep, 100);
+		const original = readFileSync(f.path);
+		expect(f.rotate(f.manager, compact)).toMatchObject({
+			status: "failed",
+			reason: expect.stringContaining("Retained session state cannot shrink"),
+		});
+		expect(readFileSync(f.path).equals(original)).toBe(true);
+		expect(existsSync(f.archive)).toBe(false);
+	});
 
 	it("rotates without a whole-file read and records the exact archive digest", () => {
 		const f = fixture();
@@ -1049,7 +1159,7 @@ describe("streamed session rotation", () => {
 		} else {
 			const entry = opened.getEntry(f.padding);
 			if (entry?.type !== "message") throw new Error("missing fixture message");
-			entry.message = userMsg("different");
+			entry.message = userMsg("y".repeat(70 * 1024));
 		}
 		expect(f.rotate(opened)).toEqual({ status: "failed", step: "snapshot", reason });
 		expect(existsSync(f.archive)).toBe(false);

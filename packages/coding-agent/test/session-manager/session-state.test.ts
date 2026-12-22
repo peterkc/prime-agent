@@ -8,6 +8,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -682,19 +683,13 @@ describe("rotation state", () => {
 			onTestFinished(() => error.mockRestore());
 			const { manager, path, agentDir } = fixture;
 			if (condition === "equal" || condition === "below") {
-				const entries = manager.getEntries();
-				const big = entries.find((entry) => entry.id === fixture.padding)!;
-				if (big.type !== "message" || (big.message.role !== "assistant" && big.message.role !== "toolResult"))
-					throw new Error("fixture assistant missing");
-				big.message.content = [];
-				manager.appendCustomEntry("padding", { value: "" });
-				const raw = `${[manager.getHeader(), ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
-				// The actual file size, not a mocked stat, exercises both sides of the limit.
-				const replaced = raw.replace(
-					'"value":""',
-					`"value":"${"x".repeat(SESSION_ROTATION_THRESHOLD_BYTES - raw.length - (condition === "below" ? 1 : 0))}"`,
-				);
-				writeFileSync(path, replaced);
+				const raw = readFileSync(path, "utf8");
+				const size = SESSION_ROTATION_THRESHOLD_BYTES - (condition === "below" ? 1 : 0);
+				const excess = Buffer.byteLength(raw) - size;
+				const padding = "x".repeat(SESSION_ROTATION_THRESHOLD_BYTES);
+				// Keep almost all of the file removable so only the size threshold can skip it.
+				writeFileSync(path, raw.replace(padding, padding.slice(excess)));
+				expect(statSync(path).size).toBe(size);
 			}
 			if (condition === "unknown")
 				appendFileSync(
@@ -723,6 +718,7 @@ describe("rotation state", () => {
 			if (condition !== "unbound") fixture.bind(opened);
 			const bytes = readFileSync(path);
 			const result = opened.rotateAfterCompaction(fixture.compaction, agentDir);
+			if (condition === "equal" || condition === "below") expect(result).toEqual({ status: "skipped" });
 			expect(result.status).not.toBe("rotated");
 			expect(readFileSync(path).equals(bytes)).toBe(true);
 			expect(existsSync(join(manager.getSessionDir(), "archive"))).toBe(false);
