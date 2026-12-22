@@ -23,9 +23,9 @@
 ## Commands
 
 - After code changes (not documentation changes): `npm run check` (get full output, no tail). Fix all errors, warnings, and infos before committing.
-- Note: `npm run check` does not run tests.
+- Note: `npm run check` does not run workspace package tests (only root script checks).
 - NEVER run: `npm run dev`, `npm run build`, `npm test`
-- Only run specific tests if user instructs: `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts`
+- Run targeted tests for changed modules: `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts` (or, from `packages/tui`, `node --test --import tsx test/specific.test.ts`).
 - Run tests from the package root, not the repo root.
 - If you create or modify a test file, you MUST run that test file and iterate until it passes.
 - When writing tests, run them, identify issues in either the test or implementation, and iterate until fixed.
@@ -94,7 +94,7 @@ When closing issues via commit:
 ## PR Workflow
 
 - Analyze PRs without pulling locally first
-- If the user approves: create a feature branch, pull PR, rebase on main, apply adjustments, commit, merge into main, push, close PR, and leave a comment in the user's tone
+- Open draft PRs against `fork/main`.
 - We work in feature branches until everything is according to the user's requirements. Never merge PRs by yourself.
 
 ## Testing Prime Agent Interactive Mode with tmux
@@ -106,7 +106,7 @@ To test Prime Agent's TUI in a controlled terminal environment:
 tmux new-session -d -s prime-agent-test -x 80 -y 24
 
 # Start Prime Agent from source
-tmux send-keys -t prime-agent-test "cd /Users/kevin/pi/prime-agent && ./prime-agent.sh" Enter
+tmux send-keys -t prime-agent-test "cd <repo-root> && ./prime-agent.sh" Enter
 
 # Wait for startup, then capture output
 sleep 3 && tmux capture-pane -t prime-agent-test -p
@@ -204,6 +204,8 @@ Create provider file exporting:
 
 ## Releasing
 
+These steps are upstream's; do not run them in the fork.
+
 **Lockstep versioning**: All packages always share the same version number. Every release updates all packages together.
 
 **Version semantics** (no major releases):
@@ -225,13 +227,13 @@ The script handles: version bump, folding `.changes/` fragments into the release
 
 ## **CRITICAL** Git Rules for Parallel Agents **CRITICAL**
 
-Multiple agents may work on different files in the same worktree simultaneously. You MUST follow these rules:
+Each task runs in its own isolated worktree and feature branch created from `fork/main`, targeting `fork/main` via pull request. Never edit or commit directly on the primary checkout. Follow these rules:
 
 ### Committing
 
 - **ONLY commit files YOU changed in THIS session**
 - ALWAYS include `fixes #<number>` or `closes #<number>` in the commit message when there is a related issue or PR
-- NEVER use `git add -A` or `git add .` - these sweep up changes from other agents
+- NEVER use `git add -A` or `git add .` - these sweep up unrelated or untracked changes
 - ALWAYS use `git add <specific-file-paths>` listing only files you modified
 - Before committing, run `git status` and verify you are only staging YOUR files
 - Track which files you created/modified/deleted during the session
@@ -239,19 +241,21 @@ Multiple agents may work on different files in the same worktree simultaneously.
 
 ### Forbidden Git Operations
 
-These commands can destroy other agents' work:
+These commands can destroy work or bypass required checks:
 
 - `git reset --hard` - destroys uncommitted changes
 - `git checkout .` - destroys uncommitted changes
 - `git clean -fd` - deletes untracked files
-- `git stash` - stashes ALL changes including other agents' work
-- `git add -A` / `git add .` - stages other agents' uncommitted work
+- `git stash` - stashes are shared by all worktrees
+- `git add -A` / `git add .` - stages unintended or untracked files
 - `git commit --no-verify` - bypasses required checks and is never allowed
+- `git push --force`, `git push -f` and `--force-with-lease` without a pinned OID - can overwrite commits on the remote
+- Pushing directly to `main` or to the upstream remote
 
 ### Safe Workflow
 
 ```bash
-# 1. Check status first
+# 1. Check status first (inside your own task worktree)
 git status
 
 # 2. Add ONLY your specific files
@@ -261,15 +265,18 @@ git add packages/ai/.changes/eng-1234-fix-resize.md
 # 3. Commit
 git commit -m "fix(ai): description"
 
-# 4. Push (pull --rebase if needed, but NEVER reset/checkout)
-git pull --rebase && git push
+# 4. Rebase onto fork/main if needed and push your task branch to fork
+git fetch fork && git rebase fork/main
+git push -u fork <your-task-branch>
+# After rebasing your own task branch, update it with a pinned lease:
+git push --force-with-lease=<your-task-branch>:<remote OID you verified> fork <your-task-branch>
 ```
 
 ### If Rebase Conflicts Occur
 
 - Resolve conflicts in YOUR files only
-- If conflict is in a file you didn't modify, abort and ask the user
-- NEVER force push
+- If conflict is in a file you didn't modify, run `git rebase --abort` and ask the owner or user
+- Never force push, except `git push --force-with-lease=<your-task-branch>:<remote OID you verified>` to your own task branch on `fork`
 
 ### User override
 
