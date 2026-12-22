@@ -430,6 +430,7 @@ import {
 	withoutIpythonVolatileBashFields,
 } from "./tools/ipython.js";
 import { MontyRuntime } from "./tools/monty.js";
+import { PythonToolScheduler } from "./tools/python-tool-scheduler.js";
 import {
 	type DeferredQuestionnaires,
 	parseCommittedQuestionnaire,
@@ -12844,10 +12845,20 @@ export class AgentSession {
 				...this.settingsManager.getCodemodeExcludeTools(),
 				...kernelToolNames(),
 			]);
+		const cellSchedulers = new WeakMap<AbortSignal, PythonToolScheduler>();
+		const schedulerFor = (signal: AbortSignal): PythonToolScheduler => {
+			let scheduler = cellSchedulers.get(signal);
+			if (!scheduler) {
+				scheduler = new PythonToolScheduler();
+				cellSchedulers.set(signal, scheduler);
+			}
+			return scheduler;
+		};
 		return {
 			callableTools,
 			call: async (payload: Record<string, unknown>, context: PythonToolCallContext) => {
-				const { signal } = context;
+				const cellSignal = context.signal;
+				const signal = context.requestSignal ?? cellSignal;
 				const { name, args } = payload;
 				if (typeof name !== "string" || !name) throw new Error("Tool name must be a non-empty string");
 				if (!isObjectRecord(args)) throw new Error("Tool arguments must be an object");
@@ -12860,25 +12871,26 @@ export class AgentSession {
 				const tool = callableTools().find((tool) => tool.name === name);
 				if (!tool) throw new Error(`Tool "${name}" is excluded, inactive, or unknown`);
 				const call = startNestedCall(context.toolCallId, context.calls, name, args, signal);
-				let release: (() => void) | undefined;
+				const scheduler = schedulerFor(cellSignal);
+				const isBarrier = tool.executionMode !== "parallel";
+				const isSequential = tool.executionMode === "sequential";
+				let releaseCell: (() => void) | undefined;
+				let releaseSequential: (() => void) | undefined;
 				let execution: Promise<unknown> | undefined;
 				try {
-					if (tool.executionMode === "sequential") {
+					releaseCell = await scheduler.acquire(isBarrier, signal);
+					if (isSequential) {
 						const previous = queue.tail;
 						const next = new Promise<void>((resolve) => {
-							release = resolve;
+							releaseSequential = resolve;
 						});
 						queue.tail = previous.then(() => next);
 						await waitForQueue(previous, signal);
 					}
 					if (signal.aborted) throw new Error("Tool call aborted");
-					const track =
-						release && waitForExecution
-							? (task: Promise<unknown>) => {
-									execution = task;
-								}
-							: undefined;
-					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], track);
+					const outcome = await this.runNestedToolCall(call.id, name, args, signal, [], (task) => {
+						execution = task;
+					});
 					if (signal.aborted) throw new Error("Tool call aborted");
 					if (outcome.result.terminate) context.terminate();
 					const text = resultText(outcome.result);
@@ -12890,9 +12902,18 @@ export class AgentSession {
 					throw error;
 				} finally {
 					call.finish();
+					if (execution && releaseSequential && waitForExecution) {
+						void execution.then(releaseSequential, releaseSequential);
+					} else {
+						releaseSequential?.();
+					}
 					// An aborted checked call can return before its tool stops executing.
-					if (execution && release) void execution.then(release, release);
-					else release?.();
+					// Hold the cell slot until execution settles so a tool ignoring abort cannot overlap later calls in the same cell.
+					if (execution && releaseCell && signal.aborted) {
+						void execution.then(releaseCell, releaseCell);
+					} else {
+						releaseCell?.();
+					}
 				}
 			},
 		};

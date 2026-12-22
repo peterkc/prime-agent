@@ -28,6 +28,7 @@ import {
 	montyDefaults,
 	montyWorkerPath,
 } from "../src/core/tools/monty.js";
+import { PYTHON_TOOL_CONCURRENCY_LIMIT, PythonToolScheduler } from "../src/core/tools/python-tool-scheduler.js";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
 import { createHarness } from "./suite/harness.js";
@@ -657,6 +658,7 @@ except Exception as e:
 	});
 	it("orders sequential calls across an aborted run and its successor", async () => {
 		const started = createDeferred<void>();
+		const queued = createDeferred<void>();
 		const release = createDeferred<void>();
 		const order: string[] = [];
 		const { session } = await setup((pi) => {
@@ -676,18 +678,8 @@ except Exception as e:
 					return reply(value);
 				},
 			});
-			pi.registerTool({
-				name: "release",
-				label: "release",
-				description: "release fixture",
-				parameters: Type.Object({}),
-				async execute() {
-					release.resolve();
-					return reply("released");
-				},
-			});
 		});
-		session.setActiveToolsByName(["monty", "serial", "release"]);
+		session.setActiveToolsByName(["monty", "serial"]);
 		const m = tool(session),
 			controller = new AbortController();
 		try {
@@ -695,21 +687,65 @@ except Exception as e:
 			await started.promise;
 			controller.abort();
 			expect((await first).details.calls).toMatchObject([{ id: "one/1", status: "cancelled" }]);
-			const oldWall = montyDefaults.wallMs;
-			try {
-				montyDefaults.wallMs = 250;
-				const waiting = await m.execute("waiting", { code: "await call('serial', {'value':'must-not-run'})" });
-				expect(waiting.isError).toBe(true);
-				expect(text(waiting)).toContain("Monty wall deadline exceeded");
-				expect(waiting.details.calls).toMatchObject([{ id: "waiting/1", status: "cancelled" }]);
-				expect(order).toEqual(["first"]);
-			} finally {
-				montyDefaults.wallMs = oldWall;
+			const originalAcquire = PythonToolScheduler.prototype.acquire;
+			// Cancel two consecutive calls while each is waiting on the cross-cell sequential queue
+			// (waitForQueue): each must reject without starting and must not drop the unfinished
+			// execution from queue.tail.
+			for (const [id, value] of [
+				["waiting", "must-not-run"],
+				["waiting-again", "still-must-not-run"],
+			] as const) {
+				const enteredQueue = createDeferred<void>();
+				vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementationOnce(function (
+					this: PythonToolScheduler,
+					barrier,
+					signal,
+				) {
+					const pending = originalAcquire.call(this, barrier, signal);
+					void pending.then(
+						() => enteredQueue.resolve(),
+						() => {},
+					);
+					return pending;
+				});
+				const waitController = new AbortController();
+				const waitingRun = m.execute(
+					id,
+					{ code: `await call('serial', {'value':'${value}'})` },
+					waitController.signal,
+				);
+				try {
+					await enteredQueue.promise;
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(order).toEqual(["first"]);
+					waitController.abort();
+					const waiting = await waitingRun;
+					expect(waiting.isError).toBe(true);
+					expect(waiting.details.calls).toMatchObject([{ id: `${id}/1`, status: "cancelled" }]);
+					expect(order).toEqual(["first"]);
+				} finally {
+					waitController.abort();
+					await waitingRun;
+				}
 			}
-			const second = await m.execute("two", {
-				code: "next = call('serial', {'value':'second'})\nawait call('release')\nawait next",
+			vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementationOnce(function (
+				this: PythonToolScheduler,
+				barrier,
+				signal,
+			) {
+				const pending = originalAcquire.call(this, barrier, signal);
+				void pending.then(
+					() => queued.resolve(),
+					() => {},
+				);
+				return pending;
 			});
-			expect(text(second)).toBe("second");
+			const second = m.execute("two", { code: "await call('serial', {'value':'second'})" });
+			await queued.promise;
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(order).toEqual(["first"]);
+			release.resolve();
+			expect(text(await second)).toBe("second");
 			expect(order).toEqual(["first", "finished", "second"]);
 		} finally {
 			controller.abort();
@@ -728,10 +764,39 @@ except Exception as e:
 	] as const;
 	it.each(cancelCauses)("cancels active and queued checked calls on %s with final records", async (cause) => {
 		const active = createDeferred<void>(),
-			admitted = createDeferred<void>(),
+			queued = createDeferred<void>(),
 			release = createDeferred<void>(),
 			aborted = createDeferred<void>();
 		const effects: string[] = [];
+		const originalAcquire = PythonToolScheduler.prototype.acquire;
+		let acquireCount = 0;
+		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+			this: PythonToolScheduler,
+			barrier,
+			signal,
+		) {
+			acquireCount += 1;
+			if (acquireCount === 2) queued.resolve();
+			return originalAcquire.call(this, barrier, signal);
+		});
+		const Native = loadMonty().MontySession;
+		const feed = Native.prototype.feedRun;
+		vi.spyOn(Native.prototype, "feedRun").mockImplementation(function (
+			this: InstanceType<typeof Native>,
+			code,
+			options,
+		) {
+			return feed.call(this, code, {
+				...options,
+				externalLookup: {
+					...options?.externalLookup,
+					ready: async () => {
+						await Promise.all([active.promise, queued.promise]);
+						return "ready";
+					},
+				},
+			});
+		});
 		const { session } = await setup((pi) => {
 			pi.registerTool({
 				name: "serial",
@@ -747,18 +812,8 @@ except Exception as e:
 					return reply("late");
 				},
 			});
-			pi.registerTool({
-				name: "marker",
-				label: "marker",
-				description: "marker",
-				parameters: Type.Object({}),
-				async execute() {
-					admitted.resolve();
-					return reply("marked");
-				},
-			});
 		});
-		session.setActiveToolsByName(["monty", "serial", "marker"]);
+		session.setActiveToolsByName(["monty", "serial"]);
 		const controller = new AbortController();
 		const oldLimits = { ...montyDefaults };
 		montyDefaults.wallMs = 1500;
@@ -783,13 +838,13 @@ except Exception as e:
 		const run = tool(session).execute(
 			"batch",
 			{
-				code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait call('marker')\n${end}`,
+				code: `a=call('serial',{'value':'first'})\nb=call('serial',{'value':'second'})\nawait ready()\n${end}`,
 				mount,
 			},
 			controller.signal,
 		);
 		try {
-			await Promise.all([active.promise, admitted.promise]);
+			await Promise.all([active.promise, queued.promise]);
 			if (cause === "user abort") controller.abort();
 			const start = performance.now();
 			const result = await run;
@@ -987,5 +1042,155 @@ except Exception as e:
 		} finally {
 			controller.abort();
 		}
+	});
+	it("bounds parallel calls to width 4, enforces unmarked write barriers, and recovers after abort (#392)", async () => {
+		const targetFile = join(dir, "monty-shared.txt");
+		writeFileSync(targetFile, "before");
+		const waveFull = createDeferred<void>();
+		const gatherQueued = createDeferred<void>();
+		const releaseWave = createDeferred<void>();
+		const writeStarted = createDeferred<void>();
+		const releaseWrite = createDeferred<void>();
+		const abortBlocked = createDeferred<void>();
+		const abortQueued = createDeferred<void>();
+		const releaseAbort = createDeferred<void>();
+		const events: string[] = [];
+		let active = 0;
+		let peak = 0;
+		let phase: "gather" | "abort" | "fresh" = "gather";
+		let acquireCount = 0;
+		let grantedCount = 0;
+		const originalAcquire = PythonToolScheduler.prototype.acquire;
+		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+			this: PythonToolScheduler,
+			barrier,
+			signal,
+		) {
+			acquireCount += 1;
+			if (phase === "gather" && acquireCount === PYTHON_TOOL_CONCURRENCY_LIMIT + 3) gatherQueued.resolve();
+			if (phase === "abort" && acquireCount === 3) abortQueued.resolve();
+			const pending = originalAcquire.call(this, barrier, signal);
+			void pending.then(
+				() => {
+					grantedCount += 1;
+				},
+				() => {},
+			);
+			return pending;
+		});
+		const { session } = await setup((pi) => {
+			pi.registerTool({
+				name: "read",
+				label: "read",
+				description: "parallel read",
+				executionMode: "parallel",
+				parameters: Type.Object({ value: Type.String() }),
+				async execute(_id, { value }) {
+					events.push(`start:read:${value}`);
+					active += 1;
+					peak = Math.max(peak, active);
+					if (phase === "gather") {
+						if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
+						if (value.startsWith("pre")) await releaseWave.promise;
+					} else if (phase === "abort" && value === "hold") {
+						abortBlocked.resolve();
+						await releaseAbort.promise;
+					}
+					const content = readFileSync(targetFile, "utf8");
+					active -= 1;
+					events.push(`end:read:${value}`);
+					return reply(`${value}:${content}`);
+				},
+			});
+			pi.registerTool({
+				name: "write",
+				label: "write",
+				description: "unmarked barrier write",
+				parameters: Type.Object({ value: Type.String() }),
+				async execute(_id, { value }) {
+					events.push(`start:write:${value}`);
+					if (phase === "gather") {
+						writeStarted.resolve();
+						await releaseWrite.promise;
+					}
+					writeFileSync(targetFile, value);
+					events.push(`end:write:${value}`);
+					return reply(`wrote:${value}`);
+				},
+			});
+		});
+		session.setActiveToolsByName(["monty", "read", "write"]);
+		const m = tool(session);
+
+		// 1. Gather 5 parallel reads + unmarked write barrier + trailing parallel read.
+		const gatherRun = m.execute("gather", {
+			code: `import asyncio
+await asyncio.gather(
+    *[call('read', {'value': f'pre{i}'}) for i in range(${PYTHON_TOOL_CONCURRENCY_LIMIT + 1})],
+    call('write', {'value': 'after'}),
+    call('read', {'value': 'post'}),
+)`,
+		});
+		try {
+			await Promise.all([waveFull.promise, gatherQueued.promise]);
+			expect(active).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(events.some((event) => event.startsWith("start:write"))).toBe(false);
+			releaseWave.resolve();
+			await writeStarted.promise;
+			expect(events).not.toContain("start:read:post");
+			releaseWrite.resolve();
+			const gathered = await gatherRun;
+			expect(gathered.isError, text(gathered)).toBe(false);
+			expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(JSON.parse(text(gathered)).slice(-2)).toEqual(["wrote:after", "post:after"]);
+			const writeStart = events.indexOf("start:write:after");
+			const writeEnd = events.indexOf("end:write:after");
+			for (let i = 0; i <= PYTHON_TOOL_CONCURRENCY_LIMIT; i += 1) {
+				expect(events.indexOf(`end:read:pre${i}`)).toBeLessThan(writeStart);
+			}
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post"));
+		} finally {
+			releaseWave.resolve();
+			releaseWrite.resolve();
+			await gatherRun;
+		}
+
+		// 2. Abort while a barrier and trailing read wait on an active read.
+		phase = "abort";
+		acquireCount = 0;
+		grantedCount = 0;
+		events.length = 0;
+		const controller = new AbortController();
+		const abortRun = m.execute(
+			"abort-barrier",
+			{
+				code: `import asyncio\nawait asyncio.gather(call('read', {'value': 'hold'}), call('write', {'value': 'wait'}), call('read', {'value': 'wait'}))`,
+			},
+			controller.signal,
+		);
+		try {
+			await Promise.all([abortBlocked.promise, abortQueued.promise]);
+			expect(grantedCount).toBe(1);
+			controller.abort();
+			releaseAbort.resolve();
+			const abortResult = await abortRun;
+			expect(abortResult.isError).toBe(true);
+			expect(events.filter((event) => event.includes("wait"))).toEqual([]);
+			expect(abortResult.details.calls).toMatchObject([
+				{ id: "abort-barrier/1", name: "read", status: "cancelled" },
+				{ id: "abort-barrier/2", name: "write", status: "cancelled" },
+				{ id: "abort-barrier/3", name: "read", status: "cancelled" },
+			]);
+		} finally {
+			controller.abort();
+			releaseAbort.resolve();
+			await abortRun;
+		}
+
+		// 3. Fresh run starts with an isolated scheduler.
+		phase = "fresh";
+		const fresh = await m.execute("fresh", { code: "await call('read', {'value': 'only'})" });
+		expect(fresh.isError, text(fresh)).toBe(false);
+		expect(text(fresh)).toBe("only:after");
 	});
 });

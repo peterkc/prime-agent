@@ -30,7 +30,10 @@ export class KernelBusyAfterInterruptError extends Error {
 export interface PythonToolCallContext {
 	readonly toolCallId: string;
 	readonly calls: CodemodeNestedCall[];
+	/** Cell- or run-scoped signal; aborted when the originating cell/run ends or stops. */
 	readonly signal: AbortSignal;
+	/** Optional per-request combined signal; defaults to `signal` when omitted. */
+	readonly requestSignal?: AbortSignal;
 	readonly terminate: () => void;
 }
 

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	AGENT_MESSAGE_DISPLAY_MIME,
 	ATTACHMENT_DISPLAY_MIME,
@@ -23,6 +23,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await manager?.shutdown({ snapshot: true, drainHostRequests: true });
 		manager = undefined;
 		if (dir) {
@@ -112,6 +113,96 @@ describe("ReplKernelManager execute (real runtime)", () => {
 		expect(capped.status).toBe("ok");
 		expect(capped.result).toBe("[2094, True, False]");
 	}, 30_000);
+
+	it("logs non-abort host handler failures after per-request cancel without sending a late reply", async () => {
+		const failStarted = createDeferred<void>();
+		const releaseFail = createDeferred<void>();
+		const abortStarted = createDeferred<void>();
+		const failSettled = createDeferred<void>();
+		const abortSettled = createDeferred<void>();
+		const hostHandlers: HostRequestHandlers = {
+			"test.late-fail": async () => {
+				failStarted.resolve();
+				await releaseFail.promise;
+				try {
+					throw new Error("background handler exploded");
+				} finally {
+					failSettled.resolve();
+				}
+			},
+			"test.fail-started": async () => {
+				await failStarted.promise;
+				return { marker: "fail-started" };
+			},
+			"test.abort-clean": async (_payload, cell) => {
+				abortStarted.resolve();
+				const signal = cell?.requestSignal;
+				await new Promise<void>((resolve) => {
+					if (signal?.aborted) return resolve();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				try {
+					throw signal?.reason ?? new DOMException("Host request cancelled", "AbortError");
+				} finally {
+					abortSettled.resolve();
+				}
+			},
+			"test.abort-started": async () => {
+				await abortStarted.promise;
+				return { marker: "abort-started" };
+			},
+		};
+		manager = new ReplKernelManager({ python: python(), cwd: dir, hostHandlers });
+		const internals = manager as unknown as {
+			kernelStderr: string;
+			inFlightHostRequests: Set<Promise<void>>;
+			writeLine: (request: Record<string, unknown>) => Promise<void>;
+		};
+		const hostReplies: Record<string, unknown>[] = [];
+		const originalWriteLine = internals.writeLine.bind(manager);
+		vi.spyOn(internals, "writeLine").mockImplementation((request) => {
+			if (request.type === "host_reply") hostReplies.push(request);
+			return originalWriteLine(request);
+		});
+		try {
+			const result = await manager.execute(`
+import asyncio
+from rlm import host_request
+fail_task = asyncio.create_task(host_request("test.late-fail"))
+await host_request("test.fail-started")
+fail_task.cancel()
+try:
+    await fail_task
+except asyncio.CancelledError:
+    pass
+abort_task = asyncio.create_task(host_request("test.abort-clean"))
+await host_request("test.abort-started")
+abort_task.cancel()
+try:
+    await abort_task
+except asyncio.CancelledError:
+    pass
+"done"
+`);
+			expect(result.status, result.error?.evalue).toBe("ok");
+			expect(result.result).toBe("'done'");
+			await abortSettled.promise;
+			releaseFail.resolve();
+			await failSettled.promise;
+			await Promise.all(internals.inFlightHostRequests);
+			expect(hostReplies.map((frame) => frame.data)).toEqual([
+				{ status: "ok", result: { marker: "fail-started" } },
+				{ status: "ok", result: { marker: "abort-started" } },
+			]);
+			const follow = await manager.execute("21 + 21");
+			expect(follow.status).toBe("ok");
+			expect(follow.result).toBe("42");
+			expect(internals.kernelStderr).toContain("background handler exploded");
+			expect(internals.kernelStderr).not.toContain("Host request cancelled");
+		} finally {
+			releaseFail.resolve();
+		}
+	});
 
 	it("does not give a detached request ownership of a later cell", async () => {
 		manager = new ReplKernelManager({

@@ -1,0 +1,2 @@
+- Changed `rlm.tools` and `monty` Python tool dispatch to cap concurrent `executionMode: "parallel"` calls at 4 per cell and treat `sequential` and unmarked tools as per-cell barriers, so gathered calls to unmarked tools now run one at a time ([#392](https://github.com/peterkc/prime-agent/issues/392)).
+- Changed cancelled `ipython` `rlm.tools` awaits (such as `asyncio.wait_for` timeouts) to cancel the matching host request so queued calls do not run and running calls abort ([#392](https://github.com/peterkc/prime-agent/issues/392)).

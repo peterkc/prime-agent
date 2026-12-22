@@ -476,9 +476,11 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/**
 	 * Per-tool execution mode override.
 	 * - "sequential": this tool must execute one at a time with other tool calls.
-	 * - "parallel": this tool can execute concurrently with other tool calls.
+	 * - "parallel": this tool can execute concurrently with other tool calls (capped at 4 per cell in Python).
 	 *
-	 * If omitted, the default execution mode applies.
+	 * If omitted, direct assistant tool calls use the default execution mode, while Python
+	 * calls (`rlm.tools` and `monty`) treat the tool as a per-cell barrier that waits for
+	 * earlier calls and holds later calls until it finishes.
 	 */
 	executionMode?: ToolExecutionMode;
 	/** Time after abort to retain a tool's partial result; ordinary tools abort immediately. */

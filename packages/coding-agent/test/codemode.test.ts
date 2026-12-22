@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -31,6 +32,7 @@ import {
 	createCodemodeToolDefinition,
 } from "../src/core/tools/codemode.js";
 import { createIpythonToolDefinition } from "../src/core/tools/ipython.js";
+import { PYTHON_TOOL_CONCURRENCY_LIMIT, PythonToolScheduler } from "../src/core/tools/python-tool-scheduler.js";
 import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
 import { assistantMsg, createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
@@ -64,6 +66,21 @@ function deferred<T>() {
 		resolve = done;
 	});
 	return { promise, resolve };
+}
+async function createSignalGate() {
+	const ready = deferred<void>();
+	const server = createServer((socket) => {
+		void ready.promise.then(() => {
+			socket.end("go");
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	return {
+		port,
+		signal: () => ready.resolve(),
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
 }
 function text(result: Pick<AgentToolResult<unknown>, "content">): string {
 	return result.content
@@ -443,62 +460,477 @@ for name, args in [("mcp_list_tools_faux", {}), ("mcp_call_faux", {"tool": "x", 
 		}
 	});
 
-	it.each([false, true])("Python serializes sequential calls (abort=%s)", async (abort) => {
-		const started = deferred<void>();
-		const queued = deferred<void>();
-		const release = deferred<void>();
-		const executed: string[] = [];
-		const { session } = await makeSession((pi) => {
-			pi.registerTool(
-				stub(
-					"serial",
-					async (_id, args) => {
-						executed.push(args.value);
-						if (args.value === "first") {
-							started.resolve();
-							await release.promise;
-						}
-						return reply(args.value);
+	it.each([false, true])(
+		"Python serializes sequential calls and holds later parallel calls (abort=%s) (#392)",
+		async (abort) => {
+			const started = deferred<void>();
+			const allQueued = deferred<void>();
+			const release = deferred<void>();
+			const events: string[] = [];
+			const originalAcquire = PythonToolScheduler.prototype.acquire;
+			let acquiredCount = 0;
+			let grantedCount = 0;
+			vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+				this: PythonToolScheduler,
+				barrier,
+				signal,
+			) {
+				acquiredCount += 1;
+				if (acquiredCount === 3) allQueued.resolve();
+				const pending = originalAcquire.call(this, barrier, signal);
+				void pending.then(
+					() => {
+						grantedCount += 1;
 					},
-					true,
-				),
-			);
-			pi.registerTool(
-				stub("marker", async () => {
-					queued.resolve();
-					return reply("marker");
-				}),
-			);
-		});
-		session.setActiveToolsByName(["ipython", "serial", "marker"]);
-		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
-		const controller = new AbortController();
-		const pending = ipython.execute(
-			"serial",
-			{
-				code: `
+					() => {},
+				);
+				return pending;
+			});
+			const { session } = await makeSession((pi) => {
+				pi.registerTool(
+					stub(
+						"serial",
+						async (_id, args) => {
+							events.push(`start:serial:${args.value}`);
+							if (args.value === "first") {
+								started.resolve();
+								await release.promise;
+							}
+							events.push(`end:serial:${args.value}`);
+							return reply(args.value);
+						},
+						true,
+					),
+				);
+				pi.registerTool(
+					stub("marker", async (_id, args) => {
+						events.push(`start:marker:${args.value}`);
+						events.push(`end:marker:${args.value}`);
+						return reply(args.value);
+					}),
+				);
+			});
+			session.setActiveToolsByName(["ipython", "serial", "marker"]);
+			const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+			const controller = new AbortController();
+			const pending = ipython.execute(
+				"serial",
+				{
+					code: `
 import asyncio
 print(await asyncio.gather(rlm.tools.serial(value="first"),
                            rlm.tools.serial(value="second"),
                            rlm.tools.marker(value="after")))
 `,
+				},
+				controller.signal,
+			);
+			try {
+				await Promise.all([started.promise, allQueued.promise]);
+				expect(grantedCount).toBe(1);
+				expect(events).toEqual(["start:serial:first"]);
+				if (abort) controller.abort();
+				release.resolve();
+				const result = await pending;
+				expect(result.isError).toBe(abort);
+				if (abort) {
+					expect(events.filter((event) => event.startsWith("start:"))).toEqual(["start:serial:first"]);
+					expect(result.details).toMatchObject({
+						calls: [
+							{ id: "serial/1", name: "serial", status: "cancelled" },
+							{ id: "serial/2", name: "serial", status: "cancelled" },
+							{ id: "serial/3", name: "marker", status: "cancelled" },
+						],
+					});
+				} else {
+					expect(text(result)).toContain("['first', 'second', 'after']");
+					expect(events).toEqual([
+						"start:serial:first",
+						"end:serial:first",
+						"start:serial:second",
+						"end:serial:second",
+						"start:marker:after",
+						"end:marker:after",
+					]);
+				}
+			} finally {
+				controller.abort();
+				release.resolve();
+				await pending;
+			}
+		},
+	);
+
+	it("Python bounds parallel rlm.tools calls, serializes unmarked barriers, and recovers cleanly after abort (#392)", async () => {
+		const targetFile = join(dir, "shared.txt");
+		writeFileSync(targetFile, "before");
+		const events: string[] = [];
+		const waveFull = deferred<void>();
+		const barrierQueued = deferred<void>();
+		const releaseWave = deferred<void>();
+		const writeStarted = deferred<void>();
+		const releaseWrite = deferred<void>();
+		const abortHeld = deferred<void>();
+		const abortQueued = deferred<void>();
+		const releaseAbort = deferred<void>();
+		let active = 0;
+		let peak = 0;
+		let phase: "gather" | "abort" | "fresh" = "gather";
+		let acquireCount = 0;
+		let grantedCount = 0;
+		const originalAcquire = PythonToolScheduler.prototype.acquire;
+		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+			this: PythonToolScheduler,
+			barrier,
+			signal,
+		) {
+			acquireCount += 1;
+			if (phase === "gather" && acquireCount === PYTHON_TOOL_CONCURRENCY_LIMIT + 4) barrierQueued.resolve();
+			if (phase === "abort" && acquireCount === 3) abortQueued.resolve();
+			const pending = originalAcquire.call(this, barrier, signal);
+			void pending.then(
+				() => {
+					grantedCount += 1;
+				},
+				() => {},
+			);
+			return pending;
+		});
+		const { session } = await makeSession((pi) => {
+			pi.registerTool(
+				stub("read", async (_id, args) => {
+					events.push(`start:read:${args.value}`);
+					active += 1;
+					peak = Math.max(peak, active);
+					if (phase === "gather") {
+						if (active === PYTHON_TOOL_CONCURRENCY_LIMIT) waveFull.resolve();
+						if (args.value.startsWith("pre")) await releaseWave.promise;
+					} else if (phase === "abort" && args.value === "hold") {
+						abortHeld.resolve();
+						await releaseAbort.promise;
+					}
+					const content = readFileSync(targetFile, "utf8");
+					active -= 1;
+					events.push(`end:read:${args.value}`);
+					return reply(`${args.value}:${content}`);
+				}),
+			);
+			// Explicitly unmarked (executionMode: undefined) — must act as a barrier.
+			pi.registerTool({
+				name: "write",
+				label: "write",
+				description: "Unmarked barrier tool",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					events.push(`start:write:${args.value}`);
+					if (phase === "gather") {
+						writeStarted.resolve();
+						await releaseWrite.promise;
+					}
+					writeFileSync(targetFile, args.value);
+					events.push(`end:write:${args.value}`);
+					return reply(`wrote:${args.value}`);
+				},
+			});
+		});
+		session.setActiveToolsByName(["ipython", "read", "write"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+
+		// 1. Gathered 5 parallel reads + unmarked write barrier + 2 trailing parallel reads.
+		const gatherRun = ipython.execute("gather", {
+			code: `import asyncio
+print(await asyncio.gather(
+    *[rlm.tools.read(value=f"pre{i}") for i in range(${PYTHON_TOOL_CONCURRENCY_LIMIT + 1})],
+    rlm.tools.write(value="after"),
+    rlm.tools.read(value="post0"),
+    rlm.tools.read(value="post1"),
+))`,
+		});
+		try {
+			await Promise.all([waveFull.promise, barrierQueued.promise]);
+			expect(active).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(events.some((event) => event.startsWith("start:write"))).toBe(false);
+			releaseWave.resolve();
+			await writeStarted.promise;
+			expect(events.some((event) => event.startsWith("start:read:post"))).toBe(false);
+			releaseWrite.resolve();
+			const gathered = await gatherRun;
+			expect(gathered.isError, text(gathered)).toBe(false);
+			expect(peak).toBe(PYTHON_TOOL_CONCURRENCY_LIMIT);
+			expect(text(gathered)).toContain("'wrote:after', 'post0:after', 'post1:after'");
+			const writeStart = events.indexOf("start:write:after");
+			const writeEnd = events.indexOf("end:write:after");
+			for (let i = 0; i <= PYTHON_TOOL_CONCURRENCY_LIMIT; i += 1) {
+				expect(events.indexOf(`end:read:pre${i}`)).toBeLessThan(writeStart);
+			}
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post0"));
+			expect(writeEnd).toBeLessThan(events.indexOf("start:read:post1"));
+		} finally {
+			releaseWave.resolve();
+			releaseWrite.resolve();
+			await gatherRun;
+		}
+
+		// 2. Aborted wait never starts queued calls; a fresh cell proceeds cleanly.
+		phase = "abort";
+		acquireCount = 0;
+		grantedCount = 0;
+		events.length = 0;
+		const controller = new AbortController();
+		const abortedRun = ipython.execute(
+			"abort-wait",
+			{
+				code: `import asyncio\nawait asyncio.gather(rlm.tools.read(value="hold"), rlm.tools.write(value="wait-w"), rlm.tools.read(value="wait-r"))`,
 			},
 			controller.signal,
 		);
 		try {
-			// The first call started and the later marker passed both sequential requests.
-			await Promise.all([started.promise, queued.promise]);
-			expect(executed).toEqual(["first"]);
-			if (abort) controller.abort();
-			release.resolve();
-			const result = await pending;
-			expect(result.isError).toBe(abort);
-			if (!abort) expect(text(result)).toContain("['first', 'second', 'marker']");
-			expect(executed).toEqual(abort ? ["first"] : ["first", "second"]);
+			await Promise.all([abortHeld.promise, abortQueued.promise]);
+			expect(grantedCount).toBe(1);
+			controller.abort();
+			releaseAbort.resolve();
+			const aborted = await abortedRun;
+			expect(aborted.isError).toBe(true);
+			expect(events.filter((event) => event.includes("wait"))).toEqual([]);
+			expect(aborted.details).toMatchObject({
+				calls: [
+					{ id: "abort-wait/1", status: "cancelled" },
+					{ id: "abort-wait/2", status: "cancelled" },
+					{ id: "abort-wait/3", status: "cancelled" },
+				],
+			});
 		} finally {
 			controller.abort();
-			release.resolve();
-			await pending;
+			releaseAbort.resolve();
+			await abortedRun;
+		}
+
+		phase = "fresh";
+		const fresh = await ipython.execute("fresh", { code: `print(await rlm.tools.read(value="only"))` });
+		expect(fresh.isError, text(fresh)).toBe(false);
+		expect(text(fresh).trim()).toBe("only:after");
+		expect(fresh.details).toMatchObject({ calls: [{ id: "fresh/1", name: "read", status: "ok" }] });
+	});
+
+	it("Python per-request cancel evicts queued calls, aborts responsive tools, and holds barriers for stubborn tools until cell end (#392)", async () => {
+		const holdGate = await createSignalGate();
+		const queuedGate = await createSignalGate();
+		const honorsGate = await createSignalGate();
+		const stubbornGate = await createSignalGate();
+		const afterBlockedGate = await createSignalGate();
+		const releaseHold = deferred<void>();
+		const queuedAborted = deferred<void>();
+		const releaseStubborn = deferred<void>();
+		const executed: string[] = [];
+		let phase: "queued" | "honors" | "stubborn" = "queued";
+		let acquireCount = 0;
+		const originalAcquire = PythonToolScheduler.prototype.acquire;
+		vi.spyOn(PythonToolScheduler.prototype, "acquire").mockImplementation(function (
+			this: PythonToolScheduler,
+			barrier,
+			signal,
+		) {
+			acquireCount += 1;
+			const pending = originalAcquire.call(this, barrier, signal);
+			if (phase === "queued" && acquireCount === 2) {
+				queuedGate.signal();
+				void pending.then(
+					() => {},
+					() => queuedAborted.resolve(),
+				);
+			}
+			if (phase === "stubborn" && acquireCount === 2) {
+				void Promise.resolve().then(() => setImmediate(() => afterBlockedGate.signal()));
+			}
+			return pending;
+		});
+		const { session } = await makeSession((pi) => {
+			pi.registerTool({
+				name: "hold",
+				label: "hold",
+				description: "Unmarked barrier holder",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`hold:${args.value}`);
+					holdGate.signal();
+					await releaseHold.promise;
+					return reply(args.value);
+				},
+			});
+			pi.registerTool({
+				name: "queued",
+				label: "queued",
+				description: "Unmarked queued call",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`queued:${args.value}`);
+					return reply(args.value);
+				},
+			});
+			pi.registerTool({
+				name: "honors",
+				label: "honors",
+				description: "Unmarked barrier honoring abort",
+				parameters: stubSchema,
+				async execute(_id, args, signal) {
+					executed.push(`honors:${args.value}`);
+					honorsGate.signal();
+					await new Promise<void>((resolve) => {
+						if (signal?.aborted) return resolve();
+						signal?.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return reply("stopped");
+				},
+			});
+			pi.registerTool({
+				name: "stubborn",
+				label: "stubborn",
+				description: "Unmarked barrier ignoring abort",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`stubborn:${args.value}`);
+					stubbornGate.signal();
+					await releaseStubborn.promise;
+					return reply("late");
+				},
+			});
+			pi.registerTool({
+				name: "after",
+				label: "after",
+				description: "Unmarked follow-up tool",
+				parameters: stubSchema,
+				async execute(_id, args) {
+					executed.push(`after:${args.value}`);
+					return reply(args.value);
+				},
+			});
+		});
+		session.setActiveToolsByName(["ipython", "hold", "queued", "honors", "stubborn", "after"]);
+		const ipython = session.agent.state.tools.find((tool) => tool.name === "ipython")!;
+		const waitGateHelper = `async def wait_gate(port):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    await r.read()
+    w.close()
+    await w.wait_closed()`;
+
+		try {
+			// 1. Queued call is cancelled before starting and never runs.
+			const queuedRun = ipython.execute("cancel-queued", {
+				code: `import asyncio
+${waitGateHelper}
+hold_task = asyncio.create_task(rlm.tools.hold(value="h"))
+await wait_gate(${holdGate.port})
+queued_task = asyncio.create_task(rlm.tools.queued(value="never"))
+await wait_gate(${queuedGate.port})
+queued_task.cancel()
+try:
+    await queued_task
+    print("UNEXPECTED")
+except asyncio.CancelledError:
+    print("queued-cancelled")
+print(await hold_task)`,
+			});
+			try {
+				await queuedAborted.promise;
+				releaseHold.resolve();
+				const queuedResult = await queuedRun;
+				expect(queuedResult.isError, text(queuedResult)).toBe(false);
+				expect(text(queuedResult)).toContain("queued-cancelled\nh");
+				expect(executed).toEqual(["hold:h"]);
+				expect(queuedResult.details).toMatchObject({
+					calls: [
+						{ id: "cancel-queued/1", name: "hold", status: "ok" },
+						{ id: "cancel-queued/2", name: "queued", status: "cancelled" },
+					],
+				});
+			} finally {
+				releaseHold.resolve();
+				await queuedRun;
+			}
+
+			// 2. Running call honoring abort is cancelled and a later call in the same cell proceeds.
+			phase = "honors";
+			acquireCount = 0;
+			executed.length = 0;
+			const honorsResult = await ipython.execute("cancel-honors", {
+				code: `import asyncio
+${waitGateHelper}
+honors_task = asyncio.create_task(rlm.tools.honors(value="slow"))
+await wait_gate(${honorsGate.port})
+honors_task.cancel()
+try:
+    await honors_task
+    print("UNEXPECTED")
+except asyncio.CancelledError:
+    print("honors-cancelled")
+print(await rlm.tools.after(value="proceeded"))`,
+			});
+			expect(honorsResult.isError, text(honorsResult)).toBe(false);
+			expect(text(honorsResult)).toContain("honors-cancelled\nproceeded");
+			expect(executed).toEqual(["honors:slow", "after:proceeded"]);
+			expect(honorsResult.details).toMatchObject({
+				calls: [
+					{ id: "cancel-honors/1", name: "honors", status: "cancelled" },
+					{ id: "cancel-honors/2", name: "after", status: "ok" },
+				],
+			});
+
+			// 3. Running tool ignoring abort keeps holding its barrier until cell end; next cell proceeds cleanly.
+			phase = "stubborn";
+			acquireCount = 0;
+			executed.length = 0;
+			const stubbornResult = await ipython.execute("cancel-stubborn", {
+				code: `import asyncio
+${waitGateHelper}
+stubborn_task = asyncio.create_task(rlm.tools.stubborn(value="stuck"))
+await wait_gate(${stubbornGate.port})
+stubborn_task.cancel()
+try:
+    await stubborn_task
+    print("UNEXPECTED-1")
+except asyncio.CancelledError:
+    print("stubborn-cancelled")
+after_task = asyncio.create_task(rlm.tools.after(value="blocked"))
+await wait_gate(${afterBlockedGate.port})
+after_task.cancel()
+try:
+    await after_task
+    print("UNEXPECTED-2")
+except asyncio.CancelledError:
+    print("after-still-blocked")`,
+			});
+			expect(stubbornResult.isError, text(stubbornResult)).toBe(false);
+			expect(text(stubbornResult)).toContain("stubborn-cancelled\nafter-still-blocked");
+			expect(executed).toEqual(["stubborn:stuck"]);
+			expect(stubbornResult.details).toMatchObject({
+				calls: [
+					{ id: "cancel-stubborn/1", name: "stubborn", status: "cancelled" },
+					{ id: "cancel-stubborn/2", name: "after", status: "cancelled" },
+				],
+			});
+
+			// Ending the previous cell gave the next cell a fresh scheduler, even while stubborn is still running.
+			const nextCell = await ipython.execute("after-stubborn-cell", {
+				code: `print(await rlm.tools.after(value="next-cell"))`,
+			});
+			expect(nextCell.isError, text(nextCell)).toBe(false);
+			expect(text(nextCell).trim()).toBe("next-cell");
+			expect(executed).toEqual(["stubborn:stuck", "after:next-cell"]);
+		} finally {
+			releaseHold.resolve();
+			releaseStubborn.resolve();
+			holdGate.signal();
+			queuedGate.signal();
+			honorsGate.signal();
+			stubbornGate.signal();
+			afterBlockedGate.signal();
+			await Promise.all([
+				holdGate.close(),
+				queuedGate.close(),
+				honorsGate.close(),
+				stubbornGate.close(),
+				afterBlockedGate.close(),
+			]);
 		}
 	});
 
