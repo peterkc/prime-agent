@@ -19,7 +19,9 @@ For the JSONL file format and SessionManager API, see [Session Format](session-f
 
 ## Log Rotation and Archived Evidence
 
-After a successful compaction, a persisted active log above 32 * 1024 * 1024 bytes (32 MiB) can rotate under its runtime's exclusive writer lease. The session keeps its ID and active pathname. The new active segment keeps restart state, the compaction and its kept messages. The threshold is not a hard storage limit. A caller without a proven writer lease keeps normal compaction and reports that rotation was skipped.
+After a successful compaction, a persisted active log above 32 MiB can rotate under its runtime's exclusive writer lease. Before reading archives, Prime estimates how much of the active log consists of message rows that would move to the archive. If the estimate is less than 25% of the active file, Prime keeps the compaction and skips rotation without a warning.
+
+When rotation succeeds, the session keeps its ID and active pathname. The new active segment keeps restart state, the compaction and its kept messages. The thresholds are not storage limits. A caller without a proven writer lease keeps normal compaction and reports that rotation was skipped.
 
 Archive ownership belongs to a transcript named `<sessionId>.jsonl` or any name ending in `_<sessionId>.jsonl`, including legacy timestamp names and backup names. An imported copy with another filename keeps its ID and can read available evidence, but never rotates or cleans the owner's archives. A move of that copy with committed evidence refuses before writing; move the owning transcript instead. Import and move refuse a second owner-name transcript for the same ID in the destination. Replacing the existing destination pathname stays allowed.
 

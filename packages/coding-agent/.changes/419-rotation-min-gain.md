@@ -1,0 +1,1 @@
+- Fixed session rotation copying nearly identical logs after compaction. Rotation now skips when fewer than 25% of the active log's bytes are estimated to move to the archive ([peterkc/prime-agent#419](https://github.com/peterkc/prime-agent/issues/419)).

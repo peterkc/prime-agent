@@ -60,6 +60,7 @@ import {
 	rotationAssistants,
 	rotationOf,
 	rotationUsageEntries,
+	SESSION_ROTATION_MIN_REMOVABLE_FRACTION,
 	SESSION_ROTATION_THRESHOLD_BYTES,
 	SESSION_STREAMING_LOAD_THRESHOLD_BYTES,
 	type SessionArchiveRef,
@@ -3137,11 +3138,9 @@ export class SessionManager {
 		try {
 			const header = this.getHeader();
 			const current = rotationOf(header);
-			if (
-				current?.compactionId === compactionId ||
-				statSync(this.sessionFile).size <= SESSION_ROTATION_THRESHOLD_BYTES
-			)
-				return { status: "skipped" };
+			if (current?.compactionId === compactionId) return { status: "skipped" };
+			const activeBytes = statSync(this.sessionFile).size;
+			if (activeBytes <= SESSION_ROTATION_THRESHOLD_BYTES) return { status: "skipped" };
 			if (!isRotatableSessionId(this.sessionId)) {
 				const reason = "custom session ID is not a generated v4/v7 UUID; compaction is kept without rotation";
 				console.error(`Session rotation skipped: ${reason}`);
@@ -3174,6 +3173,21 @@ export class SessionManager {
 			const boundary = branch.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
 			if (boundary < 0 || !branch.includes(compaction))
 				throw new Error("Compaction keep boundary is not on the active branch");
+			const kept = new Set(branch.slice(boundary).map((entry) => entry.id));
+			const retain = (entry: FileEntry) => entry.type !== "message" || kept.has(entry.id);
+			const minimumRemovableBytes = activeBytes * SESSION_ROTATION_MIN_REMOVABLE_FRACTION;
+			let removableBytes = 0;
+			for (const entry of this.fileEntries) {
+				if (retain(entry)) continue;
+				removableBytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+				if (removableBytes >= minimumRemovableBytes) break;
+			}
+			if (removableBytes < minimumRemovableBytes) {
+				return {
+					status: "skipped",
+					reason: `less than ${SESSION_ROTATION_MIN_REMOVABLE_FRACTION * 100}% of the active log would move to the archive`,
+				};
+			}
 			if (current?.archives.length) this._archives(evidenceOperation());
 			const {
 				entries: persisted,
@@ -3190,7 +3204,6 @@ export class SessionManager {
 				!isDeepStrictEqual(restartOf(persisted[0] as SessionHeader)?.lines ?? [], restartOf(header)?.lines ?? [])
 			)
 				throw new Error("Active session entries changed; reopen before rotation");
-			const kept = new Set(branch.slice(boundary).map((entry) => entry.id));
 			const supported = new Set([
 				...CONTENT_ENTRY_TYPES,
 				"session_state",
@@ -3206,7 +3219,7 @@ export class SessionManager {
 				if (!supported.has(entry.type))
 					throw new Error(`Unknown top-level session entry type; retained unchanged without rotation`);
 			}
-			const retained = entries.filter((entry) => entry.type !== "message" || kept.has(entry.id));
+			const retained = entries.filter(retain);
 			const retainedIds = new Set(retained.map((entry) => entry.id));
 			const activeIndex = new Map(entries.map((entry) => [entry.id, entry]));
 			const nearest = (parentId: string | null): string | null => {

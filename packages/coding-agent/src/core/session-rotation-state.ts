@@ -389,6 +389,8 @@ export function withRotationRestart(header: SessionHeader, state: RotationRestar
 }
 
 export const SESSION_ROTATION_THRESHOLD_BYTES = 32 * 1024 * 1024;
+// Avoid writing a nearly identical archive and revalidating older archives.
+export const SESSION_ROTATION_MIN_REMOVABLE_FRACTION = 0.25;
 export const SESSION_STREAMING_LOAD_THRESHOLD_BYTES = 128 * 1024 * 1024;
 
 export function* serializeSessionLines(entries: readonly FileEntry[]): Generator<string> {
