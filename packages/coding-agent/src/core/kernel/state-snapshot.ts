@@ -10,6 +10,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ScratchIndex } from "./shared.js";
 
+function cleanNoticeText(text: string): string {
+	return text.replace(/[\p{Cc}\u2028\u2029]/gu, " ");
+}
+
 export function kernelNotice(
 	header: string,
 	description: string,
@@ -17,13 +21,11 @@ export function kernelNotice(
 	names: readonly string[],
 	index?: ScratchIndex | null,
 ): string {
-	const shown = names.slice(0, 20).map((name) => name.slice(0, 3001));
+	const shown = names.slice(0, 20).map((name) => cleanNoticeText(name.slice(0, 3001)));
 	const entries =
 		index?.entries
 			.slice(0, 20)
-			.map(([name, purpose]) =>
-				`${name.slice(0, 118)}: ${purpose}`.slice(0, 120).replace(/[\r\n\u2028\u2029]/g, " "),
-			) ?? [];
+			.map(([name, purpose]) => cleanNoticeText(`${name.slice(0, 118)}: ${purpose}`.slice(0, 120))) ?? [];
 	for (;;) {
 		const lines = [header, "", description];
 		if (names.length) {
@@ -34,6 +36,10 @@ export function kernelNotice(
 		else if (index?.status === "ignored")
 			lines.push("scratch_index was ignored: it must be a plain dict of str to str.");
 		else if (index?.total) {
+			if (entries.length)
+				lines.push(
+					"The scratch_index maps scratch-file names to their purpose so you can choose which files to reopen.",
+				);
 			lines.push("scratch_index:", ...entries);
 			if (index.total > entries.length) lines.push(`and ${index.total - entries.length} more`);
 		}

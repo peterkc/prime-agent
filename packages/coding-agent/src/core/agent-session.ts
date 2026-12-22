@@ -1367,7 +1367,7 @@ interface RlmSubagentModelSelection {
 
 const KERNEL_STATE_LISTING_TIMEOUT_MS = 5000;
 
-async function readKernelNoticeField<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+async function readKernelNoticeFields(provisioner: IpythonKernelProvisioner) {
 	const abort = new AbortController();
 	const timer = setTimeout(() => abort.abort(), KERNEL_STATE_LISTING_TIMEOUT_MS);
 	timer.unref();
@@ -1376,7 +1376,12 @@ async function readKernelNoticeField<T>(read: (signal: AbortSignal) => Promise<T
 		const deadline = new Promise<null>((resolve) =>
 			abort.signal.addEventListener("abort", () => resolve(null), { once: true }),
 		);
-		return await Promise.race([read(abort.signal), deadline]).catch(() => null);
+		const names = await Promise.race([provisioner.listNamespaceNames(abort.signal), deadline]).catch(() => null);
+		const index =
+			names === null
+				? undefined
+				: await Promise.race([provisioner.readScratchIndex(abort.signal), deadline]).catch(() => null);
+		return { names, index };
 	} finally {
 		clearTimeout(timer);
 	}
@@ -10253,9 +10258,7 @@ export class AgentSession {
 		let content: string;
 		if (provisioner.hasRunningKernel) {
 			const pruned = await provisioner.pruneOversizedVariables().catch(() => null);
-			const names = await readKernelNoticeField((signal) => provisioner.listNamespaceNames(signal));
-			const index =
-				names === null ? undefined : await readKernelNoticeField((signal) => provisioner.readScratchIndex(signal));
+			const { names, index } = await readKernelNoticeFields(provisioner);
 			if (!provisioner.hasRunningKernel) return;
 			const detail =
 				names === null

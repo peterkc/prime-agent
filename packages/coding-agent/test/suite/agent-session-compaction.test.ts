@@ -652,7 +652,7 @@ describe("AgentSession compaction", () => {
 			expect(readFileSync(path).equals(sourceBytes)).toBe(true);
 		},
 	);
-	it("pi-rm4rb.1: bounds live and restored kernel notices in the next request", async () => {
+	it("peterkc/prime-agent#280 and peterkc/prime-agent#288: explains the bounded index and cleans names", async () => {
 		const h = await createHarness({
 			extensionFactories: [extensionCompaction()],
 			settings: { compaction: { keepRecentTokens: 1 } },
@@ -661,7 +661,9 @@ describe("AgentSession compaction", () => {
 		const names = Array.from({ length: 5000 }, (_, i) => `live_${i}`);
 		const lost = Array.from({ length: 30 }, (_, i) => `lost_${i}`);
 		const entries: [string, string][] = Array.from({ length: 20 }, (_, i) => [`index_${i}`, "purpose".repeat(40)]);
-		entries[0] = ["index_0", "a\nb\u2028c"];
+		const hostileName = "line\nbreak\u2028and\u0007control";
+		lost[0] = hostileName;
+		entries[0] = ["index_0", hostileName];
 		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue(lost);
 		vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockResolvedValue(names);
@@ -695,15 +697,20 @@ describe("AgentSession compaction", () => {
 		expect(restored).toContain("5000 names were restored.");
 		for (const text of notices) {
 			expect(text.length).toBeLessThanOrEqual(3000);
-			expect(text.match(/lost_\d+/g)).toEqual(lost.slice(0, 20));
+			expect(text).toContain(": line break and control, lost_1,");
+			expect(text).not.toContain(hostileName);
+			expect(text.match(/lost_\d+/g)).toEqual(lost.slice(1, 20));
 			expect(text).toContain("and 10 more");
 			expect(text).not.toContain("live_");
 			expect(text.split("\n").at(-1)).toMatch(/dir\(\).*ipython/);
 		}
 		expect(live.split("\n").filter((l) => l.startsWith("index_"))).toEqual([
-			"index_0: a b c",
+			"index_0: line break and control",
 			...entries.slice(1).map(([k, v]) => `${k}: ${v}`.slice(0, 120)),
 		]);
+		expect(live).toContain(
+			"The scratch_index maps scratch-file names to their purpose so you can choose which files to reopen.",
+		);
 		expect(live).toContain("and 5 more");
 		expect(restored).not.toContain("scratch_index");
 		expect(
@@ -753,7 +760,7 @@ describe("AgentSession compaction", () => {
 		"index failure",
 		"ignored index",
 		"over budget",
-	])("pi-rm4rb.1: live notice for %s", async (mode) => {
+	])("peterkc/prime-agent#280: live notice for %s without displayed entries", async (mode) => {
 		const h = await createHarness();
 		harnesses.push(h);
 		const pruned = mode === "over budget" ? ["tooBig".repeat(700)] : ["removed_input"];
@@ -792,6 +799,7 @@ describe("AgentSession compaction", () => {
 			const [text] = blocks;
 			expect(text).toMatch(/dir\(\).*ipython/);
 			expect(text.length).toBeLessThanOrEqual(3000);
+			expect(text).not.toContain("maps scratch-file names");
 			if (mode === "empty") expect(text).toContain("You have not defined any names yet.");
 			if (mode === "listing timeout") {
 				expect(text).toMatch(/name listing is unavailable/i);
@@ -808,6 +816,41 @@ describe("AgentSession compaction", () => {
 				expect(text.match(/and 1 more/g)).toHaveLength(2);
 				expect(text).not.toMatch(/tooBig|purpose/);
 			}
+		}
+	});
+
+	it("peterkc/prime-agent#288: shares a 5 s deadline and keeps the completed name listing", async () => {
+		const h = await createHarness();
+		harnesses.push(h);
+		const names = createDeferred<string[]>();
+		const index = createDeferred<null>();
+		const indexStarted = createDeferred<AbortSignal | undefined>();
+		vi.spyOn(IpythonKernelProvisioner.prototype, "hasRunningKernel", "get").mockReturnValue(true);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "pruneOversizedVariables").mockResolvedValue([]);
+		const list = vi.spyOn(IpythonKernelProvisioner.prototype, "listNamespaceNames").mockReturnValue(names.promise);
+		vi.spyOn(IpythonKernelProvisioner.prototype, "readScratchIndex").mockImplementation((signal) => {
+			indexStarted.resolve(signal);
+			return index.promise;
+		});
+		vi.useFakeTimers();
+		const sync = (
+			h.session as unknown as { _syncKernelStateAfterCompaction(): Promise<void> }
+		)._syncKernelStateAfterCompaction();
+		try {
+			await vi.advanceTimersByTimeAsync(4000);
+			expect(list).toHaveBeenCalled();
+			names.resolve(["rows"]);
+			const signal = await indexStarted.promise;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(signal?.aborted).toBe(true);
+			const notice = h.session.messages.map(getMessageText).find((text) => text.startsWith("[python-state]"));
+			expect(notice).toContain("1 names are defined.");
+			expect(notice).toContain("The scratch_index is unavailable.");
+		} finally {
+			names.resolve([]);
+			index.resolve(null);
+			await sync;
+			vi.useRealTimers();
 		}
 	});
 

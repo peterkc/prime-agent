@@ -413,11 +413,11 @@ Entries form a tree:
 2. Extracts current model and thinking level settings
 3. If a `CompactionEntry` is on the path:
    - Emits the summary first
-   - Then messages from `firstKeptEntryId` to compaction. This range keeps the newest goal and Beads messages. Older `goal_context` and `prime-beads-context/v1` entries and all `ipython_state` entries become hidden placeholders at their original positions. The range omits `ipython_state_restored` prefixes but keeps the prompts that follow them.
+   - Then messages from `firstKeptEntryId` to compaction. This range keeps the newest goal and Beads messages. Older `goal_context` and `prime-beads-context/v1` entries and all `ipython_state` entries become hidden custom messages at their original positions. The range omits `ipython_state_restored` prefixes but keeps the prompts that follow them.
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
 
-Before a model request, the newest reminder for the live goal supplies current goal context. Reminders for the same goal keep their original text across status changes so new turns can reuse the prompt cache. If a goal is cleared or a reminder no longer matches the goal ID or objective, the request uses a user-role placeholder and preserves the reminder’s images. This does not change the visible transcript.
+Before a model request, the newest reminder for the live goal supplies current goal context. Reminders for the same goal keep their original text across status changes so new turns can reuse the prompt cache. If a goal is cleared or a reminder no longer matches the goal ID or objective, the agent uses a hidden custom placeholder and preserves the reminder’s images. It sends that placeholder to the model with the user role. This does not change the visible transcript.
 
 A queued continuation refreshes its usage at delivery, then keeps the same text on later requests. If context contains a compaction summary but no reminder for the active goal, the model gets a fallback just after the summary. Its text stays stable within the running session for that goal and compaction. On reload or restart, the fallback is created from the current state. It never enters the transcript and is omitted when a matching reminder is present.
 
