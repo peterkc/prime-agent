@@ -681,13 +681,22 @@ Resident workers keep scheduling across supervisor replacement. Worker recovery 
 
 The global `heartbeats_list` keeps returning rows when a starting, recovering, or ready
 resident worker cannot answer.
-If the worker has a snapshot, the daemon includes its last rows, which may be out of date.
-Otherwise the worker contributes no rows. The Agents View and `/heartbeats` manager warn
-that some rows may be missing or out of date.
+If the worker has a snapshot, the daemon can report its last rows, which may be out of date.
+Rows from answering workers and the passive catalog take precedence over stale rows for the same job.
+After a refresh failure, the daemon returns cached rows for a ready worker while it retries
+in the background. If the ready worker has no snapshot, or reports a new change, the list waits
+for the bounded refresh.
+The Agents View warns about any unavailable worker. The `/heartbeats` manager warns only about
+its own session worker, which also hosts its subagents.
 
-With schema revision 49 and the `heartbeat_catalog_partial` capability, a partial reply includes
-`unavailableWorkers`. Each entry contains the worker’s root `activeSessionId`, `error`, and `servedStale`
-(`true` when cached rows were included for that worker). Complete replies omit the field.
+The global `heartbeats_list` response change is backward-compatible. Schema revision 49 adds the
+optional `unavailableWorkers` field. Clients use it only with the `heartbeat_catalog_partial`
+capability. Older clients still receive success and can read the rows, but cannot tell when rows
+are missing or out of date. The RPC `list_heartbeats` response also has this optional field.
+
+Each `unavailableWorkers` entry contains the worker’s root `activeSessionId`, `error`, and
+`servedStale` (`true` when cached rows were included for that worker). Replies with no unavailable
+workers omit the field. The global list excludes workers already marked failed.
 A session-scoped `heartbeats_list` with `activeSessionId` still reports an error when that
 worker cannot answer.
 

@@ -1232,7 +1232,12 @@ export class AgentsViewMode implements Component, Focusable {
 			return [];
 		}
 		const headerLines = this.splash.render(width);
-		const noticeLines = [...this.renderIncidentNotice(width), ...this.renderStartupNotices(width)];
+		const noticeLines = [...this.renderIncidentNotice(width)];
+		if (this.persistentState.heartbeatCatalogPartial) {
+			const notice = theme.fg("warning", PARTIAL_HEARTBEAT_CATALOG_NOTICE);
+			noticeLines.push(...wrapTextWithAnsi(notice, Math.max(1, width - 1)).map((line) => ` ${line}`));
+		}
+		noticeLines.push(...this.renderStartupNotices(width));
 		if (noticeLines.length > 0) {
 			headerLines.push("", ...noticeLines);
 		}
@@ -2956,9 +2961,6 @@ export class AgentsViewMode implements Component, Focusable {
 		}
 		if (this.replyTarget) {
 			return truncateToWidth(theme.fg("muted", this.renderReplyComposerHints()), width);
-		}
-		if (this.persistentState.heartbeatCatalogPartial) {
-			return truncateToWidth(theme.fg("warning", PARTIAL_HEARTBEAT_CATALOG_NOTICE), width);
 		}
 		const selected = this.rows[this.selectedIndex];
 		// Enter and Right both toggle the list on a summary row and open everywhere

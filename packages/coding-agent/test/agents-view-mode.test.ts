@@ -672,7 +672,7 @@ describe("AgentsViewMode persistent catalog state", () => {
 		expect(sticky.setStatusMessage).not.toHaveBeenCalled();
 	});
 
-	it("peterkc/prime-agent#221 shows and clears the partial heartbeat warning in the agents dock", async () => {
+	it("peterkc/prime-agent#221 shows and clears the partial heartbeat notice without hiding Agents view hints", async () => {
 		initTheme("dark");
 		setKeybindings(new KeybindingsManager());
 		const complete = { success: true, data: { heartbeats: [] } };
@@ -694,14 +694,22 @@ describe("AgentsViewMode persistent catalog state", () => {
 				})
 				.mockResolvedValue(complete),
 		};
-		const view = { ...catalogHarness(), requireClient: () => client, isCtrlCExitHintVisible: () => false };
+		const view = Object.assign(Object.create(AgentsViewMode.prototype), catalogHarness(), {
+			requireClient: () => client,
+			isCtrlCExitHintVisible: () => false,
+			splash: { render: () => [] },
+			renderPrompt: () => [],
+			renderSessionRows: () => [],
+		});
+		const content = () => (invoke("renderContent", view, 100, 20) as string[]).map(stripAnsi).join("\n");
 		const hints = () => stripAnsi(String(invoke("renderHints", view, 100)));
 		const warning = /some sessions.*answer.*heartbeats may be missing or outdated/i;
 		try {
 			await expect(invoke("refreshHeartbeats", view)).resolves.toBe(true);
-			expect(hints()).toMatch(warning);
+			expect(content()).toMatch(warning);
+			expect(hints()).toMatch(/navigate.*open.*new/);
 			await expect(invoke("refreshHeartbeats", view)).resolves.toBe(true);
-			expect(hints()).not.toMatch(warning);
+			expect(content()).not.toMatch(warning);
 		} finally {
 			stopThemeWatcher();
 		}

@@ -378,7 +378,7 @@ interface ResidentWorker {
 	descriptorPath: string;
 	client?: DaemonWorkerClient;
 	heartbeatSnapshot?: AgentConnectionHeartbeat[];
-	heartbeatSnapshotStale?: boolean;
+	heartbeatSnapshotStatus?: { kind: "invalidated" } | { kind: "failed"; error: string };
 	heartbeatSnapshotAt?: number;
 	heartbeatSnapshotRefresh?: Promise<void>;
 	heartbeatSnapshotRefreshQueued?: boolean;
@@ -1360,24 +1360,30 @@ export class DaemonSupervisor {
 		this.passiveScheduledJobsScan = undefined;
 	}
 
-	/** Healthy cached snapshots keep repeated lists from fanning out. */
+	/** Cached snapshots keep repeated lists from waiting, unless a change invalidated them. */
 	private async workerHeartbeatsForList(worker: ResidentWorker): Promise<{
 		heartbeats: AgentConnectionHeartbeat[];
-		unavailable?: HeartbeatCatalogUnavailableWorker;
+		unavailable?: Omit<HeartbeatCatalogUnavailableWorker, "servedStale">;
 	}> {
 		let error: string | undefined;
 		if (worker.client && worker.client.isConnected !== false && worker.descriptor.lifecycle === "ready") {
-			if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
-				this.maybeRefreshAgedWorkerHeartbeatSnapshot(worker);
-				return { heartbeats: worker.heartbeatSnapshot };
-			}
-			try {
-				await this.refreshWorkerHeartbeatSnapshot(worker);
-				if (worker.heartbeatSnapshot !== undefined && worker.heartbeatSnapshotStale !== true) {
+			const status = worker.heartbeatSnapshotStatus;
+			if (worker.heartbeatSnapshot !== undefined && status?.kind !== "invalidated") {
+				if (!status) {
+					this.maybeRefreshAgedWorkerHeartbeatSnapshot(worker);
 					return { heartbeats: worker.heartbeatSnapshot };
 				}
-			} catch (cause: unknown) {
-				error = cause instanceof Error ? cause.message : String(cause);
+				error = status.error;
+				void this.refreshWorkerHeartbeatSnapshot(worker).catch(() => undefined);
+			} else {
+				try {
+					await this.refreshWorkerHeartbeatSnapshot(worker);
+					if (worker.heartbeatSnapshot !== undefined && !worker.heartbeatSnapshotStatus) {
+						return { heartbeats: worker.heartbeatSnapshot };
+					}
+				} catch (cause: unknown) {
+					error = cause instanceof Error ? cause.message : String(cause);
+				}
 			}
 		}
 		const state = worker.descriptor.lifecycle === "ready" ? "disconnected" : worker.descriptor.lifecycle;
@@ -1387,7 +1393,6 @@ export class DaemonSupervisor {
 			unavailable: {
 				activeSessionId: worker.descriptor.rootActiveSessionId,
 				error: error ?? `Cannot list heartbeats while session worker is ${state}`,
-				servedStale: heartbeats.length > 0,
 			},
 		};
 	}
@@ -1420,12 +1425,13 @@ export class DaemonSupervisor {
 				);
 				if (response.success) {
 					worker.heartbeatSnapshot = heartbeatsFromResponse(response);
-					worker.heartbeatSnapshotStale = false;
+					if (!worker.heartbeatSnapshotRefreshQueued) worker.heartbeatSnapshotStatus = undefined;
 					worker.heartbeatSnapshotAt = Date.now();
 				} else {
-					worker.heartbeatSnapshotStale = true;
+					const error = String(response.error);
+					if (!worker.heartbeatSnapshotRefreshQueued) worker.heartbeatSnapshotStatus = { kind: "failed", error };
 					this.log(`Could not list heartbeats from a worker: ${response.error}`);
-					throw new Error(String(response.error));
+					throw new Error(error);
 				}
 			}
 			if (!worker.heartbeatSnapshotRefreshQueued) return;
@@ -1543,6 +1549,7 @@ export class DaemonSupervisor {
 
 	/** The reporting worker's tree is resident, so no passive-row recompute is needed. */
 	private onWorkerHeartbeatsChanged(worker: ResidentWorker): void {
+		worker.heartbeatSnapshotStatus = { kind: "invalidated" };
 		if (worker.heartbeatSnapshotRefresh) {
 			// The in-flight pass may have been answered before this change; run one more.
 			worker.heartbeatSnapshotRefreshQueued = true;
@@ -1558,7 +1565,8 @@ export class DaemonSupervisor {
 	 * timer at delay 0.
 	 */
 	private onWorkerResidencyGained(worker: ResidentWorker): void {
-		worker.heartbeatSnapshotStale = true;
+		worker.heartbeatSnapshotStatus = { kind: "invalidated" };
+		if (worker.heartbeatSnapshotRefresh) worker.heartbeatSnapshotRefreshQueued = true;
 		void this.dropPassiveRowsCoveredByWorkers()
 			.then(() => {
 				this.scheduleScheduledSessionWakeRecompute();
@@ -3238,10 +3246,9 @@ export class DaemonSupervisor {
 						selectedWorkers.has(worker) && this.isLiveWorker(worker) && worker.descriptor.lifecycle !== "failed",
 				);
 				const heartbeats = new Map<string, AgentConnectionHeartbeat>();
-				const unavailableWorkers: HeartbeatCatalogUnavailableWorker[] = [];
 				const snapshots = await Promise.all(workers.map((worker) => this.workerHeartbeatsForList(worker)));
 				for (const snapshot of snapshots) {
-					if (snapshot.unavailable) unavailableWorkers.push(snapshot.unavailable);
+					if (snapshot.unavailable) continue;
 					for (const heartbeat of snapshot.heartbeats) {
 						heartbeats.set(heartbeat.job.id, heartbeat);
 					}
@@ -3254,6 +3261,17 @@ export class DaemonSupervisor {
 						...(info.name !== undefined ? { sessionName: info.name } : {}),
 						...(info.firstMessage !== undefined ? { firstMessage: info.firstMessage } : {}),
 					});
+				}
+				const unavailableWorkers: HeartbeatCatalogUnavailableWorker[] = [];
+				for (const snapshot of snapshots) {
+					if (!snapshot.unavailable) continue;
+					let servedStale = false;
+					for (const heartbeat of snapshot.heartbeats) {
+						if (heartbeats.has(heartbeat.job.id)) continue;
+						heartbeats.set(heartbeat.job.id, heartbeat);
+						servedStale = true;
+					}
+					unavailableWorkers.push({ ...snapshot.unavailable, servedStale });
 				}
 				return success(command.id, "heartbeats_list", {
 					heartbeats: [...heartbeats.values()],
@@ -7491,7 +7509,6 @@ export class DaemonSupervisor {
 			return;
 		}
 		if (outboundType === "heartbeats_changed") {
-			worker.heartbeatSnapshotStale = true;
 			this.onWorkerHeartbeatsChanged(worker);
 			return;
 		}

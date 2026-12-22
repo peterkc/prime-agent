@@ -93,8 +93,9 @@ function worker(
 ): {
 	descriptor: { lifecycle: "starting" | "ready" | "recovering" | "failed"; rootActiveSessionId: string };
 	client?: object;
-	heartbeatSnapshot?: Array<{ job: { id: string } }>;
-	heartbeatSnapshotStale?: boolean;
+	heartbeatSnapshot?: Array<{ job: { id: string }; firstMessage?: string }>;
+	heartbeatSnapshotRefresh?: Promise<void>;
+	heartbeatSnapshotStatus?: { kind: "invalidated" };
 } {
 	return {
 		descriptor: { lifecycle, rootActiveSessionId },
@@ -123,10 +124,9 @@ describe("daemon supervisor heartbeat aggregation", () => {
 		supervisor.workers.set("target", target);
 		finishStartup();
 
-		await expect(pending).resolves.toMatchObject({
-			success: true,
-			data: { heartbeats: [{ job: { id: "heartbeat-1" } }] },
-		});
+		await expect(pending).resolves.toStrictEqual(
+			success(undefined, "heartbeats_list", { heartbeats: [{ job: { id: "heartbeat-1" } }] }),
+		);
 		expect(supervisor.forwardToWorker).toHaveBeenCalledOnce();
 	});
 
@@ -152,10 +152,9 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			watchdog,
 		]);
 
-		expect(response).toMatchObject({
-			success: true,
-			data: { heartbeats: [{ job: { id: "heartbeat-1" } }] },
-		});
+		expect(response).toStrictEqual(
+			success("list-1", "heartbeats_list", { heartbeats: [{ job: { id: "heartbeat-1" } }] }),
+		);
 		expect(supervisor.forwardToWorker).toHaveBeenCalledOnce();
 	});
 
@@ -178,10 +177,9 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			expect(supervisor.forwardToWorker).not.toHaveBeenCalled();
 
 			await vi.advanceTimersByTimeAsync(HEARTBEAT_LIST_LAUNCH_WAIT_MS);
-			await expect(pending).resolves.toMatchObject({
-				success: true,
-				data: { heartbeats: [{ job: { id: "heartbeat-1" } }] },
-			});
+			await expect(pending).resolves.toStrictEqual(
+				success("list-1", "heartbeats_list", { heartbeats: [{ job: { id: "heartbeat-1" } }] }),
+			);
 			expect(supervisor.forwardToWorker).toHaveBeenCalledOnce();
 		} finally {
 			vi.useRealTimers();
@@ -312,7 +310,7 @@ describe("daemon supervisor heartbeat aggregation", () => {
 	});
 
 	it.each([true, false])(
-		"peterkc/prime-agent#221 lists healthy rows when a worker times out (cached rows: %s)",
+		"peterkc/prime-agent#221 lists healthy and passive rows before stale duplicates on timeout (cached rows: %s)",
 		async (hasSnapshot) => {
 			vi.useFakeTimers();
 			const transport = new DaemonWorkerClient("unused");
@@ -326,18 +324,23 @@ describe("daemon supervisor heartbeat aggregation", () => {
 				const healthy = worker("ready");
 				const slow = worker("ready", true, "slow-session");
 				const freshRow = { job: { id: "fresh" } };
-				const deletedRow = { job: { id: "deleted" } };
+				const staleRow = { job: { id: "stale-only" } };
 				const passive = passiveRow("passive.jsonl", "passive");
 				passive.job.source = "heartbeat";
-				const duplicate = passiveRow("slow.jsonl", deletedRow.job.id);
+				const duplicate = passiveRow("slow.jsonl", "duplicate");
 				duplicate.job.source = "heartbeat";
+				duplicate.job.status = "paused";
 				supervisor.passiveScheduledJobs = {
 					scannedAt: Date.now(),
 					rows: hasSnapshot ? [duplicate, passive] : [passive],
 				};
 				if (hasSnapshot) {
-					slow.heartbeatSnapshot = [deletedRow];
-					slow.heartbeatSnapshotStale = true;
+					slow.heartbeatSnapshot = [
+						{ ...freshRow, firstMessage: "old" },
+						{ job: { id: duplicate.job.id } },
+						staleRow,
+					];
+					slow.heartbeatSnapshotStatus = { kind: "invalidated" };
 				}
 				supervisor.workers.set("healthy", healthy);
 				supervisor.workers.set("slow", slow);
@@ -355,7 +358,9 @@ describe("daemon supervisor heartbeat aggregation", () => {
 				await vi.advanceTimersByTimeAsync(5_000);
 				expect(await pending).toStrictEqual(
 					success("list", "heartbeats_list", {
-						heartbeats: hasSnapshot ? [freshRow, deletedRow, passiveHeartbeat] : [freshRow, passiveHeartbeat],
+						heartbeats: hasSnapshot
+							? [freshRow, { job: duplicate.job, firstMessage: "" }, passiveHeartbeat, staleRow]
+							: [freshRow, passiveHeartbeat],
 						unavailableWorkers: [{ activeSessionId: "slow-session", error, servedStale: hasSnapshot }],
 					}),
 				);
@@ -366,6 +371,10 @@ describe("daemon supervisor heartbeat aggregation", () => {
 				);
 				// The durable catalog has also observed the deletion by this point.
 				supervisor.passiveScheduledJobs = { scannedAt: Date.now(), rows: [passive] };
+				if (hasSnapshot) {
+					await list(); // Returns the fallback while it starts the recovery refresh.
+					await slow.heartbeatSnapshotRefresh;
+				}
 				await expect(list()).resolves.toStrictEqual(
 					success("list", "heartbeats_list", { heartbeats: [freshRow, passiveHeartbeat] }),
 				);
@@ -375,6 +384,21 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			}
 		},
 	);
+
+	it("peterkc/prime-agent#221 gives old clients success with possibly missing or outdated rows and no warning", async () => {
+		const supervisor = createSupervisorHarness();
+		const cached = worker("recovering", false, "cached-worker");
+		cached.heartbeatSnapshot = [{ job: { id: "old" } }];
+		supervisor.workers.set("cached", cached);
+		supervisor.workers.set("cold", worker("recovering", false, "cold-worker"));
+		const legacyClient = { capabilities: new Set(["heartbeat_catalog"]) } as unknown as DaemonSocketClient;
+		const response = await supervisor.handleCommand(legacyClient, { id: "legacy", type: "heartbeats_list" });
+
+		// Schema 48 reads only data.heartbeats after checking success.
+		const legacyReply: { success: boolean; data: { heartbeats: unknown[] } } = JSON.parse(JSON.stringify(response));
+		expect(legacyReply.success).toBe(true);
+		expect(legacyReply.data.heartbeats).toStrictEqual([{ job: { id: "old" } }]);
+	});
 
 	it("peterkc/prime-agent#221 names every unavailable worker when all are recovering or disconnected", async () => {
 		const supervisor = createSupervisorHarness();
@@ -419,42 +443,110 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			type: "heartbeats_list",
 		});
 
-		expect(response).toMatchObject({
-			success: true,
-			data: { heartbeats: [{ job: { id: "heartbeat-1" } }] },
-		});
+		expect(response).toStrictEqual(
+			success("list-failed-worker", "heartbeats_list", { heartbeats: [{ job: { id: "heartbeat-1" } }] }),
+		);
 		expect(supervisor.forwardToWorker).toHaveBeenCalledOnce();
 	});
 
-	it("peterkc/prime-agent#221 marks cached rows after a background refresh fails", async () => {
-		vi.useFakeTimers();
-		try {
-			const supervisor = createSupervisorHarness();
+	it.each([false, true])(
+		"peterkc/prime-agent#221 serves cached rows after refresh failure with one retry (change during retry: %s)",
+		async (changed) => {
+			vi.useFakeTimers();
+			const failureStarted = createDeferred();
+			const failing = createDeferred<DaemonResponse>();
+			const retry = createDeferred<DaemonResponse>();
+			const eventRefresh = createDeferred<DaemonResponse>();
+			const pending: Promise<unknown>[] = [];
 			const target = worker("ready");
-			supervisor.workers.set("target", target);
-			const heartbeats = [{ job: { id: "previous" } }];
-			const forward = vi
-				.fn<SupervisorHarness["forwardToWorker"]>()
-				.mockResolvedValueOnce(success(undefined, "heartbeats_list", { heartbeats }))
-				.mockRejectedValue(new Error("worker unavailable"));
-			supervisor.forwardToWorker = forward;
-			const list = () => supervisor.handleCommand({} as DaemonSocketClient, { id: "list", type: "heartbeats_list" });
-			await list();
-			vi.setSystemTime(Date.now() + WORKER_HEARTBEAT_SNAPSHOT_MAX_AGE_MS);
-			await expect(list()).resolves.toStrictEqual(success("list", "heartbeats_list", { heartbeats }));
-			await vi.advanceTimersByTimeAsync(0);
-			await expect(list()).resolves.toStrictEqual(
-				success("list", "heartbeats_list", {
-					heartbeats,
+			const oldRows = [{ job: { id: "previous" } }];
+			const newRows = [{ job: { id: "current" } }];
+			const recovered = success(undefined, "heartbeats_list", { heartbeats: newRows });
+			try {
+				const supervisor = createSupervisorHarness();
+				supervisor.workers.set("target", target);
+				const forward = vi
+					.fn<SupervisorHarness["forwardToWorker"]>()
+					.mockResolvedValueOnce(success(undefined, "heartbeats_list", { heartbeats: oldRows }))
+					.mockImplementationOnce(() => {
+						failureStarted.resolve();
+						return failing.promise;
+					})
+					.mockReturnValueOnce(retry.promise)
+					.mockReturnValueOnce(eventRefresh.promise);
+				supervisor.forwardToWorker = forward;
+				const list = () =>
+					supervisor.handleCommand({} as DaemonSocketClient, { id: "list", type: "heartbeats_list" });
+				await list();
+				vi.setSystemTime(Date.now() + WORKER_HEARTBEAT_SNAPSHOT_MAX_AGE_MS);
+				await expect(list()).resolves.toStrictEqual(success("list", "heartbeats_list", { heartbeats: oldRows }));
+				await failureStarted.promise;
+				const failedRefresh = target.heartbeatSnapshotRefresh;
+				failing.reject(new Error("worker unavailable"));
+				await expect(failedRefresh).rejects.toThrow("worker unavailable");
+
+				let cached: unknown;
+				pending.push(
+					Promise.all([list(), list()]).then((responses) => {
+						cached = responses;
+					}),
+				);
+				// Drain runnable work without advancing time or allowing the worker to answer.
+				await vi.advanceTimersByTimeAsync(0);
+				const partial = success("list", "heartbeats_list", {
+					heartbeats: oldRows,
 					unavailableWorkers: [
 						{ activeSessionId: "active-session", error: "worker unavailable", servedStale: true },
 					],
-				}),
-			);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+				});
+				expect(cached).toStrictEqual([partial, partial]);
+				expect(forward).toHaveBeenCalledTimes(3);
+
+				if (changed) {
+					supervisor.handleWorkerFrame(target, HEARTBEATS_CHANGED_FRAME);
+					let afterEvent: unknown;
+					const waiting = list();
+					pending.push(
+						waiting.then((response) => {
+							afterEvent = response;
+						}),
+					);
+					retry.resolve(success(undefined, "heartbeats_list", { heartbeats: oldRows }));
+					await vi.advanceTimersByTimeAsync(0);
+					expect(forward).toHaveBeenCalledTimes(4);
+					expect(afterEvent).toBeUndefined();
+					// A new caller must also wait once the queued refresh has started.
+					let duringEvent: unknown;
+					const joined = list();
+					pending.push(
+						joined.then((response) => {
+							duringEvent = response;
+						}),
+					);
+					await vi.advanceTimersByTimeAsync(0);
+					expect(duringEvent).toBeUndefined();
+					eventRefresh.resolve(recovered);
+					for (const result of [waiting, joined]) {
+						await expect(result).resolves.toStrictEqual(
+							success("list", "heartbeats_list", { heartbeats: newRows }),
+						);
+					}
+				} else {
+					const refresh = target.heartbeatSnapshotRefresh;
+					retry.resolve(recovered);
+					await refresh;
+				}
+				await expect(list()).resolves.toStrictEqual(success("list", "heartbeats_list", { heartbeats: newRows }));
+				expect(forward).toHaveBeenCalledTimes(changed ? 4 : 3);
+			} finally {
+				failing.resolve(recovered);
+				retry.resolve(recovered);
+				eventRefresh.resolve(recovered);
+				await Promise.allSettled([...pending, target.heartbeatSnapshotRefresh]);
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("routes management by cached job ownership after a session unloads", async () => {
 		const supervisor = createSupervisorHarness();
@@ -560,7 +652,6 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			supervisor.handleWorkerFrame(second, HEARTBEATS_CHANGED_FRAME);
 			await vi.advanceTimersByTimeAsync(0);
 			const failedRefresh = await list("list-5");
-			expect(second.heartbeatSnapshotStale).toBe(true);
 			expect(failedRefresh).toMatchObject({
 				success: true,
 				data: {
@@ -598,7 +689,6 @@ describe("daemon supervisor passive scheduled-jobs snapshot", () => {
 		const restarted = {
 			...worker("ready"),
 			heartbeatSnapshot: [{ job: { id: "heartbeat-1" } }],
-			heartbeatSnapshotStale: false,
 		};
 
 		supervisor.passiveScheduledJobs = {
@@ -610,7 +700,7 @@ describe("daemon supervisor passive scheduled-jobs snapshot", () => {
 		expect(scan).not.toHaveBeenCalled();
 
 		supervisor.onWorkerResidencyGained(restarted as never);
-		expect(restarted.heartbeatSnapshotStale).toBe(true);
+		expect(restarted.heartbeatSnapshotStatus).toStrictEqual({ kind: "invalidated" });
 		let releaseFamily: (() => void) | undefined;
 		family.mockImplementationOnce(() => new Promise((resolve) => (releaseFamily = () => resolve([]))));
 		supervisor.onWorkerResidencyGained(covering);

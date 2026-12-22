@@ -3256,14 +3256,33 @@ export class InteractiveMode {
 		if (seq !== undefined) {
 			if (seq < this.heartbeatCatalogAppliedSeq) return;
 			this.heartbeatCatalogAppliedSeq = seq;
-			this.heartbeatCatalogPartial = Boolean(catalog.unavailableWorkers?.length);
+			const rootId = catalog.unavailableWorkers?.length ? this.heartbeatWorkerRootId() : undefined;
+			this.heartbeatCatalogPartial =
+				catalog.unavailableWorkers?.some((worker) => worker.activeSessionId === rootId) ?? false;
 			if (this.heartbeatCatalogPartial) this.armHeartbeatManagerFetchRetry();
+			else this.clearHeartbeatManagerFetchRetryTimer();
 		}
 		this.heartbeatCatalog = catalog.heartbeats;
 		this.heartbeatCatalogFetchError = undefined;
 		this.scheduleHeartbeatManagerRefresh();
 		this.updateSubagentSummaryLine();
 		this.ui.requestRender();
+	}
+
+	private heartbeatWorkerRootId(): string | undefined {
+		let id = this.connectionState?.activeSessionId;
+		const roster = this.rosterBar?.summaries();
+		if (!id || !roster) return id;
+		// Active session IDs are opaque. Resolve an attached subagent's worker through its roster ancestry.
+		const parents = new Map(roster.map((row) => [row.activeSessionId ?? row.id, row.parentActiveSessionId]));
+		const seen = new Set<string>();
+		while (id && !seen.has(id)) {
+			seen.add(id);
+			const parent = parents.get(id);
+			if (!parent) return id;
+			id = parent;
+		}
+		return undefined;
 	}
 
 	private getScopedHeartbeats(): AgentConnectionHeartbeat[] {
@@ -12624,7 +12643,7 @@ export class InteractiveMode {
 						command.deliveryMode,
 					);
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus(
 						`Heartbeat set\nDelivery: ${heartbeat.deliveryMode ?? DEFAULT_HEARTBEAT_DELIVERY_MODE}\nNext run: ${heartbeat.nextRunAt ?? "-"}`,
 					);
@@ -12637,7 +12656,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus("Heartbeat paused");
 					return;
 				}
@@ -12648,7 +12667,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus(`Heartbeat resumed\nNext run: ${heartbeat.nextRunAt ?? "-"}`);
 					return;
 				}
@@ -12659,7 +12678,7 @@ export class InteractiveMode {
 						return;
 					}
 					this.patchConnectionState({ heartbeat: null });
-					await this.refreshHeartbeatCatalog();
+					void this.refreshHeartbeatCatalog().catch(() => undefined);
 					this.showStatus("Heartbeat cleared");
 					return;
 				}
