@@ -372,6 +372,17 @@ export function cliModelProviderPrefix(cliProvider: string | undefined, cliModel
 	return cliProvider || (slash === -1 ? undefined : cliModel.slice(0, slash));
 }
 
+/** The registered provider a CLI provider name refers to: the exact name, else ignoring case. */
+export function findCliProvider(modelRegistry: ModelRegistry, name: string): string | undefined {
+	const models = modelRegistry.getAll();
+	if (modelRegistry.hasModelDiscovery(name) || models.some((model) => model.provider === name)) return name;
+	const lower = name.toLowerCase();
+	return (
+		modelRegistry.findModelDiscoveryProvider(name) ??
+		models.filter((model) => model.provider.toLowerCase() === lower).at(-1)?.provider
+	);
+}
+
 /**
  * Resolve a single model from CLI flags.
  *
@@ -398,7 +409,8 @@ export function resolveCliModel(options: {
 	// This allows "--api-key" to be used for first-time setup.
 	const availableModels = modelRegistry.getAll();
 	const providerPrefix = cliModelProviderPrefix(cliProvider, cliModel);
-	const discoveryProvider = providerPrefix ? modelRegistry.findModelDiscoveryProvider(providerPrefix) : undefined;
+	const provider = providerPrefix ? findCliProvider(modelRegistry, providerPrefix) : undefined;
+	const discoveryProvider = provider && modelRegistry.hasModelDiscovery(provider) ? provider : undefined;
 	if (availableModels.length === 0 && !discoveryProvider) {
 		return {
 			model: undefined,
@@ -406,12 +418,6 @@ export function resolveCliModel(options: {
 			error: "No models available. Check your installation or add models to models.json.",
 		};
 	}
-	const providerMap = new Map<string, string>();
-	for (const m of availableModels) {
-		providerMap.set(m.provider.toLowerCase(), m.provider);
-	}
-
-	const provider = discoveryProvider ?? (providerPrefix ? providerMap.get(providerPrefix.toLowerCase()) : undefined);
 	if (cliProvider && !provider) {
 		return {
 			model: undefined,

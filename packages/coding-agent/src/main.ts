@@ -63,6 +63,7 @@ import { installFileLogSink, setLogContext } from "./core/logging.js";
 import type { ModelRegistry } from "./core/model-registry.js";
 import {
 	cliModelProviderPrefix,
+	findCliProvider,
 	findInitialModel,
 	resolveCliModel,
 	resolveModelScope,
@@ -546,7 +547,9 @@ async function buildSessionOptions(
 	if (config.model) {
 		const selection = { cliProvider: config.provider, cliModel: config.model, modelRegistry };
 		const prefix = cliModelProviderPrefix(config.provider, config.model);
-		let discoveryProvider = prefix ? modelRegistry.findModelDiscoveryProvider(prefix) : undefined;
+		const prefixProvider = prefix ? findCliProvider(modelRegistry, prefix) : undefined;
+		let discoveryProvider =
+			prefixProvider && modelRegistry.hasModelDiscovery(prefixProvider) ? prefixProvider : undefined;
 		if (discoveryProvider) await modelRegistry.refreshModelDiscovery(discoveryProvider);
 		let resolved = resolveCliModel(selection);
 		if (!discoveryProvider && resolved.model && modelRegistry.hasModelDiscovery(resolved.model.provider)) {
@@ -841,17 +844,6 @@ export function createDefaultRuntimeFactory(
 	};
 }
 
-/** Match a --provider value to the registered provider it names, ignoring case. */
-function canonicalProviderName(modelRegistry: ModelRegistry, name: string): string {
-	const lower = name.toLowerCase();
-	if (lower === PRIME_INFERENCE_PROVIDER_ID) return PRIME_INFERENCE_PROVIDER_ID;
-	return (
-		modelRegistry.findModelDiscoveryProvider(name) ??
-		modelRegistry.getAll().find((model) => model.provider.toLowerCase() === lower)?.provider ??
-		name
-	);
-}
-
 async function prepareRuntimeServices(options: {
 	config: AgentSessionRuntimeConfig;
 	cwd: string;
@@ -917,8 +909,12 @@ async function prepareRuntimeServices(options: {
 	// Rehydrated subagents restore from their own session, not the parent's CLI model.
 	const resolveModel = !options.sessionOptionsOverride?.model && !options.rehydratedSubagent;
 	// The --api-key belongs to one provider for every runtime, whatever model each one runs.
-	let cliApiKeyProvider =
-		options.cliApiKeyProvider ?? (config.provider && canonicalProviderName(modelRegistry, config.provider));
+	const namedProvider =
+		config.provider &&
+		(findCliProvider(modelRegistry, config.provider) ??
+			(config.provider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
+	// Even an unknown --provider stops the session model's provider from getting the key.
+	let cliApiKeyProvider = options.cliApiKeyProvider ?? namedProvider ?? config.provider;
 	if (config.apiKey && cliApiKeyProvider) authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 
 	const modelPatterns = config.models ?? settingsManager.getEnabledModels();
@@ -951,9 +947,15 @@ async function prepareRuntimeServices(options: {
 				message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
 			});
 		}
-		// Without --provider, only --model or the first root session's model names the key's provider.
-		const namesKeyProvider = !options.derivedRuntime || (resolveModel && config.model !== undefined);
-		if (!cliApiKeyProvider && !modelFallback && namesKeyProvider && effectiveSessionModel) {
+		// With --model, the resolver reports an unknown provider itself.
+		if (config.provider && !namedProvider && !options.derivedRuntime && !(resolveModel && config.model)) {
+			diagnostics.push({
+				type: "warning",
+				message: `Unknown provider "${config.provider}". The --api-key value is not used.`,
+			});
+		}
+		// Without --provider, only the first root session's model names the key's provider.
+		if (!cliApiKeyProvider && !modelFallback && !options.derivedRuntime && effectiveSessionModel) {
 			cliApiKeyProvider = effectiveSessionModel.provider;
 			authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 		}

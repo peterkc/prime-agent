@@ -584,7 +584,7 @@ cat README.md | prime-agent -p "Summarize this text"
 |--------|-------------|
 | `--provider <name>` | Provider (anthropic, openai, google, etc.) |
 | `--model <pattern>` | Model ID or pattern (supports `provider/id` and optional `:<thinking>`). Discovery providers require an exact ID. |
-| `--api-key <key>` | API key (overrides env vars) |
+| `--api-key <key>` | API key (overrides env vars); applies only to `--provider`, else to the provider of `--model` or of the first session's model |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `--models <patterns>` | Comma-separated patterns for Alt+M cycling |
 

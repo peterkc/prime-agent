@@ -264,6 +264,8 @@ Or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key file.
 
 ## Resolution Order
 
+The CLI `--api-key` flag applies to one provider only: the one named by `--provider`, else the provider of `--model` or of the first session's model.
+
 For Prime Inference:
 
 1. CLI `--api-key` flag (runtime override)
