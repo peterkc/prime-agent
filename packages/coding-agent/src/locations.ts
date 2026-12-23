@@ -7,7 +7,7 @@ import { CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSI
 import { normalizePath } from "./utils/paths.ts";
 import { stripBom } from "./utils/text.ts";
 
-type PathKind = "directory" | "file" | "input file";
+type PathKind = "directory" | "file" | "input file" | "socket";
 type LocationSource = "default" | "environment" | "flag" | "caller" | "project settings" | "selected settings";
 
 export interface SelectedLocation {
@@ -30,6 +30,8 @@ function checkedPath(source: string, raw: string, kind: PathKind, cwd?: string):
 	} catch (error) {
 		throw new LocationError(`${source} must name an accessible ${kind}: ${raw}`, { cause: error });
 	}
+	// The daemon and its clients report what is at a socket path when they open it.
+	if (kind === "socket") return path;
 	try {
 		const stat = statSync(path);
 		if (kind === "directory" ? stat.isDirectory() : stat.isFile()) return path;
@@ -70,7 +72,7 @@ export interface ResolvedLocations {
 	readonly kernelVenv: SelectedLocation;
 	readonly kernelPython: SelectedLocation;
 	readonly sessionRoot: SessionLocation;
-	readonly daemonSocket: string;
+	readonly daemonSocket: SelectedLocation;
 	readonly sessionArtifacts: string;
 	readonly harness: string;
 	readonly kernelJournals: string;
@@ -143,12 +145,19 @@ function selectSessionRoot(productHome: string, sessionDirFlag?: string): Sessio
 	return { ...selected, layout: selected.source === "default" ? "per-project" : "flat" };
 }
 
+function selectDaemonSocket(productHome: string, flag?: string): SelectedLocation {
+	return flag === undefined
+		? selectedPath(`${ENV_PREFIX}_DAEMON_SOCKET`, defaultLocation("daemonSocket", productHome), "socket")
+		: { path: checkedPath("--socket", flag, "socket"), source: "flag" };
+}
+
 /** Resolve process-wide winners. The project selector stays relative until the session cwd is known. */
 export function resolveLocations(
 	options: {
 		agentDir?: string;
 		agentSource?: "flag" | "caller";
 		sessionDirFlag?: string;
+		daemonSocketFlag?: string;
 		mcpConfigAccess?: "write";
 	} = {},
 ): ResolvedLocations {
@@ -156,6 +165,7 @@ export function resolveLocations(
 	if (
 		current &&
 		options.sessionDirFlag === undefined &&
+		options.daemonSocketFlag === undefined &&
 		options.mcpConfigAccess === undefined &&
 		options.agentSource !== "flag" &&
 		(options.agentDir === undefined || options.agentDir === current.agent.path)
@@ -199,7 +209,7 @@ export function resolveLocations(
 			"input file",
 		),
 		sessionRoot: selectSessionRoot(product.path, options.sessionDirFlag),
-		daemonSocket: defaultLocation("daemonSocket", product.path),
+		daemonSocket: selectDaemonSocket(product.path, options.daemonSocketFlag),
 		sessionArtifacts: join(agent.path, "session-artifacts"),
 		harness: join(agent.path, "harness"),
 		kernelJournals: join(product.path, "kernel-journals"),
@@ -214,6 +224,7 @@ export function locationEnvironment(locations: ResolvedLocations): NodeJS.Proces
 	const overrides = {
 		[ENV_PRODUCT_HOME]: locations.product,
 		[ENV_SESSION_DIR]: locations.sessionRoot,
+		[`${ENV_PREFIX}_DAEMON_SOCKET`]: locations.daemonSocket,
 		[`${ENV_PREFIX}_KERNEL_VENV`]: locations.kernelVenv,
 		[`${ENV_PREFIX}_KERNEL_PYTHON`]: locations.kernelPython,
 	};
@@ -305,8 +316,9 @@ function selectedAgentFile(key: AgentLocation, agentDir: string): string {
 	return (current?.agent.path === agentDir ? current.files[key] : selectAgentPath(key, agentDir)).path;
 }
 
-export function getDaemonSocket(): string {
-	return locationsScope.getStore()?.locations.daemonSocket ?? defaultLocation("daemonSocket", getProductHome());
+export function getDaemonSocket(flag?: string): string {
+	const scoped = locationsScope.getStore()?.locations.daemonSocket;
+	return flag === undefined && scoped ? scoped.path : selectDaemonSocket(getProductHome(), flag).path;
 }
 
 export function getChangelogVersionsPath(): string {

@@ -57,7 +57,7 @@ describe("isolateProcessEnvironment", () => {
 		const agent = join(home, "agent");
 		const host = join(root, "outside");
 		const hostFile = join(host, "marker.json");
-		const fileKeys = ["SETTINGS_FILE", "AUTH_FILE", "MODELS_FILE", "MCP_CONFIG", "KERNEL_PYTHON"];
+		const fileKeys = ["SETTINGS_FILE", "AUTH_FILE", "MODELS_FILE", "MCP_CONFIG", "KERNEL_PYTHON", "DAEMON_SOCKET"];
 		const directoryKeys = [
 			"HOME",
 			"CODING_AGENT_SESSION_DIR",
@@ -84,6 +84,7 @@ describe("isolateProcessEnvironment", () => {
 					sessionRoot: { path: join(product, "sessions") },
 					kernelVenv: { path: join(product, "kernel-venv") },
 					kernelPython: { source: "default" },
+					daemonSocket: { source: "default" },
 					project: { source: "default" },
 					files: {
 						settings: { path: join(agent, "settings.json") },

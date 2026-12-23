@@ -5,6 +5,8 @@ import {
 	APP_NAME,
 	applyAgentDirArg,
 	configureHttpDispatcher,
+	ENV_PREFIX,
+	getDaemonSocket,
 	LocationError,
 	type MainOptions,
 	main,
@@ -16,11 +18,35 @@ import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
-async function daemon(args: string[], agentDir?: string): Promise<unknown> {
+const DAEMON_USAGE =
+	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID [--socket PATH]";
+
+/** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
+function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
+	const { tokens } = parseArgs({ args, strict: false, tokens: true, options: { socket: { type: "string" } } });
+	let socket: string | undefined;
+	const taken = new Set<number>();
+	for (const token of tokens) {
+		if (token.kind !== "option" || token.name !== "socket") continue;
+		if (token.value === undefined) throw new DaemonError("usage", DAEMON_USAGE);
+		socket = token.value;
+		taken.add(token.index);
+		if (!token.inlineValue) taken.add(token.index + 1);
+	}
+	return { socket, args: args.filter((_, index) => !taken.has(index)) };
+}
+
+async function daemon(input: string[], agentDir?: string): Promise<unknown> {
+	const { socket, args } = takeSocketOption(input);
 	const [verb, ...rest] = args;
-	const send = (command: Command) => request(command, agentDir);
+	const send = (command: Command) => request(command, agentDir, socket);
 	if (verb === "start") {
+		const env = { ...process.env };
+		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
+		// Workers and their shells read a selection from the environment, so hand it down as an absolute path.
+		if (socket !== undefined || env[variable] !== undefined) env[variable] = getDaemonSocket(socket);
 		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), agentDir === undefined ? [] : [agentDir], {
+			env,
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],
 			execArgv: [],
@@ -87,10 +113,7 @@ async function daemon(args: string[], agentDir?: string): Promise<unknown> {
 		if (verb === "prompt" && message.length)
 			return send({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
-	throw new DaemonError(
-		"usage",
-		"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID",
-	);
+	throw new DaemonError("usage", DAEMON_USAGE);
 }
 
 export async function run(

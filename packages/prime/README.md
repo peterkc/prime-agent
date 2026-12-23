@@ -10,6 +10,8 @@ From the repository root, run `node --version` and compare it with `.node-versio
 
 Start a supervisor with `pi-agent daemon start`. It listens on `daemon/sdk-v1.sock` inside the private product home (`~/.pi-agent` by default, selected with `PI_AGENT_HOME`; socket mode `0600`), not on a TCP port.
 
+To run or address another daemon, pass `--socket PATH` to any `daemon` command or set `PI_AGENT_DAEMON_SOCKET`. The flag wins over the variable, and the variable over the default socket. The socket's folder is that daemon's state folder: it is set to mode `0700`, holds `roster.json` and takes one daemon at a time, so give each socket a dedicated folder. A command that cannot reach the selected socket does not try another daemon. `list` and `status` show the daemon's name (`default` without a selection, otherwise the socket's file name without `.sock`) and socket; `status` reports `stopped` when nothing listens there. Put prompt text that contains a literal `--socket` after `--`.
+
 ```sh
 pi-agent daemon create --name lead --model provider/model "First prompt"
 pi-agent daemon wait ID

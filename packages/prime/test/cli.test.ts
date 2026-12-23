@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -675,6 +675,108 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 			expect(existsSync(join(shared, "daemon"))).toBe(false);
 		},
 	);
+
+	it("routes start, list, status and stop to the daemon selected by socket, never to another", () => {
+		const shared = join(dir, ".prime", "agent");
+		const observed = join(dir, "worker-socket");
+		seedModel(shared);
+		put(
+			join(shared, "extensions", "observe.js"),
+			`import { writeFileSync } from "node:fs";
+export default function () { writeFileSync(${JSON.stringify(observed)}, String(process.env.PI_AGENT_DAEMON_SOCKET)); }`,
+		);
+		const fallback = join(dir, ".pi-agent", "daemon", "sdk-v1.sock");
+		const socket = join(dir, "b", "b.sock");
+		const env = { PI_AGENT_DAEMON_SOCKET: socket };
+		const unknown = join(dir, "c", "c.sock");
+		const list = (args: string[] = [], extra?: NodeJS.ProcessEnv) =>
+			JSON.parse(successful(["daemon", "list", ...args], extra));
+		const names = (reply: { sessions: { name?: string }[] }) => reply.sessions.map((session) => session.name);
+		startDaemon({});
+		successful(["daemon", "start", "--socket", socket]);
+		cleanups.push(async () => {
+			launch(["daemon", "stop"], env);
+		});
+		successful(["daemon", "create", "--model", "fixture-model", "--name", "first"]);
+		expect(readFileSync(observed, "utf8")).toBe("undefined");
+		successful(["daemon", "create", `--socket=${socket}`, "--model", "fixture-model", "--name", "second"]);
+		// The selected daemon's workers and their shells reach that daemon without the flag.
+		expect(readFileSync(observed, "utf8")).toBe(socket);
+
+		expect(list()).toMatchObject({ name: "default", socket: fallback });
+		expect(names(list())).toEqual(["first"]);
+		expect(list([], env)).toMatchObject({ name: "b", socket });
+		expect(names(list([], env))).toEqual(["second"]);
+		// The flag beats the environment variable.
+		expect(list(["--socket", fallback], env)).toMatchObject({ name: "default", socket: fallback });
+		expect(JSON.parse(successful(["daemon", "status", "--socket", socket]))).toMatchObject({ name: "b", socket });
+
+		const roster = join(dir, ".pi-agent", "daemon", "roster.json");
+		const before = readFileSync(roster, "utf8");
+		for (const args of [["list"], ["stop"], ["create", "--model", "fixture-model"]]) {
+			const result = launch(["daemon", ...args, "--socket", unknown]);
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stderr).toContain(`ENOENT ${unknown}`);
+		}
+		expect(JSON.parse(successful(["daemon", "status", "--socket", unknown]))).toEqual({ stopped: true });
+		const incomplete = launch(["daemon", "stop", "--socket"]);
+		expect(incomplete.status, incomplete.stderr).toBe(1);
+		expect(incomplete.stderr).toContain("Usage: pi-agent daemon");
+		// Text after -- is a prompt, not a selector: the default daemon answers for the missing session.
+		const literal = launch(["daemon", "prompt", "missing", "--", "--socket", unknown]);
+		expect(literal.stderr).toContain("command_not_dispatched");
+		expect(readFileSync(roster, "utf8")).toBe(before);
+		expect(existsSync(join(dir, "c"))).toBe(false);
+
+		successful(["daemon", "stop", "--socket", socket]);
+		expect(existsSync(socket)).toBe(false);
+		expect(names(list())).toEqual(["first"]);
+		successful(["daemon", "start"], env);
+		expect(names(list([], env))).toEqual(["second"]);
+		successful(["daemon", "stop"]);
+		expect(existsSync(fallback)).toBe(false);
+		expect(names(list([], env))).toEqual(["second"]);
+		successful(["daemon", "start"]);
+		expect(names(list())).toEqual(["first"]);
+	});
+
+	it("a supervisor that lost its lease exits without removing its successor's socket", async () => {
+		const socket = join(dir, ".pi-agent", "daemon", "sdk-v1.sock");
+		put(join(dir, ".prime", "agent", "settings.json"), '{"agentMessageTransport":"native"}');
+		const supervisor = async () => {
+			const child = fork(new URL("../dist/daemon/supervisor.js", import.meta.url), [], {
+				env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir },
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				execArgv: [],
+			});
+			const exited = once(child, "exit");
+			cleanups.push(async () => {
+				child.kill("SIGKILL");
+				await exited;
+			});
+			const [message] = await Promise.race([
+				once(child, "message"),
+				exited.then(([code]) => {
+					throw new Error(`Supervisor exited before ready: ${code}`);
+				}),
+			]);
+			expect(message).toMatchObject({ ready: true });
+			return { child, exited };
+		};
+		const stale = await supervisor();
+		// An operator removes the lock and the socket, then starts a successor.
+		rmSync(`${socket}.lock`, { recursive: true });
+		rmSync(socket);
+		const successor = await supervisor();
+		const inode = statSync(socket).ino;
+		stale.child.kill("SIGTERM");
+		expect(await stale.exited).toEqual([0, null]);
+		expect(statSync(socket).ino).toBe(inode);
+		expect(JSON.parse(successful(["daemon", "list"]))).toMatchObject({ pid: successor.child.pid });
+		successful(["daemon", "stop"]);
+		expect(await successor.exited).toEqual([0, null]);
+		expect(existsSync(socket)).toBe(false);
+	});
 
 	it("AC-22: --continue in a shared session directory stays in the current project", () => {
 		const cwd = join(dir, "project");

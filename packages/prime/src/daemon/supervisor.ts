@@ -1,9 +1,9 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	resolveLocations,
@@ -183,7 +183,8 @@ export async function supervise(
 ) {
 	const locations = resolveLocations({ agentDir: agentDirFlag, agentSource: "flag" });
 	const { project: projectSelector, sessionSetting, ...selection } = workerLocationFrame(locations);
-	const path = locations.daemonSocket,
+	const path = locations.daemonSocket.path,
+		daemonName = locations.daemonSocket.source === "default" ? "default" : basename(path, ".sock"),
 		dir = dirname(path),
 		roster = join(dir, "roster.json");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -192,7 +193,8 @@ export async function supervise(
 	chmodSync(dir, 0o700);
 	let lease: SessionLease;
 	try {
-		lease = acquireSessionLease(path);
+		// One owner per state folder, whatever its socket is called. Builds without --socket hold this same lock.
+		lease = acquireSessionLease(join(dir, "sdk-v1.sock"));
 	} catch (error) {
 		if (error instanceof SessionAlreadyActiveError) throw new DaemonError("ELOCKED", "Supervisor already running");
 		throw error;
@@ -203,7 +205,10 @@ export async function supervise(
 	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
 	let stopping = false;
-	const persist = () => writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
+	const persist = () => {
+		lease.assertHeld();
+		writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
+	};
 	const summary = (r: Root) => {
 		const name = normalizeStoredSessionName(r.descriptor.name);
 		const conflict = name ? nameConflict(r, name)?.message : undefined;
@@ -522,6 +527,8 @@ export async function supervise(
 			});
 			return {
 				pid: process.pid,
+				name: daemonName,
+				socket: path,
 				...(command.status
 					? transport.kind === "native"
 						? { agentMessageTransport: "native", ...(transport.notice ? { notice: transport.notice } : {}) }
@@ -533,6 +540,8 @@ export async function supervise(
 				sessions: [...roster, ...children],
 			};
 		}
+		// Every other command changes a session, and only the state folder's owner may.
+		lease.assertHeld();
 		if (command.type === "create") {
 			const id = randomUUID(),
 				cwd = resolve(command.cwd);
@@ -560,8 +569,11 @@ export async function supervise(
 				persist();
 			} catch (error) {
 				roots.delete(id);
-				persist();
-				if (root.worker || root.meshClosing) await close(root).catch(() => {});
+				try {
+					persist();
+				} finally {
+					if (root.worker || root.meshClosing) await close(root).catch(() => {});
+				}
 				throw error;
 			}
 			if (command.message) {
@@ -663,6 +675,7 @@ export async function supervise(
 			if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
 		});
 	});
+	let published = false;
 	try {
 		if (existsSync(path)) {
 			if (!lstatSync(path).isSocket()) throw new Error("Daemon path is not a socket");
@@ -681,9 +694,16 @@ export async function supervise(
 			const descriptors: Descriptor[] = JSON.parse(readFileSync(roster, "utf8"));
 			for (const descriptor of descriptors) roots.set(descriptor.activeSessionId, { descriptor });
 		}
-		server.listen(path);
+		// libuv unlinks the name it bound when the server closes or the process exits, even after a
+		// successor replaced it. Bind a temporary name, so only the lease holder ever removes `path`.
+		// Padded to the final name's length, so a socket path too long to connect to already fails to bind.
+		const bound = join(dir, `.${process.pid}`.padEnd(Buffer.byteLength(basename(path)), "_"));
+		server.listen(bound);
 		await once(server, "listening");
-		chmodSync(path, 0o600);
+		chmodSync(bound, 0o600);
+		lease.assertHeld();
+		renameSync(bound, path);
+		published = true;
 		ready(process.pid, transport.kind === "native" ? transport.notice : undefined);
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
@@ -708,7 +728,15 @@ export async function supervise(
 		process.off("SIGTERM", stop);
 		const results = await Promise.allSettled(Array.from(roots.values(), close));
 		if (mesh) results.push(...(await Promise.allSettled([mesh.close()])));
-		// Closing the listener unlinks its Unix socket without closing the shutdown connection.
+		// The socket belongs to the lease holder: remove it before releasing, and only while still holding.
+		let held = published;
+		try {
+			lease.assertHeld();
+		} catch {
+			held = false;
+		}
+		if (held) rmSync(path, { force: true });
+		// Closing the listener unlinks only the temporary name and keeps the shutdown connection open.
 		if (server.listening) server.close();
 		for (const socket of clients) if (socket !== shutdown?.socket) socket.destroy();
 		if (!shutdown) lease.release();

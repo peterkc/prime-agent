@@ -1,0 +1,2 @@
+- Added `pi-agent daemon --socket PATH` and `PI_AGENT_DAEMON_SOCKET` to select one daemon by its socket. `daemon list` and `daemon status` show the daemon's name and socket.
+- Changed the daemon to allow one supervisor per state folder, the folder that holds its socket, and fixed a supervisor that lost its lease writing the roster or removing its successor's socket.

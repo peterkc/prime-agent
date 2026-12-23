@@ -155,7 +155,9 @@ New fork-only files are not changes to pi-owned files.
   selected auth file, not the shared default. Reject blank, whitespace-only and
   NUL-containing `--agent-dir` arguments before changing the selected agent folder.
   Do not run pi startup migrations against shared or project files. Refuse daemon
-  commands before dispatch if the client's resolved locations differ. Do not let
+  commands before dispatch if the client's resolved locations differ. Resolve the
+  daemon socket as one more location (`--socket`, then `PI_AGENT_DAEMON_SOCKET`,
+  then the product home), so a client and its daemon pick the same one. Do not let
   a parent kernel select another product's harness state.
 - **Kind:** required integration.
 - **Removal condition:** Remove the carried path and startup changes when native

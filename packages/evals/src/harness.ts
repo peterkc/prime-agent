@@ -92,6 +92,7 @@ const inheritedLocationOverrides = new Set(
 		"PROJECT_DIR",
 		"KERNEL_VENV",
 		"KERNEL_PYTHON",
+		"DAEMON_SOCKET",
 		"SETTINGS_FILE",
 		"AUTH_FILE",
 		"MODELS_FILE",
