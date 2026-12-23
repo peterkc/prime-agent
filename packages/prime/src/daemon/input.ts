@@ -447,12 +447,19 @@ export class DaemonInput implements SessionInputController {
 	}
 	/** Snapshot only admitted local work whose transcript append has not completed. */
 	hold(lease: SessionLease) {
-		const pending = Array.from(this.actions.values()).flatMap((a) => {
-			const row = toHeldRow(a, this.paused);
-			return row ? [row] : [];
+		const pending = Array.from(this.actions.values()).flatMap((action) => {
+			const row = toHeldRow(action, this.paused);
+			return row ? [{ action, row }] : [];
 		});
 		// The broker holds its own messages, so a paused queue may have no local rows.
-		writeHeldFile(lease, pending, this.paused);
+		writeHeldFile(
+			lease,
+			pending.map(({ row }) => row),
+			this.paused,
+		);
+		// Close has joined preparation only for actions that the run or drain already took.
+		const queued = new Set(this.queue);
+		for (const { action } of pending) if (!queued.has(action)) action.accepted.resolve("queued");
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
 	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {

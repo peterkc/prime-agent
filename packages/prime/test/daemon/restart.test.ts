@@ -1728,8 +1728,10 @@ it.each(["finish", "restart", "user-stop"] as const)(
 		});
 		const rejected = vi.spyOn(inputController, "notDelivered");
 		const preflightResult = vi.fn();
-		const first = session.prompt("first", { preflightResult });
-		void first.catch(() => {});
+		const first = session.prompt("first", { source: "rpc", preflightResult }).then(
+			() => ({ disposition: preflightResult.mock.calls[0]?.[0] }),
+			(error: unknown) => ({ error }),
+		);
 		let closing: Promise<void> | undefined;
 		try {
 			await preparing.promise;
@@ -1749,7 +1751,9 @@ it.each(["finish", "restart", "user-stop"] as const)(
 		}
 		expect(prepare.mock.calls.map(([text]) => text)).toEqual(["first", "second"]);
 		if (ending === "user-stop") {
-			await expect(first).rejects.toThrow("Input interrupted before delivery");
+			expect(await first).toEqual({
+				error: expect.objectContaining({ message: "Input interrupted before delivery" }),
+			});
 			expect(preflightResult).not.toHaveBeenCalled();
 			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual({ paused: true });
 			expect(users(descriptor)).toEqual(["warm"]);
@@ -1757,6 +1761,8 @@ it.each(["finish", "restart", "user-stop"] as const)(
 			return;
 		}
 		if (ending === "restart") {
+			expect(await first).toEqual({ disposition: "queued" });
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("queued");
 			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toMatchObject([
 				{ input: { text: "first" } },
 				{ input: { text: "second" } },
@@ -1764,11 +1770,73 @@ it.each(["finish", "restart", "user-stop"] as const)(
 			const reopened = await open("reopen");
 			await reopened.inputController.waitForIdle();
 		} else {
-			await first;
+			expect(await first).toEqual({ disposition: "started" });
 			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
 		}
 		expect(users(descriptor)).toEqual(["warm", "first", "second"]);
 		expect(faux.state.callCount).toBe(3);
+	},
+);
+
+it.each(["taken", "still queued", "save fails"] as const)(
+	"answers a normal daemon prompt at restart when %s (#298)",
+	async (outcome) => {
+		const model = await localModel();
+		writeFileSync(
+			join(dir, "a", "extensions", "observe-input.ts"),
+			'export default pi => { pi.on("input", () => {}); };',
+		);
+		const worker = workerFixture();
+		const session = await openWorkerSession(worker);
+		expect(await worker.prompt("warm")).toMatchObject({ success: true });
+		await worker.wait();
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const emitInput = session.extensionRunner.emitInput.bind(session.extensionRunner);
+		const hook = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (...args) => {
+			preparing.resolve();
+			await release.promise;
+			return emitInput(...args);
+		});
+		const rename = fs.renameSync;
+		const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (outcome === "save fails" && to === heldPath(worker.root)) throw new Error("held file save failed");
+			rename(from, to);
+		});
+		syncBuiltinESMExports();
+		const reply = worker.prompt("pending");
+		try {
+			if (outcome !== "still queued") {
+				expect(await Promise.race([preparing.promise.then(() => "preparing"), reply])).toBe("preparing");
+			}
+			const closing = worker.close();
+			release.resolve();
+			const closed = await closing;
+			expect(hook).toHaveBeenCalledTimes(outcome === "still queued" ? 0 : 1);
+			if (outcome === "taken") {
+				expect(await reply).toMatchObject({ success: true, data: { disposition: "queued" } });
+			} else expect(await reply).toMatchObject({ success: false, error: "Session disposed" });
+			if (outcome === "save fails") {
+				expect(closed).toMatchObject({ success: false, error: expect.stringContaining("held file save failed") });
+				expect(existsSync(heldPath(worker.root))).toBe(false);
+			} else {
+				expect(closed).toMatchObject({ success: true });
+				expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toMatchObject([
+					{ input: { text: "pending" } },
+				]);
+			}
+		} finally {
+			release.resolve();
+			fault.mockRestore();
+			syncBuiltinESMExports();
+			hook.mockRestore();
+		}
+		const reopened = workerFixture(worker.root.sessionPath);
+		await openWorkerSession(reopened, "reopen");
+		await reopened.wait();
+		const expected = outcome === "save fails" ? ["warm"] : ["warm", "pending"];
+		expect(model.requests).toEqual(expected);
+		expect(users(worker.root)).toEqual(expected);
 	},
 );
 
@@ -2182,7 +2250,7 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 	return { lease, controller, messages };
 }
 
-it("answers queued when a turn takes a steer still preparing its resume (#298)", async () => {
+it.each(["delivery", "restart"] as const)("answers a preparing steer at turn_end before %s (#298)", async (ending) => {
 	const preparing = Promise.withResolvers<boolean>();
 	const selected = Promise.withResolvers<SessionInput>();
 	const steer = { type: "user", text: "steer", behavior: "steer" } as const;
@@ -2190,13 +2258,13 @@ it("answers queued when a turn takes a steer still preparing its resume (#298)",
 		async inject([input]) {
 			selected.resolve(input);
 			await preparing.promise;
-			f.controller.delivered(input);
+			if (ending === "delivery") f.controller.delivered(input);
 		},
-		async run([input]) {
+		async run([input], valid) {
 			f.controller.started([input]);
-			await f.controller.drain("turn_end");
 			f.controller.delivered(input);
-			return true;
+			await f.controller.drain("turn_end");
+			return valid();
 		},
 	});
 	f.controller.suspend("user-stop");
@@ -2208,11 +2276,44 @@ it("answers queued when a turn takes a steer still preparing its resume (#298)",
 		expect(await selected.promise).toBe(steer);
 		const beforePreparationEnds = Promise.resolve().then(() => "still preparing");
 		expect(await Promise.race([ticket.accepted, beforePreparationEnds])).toBe("queued");
+		if (ending === "restart") f.controller.suspend("restart");
 	} finally {
 		preparing.resolve(true);
 		await f.controller.waitForIdle();
 	}
-	await expect(ticket.delivered).resolves.toBeUndefined();
+	if (ending === "restart") {
+		f.controller.hold(f.lease);
+		expect(f.messages()).toEqual(["steer", "resume"]);
+		f.controller.suspend("dispose");
+	} else await expect(ticket.delivered).resolves.toBeUndefined();
+});
+
+it("keeps an unanswered recovered row through another restart (#298)", async () => {
+	const run = vi.fn<SessionInputPort["run"]>();
+	const f = controllerFixture({ run });
+	const saved = heldPrompt("recovered", "recovered-id");
+	writeFileSync(heldPath(f.lease), JSON.stringify([{ ...saved, input: { ...saved.input, behavior: "prompt" } }]));
+	const [recovered] = f.controller.recover(f.lease);
+	// Restart before the scheduled pump can select the recovered row.
+	f.controller.suspend("restart");
+	await f.controller.waitForIdle();
+	f.controller.hold(f.lease);
+	f.controller.suspend("dispose");
+	await expect(recovered.ticket.accepted).rejects.toThrow("Session disposed");
+	expect(f.messages()).toEqual(["recovered"]);
+	expect(run).not.toHaveBeenCalled();
+	const replayed: SessionInput[] = [];
+	const reopened = createController({
+		async run(inputs) {
+			replayed.push(...inputs);
+			reopened.started(inputs);
+			for (const input of inputs) reopened.delivered(input);
+			return true;
+		},
+	});
+	const [restored] = reopened.recover(f.lease);
+	await restored.ticket.completed;
+	expect(replayed.map((input) => input.type === "user" && input.text)).toEqual(["recovered"]);
 });
 
 it("answers a prepared resume as queued if its port became busy (#298)", async () => {
