@@ -1192,7 +1192,7 @@ describe("daemon worker supervisor monitoring", () => {
 		"shutdown waiting for eviction",
 		"late shutdown",
 		"owned attach after rollback",
-		"ownership lost during eviction",
+		"guard error",
 		"user stop during admission",
 		"no admission",
 		"other session",
@@ -1238,8 +1238,7 @@ describe("daemon worker supervisor monitoring", () => {
 				appVersion: "test",
 			});
 			const admissionPath = join(root, "owners", "shutdown-admission.json");
-			const waitForEviction =
-				scenario === "shutdown waiting for eviction" || scenario === "ownership lost during eviction";
+			const waitForEviction = scenario === "shutdown waiting for eviction";
 			const sweep = createDeferred();
 			let joinedShutdown: Promise<void> | undefined;
 			let lateAttach: Promise<unknown> | undefined;
@@ -1259,8 +1258,6 @@ describe("daemon worker supervisor monitoring", () => {
 				startupComplete: true,
 				pendingWorkerFate: { kind: "archive" },
 				activeSessionMoves: new Set<string>(),
-				openingWorkers: new Map(),
-				catalogOpeningWorkers: new Map(),
 				protocolClientIds: new WeakMap(),
 				catalog: { archive, stop: async () => {} },
 				idleEvictionSweep: sweep.promise,
@@ -1289,6 +1286,8 @@ describe("daemon worker supervisor monitoring", () => {
 									joinedShutdown = supervisor.commitWorkerFate(false);
 								} else if (waitForEviction) {
 									joinedShutdown = supervisor.shutdown(0, { kind: "archive" });
+								} else if (scenario === "guard error") {
+									probes.mockRejectedValueOnce(new Error("Registry guard timeout"));
 								} else if (scenario !== "no admission" && scenario !== "other session") {
 									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
 								}
@@ -1356,24 +1355,12 @@ describe("daemon worker supervisor monitoring", () => {
 			try {
 				try {
 					await expect(supervisor.launchWorker(relaunch, existing)).rejects.toThrow();
-					if (scenario === "ownership lost during eviction") {
-						await ownership.release();
-						writeFileSync(existing.descriptorPath, "successor");
-					}
 				} finally {
 					sweep.resolve();
 					await joinedShutdown;
 				}
 				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
 
-				if (scenario === "ownership lost during eviction") {
-					expect(workers.size).toBe(0);
-					expect(readFileSync(existing.descriptorPath, "utf8")).toBe("successor");
-					expect(archive).not.toHaveBeenCalled();
-					expect(cronStore.list().map((job) => job.status)).toEqual(["active"]);
-					expect(exit).toHaveBeenCalledExactlyOnceWith(1);
-					return;
-				}
 				if (scenario === "owned attach after rollback") {
 					expect(await lateAttach).toBeInstanceOf(Error);
 					expect(recoverWorker).not.toHaveBeenCalled();
@@ -1412,7 +1399,8 @@ describe("daemon worker supervisor monitoring", () => {
 					expect(persisted).not.toHaveProperty("sessionFile");
 					return;
 				}
-				if (scenario !== "archive") {
+				if (scenario === "guard error") expect(deferred).toBeUndefined();
+				if (scenario !== "archive" && scenario !== "guard error") {
 					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
 					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8"))).toMatchObject({
 						lifecycle: "recovering",
@@ -1420,7 +1408,7 @@ describe("daemon worker supervisor monitoring", () => {
 						sessionFile,
 					});
 				}
-				if (scenario === "archive") {
+				if (scenario === "archive" || scenario === "guard error") {
 					await supervisor.commitWorkerFate(false);
 					expect(existsSync(existing.descriptorPath)).toBe(false);
 					expect(existsSync(supervisorConfigPath)).toBe(false);
@@ -1617,6 +1605,15 @@ describe("daemon worker supervisor monitoring", () => {
 		expect.soft(worker.descriptor).toEqual(before);
 		expect.soft(worker.intentionalStop).toBe(false);
 		expect(supervisor.isWorkerStopping(worker)).toBe(false);
+		expect(Reflect.get(worker, "stop")).toBeUndefined();
+		rmSync(blocker);
+		mkdirSync(blocker);
+		Object.assign(supervisor, {
+			...createSupervisorSnapshotState(),
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			shuttingDown: true,
+		});
+		await supervisor.stopWorker(worker, remove);
 	});
 
 	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {

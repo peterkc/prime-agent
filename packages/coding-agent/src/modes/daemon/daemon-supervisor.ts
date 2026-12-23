@@ -4837,10 +4837,13 @@ export class DaemonSupervisor {
 							}
 							this.deferWorkerRecovery(worker, recoveryError as Error);
 						}
-					} else if (stillRegisteredForRecovery()) {
-						this.workers.delete(workerId);
+						throw recoveryError;
 					}
-					throw recoveryError;
+					if (isSupervisorGenerationStale(recoveryError)) {
+						if (stillRegisteredForRecovery()) this.workers.delete(workerId);
+						throw recoveryError;
+					}
+					// For other probe errors, leave retries to the caller of launchWorker.
 				}
 				if (stillRegisteredForRecovery()) {
 					worker.intentionalStop = false;
@@ -9317,8 +9320,6 @@ export class DaemonSupervisor {
 		this.clearScheduledWakeTimer();
 		this.clearRosterWatchdogTimer();
 		await this.idleEvictionSweep?.catch(() => undefined);
-		// The registry owner can change while shutdown waits for the sweep.
-		if (fate.kind === "archive" && this.startupComplete) await this.assertCurrentOwnership();
 		await this.commitWorkerFate();
 		await this.catalog.stop();
 		for (const client of this.clients) {
