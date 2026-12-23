@@ -264,7 +264,7 @@ export class ReplKernelManager {
 	private pendingBackgroundOutputTruncated = false;
 	private readonly inFlightHostRequests = new Set<Promise<void>>();
 	private readonly inFlightHostRequestAborts = new Map<string, AbortController>();
-	private readonly backgroundBashHandles = new Map<string, number>();
+	private readonly backgroundBashHandles = new Map<string, { readonly pid: number; readonly command?: string }>();
 	private state: "idle" | "starting" | "running" | "shutdown" = "idle";
 	/** Bumped by every teardown so a stale in-flight doStart can never touch a newer kernel. */
 	private startGeneration = 0;
@@ -340,6 +340,10 @@ export class ReplKernelManager {
 
 	get hasBackgroundWork(): boolean {
 		return this.backgroundBashHandles.size > 0;
+	}
+
+	get backgroundBashCommand(): string | undefined {
+		return this.backgroundBashHandles.values().next().value?.command;
 	}
 
 	private appendKernelDiagnostic(message: string): void {
@@ -979,9 +983,12 @@ export class ReplKernelManager {
 				this.resetIdleShutdownTimer();
 				if (activity.active) {
 					if (!this.backgroundBashHandles.has(activity.id)) {
-						this.backgroundBashHandles.set(activity.id, activity.pid);
+						this.backgroundBashHandles.set(activity.id, {
+							pid: activity.pid,
+							command: typeof activity.command === "string" ? activity.command.slice(0, 256) : undefined,
+						});
 					}
-				} else if (this.backgroundBashHandles.get(activity.id) === activity.pid) {
+				} else if (this.backgroundBashHandles.get(activity.id)?.pid === activity.pid) {
 					this.backgroundBashHandles.delete(activity.id);
 					if (this.backgroundBashHandles.size === 0) {
 						// The last live handle settled: the completion notice for it

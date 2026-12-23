@@ -1284,6 +1284,11 @@ type AutonomousRuntimeSnapshot = Pick<
 
 class RlmQuiescenceWaitCancelledError extends Error {}
 
+interface RlmQuiescenceOneShotOptions {
+	readonly skipBackgroundBash: () => boolean;
+	readonly onWaitForBash?: (command: string | undefined) => void;
+}
+
 interface RlmChildRun {
 	id: string;
 	// Only live spawns carry a session binding; delete tombstones do not.
@@ -9193,8 +9198,11 @@ export class AgentSession {
 	}
 
 	get isSessionActive(): boolean {
+		return this._hasLiveBackgroundBashHandles() || this._hasActivityBesidesBackgroundBash();
+	}
+
+	private _hasActivityBesidesBackgroundBash(): boolean {
 		return (
-			this._ipythonKernelProvisioner?.manager?.hasBackgroundWork === true ||
 			this.isStreaming ||
 			this.isCompacting ||
 			this.isRetrying ||
@@ -14593,7 +14601,10 @@ export class AgentSession {
 		if (this._hasDeferredRlmTerminalNotices()) return true;
 		if ([...this._unsettledRlmChildRuns].some((run) => !run.settled)) return true;
 		return this._rlmChildSessionSnapshot().some(
-			(child) => child.isSessionActive || child._hasUnsettledRlmQuiescenceWork(),
+			(child) =>
+				child.isSessionActive ||
+				child._autonomousContinuationResumeTask !== undefined ||
+				child._hasUnsettledRlmQuiescenceWork(),
 		);
 	}
 
@@ -14602,13 +14613,14 @@ export class AgentSession {
 	 * message and for the resulting parent turns to drain. Re-snapshotting after
 	 * each drain includes descendants spawned while earlier results were consumed.
 	 */
-	waitForRlmQuiescence(externalSignal?: AbortSignal): Promise<void> {
-		return this._waitForRlmQuiescence(externalSignal, "execution");
+	waitForRlmQuiescence(externalSignal?: AbortSignal, oneShot?: RlmQuiescenceOneShotOptions): Promise<void> {
+		return this._waitForRlmQuiescence(externalSignal, "execution", oneShot);
 	}
 
 	private async _waitForRlmQuiescence(
 		externalSignal: AbortSignal | undefined,
 		mode: "execution" | "collect",
+		oneShot?: RlmQuiescenceOneShotOptions,
 	): Promise<void> {
 		const cancellation = new AbortController();
 		const cancelFromParent = () => cancellation.abort();
@@ -14623,6 +14635,8 @@ export class AgentSession {
 		cancellation.signal.addEventListener("abort", onCancelled, { once: true });
 		if (cancellation.signal.aborted) onCancelled();
 		const wait = <T>(operation: Promise<T>): Promise<T> => Promise.race([operation, cancelled]);
+		// A failed decision must not start again in the same idle pass.
+		let resumeObserved = false;
 		try {
 			while (true) {
 				await wait(
@@ -14631,7 +14645,8 @@ export class AgentSession {
 						: this.waitForHeadlessIdle(),
 				);
 				// Strong RLM quiescence also owns work that interactive waitForIdle ignores.
-				if (this.isSessionActive || this._hasDeferredRlmTerminalNotices()) {
+				const active = oneShot ? this._hasActivityBesidesBackgroundBash() : this.isSessionActive;
+				if (active || this._hasDeferredRlmTerminalNotices()) {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}
@@ -14639,11 +14654,24 @@ export class AgentSession {
 				if (resume) {
 					// A gate can still admit another turn. The task clears itself before settling.
 					await wait(resume.catch(() => undefined));
+					resumeObserved = true;
 					continue;
 				}
 				const unsettledRuns = [...this._unsettledRlmChildRuns].filter((run) => !run.settled);
 				const childSessions = this._rlmChildSessionSnapshot();
-				if (unsettledRuns.length === 0 && !this._hasUnsettledRlmQuiescenceWork()) return;
+				if (unsettledRuns.length === 0 && !this._hasUnsettledRlmQuiescenceWork()) {
+					if (oneShot && this._hasLiveBackgroundBashHandles() && !oneShot.skipBackgroundBash()) {
+						oneShot.onWaitForBash?.(this._ipythonKernelProvisioner?.manager?.backgroundBashCommand);
+						await wait(this._waitForSessionActivityChange(cancellation.signal));
+						continue;
+					}
+					if (!resumeObserved) {
+						this._maybeResumeAutonomousContinuationAfterRlmWork();
+						if (this._autonomousContinuationResumeTask) continue;
+					}
+					return;
+				}
+				resumeObserved = false;
 				await wait(
 					Promise.all([
 						...unsettledRuns.map((run) => run.settlement.promise),

@@ -820,6 +820,126 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		expect(parent.session.hasRunningRlmChildren()).toBe(false);
 	});
 
+	it("peterkc/prime-agent#427 starts the owed gate when a retained child goes idle without replying", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(child);
+		const parent = await createHarness({
+			rlmMaxDepth: 1,
+			autonomous: { enabled: true, gates: { commands: [`"${process.execPath}" -e "process.exit(0)"`] } },
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child.session }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		harnesses.push(parent);
+		child.setResponses([fauxAssistantMessage("Finished the initial child task.")]);
+		parent.setResponses([fauxAssistantMessage("Read initial child result.")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("First task.", { name: "worker" });
+		await parent.session.waitForRlmQuiescence();
+		expect(parent.session.getRlmChildSession(childId)).toBe(child.session);
+
+		const childStarted = createDeferred();
+		const finishChild = createDeferred();
+		const gateStarted = createDeferred();
+		const finishGate = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			gateStarted.resolve();
+			await finishGate.promise;
+			return decide(...args);
+		});
+		child.setResponses([
+			async () => {
+				childStarted.resolve();
+				await finishChild.promise;
+				return fauxAssistantMessage("Finished the follow-up without a reply.");
+			},
+		]);
+		parent.setResponses([fauxAssistantMessage("Waiting for the child follow-up.")]);
+		const followUp = child.session.promptAndWait("Do a follow-up task.", { source: "extension" });
+		let completion: ReturnType<typeof waitForHeadlessCompletion> | undefined;
+		try {
+			await childStarted.promise;
+			await parent.session.promptAndWait("Check progress.");
+			expect(await parent.session.collectRlmChildren([childId], 0)).toMatchObject({
+				results: [{ status: "running", settled: false }],
+			});
+			expect(gate).not.toHaveBeenCalled();
+			completion = waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true });
+			finishChild.resolve();
+			const first = await Promise.race([
+				gateStarted.promise.then(() => "gate started"),
+				completion.then(() => "headless run finished"),
+			]);
+			expect(first, "the held gate must start before the headless wait returns").toBe("gate started");
+			finishGate.resolve();
+			await completion;
+		} finally {
+			finishChild.resolve();
+			finishGate.resolve();
+			await followUp;
+			await completion;
+			gate.mockRestore();
+		}
+	});
+
+	it("peterkc/prime-agent#427 waits when a retained child's only remaining work is an in-flight gate", async () => {
+		const parent = await createHarness();
+		harnesses.push(parent);
+		const child = await createHarness({
+			rlmDepth: 1,
+			autonomous: { enabled: true, gates: { commands: [`"${process.execPath}" -e "process.exit(0)"`] } },
+		});
+		harnesses.push(child);
+		const leaf = await createHarness({ rlmDepth: 2 });
+		harnesses.push(leaf);
+		expect(parent.session.registerRlmChildSession("worker", child.session)).toBe(true);
+		expect(child.session.registerRlmChildSession("leaf", leaf.session)).toBe(true);
+
+		const leafStarted = createDeferred();
+		const finishLeaf = createDeferred();
+		const gateStarted = createDeferred();
+		const finishGate = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			gateStarted.resolve();
+			await finishGate.promise;
+			return decide(...args);
+		});
+		leaf.setResponses([
+			async () => {
+				leafStarted.resolve();
+				await finishLeaf.promise;
+				return fauxAssistantMessage("Finished leaf follow-up.");
+			},
+		]);
+		child.setResponses([fauxAssistantMessage("Waiting for the leaf.")]);
+		const leafTurn = leaf.session.promptAndWait("Do a follow-up task.", { source: "extension" });
+		let completion: Promise<void> | undefined;
+		try {
+			await leafStarted.promise;
+			await child.session.promptAndWait("Check progress.");
+			finishLeaf.resolve();
+			await leafTurn;
+			await leaf.session.waitForIdle();
+			child.session.resumeQueuedWork();
+			await gateStarted.promise;
+			const finished = vi.fn();
+			completion = parent.session.waitForRlmQuiescence().then(finished);
+			await setImmediate();
+			expect(finished, "parent finished while the child gate was still deciding").not.toHaveBeenCalled();
+			finishGate.resolve();
+			await completion;
+		} finally {
+			finishLeaf.resolve();
+			finishGate.resolve();
+			await leafTurn;
+			await child.session.waitForRlmQuiescence();
+			await completion;
+			gate.mockRestore();
+		}
+	});
+
 	it("disarms a pending keep-alive when the valve is disabled mid-hold", async () => {
 		const parent = await createGatedChildParent({ keepAliveMs: 25, maxContinuations: 2 });
 		parent.setResponses([fauxAssistantMessage("delegated to the child; waiting")]);

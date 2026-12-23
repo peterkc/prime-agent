@@ -6,6 +6,8 @@ prime-agent --mode json "Your prompt"
 
 Outputs all session events as JSON lines to stdout. Useful for integrating Prime Agent into other tools or custom UIs.
 
+An `agent_end` event ends a turn, not necessarily the run. The stream stays open for subagents, pending quality gates, continuation turns, and running `bash()` handles, unless a provider error ends the run. The wait for a handle has no time limit. Use Ctrl-C to end the run and stop its command.
+
 ## Event Types
 
 Events are defined in [`AgentSessionEvent`](../src/core/agent-session.ts):

@@ -203,9 +203,11 @@ See [Prime Agent Packages](packages.md) for package sources and security notes.
 | Flag | Description |
 |------|-------------|
 | default | Interactive mode |
-| `-p`, `--print` | Print response and exit |
+| `-p`, `--print` | Print the final response after the run finishes |
 | `--mode json` | Output all events as JSON lines; see [JSON mode](json.md) |
 | `--mode rpc` | RPC mode over stdin/stdout; see [RPC mode](rpc.md) |
+
+Print and JSON modes wait for subagents, pending quality-gate decisions, continuation turns, and running `bash()` handles before exiting. There is no time limit on waiting for a handle. A terminal provider error does not wait on the handle. In print mode, Prime Agent reports the command once on stderr when it is waiting for the handle. Press Ctrl-C to end the run and stop its command.
 
 In print mode, Prime Agent also reads piped stdin and merges it into the initial prompt:
 

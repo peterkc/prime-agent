@@ -17,6 +17,7 @@ import {
 	type DaemonSavedSessionInfo,
 	type DaemonServerCapability,
 	getDaemonCommandCompatibilities,
+	isDaemonHeadlessBashWaitProgress,
 	isDaemonMutatingCommand,
 	isDaemonResponse,
 	meetsDaemonCommandCompatibility,
@@ -37,6 +38,8 @@ export type DaemonClientProgressListener = (message: DaemonRequestProgress) => v
 
 export interface DaemonClientRequestOptions {
 	onProgress?: DaemonClientProgressListener;
+	/** Wait until the response or connection close without a timer. */
+	noResponseTimeout?: true;
 	/** Runs synchronously before the reader dispatches any records following this response. */
 	onResponse?: (response: DaemonResponse) => void;
 	/**
@@ -51,7 +54,7 @@ interface PendingDaemonRequest {
 	resolve: (response: DaemonResponse) => void;
 	reject: (error: Error) => void;
 	timeout?: ReturnType<typeof setTimeout>;
-	timeoutMs: number;
+	timeoutMs: number | undefined;
 	commandType: string;
 	onProgress?: DaemonClientProgressListener;
 	wireData: string;
@@ -393,7 +396,7 @@ export class DaemonClient {
 					}
 				},
 				reject,
-				timeoutMs,
+				timeoutMs: options.noResponseTimeout ? undefined : timeoutMs,
 				commandType: command.type,
 				onProgress: options.onProgress,
 				wireData,
@@ -409,6 +412,7 @@ export class DaemonClient {
 	}
 
 	private armPendingRequestTimeout(id: string, pending: PendingDaemonRequest): void {
+		if (pending.timeoutMs === undefined) return;
 		pending.timeout = setTimeout(() => {
 			this.pendingRequests.delete(id);
 			pending.reject(
@@ -690,6 +694,7 @@ function isDaemonHello(value: unknown): value is DaemonHello {
 }
 
 function isDaemonRequestProgress(value: unknown): value is DaemonRequestProgress {
+	if (isDaemonHeadlessBashWaitProgress(value)) return true;
 	if (!value || typeof value !== "object") {
 		return false;
 	}

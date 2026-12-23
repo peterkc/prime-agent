@@ -7,6 +7,7 @@
  */
 
 import type { ImageContent } from "@earendil-works/pi-ai";
+import stripAnsi from "strip-ansi";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.js";
 import { type AgentAutonomousStatus, type AutonomousLimitReason, autonomousLimitReason } from "../core/autonomous.js";
 import { type CompactionOutcomeMessage, isCompactionOutcomeMessage } from "../core/messages.js";
@@ -36,6 +37,14 @@ function isNoProgressStop(message: unknown): message is CompactionOutcomeMessage
 		message.details.outcome === "skipped" &&
 		message.details.stoppedForNoProgress === true
 	);
+}
+
+function describeBashWait(command: string | undefined): string {
+	const clean = stripAnsi(command ?? "")
+		.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")
+		.trim();
+	const preview = clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
+	return `Waiting for background bash()${preview ? `: ${preview}` : ""}. Press Ctrl-C to end the run.`;
 }
 
 function describeAutonomousLimit(status: AgentAutonomousStatus, reason: AutonomousLimitReason): string {
@@ -76,15 +85,16 @@ async function runPrintModeWithConnectionInternal(
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let noProgressStop: CompactionOutcomeMessage | undefined;
-	let disposed = false;
+	let disposal: Promise<void> | undefined;
 	let unsubscribe: (() => void) | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
 
-	const disposeConnection = async (): Promise<void> => {
-		if (disposed) return;
-		disposed = true;
-		unsubscribe?.();
-		await connection.dispose();
+	const disposeConnection = (): Promise<void> => {
+		if (!disposal) {
+			unsubscribe?.();
+			disposal = connection.dispose();
+		}
+		return disposal;
 	};
 
 	for (const signal of [
@@ -136,7 +146,17 @@ async function runPrintModeWithConnectionInternal(
 			await connection.promptAndWait(message, { source: "interactive" });
 		}
 
-		const autonomousStatus = await connection.waitForHeadlessCompletion();
+		let announcedBash = false;
+		const autonomousStatus = await connection.waitForHeadlessCompletion({
+			waitForRlmQuiescence: true,
+			oneShot: mode === "text" ? { onWaitForBash } : {},
+		});
+
+		function onWaitForBash(command: string | undefined): void {
+			if (announcedBash) return;
+			announcedBash = true;
+			console.error(describeBashWait(command));
+		}
 		const finalMessages = await connection.getMessages();
 		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));
 		if (noProgressStop) exitCode = 1;

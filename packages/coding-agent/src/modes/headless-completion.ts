@@ -83,6 +83,8 @@ function autonomousProgressKey(status: AgentAutonomousStatus): string {
 export interface HeadlessCompletionOptions {
 	/** Include descendant settlement and the parent turns caused by their results. */
 	waitForRlmQuiescence?: boolean;
+	/** One-shot runs own their background commands, but don't hold terminal provider errors open. */
+	oneShot?: { readonly onWaitForBash?: (command: string | undefined) => void };
 }
 
 export async function waitForHeadlessCompletion(
@@ -91,8 +93,20 @@ export async function waitForHeadlessCompletion(
 ): Promise<AgentAutonomousStatus> {
 	let lastPromptedProgressKey: string | undefined;
 	let repeatedProgressPrompts = 0;
+	let announcedBash = false;
+	const oneShot = options.oneShot && {
+		skipBackgroundBash: () => {
+			const { primary } = selectHeadlessTerminalResult(session.state.messages);
+			return primary?.role === "assistant" && (primary.stopReason === "error" || primary.stopReason === "aborted");
+		},
+		onWaitForBash: (command: string | undefined) => {
+			if (announcedBash) return;
+			announcedBash = true;
+			options.oneShot?.onWaitForBash?.(command);
+		},
+	};
 	while (true) {
-		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence();
+		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence(undefined, oneShot);
 		else await session.waitForHeadlessIdle();
 		const status = session.getAutonomousStatus();
 		if (!shouldContinueAutonomousGates(status) || !status.lastGateFailure) {
