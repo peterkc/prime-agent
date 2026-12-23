@@ -717,7 +717,7 @@ export function createAgentMessageHostHandlers(
 					requestSignal?.reason === HOST_REQUEST_CANCELLED ||
 					(cell?.signal.aborted && cell.signal.reason !== KERNEL_CELL_ENDED)
 				) {
-					throw new Error("agent_message.send was stopped before sending; nothing was sent");
+					throw new DOMException("agent_message.send was stopped before sending; nothing was sent", "AbortError");
 				}
 				return controller.sendAgentMessage(input);
 			};

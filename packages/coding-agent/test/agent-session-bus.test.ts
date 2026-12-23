@@ -513,7 +513,13 @@ describe("agent session bus", () => {
 		else cancel.abort(source === "teardown without a cell" ? undefined : HOST_REQUEST_CANCELLED);
 		resolving.resolve();
 		if (sent) await sending;
-		else await expect(sending).rejects.toThrow("agent_message.send was stopped before sending; nothing was sent");
+		else {
+			// An AbortError stays out of the kernel diagnostics.
+			await expect(sending).rejects.toMatchObject({
+				name: "AbortError",
+				message: "agent_message.send was stopped before sending; nothing was sent",
+			});
+		}
 		expect(sendAgentMessage).toHaveBeenCalledTimes(sent);
 	});
 
