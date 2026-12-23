@@ -1563,12 +1563,9 @@ export class AgentSession {
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
 				if (assistantMsg.stopReason !== "error" && !this._runHandlingFailed && this._retryAttempt > 0) {
-					this._emit({
-						type: "auto_retry_end",
-						success: true,
-						attempt: this._retryAttempt,
-					});
+					const attempt = this._retryAttempt;
 					this._retryAttempt = 0;
+					this._emit({ type: "auto_retry_end", success: true, attempt });
 				}
 			}
 		}

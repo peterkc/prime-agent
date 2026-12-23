@@ -802,6 +802,7 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files:**
   - `packages/coding-agent/.changes/attach-writers.md`
+  - `packages/coding-agent/docs/extensions.md`
   - `packages/coding-agent/src/core/agent-session-runtime.ts`
   - `packages/coding-agent/src/core/agent-session.ts`
   - `packages/coding-agent/src/core/cache-warmer.ts`

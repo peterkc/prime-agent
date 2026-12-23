@@ -298,7 +298,7 @@ export default (pi) => {
         write("detached context: " + ctx.hasUI + "; confirm: " + response);
     } });
     pi.registerCommand("fixture-timeout", { handler: async (args, ctx) => {
-        const answer = await ctx.ui.select("Timeout fixture", ["Answer"], { timeout: Number(args) });
+        const answer = await ctx.ui.select("Timeout fixture", ["Answer"], { timeout: args === "string-500" ? "500" : Number(args) });
         pi.sendMessage({ customType: "fixture", content: "Timeout fixture result: " + answer, display: true }, { triggerTurn: false });
     } });
     pi.registerCommand("fixture-native-dialogs", { handler: async (_args, ctx) => {
@@ -1503,6 +1503,47 @@ it.for(
 	}
 });
 
+it.for(["import", "create"] as const)(
+	"allows %s despite an unrelated hosted transcript's cyclic path",
+	async (command, ctx) => {
+		const f = await fixture(ctx);
+		const damaged = (await f.send({ type: "create", cwd: f.dir, message: "unrelated root" })) as Descriptor;
+		await f.send({ type: "wait_for_idle", activeSessionId: damaged.activeSessionId });
+		rmSync(damaged.sessionPath);
+		symlinkSync(damaged.sessionPath, damaged.sessionPath);
+		const target = importTranscript(f, () => {});
+		const alias = join(f.dir, "alias to owned source.jsonl");
+		symlinkSync(f.root.sessionPath, alias);
+		const client = await f.connect();
+		const source = await attach(client, f.activeSessionId, f.locations);
+		if (command === "import") {
+			expect(await change(client, f, source, { type: "import", path: damaged.sessionPath })).toMatchObject({
+				success: false,
+				error: expect.stringContaining("ELOOP"),
+			});
+			expect(await change(client, f, source, { type: "import", path: alias })).toMatchObject({
+				success: false,
+				code: "session_already_active",
+				error: expect.stringContaining(f.activeSessionId),
+			});
+			expect(moved(await change(client, f, source, { type: "import", path: target.sessionPath })).sessionId).toBe(
+				target.sessionId,
+			);
+		} else {
+			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: damaged.sessionPath })).rejects.toThrow(
+				"ELOOP",
+			);
+			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: alias })).rejects.toMatchObject({
+				code: "session_already_active",
+				message: expect.stringContaining(f.activeSessionId),
+			});
+			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: target.sessionPath })).resolves.toMatchObject({
+				sessionPath: target.sessionPath,
+			});
+		}
+	},
+);
+
 it("makes concurrent creates of one transcript name the winner before a second worker opens", async (ctx) => {
 	const f = await fixture(ctx);
 	const old = importTranscript(f, () => {});
@@ -2455,6 +2496,16 @@ it.for(["-1", "0", "2147483648"])("ignores out-of-range dialog timeout %s", asyn
 			event.message.role === "notice" &&
 			event.message.text === "Timeout fixture result: Answer",
 	);
+});
+
+it("ignores a string timeout from a JavaScript extension without disconnecting the window", async (ctx) => {
+	const f = await fixture(ctx);
+	const ui = terminal(f, f.path);
+	await ui.rendered("Attached to");
+	ui.send("/fixture-timeout string-500\r");
+	await ui.rendered("Timeout fixture");
+	ui.send("\r");
+	await ui.rendered("Timeout fixture result: Answer");
 });
 
 it("still cancels a dialog with a finite timeout", async (ctx) => {

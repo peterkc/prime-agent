@@ -26,8 +26,9 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 			if (!attachedRunner || aborting || opts?.signal?.aborted) return Promise.resolve(undefined);
 			const { id } = request;
 			const { signal, timeout: requestedTimeout } = opts ?? {};
+			// Untyped JavaScript extensions can call this adapter.
 			const timeout =
-				requestedTimeout !== undefined && requestedTimeout > 0 && requestedTimeout <= 2_147_483_647
+				typeof requestedTimeout === "number" && requestedTimeout > 0 && requestedTimeout <= 2_147_483_647
 					? requestedTimeout
 					: undefined;
 			const pendingRequest = timeout === undefined ? request : { ...request, timeout };

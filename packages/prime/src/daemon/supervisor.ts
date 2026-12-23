@@ -775,11 +775,18 @@ export async function supervise(
 	}
 	function assertUnownedSessionPath(path: string) {
 		const canonical = canonicalSessionPath(path);
-		for (const root of [...roots.values(), ...creating]) {
-			if (canonicalSessionPath(root.descriptor.sessionPath) === canonical)
+		for (const { descriptor } of [...roots.values(), ...creating]) {
+			let existing: string;
+			try {
+				existing = canonicalSessionPath(descriptor.sessionPath);
+			} catch {
+				// An unreadable stored path does not make an unrelated requested path invalid.
+				existing = resolve(descriptor.sessionPath);
+			}
+			if (existing === canonical)
 				throw new DaemonError(
 					"session_already_active",
-					`Session file is already hosted by ${root.descriptor.activeSessionId}`,
+					`Session file is already hosted by ${descriptor.activeSessionId}`,
 				);
 		}
 	}
