@@ -2374,10 +2374,7 @@ export class AgentSession {
 			try {
 				await this._emitAgentSettled();
 			} catch (error) {
-				if (!failure) {
-					failure = { error };
-					this._recoverFailedRun(nextTurnNotes);
-				}
+				failure ??= { error };
 			}
 			this._resolveIdleWaitIfIdle();
 		}
