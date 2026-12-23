@@ -87,6 +87,10 @@ async function runPrintModeWithConnectionInternal(
 	let noProgressStop: CompactionOutcomeMessage | undefined;
 	let disposal: Promise<void> | undefined;
 	let unsubscribe: (() => void) | undefined;
+	let signalConnectionClosed = (_error: Error) => {};
+	const connectionClosed = new Promise<Error>((resolve) => {
+		signalConnectionClosed = resolve;
+	});
 	const signalCleanupHandlers: Array<() => void> = [];
 
 	const disposeConnection = (): Promise<void> => {
@@ -129,6 +133,7 @@ async function runPrintModeWithConnectionInternal(
 					noProgressStop ??= sessionEvent.message;
 				}
 			}
+			if (event.type === "closed") signalConnectionClosed(new Error(event.error ?? "Daemon connection closed"));
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
 			}
@@ -147,10 +152,15 @@ async function runPrintModeWithConnectionInternal(
 		}
 
 		let announcedBash = false;
-		const autonomousStatus = await connection.waitForHeadlessCompletion({
-			waitForRlmQuiescence: true,
-			oneShot: mode === "text" ? { onWaitForBash } : {},
-		});
+		const autonomousStatus = await Promise.race([
+			connection.waitForHeadlessCompletion({
+				waitForRlmQuiescence: true,
+				oneShot: mode === "text" ? { onWaitForBash } : {},
+			}),
+			connectionClosed.then((error) => {
+				throw error;
+			}),
+		]);
 
 		function onWaitForBash(command: string | undefined): void {
 			if (announcedBash) return;

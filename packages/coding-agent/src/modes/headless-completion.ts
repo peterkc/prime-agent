@@ -106,6 +106,7 @@ export async function waitForHeadlessCompletion(
 		},
 	};
 	while (true) {
+		if (oneShot && session.isUserStopped) throw new Error("Run stopped by user");
 		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence(undefined, oneShot);
 		else await session.waitForHeadlessIdle();
 		const status = session.getAutonomousStatus();

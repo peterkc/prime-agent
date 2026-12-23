@@ -922,6 +922,8 @@ describe("DaemonAgentConnection", () => {
 		"#372: JSON print handles a governor stop %s without a live event",
 		async (_label, stopped, expected) => {
 			const client = new FakeDaemonClient();
+			client.serverCapabilities.add("rlm_quiescence_barrier");
+			client.serverCapabilities.add("one_shot_completion");
 			const details = { reason: "threshold", outcome: "skipped", stoppedForNoProgress: true } as const;
 			const saved = createCompactionOutcomeMessage("Auto-compaction stopped", details, true, 1);
 			let messages: AgentMessage[] = [fauxAssistantMessage("previous answer"), saved];
