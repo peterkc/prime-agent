@@ -1410,6 +1410,185 @@ function nextTurnNote(content: string) {
 	} as const;
 }
 
+async function queuedAuthFixture() {
+	const faux = fauxProvider();
+	const provider = faux.getModel().provider;
+	const agentDir = join(dir, "a");
+	const authPath = join(agentDir, "auth.json");
+	writeFileSync(authPath, JSON.stringify({ [provider]: { type: "api_key", key: "queued-test-key" } }));
+	const modelRuntime = await ModelRuntime.create({ authPath, modelsPath: null });
+	modelRuntime.registerNativeProvider({
+		...faux.provider,
+		auth: {
+			apiKey: {
+				name: "Faux key",
+				resolve: async ({ credential }) => (credential ? { auth: { apiKey: credential.key } } : undefined),
+			},
+		},
+	});
+	await modelRuntime.refresh({ providers: [provider], allowNetwork: false });
+	mkdirSync(join(agentDir, "extensions"));
+	writeFileSync(
+		join(agentDir, "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+	const descriptor = { activeSessionId: "queued-auth", cwd: dir, sessionPath: join(dir, "queued-auth.jsonl") };
+	async function open(mode: "create" | "reopen") {
+		const hosted = await openHostedSession({
+			descriptor,
+			agentDir,
+			modelRuntime,
+			selection: { model: faux.getModel() },
+			mode,
+		});
+		cleanups.push(() => hosted.close("restart"));
+		return hosted;
+	}
+	return { faux, provider, descriptor, open, modelRuntime, ...(await open("create")) };
+}
+
+it("refuses queued input after credentials are removed and delivers its held note later (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	faux.setResponses([
+		async () => {
+			entered.resolve();
+			await release.promise;
+			return fauxAssistantMessage("first reply");
+		},
+	]);
+	const input = vi.spyOn(session.extensionRunner, "emitInput");
+	const refused = vi.spyOn(inputController, "notDelivered");
+	const starting = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
+	const first = session.prompt("first");
+	let note: ReturnType<DaemonInput["admit"]>;
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), first.then(() => "finished")])).toBe("entered");
+		expect(await session.followUp("held user input")).toBe("queued");
+		note = inputController.admit(nextTurnNote("held note"));
+		await modelRuntime.logout(provider);
+	} finally {
+		release.resolve();
+		await first;
+		await inputController.waitForIdle();
+	}
+	expect(refused).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "held user input" }), {
+		error: expect.objectContaining({ message: expect.stringContaining(`No API key found for ${provider}`) }),
+	});
+	expect(faux.state.callCount).toBe(1);
+	expect(starting).toHaveBeenCalledTimes(1);
+	expect(input.mock.calls.map(([text]) => text)).toEqual(["first", "held user input"]);
+	expect(users(descriptor)).toEqual(["first"]);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toEqual([]);
+
+	await modelRuntime.setRuntimeApiKey(provider, "replacement-test-key");
+	faux.setResponses([fauxAssistantMessage("resume reply")]);
+	await session.prompt("new trigger");
+	await inputController.waitForIdle();
+	await expect(note.completed).resolves.toBeUndefined();
+	expect(users(descriptor)).toEqual(["first", "new trigger"]);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toMatchObject([
+		{ content: "held note" },
+	]);
+});
+
+function queuedCustomTrigger(content: string) {
+	return {
+		type: "custom",
+		triggerTurn: true,
+		message: { customType: "queued-trigger", content, display: true },
+	} as const;
+}
+
+it("a user stop during run-start auth prevents even the start hook (#251)", async () => {
+	const { faux, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	vi.spyOn(modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+	vi.spyOn(modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+		entered.resolve();
+		await release.promise;
+		return { type: "api_key" };
+	});
+	const starting = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
+	const ticket = inputController.admit(queuedCustomTrigger("interrupted"));
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")])).toBe(
+			"entered",
+		);
+		await session.abort({ reason: "user-stop" });
+		inputController.savePause(true);
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
+	await expect(ticket.completed).rejects.toThrow("Input interrupted before delivery");
+	expect(starting).not.toHaveBeenCalled();
+	expect(faux.state.callCount).toBe(0);
+	expect(transcript(descriptor)).toEqual([]);
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual({ paused: true });
+});
+
+it("retains a selected row when restart interrupts a rejected auth check (#251)", async () => {
+	const { faux, descriptor, inputController, session, modelRuntime, close, open } = await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	vi.spyOn(modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+	vi.spyOn(modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+		entered.resolve();
+		await release.promise;
+		throw new Error("auth failed during restart");
+	});
+	const input = queuedCustomTrigger("restart-held trigger");
+	const ticket = inputController.admit(input);
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")])).toBe(
+			"entered",
+		);
+		const closing = close("restart");
+		release.resolve();
+		await closing;
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toMatchObject([{ input }]);
+	faux.setResponses([fauxAssistantMessage("restored reply")]);
+	const reopened = await open("reopen");
+	await reopened.recovered[0].ticket.completed;
+	await reopened.inputController.waitForIdle();
+	expect(faux.state.callCount).toBe(2);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toMatchObject([
+		{ content: "restart-held trigger" },
+	]);
+});
+
+it("refuses a recovered custom trigger with missing credentials on reopen (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime, close, open } =
+		await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	await close("restart");
+	const input = queuedCustomTrigger("recovered trigger");
+	writeFileSync(heldPath(descriptor), JSON.stringify([{ kind: "local", id: "saved-trigger", input }]));
+	await modelRuntime.logout(provider);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const reopened = await open("reopen");
+	expect(reopened.recovered.map((row) => row.input)).toEqual([input]);
+	await expect(reopened.recovered[0].ticket.completed).rejects.toThrow(`No API key found for ${provider}`);
+	await reopened.inputController.waitForIdle();
+	expect(log.mock.calls.flat().filter((line) => String(line).startsWith("Recovered input "))).toHaveLength(1);
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual([]);
+	expect(faux.state.callCount).toBe(1);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toEqual([]);
+});
+
 it("recovers one saved note and one model-context copy after a committed append failure (#211)", async () => {
 	const faux = fauxProvider();
 	const agentDir = join(dir, "a");

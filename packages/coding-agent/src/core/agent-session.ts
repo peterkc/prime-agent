@@ -2435,6 +2435,7 @@ export class AgentSession {
 
 	private _prepareControlledUser(
 		input: Extract<SessionInput, { type: "user" }>,
+		valid?: () => boolean,
 	): Promise<Extract<BeforeAgentStartTrigger, { messageType: "user" }> | undefined> {
 		let prepared = this._preparedInputs.get(input);
 		if (!prepared) {
@@ -2453,8 +2454,14 @@ export class AgentSession {
 					this._reportNotDelivered(input, { handled: true });
 					return undefined;
 				}
-				if (!this.isStreaming) {
-					await this._validateModelAndAuth();
+				// A user input prepared for context-only delivery is not starting a run.
+				if (!this.isStreaming && (!valid || !this._compactionRunHeld || this._isCompactionResumeTrigger(input))) {
+					try {
+						await this._validateModelAndAuth();
+					} catch (error) {
+						// Keep the prepared input if the host cancelled this attempt while auth was pending.
+						if (!valid || valid()) throw error;
+					}
 				}
 				return {
 					messageType: "user" as const,
@@ -2519,12 +2526,13 @@ export class AgentSession {
 	private async _runControlledInputs(inputs: readonly SessionInput[], valid: () => boolean): Promise<boolean> {
 		const triggers: BeforeAgentStartTrigger[] = [];
 		const runnable: SessionInput[] = [];
+		let resumesFromCompaction: boolean;
 		this._promptPreflightCount++;
 		try {
 			for (const input of inputs) {
 				const trigger =
 					input.type === "user"
-						? await this._prepareControlledUser(input).catch(() => undefined)
+						? await this._prepareControlledUser(input, valid).catch(() => undefined)
 						: {
 								messageType: "custom" as const,
 								message: customMessage(input.message),
@@ -2534,14 +2542,24 @@ export class AgentSession {
 					runnable.push(input);
 				}
 			}
+			if (!valid()) return false;
+			if (triggers.length === 0) return true;
+			// If preparation consumed all triggering inputs, leave the nextTurn notes with the host.
+			if (runnable.every((input) => input.behavior === "nextTurn")) return false;
+			resumesFromCompaction = runnable.some((input) => this._isCompactionResumeTrigger(input));
+			// Context-only delivery does not need auth. Do not clear the hold before validating a run.
+			if (!this._compactionRunHeld || resumesFromCompaction) {
+				await this._validateModelAndAuth();
+				if (!valid()) return false;
+			}
+		} catch (error) {
+			// A stop or restart owns the outcome even if auth rejected while the input was suspended.
+			if (!valid()) return false;
+			throw error;
 		} finally {
 			this._promptPreflightCount--;
 		}
-		if (!valid()) return false;
-		if (triggers.length === 0) return true;
-		// If preparation consumed all triggering inputs, leave the nextTurn notes with the host.
-		if (runnable.every((input) => input.behavior === "nextTurn")) return false;
-		if (this._updateCompactionHoldForAdmission(runnable.some((input) => this._isCompactionResumeTrigger(input)))) {
+		if (this._updateCompactionHoldForAdmission(resumesFromCompaction)) {
 			const contextOnly: { input: SessionInput; message: CustomMessage | UserMessage }[] = [];
 			for (const [index, input] of runnable.entries()) {
 				if (input.behavior === "nextTurn") continue;

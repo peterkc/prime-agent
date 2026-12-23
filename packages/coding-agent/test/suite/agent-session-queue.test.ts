@@ -533,6 +533,35 @@ describe("AgentSession queue characterization", () => {
 });
 
 describe("native session scheduling", () => {
+	it("queues native follow-up without a new run preflight (#251)", async () => {
+		const { harness, promptPromise, releaseToolExecution, waitForToolStart } = await createWaitingHarness();
+		const { session } = harness;
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth");
+		try {
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("first done"),
+				fauxAssistantMessage("follow-up done"),
+			]);
+			await Promise.race([waitForToolStart, promptPromise]);
+			check.mockClear().mockRejectedValue(new Error("not configured"));
+			configured.mockReturnValue(false);
+			expect(await session.followUp("native follow-up")).toBe("queued");
+			releaseToolExecution();
+			await promptPromise;
+			expect(getUserTexts(harness)).toEqual(["start", "native follow-up"]);
+			expect(session.getLastAssistantText()).toBe("follow-up done");
+			expect(check).not.toHaveBeenCalled();
+		} finally {
+			releaseToolExecution();
+			check.mockRestore();
+			configured.mockRestore();
+			await promptPromise.catch(() => {});
+			harness.cleanup();
+		}
+	});
+
 	it("emits only pi's custom message fields in JSON event order", async () => {
 		const harness = await createHarness();
 		try {
@@ -652,6 +681,139 @@ describe("host-controlled session input", () => {
 		await entered.promise;
 		return { ...result, running, release };
 	}
+
+	it.each(["removed", "changed", "unchanged"] as const)(
+		"uses the %s model when a queued input starts (#251)",
+		async (state) => {
+			const inputs: string[] = [];
+			const { host, harness, running, release } = await waiting({
+				models: [{ id: "original" }, { id: "replacement" }],
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", ({ text }) => {
+							inputs.push(text);
+						});
+					},
+				],
+			});
+			const pause = host.pause();
+			const { session } = harness;
+			try {
+				expect(await session.followUp("queued input")).toBe("queued");
+				const action = host.pending().find(({ input }) => inputText(input) === "queued input");
+				if (!action) throw new Error("Follow-up was not held");
+				release.resolve();
+				await running;
+
+				const requestedModels: string[] = [];
+				harness.appendResponses([
+					(_context, _options, _state, model) => {
+						requestedModels.push(model.id);
+						return fauxAssistantMessage("queued reply");
+					},
+				]);
+				const missing =
+					state === "removed" ? vi.spyOn(session, "model", "get").mockReturnValue(undefined) : undefined;
+				if (state === "changed") await session.setModel(harness.models[1]);
+				try {
+					pause.release();
+					if (state === "removed") {
+						await expect(action.ticket.completed).rejects.toThrow("No model selected");
+						expect(requestedModels).toEqual([]);
+						expect(getUserTexts(harness)).toEqual(["start"]);
+					} else {
+						await action.ticket.completed;
+						expect(requestedModels).toEqual([state === "changed" ? "replacement" : "original"]);
+						expect(getUserTexts(harness)).toEqual(["start", "queued input"]);
+						expect(session.getLastAssistantText()).toBe("queued reply");
+					}
+					expect(inputs).toEqual(["start", "queued input"]);
+				} finally {
+					await host.waitForIdle();
+					missing?.mockRestore();
+				}
+			} finally {
+				release.resolve();
+				await running;
+				pause.release();
+				await host.waitForIdle();
+			}
+		},
+	);
+
+	it("reuses a queued input's hook result after restart interrupts preparation auth (#251)", async () => {
+		const inputs: string[] = [];
+		const { harness, host } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", ({ text }) => {
+						inputs.push(text);
+					});
+				},
+			],
+		});
+		const { session } = harness;
+		const entered = deferred();
+		const release = deferred();
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+		const check = vi.spyOn(session.modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			throw new Error("interrupted auth check");
+		});
+		const ticket = host.admit(user("saved"));
+		try {
+			expect(
+				await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")]),
+			).toBe("entered");
+			await session.abort({ reason: "restart" });
+		} finally {
+			release.resolve();
+			await host.waitForIdle();
+			check.mockRestore();
+			configured.mockRestore();
+		}
+		expect(getUserTexts(harness)).toEqual([]);
+		harness.setResponses([fauxAssistantMessage("replayed reply")]);
+		host.resume();
+		await ticket.completed;
+		await host.waitForIdle();
+		expect(inputs).toEqual(["saved"]);
+		expect(getUserTexts(harness)).toEqual(["saved"]);
+	});
+
+	it("keeps the compaction hold after a queued trigger fails auth (#251)", async () => {
+		const { harness, host } = await fixture();
+		const { session } = harness;
+		const pause = host.pause();
+		// Seed the state left by a compaction cutoff; only a delivered outside trigger can reset it.
+		Object.assign(session, { _compactionRefusalRecorded: true, _compactionRunHeld: true });
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth");
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		try {
+			expect(await session.followUp("refused trigger")).toBe("queued");
+			const [trigger] = host.pending();
+			configured.mockReturnValue(false);
+			check.mockResolvedValue(undefined);
+			pause.release();
+			await expect(trigger.ticket.completed).rejects.toThrow("No API key found for faux");
+
+			const context = host.admit({
+				type: "user",
+				behavior: "followUp",
+				text: "extension context",
+				source: "extension",
+			});
+			await expect(context.delivered).resolves.toBeUndefined();
+			expect(getUserTexts(harness)).toEqual(["extension context"]);
+			expect(harness.faux.state.callCount).toBe(0);
+		} finally {
+			pause.release();
+			await host.waitForIdle();
+			check.mockRestore();
+			configured.mockRestore();
+		}
+	});
 
 	it("S1: delivers mid-run steering, follow-up, command, and custom inputs in order", async () => {
 		let extensionApi: ExtensionAPI | undefined;
@@ -1817,19 +1979,20 @@ describe("host-controlled session input", () => {
 	it.each(["before", "after"] as const)(
 		"keeps tool changes made %s the rejected loadout was applied",
 		async (when) => {
+			let prepared = false;
 			const { harness, host } = await fixture({
 				initialActiveToolNames: ["read"],
 				extensionFactories: [
 					(pi) => {
 						pi.on("before_agent_start", () => {
 							if (when === "before") harness.session.setActiveToolsByName(["bash"]);
+							prepared = true;
 						});
 					},
 				],
 			});
-			let validations = 0;
 			const committed = await host.port!.run([user("stale")], () => {
-				if (++validations === 1) return true;
+				if (!prepared) return true;
 				if (when === "after") harness.session.setActiveToolsByName(["bash"]);
 				return false;
 			});
