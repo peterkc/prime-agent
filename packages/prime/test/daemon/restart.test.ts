@@ -1,6 +1,7 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs, {
+	chmodSync,
 	existsSync,
 	globSync,
 	mkdirSync,
@@ -345,25 +346,39 @@ describe("daemon recovery", () => {
 		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
 	});
 
-	it("AC-5 failed save (supervisor kill): returns snapshot error to caller and lets a second kill succeed", async () => {
-		await f.prompt("set-saved");
-		await f.wait();
-		const snapPath = join(dir, "a", "session-artifacts", f.root.activeSessionId, "kernel-state.dill");
-		rmSync(snapPath, { force: true });
-		mkdirSync(snapPath, { recursive: true });
+	it.each(["failed", "skipped"] as const)(
+		"AC-5 %s save (supervisor kill): returns snapshot error to caller and lets a second kill succeed",
+		async (save) => {
+			const snapshots = join(dir, "a", "session-artifacts", f.root.activeSessionId);
+			const snapPath = join(snapshots, "kernel-state.dill");
+			if (save === "skipped") {
+				mkdirSync(snapshots, { recursive: true });
+				writeFileSync(snapPath, "broken snapshot");
+				chmodSync(snapshots, 0o500);
+				cleanups.push(() => chmodSync(snapshots, 0o700));
+			}
+			await f.prompt("set-saved");
+			await f.wait();
+			expect(transcript(f.root).filter((m) => m.role === "toolResult")).toMatchObject([{ isError: false }]);
+			if (save === "failed") {
+				rmSync(snapPath, { force: true });
+				mkdirSync(snapPath, { recursive: true });
+			}
 
-		const firstError = await request({ type: "kill", activeSessionId: f.root.activeSessionId }).then(
-			() => undefined,
-			(error: unknown) => error,
-		);
-		expect(firstError).toBeInstanceOf(Error);
-		expect((firstError as Error).message).toMatch(/Final Python snapshot failed/i);
-		expect((firstError as Error).message).not.toMatch(/\bsaved\b/i);
-
-		expect(await request({ type: "kill", activeSessionId: f.root.activeSessionId })).toEqual({ closed: true });
-		const listed = (await request({ type: "list" })) as { sessions: Root[] };
-		expect(listed.sessions.map((row) => row.activeSessionId)).not.toContain(f.root.activeSessionId);
-	});
+			const kill = () => request({ type: "kill", activeSessionId: f.root.activeSessionId });
+			const firstError = await kill().catch((error: unknown) => error);
+			expect(firstError).toBeInstanceOf(Error);
+			const message = (firstError as Error).message;
+			expect(message).toMatch(/Final Python snapshot failed/i);
+			if (save === "skipped") {
+				expect(message).toContain(`move the previous snapshot at ${snapPath}`);
+				expect(readFileSync(snapPath, "utf8")).toBe("broken snapshot");
+			} else expect(message).not.toMatch(/\bsaved\b/i);
+			expect(await kill()).toEqual({ closed: true });
+			const listed = (await request({ type: "list" })) as { sessions: Root[] };
+			expect(listed.sessions.map((row) => row.activeSessionId)).not.toContain(f.root.activeSessionId);
+		},
+	);
 
 	it("AC-5 failed save (supervisor restart): returns snapshot error without claiming saved and opens intact on second restart after repair", async () => {
 		await f.prompt("set-saved");
@@ -1119,6 +1134,53 @@ it.each(["handled", "command", "extension message"] as const)(
 	},
 );
 
+it.each(["closing", "user stop"] as const)(
+	"handles a streaming prompt across %s without running it (#250)",
+	async (boundary) => {
+		const model = await localModel();
+		const worker = workerFixture();
+		const session = await openWorkerSession(worker);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(session.extensionRunner, "hasHandlers").mockImplementation((event) => event === "input");
+		vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (text) => {
+			if (text !== "handled") return { action: "continue" };
+			entered.resolve();
+			await release.promise;
+			return { action: "handled" };
+		});
+		await worker.prompt("hold");
+		await model.held;
+		if (boundary === "user stop") await worker.prompt("saved");
+		const disposition = vi.fn();
+		const prompt = session.prompt("handled", { source: "extension", preflightResult: disposition });
+		try {
+			await entered.promise;
+			if (boundary === "user stop") expect(await worker.abort()).toMatchObject({ success: true });
+			else {
+				const abort = session.abort.bind(session);
+				vi.spyOn(session, "abort").mockImplementationOnce(async (...args) => {
+					// Closing has suspended the input controller, but must not finish before the hook answers.
+					release.resolve();
+					await Promise.allSettled([prompt]);
+					await abort(...args);
+				});
+				expect(await worker.close()).toMatchObject({ success: true });
+			}
+		} finally {
+			release.resolve();
+			await prompt;
+		}
+		expect(disposition).toHaveBeenCalledExactlyOnceWith("handled");
+		if (boundary === "user stop") {
+			await worker.wait();
+			expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+		}
+		expect(model.requests).toEqual(["hold"]);
+		expect(users(worker.root)).toEqual(["hold"]);
+	},
+);
+
 it("saves the clear before the held run, and prepares concurrent resume prompts once in delivery order (#298)", async () => {
 	await localModel();
 	writeFileSync(
@@ -1630,6 +1692,38 @@ async function queuedAuthFixture() {
 	return { faux, provider, descriptor, open, modelRuntime, ...(await open("create")) };
 }
 
+it("uses replacement credentials for a queued follow-up (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const keys: (string | undefined)[] = [];
+	faux.setResponses([
+		async (_context, options) => {
+			keys.push(options?.apiKey);
+			entered.resolve();
+			await release.promise;
+			return fauxAssistantMessage("first reply");
+		},
+		(_context, options) => {
+			keys.push(options?.apiKey);
+			return fauxAssistantMessage("queued reply");
+		},
+	]);
+	const first = session.prompt("first");
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), first.then(() => "finished")])).toBe("entered");
+		expect(await session.followUp("queued")).toBe("queued");
+		await modelRuntime.setRuntimeApiKey(provider, "replacement-test-key");
+	} finally {
+		release.resolve();
+		await first;
+		await inputController.waitForIdle();
+	}
+	expect(keys).toEqual(["queued-test-key", "replacement-test-key"]);
+	expect(users(descriptor)).toEqual(["first", "queued"]);
+	expect(session.getLastAssistantText()).toBe("queued reply");
+});
+
 it("records each queued prompt refused after credentials are removed and delivers its held note later (#251)", async () => {
 	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
 	const entered = Promise.withResolvers<void>();
@@ -1665,6 +1759,8 @@ it("records each queued prompt refused after credentials are removed and deliver
 	const refusedReply = {
 		role: "assistant",
 		stopReason: "error",
+		provider,
+		model: faux.getModel().id,
 		errorMessage: expect.stringContaining(`No API key found for ${provider}`),
 	};
 	expect(transcript(descriptor).slice(-4)).toMatchObject([
@@ -1693,6 +1789,27 @@ function queuedCustomTrigger(content: string) {
 		message: { customType: "queued-trigger", content, display: true },
 	} as const;
 }
+
+it("does not count a recovered extension prompt as outside input at the compaction limit (#251)", async () => {
+	const { faux, descriptor, close, open } = await queuedAuthFixture();
+	await close("restart");
+	const saved = heldPrompt("extension prompt");
+	writeFileSync(heldPath(descriptor), JSON.stringify([{ ...saved, input: { ...saved.input, source: "extension" } }]));
+	const bind = AgentSession.prototype.bindExtensions;
+	vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		...args
+	) {
+		await bind.apply(this, args);
+		// Seed the exhausted budget before the next request makes the cutoff decision.
+		Object.assign(this, { _unproductiveThresholdCompactions: 3 });
+	});
+	faux.setResponses([fauxAssistantMessage("unexpected continuation")]);
+	const reopened = await open("reopen");
+	await reopened.inputController.waitForIdle();
+	expect(users(descriptor)).toEqual(["extension prompt"]);
+	expect(faux.state.callCount).toBe(0);
+});
 
 it("a user stop during run-start auth prevents even the start hook (#251)", async () => {
 	const { faux, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();

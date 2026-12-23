@@ -2888,11 +2888,7 @@ export class AgentSession {
 				// Pi lets input handlers consume the prompt before rejecting a missing queue mode.
 				const processed = await this._runInputHandlers(text, options?.images, options?.source ?? "interactive");
 				if (!processed) {
-					this._preparedInputs.set(input, Promise.resolve(undefined));
-					const ticket = this._inputController.admit(input);
 					onAdmitted?.();
-					this._reportNotDelivered(input, { handled: true });
-					await ticket.accepted;
 					preflightResult?.("handled");
 					return;
 				}

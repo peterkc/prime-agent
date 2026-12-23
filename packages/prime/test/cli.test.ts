@@ -1,4 +1,4 @@
-import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createSpaceAuth } from "@cotal-ai/core";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import {
@@ -441,13 +442,13 @@ function successful(args: string[], env?: NodeJS.ProcessEnv, input?: string, cwd
 	return result.stdout;
 }
 
-function seedModel(agent: string): void {
+function seedModel(agent: string, baseUrl = "http://127.0.0.1:1/v1"): void {
 	put(
 		join(agent, "models.json"),
 		JSON.stringify({
 			providers: {
 				fixture: {
-					baseUrl: "http://127.0.0.1:1/v1",
+					baseUrl,
 					api: "openai-completions",
 					apiKey: "test-only",
 					models: [{ id: "fixture-model" }],
@@ -676,10 +677,24 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 		},
 	);
 
-	it("routes start, list, status and stop to the daemon selected by socket, never to another", () => {
+	it("routes start, list, status and stop to the daemon selected by socket, never to another", async () => {
 		const shared = join(dir, ".prime", "agent");
 		const observed = join(dir, "worker-socket");
-		seedModel(shared);
+		const requests: (string | undefined)[] = [];
+		const port = await listen(
+			http.createServer((req, res) => {
+				requests.push(req.url);
+				req.resume();
+				res.setHeader("content-type", "text/event-stream");
+				const reply = {
+					choices: [
+						{ index: 0, delta: { content: "reply after the other daemon stopped" }, finish_reason: "stop" },
+					],
+				};
+				res.end(`data: ${JSON.stringify(reply)}\n\ndata: [DONE]\n\n`);
+			}),
+		);
+		seedModel(shared, `http://127.0.0.1:${port}/v1`);
 		put(
 			join(shared, "extensions", "observe.js"),
 			`import { writeFileSync } from "node:fs";
@@ -693,14 +708,16 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 			JSON.parse(successful(["daemon", "list", ...args], extra));
 		const names = (reply: { sessions: { name?: string }[] }) => reply.sessions.map((session) => session.name);
 		startDaemon({});
-		successful(["daemon", "start", "--socket", socket]);
+		successful(["daemon", "start", "--socket", "../b/b.sock"]);
 		cleanups.push(async () => {
 			launch(["daemon", "stop"], env);
 		});
-		successful(["daemon", "create", "--model", "fixture-model", "--name", "first"]);
+		const first = JSON.parse(successful(["daemon", "create", "--model", "fixture-model", "--name", "first"]));
 		expect(readFileSync(observed, "utf8")).toBe("undefined");
-		successful(["daemon", "create", `--socket=${socket}`, "--model", "fixture-model", "--name", "second"]);
-		// The selected daemon's workers and their shells reach that daemon without the flag.
+		const second = JSON.parse(
+			successful(["daemon", "create", `--socket=${socket}`, "--model", "fixture-model", "--name", "second"]),
+		);
+		// The selected daemon passes the absolute path to workers, even when started with a relative flag.
 		expect(readFileSync(observed, "utf8")).toBe(socket);
 
 		expect(list()).toMatchObject({ name: "default", socket: fallback });
@@ -731,6 +748,24 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 		successful(["daemon", "stop", "--socket", socket]);
 		expect(existsSync(socket)).toBe(false);
 		expect(names(list())).toEqual(["first"]);
+		const stoppedTranscript = readFileSync(second.sessionPath, "utf8");
+		const runDaemon = promisify(execFile);
+		const options = {
+			cwd: join(dir, "project"),
+			env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir },
+			timeout: LAUNCH_HANG_GUARD_MS,
+		};
+		const prompt = await runDaemon(
+			process.execPath,
+			[binEntry, "daemon", "prompt", first.activeSessionId, "still here"],
+			options,
+		);
+		expect(JSON.parse(prompt.stdout)).toEqual({ disposition: "started" });
+		const reply = await runDaemon(process.execPath, [binEntry, "daemon", "wait", first.activeSessionId], options);
+		expect(JSON.parse(reply.stdout)).toEqual({ text: "reply after the other daemon stopped" });
+		expect(requests).toEqual(["/v1/chat/completions"]);
+		expect(existsSync(socket)).toBe(false);
+		expect(readFileSync(second.sessionPath, "utf8")).toBe(stoppedTranscript);
 		successful(["daemon", "start"], env);
 		expect(names(list([], env))).toEqual(["second"]);
 		successful(["daemon", "stop"]);

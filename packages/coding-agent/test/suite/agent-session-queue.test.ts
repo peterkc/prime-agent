@@ -2309,6 +2309,7 @@ describe("host-controlled session input", () => {
 			expect(host.admissions.map(inputText)).toEqual(["start"]);
 			await harness.session.prompt("consume", { preflightResult });
 			expect(preflightResult.mock.calls).toEqual([["handled"]]);
+			expect(host.admissions.map(inputText)).toEqual(["start"]);
 		} finally {
 			release.resolve();
 			await running;
