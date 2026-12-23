@@ -811,6 +811,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/modes/interactive/components/tree-selector.ts`
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
   - `packages/coding-agent/test/cache-warmer.test.ts`
+  - `packages/coding-agent/test/interactive-mode-import-command.test.ts`
   - `packages/coding-agent/test/interactive-mode-resume-missing-cwd.test.ts`
   - `packages/coding-agent/test/session-manager/save-entry.test.ts`
   - `packages/coding-agent/test/suite/agent-session-bash-persistence.test.ts`
@@ -832,8 +833,9 @@ New fork-only files are not changes to pi-owned files.
   or `EROFS`, an unheld writable transcript can still be appended to. The
   interactive editor and pickers report a refused write instead of exiting or
   showing an unsaved name or label. A replacement refused before teardown keeps
-  the current session and draft. A failed replacement after teardown is fatal,
-  including after choosing to continue or fork an import with a missing folder.
+  the current session and draft. A failed replacement after teardown is fatal.
+  This includes choosing to continue or fork when /import or /resume finds a
+  missing folder.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
   When a start, a run or its final save fails, the session API reports the first

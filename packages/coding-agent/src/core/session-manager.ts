@@ -1817,7 +1817,6 @@ export class SessionManager {
 		}
 		const fromId = this.leafId ?? "root";
 		const id = this._createEntryId();
-		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id,

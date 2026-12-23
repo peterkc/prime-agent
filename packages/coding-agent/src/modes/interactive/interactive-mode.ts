@@ -6131,26 +6131,32 @@ export class InteractiveMode {
 			this.showStatus("Resumed session");
 			return result;
 		} catch (error: unknown) {
+			let failure = error;
 			if (error instanceof MissingSessionCwdError) {
-				switch (await this.promptForMissingSessionCwd(error)) {
-					case "continue": {
-						const result = await this.runtimeHost.switchSession(sessionPath, {
-							cwdOverride: error.issue.fallbackCwd,
-							withSession: options?.withSession,
-							projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-						});
-						if (!result.cancelled) this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
-						return result;
+				const choice = await this.promptForMissingSessionCwd(error);
+				try {
+					switch (choice) {
+						case "continue": {
+							const result = await this.runtimeHost.switchSession(sessionPath, {
+								cwdOverride: error.issue.fallbackCwd,
+								withSession: options?.withSession,
+								projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+							});
+							if (!result.cancelled) this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
+							return result;
+						}
+						case "fork":
+							return await this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
+						case undefined:
+							this.showStatus("Resume cancelled");
+							return { cancelled: true };
 					}
-					case "fork":
-						return this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
-					case undefined:
-						this.showStatus("Resume cancelled");
-						return { cancelled: true };
+				} catch (error) {
+					failure = error;
 				}
 			}
-			if (error instanceof SessionReplacementRefusedError) throw error;
-			return this.handleFatalRuntimeError("Failed to resume session", error);
+			if (failure instanceof SessionReplacementRefusedError) throw failure;
+			return this.handleFatalRuntimeError("Failed to resume session", failure);
 		}
 	}
 

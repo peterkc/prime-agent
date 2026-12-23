@@ -1,10 +1,14 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Editor, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import { SessionReplacementRefusedError } from "../src/core/agent-session-runtime.ts";
 import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { getEditorTheme } from "../src/modes/interactive/theme/theme.ts";
 
 type SwitchSession = (sessionPath: string, options?: { cwdOverride?: string }) => Promise<{ cancelled: boolean }>;
 
@@ -13,6 +17,7 @@ type ResumeContext = {
 	runtimeHost: { switchSession: SwitchSession };
 	sessionManager: SessionManager;
 	showStatus: (message: string) => void;
+	showError: (message: string) => void;
 	showExtensionSelector: (title: string, options: string[]) => Promise<string | undefined>;
 	createProjectTrustContext: (cwd: string) => unknown;
 	handleFatalRuntimeError: (prefix: string, error: unknown) => Promise<never>;
@@ -48,7 +53,11 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 		}
 	});
 
-	function setup(options: { choice: MissingSessionCwdChoice | undefined; switchCancelled: boolean }) {
+	function setup(options: {
+		choice: MissingSessionCwdChoice | undefined;
+		switchCancelled: boolean;
+		replacementError?: Error;
+	}) {
 		const currentCwd = createTempDir("pi-resume-missing-cwd");
 		const missingCwd = join(currentCwd, "renamed-away");
 		const oldSessionDir = createTempDir("pi-resume-missing-cwd-old");
@@ -67,27 +76,41 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 					fallbackCwd: currentCwd,
 				});
 			}
+			if (options.replacementError) throw options.replacementError;
 			return { cancelled: options.switchCancelled };
 		});
 		const showStatus = vi.fn();
+		const showError = vi.fn();
+		const handleFatalRuntimeError = vi.fn(async () => {
+			throw new Error("unexpected fatal error");
+		});
 		const context: ResumeContext = {
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { switchSession },
 			sessionManager: SessionManager.create(currentCwd, currentSessionDir),
 			showStatus,
+			showError,
 			showExtensionSelector: vi.fn(
 				async (_title: string, labels: string[]) => labels[["continue", "fork", undefined].indexOf(options.choice)],
 			),
 			createProjectTrustContext: vi.fn(),
-			handleFatalRuntimeError: vi.fn(async () => {
-				throw new Error("unexpected fatal error");
-			}),
+			handleFatalRuntimeError,
 			promptForMissingSessionCwd: interactiveModePrototype.promptForMissingSessionCwd,
 			recoverSessionReplacementRefusal: interactiveModePrototype.recoverSessionReplacementRefusal,
 			resumeSession: interactiveModePrototype.resumeSession,
 			switchToForkedSession: interactiveModePrototype.switchToForkedSession,
 		};
-		return { context, currentCwd, currentSessionDir, sessionPath, original, switchSession, showStatus };
+		return {
+			context,
+			currentCwd,
+			currentSessionDir,
+			sessionPath,
+			original,
+			switchSession,
+			showStatus,
+			showError,
+			handleFatalRuntimeError,
+		};
 	}
 
 	it("forks the session into the current cwd and leaves the original unchanged", async () => {
@@ -124,6 +147,44 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 		expect(readdirSync(currentSessionDir)).toEqual([]);
 		expect(showStatus).toHaveBeenCalledWith(`Resumed session in ${currentCwd}`);
 	});
+
+	it.each(["continue", "fork"] as const)(
+		"handles a failed %s replacement after teardown as fatal (#482)",
+		async (choice) => {
+			const replacementError = new Error("runtime creation failed after teardown");
+			const { context, sessionPath, showStatus, handleFatalRuntimeError } = setup({
+				choice,
+				switchCancelled: false,
+				replacementError,
+			});
+			const fatal = new Error("fatal exit");
+			handleFatalRuntimeError.mockRejectedValueOnce(fatal);
+
+			await expect(interactiveModePrototype.handleResumeSession.call(context, sessionPath)).rejects.toBe(fatal);
+			expect(handleFatalRuntimeError).toHaveBeenCalledExactlyOnceWith("Failed to resume session", replacementError);
+			expect(showStatus).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["continue", "fork"] as const)(
+		"keeps the window and draft when %s is refused before teardown (#482)",
+		async (choice) => {
+			const { context, sessionPath, showError, handleFatalRuntimeError } = setup({
+				choice,
+				switchCancelled: false,
+				replacementError: new SessionReplacementRefusedError("session held"),
+			});
+			const mode = { ...context, editor: new Editor(new TuiMainScreen(new VirtualTerminal()), getEditorTheme()) };
+			mode.editor.setText("unsent draft");
+
+			await expect(interactiveModePrototype.handleResumeSession.call(mode, sessionPath)).resolves.toEqual({
+				cancelled: true,
+			});
+			expect(showError).toHaveBeenCalledExactlyOnceWith("Failed to resume session: session held");
+			expect(handleFatalRuntimeError).not.toHaveBeenCalled();
+			expect(mode.editor.getText()).toBe("unsent draft");
+		},
+	);
 
 	it("removes the fork when an extension cancels the switch", async () => {
 		const { context, currentSessionDir, sessionPath, switchSession } = setup({
