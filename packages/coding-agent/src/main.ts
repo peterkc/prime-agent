@@ -63,6 +63,7 @@ import { installFileLogSink, setLogContext } from "./core/logging.js";
 import type { ModelRegistry } from "./core/model-registry.js";
 import {
 	cliModelProviderPrefix,
+	findCliProvider,
 	findInitialModel,
 	resolveCliModel,
 	resolveModelScope,
@@ -534,19 +535,24 @@ async function buildSessionOptions(
 	modelLookup: { savedModel: boolean; replacement?: ModelOnReplacement },
 ): Promise<{
 	options: CreateAgentSessionOptions;
+	/** Whether --model was given and found; a fallback model does not count. */
+	cliModelResolved: boolean;
 	cliThinkingFromModel: boolean;
 	modelFallback: "saved" | "replacement" | undefined;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 }> {
 	const options: CreateAgentSessionOptions = {};
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+	let cliModelResolved = false;
 	let cliThinkingFromModel = false;
 	let modelFallback: "saved" | "replacement" | undefined;
 
 	if (config.model) {
 		const selection = { cliProvider: config.provider, cliModel: config.model, modelRegistry };
 		const prefix = cliModelProviderPrefix(config.provider, config.model);
-		let discoveryProvider = prefix ? modelRegistry.findModelDiscoveryProvider(prefix) : undefined;
+		const prefixProvider = prefix ? findCliProvider(modelRegistry, prefix) : undefined;
+		let discoveryProvider =
+			prefixProvider && modelRegistry.hasModelDiscovery(prefixProvider) ? prefixProvider : undefined;
 		if (discoveryProvider) await modelRegistry.refreshModelDiscovery(discoveryProvider);
 		let resolved = resolveCliModel(selection);
 		if (!discoveryProvider && resolved.model && modelRegistry.hasModelDiscovery(resolved.model.provider)) {
@@ -577,6 +583,7 @@ async function buildSessionOptions(
 			diagnostics.push({ type: modelFallback ? "warning" : "error", message: resolved.error });
 		} else if (resolved.model) {
 			options.model = resolved.model;
+			cliModelResolved = true;
 			// Allow "--model <pattern>:<thinking>" as a shorthand.
 			// Explicit --thinking still takes precedence (applied later).
 			if (!config.thinking && resolved.thinkingLevel) {
@@ -639,7 +646,7 @@ async function buildSessionOptions(
 		options.autonomous = mergeAutonomousConfig(undefined, config.autonomous);
 	}
 
-	return { options, cliThinkingFromModel, modelFallback, diagnostics };
+	return { options, cliModelResolved, cliThinkingFromModel, modelFallback, diagnostics };
 }
 
 function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
@@ -784,6 +791,7 @@ export function createDefaultRuntimeFactory(
 		sessionOptions: runtimeSessionOptions,
 		runtimeMetadata,
 		modelOnReplacement,
+		cliApiKeyProvider,
 	}) => {
 		const config = mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
 		const prepared = await prepareRuntimeServices({
@@ -795,6 +803,8 @@ export function createDefaultRuntimeFactory(
 			sessionOptionsOverride: runtimeSessionOptions,
 			rehydratedSubagent: runtimeMetadata?.rehydratedCompleted,
 			modelOnReplacement,
+			cliApiKeyProvider,
+			derivedRuntime: modelOnReplacement !== undefined || runtimeMetadata?.kind === "subagent",
 		});
 		const { services, sessionOptions, diagnostics } = prepared;
 		const resolvedSessionOptions = resolveRuntimeSessionOptions(sessionOptions, runtimeSessionOptions);
@@ -847,6 +857,9 @@ async function prepareRuntimeServices(options: {
 	sessionOptionsOverride?: CreateAgentSessionOptions;
 	rehydratedSubagent?: boolean;
 	modelOnReplacement?: ModelOnReplacement;
+	cliApiKeyProvider?: string;
+	/** A replacement or subagent runtime, whose session model does not say whose --api-key it is. */
+	derivedRuntime?: boolean;
 	servicesOnly?: true;
 }): Promise<PreparedRuntimeServices> {
 	const { config, sessionManager, modelOnReplacement } = options;
@@ -899,13 +912,14 @@ async function prepareRuntimeServices(options: {
 
 	// Rehydrated subagents restore from their own session, not the parent's CLI model.
 	const resolveModel = !options.sessionOptionsOverride?.model && !options.rehydratedSubagent;
-	// An ID prefix can belong to a different provider (for example, an OpenRouter ID).
-	const explicitProvider = resolveModel && config.model ? config.provider : undefined;
-	const earlyAuthProvider =
-		explicitProvider &&
-		(modelRegistry.findModelDiscoveryProvider(explicitProvider) ??
-			(explicitProvider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
-	if (config.apiKey && earlyAuthProvider) authStorage.setRuntimeApiKey(earlyAuthProvider, config.apiKey);
+	// The --api-key belongs to one provider for every runtime, whatever model each one runs.
+	const namedProvider =
+		config.provider &&
+		(findCliProvider(modelRegistry, config.provider) ??
+			(config.provider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
+	// Even an unknown --provider stops the session model's provider from getting the key.
+	let cliApiKeyProvider = options.cliApiKeyProvider ?? namedProvider ?? config.provider;
+	if (config.apiKey && cliApiKeyProvider) authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 
 	const modelPatterns = config.models ?? settingsManager.getEnabledModels();
 	const scopedModels =
@@ -914,6 +928,7 @@ async function prepareRuntimeServices(options: {
 	const hasExistingSession = existingSession.messages.length > 0 || existingSession.model !== null;
 	const {
 		options: sessionOptions,
+		cliModelResolved,
 		cliThinkingFromModel,
 		modelFallback,
 		diagnostics: sessionOptionDiagnostics,
@@ -928,24 +943,28 @@ async function prepareRuntimeServices(options: {
 	diagnostics.push(...sessionOptionDiagnostics);
 
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
-	let cliApiKeyProvider = modelOnReplacement?.cliApiKeyProvider;
 	if (config.apiKey) {
-		cliApiKeyProvider = earlyAuthProvider ?? cliApiKeyProvider;
 		const effectiveProvider =
 			effectiveSessionModel?.provider ?? (modelFallback === "saved" ? existingSession.model?.provider : undefined);
-		if (effectiveProvider === undefined) {
-			if (!options.rehydratedSubagent && !modelFallback) {
-				diagnostics.push({
-					type: "error",
-					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
-				});
-			}
-		} else if (
-			effectiveProvider !== earlyAuthProvider &&
-			(!modelFallback || effectiveProvider === cliApiKeyProvider)
-		) {
-			authStorage.setRuntimeApiKey(effectiveProvider, config.apiKey);
-			if (!options.sessionOptionsOverride?.model) cliApiKeyProvider = effectiveProvider;
+		if (effectiveProvider === undefined && !options.rehydratedSubagent && !modelFallback) {
+			diagnostics.push({
+				type: "error",
+				message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+			});
+		}
+		// With --model, the resolver reports an unknown provider itself.
+		if (config.provider && !namedProvider && !options.derivedRuntime && !(resolveModel && config.model)) {
+			diagnostics.push({
+				type: "warning",
+				message: `Unknown provider "${config.provider}". The --api-key value is not used.`,
+			});
+		}
+		// Without --provider, a --model that was found names the key's provider in any runtime (an update restart
+		// recreates subagents without it). Without --model, only the first root's session model does.
+		const namesKeyProvider = config.model ? cliModelResolved : !options.derivedRuntime;
+		if (!cliApiKeyProvider && namesKeyProvider && effectiveSessionModel) {
+			cliApiKeyProvider = effectiveSessionModel.provider;
+			authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 		}
 	}
 

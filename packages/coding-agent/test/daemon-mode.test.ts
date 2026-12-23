@@ -197,6 +197,7 @@ describe("daemon mode helpers", () => {
 				>["extensionsResult"],
 				services: makeRuntimeServices(options.cwd, options.agentDir),
 				diagnostics: [],
+				cliApiKeyProvider: "key-provider",
 			}));
 			const daemon = new AgentDaemon(join(tempDir, "daemon.sock"), {
 				defaultSessionConfig: { agentDir: tempDir, cwd: tempDir, sessionDir },
@@ -262,6 +263,7 @@ describe("daemon mode helpers", () => {
 			const spec = rlmSubagentRuntimeSpec(spawnOptions("child-1"));
 			expect(createRuntime).toHaveBeenCalledWith(
 				expect.objectContaining({
+					cliApiKeyProvider: "key-provider",
 					sessionOptions: expect.objectContaining(spec.sessionOptions),
 					runtimeMetadata: {
 						...spec.runtimeMetadata,
@@ -321,6 +323,49 @@ describe("daemon mode helpers", () => {
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
+	});
+
+	it.each([
+		{ name: "--provider in another letter case", provider: "OpenAI", parent: "openai", target: "openai", sent: true },
+		{ name: "a parent that switched providers", provider: "openai", parent: "other", target: "openai", sent: true },
+		{ name: "an extension's runtime key", provider: undefined, parent: "other", target: "other", sent: false },
+	])("forwards the CLI key to a new root session by its provider: $name (#246)", async (row) => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-worker-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+			worker: { authenticationToken: "worker-token" },
+		});
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey("openai", "cli-key");
+		authStorage.setRuntimeApiKey("other", "extension-key");
+		const parentState = makeState("parent");
+		parentState.runtime = {
+			...parentState.runtime,
+			cliApiKeyProvider: "openai",
+			runtimeConfig: { provider: row.provider, apiKey: "cli-key" },
+			services: { agentDir: "/tmp/prime-agent-test-agent", authStorage },
+			session: { model: { provider: row.parent } },
+		} as unknown as ActiveSessionState["runtime"];
+		const request = vi.fn(async (_command: DaemonCommand) => ({
+			success: true,
+			data: { activeSessionId: "new", sessionId: "new", sessionFile: "/tmp/new.jsonl" },
+		}));
+		Object.assign(daemon, { supervisorLink: () => ({ request }) });
+		const host = (
+			daemon as unknown as { createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost }
+		).createSubagentRuntimeHost(parentState);
+
+		await host.createRlmRootSession!({
+			prompt: "work",
+			cwd: "/tmp",
+			model: { provider: row.target, id: "model" } as Model<Api>,
+			thinkingLevel: "off",
+		});
+
+		const created = request.mock.calls[0]?.[0] as Extract<DaemonCommand, { type: "create" }>;
+		expect(created.config?.apiKey).toBe(row.sent ? "cli-key" : undefined);
 	});
 
 	it("closes the exact parent-scoped daemon runtime when a retained subagent is deleted", async () => {
@@ -2368,6 +2413,8 @@ describe("daemon mode helpers", () => {
 			// The nested header depth must win over the legacy depth-1 default so the
 			// woken child does not come up shallower than persisted.
 			expect(fixture.createRuntime.mock.calls[1]?.[0].sessionOptions?.rlmDepth).toBe(2);
+			// peterkc/prime-agent#246: a restored child inherits its parent's --api-key provider.
+			expect(fixture.createRuntime.mock.calls[1]?.[0].cliApiKeyProvider).toBe("key-provider");
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -3548,6 +3595,7 @@ function makePersistedRlmDaemonFixture(
 			>["extensionsResult"],
 			services: makeRuntimeServices(runtimeOptions.cwd, runtimeOptions.agentDir),
 			diagnostics: [],
+			cliApiKeyProvider: "key-provider",
 		};
 	});
 	const daemon = new AgentDaemon(join(tempDir, "daemon.sock"), {

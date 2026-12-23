@@ -7,7 +7,7 @@ import { type Api, fauxAssistantMessage, type Model, registerFauxProvider, setLo
 import { describe, expect, test, vi } from "vitest";
 import * as daemonLaunch from "../src/cli/daemon-launch.js";
 import { mergeAgentSessionRuntimeConfig } from "../src/core/agent-session-config.js";
-import { createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
+import { type AgentSessionRuntime, createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { hasResolvedModel } from "../src/core/auth-guidance.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { restoreStdout } from "../src/core/output-guard.js";
@@ -817,6 +817,304 @@ describe("startup model discovery", () => {
 			other.unregister();
 			fixture.cleanup();
 		}
+	});
+
+	// peterkc/prime-agent#246: what auth storage resolves for [the key's provider, "other", "openai"].
+	async function resolvedKeys(authStorage: AuthStorage) {
+		return Promise.all([provider, "other", "openai"].map((name) => authStorage.getApiKey(name)));
+	}
+
+	const scoped = ["cli-key", "other-key", undefined];
+	const unbound = [undefined, "other-key", undefined];
+
+	async function withKeyScope(
+		run: (context: {
+			fixture: ReturnType<typeof setup>;
+			otherModel: Model<Api>;
+			base: Parameters<typeof createAgentSessionRuntime>[1];
+		}) => Promise<void>,
+	) {
+		const other = registerFauxProvider({ provider: "other" });
+		const fixture = setup({ discovery: false, otherModel: other.getModel() });
+		try {
+			fixture.start();
+			vi.stubEnv("OPENAI_API_KEY", "");
+			AuthStorage.create(join(fixture.directory, "auth.json")).set("other", { type: "api_key", key: "other-key" });
+			await run({
+				fixture,
+				otherModel: other.getModel(),
+				base: {
+					cwd: fixture.directory,
+					agentDir: fixture.directory,
+					sessionManager: SessionManager.inMemory(fixture.directory, join(fixture.directory, "sessions")),
+				},
+			});
+		} finally {
+			other.unregister();
+			fixture.cleanup();
+		}
+	}
+
+	test("gives subagents the CLI key only for the provider it was given for (#246)", async () => {
+		await withKeyScope(async ({ fixture, otherModel, base }) => {
+			const root = await createAgentSessionRuntime(createDefaultRuntimeFactory({ noExtensions: true }), {
+				...base,
+				sessionConfig: { model: `${provider}/static-latest`, apiKey: "cli-key" },
+			});
+			try {
+				const keyModel = root.session.model!;
+				const keyless = root.services.modelRegistry.getAll().find((model) => model.provider === "openai")!;
+				const spawn = async (parent: AgentSessionRuntime, id: string, model: Model<Api>) => {
+					await parent.createRlmSubagentRuntime({
+						parentSession: parent.session,
+						id,
+						prompt: "work",
+						sessionName: id,
+						sessionDir: join(fixture.directory, id),
+						model,
+						thinkingLevel: "off",
+						serviceTier: null,
+						scopedModels: [],
+						activeToolNames: [],
+						customTools: [],
+						includeGoals: false,
+						includeCompactSkill: false,
+						rlmDepth: parent.session.rlmDepth + 1,
+						rlmMaxDepth: 4,
+						rlmParentNodeId: id,
+					});
+					return parent.listSubagentRuntimes().at(-1)!;
+				};
+
+				const same = await spawn(root, "same", keyModel);
+				expect(await resolvedKeys(same.services.authStorage)).toEqual(scoped);
+				const child = await spawn(root, "child", otherModel);
+				expect(await resolvedKeys(child.services.authStorage)).toEqual(scoped);
+				const nested = await spawn(child, "nested", keyModel);
+				expect(await resolvedKeys(nested.services.authStorage)).toEqual(scoped);
+				const unauthenticated = await spawn(root, "keyless", keyless);
+				expect(await resolvedKeys(unauthenticated.services.authStorage)).toEqual(scoped);
+				await expect(unauthenticated.session.prompt("hello")).rejects.toThrow("No API key");
+			} finally {
+				await root.dispose({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test.each([
+		{ name: "restored on another provider", known: true, saved: "other", restored: true, expected: scoped },
+		{ name: "with a model on another provider", known: false, saved: "other", override: true, expected: unbound },
+		{ name: "with a model on the same provider", known: false, saved: provider, override: true, expected: unbound },
+		{ name: "recreated with only its --model", known: false, saved: provider, expected: scoped },
+	])("binds a subagent $name (#246)", async ({ known, saved, restored, override, expected }) => {
+		await withKeyScope(async ({ fixture, otherModel, base }) => {
+			const model = saved === "other" ? otherModel : fixture.faux.getModel();
+			base.sessionManager.appendModelChange(saved, model.id);
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: { model: `${provider}/static-latest`, apiKey: "cli-key" },
+				sessionOptions: { rlmDepth: 1, ...(override && { model }) },
+				runtimeMetadata: { kind: "subagent", createdAt: Date.now(), rehydratedCompleted: restored },
+				cliApiKeyProvider: known ? provider : undefined,
+			});
+			try {
+				expect(created.session.model?.provider).toBe(saved);
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(expected);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test("does not give a subagent's --models entry the key when no key provider is known (#246)", async () => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: { models: [`other/${otherModel.id}`], apiKey: "cli-key" },
+				sessionOptions: { rlmDepth: 1 },
+				runtimeMetadata: { kind: "subagent", createdAt: Date.now() },
+			});
+			try {
+				expect(created.session.model?.provider).toBe("other");
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(unbound);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test.each([{ flag: "--model" }, { flag: "--models" }])(
+		"keeps the $flag CLI key on its provider after a provider switch (#246)",
+		async ({ flag }) => {
+			await withKeyScope(async ({ otherModel, base }) => {
+				const id = `${provider}/static-latest`;
+				const runtime = await createAgentSessionRuntime(
+					createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+					{
+						...base,
+						sessionConfig: {
+							...(flag === "--model" ? { model: id } : { models: [id, `other/${otherModel.id}`] }),
+							apiKey: "cli-key",
+						},
+					},
+				);
+				const keys = () => resolvedKeys(runtime.services.authStorage);
+				try {
+					const keyModel = runtime.session.model!;
+					expect(keyModel.provider).toBe(provider);
+					await runtime.session.setModel(otherModel);
+					const entry = runtime.session.sessionManager.appendMessage({
+						role: "user",
+						content: "fork me",
+						timestamp: 0,
+					});
+					await runtime.fork(entry, { position: "before" });
+					expect(runtime.session.model?.provider).toBe("other");
+					expect(await keys()).toEqual(scoped);
+					await runtime.newSession();
+					expect(await keys()).toEqual(scoped);
+					const target = SessionManager.create(base.cwd, join(base.cwd, "source"));
+					target.appendModelChange(provider, keyModel.id);
+					target.appendSessionInfo("Saved");
+					await runtime.switchSession(target.getSessionFile()!);
+					expect(await keys()).toEqual(scoped);
+				} finally {
+					await runtime.dispose({ kernelSnapshot: false });
+				}
+			});
+		},
+	);
+
+	test.each([
+		{ flags: { provider: "openai", model: "gpt-4" }, ran: "openai" },
+		{ flags: { provider: "OpenAI", model: "gpt-4" }, ran: "OpenAI" },
+		{ flags: { provider: "OPENAI", model: "gpt-4" }, ran: "OpenAI" },
+		{ flags: { model: "openai/gpt-4" }, ran: "openai" },
+		{ flags: { model: "OpenAI/gpt-4" }, ran: "OpenAI" },
+		{ flags: { model: "OPENAI/gpt-4" }, ran: "OpenAI" },
+	])("runs $flags on $ran with the key when two providers differ in case (#246)", async ({ flags, ran }) => {
+		await withKeyScope(async ({ fixture, base }) => {
+			writeFileSync(
+				join(fixture.directory, "models.json"),
+				JSON.stringify({
+					providers: {
+						OpenAI: {
+							api: "openai-completions",
+							baseUrl,
+							apiKey: "configured-custom-key",
+							models: [{ id: "gpt-4" }],
+						},
+					},
+				}),
+			);
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: { ...flags, apiKey: "cli-key" },
+			});
+			try {
+				expect(created.session.model).toMatchObject({ provider: ran, id: "gpt-4" });
+				const keys = await Promise.all(
+					["openai", "OpenAI"].map((name) => created.services.authStorage.getApiKey(name)),
+				);
+				expect(keys.indexOf("cli-key")).toBe(ran === "openai" ? 0 : 1);
+				expect(keys.filter((key) => key === "cli-key")).toHaveLength(1);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test.each([
+		{ root: "fresh", resumed: false },
+		{ root: "resumed", resumed: true },
+	])("gives the key to no provider when a $root root's --model is not found (#246)", async ({ resumed }) => {
+		await withKeyScope(async ({ fixture, otherModel, base }) => {
+			if (resumed) base.sessionManager.appendModelChange(provider, fixture.faux.getModel().id);
+			const runtime = await createAgentSessionRuntime(
+				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+				{
+					...base,
+					sessionConfig: { model: "missing", models: [`other/${otherModel.id}`], apiKey: "cli-key" },
+				},
+			);
+			try {
+				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);
+				await runtime.newSession();
+				expect(runtime.session.model?.provider).toBe("other");
+				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);
+			} finally {
+				await runtime.dispose({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	const unknownWarning = { type: "warning", message: 'Unknown provider "nope". The --api-key value is not used.' };
+
+	test.each([
+		{ name: "warns once on a root", config: { provider: "nope" }, derived: false, expected: [unknownWarning] },
+		{
+			name: "is silent for a known provider",
+			config: { provider: "OTHER" },
+			derived: false,
+			expected: [],
+			keys: [undefined, "cli-key", undefined],
+		},
+		{ name: "is silent on a derived runtime", config: { provider: "nope" }, derived: true, expected: [] },
+		{
+			name: "leaves the report to the model resolver",
+			config: { provider: "nope", model: "static-latest" },
+			derived: false,
+			expected: [{ type: "error", message: expect.stringContaining('Unknown provider "nope". Use ') }],
+		},
+	])("$name about an --api-key with --provider (#246)", async ({ config, derived, expected, keys = unbound }) => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: { ...config, models: [`other/${otherModel.id}`], apiKey: "cli-key" },
+				...(derived && { runtimeMetadata: { kind: "subagent" as const, createdAt: Date.now() } }),
+			});
+			try {
+				expect(created.diagnostics).toEqual(expected);
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(keys);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test("does not repeat the unknown --provider warning on /new (#246)", async () => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const runtime = await createAgentSessionRuntime(
+				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+				{ ...base, sessionConfig: { provider: "nope", models: [`other/${otherModel.id}`], apiKey: "cli-key" } },
+			);
+			try {
+				await runtime.newSession();
+				expect(runtime.diagnostics).toEqual([]);
+				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);
+			} finally {
+				await runtime.dispose({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test("binds the key to --provider rather than to a scoped model's provider (#246)", async () => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: {
+					provider: provider.toUpperCase(),
+					models: [`other/${otherModel.id}`],
+					apiKey: "cli-key",
+				},
+			});
+			try {
+				expect(created.session.model?.provider).toBe("other");
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(scoped);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
 	});
 
 	test("attaches from the agents view without re-resolving the CLI model", async () => {

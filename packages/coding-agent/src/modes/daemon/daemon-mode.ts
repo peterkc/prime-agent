@@ -2986,14 +2986,9 @@ export class AgentDaemon {
 		try {
 			const client = link;
 			const runtimeConfig = parentState.runtime.runtimeConfig;
-			const inheritsProvider = options.model.provider === parentState.runtime.session.model?.provider;
 			const authSource = parentState.runtime.services.authStorage.getAuthStatus(options.model.provider).source;
 			const apiKey =
-				inheritsProvider &&
-				authSource === "runtime" &&
-				(runtimeConfig?.provider ?? parentState.runtime.session.model?.provider) === options.model.provider
-					? runtimeConfig?.apiKey
-					: undefined;
+				parentState.runtime.cliApiKeyProvider === options.model.provider ? runtimeConfig?.apiKey : undefined;
 			const launchEnv = collectDaemonLaunchEnv({ PATH: process.env.PATH });
 			const envKey = authSource === "environment" ? findEnvKeys(options.model.provider)?.[0] : undefined;
 			if (envKey && process.env[envKey]) launchEnv[envKey] = process.env[envKey];
@@ -3109,6 +3104,7 @@ export class AgentDaemon {
 				sessionManager,
 				sessionStartEvent: { type: "session_start", reason: "startup" },
 				sessionConfig: parentState.runtime.runtimeConfig,
+				cliApiKeyProvider: parentState.runtime.cliApiKeyProvider,
 				sessionOptions: {
 					...spec.sessionOptions,
 					agentMessageController: this.createAgentMessageController(() => stateRef),
@@ -3512,6 +3508,7 @@ export class AgentDaemon {
 					sessionManager,
 					sessionStartEvent: { type: "session_start", reason: "startup" },
 					sessionConfig: parentState.runtime.runtimeConfig,
+					cliApiKeyProvider: parentState.runtime.cliApiKeyProvider,
 					sessionLease,
 					sessionOptions: {
 						...(rehydratedModel ? { model: rehydratedModel } : {}),

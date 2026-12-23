@@ -1,0 +1,2 @@
+- Fixed `--api-key` being sent to another provider by subagents, restored subagents, forks and new sessions; it now stays with `--provider`, else the provider of `--model` or of the first session's model.
+- Changed `--provider` and the provider part of `--model` to prefer an exact provider name over another one that differs only in case.
