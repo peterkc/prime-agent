@@ -1067,10 +1067,12 @@ describe("AgentSession retry and event characterization", () => {
 	});
 
 	it.each([
-		{ kind: "refusal" as const, calls: 2 },
-		{ kind: "auth" as const, calls: 3 },
-	])("#413: ends the park when the resume probe fails permanently: $kind", async ({ kind, calls }) => {
-		const settings = parkSettings({ maxPauseMs: 2_000 });
+		{ kind: "refusal" as const, retries: 3, calls: 2 },
+		{ kind: "auth" as const, retries: 3, calls: 3 },
+		{ kind: "auth" as const, retries: 0, calls: 2 },
+	])("#413: a permanent probe failure ends the park: $kind, $retries retries", async ({ kind, retries, calls }) => {
+		const { retry } = parkSettings({ maxPauseMs: 2_000 });
+		const settings = { retry: { ...retry, maxRetries: retries } };
 		const harness = await parkHarness(settings, true);
 		const failures = Array.from({ length: calls - 1 }, () => structuredProviderFailure(kind));
 		harness.setResponses([farReset(), ...failures, fauxAssistantMessage("unused")]);

@@ -16289,7 +16289,10 @@ export class AgentSession {
 		if (message.stopReason !== "error" || !park) {
 			return;
 		}
-		if (this._isStructuredPermanentProviderRetryExhausted(message) && this._receivedQuotaResumeMarker(message)) {
+		// No quick retry is left here, so an auth failure is final even when none was allowed.
+		const permanent =
+			this._isStructuredPermanentProviderRetryExhausted(message) || this._isConcreteProviderAuthFailure(message);
+		if (permanent && this._receivedQuotaResumeMarker(message)) {
 			await this._endQuotaPark("wake-error");
 			return;
 		}
