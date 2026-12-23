@@ -740,7 +740,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 		expect(names(list())).toEqual(["first"]);
 	});
 
-	it("answers usage, not another daemon, when an option value and --socket collide", () => {
+	it("answers usage, not another daemon, for a mistyped or colliding socket selector", () => {
 		const other = join(dir, "c", "c.sock");
 		startDaemon({});
 		for (const args of [
@@ -750,6 +750,12 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 			["stop", "--model", `--socket=${other}`],
 			["stop", "--socket", ""],
 			["stop", "--socket", "-x"],
+			["start", other],
+			["status", "--sock", other],
+			["list", other],
+			["stop", "--sock", other],
+			["stop", other],
+			["stop", "--", "--socket", other],
 		]) {
 			const result = launch(["daemon", ...args]);
 			expect(result.status, result.stderr).toBe(1);

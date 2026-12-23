@@ -50,6 +50,9 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 	const { socket, args } = takeSocketOption(input);
 	const [verb, ...rest] = args;
 	const send = (command: Command) => request(command, agentDir, socket);
+	// These verbs take no arguments. A leftover one can be a mistyped selector, and `stop` would reach the default daemon.
+	if (rest.length && (verb === "start" || verb === "stop" || verb === "status" || verb === "list"))
+		throw new DaemonError("usage", DAEMON_USAGE);
 	if (verb === "start") {
 		const env = { ...process.env };
 		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
