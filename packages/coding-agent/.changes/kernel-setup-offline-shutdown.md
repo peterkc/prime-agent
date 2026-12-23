@@ -1,0 +1,2 @@
+- Fixed `PI_OFFLINE` sessions starting a Python environment setup in the background; it now waits for the first Python call ([peterkc/prime-agent#338](https://github.com/peterkc/prime-agent/issues/338)).
+- Fixed a running Python setup command surviving after a daemon session worker exits on macOS and Linux ([peterkc/prime-agent#338](https://github.com/peterkc/prime-agent/issues/338)).

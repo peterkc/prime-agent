@@ -238,6 +238,7 @@ export class ReplKernelManager {
 		| "hostHandlers"
 		| "onBackgroundWorkSettled"
 		| "pythonSkills"
+		| "noSetup"
 		| "snapshot"
 		| "onIdleRestore"
 		| "bootstrapCode"
@@ -325,6 +326,7 @@ export class ReplKernelManager {
 			hostHandlers: options.hostHandlers,
 			onBackgroundWorkSettled: options.onBackgroundWorkSettled,
 			pythonSkills: options.pythonSkills,
+			noSetup: options.noSetup,
 			snapshot: options.snapshot,
 			onIdleRestore: options.onIdleRestore,
 			bootstrapCode: options.bootstrapCode,
@@ -425,6 +427,7 @@ export class ReplKernelManager {
 				(await ensureKernelPython({
 					pythonSkills: this.options.pythonSkills,
 					onProgress: startOptions.onBootstrapProgress,
+					noSetup: this.options.noSetup,
 				}));
 			if (this.startStale(generation)) throw new Error("Kernel start superseded");
 			this.options.python = python;

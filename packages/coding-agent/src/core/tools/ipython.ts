@@ -30,6 +30,7 @@ import {
 	readSnapshotManifest,
 	snapshotPathIn,
 } from "../kernel/state-snapshot.js";
+import { isCatalogOffline } from "../model-catalog-cache.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import type { SessionManager } from "../session-manager.js";
 import { IPYTHON_OUTPUT_DIRECTORY } from "../session-storage-paths.js";
@@ -393,6 +394,8 @@ export interface IpythonToolOptions {
  */
 export class IpythonKernelProvisioner {
 	private managerPromise?: Promise<KernelClient>;
+	/** One per startup. Not requested while only an offline prewarm waits, which then must not set up Python. */
+	private startupIntent = { requested: false };
 	private startedManager?: KernelClient;
 	private readonly startupListeners = new Set<KernelBootstrapProgressHandler>();
 	private lastStartupMessage?: string;
@@ -416,9 +419,12 @@ export class IpythonKernelProvisioner {
 		return this._lastRestore;
 	}
 
-	/** Start the kernel in the background. Failures are swallowed here and surface on the next ensure(). */
+	/**
+	 * Start the kernel in the background. Failures are swallowed here and surface on the next ensure().
+	 * Offline, it starts only when that needs no uv setup (peterkc/prime-agent#338).
+	 */
 	prewarm(): void {
-		void this.ensure().catch(() => {});
+		void this.ensure(undefined, undefined, isCatalogOffline()).catch(() => {});
 	}
 
 	/** Whether a kernel has finished starting and is currently running. */
@@ -476,7 +482,11 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	ensure(onProgress?: KernelBootstrapProgressHandler, signal?: AbortSignal): Promise<KernelClient> {
+	ensure(
+		onProgress?: KernelBootstrapProgressHandler,
+		signal?: AbortSignal,
+		onlyIfReady = false,
+	): Promise<KernelClient> {
 		if (signal?.aborted) {
 			return Promise.reject(createAbortError());
 		}
@@ -498,23 +508,25 @@ export class IpythonKernelProvisioner {
 				onProgress(this.lastStartupMessage);
 			}
 		}
+		if (!this.managerPromise) this.startupIntent = { requested: false };
+		this.startupIntent.requested ||= !onlyIfReady;
 		if (!this.managerPromise) {
-			const startup = this.startKernel(signal);
+			const startup = this.startKernel(this.startupIntent, signal);
 			this.managerPromise = startup;
 			startup.then(
 				(m) => {
 					if (this.managerPromise === startup) {
 						this.startedManager = m;
+						this.settleStartup();
 					}
-					this.settleStartup();
 				},
 				() => {
 					// Clear the memo so the next ensure() retries instead of
 					// rethrowing a cached rejection forever.
 					if (this.managerPromise === startup) {
 						this.managerPromise = undefined;
+						this.settleStartup();
 					}
-					this.settleStartup();
 				},
 			);
 		}
@@ -535,7 +547,7 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	private async startKernel(signal?: AbortSignal): Promise<KernelClient> {
+	private async startKernel(intent: { requested: boolean }, signal?: AbortSignal): Promise<KernelClient> {
 		const startupAbort = createLinkedAbortSignal([this.disposeController.signal, signal]);
 		const startupSignal = startupAbort.signal;
 		// Wait for a previous provisioner (e.g. on /reload) to finish disposing — and
@@ -568,6 +580,13 @@ export class IpythonKernelProvisioner {
 				hostHandlers: this.options?.hostHandlers,
 				onBackgroundWorkSettled: this.options?.onBackgroundWorkSettled,
 				pythonSkills: this.options?.pythonSkills,
+				noSetup: () => {
+					if (intent.requested) return false;
+					// Drop the memo in the same tick, so no later ensure() joins this refused startup.
+					// A replaced startup must leave its successor's memo alone.
+					if (this.startupIntent === intent) this.managerPromise = undefined;
+					return true;
+				},
 				// Only persistent sessions (which have an artifact dir) get a revivable snapshot.
 				snapshot: snapshotDir
 					? { path: snapshotPathIn(snapshotDir), manifestPath: manifestPathIn(snapshotDir) }

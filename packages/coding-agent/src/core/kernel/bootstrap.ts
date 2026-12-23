@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -118,6 +119,14 @@ export type KernelBootstrapProgressHandler = (message: string) => void;
 export interface EnsureKernelPythonOptions {
 	pythonSkills?: readonly KernelPythonSkill[];
 	onProgress?: KernelBootstrapProgressHandler;
+	/** Asked when the environment is not ready: true makes the call fail instead of setting it up. */
+	noSetup?: () => boolean;
+}
+
+class KernelSetupSkippedError extends Error {
+	constructor() {
+		super("Python kernel setup skipped: it needs uv and PI_OFFLINE is set");
+	}
 }
 
 interface BootstrapPythonSkill {
@@ -427,6 +436,23 @@ function isBatchShim(command: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 }
 
+/** Set in a daemon session worker: the setup commands running now. */
+let setupChildren: Set<ChildProcess> | undefined;
+
+/**
+ * For a daemon session worker (peterkc/prime-agent#338): ends Prime's own setup commands, and nothing
+ * else, when the worker exits. They stay in the worker's process group, so a forced group kill and
+ * Ctrl-C still reach them. child.kill() sends nothing once Node has seen the exit.
+ */
+export function stopKernelSetupOnExit(): void {
+	if (process.platform === "win32" || setupChildren) return;
+	const children = new Set<ChildProcess>();
+	setupChildren = children;
+	process.on("exit", () => {
+		for (const child of children) child.kill("SIGTERM");
+	});
+}
+
 async function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
 	// CPython must read UTF-8 .pth files even under a Windows legacy code page.
 	const env = { ...process.env, ...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}) };
@@ -436,13 +462,14 @@ async function run(command: string, args: string[], options: { stdio?: "ignore" 
 		stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
 		...(batch ? { windowsVerbatimArguments: true } : {}),
 	});
+	setupChildren?.add(child);
 	let stderrTail = "";
 	child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
 		// One character over the limit marks a cut tail.
 		stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS - 1);
 	});
 	// Not "close": a surviving grandchild can hold stderr open indefinitely.
-	const code = await waitForChildProcess(child);
+	const code = await waitForChildProcess(child).finally(() => setupChildren?.delete(child));
 	if (code === 0) return;
 	const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
 	const detail = setupErrorDetail(stderrTail);
@@ -1014,6 +1041,7 @@ async function ensureKernelPythonUncached(
 			? kernelBaseReady(python, venv, runtimeIdentity)
 			: kernelReady(python, venv, runtimeIdentity, pythonSkills);
 	if (await readyForCaller()) return python;
+	if (options.noSetup?.()) throw new KernelSetupSkippedError();
 
 	const releaseLock = await acquireBootstrapLock(venv);
 	try {
@@ -1044,7 +1072,13 @@ async function ensureKernelPythonUncached(
 export function ensureKernelPython(options: EnsureKernelPythonOptions = {}): Promise<string> {
 	const pythonSkills = normalizePythonSkills(options.pythonSkills);
 	const key = ensureKernelPythonKey(pythonSkills);
-	if (inFlightEnsureKernelPython?.key === key) return inFlightEnsureKernelPython.promise;
+	if (inFlightEnsureKernelPython?.key === key) {
+		return inFlightEnsureKernelPython.promise.catch((error) => {
+			// Only the caller that started this work refused the setup; a joiner decides for itself.
+			if (error instanceof KernelSetupSkippedError) return ensureKernelPython(options);
+			throw error;
+		});
+	}
 
 	const promise = ensureKernelPythonUncached(options, pythonSkills).finally(() => {
 		if (inFlightEnsureKernelPython?.promise === promise) inFlightEnsureKernelPython = null;

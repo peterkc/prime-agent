@@ -101,6 +101,7 @@ import {
 	shouldDeferHeartbeatCronJob,
 } from "../../core/cron-jobs.js";
 import { type GoalEditorUi, isGoalStatusCommand } from "../../core/goals.js";
+import { stopKernelSetupOnExit } from "../../core/kernel/bootstrap.js";
 import { ORPHAN_PROCESS_JOURNAL_ENV } from "../../core/orphan-process-journal.js";
 import { PromptAdmissionCancelledError, waitForPromptAdmission } from "../../core/prompt-admission.js";
 import { providerRetryPolicy } from "../../core/provider-retry.js";
@@ -770,6 +771,7 @@ export class AgentDaemon {
 
 	async start(): Promise<void> {
 		if (this.options.worker) {
+			stopKernelSetupOnExit();
 			process.stderr.on("error", () => {
 				// A detached worker must survive the supervisor closing its diagnostic pipe.
 			});

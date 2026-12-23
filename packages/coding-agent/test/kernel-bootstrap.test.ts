@@ -14,6 +14,8 @@ import {
 	kernelVenvPython,
 	resolveRuntimeIdentity,
 } from "../src/core/kernel/bootstrap.js";
+import { snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
+import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 
 const renameFault = vi.hoisted(() => ({ remaining: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -190,6 +192,17 @@ function installFakeUv(): string {
 		].join("\n"),
 	);
 	return logPath;
+}
+
+function writeReadyVenv(venv: string): void {
+	mkdirSync(join(venv, "bin"), { recursive: true });
+	writeFakePython(kernelVenvPython(venv), ["rlm", ...DEFAULT_RLM_EXTRA_IMPORT_NAMES]);
+	writeBootstrapVersion(venv);
+}
+
+// Waits for a prewarm without ensure(), which would count as a tool call.
+async function prewarmSettled(provisioner: IpythonKernelProvisioner): Promise<void> {
+	await (Reflect.get(provisioner, "managerPromise") as Promise<unknown> | undefined)?.catch(() => {});
 }
 
 async function failSetup(uvBody: string): Promise<string> {
@@ -434,6 +447,161 @@ describe("kernel bootstrap", () => {
 
 		const log = readFileSync(logPath, "utf8");
 		expect(log.split("\n").filter((line) => line.startsWith(`venv ${venv} `))).toHaveLength(1);
+	});
+
+	it.each([
+		{ name: "there is no venv", prepare: () => [] },
+		{
+			name: "the runtime source changed",
+			prepare: (venv: string) => {
+				writeReadyVenv(venv);
+				runtimeIdentity = "sha256:stale";
+				writeBootstrapVersion(venv);
+				return [];
+			},
+		},
+		{
+			name: "a skill is not installed yet",
+			prepare: (venv: string) => {
+				writeReadyVenv(venv);
+				return [createPythonSkill()];
+			},
+		},
+	])("skips an offline prewarm when $name (peterkc/prime-agent#338)", async ({ prepare }) => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PI_OFFLINE = "1";
+		const pythonSkills = prepare(venv);
+		const hadVenv = existsSync(venv);
+		const provisioner = new IpythonKernelProvisioner(tempDir, { pythonSkills });
+		try {
+			provisioner.prewarm();
+			await prewarmSettled(provisioner);
+			expect(existsSync(logPath)).toBe(false);
+			expect(existsSync(venv)).toBe(hadVenv);
+			// An explicit call afterwards sets up as usual.
+			await provisioner.ensure().catch(() => {});
+			expect(readFileSync(logPath, "utf8")).toContain("pip install");
+		} finally {
+			await provisioner.dispose();
+		}
+	});
+
+	it.each([
+		{ name: "a tool call arrives during the offline check", offline: "1", toolCall: true },
+		{ name: "the session is online", offline: "0", toolCall: false },
+	])("sets Python up when $name (peterkc/prime-agent#338)", async ({ offline, toolCall }) => {
+		const logPath = installFakeUv();
+		process.env.PRIME_AGENT_KERNEL_VENV = join(tempDir, "kernel-venv");
+		process.env.PI_OFFLINE = offline;
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		try {
+			provisioner.prewarm();
+			// The fake kernel exits at once, so the startup itself fails after the setup.
+			await (toolCall ? provisioner.ensure().catch(() => {}) : prewarmSettled(provisioner));
+			expect(readFileSync(logPath, "utf8")).toContain("pip install");
+		} finally {
+			await provisioner.dispose();
+		}
+	});
+
+	it("sets Python up for a caller that shares work which refused the setup (peterkc/prime-agent#338)", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		const refused = ensureKernelPython({ noSetup: () => true });
+		const explicit = ensureKernelPython();
+
+		await expect(refused).rejects.toThrow("setup skipped");
+		await expect(explicit).resolves.toBe(kernelVenvPython(venv));
+	});
+
+	it("keeps the listeners of a startup that replaced a failing one (peterkc/prime-agent#338)", async () => {
+		let release = () => {};
+		const readyGate = new Promise<void>((resolveGate) => {
+			release = resolveGate;
+		});
+		const provisioner = new IpythonKernelProvisioner(tempDir, { python: join(tempDir, "no-python"), readyGate });
+		const controller = new AbortController();
+		const replaced = provisioner.ensure(undefined, controller.signal).catch(() => {});
+		const replacedStartup = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+		void provisioner.kill();
+		const messages: string[] = [];
+		const current = provisioner.ensure((message) => messages.push(message));
+
+		controller.abort();
+		await Promise.all([replaced, replacedStartup.catch(() => {})]);
+		release();
+		await current.catch(() => {});
+
+		expect(messages).toContain("Starting Python kernel...");
+	});
+
+	it("keeps a newer startup when a replaced offline prewarm skips the setup (peterkc/prime-agent#338)", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PI_OFFLINE = "1";
+		writeReadyVenv(venv);
+		// Each readiness probe reports unready once the test lets it answer. It also ends when the venv is removed.
+		writeExecutable(
+			kernelVenvPython(venv),
+			'#!/bin/sh\nwhile [ -e "$0" ] && ! rm "$0.answer" 2>/dev/null; do sleep 0.02; done\nexit 1\n',
+		);
+		const answerProbe = () => writeFileSync(`${kernelVenvPython(venv)}.answer`, "");
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		try {
+			provisioner.prewarm();
+			const replaced = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+			void provisioner.kill();
+			provisioner.prewarm();
+			const current = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+
+			answerProbe();
+			await replaced.catch(() => {});
+			// The newer startup still waits for its own probe, so dispose() and later calls must find it.
+			expect(Reflect.get(provisioner, "managerPromise")).toBe(current);
+
+			answerProbe();
+			await current.catch(() => {});
+		} finally {
+			await provisioner.dispose();
+		}
+	});
+
+	it("restores a snapshot in an offline prewarm when the venv is ready (peterkc/prime-agent#338)", async () => {
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PI_OFFLINE = "1";
+		writeReadyVenv(venv);
+		// A kernel that answers the readiness probe, then the restore and bootstrap requests.
+		writeExecutable(
+			kernelVenvPython(venv),
+			`#!/usr/bin/env node
+if (process.argv[2] === "-c") process.exit(0);
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "ready", protocol: 3 });
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+	const { id, type } = JSON.parse(line);
+	emit({ event: "done", id, status: "ok", restored: type === "restore" ? ["rows"] : [], failed: [], saved: [], skipped: [] });
+	if (type === "shutdown") process.exit(0);
+});
+`,
+		);
+		const snapshotDir = join(tempDir, "snapshot");
+		mkdirSync(snapshotDir);
+		writeFileSync(snapshotPathIn(snapshotDir), "");
+		const onRestore = vi.fn();
+		const provisioner = new IpythonKernelProvisioner(tempDir, { snapshotDir, onRestore });
+		try {
+			provisioner.prewarm();
+			await prewarmSettled(provisioner);
+			expect(onRestore).toHaveBeenCalledWith(expect.objectContaining({ restored: ["rows"] }));
+		} finally {
+			await provisioner.dispose({ snapshot: false });
+		}
 	});
 
 	it.each([

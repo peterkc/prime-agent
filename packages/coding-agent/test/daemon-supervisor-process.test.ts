@@ -18,6 +18,7 @@ import {
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	createSpaceAuth,
 	mintCreds,
@@ -1189,6 +1190,111 @@ export default function(pi) {
 		expect(supervisor.signalCode).toBeNull();
 		expect(supervisor.exitCode).toBe(1);
 	});
+
+	it.for([
+		{ stop: "targeted shutdown", exitCode: "0" },
+		{ stop: "SIGTERM to the worker", exitCode: "143" },
+	])(
+		"ends only the setup processes and keeps the exit code on $stop (peterkc/prime-agent#338)",
+		async ({ stop, exitCode }, { signal }) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const socketPath = join(root, "d.sock");
+			const extensionPath = join(root, "python-call.mts");
+			const exitPath = join(root, "worker-exit");
+			const startedPath = join(root, "uv-started");
+			const otherPath = join(root, "other-child");
+			const ai = JSON.stringify(pathToFileURL(resolve(__dirname, "../../ai/src/index.ts")).href);
+			writeFileSync(
+				extensionPath,
+				`import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { fauxAssistantMessage, fauxToolCall, getApiProvider, registerFauxProvider } from ${ai};
+export default (pi) => {
+ // Not a setup process, though it shares the worker's group, like a dev server that Python code starts.
+ const other = spawn("sleep", ["30"], { stdio: "ignore" });
+ other.unref();
+ writeFileSync(${JSON.stringify(otherPath)}, String(other.pid));
+ // reallyExit runs after every "exit" handler, so a worker that a signal kills records nothing.
+ const exit = process.reallyExit;
+ process.reallyExit = (code) => {
+  writeFileSync(${JSON.stringify(exitPath)}, String(code ?? process.exitCode));
+  return exit.call(process, code);
+ };
+ const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux" }] });
+ faux.setResponses([fauxAssistantMessage(fauxToolCall("ipython", { code: "1" }), { stopReason: "toolUse" })]);
+ const model = faux.getModel();
+ pi.registerProvider(model.provider, { api: faux.api, apiKey: "faux-key", baseUrl: model.baseUrl, streamSimple: getApiProvider(faux.api).streamSimple, models: faux.models });
+};`,
+			);
+			mkdirSync(join(root, "bin"));
+			// The fake waits for a child of its own, as uv does for a build. Only the cleanup ends that child.
+			writeFileSync(
+				join(root, "bin", "uv"),
+				`#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${startedPath}.tmp"\nmv "${startedPath}.tmp" "${startedPath}"\nwait\n`,
+			);
+			chmodSync(join(root, "bin", "uv"), 0o755);
+			const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {
+				HOME: root,
+				PATH: `${join(root, "bin")}:${process.env.PATH}`,
+				PRIME_AGENT_KERNEL_PYTHON: "",
+				PRIME_AGENT_KERNEL_VENV: join(root, "kernel-venv"),
+				PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			});
+			await waitForSupervisorReady(supervisor, socketPath);
+			const client = new DaemonClient(socketPath);
+			// Never 0 or 1: process.kill(0) would signal the test runner's own group.
+			const readPids = (path: string) =>
+				existsSync(path)
+					? readFileSync(path, "utf8")
+							.split(/\s+/)
+							.map(Number)
+							.filter((pid) => pid > 1)
+					: [];
+			try {
+				await client.connect();
+				await client.waitForHello();
+				const created = await client.request({
+					type: "create",
+					config: {
+						cwd: root,
+						agentDir,
+						sessionDir: join(root, "sessions"),
+						noSkills: true,
+						extensions: [extensionPath],
+						model: "faux/faux",
+					},
+				});
+				if (!created.success) throw new Error(created.error);
+				const { activeSessionId, workerPid } = requireSummary(created.data);
+				if (!activeSessionId || !workerPid) throw new Error("Missing resident worker session");
+				workerPids.add(workerPid);
+				// An explicit Python call starts the setup: an offline prewarm does not.
+				const prompted = await client.request({ type: "prompt", activeSessionId, message: "run python" });
+				if (!prompted.success) throw new Error(prompted.error);
+				await meshPath(startedPath, signal);
+				const [uvPid] = readPids(startedPath);
+				const [otherPid] = readPids(otherPath);
+				if (!uvPid || !otherPid) throw new Error("Missing setup or unrelated process id");
+				if (stop === "targeted shutdown") await client.request({ type: "shutdown" }, 10_000);
+				else process.kill(workerPid, "SIGTERM");
+				await waitForProcessGone(workerPid);
+				await waitForProcessGone(uvPid);
+				expect(readFileSync(exitPath, "utf8")).toBe(exitCode);
+				expect(() => process.kill(otherPid, 0)).not.toThrow();
+			} finally {
+				client.close();
+				// Read again here, so that a failure before the reads above still cleans up.
+				for (const pid of [...readPids(startedPath), ...readPids(otherPath)]) {
+					try {
+						process.kill(pid, "SIGKILL");
+					} catch {
+						// Already gone.
+					}
+				}
+			}
+		},
+	);
 
 	it.each(["SIGTERM", "SIGINT", "archive"] as const)(
 		"selects the next daemon's startup config after %s",
