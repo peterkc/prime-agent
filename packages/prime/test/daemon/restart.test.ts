@@ -2320,17 +2320,24 @@ it("restores the file if synchronous submission fails after a durable dequeue", 
 	expect(readFileSync(path, "utf8")).toBe(data);
 });
 
-it("durably removes an input before its synchronous submission", () => {
+it("durably removes an input before submission and logs a preparation failure without replay", async () => {
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	const run = vi.fn<SessionInputPort["run"]>().mockRejectedValue(new Error("Input preparation failed"));
 	const f = controllerFixture({
 		busy: () => {
 			expect(f.messages()).toEqual([]);
-			return true;
+			return false;
 		},
+		run,
 	});
 	const path = `${f.lease.sessionPath}.held-inputs.json`;
 	writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
 	f.controller.recover(f.lease);
+	await f.controller.waitForIdle();
 	expect(f.messages()).toEqual([]);
+	expect(f.controller.recover(f.lease)).toEqual([]);
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(error).toHaveBeenCalledExactlyOnceWith("Recovered input held-id failed: Error: Input preparation failed");
 });
 
 // ---------------------------------------------------------------------------
