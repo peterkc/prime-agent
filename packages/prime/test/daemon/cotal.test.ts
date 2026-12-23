@@ -1353,7 +1353,7 @@ process.disconnect();`,
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
 		});
 
-		it("restarts when a worker exits during parked teardown", async () => {
+		it("reports a failed restart when a worker exits during parked teardown, then restarts", async () => {
 			const activeSessionId = target.activeSessionId;
 			await request({ type: "wait_for_idle", activeSessionId });
 			const restarted = request({ type: "restart", activeSessionId });
@@ -1366,7 +1366,15 @@ process.disconnect();`,
 			} finally {
 				releaseStop();
 			}
-			expect(await restarted).toMatchObject({ activeSessionId, state: "running" });
+			await expect(restarted).rejects.toMatchObject({
+				code: "command_result_uncertain",
+				message: `Session ${activeSessionId} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`,
+			});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			expect(await request({ type: "restart", activeSessionId })).toMatchObject({
+				activeSessionId,
+				state: "running",
+			});
 			const result = await mesh.send("sender", owner, "target", "after parked teardown", {});
 			expect(await received.promise).toBe(result.cotalId);
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
