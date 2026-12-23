@@ -352,6 +352,7 @@ describe("DefaultPackageManager git update", () => {
 
 		it.each([
 			"already pinned",
+			"top-level check fails",
 			"pinned head check fails",
 			"fetch fails",
 			"remote discovery fails",
@@ -377,6 +378,7 @@ describe("DefaultPackageManager git update", () => {
 			const failure = new Error("Fixture command failed");
 			const failing = {
 				"already pinned": undefined,
+				"top-level check fails": undefined,
 				"pinned head check fails": undefined,
 				"fetch fails": "fetch",
 				"remote discovery fails": "remote",
@@ -389,6 +391,7 @@ describe("DefaultPackageManager git update", () => {
 			});
 			const runCapture = manager.runCommandCapture.bind(manager);
 			const capture = vi.spyOn(manager, "runCommandCapture").mockImplementation(async (cmd, args, options) => {
+				if (scenario === "top-level check fails" && args.join(" ") === "rev-parse --show-toplevel") throw failure;
 				if (scenario === "pinned head check fails" && args.join(" ") === "rev-parse HEAD") throw failure;
 				return runCapture(cmd, args, options);
 			});

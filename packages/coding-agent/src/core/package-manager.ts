@@ -2307,10 +2307,10 @@ export class DefaultPackageManager implements PackageManager {
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string, installedPath: string): Promise<void> {
 		this.assertGitRef(source);
 		this.assertGitPackageDestination(installedPath, "temporary");
-		await this.assertGitPackageTarget(installedPath, "temporary");
 		getExtensionTempFolder(this.agentDir);
 
 		try {
+			await this.assertGitPackageTarget(installedPath, "temporary");
 			// A ref can name a moving branch. Skip the fetch only for a commit already checked out.
 			if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
 				const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
