@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
@@ -1659,6 +1659,7 @@ Content`,
 
 		it.each([
 			{ operation: "install", link: "host" },
+			{ operation: "install", link: "host through a trailing slash" },
 			{ operation: "install", link: "ignore file" },
 			{ operation: "install", link: "dangling checkout" },
 			{ operation: "update", link: "dangling checkout" },
@@ -1681,6 +1682,10 @@ Content`,
 
 				if (link === "host") {
 					symlinkSync(external, dirname(owner), process.platform === "win32" ? "junction" : "dir");
+				} else if (link === "host through a trailing slash") {
+					const type = process.platform === "win32" ? "junction" : "dir";
+					symlinkSync(join(external, "missing"), join(root, "inner"), type);
+					symlinkSync(`${join(root, "inner")}${sep}`, dirname(owner), type);
 				} else if (link === "ignore file") {
 					symlinkSync(join(external, "missing"), join(root, ".gitignore"), "file");
 				} else if (link === "owner") {

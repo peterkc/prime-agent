@@ -756,7 +756,8 @@ function resolveGitPackagePath(path: string, seen = new Set<string>()): string {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	const parent = dirname(path);
-	if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+	// A trailing separator makes lstat follow the link, so rebuild the path without it.
+	if (lstatSync(`${parent}${sep}${basename(path)}`, { throwIfNoEntry: false })?.isSymbolicLink()) {
 		const realParent = realpathSync.native(parent);
 		const link = join(realParent, basename(path));
 		if (seen.has(link)) throw new Error(`Cyclic Git package path: ${link}`);
