@@ -1598,6 +1598,70 @@ it.each(["idle", "routed", "re-emitted"] as const)("#372 native RLM child-termin
 	}
 });
 
+it("records a child task as failed when run-start auth refuses its saved prompt (#251)", async () => {
+	const f = await host();
+	await f.close("restart");
+	const target = await reopenForHostRequests(f);
+	// The terminal notice is unrelated to the child's provider requests.
+	target.inputController.suspend("user-stop");
+	const bind = DaemonInput.prototype.bind;
+	const gate = vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+		bind.call(this, {
+			...port,
+			async run(inputs, valid) {
+				if (!inputs.some((input) => input.type === "user" && input.text === "child task"))
+					return port.run(inputs, valid);
+				const configured = vi
+					.spyOn(f.runtime, "hasConfiguredAuth")
+					.mockReturnValueOnce(true)
+					.mockReturnValueOnce(false);
+				const check = vi.spyOn(f.runtime, "checkAuth").mockResolvedValueOnce(undefined);
+				try {
+					return await port.run(inputs, valid);
+				} finally {
+					check.mockRestore();
+					configured.mockRestore();
+				}
+			},
+		});
+	});
+	const settled = Promise.withResolvers<void>();
+	const write = childStorage.writeChildLedger;
+	const observe = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+		write(lease, records);
+		if (
+			lease.sessionPath === f.descriptor.sessionPath &&
+			records.some((row) => row.status === "error" || row.status === "done")
+		)
+			settled.resolve();
+	});
+	try {
+		await target.rlm.handlers["rlm.run"]({
+			prompt: "child task",
+			kwargs: { name: "refused-child", model: childModel },
+		});
+		await settled.promise;
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		const path = childSessionPath(f.descriptor.sessionPath, child.id);
+		expect(child).toMatchObject({
+			status: "error",
+			error: expect.stringContaining(`No API key found for ${provider}`),
+		});
+		expect(SessionManager.open(path).buildSessionContext().messages).toMatchObject([
+			{ role: "user", content: [{ type: "text", text: "child task" }] },
+			{
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+			},
+		]);
+		expect(f.faux.state.callCount).toBe(0);
+	} finally {
+		observe.mockRestore();
+		gate.mockRestore();
+	}
+});
+
 it("AC-5 failed save (retained child close): includes the child's snapshot failure in parent close error", async () => {
 	const f = await host({ allowCloseFailure: true });
 	const settled = payload(

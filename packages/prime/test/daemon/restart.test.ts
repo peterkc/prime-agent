@@ -1305,6 +1305,59 @@ it("returns the stop error to an RPC prompt deferred by agent_settled (#298)", a
 	}
 });
 
+it("blocks commands deferred before a user stop but accepts new commands (#298)", async () => {
+	const model = await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "record.ts"),
+		`export default pi => {
+		pi.registerCommand("record", { handler: (text) => pi.appendEntry("command-ran", text) });
+		pi.on("agent_settled", () => { pi.sendUserMessage("/record from extension", { expandPromptTemplates: true }); });
+	};`,
+	);
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const settling = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const emit = session.extensionRunner.emit.bind(session.extensionRunner);
+	vi.spyOn(session.extensionRunner, "emit").mockImplementation(async (event) => {
+		const result = await emit(event);
+		if (event.type === "agent_settled") {
+			settling.resolve();
+			await finish.promise;
+		}
+		return result;
+	});
+	const reported = vi.spyOn(session.extensionRunner, "emitError");
+	const recorded = () =>
+		session.sessionManager
+			.getEntries()
+			.flatMap((entry) => (entry.type === "custom" && entry.customType === "command-ran" ? [entry.data] : []));
+	try {
+		await worker.prompt("first");
+		await settling.promise;
+		const reply = worker.prompt("/record before stop");
+		expect(await worker.abort()).toMatchObject({ success: true });
+		finish.resolve();
+		expect(await reply).toMatchObject({ success: false, error: "Input interrupted before delivery" });
+		expect(reported).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				event: "send_user_message",
+				error: "Input interrupted before delivery",
+			}),
+		);
+		expect(recorded()).toEqual([]);
+		expect(await worker.prompt("/record after stop")).toMatchObject({
+			success: true,
+			data: { disposition: "handled" },
+		});
+		expect(recorded()).toEqual(["after stop"]);
+		expect(model.requests).toEqual(["first"]);
+	} finally {
+		finish.resolve();
+		await worker.wait();
+	}
+});
+
 it("a second stop rejects a resume still in its input hook (#298)", async () => {
 	const model = await localModel();
 	writeFileSync(
@@ -1576,7 +1629,7 @@ async function queuedAuthFixture() {
 	return { faux, provider, descriptor, open, modelRuntime, ...(await open("create")) };
 }
 
-it("refuses queued input after credentials are removed and delivers its held note later (#251)", async () => {
+it("records each queued prompt refused after credentials are removed and delivers its held note later (#251)", async () => {
 	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -1588,13 +1641,16 @@ it("refuses queued input after credentials are removed and delivers its held not
 		},
 	]);
 	const input = vi.spyOn(session.extensionRunner, "emitInput");
-	const refused = vi.spyOn(inputController, "notDelivered");
 	const starting = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
 	const first = session.prompt("first");
 	let note: ReturnType<DaemonInput["admit"]>;
 	try {
 		expect(await Promise.race([entered.promise.then(() => "entered"), first.then(() => "finished")])).toBe("entered");
-		expect(await session.followUp("held user input")).toBe("queued");
+		for (const text of ["held user input", "second held input"]) {
+			const disposition = vi.fn();
+			await session.prompt(text, { source: "rpc", streamingBehavior: "followUp", preflightResult: disposition });
+			expect(disposition).toHaveBeenCalledExactlyOnceWith("queued");
+		}
 		note = inputController.admit(nextTurnNote("held note"));
 		await modelRuntime.logout(provider);
 	} finally {
@@ -1602,13 +1658,20 @@ it("refuses queued input after credentials are removed and delivers its held not
 		await first;
 		await inputController.waitForIdle();
 	}
-	expect(refused).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "held user input" }), {
-		error: expect.objectContaining({ message: expect.stringContaining(`No API key found for ${provider}`) }),
-	});
 	expect(faux.state.callCount).toBe(1);
 	expect(starting).toHaveBeenCalledTimes(1);
-	expect(input.mock.calls.map(([text]) => text)).toEqual(["first", "held user input"]);
-	expect(users(descriptor)).toEqual(["first"]);
+	expect(input.mock.calls.map(([text]) => text)).toEqual(["first", "held user input", "second held input"]);
+	const refusedReply = {
+		role: "assistant",
+		stopReason: "error",
+		errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+	};
+	expect(transcript(descriptor).slice(-4)).toMatchObject([
+		{ role: "user", content: [{ type: "text", text: "held user input" }] },
+		refusedReply,
+		{ role: "user", content: [{ type: "text", text: "second held input" }] },
+		refusedReply,
+	]);
 	expect(transcript(descriptor).filter((message) => message.role === "custom")).toEqual([]);
 
 	await modelRuntime.setRuntimeApiKey(provider, "replacement-test-key");
@@ -1616,7 +1679,7 @@ it("refuses queued input after credentials are removed and delivers its held not
 	await session.prompt("new trigger");
 	await inputController.waitForIdle();
 	await expect(note.completed).resolves.toBeUndefined();
-	expect(users(descriptor)).toEqual(["first", "new trigger"]);
+	expect(users(descriptor)).toEqual(["first", "held user input", "second held input", "new trigger"]);
 	expect(transcript(descriptor).filter((message) => message.role === "custom")).toMatchObject([
 		{ content: "held note" },
 	]);
@@ -1696,7 +1759,7 @@ it("retains a selected row when restart interrupts a rejected auth check (#251)"
 	]);
 });
 
-it("refuses a recovered custom trigger with missing credentials on reopen (#251)", async () => {
+it("records a recovered custom trigger and its missing-credentials error on reopen (#251)", async () => {
 	const { faux, provider, descriptor, inputController, session, modelRuntime, close, open } =
 		await queuedAuthFixture();
 	faux.setResponses([fauxAssistantMessage("ready")]);
@@ -1706,15 +1769,20 @@ it("refuses a recovered custom trigger with missing credentials on reopen (#251)
 	const input = queuedCustomTrigger("recovered trigger");
 	writeFileSync(heldPath(descriptor), JSON.stringify([{ kind: "local", id: "saved-trigger", input }]));
 	await modelRuntime.logout(provider);
-	const log = vi.spyOn(console, "error").mockImplementation(() => {});
 	const reopened = await open("reopen");
 	expect(reopened.recovered.map((row) => row.input)).toEqual([input]);
-	await expect(reopened.recovered[0].ticket.completed).rejects.toThrow(`No API key found for ${provider}`);
+	await reopened.recovered[0].ticket.completed;
 	await reopened.inputController.waitForIdle();
-	expect(log.mock.calls.flat().filter((line) => String(line).startsWith("Recovered input "))).toHaveLength(1);
 	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual([]);
 	expect(faux.state.callCount).toBe(1);
-	expect(transcript(descriptor).filter((message) => message.role === "custom")).toEqual([]);
+	expect(transcript(descriptor).slice(-2)).toMatchObject([
+		{ role: "custom", content: "recovered trigger" },
+		{
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+		},
+	]);
 });
 
 it("recovers one saved note and one model-context copy after a committed append failure (#211)", async () => {

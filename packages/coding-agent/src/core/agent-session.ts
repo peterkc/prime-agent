@@ -1471,7 +1471,7 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
-		if (event.type === "message_start") this._assertInputNotStopped(event.message);
+		if (event.type === "message_start" || event.type === "message_end") this._assertInputNotStopped(event.message);
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -2366,6 +2366,7 @@ export class AgentSession {
 		const lastAssistant = this._findLastAssistantMessage();
 		if (lastAssistant) {
 			await this._checkCompaction(lastAssistant, false);
+			if (stopEpoch !== this._userStopEpoch) throw new Error("Input interrupted before delivery");
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
@@ -2522,6 +2523,7 @@ export class AgentSession {
 		const triggers: BeforeAgentStartTrigger[] = [];
 		const runnable: SessionInput[] = [];
 		let resumesFromCompaction: boolean;
+		let refusal: string | undefined;
 		this._promptPreflightCount++;
 		try {
 			for (const input of inputs) {
@@ -2544,17 +2546,18 @@ export class AgentSession {
 			resumesFromCompaction = runnable.some((input) => this._isCompactionResumeTrigger(input));
 			// Context-only delivery does not need auth. Do not clear the hold before validating a run.
 			if (!this._compactionRunHeld || resumesFromCompaction) {
-				await this._validateModelAndAuth();
+				try {
+					await this._validateModelAndAuth();
+				} catch (error) {
+					refusal = error instanceof Error ? error.message : String(error);
+				}
+				// A stop or restart owns the outcome even when validation failed.
 				if (!valid()) return false;
 			}
-		} catch (error) {
-			// A stop or restart owns the outcome even if auth rejected while the input was suspended.
-			if (!valid()) return false;
-			throw error;
 		} finally {
 			this._promptPreflightCount--;
 		}
-		if (this._updateCompactionHoldForAdmission(resumesFromCompaction)) {
+		if (refusal !== undefined || this._updateCompactionHoldForAdmission(resumesFromCompaction)) {
 			const contextOnly: { input: SessionInput; message: CustomMessage | UserMessage }[] = [];
 			for (const [index, input] of runnable.entries()) {
 				if (input.behavior === "nextTurn") continue;
@@ -2568,7 +2571,28 @@ export class AgentSession {
 			for (const { input, message } of contextOnly) {
 				this._controlledInputs.set(message, { input, stopEpoch: this._userStopEpoch });
 				if (message.role === "custom") this._appendCustomMessage(message);
-				else this._appendContextOnlyUserMessage(message);
+				else this._appendContextOnlyMessage(message);
+				if (refusal !== undefined) {
+					const model = this.agent.state.model;
+					this._appendContextOnlyMessage({
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "error",
+						errorMessage: refusal,
+						timestamp: Date.now(),
+					});
+				}
 			}
 			// Acknowledge the consumed triggers. Return false only when the host still has held notes.
 			return contextOnly.length === runnable.length;
@@ -2821,6 +2845,7 @@ export class AgentSession {
 		onAdmitted?: () => void,
 		stopEpoch = this._userStopEpoch,
 	): Promise<void> {
+		if (stopEpoch !== this._userStopEpoch) throw new Error("Input interrupted before delivery");
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 		// Handle extension commands first (execute immediately, even during streaming)
@@ -3368,10 +3393,10 @@ export class AgentSession {
 		const message = await this._createUserPromptMessage(trigger);
 		// A fresh prompt may have resumed the session while these images were normalized.
 		if (!this._compactionRunHeld && this.isStreaming) this._pendingCustomMessages.push(message);
-		else this._appendContextOnlyUserMessage(message);
+		else this._appendContextOnlyMessage(message);
 	}
 
-	private _appendContextOnlyUserMessage(message: UserMessage): void {
+	private _appendContextOnlyMessage(message: UserMessage | AssistantMessage): void {
 		const entryId = this.sessionManager.appendMessage(message);
 		this._entryIdsByMessage.set(message, entryId);
 		this._refreshFinalizedContext();
@@ -3410,7 +3435,7 @@ export class AgentSession {
 				continue;
 			}
 			if (message.role === "custom") this._appendCustomMessage(message);
-			else this._appendContextOnlyUserMessage(message);
+			else this._appendContextOnlyMessage(message);
 		}
 	}
 
@@ -3462,8 +3487,9 @@ export class AgentSession {
 			source: "extension",
 		} satisfies PromptOptions;
 		if (deferredEvent) {
+			const stopEpoch = this._userStopEpoch;
 			return this._submitOrDefer(
-				(admitted) => this._submitPrompt(text, promptOptions, admitted),
+				(admitted) => this._submitPrompt(text, promptOptions, admitted, stopEpoch),
 				undefined,
 				deferredEvent,
 			);
