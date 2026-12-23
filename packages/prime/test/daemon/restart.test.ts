@@ -107,9 +107,17 @@ async function localModel() {
 	const agent = join(dir, "a");
 	const held = Promise.withResolvers<void>();
 	const preflight = Promise.withResolvers<void>();
+	const busyStarted = Promise.withResolvers<void>();
+	const busyMarker = join(dir, "busy-marker.log");
+	let port = 0;
 	const server = createServer(async (req, res) => {
 		if (req.url === "/preflight") {
 			preflight.resolve();
+			return;
+		}
+		if (req.url === "/busy-started") {
+			busyStarted.resolve();
+			res.end("ok");
 			return;
 		}
 		let body = "";
@@ -120,13 +128,30 @@ async function localModel() {
 			held.resolve();
 			return;
 		}
+		const busyCode = [
+			"import asyncio, http.client",
+			`with open(${JSON.stringify(busyMarker)}, "a", encoding="utf-8") as _f:`,
+			'    _f.write("started\\n")',
+			`_conn = http.client.HTTPConnection("127.0.0.1", ${port})`,
+			'_conn.request("GET", "/busy-started")',
+			"_conn.getresponse().read()",
+			"_conn.close()",
+			"await asyncio.Event().wait()",
+			"after_busy = 99",
+		].join("\n");
 		const code =
 			last.role === "user"
 				? content === "set"
 					? "restart_value = 41"
 					: content === "read"
 						? "print(restart_value + 1)"
-						: undefined
+						: content === "set-saved"
+							? "saved = 41"
+							: content === "busy"
+								? busyCode
+								: content === "read-saved"
+									? `print(f"saved={saved}|after={'after_busy' in globals()}")`
+									: undefined
 				: undefined;
 		const delta = code
 			? {
@@ -151,7 +176,8 @@ async function localModel() {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	});
-	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	port = (server.address() as AddressInfo).port;
+	const url = `http://127.0.0.1:${port}`;
 	writeFileSync(
 		join(agent, "models.json"),
 		JSON.stringify({
@@ -173,7 +199,12 @@ async function localModel() {
 		join(agent, "extensions", "barrier.ts"),
 		`import { existsSync } from 'node:fs'; export default pi => {pi.on('before_agent_start', async e=>{if(e.prompt === 'crash' && existsSync(${JSON.stringify(join(dir, "arm"))})){await fetch(${JSON.stringify(`${url}/preflight`)});}});};`,
 	);
-	return { held: held.promise, preflight: preflight.promise };
+	return {
+		held: held.promise,
+		preflight: preflight.promise,
+		busyStarted: busyStarted.promise,
+		busyMarker,
+	};
 }
 
 async function daemonFixture(
@@ -277,6 +308,76 @@ describe("daemon recovery", () => {
 		rmSync(join(dir, "arm"));
 		await f.wait();
 		expect(users(f.root)).not.toContain("crash");
+	});
+
+	it("AC-5 hosted restart: preserves prior kernel state and interrupts a busy cell without replay through daemon restart", async () => {
+		await f.prompt("set-saved");
+		await f.wait();
+		await f.prompt("busy");
+		await f.busyStarted;
+		await f.restart();
+		await f.wait();
+
+		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+		const resultsAfterRestart = transcript(f.root).filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(resultsAfterRestart).toHaveLength(2);
+		expect(resultsAfterRestart[0]?.isError).toBe(false);
+		expect(resultsAfterRestart[1]?.isError).toBe(true);
+
+		await f.prompt("read-saved");
+		await f.wait();
+		const finalResult = transcript(f.root).findLast((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(finalResult?.isError).toBe(false);
+		expect(finalResult?.content).toEqual([
+			expect.objectContaining({ type: "text", text: expect.stringContaining("saved=41|after=False") }),
+		]);
+		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+	});
+
+	it("AC-5 failed save (supervisor kill): returns snapshot error to caller and lets a second kill succeed", async () => {
+		await f.prompt("set-saved");
+		await f.wait();
+		const snapPath = join(dir, "a", "session-artifacts", f.root.activeSessionId, "kernel-state.dill");
+		rmSync(snapPath, { force: true });
+		mkdirSync(snapPath, { recursive: true });
+
+		const firstError = await request({ type: "kill", activeSessionId: f.root.activeSessionId }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(firstError).toBeInstanceOf(Error);
+		expect((firstError as Error).message).toMatch(/Final Python snapshot failed/i);
+		expect((firstError as Error).message).not.toMatch(/\bsaved\b/i);
+
+		expect(await request({ type: "kill", activeSessionId: f.root.activeSessionId })).toEqual({ closed: true });
+		const listed = (await request({ type: "list" })) as { sessions: Root[] };
+		expect(listed.sessions.map((row) => row.activeSessionId)).not.toContain(f.root.activeSessionId);
+	});
+
+	it("AC-5 failed save (supervisor restart): returns snapshot error without claiming saved and opens intact on second restart after repair", async () => {
+		await f.prompt("set-saved");
+		await f.wait();
+		const snapPath = join(dir, "a", "session-artifacts", f.root.activeSessionId, "kernel-state.dill");
+		rmSync(snapPath, { force: true });
+		mkdirSync(snapPath, { recursive: true });
+
+		const firstError = await f.restart().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(firstError).toBeInstanceOf(Error);
+		expect((firstError as Error).message).toMatch(/Final Python snapshot failed/i);
+		expect((firstError as Error).message).not.toMatch(/\bsaved\b/i);
+
+		rmSync(snapPath, { recursive: true, force: true });
+		const reopened = (await f.restart()) as Root & { state: string };
+		expect(reopened).toMatchObject({ activeSessionId: f.root.activeSessionId, state: "running" });
+		await f.wait();
+		expect(users(f.root)).toEqual(["set-saved"]);
+
+		await f.prompt("after-repair");
+		await f.wait();
+		expect(users(f.root)).toEqual(["set-saved", "after-repair"]);
 	});
 });
 
@@ -665,6 +766,176 @@ it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure i
 			{ input: { text: "saved" }, paused: true },
 		]);
 });
+
+it("AC-5 hosted stop: preserves prior kernel state and interrupts a busy cell without replay across controlled close and reopen", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	expect(await worker.open("create")).toMatchObject({ success: true });
+	await worker.prompt("set-saved");
+	await worker.wait();
+	await worker.prompt("busy");
+	await model.busyStarted;
+	expect(await worker.close()).toMatchObject({ success: true });
+
+	expect(readFileSync(model.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+	const resultsAfterStop = transcript(worker.root).filter((m): m is ToolResultMessage => m.role === "toolResult");
+	expect(resultsAfterStop).toHaveLength(2);
+	expect(resultsAfterStop[0]?.isError).toBe(false);
+	expect(resultsAfterStop[1]?.isError).toBe(true);
+
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
+	await reopened.wait();
+	await reopened.prompt("read-saved");
+	await reopened.wait();
+	const finalResult = transcript(worker.root).findLast((m): m is ToolResultMessage => m.role === "toolResult");
+	expect(finalResult?.isError).toBe(false);
+	expect(finalResult?.content).toEqual([
+		expect.objectContaining({ type: "text", text: expect.stringContaining("saved=41|after=False") }),
+	]);
+	expect(readFileSync(model.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+});
+
+it("AC-5 failed save (worker close): returns snapshot error, logs to stderr, and releases the session lease", async () => {
+	await localModel();
+	const worker = workerFixture();
+	expect(await worker.open("create")).toMatchObject({ success: true });
+	await worker.prompt("set-saved");
+	await worker.wait();
+
+	const snapPath = join(dir, "a", "session-artifacts", worker.root.activeSessionId, "kernel-state.dill");
+	rmSync(snapPath, { force: true });
+	mkdirSync(snapPath, { recursive: true });
+
+	const consoleError = vi.spyOn(console, "error");
+	const reply = await worker.close();
+	expect(reply).toMatchObject({
+		success: false,
+		error: expect.stringMatching(/Final Python snapshot failed/i),
+	});
+	if (!reply.success) expect(reply.error).not.toMatch(/\bsaved\b/i);
+	const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+	expect(logged).toMatch(/Extension error \(.*\): Final Python snapshot failed/i);
+	expect(statSync(snapPath).isDirectory()).toBe(true);
+
+	const lease = acquireSessionLease(worker.root.sessionPath);
+	lease.release();
+});
+
+describe("AC-5 failed save (supervisor shutdown)", () => {
+	let first: { child: ChildProcess; exited: Promise<unknown[]> };
+	let root: Root;
+
+	const launchSupervisor = async () => {
+		const child = fork(new URL("../../dist/daemon/supervisor.js", import.meta.url), [], {
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		});
+		const exited = once(child, "exit");
+		cleanups.push(async () => {
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			await request({ type: "shutdown" }).catch(() => {
+				child.kill("SIGKILL");
+			});
+			await exited;
+		});
+		const [ready] = await once(child, "message");
+		expect(ready).toMatchObject({ ready: true });
+		return { child, exited };
+	};
+
+	beforeEach(async () => {
+		await localModel();
+		first = await launchSupervisor();
+		root = (await request({ type: "create", cwd: dir, name: "lead" })) as Root;
+		await request({ type: "prompt", activeSessionId: root.activeSessionId, message: "set-saved" });
+		await request({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+		bodyStart = performance.now();
+	});
+
+	it("returns snapshot error, exits the supervisor process, and lists the session on a new supervisor", async () => {
+		const snapPath = join(dir, "a", "session-artifacts", root.activeSessionId, "kernel-state.dill");
+		rmSync(snapPath, { force: true });
+		mkdirSync(snapPath, { recursive: true });
+
+		const shutdownError = await request({ type: "shutdown" }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(shutdownError).toBeInstanceOf(Error);
+		expect((shutdownError as Error).message).toMatch(/Final Python snapshot failed/i);
+		expect((shutdownError as Error).message).not.toMatch(/\bsaved\b/i);
+		expect(await first.exited).toEqual([0, null]);
+
+		rmSync(snapPath, { recursive: true, force: true });
+		await launchSupervisor();
+		const listed = (await request({ type: "list" })) as { sessions: Root[] };
+		expect(listed.sessions).toContainEqual(expect.objectContaining({ activeSessionId: root.activeSessionId }));
+	});
+
+	it("names both session IDs and exits the supervisor when two hosted sessions fail to save snapshots", async () => {
+		const second = (await request({ type: "create", cwd: dir, name: "second" })) as Root;
+		await request({ type: "prompt", activeSessionId: second.activeSessionId, message: "set-saved" });
+		await request({ type: "wait_for_idle", activeSessionId: second.activeSessionId });
+
+		const snapPaths = [root.activeSessionId, second.activeSessionId].map((id) =>
+			join(dir, "a", "session-artifacts", id, "kernel-state.dill"),
+		);
+		for (const snapPath of snapPaths) {
+			rmSync(snapPath, { force: true });
+			mkdirSync(snapPath, { recursive: true });
+		}
+
+		const shutdownError = await request({ type: "shutdown" }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(shutdownError).toBeInstanceOf(Error);
+		const message = (shutdownError as Error).message;
+		expect(message).toContain(root.activeSessionId);
+		expect(message).toContain(second.activeSessionId);
+		expect(message).toMatch(/Final Python snapshot failed/i);
+		expect(await first.exited).toEqual([0, null]);
+	});
+});
+
+it("AC-5 failed save (other extension shutdown throw): keeps close succeeding and logs the extension error", async () => {
+	await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "shutdown-boom.ts"),
+		`export default pi => { pi.on("session_shutdown", () => { throw new Error("other extension shutdown boom"); }); };`,
+	);
+	const worker = workerFixture();
+	expect(await worker.open("create")).toMatchObject({ success: true });
+	await worker.prompt("set-saved");
+	await worker.wait();
+
+	const consoleError = vi.spyOn(console, "error");
+	expect(await worker.close()).toMatchObject({ success: true, data: { closed: true } });
+	const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+	expect(logged).toMatch(/Extension error \(.*shutdown-boom\.ts\): other extension shutdown boom/);
+});
+
+it.each(["healthy snapshot", "never started Python"] as const)(
+	"AC-5 close hygiene (%s): closes cleanly with no error output",
+	async (mode) => {
+		await localModel();
+		const worker = workerFixture();
+		expect(await worker.open("create")).toMatchObject({ success: true });
+		await worker.prompt(mode === "healthy snapshot" ? "set-saved" : "hello");
+		await worker.wait();
+
+		const consoleError = vi.spyOn(console, "error");
+		const stderrWrite = vi.spyOn(process.stderr, "write");
+		expect(await worker.close()).toMatchObject({ success: true, data: { closed: true } });
+		expect(consoleError).not.toHaveBeenCalled();
+		expect(stderrWrite).not.toHaveBeenCalled();
+
+		const snapPath = join(dir, "a", "session-artifacts", worker.root.activeSessionId, "kernel-state.dill");
+		if (mode === "healthy snapshot") expect(statSync(snapPath).isFile()).toBe(true);
+		else expect(existsSync(snapPath)).toBe(false);
+	},
+);
 
 it("a user-stopped queue remains paused until a new prompt after reopen", async () => {
 	const model = await localModel();

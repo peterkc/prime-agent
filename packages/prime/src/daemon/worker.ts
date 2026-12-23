@@ -49,13 +49,20 @@ import {
 import { RlmHost, sessionDepth } from "./rlm-host.ts";
 import { DaemonStorage } from "./storage.ts";
 
-export async function loadWorkerResources(cwd: string, agentDir: string, hostHandlers?: HostRequestHandlers) {
+export async function loadWorkerResources(
+	cwd: string,
+	agentDir: string,
+	hostHandlers?: HostRequestHandlers,
+	onSnapshotError?: (message: string) => void,
+) {
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	const resourceLoader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
 		settingsManager,
-		extensionFactories: [(pi) => ipython(pi, hostHandlers)],
+		extensionFactories: [
+			(pi) => ipython(pi, hostHandlers, onSnapshotError ? { onShutdownSnapshotError: onSnapshotError } : undefined),
+		],
 	});
 	await resourceLoader.reload({
 		resolveProjectTrust: async ({ extensionsResult }) => {
@@ -216,6 +223,10 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	let heartbeats: SessionHeartbeats | undefined;
 	let opened = false;
 	let meshSessionId: string | undefined;
+	let snapshotError: string | undefined;
+	const onSnapshotError = (message: string) => {
+		snapshotError = message;
+	};
 	// Broker deliveries wait until held inputs and pause state are restored.
 	const meshReady = Promise.withResolvers<void>();
 	void meshReady.promise.catch(() => {});
@@ -224,6 +235,12 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		closing ??= dispose(reason);
 		return closing;
 	}
+	function formatStepError(error: unknown): string {
+		if (error instanceof AggregateError && error.errors.length) {
+			return `${String(error)}: ${error.errors.map(formatStepError).join("; ")}`;
+		}
+		return String(error);
+	}
 	async function dispose(reason: "restart" | "delete") {
 		inputController.suspend(reason === "delete" ? "dispose" : "restart");
 		const errors: string[] = [];
@@ -231,7 +248,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			try {
 				await run();
 			} catch (error) {
-				const message = `${label}: ${String(error)}`;
+				const message = `${label}: ${formatStepError(error)}`;
 				console.error(message);
 				errors.push(message);
 			}
@@ -245,7 +262,10 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			await step("Drain session input", () => inputController.waitForIdle());
 			if (opened && reason === "restart") await step("Hold session input", () => inputController.hold(lease));
 			await step("Close retained children", async () => host?.close(reason));
-			await step("Dispose session", () => owner.dispose());
+			await step("Dispose session", async () => {
+				await owner.dispose();
+				if (reason === "restart" && snapshotError) throw new Error(`Session ${active.sessionId}: ${snapshotError}`);
+			});
 		}
 		await step("Release session lease", () => lease.release());
 		if (errors.length) throw new Error(errors.join("; "));
@@ -254,7 +274,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		const cwd = descriptor.cwd;
 		const handlers: HostRequestHandlers = {};
 		// Imports must reserve their name before loading extensions.
-		const resources = mode === "import" ? undefined : await loadWorkerResources(cwd, agentDir, handlers);
+		const resources =
+			mode === "import" ? undefined : await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError);
 		const preferred = { ...selection };
 		if (mode === "create") {
 			if (!preferred.model && descriptor.model) {
@@ -286,7 +307,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			if (mode === "import" && names && name)
 				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), name);
 		}
-		const { settingsManager, resourceLoader } = resources ?? (await loadWorkerResources(cwd, agentDir, handlers));
+		const { settingsManager, resourceLoader } =
+			resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError));
 		if (mode !== "create") {
 			const context = sessionManager.buildSessionContext();
 			if (!context.messages.length) {
@@ -440,7 +462,12 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		);
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
-		await session.bindExtensions({ mode: "rpc" });
+		await session.bindExtensions({
+			mode: "rpc",
+			onError: (err) => {
+				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
+			},
+		});
 		if (mesh) {
 			meshSessionId = session.sessionId;
 			await mesh.register(

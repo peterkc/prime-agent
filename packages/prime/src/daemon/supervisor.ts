@@ -717,8 +717,22 @@ export async function supervise(
 			let reply: Reply;
 			try {
 				lease.release();
-				const failed = results.find((result) => result.status === "rejected");
-				reply = failed ? failure(id, failed.reason) : { id, success: true, data: { stopped: true } };
+				const failed = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+				reply =
+					failed.length === 0
+						? { id, success: true, data: { stopped: true } }
+						: failed.length === 1
+							? failure(id, failed[0].reason)
+							: failure(
+									id,
+									new Error(
+										failed
+											.map((result) =>
+												result.reason instanceof Error ? result.reason.message : String(result.reason),
+											)
+											.join("; "),
+									),
+								);
 			} catch (error) {
 				reply = failure(id, error);
 			}

@@ -64,6 +64,7 @@ afterEach(async ({ task }) => {
 	try {
 		while (cleanups.length) await cleanups.pop()!();
 	} finally {
+		vi.restoreAllMocks();
 		console.info("rlm timing", task.name, {
 			body: Math.round(done - bodyStarted),
 			setup: Math.round(bodyStarted - setupStarted),
@@ -158,6 +159,7 @@ async function host(
 		inherited?: number;
 		settings?: Record<string, unknown>;
 		beforeOpen?: (faux: ReturnType<typeof fauxProvider>) => void;
+		allowCloseFailure?: boolean;
 	} = {},
 ) {
 	setSettings(options.settings);
@@ -177,7 +179,9 @@ async function host(
 			selection: { model: faux.getModel() },
 			scheduleChildReopen,
 		});
-		cleanups.push(() => hosted.close("restart"));
+		cleanups.push(() =>
+			options.allowCloseFailure ? hosted.close("restart").catch(() => {}) : hosted.close("restart"),
+		);
 		return hosted;
 	};
 	const hosted = await open({ depth: options.depth ?? 0, maxDepth: options.inherited });
@@ -1591,6 +1595,61 @@ it.each(["idle", "routed", "re-emitted"] as const)("#372 native RLM child-termin
 		admitted.mockRestore();
 		persisted.mockRestore();
 	}
+});
+
+it("AC-5 failed save (retained child close): includes the child's snapshot failure in parent close error", async () => {
+	const f = await host({ allowCloseFailure: true });
+	const settled = payload(
+		await f.cell(
+			`${startChild}\nprint("RESULT=" + pack([asdict(r) for r in await rlm.collect(a, timeout_ms=2147483647)]))`,
+			toolCell("child_saved = 7"),
+			fauxAssistantMessage("child done"),
+		),
+	);
+	expect(settled).toEqual([expect.objectContaining({ status: "done", answer_preview: "child done" })]);
+	const childSessionId = readChildLedger(f.descriptor.sessionPath)[0]?.sessionId;
+	expect(childSessionId).toBeTruthy();
+
+	const childSnapPath = join(agent, "session-artifacts", childSessionId!, "kernel-state.dill");
+	rmSync(childSnapPath, { force: true });
+	mkdirSync(childSnapPath, { recursive: true });
+
+	const consoleError = vi.spyOn(console, "error");
+	await expect(f.close("restart")).rejects.toThrow(
+		new RegExp(`Close retained children:.*Session ${childSessionId}: Final Python snapshot failed`, "i"),
+	);
+	const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+	expect(logged).toMatch(/Final Python snapshot failed/i);
+});
+
+it("AC-5 failed save (child delete): succeeds when deleting a child whose snapshot fails and only logs the error", async () => {
+	const f = await host();
+	const settled = payload(
+		await f.cell(
+			`${startChild}\nprint("RESULT=" + pack([asdict(r) for r in await rlm.collect(a, timeout_ms=2147483647)]))`,
+			toolCell("child_saved = 7"),
+			fauxAssistantMessage("child done"),
+		),
+	);
+	expect(settled).toEqual([expect.objectContaining({ status: "done", answer_preview: "child done" })]);
+	const childSessionId = readChildLedger(f.descriptor.sessionPath)[0]?.sessionId;
+	expect(childSessionId).toBeTruthy();
+
+	const childSnapPath = join(agent, "session-artifacts", childSessionId!, "kernel-state.dill");
+	rmSync(childSnapPath, { force: true });
+	mkdirSync(childSnapPath, { recursive: true });
+
+	const consoleError = vi.spyOn(console, "error");
+	const deleted = payload(
+		await f.cell(`removed = await rlm.delete_subagent("worker-a")\nprint("RESULT=" + pack(asdict(removed)))`),
+	);
+	expect(deleted).toMatchObject({ session_name: "worker-a", session_id: childSessionId });
+	const ledger = readChildLedger(f.descriptor.sessionPath);
+	expect(ledger).toMatchObject([{ sessionId: childSessionId, status: "cancelled" }]);
+	expect(ledger[0]?.cleanupPending).toBeUndefined();
+	const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+	expect(logged).toMatch(/Extension error \(.*\): Final Python snapshot failed/i);
+	await expect(f.close("restart")).resolves.toBeUndefined();
 });
 
 const requestBeforeSpy = request;
