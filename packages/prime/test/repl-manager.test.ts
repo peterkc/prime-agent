@@ -146,8 +146,11 @@ it.each(["timeout", "unsent"] as const)(
 			// Neither an explicit write nor the final flush may overwrite the file.
 			expect(readFileSync(path)).toEqual(saved);
 			expect(await manager.snapshotState()).toBeNull();
-			await manager.shutdown({ snapshot: true });
+			await expect(manager.shutdown({ snapshot: true })).rejects.toThrow(`move the previous snapshot at ${path}`);
+			expect(manager.isDefunct).toBe(true);
 			expect(readFileSync(path)).toEqual(saved);
+			// Running the close again finishes.
+			await manager.shutdown({ snapshot: true });
 		});
 	},
 );

@@ -145,16 +145,15 @@ class RootWorker {
 		}
 		await bounded(this.exited, EXIT_MS, "Worker survived SIGKILL");
 	}
-	async close() {
+	async close(sessionId: string) {
 		try {
-			await bounded(this.send({ type: "close" }), CLOSE_MS, "Worker did not close");
+			await bounded(
+				this.send({ type: "close" }),
+				CLOSE_MS,
+				`Session ${sessionId} did not close in time and was terminated; unsaved Python variables may be lost`,
+			);
 		} catch (error) {
-			if (
-				this.child.exitCode === null &&
-				this.child.signalCode === null &&
-				!(error instanceof DaemonError && error.code === "worker_timeout")
-			)
-				throw error;
+			if (this.child.exitCode === null && this.child.signalCode === null) throw error;
 		} finally {
 			await this.terminate();
 		}
@@ -456,7 +455,7 @@ export async function supervise(
 						return undefined;
 					})
 				: root.worker;
-			if (w) await w.close();
+			if (w) await w.close(root.descriptor.activeSessionId);
 			await root.meshClosing;
 			await removeWakeMesh(root);
 		})().finally(() => {

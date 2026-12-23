@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, {
+	chmodSync,
 	existsSync,
 	globSync,
 	mkdirSync,
@@ -1651,6 +1652,35 @@ it("AC-5 failed save (child delete): succeeds when deleting a child whose snapsh
 	expect(logged).toMatch(/Extension error \(.*\): Final Python snapshot failed/i);
 	await expect(f.close("restart")).resolves.toBeUndefined();
 });
+
+it.each(["restart", "delete", "restart after the file is moved"] as const)(
+	"skipped final snapshot (%s): reports the path to repair only when a save is lost on close",
+	async (mode) => {
+		const f = await host({ allowCloseFailure: true });
+		const snapshots = join(agent, "session-artifacts", f.session.sessionId);
+		const path = join(snapshots, "kernel-state.dill");
+		mkdirSync(snapshots, { recursive: true });
+		writeFileSync(path, "broken snapshot");
+		// A read-only folder keeps the rejected snapshot in place, which blocks every later save.
+		chmodSync(snapshots, 0o500);
+		cleanups.push(() => chmodSync(snapshots, 0o700));
+		await f.cell("x = 42");
+		const consoleError = vi.spyOn(console, "error");
+		if (mode === "restart after the file is moved") {
+			chmodSync(snapshots, 0o700);
+			rmSync(path);
+			await f.close("restart");
+			expect(existsSync(path)).toBe(true);
+			expect(consoleError).not.toHaveBeenCalled();
+			return;
+		}
+		if (mode === "restart") await expect(f.close(mode)).rejects.toThrow(`previous snapshot at ${path}`);
+		else await f.close(mode);
+		const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+		expect(logged).toContain(`previous snapshot at ${path}`);
+		expect(readFileSync(path, "utf8")).toBe("broken snapshot");
+	},
+);
 
 const requestBeforeSpy = request;
 function terminalNotices(session: AgentSession) {

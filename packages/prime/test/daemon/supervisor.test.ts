@@ -611,30 +611,66 @@ it("kill during restart cannot open an unlisted worker", async () => {
 	expect(launch).toHaveBeenCalledTimes(1);
 	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 });
-it.each(["kill", "shutdown"] as const)("escalates an unresponsive worker on %s", async (verb) => {
+function unresponsiveChild() {
 	const closing = Promise.withResolvers<void>();
+	const signals: string[] = [];
 	const child = childFor((_, r) => {
 		if (r.command.type !== "close") return;
 		closing.resolve();
 		return true;
 	});
 	child.disconnect = () => Object.assign(child, { connected: false });
-	const signals: string[] = [];
 	child.kill = (signal) => {
 		signals.push(String(signal));
 		if (signal === "SIGKILL") child.emit("exit", null, signal);
 		return true;
 	};
-	await start(() => child);
+	return { child, closing: closing.promise, signals };
+}
+const timedOut = (id: string) => ({
+	code: "worker_timeout",
+	message: `Session ${id} did not close in time and was terminated; unsaved Python variables may be lost`,
+});
+it.each(["kill", "restart", "shutdown"] as const)("escalates an unresponsive worker on %s", async (verb) => {
+	const { child, closing, signals } = unresponsiveChild();
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : child));
 	const { activeSessionId } = await create();
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const result = request(verb === "kill" ? { type: verb, activeSessionId } : { type: verb });
-	await closing.promise;
+	const result = request(verb === "shutdown" ? { type: verb } : { type: verb, activeSessionId }).catch((e) => e);
+	await closing;
 	await vi.advanceTimersByTimeAsync(40_000);
-	await result;
+	expect(await result).toMatchObject(timedOut(activeSessionId));
 	expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
-	if (verb === "kill") expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
-	else await running;
+	if (verb === "shutdown") return await running;
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+	// Running the command again finishes.
+	await request({ type: verb, activeSessionId });
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: verb === "kill" ? [] : [{ activeSessionId, state: "running" }],
+	});
+});
+it("closes every other session on daemon stop when one does not close", async () => {
+	const stuck = unresponsiveChild();
+	const closed: string[] = [];
+	let launched = 0;
+	await start(() =>
+		launched++
+			? childFor((_, r) => {
+					if (r.command.type === "close") closed.push("other");
+					return undefined;
+				})
+			: stuck.child,
+	);
+	const { activeSessionId } = await create("stuck");
+	await create("other");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const result = request({ type: "shutdown" }).catch((e) => e);
+	await stuck.closing;
+	await vi.advanceTimersByTimeAsync(40_000);
+	expect(await result).toMatchObject(timedOut(activeSessionId));
+	expect(closed).toEqual(["other"]);
+	await running;
 });
 it("disposes once when IPC disconnects during close", async () => {
 	const channel = Object.assign(new EventEmitter(), { connected: true });
