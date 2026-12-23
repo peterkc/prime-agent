@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
@@ -1240,6 +1240,7 @@ describe("daemon worker supervisor monitoring", () => {
 			const admissionPath = join(root, "owners", "shutdown-admission.json");
 			const waitForEviction = scenario === "shutdown waiting for eviction";
 			const sweep = createDeferred();
+			let persistAfterProbe: MockInstance | undefined;
 			let joinedShutdown: Promise<void> | undefined;
 			let lateAttach: Promise<unknown> | undefined;
 			const recoverWorker = vi.fn(async () => {});
@@ -1287,7 +1288,10 @@ describe("daemon worker supervisor monitoring", () => {
 								} else if (waitForEviction) {
 									joinedShutdown = supervisor.shutdown(0, { kind: "archive" });
 								} else if (scenario === "guard error") {
-									probes.mockRejectedValueOnce(new Error("Registry guard timeout"));
+									probes.mockImplementationOnce(async () => {
+										persistAfterProbe = vi.spyOn(supervisor, "persistWorker");
+										throw new Error("Registry guard timeout");
+									});
 								} else if (scenario !== "no admission" && scenario !== "other session") {
 									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
 								}
@@ -1319,6 +1323,7 @@ describe("daemon worker supervisor monitoring", () => {
 				shutdown(exitCode: number, fate: { kind: "archive" }): Promise<never>;
 				attachClient(client: object, command: DaemonCommand): Promise<unknown>;
 				flipWorkerRosterEntriesInactive(worker: object): void;
+				persistWorker(worker: object): void;
 				stopWorker(worker: object, remove: boolean, force: boolean, archive: boolean): Promise<void>;
 				assertRecoveryAllowed(): Promise<void>;
 				assertServingCurrentOwnership(): Promise<void>;
@@ -1399,7 +1404,12 @@ describe("daemon worker supervisor monitoring", () => {
 					expect(persisted).not.toHaveProperty("sessionFile");
 					return;
 				}
-				if (scenario === "guard error") expect(deferred).toBeUndefined();
+				if (scenario === "guard error") {
+					expect(deferred).toBeUndefined();
+					expect(persistAfterProbe).toBeDefined();
+					expect(persistAfterProbe).not.toHaveBeenCalled();
+					expect(existing.intentionalStop).toBe(false);
+				}
 				if (scenario !== "archive" && scenario !== "guard error") {
 					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
 					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8"))).toMatchObject({

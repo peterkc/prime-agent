@@ -4843,7 +4843,10 @@ export class DaemonSupervisor {
 						if (stillRegisteredForRecovery()) this.workers.delete(workerId);
 						throw recoveryError;
 					}
-					// For other probe errors, leave retries to the caller of launchWorker.
+					// Ownership is unknown, so write nothing: the rollback stop already saved "recovering".
+					// Leave retries to the caller of launchWorker.
+					if (stillRegisteredForRecovery()) worker.intentionalStop = false;
+					throw error;
 				}
 				if (stillRegisteredForRecovery()) {
 					worker.intentionalStop = false;
