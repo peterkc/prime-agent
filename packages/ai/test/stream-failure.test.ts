@@ -69,6 +69,10 @@ describe("classifyStreamFailure", () => {
 	});
 });
 
+test("#412: matches the capitalized safeguard wording", () => {
+	expect(classifyStreamFailure("api_error", undefined, "Safeguards flagged this message")).toBe("safety");
+});
+
 describe("streamFailureFromStopReason", () => {
 	test("preserves the raw stop reason instead of a generic message", () => {
 		const error = streamFailureFromStopReason("refusal", { requestId: "req_abc" });

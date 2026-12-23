@@ -68,7 +68,7 @@ export function streamFailureMessage(info: StreamFailureInfo, detail?: string): 
 }
 
 function isClaudeSafeguardBlock(message: string | undefined): boolean {
-	return typeof message === "string" && /\bsafeguards flagged this (?:session|message)\b/.test(message);
+	return typeof message === "string" && /\bsafeguards flagged this (?:session|message)\b/i.test(message);
 }
 
 export function classifyStreamFailure(
@@ -114,6 +114,7 @@ export function classifyStreamFailure(
 export function streamFailureFromStopReason(
 	rawStopReason: string | undefined,
 	extra?: Pick<StreamFailureInfo, "requestId">,
+	detail?: string,
 ): StreamFailureError {
 	const info: StreamFailureInfo = {
 		kind: rawStopReason ? classifyStreamFailure(rawStopReason) : "unknown",
@@ -122,7 +123,7 @@ export function streamFailureFromStopReason(
 	};
 	if (info.kind === "unknown" && /malformed/i.test(rawStopReason ?? "")) info.kind = "malformed_response";
 	const message = rawStopReason
-		? streamFailureMessage(info)
+		? streamFailureMessage(info, detail)
 		: streamFailureMessage(info, "stream ended with an error and no stop reason");
 	return new StreamFailureError(message, info);
 }

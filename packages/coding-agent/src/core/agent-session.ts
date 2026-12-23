@@ -5225,6 +5225,11 @@ export class AgentSession {
 		if (!message || message.stopReason !== "error" || !message.errorMessage) {
 			return;
 		}
+		// A refusal's explanation is provider text that may read like an auth error.
+		const kind = this._getProviderStreamFailureKind(message);
+		if (kind === "refusal" || kind === "safety") {
+			return;
+		}
 		if (this._modelRegistry.hasExternalAuth(message.provider) || !isLikelyAuthenticationError(message.errorMessage)) {
 			return;
 		}
@@ -16272,16 +16277,55 @@ export class AgentSession {
 	 * A turn that ended in a plain error after the wake's probe consumed the
 	 * marker is neither a resume nor a re-park: the park would sit `waking` with
 	 * no timer or job left, never resuming. Re-arm the wake (bounded) instead,
-	 * or drop the park once the retries are spent. A marker still queued owns
-	 * the resume, so an error from another turn must not re-arm under it.
+	 * or drop the park once the retries are spent. A marker still queued owns the
+	 * resume, so an error from another turn must not re-arm under it.
+	 *
+	 * A permanent failure of the turn that received the marker ends the park at
+	 * once, since another wake would fail the same way. That holds even when an
+	 * unrelated error re-armed the wake meanwhile.
 	 */
 	private async _handleErroredQuotaParkProbe(message: AssistantMessage): Promise<void> {
 		const park = this._quotaPark;
-		if (message.stopReason !== "error" || park?.waking !== true || this._hasQueuedQuotaResumeMarker()) {
+		if (message.stopReason !== "error" || !park) {
+			return;
+		}
+		// No quick retry is left here, so an auth failure is final even when none was allowed.
+		const permanent =
+			this._isStructuredPermanentProviderRetryExhausted(message) || this._isConcreteProviderAuthFailure(message);
+		if (permanent && this._receivedQuotaResumeMarker(message)) {
+			await this._endQuotaPark("wake-error");
+			return;
+		}
+		if (park.waking !== true || this._hasQueuedQuotaResumeMarker()) {
 			return;
 		}
 		park.waking = false;
 		await this._recoverQuotaParkWake("wake-error");
+	}
+
+	/** Whether the failed turn got the resume marker: it sits between the previous assistant message and the failure. */
+	private _receivedQuotaResumeMarker(failed: AssistantMessage): boolean {
+		const messages = this.agent.state.messages;
+		// A failed overflow recovery has already removed the failed message, which was last.
+		const at = messages.lastIndexOf(failed);
+		for (let index = (at === -1 ? messages.length : at) - 1; index >= 0; index -= 1) {
+			const message = messages[index];
+			if (message.role === "assistant") break;
+			if (
+				message.role === "user" &&
+				normalizeMessageContent(message.content).text.includes(QUOTA_RESUME_MARKER_TEXT)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Give up the park without a resume, so neither a wake nor a restart brings it back. */
+	private async _endQuotaPark(outcome: "wake-failed" | "wake-aborted" | "wake-error"): Promise<void> {
+		await this._cancelQuotaParkWake(this._quotaPark);
+		this._quotaPark = undefined;
+		this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
 	}
 
 	/**
@@ -16297,9 +16341,7 @@ export class AgentSession {
 		}
 		const retries = (park.wakeRetries ?? 0) + 1;
 		if (retries > QUOTA_WAKE_MAX_RETRIES) {
-			await this._cancelQuotaParkWake(park);
-			this._quotaPark = undefined;
-			this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
+			await this._endQuotaPark(outcome);
 			return;
 		}
 		park.wakeRetries = retries;

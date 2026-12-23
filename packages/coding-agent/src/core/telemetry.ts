@@ -9,6 +9,7 @@ import type { AgentSession, AgentSessionEvent } from "./agent-session.js";
 import type { AgentExecutionMode } from "./agent-session-config.js";
 import type { AuthCredential, AuthStatus } from "./auth-storage.js";
 import { platformFidelity } from "./platform-fidelity.js";
+import { providerStreamFailureKind } from "./provider-retry.js";
 import type { SettingsManager } from "./settings-manager.js";
 import { isBuiltinSlashCommandName, resolveBuiltinSlashCommandName } from "./slash-commands.js";
 
@@ -544,6 +545,8 @@ function errorCategory(message: AssistantMessage | undefined): string | null {
 	if (!message || message.stopReason !== "error") {
 		return null;
 	}
+	const kind = providerStreamFailureKind(message);
+	if (kind === "refusal" || kind === "safety") return "other";
 	const error = message.errorMessage?.toLowerCase() ?? "";
 	if (/\b401\b|\b403\b|auth|api.?key|credential|unauthori[sz]ed|forbidden/.test(error)) {
 		return "authentication";

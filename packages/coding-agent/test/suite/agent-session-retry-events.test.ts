@@ -37,7 +37,9 @@ function normalizeEventOrder(events: Harness["events"]): string[] {
 	return normalized;
 }
 
-function structuredProviderFailure(kind: "auth" | "invalid_request" | "refusal" | "permission"): AssistantMessage {
+function structuredProviderFailure(
+	kind: "auth" | "invalid_request" | "refusal" | "permission" | "safety" | "malformed_response",
+): AssistantMessage {
 	return {
 		...fauxAssistantMessage("", {
 			stopReason: "error",
@@ -1064,15 +1066,153 @@ describe("AgentSession retry and event characterization", () => {
 		expect(refusedHarness.session.isQuotaParked).toBe(false);
 	});
 
+	it.each([
+		{ kind: "refusal" as const, retries: 3, calls: 2 },
+		{ kind: "auth" as const, retries: 3, calls: 3 },
+		{ kind: "auth" as const, retries: 0, calls: 2 },
+	])("#413: a permanent probe failure ends the park: $kind, $retries retries", async ({ kind, retries, calls }) => {
+		const { retry } = parkSettings({ maxPauseMs: 2_000 });
+		const settings = { retry: { ...retry, maxRetries: retries } };
+		const harness = await parkHarness(settings, true);
+		const failures = Array.from({ length: calls - 1 }, () => structuredProviderFailure(kind));
+		harness.setResponses([farReset(), ...failures, fauxAssistantMessage("unused")]);
+		await promptParked(harness, "do the work");
+
+		const probeEnded = waitFor(harness, () => harness.eventsOfType("agent_end").length >= calls);
+		await fireQuotaWake(harness);
+		await probeEnded;
+		await (harness.session as unknown as QuotaParkInternals)._agentEventQueue;
+
+		expect([harness.session.isQuotaParked, harness.faux.state.callCount]).toEqual([false, calls]);
+		const jobsPath = join(harness.sessionManager.getSessionArtifactDir()!, "scheduled-jobs.json");
+		const { jobs } = JSON.parse(readFileSync(jobsPath, "utf-8")) as { jobs: Array<{ status: string }> };
+		expect(jobs.filter((job) => job.status === "active")).toEqual([]);
+		expect(quotaEntries(harness, "provider_quota_resume").map((entry) => entry.outcome)).toEqual(["wake-error"]);
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			errorMessage: expect.stringContaining(`provider ${kind} failure`),
+		});
+		const restarted = await createHarness({ existingSessionFile: harness.session.sessionFile!, settings });
+		harnesses.push(restarted);
+		expect(restarted.session.isQuotaParked).toBe(false);
+	});
+
+	// A restart past the wake time: the durable job owns the wake and its marker is not delivered yet.
+	const restoreOverduePark = async (): Promise<Harness> => {
+		const settings = parkSettings({ maxPauseMs: 60_000 });
+		const harness = await parkHarness(settings, true);
+		harness.setResponses([farReset()]);
+		await promptParked(harness, "do the work");
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.setSystemTime(quotaPark(harness)!.resumeAtMs + 1);
+		const restored = await createHarness({ existingSessionFile: harness.session.sessionFile!, settings });
+		harnesses.push(restored);
+		return restored;
+	};
+
+	it.each([
+		{ turn: "succeeds", response: fauxAssistantMessage("recovered"), outcome: "wake" },
+		{ turn: "is refused", response: structuredProviderFailure("refusal"), outcome: "wake-error" },
+		{
+			turn: "overflows and cannot compact",
+			response: {
+				...structuredProviderFailure("invalid_request"),
+				errorMessage: "prompt is too long: 213462 tokens > 200000 maximum",
+			},
+			outcome: "wake-error",
+		},
+	])("#413: an unrelated refusal keeps the wake, then the marker turn $turn", async ({ response, outcome }) => {
+		const harness = await restoreOverduePark();
+		harness.setResponses([structuredProviderFailure("refusal"), response]);
+		const internals = harness.session as unknown as QuotaParkInternals;
+
+		await harness.session.prompt("unrelated");
+		await internals._agentEventQueue;
+		expect(harness.session.isQuotaParked).toBe(true);
+		const job = readQuotaWakeJob(harness, quotaPark(harness)?.jobId);
+		expect(job?.status).toBe("active");
+
+		// A failing marker arrives as a delivered job prompt, while the re-armed park is not `waking`.
+		if (outcome === "wake") await fireQuotaWake(harness);
+		else await harness.session.prompt(job!.prompt);
+		await waitFor(harness, () => !harness.session.isQuotaParked);
+		expect(quotaEntries(harness, "provider_quota_resume").map((entry) => entry.outcome)).toEqual([outcome]);
+	});
+
+	it("#413: an unrelated refusal keeps the park after the marker turn failed temporarily", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		const malformed = structuredProviderFailure("malformed_response");
+		const refusal = structuredProviderFailure("refusal");
+		harness.setResponses([farReset(), malformed, malformed, malformed, malformed, refusal]);
+		await promptParked(harness, "do the work");
+		const probeEnded = waitForRetryEnds(harness, 2);
+		await fireQuotaWake(harness);
+		await probeEnded;
+		await (harness.session as unknown as QuotaParkInternals)._agentEventQueue;
+
+		await harness.session.prompt("unrelated");
+		await (harness.session as unknown as QuotaParkInternals)._agentEventQueue;
+
+		expect([harness.session.isQuotaParked, harness.faux.state.callCount]).toEqual([true, 6]);
+		expect(readQuotaWakeJob(harness, quotaPark(harness)?.jobId)?.status).toBe("active");
+	});
+
+	it.each(["refusal", "safety"] as const)("#412: adds no /login guidance to a %s", async (kind) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([{ ...structuredProviderFailure(kind), errorMessage: "Declined: access denied" }]);
+
+		await harness.session.prompt("test");
+
+		expect(harness.session.messages.at(-1)).toMatchObject({ errorMessage: "Declined: access denied" });
+	});
+
+	it("#413: keeps the park when another turn fails permanently while the resume marker is queued", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }));
+		const sideStarted = createDeferred();
+		const sideRelease = createDeferred();
+		const probeStarted = createDeferred();
+		const probeRelease = createDeferred();
+		harness.setResponses([
+			farReset(),
+			async () => {
+				sideStarted.resolve();
+				await sideRelease.promise;
+				return structuredProviderFailure("refusal");
+			},
+			async () => {
+				probeStarted.resolve();
+				await probeRelease.promise;
+				return fauxAssistantMessage("recovered");
+			},
+		]);
+		await promptParked(harness, "do the work");
+
+		const side = harness.session.prompt("side question");
+		await sideStarted.promise;
+		await fireQuotaWake(harness);
+		sideRelease.resolve();
+		await probeStarted.promise;
+		expect([harness.session.isQuotaParked, quotaPark(harness)?.waking]).toEqual([true, true]);
+		expect(quotaEntries(harness, "provider_quota_resume")).toEqual([]);
+		const resumed = waitFor(harness, () => !harness.session.isQuotaParked);
+		probeRelease.resolve();
+		await Promise.all([side, resumed]);
+	});
+
 	it("re-arms the wake when the resume probe dies a plain error", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
-		harness.setResponses([farReset(), structuredProviderFailure("invalid_request")]);
+		// A temporary failure that outlasts the quick retries (maxRetries 3).
+		const malformed = structuredProviderFailure("malformed_response");
+		harness.setResponses([farReset(), malformed, malformed, malformed, malformed]);
 		await promptParked(harness, "do the work");
 		const parkedAtMs = quotaPark(harness)?.resumeAtMs ?? 0;
 
 		// The wake was consumed and the probe errored: without a re-arm the park
 		// sits `waking` with no timer or job left, and the session never resumes.
-		const probeEnded = waitFor(harness, () => harness.eventsOfType("agent_end").length >= 2);
+		const probeEnded = waitForRetryEnds(harness, 2);
 		const errored = assistantTurns(harness);
 		await fireQuotaWake(harness);
 		expect((await errored()).stopReason).toBe("error");

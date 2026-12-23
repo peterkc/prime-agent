@@ -306,6 +306,31 @@ describe("agent telemetry aggregation", () => {
 		expect(sink.flushCount).toBe(1);
 	});
 
+	it.each(["refusal", "safety"])("#412: does not report a %s as an authentication error", (kind) => {
+		const sink = new FakeTelemetrySink();
+		const fakeSession = new FakeAgentSession();
+		installAgentTelemetry(fakeSession as unknown as AgentSession, {
+			agentDir: "/not-used",
+			settingsManager: SettingsManager.inMemory(),
+			executionMode: "interactive",
+			sink,
+		});
+		const assistant: AssistantMessage = {
+			...assistantMessage(),
+			stopReason: "error",
+			errorMessage: "Declined: access forbidden",
+			diagnostics: [{ type: "provider_stream_failure", timestamp: 1, details: { kind } }],
+		};
+
+		fakeSession.emit({ type: "agent_start" });
+		fakeSession.emit({ type: "message_end", message: assistant });
+		fakeSession.emit({ type: "agent_end", messages: [assistant] });
+		fakeSession.dispose();
+
+		const run = sink.events.find((event) => event.name === "agent run completed");
+		expect(run?.properties.error_category).toBe("other");
+	});
+
 	it("awaits the final telemetry flush during async session disposal", async () => {
 		const sink = new FakeTelemetrySink();
 		const fakeSession = new FakeAgentSession();

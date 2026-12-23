@@ -539,7 +539,7 @@ describe("rlm.collect typed fan-in", () => {
 					type,
 					data,
 				) {
-					if (type === "provider_quota_park") throw appendError;
+					if (type === "provider_quota_resume") throw appendError;
 					return appendCustomEntry.call(this, type, data);
 				});
 				const retryStarted = deferred<number>();
@@ -594,8 +594,8 @@ describe("rlm.collect typed fan-in", () => {
 		await checkFirstRunQuotaWake();
 	});
 
-	it("peterkc/prime-agent#426 settles a quota wake retry when the park append throws", async () => {
-		await checkFirstRunQuotaWake(new Error("Could not append quota park: disk full"));
+	it("peterkc/prime-agent#426 settles a quota wake retry when the resume entry append throws", async () => {
+		await checkFirstRunQuotaWake(new Error("Could not append quota resume: disk full"));
 	});
 
 	it("peterkc/prime-agent#426 lists a failed first run from the durable registry after restart", async () => {
