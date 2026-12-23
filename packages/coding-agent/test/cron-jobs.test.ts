@@ -1,4 +1,6 @@
+import type * as FsModule from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
@@ -15,6 +17,7 @@ import {
 	resolveHeartbeatStreamingBehavior,
 	SESSION_SCHEDULED_JOBS_FILENAME,
 	shouldDeferHeartbeatCronJob,
+	waitForCronJobsStateLocks,
 } from "../src/core/cron-jobs.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
@@ -1741,5 +1744,222 @@ describe("AgentCronJobStore mutation locks", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("scheduled-jobs lock at daemon exit (#381)", () => {
+	const tempDirs: string[] = [];
+	// The module instance proper-lockfile itself uses.
+	const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof FsModule;
+	const heldSteps: Array<() => void> = [];
+	const startedWork: Promise<unknown>[] = [];
+
+	afterEach(async () => {
+		// After a failed assertion, work still in progress must end before the real process.exit is back.
+		for (const release of heldSteps.splice(0)) release();
+		await Promise.allSettled(startedWork.splice(0));
+		vi.restoreAllMocks();
+		for (const dir of tempDirs.splice(0)) {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	interface ExitInternals {
+		cronStore: AgentCronJobStore;
+		cronScheduler: AgentCronScheduler;
+		autoReloadScheduler: { stop(): Promise<void> };
+		runCronJob(job: AgentCronJob): Promise<undefined>;
+		shutdown(exitCode: number): Promise<never>;
+	}
+
+	function track<T>(work: Promise<T>): Promise<T> {
+		startedWork.push(work);
+		return work;
+	}
+
+	const shutDown = (daemon: ExitInternals) => track(expect(daemon.shutdown(0)).rejects.toThrow("process exit"));
+
+	/** Holds the nth lock acquisition after its mkdir, before proper-lockfile has registered the lock. */
+	function holdLockAcquisition(nth: number): { held: Promise<void>; release: () => void } {
+		let markHeld = () => {};
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			markHeld = resolve;
+		});
+		const released = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		heldSteps.push(release);
+		const mkdir = lockFs.mkdir;
+		let acquisitions = 0;
+		vi.spyOn(lockFs, "mkdir").mockImplementation(((path: string, callback: (error: Error | null) => void) => {
+			mkdir(path, (error) => {
+				if (error || ++acquisitions !== nth) return callback(error);
+				markHeld();
+				void released.then(() => callback(null));
+			});
+		}) as typeof lockFs.mkdir);
+		return { held, release };
+	}
+
+	const settle = async () => {
+		for (let turn = 0; turn < 5; turn++) await new Promise<void>((resolve) => setImmediate(resolve));
+	};
+
+	const jobInput = (scheduleText: string) => ({
+		activeSessionId: "active-1",
+		sessionId: "session-1",
+		sessionFile: "/tmp/session.jsonl",
+		cwd: "/tmp/project",
+		scheduleText,
+		prompt: "scheduled work",
+		now: new Date(Date.now() - 120_000),
+	});
+
+	async function exitFixture(scheduleText = "in 1m") {
+		const root = makeTempDir(tempDirs);
+		const daemon = new AgentDaemon(join(root, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		}) as unknown as ExitInternals;
+		const job = await daemon.cronStore.create(jobInput(scheduleText));
+		const runJob = vi.spyOn(daemon, "runCronJob").mockResolvedValue(undefined);
+		// A real exit never returns; throwing keeps shutdown from running on past it.
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new Error("process exit");
+		});
+		return { daemon, job, runJob, exit, storePath: join(root, "cron-jobs.json") };
+	}
+
+	// The scheduler's lock acquisitions in order: startup recovery, claim, result write.
+	it.each([
+		["startup recovery", 1, 1],
+		["a claim", 2, 1],
+		["a result write", 3, 1],
+		["a claim, with a second shutdown request", 2, 2],
+	])("#381 exits only after the lock is released by %s", async (_name, nth, requests) => {
+		const { daemon, exit, storePath } = await exitFixture();
+		const probe = holdLockAcquisition(nth);
+		daemon.cronScheduler.start();
+		await probe.held;
+
+		const shutdowns: Promise<void>[] = [];
+		for (let request = 0; request < requests; request++) {
+			shutdowns.push(shutDown(daemon));
+			await settle();
+		}
+		expect(exit).not.toHaveBeenCalled();
+
+		probe.release();
+		await Promise.all(shutdowns);
+		expect(exit).toHaveBeenCalledTimes(requests);
+		expect(existsSync(`${storePath}.lock`)).toBe(false);
+		await expect(new AgentCronJobStore(storePath).create(jobInput("every 5m"))).resolves.toBeDefined();
+	});
+
+	it.each([
+		["a command write", (store: AgentCronJobStore) => store.create(jobInput("every 5m"))],
+		[
+			"the write that follows a recovery",
+			(store: AgentCronJobStore) =>
+				store.recoverInterruptedDispatches().then(() => store.create(jobInput("every 5m"))),
+		],
+	])("#381 exits only after %s outside the scheduler released its lock", async (_name, write) => {
+		const { daemon, exit } = await exitFixture();
+		let written = false;
+		let writtenAtExit: boolean | undefined;
+		exit.mockImplementation(() => {
+			writtenAtExit = written;
+			throw new Error("process exit");
+		});
+		const probe = holdLockAcquisition(1);
+		const writing = track(
+			write(daemon.cronStore).then(() => {
+				written = true;
+			}),
+		);
+		await probe.held;
+
+		const shutdown = shutDown(daemon);
+		await settle();
+		expect(exit).not.toHaveBeenCalled();
+
+		probe.release();
+		await Promise.all([shutdown, writing]);
+		expect(writtenAtExit).toBe(true);
+	});
+
+	it("#381 claims nothing once shutdown began, so the next start runs the job once", async () => {
+		const { daemon, job, runJob, storePath } = await exitFixture();
+		const probe = holdLockAcquisition(2);
+		daemon.cronScheduler.start();
+		await probe.held;
+		// An active auto reload keeps shutdown waiting while the claim gets its lock.
+		let endAutoReload = () => {};
+		const autoReloadEnded = new Promise<void>((resolve) => {
+			endAutoReload = resolve;
+		});
+		heldSteps.push(endAutoReload);
+		vi.spyOn(daemon.autoReloadScheduler, "stop").mockReturnValue(autoReloadEnded);
+
+		const shutdown = shutDown(daemon);
+		probe.release();
+		await waitForCronJobsStateLocks();
+
+		const store = new AgentCronJobStore(storePath);
+		expect(runJob).not.toHaveBeenCalled();
+		expect(store.list()).toEqual([job]);
+
+		endAutoReload();
+		await shutdown;
+
+		let markRecorded = () => {};
+		const recorded = new Promise<void>((resolve) => {
+			markRecorded = resolve;
+		});
+		const record = store.recordDispatchResult.bind(store);
+		vi.spyOn(store, "recordDispatchResult").mockImplementation(async (...args) => {
+			const updated = await record(...args);
+			markRecorded();
+			return updated;
+		});
+		const nextRunJob = vi.fn(async () => undefined);
+		const next = new AgentCronScheduler(store, { runJob: nextRunJob });
+		next.start();
+		await recorded;
+		next.stop();
+		expect(store.list()[0]).toMatchObject({ status: "completed", runCount: 1 });
+		expect(nextRunJob).toHaveBeenCalledOnce();
+	});
+
+	it("#381 does not delay the exit for a running job", async () => {
+		const { daemon, runJob, exit } = await exitFixture();
+		let markRunning = () => {};
+		const running = new Promise<void>((resolve) => {
+			markRunning = resolve;
+		});
+		runJob.mockImplementation(() => {
+			markRunning();
+			return new Promise<never>(() => {});
+		});
+		daemon.cronScheduler.start();
+		await running;
+
+		await expect(daemon.shutdown(0)).rejects.toThrow("process exit");
+
+		expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+	});
+
+	it("#381 exits at once when the scheduler is idle", async () => {
+		const { daemon, exit } = await exitFixture("every 1h");
+		await daemon.cronStore.cancel(daemon.cronStore.list()[0]!.id);
+		daemon.cronScheduler.start();
+		await waitForCronJobsStateLocks();
+
+		await expect(daemon.shutdown(0)).rejects.toThrow("process exit");
+
+		expect(exit).toHaveBeenCalledExactlyOnceWith(0);
 	});
 });

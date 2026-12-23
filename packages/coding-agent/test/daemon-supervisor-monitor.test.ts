@@ -1921,7 +1921,7 @@ describe("daemon worker supervisor monitoring", () => {
 			expect(existsSync(lock)).toBe(false);
 			throw exited;
 		});
-		vi.useFakeTimers();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		try {
 			await expect(daemon.checkSupervisorAvailability(socket)).rejects.toBe(exited);
 			expect(exit).toHaveBeenCalledExactlyOnceWith(0);

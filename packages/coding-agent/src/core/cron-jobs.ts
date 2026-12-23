@@ -749,9 +749,10 @@ export class AgentCronJobStore {
 		return this.readJobs().filter((job) => isDueJob(job, now));
 	}
 
-	async claimDue(dueAt = new Date(), claimedAt = dueAt): Promise<AgentCronDispatch[]> {
+	/** `mayClaim` is read under the state lock: false claims nothing, so due jobs stay due. */
+	async claimDue(dueAt = new Date(), claimedAt = dueAt, mayClaim = () => true): Promise<AgentCronDispatch[]> {
 		const { dispatches } = await this.mutateStates((state) => ({
-			dispatches: claimDueInState(state, dueAt, claimedAt),
+			dispatches: mayClaim() ? claimDueInState(state, dueAt, claimedAt) : [],
 			results: [] as AgentCronDispatch[],
 		}));
 		return dispatches;
@@ -1088,7 +1089,7 @@ export class AgentCronScheduler {
 				this.unrecordedResults.delete(dispatchId);
 			}
 			if (this.stopped && this.hasStarted) return 0;
-			claimedDispatches = await this.store.claimDue(now, this.now());
+			claimedDispatches = await this.store.claimDue(now, this.now(), () => !(this.stopped && this.hasStarted));
 			for (const dispatch of claimedDispatches) {
 				dispatches.push({ dispatch, endDispatch: this.hooks.beginDispatch?.(dispatch) });
 			}
@@ -1663,12 +1664,32 @@ async function acquireCronJobsLock(path: string): Promise<() => Promise<void>> {
 	throw new Error(`Could not coordinate scheduled jobs: ${path}`);
 }
 
+/** One entry per `withCronJobsStateLocks` call that has not released its locks yet. */
+const stateLockCalls = new Set<Promise<void>>();
+
+/**
+ * Resolves once no state lock is held or being acquired. A process that exits right
+ * after, without another await, leaves no lock directory behind.
+ */
+export async function waitForCronJobsStateLocks(): Promise<void> {
+	do {
+		await Promise.all(stateLockCalls);
+		// A caller may start its next call from a continuation; let those run before looking again.
+		await new Promise((resolveTurn) => setImmediate(resolveTurn));
+	} while (stateLockCalls.size > 0);
+}
+
 /**
  * Serialize a read-modify-write against other processes: acquisition retries
  * asynchronously, and the critical section runs synchronously once held.
  */
 async function withCronJobsStateLocks<T>(paths: readonly string[], action: () => T): Promise<T> {
 	const releases: Array<() => Promise<void>> = [];
+	let endCall = () => {};
+	const call = new Promise<void>((resolveCall) => {
+		endCall = resolveCall;
+	});
+	stateLockCalls.add(call);
 	try {
 		for (const path of [...new Set(paths)].sort()) {
 			releases.push(await acquireCronJobsLock(path));
@@ -1678,6 +1699,8 @@ async function withCronJobsStateLocks<T>(paths: readonly string[], action: () =>
 		for (const release of releases.reverse()) {
 			await release().catch(() => undefined);
 		}
+		stateLockCalls.delete(call);
+		endCall();
 	}
 }
 

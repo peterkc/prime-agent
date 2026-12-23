@@ -99,6 +99,7 @@ import {
 	RUN_DUE_RETRY_MS,
 	resolveHeartbeatStreamingBehavior,
 	shouldDeferHeartbeatCronJob,
+	waitForCronJobsStateLocks,
 } from "../../core/cron-jobs.js";
 import { type GoalEditorUi, isGoalStatusCommand } from "../../core/goals.js";
 import { stopKernelSetupOnExit } from "../../core/kernel/bootstrap.js";
@@ -9179,9 +9180,11 @@ export class AgentDaemon {
 	private async shutdown(exitCode: number): Promise<never> {
 		if (this.shuttingDown) {
 			await this.autoReloadScheduler.stop();
+			await waitForCronJobsStateLocks();
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
+		this.cronScheduler.stop();
 		this.peerAdmissionsFenced = true;
 		this.peerGrants.clear();
 		this.supervisorLinkInstance?.close();
@@ -9210,7 +9213,6 @@ export class AgentDaemon {
 		for (const cleanup of this.signalCleanupHandlers) {
 			cleanup();
 		}
-		this.cronScheduler.stop();
 		for (const state of [...this.sessions.values()]) {
 			await this.closeSession(state, closingReason);
 		}
@@ -9225,6 +9227,8 @@ export class AgentDaemon {
 			}
 			this.server.close(() => resolveClose());
 		});
+		// Last, so no await separates it from the exit: an exit inside a lock acquisition leaves the lock behind.
+		await waitForCronJobsStateLocks();
 		this.cleanupSocketPath();
 		process.exit(exitCode);
 	}
