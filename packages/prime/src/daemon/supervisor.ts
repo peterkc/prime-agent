@@ -201,6 +201,8 @@ export async function supervise(
 	const transport = withResolvedLocations(locations, () => selectMessageTransport(locations.agent.path));
 	const mesh = transport.kind === "cotal" ? new CotalMesh(transport, path) : undefined;
 	const roots = new Map<string, Root>();
+	// A new root joins `roots` only once its worker has opened. Until then it owns its name and worker here.
+	const creating = new Set<Root>();
 	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
 	let stopping = false;
@@ -220,7 +222,7 @@ export async function supervise(
 	};
 	function nameConflict(root: Root, name: string) {
 		const key = name.toLowerCase();
-		for (const existing of roots.values()) {
+		for (const existing of [...roots.values(), ...creating]) {
 			if (existing !== root && normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
 				return new DaemonError(
 					"session_name_in_use",
@@ -291,7 +293,7 @@ export async function supervise(
 		});
 	}
 	async function open(root: Root, mode: OpenMode, recovering?: true): Promise<RootWorker> {
-		if (stopping || root.removing || roots.get(root.descriptor.activeSessionId) !== root)
+		if (stopping || root.removing || (roots.get(root.descriptor.activeSessionId) !== root && !creating.has(root)))
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
 		if (root.worker) return Promise.resolve(root.worker);
@@ -577,19 +579,25 @@ export async function supervise(
 			// A starting root already owns its requested name. Check and insert before awaiting worker open.
 			const conflict = name ? nameConflict(root, name) : undefined;
 			if (conflict) throw conflict;
-			roots.set(id, root);
+			creating.add(root);
 			let worker: RootWorker;
 			try {
 				worker = await open(root, command.sessionPath ? "import" : "create");
+				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
+				roots.set(id, root);
 				persist();
 			} catch (error) {
-				roots.delete(id);
+				// Cleanup failures must not replace the create error. A save can fail after it replaced the file.
 				try {
-					persist();
-				} finally {
-					if (root.worker || root.meshClosing) await close(root).catch(() => {});
+					if (roots.delete(id)) persist();
+				} catch (cleanup) {
+					console.error(`Cannot remove ${id} from the roster: ${String(cleanup)}`);
 				}
+				// close() terminates the worker even when it reports a failure.
+				await close(root).catch(() => {});
 				throw error;
+			} finally {
+				creating.delete(root);
 			}
 			if (command.message) {
 				try {
@@ -741,7 +749,7 @@ export async function supervise(
 	} finally {
 		stopping = true;
 		process.off("SIGTERM", stop);
-		const results = await Promise.allSettled(Array.from(roots.values(), close));
+		const results = await Promise.allSettled([...roots.values(), ...creating].map(close));
 		if (mesh) results.push(...(await Promise.allSettled([mesh.close()])));
 		// The socket belongs to the lease holder: remove it before releasing, and only while still holding.
 		let held = published;

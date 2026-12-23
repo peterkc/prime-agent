@@ -249,6 +249,20 @@ describe("hosted roots", () => {
 		expect(SessionManager.open(original.sessionPath).getSessionName()).toBe("beta");
 	});
 
+	it("releases the transcript lease when an opened create cannot be saved", async () => {
+		const roster = join(f.agent, "daemon", "roster.json");
+		const { activeSessionId: original, sessionPath } = await f.create();
+		await request({ type: "kill", activeSessionId: original });
+		// A folder in the roster's place fails the save that publishes the opened root.
+		rmSync(roster);
+		mkdirSync(roster);
+		await expect(f.create({ sessionPath })).rejects.toMatchObject({ code: "EISDIR" });
+		expect(existsSync(`${sessionPath}.lock`)).toBe(false);
+		rmSync(roster, { recursive: true });
+		const { activeSessionId } = await f.create({ sessionPath });
+		expect(JSON.parse(readFileSync(roster, "utf8"))).toMatchObject([{ activeSessionId }]);
+	});
+
 	it("rejects an unknown create model without a transcript", async () => {
 		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
 			code: "unknown_model",

@@ -22,6 +22,7 @@ import * as cotal from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { failure, request, socketPath, type WorkerRequest, workerLocationFrame } from "../../src/daemon/protocol.ts";
+import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
@@ -430,6 +431,130 @@ it("persists removal of a failed concurrent create before next start", async () 
 	await running;
 	await start();
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: good.activeSessionId }] });
+});
+// Holds one root's open until the test answers it, and records whether its worker was closed and released.
+function heldOpenChild() {
+	const opening = Promise.withResolvers<{ id: string; succeed: () => void }>();
+	const commands: string[] = [];
+	const child = childFor((ch, r) => {
+		commands.push(r.command.type);
+		if (r.command.type !== "open") return;
+		opening.resolve({
+			id: r.command.descriptor.activeSessionId,
+			succeed: () => ch.emit("message", { id: r.id, success: true, data: {} }),
+		});
+		return true;
+	});
+	return { child, opening: opening.promise, commands };
+}
+it("neither saves nor lists a root that is still opening", async () => {
+	const held = heldOpenChild();
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : held.child));
+	const first = create("first");
+	const open = await held.opening;
+	try {
+		const { activeSessionId } = await create("second");
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ activeSessionId }]);
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toHaveLength(1);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId }] });
+		await expect(request({ type: "kill", activeSessionId: open.id })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+		});
+	} finally {
+		open.succeed();
+		await first;
+	}
+	const names = [{ name: "second" }, { name: "first" }];
+	expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject(names);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: names });
+});
+it.each(["answers", "fails", "never answers"] as const)(
+	"releases the worker and keeps the create error when the roster cannot be saved and close %s",
+	async (close) => {
+		const closing = Promise.withResolvers<void>();
+		const child = childFor((ch, r) => {
+			if (r.command.type !== "close") return;
+			closing.resolve();
+			if (close === "never answers") return true;
+			if (close === "answers") return;
+			ch.emit("message", { id: r.id, success: false, code: "close_failed", error: "fixture" });
+			return true;
+		});
+		if (close === "never answers") {
+			child.disconnect = () => Object.assign(child, { connected: false });
+			child.kill = (signal) => {
+				if (signal === "SIGKILL") child.emit("exit", null, signal);
+				return true;
+			};
+		}
+		let launched = 0;
+		await start(() => (launched++ ? childFor() : child));
+		// A folder in the roster's place makes both the publishing save and any later save fail.
+		mkdirSync(roster());
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const failed = create("lead").catch((e) => e);
+		await closing.promise;
+		if (close === "never answers") await vi.advanceTimersByTimeAsync(40_000);
+		expect(await failed).toMatchObject({ code: "EISDIR" });
+		expect(child.connected).toBe(false);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		rmSync(roster(), { recursive: true });
+		const { activeSessionId } = await create("lead");
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ activeSessionId }]);
+	},
+);
+it("removes the row when a save fails after it replaced the roster", async () => {
+	await start();
+	const write = storage.writeAtomic;
+	const spy = vi.spyOn(storage, "writeAtomic").mockImplementationOnce((path, data) => {
+		write(path, data);
+		throw new Error("injected directory sync failure");
+	});
+	try {
+		await expect(create()).rejects.toMatchObject({ message: "injected directory sync failure" });
+	} finally {
+		spy.mockRestore();
+	}
+	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+});
+it("releases the worker and the name when an open fails", async () => {
+	const child = childFor((ch, r) => {
+		if (r.command.type !== "open") return;
+		ch.emit("message", { id: r.id, success: false, code: "open_failed", error: "fixture" });
+		return true;
+	});
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : child));
+	await expect(create("lead")).rejects.toMatchObject({ code: "open_failed" });
+	expect(child.connected).toBe(false);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+	const { activeSessionId } = await create("lead");
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId }] });
+});
+it("reaps a root that is still opening on daemon stop, without saving it", async () => {
+	const held = heldOpenChild();
+	await start(() => held.child);
+	const first = create().catch((e) => e);
+	const open = await held.opening;
+	const c = await wire(socketPath());
+	try {
+		c.send("stop", { type: "shutdown" });
+		c.send("barrier", { type: "list" });
+		expect(await c.read()).toMatchObject({ id: "barrier", code: "command_not_dispatched" });
+		// The daemon waits for the opening root, so it still owns its socket.
+		expect(existsSync(socketPath())).toBe(true);
+		open.succeed();
+		expect(await c.read()).toMatchObject({ id: "stop", success: true, data: { stopped: true } });
+	} finally {
+		open.succeed();
+		c.close();
+		await running;
+	}
+	expect(held.commands).toEqual(["open", "close"]);
+	expect(held.child.connected).toBe(false);
+	expect(existsSync(roster())).toBe(false);
+	await first;
 });
 function writeRoster(ids: string[]) {
 	mkdirSync(join(dir, "daemon"));
