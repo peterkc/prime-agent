@@ -184,6 +184,14 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 ]);
 
 /**
+ * A Claude safeguard block can arrive as a server, rate-limit or overload error. A retry does not clear it, so
+ * neither retry policy repeats it. The pattern is case sensitive, unlike the lists above.
+ */
+export function isClaudeSafeguardBlock(errorMessage: string): boolean {
+	return /\bsafeguards flagged this (?:session|message)\b/.test(errorMessage);
+}
+
+/**
  * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
  * `maxAgentDelayMs` caps each computed delay and defaults to 60 seconds.
  * Matches `settings.retry` (`enabled`, `maxRetries`, `baseDelayMs`, `maxAgentDelayMs`) in coding-agent; kept
@@ -329,6 +337,7 @@ export async function retryAssistantCall(
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
+	if (isClaudeSafeguardBlock(errorMessage)) return false;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

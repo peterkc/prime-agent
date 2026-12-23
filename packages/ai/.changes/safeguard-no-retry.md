@@ -1,0 +1,1 @@
+- Fixed Claude safeguard blocks being retried as server, rate-limit or overload errors. The error still shows Claude’s message.

@@ -5,6 +5,7 @@ import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { transformMessages } from "../src/api/transform-messages.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import type { Api, Model, ToolCall } from "../src/types.ts";
+import { retryAssistantCall } from "../src/utils/retry.ts";
 
 function createSseResponse(events: Array<{ event: string; data: string }>): Response {
 	const body = events.map(({ event, data }) => `event: ${event}\ndata: ${data}\n`).join("\n");
@@ -733,4 +734,61 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
 	});
+});
+
+// Regression for peterkc/prime-agent#410.
+describe("Claude safeguard block", () => {
+	const block = "API Error: Opus 5.6's safeguards flagged this session (https://www.anthropic.com/legal/aup).";
+	const errorBody = (message: string) => JSON.stringify({ type: "error", error: { type: "api_error", message } });
+
+	// Two request retries and two turn retries, each turn on a fresh adapter stream.
+	async function runTurns(respond: () => Response) {
+		let requests = 0;
+		let turns = 0;
+		const result = await retryAssistantCall(
+			() => {
+				turns++;
+				return streamAnthropic(
+					getModel("anthropic", "claude-haiku-4-5"),
+					normalizeContext({ messages: [{ role: "user", content: "Hello", timestamp: 1 }] }),
+					{
+						apiKey: "test-key",
+						maxRetries: 2,
+						fetch: async () => {
+							requests++;
+							return respond();
+						},
+					},
+				).result();
+			},
+			{ enabled: true, maxRetries: 2, baseDelayMs: 0 },
+			undefined,
+		);
+		return { result, requests, turns };
+	}
+
+	it("sends one request and runs one turn for an HTTP 500 block", async () => {
+		const { result, requests, turns } = await runTurns(
+			() =>
+				new Response(errorBody(block), {
+					status: 500,
+					headers: { "content-type": "application/json", "retry-after-ms": "0" },
+				}),
+		);
+
+		expect({ requests, turns }).toEqual({ requests: 1, turns: 1 });
+		expect(result.errorMessage).toContain(block);
+	});
+
+	it.each([block, "This model's safeguards flagged this message."])(
+		"runs one turn for a block sent as a stream error: %s",
+		async (message) => {
+			const { result, turns } = await runTurns(() =>
+				createSseResponse([{ event: "error", data: errorBody(message) }]),
+			);
+
+			expect(turns).toBe(1);
+			expect(result.errorMessage).toContain(message);
+		},
+	);
 });

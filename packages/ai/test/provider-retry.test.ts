@@ -160,3 +160,39 @@ describe("provider request error responses", () => {
 		expect(onErrorResponse).not.toHaveBeenCalled();
 	});
 });
+
+// Regression for peterkc/prime-agent#410.
+describe("provider request retries and the Claude safeguard phrase", () => {
+	const block = "API Error: Opus 5.6's safeguards flagged this session (https://www.anthropic.com/legal/aup).";
+
+	function claudeError(status: number, type: string, message: string, headers?: Record<string, string>): Error {
+		const body = JSON.stringify({ type: "error", error: { type, message } });
+		return Object.assign(new Error(`${status} ${body}`), {
+			status,
+			headers: new Headers({ "retry-after-ms": "0", ...headers }),
+		});
+	}
+
+	it.each([
+		["HTTP 429", claudeError(429, "rate_limit_error", block)],
+		["HTTP 529", claudeError(529, "overloaded_error", block)],
+		["x-should-retry: true", claudeError(500, "api_error", block, { "x-should-retry": "true" })],
+	])("does not retry a safeguard block with %s", async (_name, error) => {
+		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);
+
+		await expect(retryProviderRequest(request, { maxRetries: 2 })).rejects.toThrow(block);
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["HTTP 500", claudeError(500, "api_error", "Internal server error")],
+		["HTTP 429", claudeError(429, "rate_limit_error", "Rate limited")],
+		["HTTP 529", claudeError(529, "overloaded_error", "Overloaded")],
+		["other letter case", claudeError(500, "api_error", "Safeguards Flagged This Session")],
+	])("retries up to the limit without the exact phrase: %s", async (_name, error) => {
+		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);
+
+		await expect(retryProviderRequest(request, { maxRetries: 2 })).rejects.toBe(error);
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+});
