@@ -1750,8 +1750,13 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 	const tempDirs: string[] = [];
 	// The module instance proper-lockfile itself uses.
 	const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof import("node:fs");
+	const heldSteps: Array<() => void> = [];
+	const startedWork: Promise<unknown>[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
+		// After a failed assertion, work still in progress must end before the real process.exit is back.
+		for (const release of heldSteps.splice(0)) release();
+		await Promise.allSettled(startedWork.splice(0));
 		vi.restoreAllMocks();
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
@@ -1761,9 +1766,17 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 	interface ExitInternals {
 		cronStore: AgentCronJobStore;
 		cronScheduler: AgentCronScheduler;
+		autoReloadScheduler: { stop(): Promise<void> };
 		runCronJob(job: AgentCronJob): Promise<undefined>;
 		shutdown(exitCode: number): Promise<never>;
 	}
+
+	function track<T>(work: Promise<T>): Promise<T> {
+		startedWork.push(work);
+		return work;
+	}
+
+	const shutDown = (daemon: ExitInternals) => track(expect(daemon.shutdown(0)).rejects.toThrow("process exit"));
 
 	/** Holds the nth lock acquisition after its mkdir, before proper-lockfile has registered the lock. */
 	function holdLockAcquisition(nth: number): { held: Promise<void>; release: () => void } {
@@ -1775,6 +1788,7 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 		const released = new Promise<void>((resolve) => {
 			release = resolve;
 		});
+		heldSteps.push(release);
 		const mkdir = lockFs.mkdir;
 		let acquisitions = 0;
 		vi.spyOn(lockFs, "mkdir").mockImplementation(((path: string, callback: (error: Error | null) => void) => {
@@ -1784,7 +1798,7 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 				void released.then(() => callback(null));
 			});
 		}) as typeof lockFs.mkdir);
-		return { held, release: () => release() };
+		return { held, release };
 	}
 
 	const settle = async () => {
@@ -1832,7 +1846,7 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 
 		const shutdowns: Promise<void>[] = [];
 		for (let request = 0; request < requests; request++) {
-			shutdowns.push(expect(daemon.shutdown(0)).rejects.toThrow("process exit"));
+			shutdowns.push(shutDown(daemon));
 			await settle();
 		}
 		expect(exit).not.toHaveBeenCalled();
@@ -1860,12 +1874,14 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 			throw new Error("process exit");
 		});
 		const probe = holdLockAcquisition(1);
-		const writing = write(daemon.cronStore).then(() => {
-			written = true;
-		});
+		const writing = track(
+			write(daemon.cronStore).then(() => {
+				written = true;
+			}),
+		);
 		await probe.held;
 
-		const shutdown = expect(daemon.shutdown(0)).rejects.toThrow("process exit");
+		const shutdown = shutDown(daemon);
 		await settle();
 		expect(exit).not.toHaveBeenCalled();
 
@@ -1879,15 +1895,24 @@ describe("scheduled-jobs lock at daemon exit (#381)", () => {
 		const probe = holdLockAcquisition(2);
 		daemon.cronScheduler.start();
 		await probe.held;
+		// An active auto reload keeps shutdown waiting while the claim gets its lock.
+		let endAutoReload = () => {};
+		const autoReloadEnded = new Promise<void>((resolve) => {
+			endAutoReload = resolve;
+		});
+		heldSteps.push(endAutoReload);
+		vi.spyOn(daemon.autoReloadScheduler, "stop").mockReturnValue(autoReloadEnded);
 
-		const shutdown = expect(daemon.shutdown(0)).rejects.toThrow("process exit");
+		const shutdown = shutDown(daemon);
 		probe.release();
-		await shutdown;
-		await settle();
+		await waitForCronJobsStateLocks();
 
 		const store = new AgentCronJobStore(storePath);
 		expect(runJob).not.toHaveBeenCalled();
 		expect(store.list()).toEqual([job]);
+
+		endAutoReload();
+		await shutdown;
 
 		let markRecorded = () => {};
 		const recorded = new Promise<void>((resolve) => {
