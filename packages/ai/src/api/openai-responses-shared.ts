@@ -774,7 +774,7 @@ export async function processResponsesStream<TApi extends Api>(
 			pushToolCallDelta(slot, event.delta);
 		} else if (event.type === "response.function_call_arguments.done") {
 			const slot = getSlot(event.output_index, "toolCall");
-			if (slot?.input.kind !== "json") continue;
+			if (slot?.input.kind !== "json" || !event.arguments.trim()) continue;
 			const replaced = slot.input.arguments.replace(event.arguments);
 			slot.block.arguments = replaced.arguments;
 			if (replaced.delta) pushToolCallDelta(slot, replaced.delta);
@@ -815,7 +815,7 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "function_call" && slot?.type === "toolCall" && slot.input.kind === "json") {
-				if (item.arguments) slot.input.arguments.replace(item.arguments);
+				if (item.arguments?.trim()) slot.input.arguments.replace(item.arguments);
 				Object.assign(slot.block, slot.input.arguments.finish());
 				if (item.namespace !== undefined) slot.block.namespace = item.namespace;
 				unfinishedToolCalls.delete(slot.block);
