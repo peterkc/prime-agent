@@ -4673,6 +4673,9 @@ export class DaemonSupervisor {
 				authenticationToken: token,
 				workerInstanceId,
 				rootActiveSessionId,
+				// Kept so a stop before create returns can still archive the session; create overwrites them.
+				rootSessionId: existing?.descriptor.rootSessionId,
+				sessionFile: existing?.descriptor.sessionFile,
 				ownerClientId: existing?.descriptor.ownerClientId ?? ownerClientId,
 				sessionDir: createCommand.config?.sessionDir,
 				telemetryDisabled: createCommand.config?.telemetryDisabled,

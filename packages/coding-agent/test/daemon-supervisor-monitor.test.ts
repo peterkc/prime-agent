@@ -17,8 +17,10 @@ import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
+import { getSessionArtifactPathForFile } from "../src/core/session-manager.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
@@ -43,10 +45,7 @@ import {
 	handshakeBudgetMs,
 	workerCheckpointBudgetMs,
 } from "../src/modes/daemon/daemon-supervisor.js";
-import {
-	acquireDaemonShutdownAdmission,
-	acquireDaemonSupervisorOwnership,
-} from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import {
 	DaemonWorkerAuthenticationError,
 	DaemonWorkerClient,
@@ -215,7 +214,7 @@ interface DeferredRecoveryHarness {
 	deferWorkerRecovery(worker: DeferredRecoveryWorker, error: Error): void;
 }
 
-function writeScopedAdmission(registryDir: string, socketPath: string): void {
+function writeScopedAdmission(registryDir: string, socketPath: string, ttlMs = 5000): void {
 	const now = new Date().toISOString();
 	writeFileSync(
 		join(registryDir, "shutdown-admission.json"),
@@ -226,7 +225,7 @@ function writeScopedAdmission(registryDir: string, socketPath: string): void {
 			socketPath,
 			createdAt: now,
 			updatedAt: now,
-			expiresAt: new Date(Date.now() + 5000).toISOString(),
+			expiresAt: new Date(Date.now() + ttlMs).toISOString(),
 		}),
 	);
 }
@@ -838,7 +837,9 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.fixtureMode = "successful-gate";
 		workerLaunchTestState.gateMarkerPath = markerPath;
 		const workers = new Map<string, unknown>();
-		const connectWorker = vi.fn(async (worker: { descriptor: { rootActiveSessionId: string } }) => {
+		const connectWorker = vi.fn(async (worker: { descriptor: Record<string, unknown> }) => {
+			expect(worker.descriptor.rootSessionId).toBeUndefined();
+			expect(worker.descriptor.sessionFile).toBeUndefined();
 			await waitForStartupMarker(markerPath);
 			return {
 				request: vi.fn(async () => ({
@@ -1183,7 +1184,7 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
-	it.each(["archive", "release", "shutdown begins", "no admission", "lost ownership"] as const)(
+	it.each(["archive", "release", "shutdown begins", "joined shutdown", "no admission", "lost ownership"] as const)(
 		"peterkc/prime-agent#326 handles a failed relaunch rollback: %s",
 		async (scenario) => {
 			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-admitted-rollback-"));
@@ -1195,6 +1196,23 @@ describe("daemon worker supervisor monitoring", () => {
 			workerLaunchTestState.gateMarkerPath = markerPath;
 			const existing = createExistingLaunchWorker(root, root);
 			const socketPath = existing.descriptor.supervisorSocketPath;
+			const sessionId = "existing-session";
+			// Session artifacts sit beside the session directory, so nest it inside the temporary root.
+			const sessionFile = join(root, "sessions", `${sessionId}.jsonl`);
+			mkdirSync(join(root, "sessions"));
+			writeFileSync(sessionFile, "");
+			Object.assign(existing.descriptor, { rootSessionId: sessionId, sessionFile });
+			const cronStore = AgentCronJobStore.forSessionArtifacts();
+			cronStore.registerSessionArtifact(sessionId, getSessionArtifactPathForFile(sessionFile, sessionId));
+			await cronStore.createHeartbeat({
+				activeSessionId: existing.descriptor.rootActiveSessionId,
+				sessionId,
+				sessionFile,
+				cwd: root,
+				prompt: "check",
+				scheduleText: "every 5m",
+			});
+			const archive = vi.fn(async () => {});
 			const supervisorConfigPath = join(root, "supervisor-config");
 			writeFileSync(supervisorConfigPath, "{}");
 			const ownership = await acquireDaemonSupervisorOwnership({
@@ -1204,7 +1222,8 @@ describe("daemon worker supervisor monitoring", () => {
 				generation: "test-generation",
 				appVersion: "test",
 			});
-			let admission: { release(): Promise<void> } | undefined;
+			const admissionPath = join(root, "owners", "shutdown-admission.json");
+			let joinedShutdown: Promise<void> | undefined;
 			const recoverWorker = vi.fn(async () => {});
 			const workers = new Map<string, typeof existing & { deferredRecovery?: Promise<void> }>([
 				[existing.descriptor.workerId, existing],
@@ -1219,6 +1238,7 @@ describe("daemon worker supervisor monitoring", () => {
 				workers,
 				shuttingDown: false,
 				pendingWorkerFate: { kind: "archive" },
+				catalog: { archive },
 				recoverWorker,
 				async connectWorker() {
 					await waitForStartupMarker(markerPath);
@@ -1229,8 +1249,13 @@ describe("daemon worker supervisor monitoring", () => {
 							async request() {
 								vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 								if (scenario === "lost ownership") await ownership.release();
-								else if (scenario !== "no admission") {
-									admission = await acquireDaemonShutdownAdmission(socketPath);
+								else if (scenario === "joined shutdown") {
+									// A later turn, so the rollback stop is recorded and the shutdown joins it.
+									await Promise.resolve();
+									supervisor.shuttingDown = true;
+									joinedShutdown = supervisor.commitWorkerFate(false);
+								} else if (scenario !== "no admission") {
+									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
 								}
 								if (scenario === "shutdown begins") {
 									const serving = supervisor.assertServingCurrentOwnership.bind(supervisor);
@@ -1264,6 +1289,13 @@ describe("daemon worker supervisor monitoring", () => {
 				).rejects.toThrow();
 				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
 
+				if (scenario === "joined shutdown") {
+					await joinedShutdown;
+					expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, sessionId);
+					expect(cronStore.list().map((job) => job.status)).toEqual(["cancelled"]);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					return;
+				}
 				if (scenario === "lost ownership") {
 					expect(workers.size).toBe(0);
 					expect(deferred).toBeUndefined();
@@ -1278,20 +1310,25 @@ describe("daemon worker supervisor monitoring", () => {
 				}
 				if (scenario !== "archive") {
 					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
-					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8")).lifecycle).toBe("recovering");
+					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8"))).toMatchObject({
+						lifecycle: "recovering",
+						rootSessionId: sessionId,
+						sessionFile,
+					});
 				}
 				if (scenario === "archive") {
 					await supervisor.commitWorkerFate(false);
 					expect(existsSync(existing.descriptorPath)).toBe(false);
 					expect(existsSync(supervisorConfigPath)).toBe(false);
+					expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, sessionId);
+					expect(cronStore.list().map((job) => job.status)).toEqual(["cancelled"]);
 					await vi.advanceTimersByTimeAsync(5000);
 				} else if (scenario === "release") {
 					await vi.advanceTimersByTimeAsync(5000);
 					// The probe reads the admission file, so await it before releasing.
 					await expect(probes.mock.results.at(-1)!.value).rejects.toThrow("admission");
 					expect(recoverWorker).not.toHaveBeenCalled();
-					await admission!.release();
-					admission = undefined;
+					rmSync(admissionPath);
 					await vi.advanceTimersByTimeAsync(5000);
 					await deferred;
 					await vi.advanceTimersByTimeAsync(10_000);
@@ -1300,11 +1337,11 @@ describe("daemon worker supervisor monitoring", () => {
 					return;
 				} else {
 					expect(deferred).toBeUndefined();
+					expect(existing.intentionalStop).toBe(false);
 				}
 				expect(recoverWorker).not.toHaveBeenCalled();
 			} finally {
 				vi.useRealTimers();
-				await admission?.release();
 				await ownership.release();
 			}
 		},
