@@ -1,1 +1,1 @@
-- Fixed Anthropic login failing when another process uses port 53692; you can now finish it by pasting the redirect URL ([#404](https://github.com/peterkc/prime-agent/issues/404)).
+- Fixed Anthropic login failing when another process uses port 53692; in `/login` you can now finish it by pasting the redirect URL ([#404](https://github.com/peterkc/prime-agent/issues/404)).

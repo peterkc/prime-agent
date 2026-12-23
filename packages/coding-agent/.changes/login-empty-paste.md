@@ -1,0 +1,1 @@
+- Fixed `/login` ignoring a later paste or Escape after Enter was pressed on an empty redirect URL field ([#404](https://github.com/peterkc/prime-agent/issues/404)).
