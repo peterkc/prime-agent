@@ -1,7 +1,17 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+} from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -234,6 +244,7 @@ export async function supervise(
 	const creating = new Set<Root>();
 	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
+	const deletions = new Set<Promise<unknown>>();
 	const attachments = new Map<Socket, Attachment>();
 	let stopping = false;
 	const persist = () => {
@@ -906,6 +917,92 @@ export async function supervise(
 			source.moving = undefined;
 		}
 	}
+	function ownedTranscript(root: Root) {
+		const { activeSessionId, cwd, sessionPath } = root.descriptor;
+		if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(activeSessionId))
+			throw new DaemonError("session_not_owned", "Delete needs the exact ID of a root created by this daemon");
+		const directory = resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path;
+		const path = join(canonicalSessionPath(directory), `${activeSessionId}.jsonl`);
+		const file = lstatSync(path, { throwIfNoEntry: false });
+		if (canonicalSessionPath(sessionPath) !== path || !file?.isFile())
+			throw new DaemonError("session_not_owned", "Session does not have the generated root transcript path");
+		const header = readSessionHeader(path);
+		if (header.sessionId !== activeSessionId || header.cwd !== cwd || !header.unparentedRoot)
+			throw new DaemonError(
+				"session_not_owned",
+				"Transcript does not identify an unparented root created by this daemon",
+			);
+		const children = readChildLedger(path).filter((child) => child.status !== "cancelled" || child.cleanupPending);
+		if (children.length)
+			throw new DaemonError(
+				"session_has_children",
+				`Delete refused: this session has children: ${children.map(({ id, sessionId }) => `${id} (${sessionId})`).join(", ")}`,
+			);
+		return { path, dev: file.dev, ino: file.ino };
+	}
+	async function deleteRoot(root: Root) {
+		if (!mesh) throw new DaemonError("mesh_required", "Delete needs the shared mesh to prove session ownership");
+		if (root.attachment)
+			throw new DaemonError("session_already_active", "Delete refused while there is an attached window");
+		const { path, dev, ino } = ownedTranscript(root);
+		const id = root.descriptor.activeSessionId;
+		const proof = mesh.rootEnrollment(id, path);
+		root.removing = true;
+		let step = "worker close";
+		let transcriptRemoved = false;
+		let meshRemoved = false;
+		try {
+			await close(root);
+			step = "transcript lease acquisition";
+			lease.assertHeld();
+			const writer = acquireSessionLease(path);
+			let releaseFailure: { error: unknown } | undefined;
+			try {
+				const assertCustody = () => {
+					lease.assertHeld();
+					writer.assertHeld();
+				};
+				const unlink = () => {
+					const checked = ownedTranscript(root);
+					if (checked.path !== path || checked.dev !== dev || checked.ino !== ino || writer.sessionPath !== path)
+						throw new Error("Transcript identity changed while closing the session");
+					assertCustody();
+					unlinkSync(path);
+					transcriptRemoved = true;
+					if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("Transcript still exists");
+				};
+				await mesh.deleteOwnedRoot(proof, assertCustody, unlink);
+				meshRemoved = true;
+			} finally {
+				try {
+					writer.release();
+				} catch (error) {
+					if (meshRemoved) releaseFailure = { error };
+					else console.error(`Could not release the transcript lease: ${String(error)}`);
+				}
+			}
+			if (releaseFailure) {
+				step = "transcript lease release";
+				throw releaseFailure.error;
+			}
+			step = "roster save";
+			roots.delete(id);
+			persist();
+			return { deleted: true };
+		} catch (error) {
+			const failure =
+				error instanceof DaemonError && error.code === "delete_incomplete"
+					? error
+					: new DaemonError(
+							"delete_incomplete",
+							`Delete failed at ${step}: ${String(error)}. ${meshRemoved ? "Transcript and mesh records removed." : "Transcript and mesh records not removed; worker may have stopped."} ${step === "roster save" ? "Roster save unconfirmed." : "Roster kept."}`,
+						);
+			root.lastError = failure.message;
+			// After unlink, keep any residual roster entry unavailable for this supervisor lifetime.
+			if (!transcriptRemoved) root.removing = false;
+			throw failure;
+		}
+	}
 	async function dispatch(
 		command: Exclude<Command, { type: "shutdown" | "attach" | "move" }>,
 		socket: Socket,
@@ -954,6 +1051,15 @@ export async function supervise(
 		const root = roots.get(command.activeSessionId);
 		if (!root || root.removing || (root.closing && command.type !== "kill"))
 			throw new DaemonError("command_not_dispatched", "Session is not available");
+		if (command.type === "delete") {
+			const deletion = deleteRoot(root);
+			deletions.add(deletion);
+			try {
+				return await deletion;
+			} finally {
+				deletions.delete(deletion);
+			}
+		}
 		if (command.type === "kill") {
 			root.removing = true;
 			try {
@@ -1087,6 +1193,8 @@ export async function supervise(
 	} finally {
 		stopping = true;
 		process.off("SIGTERM", stop);
+		// An admitted delete must finish with the current state-folder owner and mesh.
+		await Promise.allSettled(deletions);
 		const results = await Promise.allSettled([...roots.values(), ...creating].map(close));
 		if (mesh) results.push(...(await Promise.allSettled([mesh.close()])));
 		// The socket belongs to the lease holder: remove it before releasing, and only while still holding.

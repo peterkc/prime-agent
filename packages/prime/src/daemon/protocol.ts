@@ -24,6 +24,7 @@ export const capabilities = [
 	"abort",
 	"wait_for_idle",
 	"kill",
+	"delete",
 	"restart",
 	"shutdown",
 ] as const;
@@ -66,6 +67,7 @@ const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
 	Type.Object({ type: Type.Literal("move"), activeSessionId: text, bindingId: text, operation: moveOperation }),
 	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
+	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({
 		type: Type.Union([Type.Literal("wait_for_idle"), Type.Literal("kill"), Type.Literal("restart")]),
 		activeSessionId: text,
@@ -286,7 +288,7 @@ export function appendAssistantDelta(
 }
 
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" | "attach" | "move" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "move" | "delete" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -296,6 +298,7 @@ export function requiresMatchingLocations(command: Command): command is Location
 		command.type === "prompt" ||
 		command.type === "attach" ||
 		command.type === "move" ||
+		command.type === "delete" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||
 		command.type === "abort"

@@ -23,7 +23,7 @@ import { applyNetworkDefault } from "./network.ts";
 
 const ATTACHED = Symbol("attached");
 const DAEMON_USAGE =
-	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID|wait ID|kill ID|restart ID [--socket PATH]";
+	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID|wait ID|kill ID|delete ID|restart ID [--socket PATH]";
 
 /** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
 function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
@@ -128,6 +128,8 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 			await attachWindow(activeSessionId, agentDir, socket);
 			return ATTACHED;
 		}
+		if (!message.length && verb === "delete" && !activeSessionId.startsWith("-"))
+			return send({ type: "delete", activeSessionId });
 		if (!message.length && (verb === "wait" || verb === "kill" || verb === "restart"))
 			return send({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();

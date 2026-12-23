@@ -1,2 +1,3 @@
 - Added `pi-agent daemon attach ID` to view a hosted session and send prompts without starting a local session.
 - Added new, resume, fork, import, and rename commands to attached windows. Attached import opens the original JSONL file in place without copying it.
+- Added `pi-agent daemon delete ID` to remove a detached, childless root created by the selected daemon, including its shared mesh records.

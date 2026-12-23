@@ -129,6 +129,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"abort",
 				"wait_for_idle",
 				"kill",
+				"delete",
 				"restart",
 				"shutdown",
 				"create_thinking",
