@@ -99,6 +99,37 @@ describe("AgentSession retry and event characterization", () => {
 		});
 	});
 
+	it("keeps the run prompt visible until the cancelled retry event is emitted", async () => {
+		const marker = "Retry run prompt";
+		const harness = await createHarness({
+			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						event.systemPromptOptions.sections.retry_test = marker;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+		]);
+
+		let errors = 0;
+		const promptsAtRetryEnd: string[] = [];
+		harness.session.subscribe((event) => {
+			if (event.type === "auto_retry_end") promptsAtRetryEnd.push(harness.session.systemPrompt);
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			if (event.message.stopReason === "error" && ++errors === 2) void harness.session.abort();
+		});
+		await harness.session.prompt("test");
+
+		expect(promptsAtRetryEnd).toEqual([expect.stringContaining(marker)]);
+		expect(harness.session.systemPrompt).not.toContain(marker);
+	});
+
 	it("exhausts max retries and emits a failure event", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 } } });
 		harnesses.push(harness);

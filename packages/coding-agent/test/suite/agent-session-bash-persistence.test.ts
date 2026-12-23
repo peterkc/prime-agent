@@ -267,6 +267,106 @@ describe("AgentSession bash and persistence characterization", () => {
 		}
 	});
 
+	it("releases an existing idle waiter when an agent_settled subscriber throws", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("done")]);
+		const { session } = harness;
+		const listenerError = new Error("settlement listener failed");
+		let idle: Promise<void> | undefined;
+		const unsubscribe = session.subscribe(({ type }) => {
+			if (type === "agent_start") idle = session.waitForIdle();
+			if (type === "agent_settled") throw listenerError;
+		});
+		try {
+			await expect(session.prompt("start")).rejects.toBe(listenerError);
+			expect(idle).toBeDefined();
+			expect(await Promise.race([idle, "idle waiter still pending"])).toBeUndefined();
+			expect(session.isIdle).toBe(true);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("restores refused local next-turn notes ahead of newer notes without repeating them", async () => {
+		const harness = await createHarness({ models: [{ id: "reasoner", reasoning: true }] });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		sessionManager.appendThinkingLevelChange("off");
+		const note = (content: string) =>
+			session.sendCustomMessage({ customType: "note", content, display: false }, { deliverAs: "nextTurn" });
+		await note("first");
+		await note("second");
+		const refusal = new Error("session_already_active: fixture lease");
+		const append = vi.spyOn(sessionManager, "appendThinkingLevelChange").mockImplementation(() => {
+			throw refusal;
+		});
+		try {
+			expect(() => session.setThinkingLevel("low")).toThrow(refusal);
+			let newerNote: Promise<void> | undefined;
+			append.mockImplementationOnce(() => {
+				newerNote = note("newer");
+				throw refusal;
+			});
+			await expect(session.prompt("held")).rejects.toBe(refusal);
+			await newerNote;
+			await expect(session.prompt("still held")).rejects.toBe(refusal);
+			expect(getUserTexts(harness)).toEqual([]);
+		} finally {
+			append.mockRestore();
+		}
+
+		harness.setResponses([fauxAssistantMessage("released"), fauxAssistantMessage("done")]);
+		await session.prompt("released");
+		await session.prompt("next");
+		expect(getUserTexts(harness)).toEqual(["released", "next"]);
+		expect(
+			sessionManager.getEntries().flatMap((entry) => (entry.type === "custom_message" ? [entry.content] : [])),
+		).toEqual(["first", "second", "newer"]);
+	});
+
+	it("retries only the unwritten suffix of pending Bash results after a partial flush", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("released")]);
+		const { session, sessionManager } = harness;
+		const unsubscribe = session.subscribe(({ type }) => {
+			if (type !== "agent_start") return;
+			unsubscribe();
+			for (const command of ["echo first", "echo second"]) {
+				session.recordBashResult(command, { output: command, exitCode: 0, cancelled: false, truncated: false });
+			}
+		});
+		const recordedBash = () =>
+			sessionManager
+				.getEntries()
+				.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "bashExecution" ? [entry.message.command] : [],
+				);
+		const refusal = new Error("session_already_active: fixture lease");
+		const appendMessage = sessionManager.appendMessage.bind(sessionManager);
+		const append = vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role === "bashExecution" && message.command === "echo second") throw refusal;
+			return appendMessage(message);
+		});
+		try {
+			await expect(session.prompt("start")).rejects.toBe(refusal);
+			expect(session.isIdle).toBe(true);
+			expect(session.hasPendingBashMessages).toBe(true);
+			expect(recordedBash()).toEqual(["echo first"]);
+		} finally {
+			unsubscribe();
+			append.mockRestore();
+		}
+
+		await session.prompt("released");
+		expect(session.hasPendingBashMessages).toBe(false);
+		expect(recordedBash()).toEqual(["echo first", "echo second"]);
+		expect(
+			session.messages.flatMap((message) => (message.role === "bashExecution" ? [message.command] : [])),
+		).toEqual(["echo first", "echo second"]);
+	});
+
 	it("executes bash commands and records the result", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

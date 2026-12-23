@@ -2277,78 +2277,110 @@ export class AgentSession {
 			(controlled
 				? controlled.inputs.some((input) => this._isCompactionResumeTrigger(input))
 				: localSource !== "extension" && triggers.some((trigger) => trigger.messageType === "user"));
-		let stage: "preparing" | "starting" | "running" = "preparing";
-		let failure: { error: unknown } | undefined;
+		let messages: AgentMessage[] | undefined;
+		let nextTurnNotes: CustomMessage[] | undefined;
 		try {
 			const prepared = await this._prepareRun(triggers, controlled?.inputs, localSource);
-			if (controlled && !controlled.valid()) {
+			nextTurnNotes = prepared.nextTurnNotes;
+			const invalid = controlled && !controlled.valid();
+			if (invalid) {
 				prepared.rollback?.();
-			} else {
-				// Held messages go before the starting messages. A refused write here is not retried on exit.
-				stage = "starting";
-				this._flushPendingBashMessages();
-				this._flushPendingCustomMessages();
+				this._isAgentRunActive = false;
+				this._eligibleCompactionStart = false;
+				this._compactionRunHeld = this._compactionRefusalRecorded;
+				this._runSystemPromptOptions = undefined;
+			}
 
-				// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-				this._failedResponse = undefined;
-				this._recordSelection();
-				onStarted?.();
-				// The run records the loadout in the transcript; restored tools that did not register by now
-				// are dropped, so a tool that never registers does not stay pending.
-				this._pendingToolNames.clear();
-				stage = "running";
-				await this.agent.prompt(prepared.messages);
-				while (!this._agentRunAbortRequested) {
-					const continueRun = await this._handlePostAgentRun();
-					if (this._agentRunAbortRequested) break;
-					if (!continueRun || this._compactionRunHeld) {
-						const heldBeforeSettle = this._compactionRunHeld;
-						const continueAfterSettle = await this._runBeforeSettleBoundary();
-						if (this._agentRunAbortRequested || this._compactionRunHeld) break;
-						// A listener for flushed context can admit input across the await above.
-						if (
-							!continueAfterSettle &&
-							!(
-								heldBeforeSettle &&
-								this.agent.hasQueuedMessages() &&
-								this._buildBoundaryContext([], "agent_before_settle").canContinue
-							)
-						)
-							break;
-					}
-					await this.agent.continue();
+			// Held messages go before the starting messages, as they would while idle.
+			// No run exists yet, so they cannot split a tool call from its result.
+			messages = prepared.messages;
+			this._flushPendingBashMessages();
+			this._flushPendingCustomMessages();
+			if (invalid) {
+				this._resolveIdleWaitIfIdle();
+				return false;
+			}
+
+			// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
+			this._failedResponse = undefined;
+			this._recordSelection();
+			onStarted?.();
+			// The run records the loadout in the transcript; restored tools that did not register by now
+			// are dropped, so a tool that never registers does not stay pending.
+			this._pendingToolNames.clear();
+		} catch (error) {
+			this._isAgentRunActive = false;
+			this._eligibleCompactionStart = false;
+			this._compactionRunHeld = this._compactionRefusalRecorded;
+			this._runSystemPromptOptions = undefined;
+			if (nextTurnNotes?.length) {
+				// These are local notes only. The input controller owns the hosted notes.
+				this._pendingNextTurnMessages = [...nextTurnNotes, ...this._pendingNextTurnMessages];
+			}
+			try {
+				// If the startup flush already began, do not retry a refused write here.
+				if (!messages) {
+					this._flushPendingBashMessages();
+					this._flushPendingCustomMessages();
 				}
+			} catch {
+				// Report the first error. A refused Bash result stays pending.
+			}
+			this._resolveIdleWaitIfIdle();
+			throw error;
+		}
+
+		let failure: { error: unknown } | undefined;
+		try {
+			await this.agent.prompt(messages);
+			while (!this._agentRunAbortRequested) {
+				const continueRun = await this._handlePostAgentRun();
+				if (this._agentRunAbortRequested) break;
+				if (!continueRun || this._compactionRunHeld) {
+					const heldBeforeSettle = this._compactionRunHeld;
+					const continueAfterSettle = await this._runBeforeSettleBoundary();
+					if (this._agentRunAbortRequested || this._compactionRunHeld) break;
+					// A listener for flushed context can admit input across the await above.
+					if (
+						!continueAfterSettle &&
+						!(
+							heldBeforeSettle &&
+							this.agent.hasQueuedMessages() &&
+							this._buildBoundaryContext([], "agent_before_settle").canContinue
+						)
+					)
+						break;
+				}
+				await this.agent.continue();
 			}
 		} catch (error) {
 			failure = { error };
 		} finally {
+			try {
+				if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			} catch (error) {
+				failure ??= { error };
+			}
 			this._eligibleCompactionStart = false;
 			this._compactionRunHeld = this._compactionRefusalRecorded;
+			this._failedResponse = undefined;
+			this._requestInputs.clear();
 			this._runSystemPromptOptions = undefined;
-			if (stage === "running") {
-				this._failedResponse = undefined;
-				this._requestInputs.clear();
-			} else {
-				this._isAgentRunActive = false;
-			}
 			try {
-				if (stage === "running" && this._agentRunAbortRequested) this._finishCancelledRetry();
-				if (stage !== "starting") {
-					this._flushPendingBashMessages();
-					this._flushPendingCustomMessages();
-				}
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
 			} catch (error) {
 				failure ??= { error };
 			}
 			try {
-				if (stage === "running") await this._emitAgentSettled();
+				await this._emitAgentSettled();
 			} catch (error) {
 				failure ??= { error };
 			}
 			this._resolveIdleWaitIfIdle();
 		}
 		if (failure) throw failure.error;
-		return stage === "running";
+		return true;
 	}
 
 	/**
@@ -2361,7 +2393,7 @@ export class AgentSession {
 		triggers: BeforeAgentStartTrigger[],
 		inputs?: readonly SessionInput[],
 		localSource?: InputSource,
-	): Promise<{ messages: AgentMessage[]; rollback?: () => void }> {
+	): Promise<{ messages: AgentMessage[]; nextTurnNotes: CustomMessage[]; rollback?: () => void }> {
 		const stopEpoch = this._userStopEpoch;
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
@@ -2395,7 +2427,8 @@ export class AgentSession {
 			if (inputs) this._controlledInputs.set(message, { input: inputs[index], stopEpoch });
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
-		for (const note of this._pendingNextTurnMessages) {
+		const nextTurnNotes = this._pendingNextTurnMessages;
+		for (const note of nextTurnNotes) {
 			this._localNextTurnNotes.add(note);
 			messages.push(note);
 		}
@@ -2416,11 +2449,12 @@ export class AgentSession {
 		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
-		if (!inputs) return { messages };
+		if (!inputs) return { messages, nextTurnNotes };
 		const tools = this.agent.state.tools;
 		const hidden = this._hiddenDeclarations;
 		return {
 			messages,
+			nextTurnNotes,
 			rollback: () => {
 				if (this.agent.state.tools === tools) this.agent.state.tools = previousTools;
 				if (this._hiddenDeclarations === hidden) this._hiddenDeclarations = previousHidden;
@@ -5076,10 +5110,10 @@ export class AgentSession {
 	private _flushPendingBashMessages(): void {
 		if (this._pendingBashMessages.length === 0) return;
 
-		for (const bashMessage of this._pendingBashMessages) {
-			this.sessionManager.appendMessage(bashMessage);
+		while (this._pendingBashMessages.length > 0) {
+			this.sessionManager.appendMessage(this._pendingBashMessages[0]);
+			this._pendingBashMessages.shift();
 		}
-		this._pendingBashMessages = [];
 		this._refreshFinalizedContext();
 	}
 
