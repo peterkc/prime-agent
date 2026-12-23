@@ -291,6 +291,19 @@ describe("provider retry classification", () => {
 	});
 });
 
+// Regression for peterkc/prime-agent#410.
+describe("turn retries without the exact safeguard phrase", () => {
+	it.each([
+		["overloaded_error", "Overloaded"],
+		["api_error", "Internal server error"],
+		["api_error", "Safeguards Flagged This Session"],
+		["api_error", "Service unavailable after a safeguards update"],
+	])("still retries a %s: %s", (type, message) => {
+		const errorMessage = JSON.stringify({ type: "error", error: { type, message } });
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+});
+
 describe("retryDelayMs", () => {
 	it("caps agent retry delay", () => {
 		// Regression for #8826.

@@ -654,6 +654,23 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration (Radius) / intentional difference (Google AI Ultra omission)
 - **Removal condition:** Remove the Radius difference when pi leaves MCP configuration unchanged after CLI login and offers Radius only when explicitly configured. Remove the Google AI Ultra omission only if Prime registers its own Google-approved OAuth client or pi removes the built-in client registration.
 
+## Claude safeguard block is final
+
+- **Files:**
+  - `packages/ai/src/utils/retry.ts`
+  - `packages/ai/src/utils/provider-retry.ts`
+  - `packages/ai/test/retry.test.ts`
+  - `packages/ai/test/provider-retry.test.ts`
+  - `packages/ai/test/anthropic-sse-parsing.test.ts`
+- **Reason:** Claude can report a safeguard block as a server, rate-limit or
+  overload error. A retry does not clear it. Neither the provider-request retry
+  nor the assistant-turn retry repeats an error with fork `main`'s exact phrase.
+  Unlike fork `main`, where a structured rate-limit or overload type is judged
+  first, the phrase wins over that type, the HTTP status and `x-should-retry`.
+- **Kind:** upstreamable hook
+- **Removal condition:** Remove when upstream pi treats a Claude safeguard block
+  as final for both HTTP and stream errors.
+
 ## Python MCP SDK exports
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
