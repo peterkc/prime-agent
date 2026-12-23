@@ -46,7 +46,7 @@ async function* createFunctionCallEvents({
 	item,
 }: {
 	deltas?: string[];
-	done: string;
+	done: string | undefined;
 	item: string;
 }): AsyncIterable<ResponseStreamEvent> {
 	yield {
@@ -143,6 +143,7 @@ describe("openai responses partialJson cleanup", () => {
 	it.each([
 		{ when: "both completion events are empty", done: "", item: "", expected: fullArguments },
 		{ when: "both completion events are whitespace", done: blank, item: blank, expected: fullArguments },
+		{ when: "arguments.done has no arguments field", done: undefined, item: blank, expected: fullArguments },
 		{ when: "only the finished item is blank", done: fullArgumentsJson, item: blank, expected: fullArguments },
 		{ when: "arguments.done differs", done: otherJson, item: "", expected: { path: "other.md" } },
 		{ when: "the finished item differs", done: "", item: otherJson, expected: { path: "other.md" } },

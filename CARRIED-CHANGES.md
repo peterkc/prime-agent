@@ -572,7 +572,9 @@ New fork-only files are not changes to pi-owned files.
 
 ## Blank Responses completion arguments (peterkc/prime-agent#234)
 
-- **Files:** `packages/ai/src/api/openai-responses-shared.ts`
+- **Files:**
+  - `packages/ai/src/api/openai-responses-shared.ts`
+  - `packages/ai/test/openai-responses-partial-json-cleanup.test.ts`
 - **Reason:** A Responses completion event can carry empty or whitespace-only tool
   arguments, which replaced the streamed arguments and left the tool call without
   them.

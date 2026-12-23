@@ -774,7 +774,7 @@ export async function processResponsesStream<TApi extends Api>(
 			pushToolCallDelta(slot, event.delta);
 		} else if (event.type === "response.function_call_arguments.done") {
 			const slot = getSlot(event.output_index, "toolCall");
-			if (slot?.input.kind !== "json" || !event.arguments.trim()) continue;
+			if (slot?.input.kind !== "json" || !event.arguments?.trim()) continue;
 			const replaced = slot.input.arguments.replace(event.arguments);
 			slot.block.arguments = replaced.arguments;
 			if (replaced.delta) pushToolCallDelta(slot, replaced.delta);
