@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
@@ -111,6 +111,50 @@ describe("AgentSession bash and persistence characterization", () => {
 		expect(harness.session.hasPendingBashMessages).toBe(false);
 		expect(harness.session.messages.some((message) => message.role === "bashExecution")).toBe(true);
 		expect(getEntryTypes(harness).filter((type) => type === "message").length).toBeGreaterThan(0);
+	});
+
+	it("still settles when persisting a pending bash result is refused", async () => {
+		const refusal = new Error("session_already_active: fixture lease");
+		const settleEvents: boolean[] = [];
+		const waitTool: AgentTool = {
+			name: "record",
+			label: "Record",
+			description: "Record a bash result while the agent is running",
+			parameters: Type.Object({}),
+			execute: async () => {
+				harness.session.recordBashResult("echo held", {
+					output: "held",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+				});
+				return { content: [{ type: "text", text: "recorded" }], details: {} };
+			},
+		};
+		const harness = await createHarness({ tools: [waitTool] });
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("record", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		const appendMessage = harness.sessionManager.appendMessage.bind(harness.sessionManager);
+		const append = vi.spyOn(harness.sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role === "bashExecution") throw refusal;
+			return appendMessage(message);
+		});
+		const unsubscribe = harness.session.subscribe((event) => {
+			if (event.type === "agent_settled") settleEvents.push(event.aborted);
+		});
+		try {
+			await expect(harness.session.prompt("start")).rejects.toBe(refusal);
+			expect(harness.session.isIdle).toBe(true);
+			expect(settleEvents).toEqual([false]);
+			await harness.session.abort();
+			expect(settleEvents).toEqual([false]);
+		} finally {
+			unsubscribe();
+			append.mockRestore();
+		}
 	});
 
 	it("executes bash commands and records the result", async () => {

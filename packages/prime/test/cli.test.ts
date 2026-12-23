@@ -1062,7 +1062,7 @@ try {
 		},
 	);
 
-	it.each(["delete", "open"] as const)("AC-2: /resume cannot %s a held session after terminal input", (operation) => {
+	it.each(["delete", "open", "import", "switch"] as const)("AC-2: %s refuses a held session", (operation) => {
 		const { path, sessionDir } = writerFixture();
 		const env = writerEnv(sessionDir);
 		// Exercise the real unlink fallback without sending the synthetic transcript to the desktop trash.
@@ -1072,20 +1072,68 @@ try {
 		startDaemon(env);
 		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
 		const before = readFileSync(path, "utf8");
-		const steps: [string, string][] = [
-			["Press ctrl+o to show full startup help", "/resume\r"],
-			["writer-fixture", operation === "delete" ? "\x04" : "\r"],
-		];
+		const steps: [string, string][] =
+			operation === "switch"
+				? [["Press ctrl+o to show full startup help", "/try-switch\r"]]
+				: operation === "import"
+					? [
+							["Press ctrl+o to show full startup help", `/import ${path}\r`],
+							["Import session", "\r"],
+						]
+					: [
+							["Press ctrl+o to show full startup help", "/resume\r"],
+							["writer-fixture", operation === "delete" ? "\x04" : "\r"],
+						];
+		const extensions: string[] = [];
 		if (operation === "delete") {
 			steps.push(["Delete session?", "\r"], ["session_already_active|Session deleted", ""]);
 		} else {
-			steps.push(["session_already_active|Resumed session", ""]);
+			const extension = join(dir, "follow-up.ts");
+			extensions.push("-e", extension);
+			put(
+				extension,
+				`
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default pi => {
+	const faux = fauxProvider({ provider: "follow-up", models: [{ id: "echo" }] });
+	faux.setResponses([fauxAssistantMessage("follow-up answer")]);
+	pi.registerProvider(faux.provider);
+	pi.on("session_before_switch", (_event, ctx) => ctx.ui.setEditorText("follow-up prompt"));
+	pi.registerCommand("try-switch", { description: "Fixture switch", handler: async (_args, ctx) => {
+		const currentFile = ctx.sessionManager.getSessionFile();
+		const result = await ctx.switchSession(${JSON.stringify(path)});
+		if (result.cancelled && currentFile === ctx.sessionManager.getSessionFile()) ctx.ui.notify("Switch cancelled");
+	}});
+};`,
+			);
+			steps.push(
+				[operation === "switch" ? "Switch cancelled" : "session_already_active", "\r"],
+				["follow-up answer", "/quit\r"],
+			);
 		}
-		const result = launchInteractiveSteps(["--no-approve", "--model", "fixture-model"], steps, {
+		const model = operation === "delete" ? "fixture-model" : "follow-up/echo";
+		const result = launchInteractiveSteps(["--no-approve", "--model", model, ...extensions], steps, {
 			...env,
 			PATH: `${bin}${delimiter}${process.env.PATH}`,
 		});
 		expect(result.error, result.stderr).toBeUndefined();
+		if (operation !== "delete") {
+			expect(result.status, result.stdout).toBe(0);
+			expect(result.stdout).toContain("follow-up answer");
+			const current = readdirSync(sessionDir).filter(
+				(name) => name.endsWith(".jsonl") && join(sessionDir, name) !== path,
+			);
+			expect(current).toHaveLength(1);
+			expect(SessionManager.open(join(sessionDir, current[0])).getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "message",
+					message: expect.objectContaining({
+						role: "user",
+						content: [{ type: "text", text: "follow-up prompt" }],
+					}),
+				}),
+			);
+		}
 		expect(result.stdout).toContain("session_already_active");
 		expect(readFileSync(path, "utf8")).toBe(before);
 
@@ -1097,7 +1145,7 @@ try {
 				["--no-approve", "--model", "fixture-model"],
 				[
 					["Press ctrl+o to show full startup help", "/resume\r"],
-					["writer-fixture", "\r"],
+					["writer-fixture", "writer-fixture\r"],
 					["Resumed session", "/name witness-append\r"],
 					["Session name set: witness-append", "/quit\r"],
 				],
@@ -1115,6 +1163,65 @@ try {
 			).toHaveLength(1);
 			expect(existsSync(`${path}.lock`)).toBe(false);
 		}
+	});
+
+	it("AC-2: extension fork refusal keeps the current session and draft", () => {
+		const { path, sessionDir, leaf } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		const extension = join(dir, "try-fork.ts");
+		const heldSnapshot = join(dir, "held-before-fork.jsonl");
+		put(
+			extension,
+			`
+import { execFileSync } from "node:child_process";
+import { copyFileSync } from "node:fs";
+export default pi => pi.registerCommand("try-fork", { description: "Fixture fork", handler: async (_args, ctx) => {
+	execFileSync(process.execPath, [${JSON.stringify(binEntry)}, "daemon", "create", "--session", ${JSON.stringify(path)}, "--model", "fixture-model"]);
+	copyFileSync(${JSON.stringify(path)}, ${JSON.stringify(heldSnapshot)});
+	ctx.ui.setEditorText("fork draft");
+	const result = await ctx.fork(${JSON.stringify(leaf)}, { position: "at" });
+	if (result.cancelled && ctx.ui.getEditorText() === "fork draft" && ctx.sessionManager.getSessionFile() === ${JSON.stringify(path)}) {
+		ctx.ui.setEditorText("");
+		ctx.ui.notify("Fork cancelled with draft intact");
+	}
+}});`,
+		);
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", "--session", path, "-e", extension],
+			[
+				["Press ctrl+o to show full startup help", "/try-fork\r"],
+				["Fork cancelled with draft intact", "/quit\r"],
+			],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(readFileSync(heldSnapshot, "utf8"));
+	});
+
+	it("AC-2: a lease refusal after new-session teardown remains fatal", () => {
+		const { path, sessionDir } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+		const before = readFileSync(path, "utf8");
+		const extension = join(dir, "try-new.ts");
+		put(
+			extension,
+			`
+export default pi => pi.registerCommand("try-new", { description: "Fixture new session", handler: async (_args, ctx) => {
+	await ctx.newSession({ setup: async session => session.setSessionFile(${JSON.stringify(path)}) });
+}});`,
+		);
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", "-e", extension],
+			[["Press ctrl+o to show full startup help", "/try-new\r"]],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain("Failed to create session: session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(before);
 	});
 
 	it("AC-2: /resume reports a held-session rename refusal and stays usable", () => {

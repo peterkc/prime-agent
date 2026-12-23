@@ -801,6 +801,8 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files:**
   - `packages/coding-agent/.changes/attach-writers.md`
+  - `packages/coding-agent/src/core/agent-session-runtime.ts`
+  - `packages/coding-agent/src/core/agent-session.ts`
   - `packages/coding-agent/src/core/cache-warmer.ts`
   - `packages/coding-agent/src/core/session-manager.ts`
   - `packages/coding-agent/src/index.ts` (the writer guard export)
@@ -808,7 +810,9 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/modes/interactive/components/tree-selector.ts`
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
   - `packages/coding-agent/test/cache-warmer.test.ts`
+  - `packages/coding-agent/test/interactive-mode-resume-missing-cwd.test.ts`
   - `packages/coding-agent/test/session-manager/save-entry.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-bash-persistence.test.ts`
 - **Reason:** A local save that failed partway left a partial line, and reopening
   then dropped the next saved entry. A failed append now truncates the file to its
   previous length, and a failed first write removes the file it just created. The
@@ -825,8 +829,10 @@ New fork-only files are not changes to pi-owned files.
   or reclaim a worker lease. If the initial guard creation fails with `EACCES`
   or `EROFS`, an unheld writable transcript can still be appended to. The
   interactive editor and pickers report a refused write instead of exiting or
-  showing an unsaved name or label. Cache warming stops if it cannot save usage
-  and reports why in `/session`.
+  showing an unsaved name or label. A replacement refused before teardown keeps
+  the current session and draft. A run still settles if saving a pending Bash
+  result fails, and the save error still reaches the caller. Cache warming stops
+  if it cannot save usage and reports why in `/session`.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss.
   Rollback can remove an append from a writer that bypasses the guard. A slow
   synchronous write or `trash` can outlast the five-second guard stale limit.
@@ -846,6 +852,8 @@ New fork-only files are not changes to pi-owned files.
   full rewrite fails. Remove the guard and UI handling when pi coordinates
   these native writes with the daemon, keeps unheld writable transcripts usable,
   and reports refusals without crashing or silently dropping cache usage.
+  Drop the run cleanup change when pi settles the run even if pending result
+  persistence fails.
 
 ## Hosted session model and effort restore
 
@@ -890,6 +898,7 @@ New fork-only files are not changes to pi-owned files.
   `fsync`. Replacement does not preserve inode identity, hard links, ownership,
   or extended ACLs. Changelog storage is unchanged. The models store and local
   MCP OAuth files keep in-place writes.
+  A read-only auth or settings file can still be replaced if its directory permits it.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when pi matches the shared auth lock and
   first-write behavior, merges the first settings write under lock, and

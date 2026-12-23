@@ -74,7 +74,12 @@ import {
 	parseSkillBlock,
 	resolveTreeNavigationTarget,
 } from "../../core/agent-session.ts";
-import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+import {
+	type AgentSessionRuntime,
+	prepareSessionReplacement,
+	SessionImportFileNotFoundError,
+	SessionReplacementRefusedError,
+} from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import {
 	CACHE_TTL_MS,
@@ -2203,6 +2208,10 @@ export class InteractiveMode {
 						}
 						return { cancelled: result.cancelled };
 					} catch (error: unknown) {
+						if (error instanceof SessionReplacementRefusedError) {
+							this.showError(`Failed to fork session: ${error.message}`);
+							return { cancelled: true };
+						}
 						return this.handleFatalRuntimeError("Failed to fork session", error);
 					}
 				},
@@ -2334,6 +2343,19 @@ export class InteractiveMode {
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
+	}
+
+	private async recoverSessionReplacementRefusal<T>(
+		prefix: string,
+		replace: () => Promise<T>,
+	): Promise<T | { cancelled: true }> {
+		try {
+			return await replace();
+		} catch (error: unknown) {
+			if (!(error instanceof SessionReplacementRefusedError)) throw error;
+			this.showError(`${prefix}: ${error.message}`);
+			return { cancelled: true };
+		}
 	}
 
 	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
@@ -3456,8 +3478,10 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
-				await this.handleImportCommand(text);
-				this.editor.setText("");
+				await this.recoverSessionReplacementRefusal("Failed to import session", async () => {
+					await this.handleImportCommand(text);
+					this.editor.setText("");
+				});
 				return;
 			}
 			if (text === "/share") {
@@ -6085,7 +6109,13 @@ export class InteractiveMode {
 		});
 	}
 
-	private async handleResumeSession(
+	private handleResumeSession(sessionPath: string, options?: Parameters<ExtensionCommandContext["switchSession"]>[1]) {
+		return this.recoverSessionReplacementRefusal("Failed to resume session", () =>
+			this.resumeSession(sessionPath, options),
+		);
+	}
+
+	private async resumeSession(
 		sessionPath: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
@@ -6119,6 +6149,7 @@ export class InteractiveMode {
 						return { cancelled: true };
 				}
 			}
+			if (error instanceof SessionReplacementRefusedError) throw error;
 			return this.handleFatalRuntimeError("Failed to resume session", error);
 		}
 	}
@@ -6129,7 +6160,9 @@ export class InteractiveMode {
 		cwd: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir());
+		const fork = prepareSessionReplacement(() =>
+			SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir()),
+		);
 		const forkPath = fork.getSessionFile()!;
 		const result = await this.runtimeHost.switchSession(forkPath, {
 			withSession: options?.withSession,
@@ -6965,6 +6998,7 @@ export class InteractiveMode {
 				this.showError(`Failed to import session: ${error.message}`);
 				return;
 			}
+			if (error instanceof SessionReplacementRefusedError) throw error;
 			await this.handleFatalRuntimeError("Failed to import session", error);
 		}
 	}

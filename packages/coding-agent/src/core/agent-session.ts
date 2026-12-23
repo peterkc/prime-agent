@@ -2342,9 +2342,12 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			this._requestInputs.clear();
 			this._runSystemPromptOptions = undefined;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			await this._emitAgentSettled();
+			try {
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+			} finally {
+				await this._emitAgentSettled();
+			}
 		}
 		return true;
 	}

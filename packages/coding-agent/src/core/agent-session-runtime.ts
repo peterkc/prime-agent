@@ -53,6 +53,27 @@ export class SessionImportFileNotFoundError extends Error {
 	}
 }
 
+/** A held transcript refused a replacement before the current runtime was torn down. */
+export class SessionReplacementRefusedError extends Error {
+	override readonly name = "SessionReplacementRefusedError";
+}
+
+export function prepareSessionReplacement<T>(prepare: () => T): T {
+	try {
+		return prepare();
+	} catch (error: unknown) {
+		if (
+			error instanceof Error &&
+			error.cause instanceof Error &&
+			"code" in error.cause &&
+			error.cause.code === "session_already_active"
+		) {
+			throw new SessionReplacementRefusedError(error.message, { cause: error });
+		}
+		throw error;
+	}
+}
+
 function extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
 	if (typeof content === "string") {
 		return content;
@@ -231,10 +252,8 @@ export class AgentSessionRuntime {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
-		const sessionManager = SessionManager.open(
-			sessionPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			options?.cwdOverride,
+		const sessionManager = prepareSessionReplacement(() =>
+			SessionManager.open(sessionPath, this.session.sessionManager.getCustomSessionDir(), options?.cwdOverride),
 		);
 		assertSessionCwdExists(sessionManager, this.cwd);
 		await this.teardownCurrent("resume", sessionManager.getSessionFile());
@@ -343,11 +362,11 @@ export class AgentSessionRuntime {
 				throw new Error("This session has not been saved yet. Send a message before cloning or forking it.");
 			}
 			// Keep the cwd the session runs in; it differs from the header's after "continue in current cwd".
-			const sessionManager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
-			const forkedSessionPath = sessionManager.createBranchedSession(targetLeafId);
-			if (!forkedSessionPath) {
-				throw new Error("Failed to create forked session");
-			}
+			const sessionManager = prepareSessionReplacement(() => {
+				const manager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
+				if (!manager.createBranchedSession(targetLeafId)) throw new Error("Failed to create forked session");
+				return manager;
+			});
 			await this.teardownCurrent("fork", sessionManager.getSessionFile());
 			this.apply(
 				await this.createRuntime({
@@ -418,10 +437,8 @@ export class AgentSessionRuntime {
 			copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
 		}
 
-		const sessionManager = SessionManager.open(
-			destinationPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			cwdOverride,
+		const sessionManager = prepareSessionReplacement(() =>
+			SessionManager.open(destinationPath, this.session.sessionManager.getCustomSessionDir(), cwdOverride),
 		);
 		try {
 			assertSessionCwdExists(sessionManager, this.cwd);

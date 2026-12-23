@@ -17,12 +17,16 @@ type ResumeContext = {
 	createProjectTrustContext: (cwd: string) => unknown;
 	handleFatalRuntimeError: (prefix: string, error: unknown) => Promise<never>;
 	promptForMissingSessionCwd: unknown;
+	recoverSessionReplacementRefusal: unknown;
+	resumeSession: unknown;
 	switchToForkedSession: unknown;
 };
 
 type InteractiveModePrototype = {
 	handleResumeSession(this: ResumeContext, sessionPath: string): Promise<{ cancelled: boolean }>;
 	promptForMissingSessionCwd: unknown;
+	recoverSessionReplacementRefusal: unknown;
+	resumeSession: unknown;
 	switchToForkedSession: unknown;
 };
 
@@ -79,6 +83,8 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 				throw new Error("unexpected fatal error");
 			}),
 			promptForMissingSessionCwd: interactiveModePrototype.promptForMissingSessionCwd,
+			recoverSessionReplacementRefusal: interactiveModePrototype.recoverSessionReplacementRefusal,
+			resumeSession: interactiveModePrototype.resumeSession,
 			switchToForkedSession: interactiveModePrototype.switchToForkedSession,
 		};
 		return { context, currentCwd, currentSessionDir, sessionPath, original, switchSession, showStatus };
