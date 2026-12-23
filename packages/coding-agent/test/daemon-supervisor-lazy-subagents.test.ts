@@ -630,6 +630,7 @@ describe("daemon supervisor passive subagent topology", () => {
 			expect(firstWorker.client.request).toHaveBeenCalledWith(
 				expect.objectContaining({ type: "rename" }),
 				expect.any(Number),
+				undefined,
 			),
 		);
 		await expect(
@@ -848,7 +849,7 @@ describe("daemon supervisor passive subagent topology", () => {
 		const { supervisor, target, send } = workerSourceFixture();
 		const noSource = { ...send, agentOrigin: undefined, fromActiveSessionId: undefined };
 		await expect(supervisor.handleCommand(authClient(), noSource)).resolves.toMatchObject({ success: true });
-		expect(target.client.request).toHaveBeenCalledExactlyOnceWith(noSource, expect.any(Number));
+		expect(target.client.request).toHaveBeenCalledExactlyOnceWith(noSource, expect.any(Number), undefined);
 		seedSupervisorRoster(
 			supervisor,
 			worker("resident", [
@@ -946,6 +947,7 @@ describe("daemon supervisor passive subagent topology", () => {
 		expect(ownedWorker.client.request).toHaveBeenCalledWith(
 			expect.objectContaining({ type: "set_session_name", activeSessionId: "owned-active" }),
 			expect.any(Number),
+			undefined,
 		);
 
 		ownedWorker.client.request.mockClear();
@@ -1023,6 +1025,7 @@ describe("daemon supervisor passive subagent topology", () => {
 			expect(firstWorker.client.request).toHaveBeenCalledWith(
 				expect.objectContaining({ type: "rename_saved_session" }),
 				expect.any(Number),
+				undefined,
 			),
 		);
 		await expect(

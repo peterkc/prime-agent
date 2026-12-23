@@ -1405,6 +1405,7 @@ describe("saved-session delete paths", () => {
 		expect(reachableRoster.client.request).toHaveBeenCalledWith(
 			expect.objectContaining({ type: "delete_saved_session", sessionPath: "/tmp/owned-roster.jsonl" }),
 			expect.any(Number),
+			undefined,
 		);
 		expect(catalogDelete).not.toHaveBeenCalled();
 

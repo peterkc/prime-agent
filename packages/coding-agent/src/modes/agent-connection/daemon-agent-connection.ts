@@ -1554,13 +1554,26 @@ export class DaemonAgentConnection implements AgentConnection {
 				"the daemon is running an older build without RLM quiescence barriers; restart the daemon and try again",
 			);
 		}
+		const oneShot = options?.oneShot;
+		if (oneShot && !this.client.supportsServerCapability("one_shot_completion")) {
+			throw new Error(
+				"the daemon is running an older build without one-shot completion; restart the daemon and try again",
+			);
+		}
 		return this.requestData<AgentAutonomousStatus>(
 			{
 				type: "wait_for_headless_completion",
 				activeSessionId: this.activeSessionId,
 				...(options?.waitForRlmQuiescence ? { waitForRlmQuiescence: true } : {}),
+				...(oneShot ? { oneShot: oneShot.onWaitForBash ? "text" : "json" } : {}),
 			},
 			DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS,
+			oneShot && {
+				noResponseTimeout: true,
+				onProgress: (progress) => {
+					if (progress.type === "headless_bash_wait") oneShot.onWaitForBash?.(progress.pid);
+				},
+			},
 		);
 	}
 

@@ -90,8 +90,8 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
 // Revision 48 adds capability-gated RPC source markers for steer, follow_up, and abort.
 // Revision 49 adds optional worker availability details to the global heartbeat list.
-export const DAEMON_SCHEMA_REVISION = 49;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-49-partial-heartbeats";
+export const DAEMON_SCHEMA_REVISION = 50;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-50-one-shot-completion";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
@@ -142,6 +142,7 @@ export type DaemonServerCapability =
 	| "authoritative_child_roster"
 	| "owned_session_recovery_context"
 	| "rlm_quiescence_barrier"
+	| "one_shot_completion"
 	| "session_input_pause"
 	| "owned_prompt_cancellation"
 	| "acp_mcp_servers"
@@ -205,6 +206,7 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 	"authoritative_child_roster",
 	"owned_session_recovery_context",
 	"rlm_quiescence_barrier",
+	"one_shot_completion",
 	"session_input_pause",
 	"acp_mcp_servers",
 	"abort_and_send_queued",
@@ -649,6 +651,7 @@ export type DaemonCommand =
 			type: "wait_for_headless_completion";
 			activeSessionId: string;
 			waitForRlmQuiescence?: boolean;
+			oneShot?: "text" | "json";
 	  }
 	| { id?: string; type: "get_session_header"; activeSessionId: string }
 	| { id?: string; type: "get_state"; activeSessionId: string }
@@ -846,6 +849,11 @@ const RLM_QUIESCENCE_BARRIER_COMMAND = {
 	minSchemaRevision: 18,
 	capability: "rlm_quiescence_barrier",
 } as const;
+const ONE_SHOT_COMPLETION = {
+	minProtocol: 7,
+	minSchemaRevision: 50,
+	capability: "one_shot_completion",
+} as const satisfies DaemonCommandCompatibility;
 const SESSION_INPUT_PAUSE_COMMAND = {
 	minProtocol: 7,
 	minSchemaRevision: 19,
@@ -1201,8 +1209,9 @@ export function getDaemonCommandCompatibilities(command: DaemonCommand): readonl
 	if (command.type === "prompt" && command.recoveryContinuation === true) {
 		requirements.push(DAEMON_COMMAND_COMPATIBILITY.stage_next_turn);
 	}
-	if (command.type === "wait_for_headless_completion" && command.waitForRlmQuiescence === true) {
-		requirements.push(RLM_QUIESCENCE_BARRIER_COMMAND);
+	if (command.type === "wait_for_headless_completion") {
+		if (command.waitForRlmQuiescence === true) requirements.push(RLM_QUIESCENCE_BARRIER_COMMAND);
+		if (command.oneShot !== undefined) requirements.push(ONE_SHOT_COMPLETION);
 	}
 	if (command.type === "cancel_prompt_admission" && command.cancelOwned === true) {
 		requirements.push(OWNED_PROMPT_CANCELLATION_COMMAND);
@@ -1310,7 +1319,26 @@ export function isUnknownDaemonCommandError(error: unknown, command: DaemonComma
 	return error instanceof Error && error.message.includes(`Unknown daemon command: ${command}`);
 }
 
+type DaemonHeadlessBashWaitProgress = {
+	readonly type: "headless_bash_wait";
+	readonly id: string;
+	readonly pid: number;
+};
+
+export function isDaemonHeadlessBashWaitProgress(value: unknown): value is DaemonHeadlessBashWaitProgress {
+	if (!value || typeof value !== "object") return false;
+	const progress = value as Record<string, unknown>;
+	return (
+		progress.type === "headless_bash_wait" &&
+		typeof progress.id === "string" &&
+		typeof progress.pid === "number" &&
+		Number.isSafeInteger(progress.pid) &&
+		progress.pid > 0
+	);
+}
+
 export type DaemonRequestProgress =
+	| DaemonHeadlessBashWaitProgress
 	| {
 			id?: string;
 			type: "session_list_progress";
@@ -1460,6 +1488,7 @@ export const DAEMON_OUTBOUND_COMPATIBILITY = {
 	response: LEGACY_DAEMON_COMMAND,
 	session_list_progress: LEGACY_DAEMON_COMMAND,
 	session_list_item: LEGACY_DAEMON_COMMAND,
+	headless_bash_wait: ONE_SHOT_COMPLETION,
 	daemon_hello: LEGACY_DAEMON_COMMAND,
 	daemon_closing: LEGACY_DAEMON_COMMAND,
 	heartbeats_changed: { minProtocol: 7, capability: "heartbeat_catalog" },

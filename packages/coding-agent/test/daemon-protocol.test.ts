@@ -303,9 +303,46 @@ describe("daemon protocol helpers", () => {
 		]);
 	});
 
+	it.each([49, 50] as const)(
+		"peterkc/prime-agent#411: gates one-shot waits on daemon schema %s",
+		async (schemaRevision) => {
+			const client = new DaemonClient("unused");
+			const wire = vi.fn(async (command: DaemonCommand, _timeout: number, _options: unknown) =>
+				success(command.id, command.type),
+			);
+			Object.assign(client, {
+				socket: { destroyed: false },
+				requestWire: wire,
+				helloMessage: {
+					protocol: DAEMON_PROTOCOL_INFO,
+					schemaRevision,
+					serverCapabilities: [
+						"rlm_quiescence_barrier",
+						...(schemaRevision === 50 ? ["one_shot_completion"] : []),
+					],
+				},
+			});
+			const connection = new DaemonAgentConnection(client, "active");
+			await connection.waitForHeadlessCompletion({ waitForRlmQuiescence: true });
+			const [legacyCommand, , legacyOptions] = wire.mock.calls[0];
+			expect(legacyCommand).not.toHaveProperty("oneShot");
+			expect(legacyOptions).toEqual({});
+
+			const oneShot = connection.waitForHeadlessCompletion({ waitForRlmQuiescence: true, oneShot: {} });
+			if (schemaRevision === 49) {
+				await expect(oneShot).rejects.toThrow("older build without one-shot completion");
+				expect(wire).toHaveBeenCalledTimes(1);
+			} else {
+				await oneShot;
+				expect(wire.mock.calls[1][0]).toMatchObject({ oneShot: "json" });
+				expect(wire.mock.calls[1][2]).toMatchObject({ noResponseTimeout: true });
+			}
+		},
+	);
+
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(49);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-49-partial-heartbeats");
+		expect(DAEMON_SCHEMA_REVISION).toBe(50);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-50-one-shot-completion");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [
@@ -740,6 +777,20 @@ describe("daemon protocol helpers", () => {
 			"the headless completion barrier opting into RLM quiescence",
 			{ type: "wait_for_headless_completion", activeSessionId: "active-1", waitForRlmQuiescence: true },
 			[{ minProtocol: 7, minSchemaRevision: 18, capability: "rlm_quiescence_barrier" }, { minProtocol: 7 }],
+		],
+		[
+			"one-shot completion with a Bash wait notification",
+			{
+				type: "wait_for_headless_completion",
+				activeSessionId: "active-1",
+				waitForRlmQuiescence: true,
+				oneShot: "text",
+			},
+			[
+				{ minProtocol: 7, minSchemaRevision: 18, capability: "rlm_quiescence_barrier" },
+				{ minProtocol: 7, minSchemaRevision: 50, capability: "one_shot_completion" },
+				{ minProtocol: 7 },
+			],
 		],
 		[
 			"the headless completion barrier without quiescence",

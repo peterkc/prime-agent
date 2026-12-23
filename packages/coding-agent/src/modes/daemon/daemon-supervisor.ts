@@ -3715,6 +3715,17 @@ export class DaemonSupervisor {
 				admission.worker = match.worker;
 				admission.workerActiveSessionId = match.summary.activeSessionId ?? match.summary.id;
 			}
+			const publicRequestId = command.id;
+			if (resolvedCommand.type === "wait_for_headless_completion" && resolvedCommand.oneShot) {
+				return this.forwardToWorker(match.worker, resolvedCommand, WORKER_REQUEST_TIMEOUT_MS, {
+					noResponseTimeout: true,
+					onProgress: (progress) => {
+						if (progress.type === "headless_bash_wait" && publicRequestId) {
+							this.write(client, { ...progress, id: publicRequestId });
+						}
+					},
+				});
+			}
 			const isRootKill =
 				command.type === "kill" &&
 				(match.summary.activeSessionId ?? match.summary.id) === match.worker.descriptor.rootActiveSessionId;
@@ -6847,6 +6858,7 @@ export class DaemonSupervisor {
 		worker: ResidentWorker,
 		command: DaemonCommand,
 		timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+		options?: Parameters<DaemonWorkerClient["request"]>[2],
 	): Promise<DaemonResponse> {
 		// Every forwarded command is a touch: a cached failed roster row must not outrank
 		// the descriptor truth that the worker is recoverable (--attach-agent's get_state preflight lands here).
@@ -6857,6 +6869,13 @@ export class DaemonSupervisor {
 			await worker.recovery;
 		}
 		const client = this.requireAvailableWorkerClient(worker, command.type === "kill");
+		if (
+			command.type === "wait_for_headless_completion" &&
+			command.oneShot &&
+			!client.supportsServerCapability("one_shot_completion")
+		) {
+			throw new Error("the session worker is running an older build without one-shot completion");
+		}
 		const restoreStep =
 			command.type === "restore_next_turn" ||
 			command.type === "stage_next_turn" ||
@@ -6878,13 +6897,15 @@ export class DaemonSupervisor {
 						messages: [...(command.ordinaryMessages ?? []), ...command.messages],
 					}
 				: command;
-		const response = await client.request(withoutCommandId(workerCommand), timeoutMs).catch((error: unknown) => {
-			if (restoreStep)
-				throw new WorkerRestoreResultUncertainError(error instanceof Error ? error.message : String(error), {
-					cause: error,
-				});
-			throw error;
-		});
+		const response = await client
+			.request(withoutCommandId(workerCommand), timeoutMs, options)
+			.catch((error: unknown) => {
+				if (restoreStep)
+					throw new WorkerRestoreResultUncertainError(error instanceof Error ? error.message : String(error), {
+						cause: error,
+					});
+				throw error;
+			});
 		if (command.type === "stage_next_turn") return responseWithId({ ...response, command: command.type }, command.id);
 		if (command.type === "get_state" && response.success && isSessionSummary(response.data)) {
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };

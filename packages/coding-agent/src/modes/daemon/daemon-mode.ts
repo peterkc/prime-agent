@@ -5410,11 +5410,20 @@ export class AgentDaemon {
 
 			case "wait_for_headless_completion": {
 				const state = this.getSessionState(command.activeSessionId);
+				const requestId = command.id;
 				return success(
-					command.id,
+					requestId,
 					"wait_for_headless_completion",
 					await waitForHeadlessCompletion(state.runtime.session, {
 						waitForRlmQuiescence: command.waitForRlmQuiescence,
+						oneShot: command.oneShot && {
+							onWaitForBash:
+								command.oneShot === "text" && requestId
+									? (pid) => {
+											this.write(client, { type: "headless_bash_wait", id: requestId, pid });
+										}
+									: undefined,
+						},
 					}),
 				);
 			}

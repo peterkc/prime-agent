@@ -76,15 +76,20 @@ async function runPrintModeWithConnectionInternal(
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let noProgressStop: CompactionOutcomeMessage | undefined;
-	let disposed = false;
+	let disposal: Promise<void> | undefined;
 	let unsubscribe: (() => void) | undefined;
+	let signalConnectionClosed = (_error: Error) => {};
+	const connectionClosed = new Promise<Error>((resolve) => {
+		signalConnectionClosed = resolve;
+	});
 	const signalCleanupHandlers: Array<() => void> = [];
 
-	const disposeConnection = async (): Promise<void> => {
-		if (disposed) return;
-		disposed = true;
-		unsubscribe?.();
-		await connection.dispose();
+	const disposeConnection = (): Promise<void> => {
+		if (!disposal) {
+			unsubscribe?.();
+			disposal = connection.dispose();
+		}
+		return disposal;
 	};
 
 	for (const signal of [
@@ -119,6 +124,7 @@ async function runPrintModeWithConnectionInternal(
 					noProgressStop ??= sessionEvent.message;
 				}
 			}
+			if (event.type === "closed") signalConnectionClosed(new Error(event.error ?? "Daemon connection closed"));
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
 			}
@@ -136,7 +142,22 @@ async function runPrintModeWithConnectionInternal(
 			await connection.promptAndWait(message, { source: "interactive" });
 		}
 
-		const autonomousStatus = await connection.waitForHeadlessCompletion();
+		let announcedBash = false;
+		const autonomousStatus = await Promise.race([
+			connection.waitForHeadlessCompletion({
+				waitForRlmQuiescence: true,
+				oneShot: mode === "text" ? { onWaitForBash } : {},
+			}),
+			connectionClosed.then((error) => {
+				throw error;
+			}),
+		]);
+
+		function onWaitForBash(pid: number): void {
+			if (announcedBash) return;
+			announcedBash = true;
+			console.error(`Waiting for background bash() (process ${pid}). Press Ctrl-C to end the run.`);
+		}
 		const finalMessages = await connection.getMessages();
 		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));
 		if (noProgressStop) exitCode = 1;

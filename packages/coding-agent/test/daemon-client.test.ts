@@ -595,6 +595,48 @@ describe("DaemonClient", () => {
 		client.close();
 	});
 
+	it("peterkc/prime-agent#411 reports a Bash wait only with a valid process number", async () => {
+		const client = new DaemonClient("/tmp/prime-agent.sock");
+		try {
+			const connect = client.connect();
+			const socket = netMock.sockets[0];
+			socket.emit("connect");
+			await connect;
+			emitHello(
+				socket,
+				DAEMON_PROTOCOL_VERSION,
+				["rlm_quiescence_barrier", "one_shot_completion"],
+				DAEMON_SCHEMA_REVISION,
+			);
+			const onProgress = vi.fn();
+			const response = client.request(
+				{
+					type: "wait_for_headless_completion",
+					activeSessionId: "active-1",
+					waitForRlmQuiescence: true,
+					oneShot: "text",
+				},
+				30000,
+				{ onProgress },
+			);
+			const { id } = JSON.parse(socket.writes[0]);
+			const valid = { type: "headless_bash_wait", id, pid: 12345 };
+			for (const pid of [undefined, "12345", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+				socket.emit("data", `${JSON.stringify({ ...valid, pid })}\n`);
+			}
+			expect(onProgress).not.toHaveBeenCalled();
+			socket.emit("data", `${JSON.stringify(valid)}\n`);
+			expect(onProgress).toHaveBeenCalledExactlyOnceWith(valid);
+			socket.emit(
+				"data",
+				`${JSON.stringify({ type: "response", id, command: "wait_for_headless_completion", success: true })}\n`,
+			);
+			await expect(response).resolves.toMatchObject({ id, success: true });
+		} finally {
+			client.close();
+		}
+	});
+
 	it("routes request progress by response id without notifying general listeners", async () => {
 		const client = new DaemonClient("/tmp/prime-agent.sock");
 
@@ -619,7 +661,7 @@ describe("DaemonClient", () => {
 				onProgress: (message) => {
 					if (message.type === "session_list_progress") {
 						progress.push([message.loaded, message.total]);
-					} else {
+					} else if (message.type === "session_list_item") {
 						discovered.push(message.session.id);
 						discoveredStatus = message.session.agentStatus;
 					}
@@ -1007,6 +1049,57 @@ describe("DaemonClient", () => {
 		await expect(response).resolves.toMatchObject({ id: firstEnvelope.id, success: true });
 		client.close();
 	});
+
+	it.each([false, true])(
+		"peterkc/prime-agent#411: preserves an unlimited Bash wait (reconnected=%s)",
+		async (reconnect) => {
+			vi.useFakeTimers();
+			const client = new DaemonClient("/tmp/prime-agent.sock");
+			const timeoutMs = 24 * 60 * 60 * 1000;
+			try {
+				client.enableRequestRecovery();
+				const capabilities = ["rlm_quiescence_barrier", "one_shot_completion"];
+				const connect = client.connect();
+				const first = netMock.sockets[0]!;
+				first.emit("connect");
+				await connect;
+				emitHello(first, DAEMON_PROTOCOL_VERSION, capabilities, DAEMON_SCHEMA_REVISION);
+				const command = {
+					type: "wait_for_headless_completion",
+					activeSessionId: "active-1",
+					waitForRlmQuiescence: true,
+					oneShot: "text",
+				} as const;
+				const waiting = client.request(command, timeoutMs, { noResponseTimeout: true });
+				const settled = vi.fn();
+				void waiting.then(settled, settled);
+				const timedOut = vi.fn();
+				void client.request(command, timeoutMs).catch(timedOut);
+				let socket = first;
+				if (reconnect) {
+					first.emit("close");
+					const retry = client.connect();
+					socket = netMock.sockets[1]!;
+					socket.emit("connect");
+					await retry;
+					emitHello(socket, DAEMON_PROTOCOL_VERSION, capabilities, DAEMON_SCHEMA_REVISION);
+					expect(socket.writes).toEqual(first.writes);
+				}
+
+				await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+				expect(settled).not.toHaveBeenCalled();
+				expect(timedOut).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ message: expect.stringContaining(`Timed out after ${timeoutMs}ms`) }),
+				);
+				const { id } = JSON.parse(socket.writes[0]!) as { id: string };
+				const reply = { id, type: "response", command: command.type, success: true };
+				socket.emit("data", `${JSON.stringify(reply)}\n`);
+				await expect(waiting).resolves.toEqual(reply);
+			} finally {
+				client.close();
+			}
+		},
+	);
 
 	it("pauses request timeouts while a recoverable connection is disconnected", async () => {
 		vi.useFakeTimers();

@@ -35,6 +35,7 @@ import type {
 } from "../../core/tools/questionnaire-open-state.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
 import type { SessionSummary } from "../daemon/daemon-session-list.js";
+import type { HeadlessCompletionOptions } from "../headless-completion.js";
 
 /**
  * Client-side interaction boundary consumed by InteractiveMode.
@@ -683,10 +684,7 @@ export type AgentConnectionEvent =
 export type AgentConnectionEventListener = (event: AgentConnectionEvent) => void | Promise<void>;
 export type AgentConnectionBeforeSessionInvalidateListener = () => void;
 
-export interface AgentConnectionHeadlessCompletionOptions {
-	/** Wait for descendant terminal publication and the parent turns it triggers. */
-	waitForRlmQuiescence?: boolean;
-}
+export type AgentConnectionHeadlessCompletionOptions = HeadlessCompletionOptions;
 
 export interface AgentConnectionSessionInputPause {
 	release(): Promise<void>;

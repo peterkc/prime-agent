@@ -342,6 +342,10 @@ export class ReplKernelManager {
 		return this.backgroundBashHandles.size > 0;
 	}
 
+	get backgroundBashPid(): number | undefined {
+		return this.backgroundBashHandles.values().next().value;
+	}
+
 	private appendKernelDiagnostic(message: string): void {
 		this.appendKernelStderrText(`[kernel] ${message.endsWith("\n") ? message : `${message}\n`}`);
 	}

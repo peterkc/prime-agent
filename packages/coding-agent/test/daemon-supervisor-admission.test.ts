@@ -139,6 +139,44 @@ function createHarness(
 	}) as SupervisorHarness;
 }
 
+describe("daemon supervisor headless completion forwarding", () => {
+	it.each([true, false])("peterkc/prime-agent#411: one-shot wait with worker capability=%s", async (supported) => {
+		const request = vi.fn(async () => success(undefined, "wait_for_headless_completion"));
+		const worker = {
+			descriptor: { lifecycle: "ready", rootActiveSessionId: "session-1" },
+			client: {
+				request,
+				supportsServerCapability: (capability: string) => supported && capability === "one_shot_completion",
+			},
+		};
+		const supervisor = createHarness({
+			findWorker: vi.fn(async () => ({ worker, summary: { id: "session-1", activeSessionId: "session-1" } })),
+		}) as SupervisorHarness & {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse>;
+		};
+		Reflect.deleteProperty(supervisor, "forwardToWorker");
+		Object.assign(supervisor, { isWorkerStopping: () => false });
+		const command = {
+			type: "wait_for_headless_completion",
+			activeSessionId: "session-1",
+			waitForRlmQuiescence: true,
+			oneShot: "text",
+		} as const;
+		const waiting = supervisor.handleCommand(client("connection-owner"), command);
+		if (supported) {
+			await expect(waiting).resolves.toMatchObject({ success: true });
+			expect(request).toHaveBeenCalledExactlyOnceWith(
+				command,
+				expect.any(Number),
+				expect.objectContaining({ noResponseTimeout: true }),
+			);
+		} else {
+			await expect(waiting).rejects.toThrow("older build without one-shot completion");
+			expect(request).not.toHaveBeenCalled();
+		}
+	});
+});
+
 describe("daemon supervisor prompt admission ownership", () => {
 	it.each(["toggle", "update", "shutdown"] as const)("can-wait switch settings reload: %s", async (scenario) => {
 		const root = mkdtempSync(join(tmpdir(), "prime-can-wait-"));

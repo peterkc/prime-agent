@@ -1,0 +1,1 @@
+- Fixed one-shot runs exiting before quality gates, continuation turns, or active `bash()` handles finish ([peterkc/prime-agent#427](https://github.com/peterkc/prime-agent/issues/427), [peterkc/prime-agent#411](https://github.com/peterkc/prime-agent/issues/411)).

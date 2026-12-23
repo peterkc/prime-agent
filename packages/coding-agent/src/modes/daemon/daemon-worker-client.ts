@@ -14,6 +14,7 @@ import {
 	type DaemonPeerTransportTicket,
 	type DaemonResponse,
 	type DaemonServerCapability,
+	isDaemonHeadlessBashWaitProgress,
 	isDaemonResponse,
 } from "./daemon-protocol.js";
 import { ensureSharedDefaultDaemonSocketDir } from "./daemon-socket.js";
@@ -52,7 +53,8 @@ export class DaemonWorkerClient {
 		{
 			resolve: (response: DaemonResponse) => void;
 			reject: (error: Error) => void;
-			timeout: ReturnType<typeof setTimeout>;
+			timeout?: ReturnType<typeof setTimeout>;
+			onProgress?: DaemonClientRequestOptions["onProgress"];
 		}
 	>();
 	private requestId = 0;
@@ -139,10 +141,10 @@ export class DaemonWorkerClient {
 	request(
 		command: DaemonCommandBody,
 		timeoutMs = 30_000,
-		// Progress/recovery options are supervisor-transport features; a direct request fails fast instead of replaying (no double execution).
+		// A direct request fails fast instead of replaying (no double execution).
 		options: DaemonClientRequestOptions = {},
 	): Promise<DaemonResponse> {
-		return this.requestWire(command, timeoutMs, options.onResponse);
+		return this.requestWire(command, timeoutMs, options);
 	}
 
 	requestWorker(command: DaemonWorkerCommandBody, timeoutMs = 30_000): Promise<DaemonResponse> {
@@ -191,7 +193,7 @@ export class DaemonWorkerClient {
 	private async requestWire(
 		command: DaemonWorkerWireCommandBody,
 		timeoutMs: number,
-		onResponse?: DaemonClientRequestOptions["onResponse"],
+		options: DaemonClientRequestOptions = {},
 	): Promise<DaemonResponse> {
 		if (!this.channel || !this.socket || this.socket.destroyed) {
 			throw new Error("Daemon worker client is not connected");
@@ -199,16 +201,20 @@ export class DaemonWorkerClient {
 		const id = `worker_${++this.requestId}`;
 		const fullCommand = { ...command, id } as DaemonWorkerWireCommand;
 		const response = new Promise<DaemonResponse>((resolve, reject) => {
-			const timeout = setTimeout(() => {
-				this.pending.delete(id);
-				reject(
-					new DaemonWorkerProbeTimeoutError(`Timed out waiting for daemon worker response to ${command.type}`),
-				);
-			}, timeoutMs);
+			const timeout = options.noResponseTimeout
+				? undefined
+				: setTimeout(() => {
+						this.pending.delete(id);
+						reject(
+							new DaemonWorkerProbeTimeoutError(
+								`Timed out waiting for daemon worker response to ${command.type}`,
+							),
+						);
+					}, timeoutMs);
 			this.pending.set(id, {
 				resolve: (response) => {
 					try {
-						onResponse?.(response);
+						options.onResponse?.(response);
 						resolve(response);
 					} catch (error) {
 						reject(error);
@@ -216,6 +222,7 @@ export class DaemonWorkerClient {
 				},
 				reject,
 				timeout,
+				onProgress: options.onProgress,
 			});
 		});
 		try {
@@ -238,12 +245,21 @@ export class DaemonWorkerClient {
 		if (frame.header.kind !== "outbound") {
 			return;
 		}
-		if (frame.header.outboundType === "response" && frame.header.requestId) {
+		if (
+			(frame.header.outboundType === "response" || frame.header.outboundType === "headless_bash_wait") &&
+			frame.header.requestId
+		) {
 			const pending = this.pending.get(frame.header.requestId);
 			if (pending) {
 				let response: unknown;
 				try {
 					response = JSON.parse(frame.payload.toString("utf8"));
+					if (frame.header.outboundType === "headless_bash_wait") {
+						if (isDaemonHeadlessBashWaitProgress(response) && response.id === frame.header.requestId) {
+							pending.onProgress?.(response);
+						}
+						return;
+					}
 				} catch (error) {
 					clearTimeout(pending.timeout);
 					this.pending.delete(frame.header.requestId);
@@ -258,6 +274,8 @@ export class DaemonWorkerClient {
 				}
 			}
 		}
+		// Progress belongs only to its pending request, not to session subscribers.
+		if (frame.header.outboundType === "headless_bash_wait") return;
 		if (frame.header.outboundType === "daemon_hello") {
 			try {
 				const parsed = JSON.parse(frame.payload.toString("utf8")) as DaemonOutbound;

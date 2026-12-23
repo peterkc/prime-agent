@@ -117,6 +117,42 @@ function makeRuntimeServices(cwd: string, agentDir: string) {
 }
 
 describe("daemon mode helpers", () => {
+	it("peterkc/prime-agent#411 writes only the request ID and process number on the Bash wait frame", async () => {
+		const daemon = new AgentDaemon("/tmp/unused-bash-wait.sock", {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		});
+		const active = makeState("waiting");
+		const pid = 12345;
+		const waitForRlmQuiescence: AgentSession["waitForRlmQuiescence"] = async (_signal, oneShot) => {
+			oneShot?.onWaitForBash?.(pid);
+		};
+		active.runtime = {
+			...active.runtime,
+			session: { waitForRlmQuiescence, getAutonomousStatus: () => ({ enabled: false }) },
+		} as never;
+		const internals = daemon as unknown as {
+			sessions: Map<string, ActiveSessionState>;
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+		};
+		internals.sessions.set(active.activeSessionId, active);
+		const client = { ...makeClient("client", active.activeSessionId), transport: "private-framed" as const };
+		const write = vi.fn((_data: Buffer) => true);
+		Object.assign(client.socket, { write });
+		await internals.handleCommand(client, {
+			type: "wait_for_headless_completion",
+			id: "wait-1",
+			activeSessionId: active.activeSessionId,
+			waitForRlmQuiescence: true,
+			oneShot: "text",
+		});
+		expect(write).toHaveBeenCalledOnce();
+		const [frame] = new PrivateFrameDecoder(isDaemonWorkerFrameHeader).push(write.mock.calls[0][0]);
+		expect(JSON.parse(frame.payload.toString("utf8"))).toEqual({ type: "headless_bash_wait", id: "wait-1", pid });
+	});
+
 	it("#268 N2: an ordinary sibling's goal claim is delivered once as an ordinary peer message", async () => {
 		const receiver = await createHarness({ persistSession: true });
 		const sender = await createHarness({ persistSession: true, api: "n2-sender", provider: "n2-sender" });

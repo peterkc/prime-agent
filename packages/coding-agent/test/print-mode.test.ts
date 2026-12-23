@@ -1,7 +1,17 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { type AssistantMessage, fauxAssistantMessage, fauxToolCall, type ImageContent } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../src/config.js";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import type { AgentAutonomousStatus } from "../src/core/autonomous.js";
+import * as autonomous from "../src/core/autonomous.js";
 import {
 	createCompactionOutcomeMessage,
 	createCustomMessage,
@@ -10,15 +20,23 @@ import {
 	createSessionSlashCommandResultMessage,
 } from "../src/core/messages.js";
 import type { AgentSessionEventListener, SessionShutdownEvent } from "../src/index.js";
+import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
+import type { AgentConnectionEventListener } from "../src/modes/agent-connection/types.js";
+import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { selectHeadlessTerminalResult } from "../src/modes/headless-completion.js";
-import { runPrintMode } from "../src/modes/print-mode.js";
+import { runPrintMode, runPrintModeWithConnection } from "../src/modes/print-mode.js";
+import type * as shell from "../src/utils/shell.js";
+import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
+import { createHarness, type Harness } from "./suite/harness.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 const output = vi.hoisted(() => ({ write: vi.fn(), flush: vi.fn(async () => {}) }));
 vi.mock("../src/core/output-guard.js", () => ({
 	writeRawStdout: output.write,
 	flushRawStdout: output.flush,
 }));
-vi.mock("../src/utils/shell.js", () => ({
+vi.mock("../src/utils/shell.js", async (importOriginal) => ({
+	...(await importOriginal<typeof shell>()),
 	killTrackedDetachedChildren: vi.fn(),
 }));
 
@@ -33,7 +51,7 @@ type FakeSession = {
 	sessionManager: { getHeader: () => object | undefined };
 	agent: { waitForIdle: ReturnType<typeof vi.fn<() => Promise<void>>> };
 	waitForIdle: ReturnType<typeof vi.fn<() => Promise<void>>>;
-	waitForHeadlessIdle: ReturnType<typeof vi.fn<() => Promise<void>>>;
+	waitForRlmQuiescence: ReturnType<typeof vi.fn<() => Promise<void>>>;
 	state: { messages: AgentMessage[] };
 	messages: AgentMessage[];
 	extensionRunner: FakeExtensionRunner;
@@ -42,7 +60,7 @@ type FakeSession = {
 	prompt: ReturnType<typeof vi.fn>;
 	promptAndWait: ReturnType<typeof vi.fn>;
 	reload: ReturnType<typeof vi.fn>;
-	getAutonomousStatus: ReturnType<typeof vi.fn>;
+	getAutonomousStatus: ReturnType<typeof vi.fn<() => AgentAutonomousStatus>>;
 	recordHostAutonomousContinuation: ReturnType<typeof vi.fn>;
 	refreshAutonomousGates: ReturnType<typeof vi.fn>;
 };
@@ -105,7 +123,7 @@ function createRuntimeHost(
 		sessionManager: { getHeader: () => undefined },
 		agent: { waitForIdle: vi.fn(async () => {}) },
 		waitForIdle,
-		waitForHeadlessIdle: waitForIdle,
+		waitForRlmQuiescence: waitForIdle,
 		state,
 		messages: state.messages,
 		extensionRunner,
@@ -343,13 +361,61 @@ describe("runPrintMode exit codes", () => {
 		["json", { mode: "json" as const, messages: ["hello"] }, "hello", {}],
 	])("forwards an interactive prompt in %s mode", async (_mode, options, expectedMessage, expectedOptions) => {
 		const runtimeHost = createRuntimeHost([createAssistantMessage({ text: "done" })]);
+		const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 
 		await expect(run(runtimeHost, options)).resolves.toBe(0);
+		expect(stderr).not.toHaveBeenCalled();
 		expect(runtimeHost.session.promptAndWait).toHaveBeenCalledWith(expectedMessage, {
 			...expectedOptions,
 			source: "interactive",
 		});
 	});
+
+	it.each(["terminal", "recovers"] as const)(
+		"peterkc/prime-agent#411: handles mocked daemon connection events during completion: %s",
+		async (outcome) => {
+			const runtime = createRuntimeHost(createAssistantMessage({ text: "Final response." }));
+			const connection = new InProcessAgentConnection(runtime as unknown as AgentSessionRuntime);
+			const started = createDeferred();
+			const finish = createDeferred<AgentAutonomousStatus>();
+			let publish: AgentConnectionEventListener | undefined;
+			vi.spyOn(connection, "subscribe").mockImplementation((listener) => {
+				publish = listener;
+				return () => {};
+			});
+			vi.spyOn(connection, "waitForHeadlessCompletion").mockImplementation(() => {
+				started.resolve();
+				return finish.promise;
+			});
+			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+			const run = runPrintModeWithConnection(connection, { mode: "text" });
+			try {
+				await started.promise;
+				if (!publish) throw new Error("Print did not subscribe");
+				await publish({ type: "connection_status", status: "reconnecting" });
+				if (outcome === "terminal") {
+					await publish({ type: "closed", error: "Daemon could not reconnect." });
+					await setImmediate();
+					expect(
+						runtime.dispose,
+						"terminal close must dispose without waiting for a daemon response",
+					).toHaveBeenCalledOnce();
+					await expect(run).resolves.toBe(1);
+					expect(error).toHaveBeenCalledWith("Daemon could not reconnect.");
+				} else {
+					await publish({ type: "connection_status", status: "connected" });
+					await setImmediate();
+					expect(runtime.dispose).not.toHaveBeenCalled();
+					finish.resolve(runtime.session.getAutonomousStatus());
+					await expect(run).resolves.toBe(0);
+					expect(output.write).toHaveBeenLastCalledWith("Final response.\n");
+				}
+			} finally {
+				finish.resolve(runtime.session.getAutonomousStatus());
+				await run;
+			}
+		},
+	);
 
 	it("disposes the connection before exiting on SIGINT", async () => {
 		const runtimeHost = createRuntimeHost([createAssistantMessage({ text: "done" })]);
@@ -594,5 +660,422 @@ describe("runPrintMode autonomous gate loop", () => {
 		expect(session.prompt).toHaveBeenCalledTimes(1);
 		expect(session.waitForIdle).toHaveBeenCalledTimes(3);
 		expect(errorSpy).not.toHaveBeenCalledWith("provider down");
+	});
+});
+
+function testDeadline(ms: number, message: string) {
+	const expired = once(AbortSignal.timeout(ms), "abort").then(() => {
+		throw new Error(message);
+	});
+	return <T>(operation: Promise<T>): Promise<T> => Promise.race([operation, expired]);
+}
+
+function connectionForHarness({ session }: Harness): InProcessAgentConnection {
+	return new InProcessAgentConnection({
+		session,
+		setRebindSession() {},
+		dispose: () => session.disposeAsync({ kernelSnapshot: false }),
+	} as AgentSessionRuntime);
+}
+
+describe("runPrintMode with a live session", () => {
+	it("peterkc/prime-agent#411: prints a saved answer when resuming a stopped session without a prompt", async () => {
+		const original = await createHarness({ persistSession: true });
+		let resumed: Harness | undefined;
+		try {
+			original.setResponses([fauxAssistantMessage("Saved answer.")]);
+			await original.session.promptAndWait("Answer this.");
+			original.session.requestAbort({ userStop: true });
+			await original.session.disposeAsync({ kernelSnapshot: false });
+			const existingSessionFile = original.sessionManager.getSessionFile();
+			if (!existingSessionFile) throw new Error("Expected a saved session file");
+			resumed = await createHarness({ existingSessionFile });
+			expect(resumed.session.isUserStopped).toBe(true);
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			await expect(runPrintModeWithConnection(connectionForHarness(resumed), { mode: "text" })).resolves.toBe(0);
+			expect(output.write).toHaveBeenLastCalledWith("Saved answer.\n");
+			expect(stderr).not.toHaveBeenCalled();
+		} finally {
+			resumed?.cleanup();
+			original.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#427 waits for an in-flight autonomous gate before printing the final result", async () => {
+		const child = await createHarness();
+		const finishChild = createDeferred();
+		const gateStarted = createDeferred();
+		const finishGate = createDeferred();
+		const parent = await createHarness({
+			rlmMaxDepth: 1,
+			autonomous: { enabled: true, gates: { commands: [`"${process.execPath}" -e "process.exit(0)"`] } },
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child.session }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		const { session } = parent;
+		const decide = autonomous.shouldAutonomouslyContinue;
+		vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			gateStarted.resolve();
+			await finishGate.promise;
+			return decide(...args);
+		});
+		child.setResponses([
+			async () => {
+				await finishChild.promise;
+				return fauxAssistantMessage("Child is done.");
+			},
+		]);
+		parent.setResponses([fauxAssistantMessage("Waiting for the child."), fauxAssistantMessage("Read child result.")]);
+		const connection = connectionForHarness(parent);
+		const shutdown = vi.spyOn(connection, "dispose");
+		const promptAndWait = connection.promptAndWait.bind(connection);
+		vi.spyOn(connection, "promptAndWait").mockImplementationOnce(async (...args) => {
+			await promptAndWait(...args);
+			finishChild.resolve();
+			await gateStarted.promise;
+		});
+		const printed = output.write.mock.calls.length;
+		let run: Promise<number> | undefined;
+		try {
+			await session.runRlmChild("Do the child task.", { name: "worker" });
+			run = runPrintModeWithConnection(connection, { mode: "text", initialMessage: "Do the work." });
+			await gateStarted.promise;
+			await setImmediate();
+			expect(
+				{ printed: output.write.mock.calls.slice(printed), shutdowns: shutdown.mock.calls.length },
+				"print must not emit its final result or start shutdown before the gate decides",
+			).toEqual({ printed: [], shutdowns: 0 });
+			finishGate.resolve();
+			await expect(run).resolves.toBe(0);
+			expect(output.write).toHaveBeenLastCalledWith("Read child result.\n");
+		} finally {
+			finishChild.resolve();
+			finishGate.resolve();
+			await run;
+			await session.disposeAsync({ kernelSnapshot: false });
+			parent.cleanup();
+			child.cleanup();
+		}
+	});
+
+	describe("background bash() completion", () => {
+		useKernelPython();
+
+		it.each([
+			["text", "finite", 0],
+			["json", "finite", 0],
+			["text", "provider error", 1],
+			["json", "provider error", 0],
+			["text", "detached process", 0],
+			["text", "user stop", 1],
+			["text", "stop before wait", 0],
+			["text", "child command", 0],
+			["text", "child provider error", 0],
+		] as const)("peterkc/prime-agent#411: %s mode waits correctly for %s", async (mode, outcome, expected) => {
+			const sockets = new Set<Socket>();
+			const connected = createDeferred<{ socket: Socket; closed: Promise<unknown> }>();
+			const server = createServer((socket) => {
+				sockets.add(socket);
+				connected.resolve({ socket, closed: once(socket, "close") });
+			});
+			const childOutcome = outcome === "child command" || outcome === "child provider error";
+			const harness = await createHarness({ settings: { retry: { enabled: false } } });
+			const child = childOutcome
+				? await createHarness({ rlmDepth: 1, settings: { retry: { enabled: false } } })
+				: undefined;
+			const { session } = harness;
+			const worker = child ?? harness;
+			const connection = connectionForHarness(harness);
+			if (outcome === "stop before wait") {
+				const prompt = connection.promptAndWait.bind(connection);
+				vi.spyOn(connection, "promptAndWait").mockImplementationOnce(async (...args) => {
+					await prompt(...args);
+					await connection.abort();
+					expect(session.isUserStopped).toBe(true);
+				});
+			}
+			const shutdown = vi.spyOn(connection, "dispose");
+			const completionStarted = createDeferred<boolean>();
+			const complete = connection.waitForHeadlessCompletion.bind(connection);
+			vi.spyOn(connection, "waitForHeadlessCompletion").mockImplementationOnce((options) => {
+				completionStarted.resolve(session.isSessionActive);
+				return complete(options);
+			});
+			const wait = testDeadline(20_000, "The Bash fixture did not settle");
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			const printed = output.write.mock.calls.length;
+			let run: Promise<number> | undefined;
+			let childTurn: Promise<void> | undefined;
+			let bashPid: string | undefined;
+			const followUpStarted = createDeferred();
+			const releaseFollowUp = createDeferred();
+			try {
+				server.listen(0, "127.0.0.1");
+				await once(server, "listening");
+				const address = server.address();
+				if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+				const script = `/*\n\x1b[31mfixture-marker\x1b[0m ${"x".repeat(160)}*/ require("node:net").connect(${address.port}, "127.0.0.1").resume()`;
+				const args = JSON.stringify([process.execPath, "-e", script]);
+				const code =
+					outcome === "detached process"
+						? `import json, subprocess\nsubprocess.Popen(json.loads(${JSON.stringify(args)}), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)`
+						: `import json, shlex\nfrom rlm import bash\njob = bash(shlex.join(json.loads(${JSON.stringify(args)})))\nprint(f"handle-pid:{job.pid}")`;
+				worker.setResponses([
+					fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" }),
+					async (context) => {
+						const result = context.messages.at(-1);
+						if (result?.role !== "toolResult" || result.isError) {
+							throw new Error("Expected the ipython tool to launch the command");
+						}
+						if (outcome !== "detached process") {
+							const text = result.content.find((part) => part.type === "text")?.text;
+							bashPid = text?.match(/handle-pid:([1-9]\d*)/)?.[1];
+							if (!bashPid) throw new Error("The Bash fixture did not report its process number");
+						}
+						await wait(connected.promise);
+						return outcome === "provider error" || outcome === "child provider error"
+							? fauxAssistantMessage("", { stopReason: "error", errorMessage: "provider rejected the turn" })
+							: fauxAssistantMessage("The command is still running.");
+					},
+					async () => {
+						followUpStarted.resolve();
+						if (childOutcome) await wait(releaseFollowUp.promise);
+						return fauxAssistantMessage("Read the completed command result.");
+					},
+				]);
+				worker.session.setActiveToolsByName(["ipython"]);
+				if (child) {
+					expect(session.registerRlmChildSession("worker", child.session)).toBe(true);
+					childTurn = child.session.promptAndWait("Start the command.", { source: "extension" });
+					await wait(childTurn);
+					await wait(child.session.waitForIdle());
+					expect(child.session.messages.at(-1)).toMatchObject({
+						role: "assistant",
+						stopReason: outcome === "child provider error" ? "error" : "stop",
+					});
+					harness.setResponses([fauxAssistantMessage("Parent answer.")]);
+				}
+				run = runPrintModeWithConnection(connection, { mode, initialMessage: "Start the command." });
+				const active = await wait(Promise.race([completionStarted.promise, run.then(() => null)]));
+				expect(active).toBe(!childOutcome && outcome !== "detached process");
+				const command = await wait(Promise.race([connected.promise, run.then(() => undefined)]));
+				if (!command) throw new Error("Print exited before the command connected");
+				const notice = `Waiting for background bash() (process ${bashPid}). Press Ctrl-C to end the run.`;
+				if (outcome === "finite" || outcome === "user stop" || childOutcome) {
+					await setImmediate();
+					expect(shutdown, "print must not start shutdown while bash() is live").not.toHaveBeenCalled();
+					if (mode === "text") expect(output.write.mock.calls.slice(printed)).toEqual([]);
+					if (childOutcome) expect(stderr).toHaveBeenCalledWith(notice);
+					if (outcome === "user stop") session.requestAbort({ userStop: true, persistUserStop: false });
+					else command.socket.end();
+				}
+				if (childOutcome) {
+					await wait(
+						Promise.race([
+							followUpStarted.promise,
+							run.then(() => {
+								throw new Error("Parent exited before child follow-up");
+							}),
+						]),
+					);
+					expect(shutdown).not.toHaveBeenCalled();
+					releaseFollowUp.resolve();
+				}
+				if (outcome === "stop before wait") {
+					await setImmediate();
+					expect(shutdown, "a user stop before registration must not wait for bash()").toHaveBeenCalledOnce();
+				}
+				if (outcome === "provider error") {
+					await setImmediate();
+					expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+					expect(shutdown, "a terminal provider error must not wait for bash()").toHaveBeenCalledTimes(1);
+				}
+				await expect(wait(run)).resolves.toBe(expected);
+				if (outcome !== "detached process") await wait(command.closed);
+				const notices = stderr.mock.calls
+					.flat()
+					.filter((line) => String(line).includes("Waiting for background bash"));
+				const shouldAnnounce = mode === "text" && (outcome === "finite" || outcome === "user stop" || childOutcome);
+				expect(notices).toEqual(shouldAnnounce ? [notice] : []);
+				expect(stderr.mock.calls.flat().join("\n")).not.toContain("fixture-marker");
+				if (childOutcome) expect(output.write).toHaveBeenLastCalledWith("Parent answer.\n");
+				if (outcome === "finite") {
+					if (mode === "text")
+						expect(output.write).toHaveBeenLastCalledWith("Read the completed command result.\n");
+					else {
+						const records = output.write.mock.calls.slice(printed).map(([line]) => JSON.parse(line));
+						expect(records).toContainEqual(
+							expect.objectContaining({
+								type: "message_end",
+								message: expect.objectContaining({
+									content: [{ type: "text", text: "Read the completed command result." }],
+								}),
+							}),
+						);
+					}
+				} else if (outcome === "provider error" && mode === "text") {
+					expect(stderr).toHaveBeenCalledWith("provider rejected the turn");
+				}
+			} finally {
+				releaseFollowUp.resolve();
+				for (const socket of sockets) socket.destroy();
+				if (server.listening) {
+					server.close();
+					await once(server, "close");
+				}
+				await session.disposeAsync({ kernelSnapshot: false });
+				await childTurn;
+				await run;
+				harness.cleanup();
+				child?.cleanup();
+			}
+		});
+	});
+});
+
+// test-policy: allow conditional-or-disabled-test -- Windows cannot deliver these POSIX signals to a Node child.
+describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () => {
+	useKernelPython();
+
+	it.each([
+		["SIGINT", 130],
+		["SIGTERM", 143],
+	] as const)("peterkc/prime-agent#411: %s ends the one-shot wait and reaps the command", async (signal, expected) => {
+		const root = mkdtempSync(join(tmpdir(), "print-"));
+		const socketPath = join(root, "d.sock");
+		const sockets = new Set<Socket>();
+		const command = createDeferred<{ pid: number; shellPid: number; closed: Promise<unknown> }>();
+		const address = createServer((socket) => {
+			sockets.add(socket);
+			const closed = once(socket, "close");
+			let line = "";
+			socket.on("data", (part) => {
+				line += part.toString("utf8");
+				if (line.includes("\n")) {
+					const [pid, shellPid] = line.trim().split(" ").map(Number);
+					command.resolve({ pid, shellPid, closed });
+				}
+			});
+		});
+		const wait = testDeadline(20_000, "Timed out waiting for the isolated print CLI");
+		let supervisor: ReturnType<typeof launch> | undefined;
+		let frontend: ReturnType<typeof launch> | undefined;
+		let supervisorReady = false;
+
+		function launch(args: string[], marker: string, port: number) {
+			const child = spawn(
+				process.execPath,
+				[
+					"--import",
+					resolve(__dirname, "../../../node_modules/tsx/dist/loader.mjs"),
+					resolve(__dirname, "../src/cli.ts"),
+					...args,
+				],
+				{
+					cwd: root,
+					env: {
+						...process.env,
+						HOME: root,
+						[ENV_AGENT_DIR]: root,
+						PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+						TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
+						TEST_PRINT_BASH_PORT: String(port),
+					},
+					stdio: ["ignore", "pipe", "pipe"],
+				},
+			);
+			const closed = once(child, "close");
+			const reached = createDeferred();
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (buffer) => {
+				stdout += buffer.toString("utf8");
+			});
+			child.stderr.on("data", (buffer) => {
+				stderr += buffer.toString("utf8");
+				if (stderr.includes(marker)) reached.resolve();
+			});
+			const ready = Promise.race([
+				reached.promise,
+				closed.then(() => {
+					throw new Error(`Child exited before ${marker}: ${stderr}`);
+				}),
+			]);
+			return { child, ready, closed, stdout: () => stdout, stderr: () => stderr };
+		}
+
+		try {
+			address.listen(0, "127.0.0.1");
+			await wait(once(address, "listening"));
+			const bound = address.address();
+			if (!bound || typeof bound === "string") throw new Error("Expected a TCP listener");
+			supervisor = launch(["--mode", "daemon", "--daemon-socket", socketPath], "listening on", bound.port);
+			await wait(supervisor.ready);
+			supervisorReady = true;
+			frontend = launch(
+				[
+					"--daemon-socket",
+					socketPath,
+					"--offline",
+					"--no-session",
+					"--model",
+					"faux/faux",
+					"--extension",
+					resolve(__dirname, "fixtures/print-mode-bash-extension.ts"),
+					"-p",
+					"Run the command.",
+				],
+				"Press Ctrl-C to end the run.",
+				bound.port,
+			);
+			await wait(frontend.ready);
+			const bash = await wait(command.promise);
+			expect(bash.pid).toBeGreaterThan(1);
+			expect(bash.shellPid).toBeGreaterThan(1);
+			expect(frontend.child.exitCode).toBeNull();
+			expect(frontend.stdout()).toBe("");
+			frontend.child.kill(signal);
+			expect(await wait(frontend.closed)).toEqual([expected, null]);
+			await wait(bash.closed);
+			expect(() => process.kill(bash.pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+			const notices = frontend
+				.stderr()
+				.split("\n")
+				.filter((line) => line.startsWith("Waiting for background bash()"));
+			expect(notices).toEqual([
+				`Waiting for background bash() (process ${bash.shellPid}). Press Ctrl-C to end the run.`,
+			]);
+			expect(frontend.stderr()).not.toContain("fixture-marker");
+			expect(frontend.stdout()).toBe("");
+		} finally {
+			for (const socket of sockets) socket.destroy();
+			if (address.listening) {
+				address.close();
+				await once(address, "close");
+			}
+			if (frontend?.child.exitCode === null && frontend.child.signalCode === null) frontend.child.kill("SIGKILL");
+			await frontend?.closed;
+			try {
+				if (supervisorReady && supervisor?.child.exitCode === null) {
+					const client = new DaemonClient(socketPath);
+					try {
+						await client.connect();
+						await client.request({ type: "shutdown" }, 5000);
+						if (supervisor.child.exitCode === null && supervisor.child.signalCode === null) {
+							await once(supervisor.child, "close", { signal: AbortSignal.timeout(5000) });
+						}
+					} finally {
+						client.close();
+					}
+				}
+			} finally {
+				if (supervisor?.child.exitCode === null && supervisor.child.signalCode === null)
+					supervisor.child.kill("SIGKILL");
+				await supervisor?.closed;
+				rmSync(root, { recursive: true, force: true });
+			}
+		}
 	});
 });
