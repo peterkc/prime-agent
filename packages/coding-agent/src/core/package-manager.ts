@@ -8,6 +8,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	rmSync,
 	statSync,
@@ -300,8 +301,12 @@ function getHomeDir(): string {
 	return process.env.HOME || homedir();
 }
 
+function getExtensionTempPath(agentDir: string): string {
+	return join(agentDir, "tmp", "extensions");
+}
+
 export function getExtensionTempFolder(agentDir: string): string {
-	const tempFolder = join(agentDir, "tmp", "extensions");
+	const tempFolder = getExtensionTempPath(agentDir);
 	mkdirSync(tempFolder, { recursive: true, mode: 0o700 });
 	chmodSync(tempFolder, 0o700);
 	return tempFolder;
@@ -741,6 +746,39 @@ function isPathInside(parent: string, child: string): boolean {
 	return (
 		relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath)
 	);
+}
+
+// Resolve missing destinations without creating their parents or losing dangling symlinks.
+function resolveGitPackagePath(path: string, seen = new Set<string>()): string {
+	try {
+		return realpathSync.native(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	const parent = dirname(path);
+	if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+		const realParent = realpathSync.native(parent);
+		const link = join(realParent, basename(path));
+		if (seen.has(link)) throw new Error(`Cyclic Git package path: ${link}`);
+		seen.add(link);
+		const destination = readlinkSync(link);
+		// Do not normalize '..' before following any symlink components in the link text.
+		return resolveGitPackagePath(isAbsolute(destination) ? destination : `${realParent}${sep}${destination}`, seen);
+	}
+	if (parent === path) throw new Error(`Cannot resolve Git package path: ${path}`);
+	return resolve(resolveGitPackagePath(parent, seen), basename(path));
+}
+
+function assertPathInsideGitRoot(path: string, realRoot: string, realPath: string): void {
+	if (!isPathInside(realRoot, realPath)) {
+		throw new Error(`Refusing to use path outside package install root: ${path}`);
+	}
+}
+
+class GitPackageRemoteError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+	}
 }
 
 function resolvePackageChangelogPath(packageRoot: string, manifest: PiManifest | null): string | undefined {
@@ -1282,10 +1320,7 @@ export class DefaultPackageManager implements PackageManager {
 			const gitTasks = gitCandidates.map(
 				(entry) => async () =>
 					this.withProgress("update", entry.source, `Updating ${entry.source}...`, async () => {
-						const targetDir = this.getGitInstallPath(entry.parsed, entry.scope);
-						const from = await this.getGitHead(targetDir);
-						await this.updateGit(entry.parsed, entry.scope);
-						const to = await this.getGitHead(targetDir);
+						const { from, to } = await this.updateGit(entry.parsed, entry.scope);
 						if (from !== to) {
 							gitUpdates.push({ source: entry.source, type: "git", scope: entry.scope, from, to });
 						}
@@ -1544,12 +1579,16 @@ export class DefaultPackageManager implements PackageManager {
 
 			if (parsed.type === "git") {
 				const installedPath = this.getGitInstallPath(parsed, resolvedScope);
-				if (!existsSync(installedPath)) {
-					const installed = await installMissing();
-					if (!installed) continue;
-				} else if (resolvedScope === "temporary" && !isOfflineModeEnabled()) {
-					await this.refreshTemporaryGitSource(parsed, resolvedSource, installedPath);
+				const exists = existsSync(installedPath);
+				if (resolvedScope === "temporary") {
+					if (exists && !isOfflineModeEnabled()) {
+						await this.refreshTemporaryGitSource(parsed, resolvedSource, installedPath);
+					} else {
+						this.assertGitPackageDestination(installedPath, "temporary");
+						getExtensionTempFolder(this.agentDir);
+					}
 				}
+				if (!exists && !(await installMissing())) continue;
 				metadata.baseDir = installedPath;
 				metadata.packageRoot = installedPath;
 				this.collectPackageResources(installedPath, accumulator, filter, metadata);
@@ -1847,10 +1886,16 @@ export class DefaultPackageManager implements PackageManager {
 				],
 			};
 		} catch {
-			await this.runCommand("git", ["remote", "set-head", "origin", "-a"], { cwd: installedPath }).catch(() => {});
+			let remoteDiscoveryFailed = false;
+			await this.runCommand("git", ["remote", "set-head", "origin", "-a"], { cwd: installedPath }).catch(() => {
+				remoteDiscoveryFailed = true;
+			});
 			const head = await this.runCommandCapture("git", ["rev-parse", "origin/HEAD"], {
 				cwd: installedPath,
 				timeoutMs: NETWORK_TIMEOUT_MS,
+			}).catch((error: unknown) => {
+				// Without local origin/HEAD, refreshing a detached checkout can require a remote lookup.
+				throw remoteDiscoveryFailed ? new GitPackageRemoteError(error) : error;
 			});
 			const originHeadRef = await this.runCommandCapture("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], {
 				cwd: installedPath,
@@ -2119,18 +2164,18 @@ export class DefaultPackageManager implements PackageManager {
 	private async installGit(source: GitSource, scope: SourceScope): Promise<void> {
 		this.assertGitRef(source);
 		const targetDir = this.getGitInstallPath(source, scope);
+		const realRoot = this.assertGitPackageDestination(targetDir, scope);
 		if (lstatSync(targetDir, { throwIfNoEntry: false })) {
 			await this.assertGitPackageTarget(targetDir, scope);
-			if (source.ref) {
-				await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
-				return;
-			}
-			const target = await this.getLocalGitUpdateTarget(targetDir);
-			await this.ensureGitRef(targetDir, target.fetchArgs, target.ref);
+			await this.syncGitCheckout(source, targetDir);
 			return;
 		}
 		const gitRoot = this.getGitInstallRoot(scope);
 		if (gitRoot) {
+			const ignorePath = join(gitRoot, ".gitignore");
+			if (!existsSync(ignorePath)) {
+				assertPathInsideGitRoot(ignorePath, realRoot, resolveGitPackagePath(ignorePath));
+			}
 			this.ensureGitIgnore(gitRoot);
 		}
 		mkdirSync(dirname(targetDir), { recursive: true });
@@ -2152,15 +2197,25 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
-	private async updateGit(source: GitSource, scope: SourceScope): Promise<void> {
+	private async updateGit(
+		source: GitSource,
+		scope: SourceScope,
+	): Promise<{ from: string | undefined; to: string | undefined }> {
 		this.assertGitRef(source);
 		const targetDir = this.getGitInstallPath(source, scope);
-		if (!existsSync(targetDir)) {
+		if (!lstatSync(targetDir, { throwIfNoEntry: false })) {
 			await this.installGit(source, scope);
-			return;
+			return { from: undefined, to: await this.getGitHead(targetDir) };
 		}
 
+		this.assertGitPackageDestination(targetDir, scope);
 		await this.assertGitPackageTarget(targetDir, scope);
+		const from = await this.getGitHead(targetDir);
+		await this.syncGitCheckout(source, targetDir);
+		return { from, to: await this.getGitHead(targetDir) };
+	}
+
+	private async syncGitCheckout(source: GitSource, targetDir: string): Promise<void> {
 		if (source.ref) {
 			await this.ensureGitRef(targetDir, ["fetch", "origin", source.ref], "FETCH_HEAD");
 			return;
@@ -2234,7 +2289,11 @@ export class DefaultPackageManager implements PackageManager {
 
 	private async ensureGitRef(targetDir: string, fetchArgs: string[], ref: string): Promise<void> {
 		// Fetch only the ref we will reset to, avoiding unrelated branch/tag noise.
-		await this.runCommand("git", fetchArgs, { cwd: targetDir });
+		try {
+			await this.runCommand("git", fetchArgs, { cwd: targetDir });
+		} catch (error) {
+			throw new GitPackageRemoteError(error);
+		}
 
 		const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
 			cwd: targetDir,
@@ -2261,34 +2320,49 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private async refreshTemporaryGitSource(source: GitSource, sourceStr: string, installedPath: string): Promise<void> {
-		if (isOfflineModeEnabled()) {
-			return;
+		this.assertGitRef(source);
+		this.assertGitPackageDestination(installedPath, "temporary");
+		await this.assertGitPackageTarget(installedPath, "temporary");
+		getExtensionTempFolder(this.agentDir);
+
+		// A ref can name a moving branch. Skip the fetch only for a commit already checked out.
+		if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
+			const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+				cwd: installedPath,
+				timeoutMs: NETWORK_TIMEOUT_MS,
+			});
+			if (head.trim().toLowerCase().startsWith(source.ref.toLowerCase())) {
+				return;
+			}
 		}
 		try {
-			// A ref can name a moving branch, so refresh refs too. Skip the network call only when the
-			// ref is a commit hash that is already checked out.
-			if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
-				const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
-					cwd: installedPath,
-					timeoutMs: NETWORK_TIMEOUT_MS,
-				});
-				if (head.trim().toLowerCase().startsWith(source.ref.toLowerCase())) {
-					return;
-				}
-			}
-			await this.withProgress("pull", sourceStr, `Refreshing ${sourceStr}...`, async () => {
-				await this.updateGit(source, "temporary");
-			});
-		} catch {
-			// Keep cached temporary checkout if refresh fails.
+			await this.withProgress("pull", sourceStr, `Refreshing ${sourceStr}...`, () =>
+				this.syncGitCheckout(source, installedPath),
+			);
+		} catch (error) {
+			if (!(error instanceof GitPackageRemoteError)) throw error;
+			// A failed fetch can still leave a usable cached checkout.
 		}
 	}
 
-	private assertGitPackagePath(targetDir: string, scope: SourceScope, realTarget: string): void {
-		const root = this.getGitInstallRoot(scope) ?? getExtensionTempFolder(this.agentDir);
-		if (!isPathInside(realpathSync.native(root), realTarget)) {
-			throw new Error(`Refusing to use path outside package install root: ${targetDir}`);
+	private assertGitPackageDestination(targetDir: string, scope: SourceScope): string {
+		const root = resolve(this.getGitPackageRoot(scope));
+		const realRoot = resolveGitPackagePath(root);
+		assertPathInsideGitRoot(targetDir, root, targetDir);
+		assertPathInsideGitRoot(targetDir, realRoot, resolveGitPackagePath(targetDir));
+		// Clone setup and cleanup touch parents too, even if the final target links back inside.
+		for (let parent = dirname(targetDir); parent !== root; parent = dirname(parent)) {
+			const realParent = resolveGitPackagePath(parent);
+			if (realParent !== realRoot) assertPathInsideGitRoot(targetDir, realRoot, realParent);
 		}
+		const marker = this.getGitUpdateMarkerPath(targetDir);
+		assertPathInsideGitRoot(marker, realRoot, resolveGitPackagePath(marker));
+		return realRoot;
+	}
+
+	private assertGitPackagePath(targetDir: string, scope: SourceScope, realTarget: string): void {
+		const root = this.getGitPackageRoot(scope);
+		assertPathInsideGitRoot(targetDir, realpathSync.native(root), realTarget);
 	}
 
 	private async assertGitPackageTarget(targetDir: string, scope: SourceScope): Promise<void> {
@@ -2340,12 +2414,15 @@ export class DefaultPackageManager implements PackageManager {
 	private pruneEmptyGitParents(targetDir: string, installRoot: string | undefined): void {
 		if (!installRoot) return;
 		const resolvedRoot = resolve(installRoot);
+		const realRoot = realpathSync.native(resolvedRoot);
 		let current = dirname(targetDir);
-		while (current.startsWith(resolvedRoot) && current !== resolvedRoot) {
-			if (!existsSync(current)) {
+		while (isPathInside(resolvedRoot, current)) {
+			const entry = lstatSync(current, { throwIfNoEntry: false });
+			if (!entry) {
 				current = dirname(current);
 				continue;
 			}
+			if (entry.isSymbolicLink() || !isPathInside(realRoot, realpathSync.native(current))) break;
 			const entries = readdirSync(current);
 			if (entries.length > 0) {
 				break;
@@ -2384,7 +2461,7 @@ export class DefaultPackageManager implements PackageManager {
 
 	private getNpmInstallRoot(scope: SourceScope, temporary: boolean): string {
 		if (temporary) {
-			return this.getTemporaryDir("npm");
+			return this.getTemporaryDir(getExtensionTempFolder(this.agentDir), "npm");
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
@@ -2425,7 +2502,7 @@ export class DefaultPackageManager implements PackageManager {
 
 	private getManagedNpmInstallPath(source: NpmSource, scope: SourceScope): string {
 		if (scope === "temporary") {
-			return join(this.getTemporaryDir("npm"), "node_modules", source.name);
+			return join(this.getTemporaryDir(getExtensionTempFolder(this.agentDir), "npm"), "node_modules", source.name);
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
@@ -2454,7 +2531,7 @@ export class DefaultPackageManager implements PackageManager {
 	private getGitInstallPath(source: GitSource, scope: SourceScope): string {
 		if (scope === "temporary") {
 			// Include the ref in the hash so each pinned ref gets its own checkout.
-			return this.getTemporaryDir(`git-${source.host}`, source.path, source.ref);
+			return this.getTemporaryDir(this.getGitPackageRoot(scope), `git-${source.host}`, source.path, source.ref);
 		}
 		const installRoot = this.getGitInstallRoot(scope);
 		if (!installRoot) {
@@ -2474,8 +2551,12 @@ export class DefaultPackageManager implements PackageManager {
 		return join(this.agentDir, "git");
 	}
 
-	private getTemporaryDir(prefix: string, suffix?: string, ref?: string): string {
-		const root = this.resolveManagedPath(getExtensionTempFolder(this.agentDir), prefix);
+	private getGitPackageRoot(scope: SourceScope): string {
+		return this.getGitInstallRoot(scope) ?? getExtensionTempPath(this.agentDir);
+	}
+
+	private getTemporaryDir(tempRoot: string, prefix: string, suffix?: string, ref?: string): string {
+		const root = this.resolveManagedPath(tempRoot, prefix);
 		const hash = createHash("sha256")
 			.update(`${prefix}-${suffix ?? ""}${ref ? `@${ref}` : ""}`)
 			.digest("hex")

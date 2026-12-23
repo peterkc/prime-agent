@@ -549,7 +549,10 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Carry fork #91 (`845596f927`) onto pi v1.9.0. Refuse Git package
   operations on an enclosing or external checkout. Keep unowned folders in
   place, remove only the link for a symlinked package folder, and keep refs
-  separate from Git options and paths.
+  separate from Git options and paths. For fork #252, check Git package
+  destinations, parents and sidecars against the canonical install root before
+  writing or running Git. A root reached through a symlink still works. Keep the
+  cached checkout on fetch failure, not on containment refusal.
 - **Existing tests:** The two existing-checkout install rows now answer the
   ownership probe and expect `--` on reset. The update rows for npm peer settings,
   missing dependencies, cleaning failure and wrapped pnpm now answer the
@@ -558,7 +561,7 @@ New fork-only files are not changes to pi-owned files.
   fresh-file assertions, and all other existing assertions, stay the same.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi enforces the same checkout ownership,
-  Git ref and symlink-removal rules.
+  pre-write destination containment, refresh refusal, Git ref and symlink-removal rules.
 
 ## Prime Python thin slice
 

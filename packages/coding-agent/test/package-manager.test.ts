@@ -4,6 +4,7 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -1612,6 +1613,148 @@ Content`,
 	});
 
 	describe("git checkout boundaries (#91)", () => {
+		it.each(["ordinary", "symlinked"] as const)(
+			"installs, updates and resolves a checkout under the %s Git root (#252)",
+			async (rootKind) => {
+				const remote = join(tempDir, "remote");
+				createFixtureRepo(remote);
+				mkdirSync(join(remote, "extensions"));
+				writeFileSync(join(remote, "extensions", "fixture.ts"), "// fixture");
+				runFixtureGit(remote, ["add", "extensions"]);
+				commitFixture(remote, "ready to install");
+
+				const root = join(agentDir, "git");
+				const realRoot = rootKind === "ordinary" ? root : join(tempDir, "package-store");
+				if (rootKind === "symlinked") {
+					mkdirSync(realRoot);
+					symlinkSync(realRoot, root, process.platform === "win32" ? "junction" : "dir");
+				}
+				const source = "git:git@gitlab.com:group/repo";
+				const manager = packageManager as unknown as PackageManagerInternals;
+				const runCommand = manager.runCommand.bind(manager);
+				vi.spyOn(manager, "runCommand").mockImplementation(async (command, args, options) => {
+					if (args[0] === "clone") {
+						runFixtureGit(tempDir, ["clone", remote, args[2]]);
+					} else {
+						await runCommand(command, args, options);
+					}
+				});
+
+				await packageManager.install(source);
+				const checkout = join(realRoot, "gitlab.com", "group", "repo");
+				expect(readFileSync(join(checkout, "tracked"), "utf8")).toBe("ready to install");
+				expect(readFileSync(join(realRoot, ".gitignore"), "utf8")).toBe("*\n!.gitignore\n");
+
+				settingsManager.setPackages([source]);
+				commitFixture(remote, "updated");
+				await packageManager.update(source);
+				expect(readFileSync(join(checkout, "tracked"), "utf8")).toBe("updated");
+				const resolved = await packageManager.resolveExtensionSources([source]);
+				expect(resolved.installFailures).toEqual([]);
+				expect(resolved.extensions.map((extension) => realpathSync(extension.path))).toEqual([
+					realpathSync(join(checkout, "extensions", "fixture.ts")),
+				]);
+			},
+		);
+
+		it.each([
+			{ operation: "install", link: "host" },
+			{ operation: "install", link: "ignore file" },
+			{ operation: "install", link: "dangling checkout" },
+			{ operation: "update", link: "dangling checkout" },
+			{ operation: "update", link: "owner" },
+			{ operation: "update", link: "update marker" },
+		] as const)(
+			"refuses $operation with an escaping $link without invoking Git (#252)",
+			async ({ operation, link }) => {
+				const source = "git:git@gitlab.com:group/repo";
+				const root = join(agentDir, "git");
+				const realRoot = join(tempDir, "package-store");
+				const external = join(tempDir, "external");
+				mkdirSync(realRoot);
+				mkdirSync(external);
+				symlinkSync(realRoot, root, process.platform === "win32" ? "junction" : "dir");
+				const owner = join(root, "gitlab.com", "group");
+				const sentinel = join(external, "sentinel");
+				writeFileSync(sentinel, Buffer.from([0, 255, 10]));
+				const before = readFileSync(sentinel);
+
+				if (link === "host") {
+					symlinkSync(external, dirname(owner), process.platform === "win32" ? "junction" : "dir");
+				} else if (link === "ignore file") {
+					symlinkSync(join(external, "missing"), join(root, ".gitignore"), "file");
+				} else if (link === "owner") {
+					mkdirSync(dirname(owner));
+					mkdirSync(join(external, "repo"));
+					symlinkSync(external, owner, process.platform === "win32" ? "junction" : "dir");
+				} else {
+					mkdirSync(owner, { recursive: true });
+					if (link === "dangling checkout") {
+						symlinkSync(
+							join(external, "missing"),
+							join(owner, "repo"),
+							process.platform === "win32" ? "junction" : "dir",
+						);
+					} else {
+						mkdirSync(join(owner, "repo"));
+						symlinkSync(sentinel, join(owner, ".repo.pi-update-incomplete"), "file");
+					}
+				}
+				const externalEntries = readdirSync(external, { recursive: true });
+				const rootEntries = readdirSync(realRoot, { recursive: true });
+				settingsManager.setPackages([source]);
+				const manager = packageManager as unknown as PackageManagerInternals;
+				const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected Git command"));
+				const capture = vi.spyOn(manager, "runCommandCapture").mockRejectedValue(new Error("Unexpected Git probe"));
+
+				await expect(packageManager[operation](source)).rejects.toThrow("outside package install root");
+
+				expect(command).not.toHaveBeenCalled();
+				expect(capture).not.toHaveBeenCalled();
+				expect(readdirSync(realRoot, { recursive: true })).toEqual(rootEntries);
+				expect(readdirSync(external, { recursive: true })).toEqual(externalEntries);
+				expect(readFileSync(sentinel)).toEqual(before);
+			},
+		);
+
+		it("keeps a contained parent symlink when cleaning up a failed clone (#252)", async () => {
+			const root = join(agentDir, "git");
+			const alias = join(root, "gitlab.com");
+			const host = join(root, "actual-host");
+			mkdirSync(host, { recursive: true });
+			symlinkSync(host, alias, process.platform === "win32" ? "junction" : "dir");
+			const manager = packageManager as unknown as PackageManagerInternals;
+			vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Fixture clone failed"));
+
+			await expect(packageManager.install("git:git@gitlab.com:group/repo")).rejects.toThrow("Fixture clone failed");
+
+			expect(realpathSync(alias)).toBe(realpathSync(host));
+			expect(readdirSync(host)).toEqual([]);
+		});
+
+		it.each(["install", "update"] as const)(
+			"fails %s without creating a dangling Git root destination (#252)",
+			async (operation) => {
+				const missingRoot = join(tempDir, "missing-root");
+				symlinkSync(missingRoot, join(agentDir, "git"), process.platform === "win32" ? "junction" : "dir");
+				const source = "git:git@gitlab.com:group/repo";
+				settingsManager.setPackages([source]);
+				const manager = packageManager as unknown as PackageManagerInternals;
+				const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected Git command"));
+				const capture = vi.spyOn(manager, "runCommandCapture").mockRejectedValue(new Error("Unexpected Git probe"));
+
+				await expect(packageManager[operation](source)).rejects.toMatchObject({
+					syscall: "mkdir",
+					path: join(agentDir, "git"),
+				});
+
+				expect(existsSync(missingRoot)).toBe(false);
+				expect(readdirSync(agentDir)).toEqual(["git"]);
+				expect(command).not.toHaveBeenCalled();
+				expect(capture).not.toHaveBeenCalled();
+			},
+		);
+
 		it.each(["update", "install", "removeAndPersist", "checkForAvailableUpdates"] as const)(
 			"preserves a non-repository target during %s",
 			async (operation) => {
@@ -3176,6 +3319,7 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 				maxConcurrentGitUpdates = Math.max(maxConcurrentGitUpdates, activeGitUpdates);
 				await new Promise((resolve) => setTimeout(resolve, 20));
 				activeGitUpdates -= 1;
+				return { from: undefined, to: undefined };
 			});
 
 			await packageManager.update();
@@ -3361,11 +3505,15 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			mkdirSync(join(installedPath, "extensions"), { recursive: true });
 			writeFileSync(join(installedPath, "extensions", "index.ts"), "export default function() {};");
 
-			const updateGitSpy = vi.spyOn(packageManager as any, "updateGit").mockResolvedValue(undefined);
+			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) =>
+				args[1] === "--show-toplevel" ? realpathSync(installedPath) : "same-head",
+			);
+			const command = vi.spyOn(managerWithInternals, "runCommand").mockResolvedValue(undefined);
 
 			const result = await packageManager.resolveExtensionSources([source], { temporary: true });
-			expect(updateGitSpy).toHaveBeenCalledTimes(1);
-			expect(updateGitSpy.mock.calls[0][0]).toMatchObject({ ref: "main" });
+			expect(command).toHaveBeenCalledExactlyOnceWith("git", ["fetch", "origin", "main"], {
+				cwd: installedPath,
+			});
 			expect(result.extensions.some((r) => pathEndsWith(r.path, "extensions/index.ts") && r.enabled)).toBe(true);
 		});
 
@@ -3374,15 +3522,16 @@ export default function(api) { api.registerTool({ name: "test", description: "te
 			const source = "git:github.com/example/repo@abc1234";
 			const parsed = managerWithInternals.parseSource(source);
 			if (parsed.type !== "git") throw new Error("Expected git source");
-			mkdirSync(managerWithInternals.getGitInstallPath(parsed, "temporary"), { recursive: true });
+			const installedPath = managerWithInternals.getGitInstallPath(parsed, "temporary");
+			mkdirSync(installedPath, { recursive: true });
 
-			vi.spyOn(packageManager as any, "runCommandCapture").mockResolvedValue(
-				"ABC1234def5678901234567890123456789012345\n",
+			vi.spyOn(managerWithInternals, "runCommandCapture").mockImplementation(async (_command, args) =>
+				args[1] === "--show-toplevel" ? realpathSync(installedPath) : "ABC1234def5678901234567890123456789012345\n",
 			);
-			const updateGitSpy = vi.spyOn(packageManager as any, "updateGit").mockResolvedValue(undefined);
+			const command = vi.spyOn(managerWithInternals, "runCommand").mockResolvedValue(undefined);
 
 			await packageManager.resolveExtensionSources([source], { temporary: true });
-			expect(updateGitSpy).not.toHaveBeenCalled();
+			expect(command).not.toHaveBeenCalled();
 		});
 
 		it("should refresh unpinned temporary npm sources when a newer version exists", async () => {

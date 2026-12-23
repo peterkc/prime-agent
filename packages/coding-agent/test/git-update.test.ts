@@ -7,10 +7,10 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { allowNetwork } from "./test-network-env.ts";
@@ -63,6 +63,8 @@ type GitSourceForTest = {
 interface PackageManagerPathInternals {
 	parseSource(source: string): GitSourceForTest;
 	getGitInstallPath(source: GitSourceForTest, scope: "temporary"): string;
+	runCommand(command: string, args: string[], options?: { cwd?: string }): Promise<void>;
+	runCommandCapture(command: string, args: string[], options?: { cwd?: string }): Promise<string>;
 }
 
 describe("DefaultPackageManager git update", () => {
@@ -99,6 +101,7 @@ describe("DefaultPackageManager git update", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -298,6 +301,106 @@ describe("DefaultPackageManager git update", () => {
 	});
 
 	describe("temporary git sources", () => {
+		it("fails to resolve a temporary source through a dangling root (#252)", async () => {
+			const tempRoot = join(agentDir, "tmp", "extensions");
+			const missing = join(tempDir, "missing-root");
+			mkdirSync(dirname(tempRoot));
+			symlinkSync(missing, tempRoot, process.platform === "win32" ? "junction" : "dir");
+			const manager = packageManager as unknown as PackageManagerPathInternals;
+			const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected Git command"));
+			const capture = vi.spyOn(manager, "runCommandCapture").mockRejectedValue(new Error("Unexpected Git probe"));
+
+			await expect(packageManager.resolveExtensionSources([gitSource], { temporary: true })).rejects.toMatchObject({
+				syscall: "mkdir",
+				path: tempRoot,
+			});
+
+			expect(existsSync(missing)).toBe(false);
+			expect(readdirSync(dirname(tempRoot))).toEqual(["extensions"]);
+			expect(command).not.toHaveBeenCalled();
+			expect(capture).not.toHaveBeenCalled();
+		});
+
+		it.each(["unpinned", "commit-pinned"] as const)(
+			"refuses %s refresh through an escaping parent without invoking Git (#252)",
+			async (pin) => {
+				const source = pin === "unpinned" ? gitSource : `${gitSource}@${"a".repeat(40)}`;
+				const manager = packageManager as unknown as PackageManagerPathInternals;
+				const checkout = manager.getGitInstallPath(manager.parseSource(source), "temporary");
+				const external = join(tempDir, "external");
+				const sentinel = join(external, "extension", "extensions", "fixture.ts");
+				mkdirSync(dirname(sentinel), { recursive: true });
+				writeFileSync(sentinel, Buffer.from([0, 255, 10]));
+				const before = readFileSync(sentinel);
+				const externalEntries = readdirSync(external, { recursive: true });
+				const parent = dirname(checkout);
+				mkdirSync(dirname(parent), { recursive: true });
+				symlinkSync(external, parent, process.platform === "win32" ? "junction" : "dir");
+				const command = vi.spyOn(manager, "runCommand").mockRejectedValue(new Error("Unexpected Git command"));
+				const capture = vi.spyOn(manager, "runCommandCapture").mockRejectedValue(new Error("Unexpected Git probe"));
+
+				await expect(packageManager.resolveExtensionSources([source], { temporary: true })).rejects.toThrow(
+					"outside package install root",
+				);
+
+				expect(command).not.toHaveBeenCalled();
+				expect(capture).not.toHaveBeenCalled();
+				expect(readdirSync(external, { recursive: true })).toEqual(externalEntries);
+				expect(readFileSync(sentinel)).toEqual(before);
+			},
+		);
+
+		it.each(["already pinned", "fetch fails", "remote discovery fails", "reset fails"] as const)(
+			"handles temporary refresh when %s (#252)",
+			async (scenario) => {
+				mkdirSync(remoteDir);
+				initGitRepo(remoteDir);
+				mkdirSync(join(remoteDir, "extensions"));
+				const commit = createCommit(remoteDir, "extensions/fixture.ts", "// cached", "Initial commit");
+				const source = scenario === "already pinned" ? `${gitSource}@${commit}` : gitSource;
+				const manager = packageManager as unknown as PackageManagerPathInternals;
+				const checkout = manager.getGitInstallPath(manager.parseSource(source), "temporary");
+				mkdirSync(dirname(checkout), { recursive: true });
+				git(["clone", remoteDir, checkout], tempDir);
+				if (scenario === "remote discovery fails") {
+					git(["checkout", "--detach"], checkout);
+					git(["remote", "set-head", "origin", "-d"], checkout);
+				}
+				createCommit(remoteDir, "extensions/fixture.ts", "// newer", "Update");
+				const failure = new Error("Fixture command failed");
+				const command = vi.spyOn(manager, "runCommand").mockImplementation(async (_command, args, options) => {
+					if (
+						(scenario === "fetch fails" && args[0] === "fetch") ||
+						(scenario === "remote discovery fails" && args[0] === "remote") ||
+						(scenario === "reset fails" && args[0] === "reset")
+					) {
+						throw failure;
+					}
+					git(args, options?.cwd ?? tempDir);
+				});
+
+				const result = packageManager.resolveExtensionSources([source], { temporary: true });
+				if (scenario === "reset fails") {
+					await expect(result).rejects.toThrow(failure);
+					expect(command).toHaveBeenCalledWith("git", expect.arrayContaining(["reset"]), { cwd: checkout });
+				} else {
+					expect((await result).extensions.map((extension) => extension.path)).toEqual([
+						join(checkout, "extensions", "fixture.ts"),
+					]);
+					if (scenario === "already pinned") {
+						expect(command).not.toHaveBeenCalled();
+					} else {
+						const expectedCommand = scenario === "fetch fails" ? "fetch" : "remote";
+						expect(command).toHaveBeenCalledTimes(1);
+						expect(command).toHaveBeenCalledWith("git", expect.arrayContaining([expectedCommand]), {
+							cwd: checkout,
+						});
+					}
+				}
+				expect(getFileContent(checkout, "extensions/fixture.ts")).toBe("// cached");
+			},
+		);
+
 		it("should refresh cached temporary git sources when resolving", async () => {
 			const managerWithPaths = packageManager as unknown as PackageManagerPathInternals;
 			const cachedDir = managerWithPaths.getGitInstallPath(managerWithPaths.parseSource(gitSource), "temporary");
