@@ -19,6 +19,7 @@ describe("owned session worker CLI routing", () => {
 		expect(classifyOwnedSessionWorkerInvocation(["daemon", "list"], false, {})).toBeUndefined();
 		for (const command of PUBLIC_COMMAND_NAMES) {
 			expect(classifyOwnedSessionWorkerInvocation([command], false, {})).toBeUndefined();
+			expect(classifyOwnedSessionWorkerInvocation(["--offline", command], false, {})).toBeUndefined();
 		}
 	});
 
@@ -28,7 +29,16 @@ describe("owned session worker CLI routing", () => {
 		[["help", "--", "create"], "print"],
 		[["-p", "help", "create"], "print"],
 		[["ps"], "print"],
-	])("classifies %j for the owned-worker frontend", (args, profile) => {
+		[["--model", "openai/gpt-5", "status"], undefined],
+		[["--model=openai/gpt-5", "status"], undefined],
+		[["--offline", "--model", "openai/gpt-5", "status"], undefined],
+		[["--offline", "daemon", "list"], undefined],
+		[[], "print"],
+		[["--offline"], "print"],
+		[["--model", "status"], "print"],
+		[["--offline", "explain", "status"], "print"],
+		[["--offline", "--", "status"], "print"],
+	])("classifies %j for the owned-worker frontend (peterkc/prime-agent#236)", (args, profile) => {
 		expect(classifyOwnedSessionWorkerInvocation(args, false, {})).toBe(profile);
 	});
 
