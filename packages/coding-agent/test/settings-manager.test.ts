@@ -1,11 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "os";
 import { join } from "path";
+import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../src/core/settings-defaults.ts";
-import { InMemorySettingsStorage, type Settings, SettingsManager } from "../src/core/settings-manager.ts";
+import {
+	FileSettingsStorage,
+	InMemorySettingsStorage,
+	type Settings,
+	SettingsManager,
+} from "../src/core/settings-manager.ts";
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -22,9 +29,79 @@ describe("SettingsManager", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
+		syncBuiltinESMExports();
 		if (existsSync(testDir)) {
 			rmSync(testDir, { recursive: true });
 		}
+	});
+
+	it.each(["global", "project"] as const)("merges a first %s settings write under its lock", async (scope) => {
+		const folder = scope === "global" ? agentDir : join(projectDir, CONFIG_DIR_NAME);
+		const path = join(folder, "settings.json");
+		const manager = SettingsManager.create(projectDir, agentDir);
+		const lockSync = lockfile.lockSync;
+		vi.spyOn(lockfile, "lockSync").mockImplementationOnce((file, options) => {
+			// The competing writer wins before our real settings lock is acquired.
+			writeFileSync(path, '{"defaultModel":"first"}');
+			return lockSync(file, options);
+		});
+		if (scope === "global") manager.setPackages(["second"]);
+		else manager.setProjectPackages(["second"]);
+		await manager.flush();
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ defaultModel: "first", packages: ["second"] });
+	});
+
+	it("runs an update on an existing settings file once", () => {
+		const path = join(agentDir, "settings.json");
+		writeFileSync(path, "{}");
+		const update = vi.fn(() => '{"theme":"dark"}');
+		new FileSettingsStorage(projectDir, agentDir).withLock("global", update);
+		expect(update).toHaveBeenCalledExactlyOnceWith("{}");
+		expect(readFileSync(path, "utf8")).toBe('{"theme":"dark"}');
+	});
+
+	it("does not create a missing settings file or lock when reading", () => {
+		new FileSettingsStorage(projectDir, agentDir).withLock("global", (current) => {
+			expect(current).toBeUndefined();
+			return undefined;
+		});
+		expect(fs.readdirSync(agentDir)).toEqual([]);
+	});
+
+	it("publishes complete settings through a symlink and preserves the target mode", () => {
+		const target = join(testDir, "destination.json");
+		const alias = join(agentDir, "settings.json");
+		const old = '{"theme":"light"}';
+		const next = '{"theme":"dark"}';
+		writeFileSync(target, old);
+		fs.chmodSync(target, 0o640);
+		const mode = fs.statSync(target).mode;
+		fs.symlinkSync("../destination.json", alias);
+		const held = fs.openSync(alias, "r");
+		try {
+			new FileSettingsStorage(projectDir, agentDir).withLock("global", () => next);
+			expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+			expect(fs.statSync(target).mode).toBe(mode);
+			expect(readFileSync(target, "utf8")).toBe(next);
+			expect(readFileSync(held, "utf8")).toBe(old);
+		} finally {
+			fs.closeSync(held);
+		}
+	});
+
+	it("retains settings and cleans up the temp file when replacement fails", () => {
+		const path = join(agentDir, "settings.json");
+		const old = '{"theme":"light"}';
+		writeFileSync(path, old);
+		const failure = new Error("settings replacement denied");
+		vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+			throw failure;
+		});
+		syncBuiltinESMExports();
+		expect(() => new FileSettingsStorage(projectDir, agentDir).withLock("global", () => "{}")).toThrow(failure);
+		expect(readFileSync(path, "utf8")).toBe(old);
+		expect(fs.readdirSync(agentDir)).toEqual(["settings.json"]);
 	});
 
 	describe("preserves externally added settings", () => {

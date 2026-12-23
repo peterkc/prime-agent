@@ -1,0 +1,1 @@
+- Fixed shared auth and settings saves so concurrent first writes keep existing changes and readers see complete files.
