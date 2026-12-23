@@ -1,0 +1,1 @@
+- Fixed a daemon worker leaving the scheduled-jobs lock behind when it exited during a scheduled-job check, which blocked the next write for 30 seconds ([peterkc/prime-agent#381](https://github.com/peterkc/prime-agent/issues/381)).
