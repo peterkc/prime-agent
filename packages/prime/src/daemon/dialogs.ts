@@ -25,7 +25,9 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 		): Promise<RpcExtensionUIResponse | undefined> {
 			if (!attachedRunner || aborting || opts?.signal?.aborted) return Promise.resolve(undefined);
 			const { id } = request;
-			const { signal, timeout } = opts ?? {};
+			const { signal, timeout: requestedTimeout } = opts ?? {};
+			const timeout = Number.isFinite(requestedTimeout) ? requestedTimeout : undefined;
+			const pendingRequest = timeout === undefined ? request : { ...request, timeout };
 			return new Promise((resolve) => {
 				const cancel = () => finish();
 				const timer = timeout ? setTimeout(cancel, timeout) : undefined;
@@ -36,9 +38,9 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 					publish({ type: "ui_dismiss", id });
 					resolve(response);
 				}
-				pending.set(id, { request, finish });
+				pending.set(id, { request: pendingRequest, finish });
 				signal?.addEventListener("abort", cancel, { once: true });
-				publish({ type: "ui_request", request });
+				publish({ type: "ui_request", request: pendingRequest });
 			});
 		}
 		function notify(message: string, notifyType?: "info" | "warning" | "error") {
@@ -60,7 +62,6 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 							method: "select",
 							title,
 							options: [...options],
-							timeout: opts?.timeout,
 						},
 						opts,
 					),
@@ -74,7 +75,6 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 						method: "confirm",
 						title,
 						message,
-						timeout: opts?.timeout,
 					},
 					opts,
 				);
@@ -90,7 +90,6 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 							method: "input",
 							title,
 							placeholder,
-							timeout: opts?.timeout,
 						},
 						opts,
 					),
@@ -145,15 +144,12 @@ export function workerDialogs(publish: (event: AttachEventFrame["event"]) => voi
 		pending: () => Array.from(pending.values(), ({ request }) => request),
 		respond,
 		cancel,
-		async abort(stop: () => Promise<void>) {
+		stopUntilIdle(session: AgentSession) {
 			aborting++;
-			try {
-				const stopped = stop();
-				cancel();
-				await stopped;
-			} finally {
+			void session.waitForIdle().then(() => {
 				aborting--;
-			}
+			});
+			cancel();
 		},
 	};
 }

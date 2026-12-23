@@ -109,6 +109,14 @@ async function fixture(
 				function: { name: "questionnaire", arguments: "{}" },
 			};
 			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
+		} else if (text === "ask-stop-dialog") {
+			const call = {
+				index: 0,
+				id: "stop",
+				type: "function",
+				function: { name: "fixture_stop_dialog", arguments: "{}" },
+			};
+			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
 		} else if (text === "wait-tool") {
 			const call = { index: 0, id: "wait", type: "function", function: { name: "fixture_wait", arguments: "{}" } };
 			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
@@ -163,6 +171,10 @@ export default (pi) => {
         const response = await ctx.ui.confirm("Detached fixture", "Must not be shown");
         write("detached context: " + ctx.hasUI + "; confirm: " + response);
     } });
+    pi.registerCommand("fixture-timeout", { handler: async (args, ctx) => {
+        const answer = await ctx.ui.select("Timeout fixture", ["Answer"], { timeout: Number(args) });
+        pi.sendMessage({ customType: "fixture", content: "Timeout fixture result: " + answer, display: true }, { triggerTurn: false });
+    } });
     pi.registerCommand("fixture-native-dialogs", { handler: async (_args, ctx) => {
         if (!(await ctx.ui.confirm("Native confirm fixture", "Choose Yes to edit"))) return;
         const value = await ctx.ui.editor("Native editor fixture", "Prefilled reply");
@@ -176,9 +188,10 @@ export default (pi) => {
         }
         pi.sendMessage({ customType: "extension-refusal", content: results.join(" | "), display: true }, { triggerTurn: false });
     } });
-    pi.registerCommand("start-compact", { handler: async (_args, ctx) => {
+    pi.registerCommand("start-compact", { handler: async (args, ctx) => {
         const finished = () => pi.sendMessage({ customType: "fixture", content: "compact operation finished", display: true }, { triggerTurn: false });
         ctx.compact({ onComplete: finished, onError: ${options.finishCompaction === true} ? finished : undefined });
+        if (args === "with-dialog") ctx.ui.notify("Fixture compaction requested");
     } });
     pi.on("session_before_compact", async ({ signal, preparation }) => {
         if (${options.finishCompaction === true}) return { compaction: { summary: "fixture compaction summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
@@ -208,6 +221,22 @@ export default (pi) => {
                 return finish("Progress saved; reopen explicitly");
             }
             return finish(second === undefined ? "Cancelled" : "Submitted: " + first + "; " + second);
+        }
+    });
+    let abortDialogRun;
+    pi.on("tool_call", (event, ctx) => {
+        if (event.toolName === "fixture_stop_dialog") abortDialogRun = () => ctx.abort();
+    });
+    pi.registerCommand("fixture-abort", { handler: async (_args, ctx) => {
+        abortDialogRun();
+        ctx.ui.notify("Fixture abort requested");
+    } });
+    pi.registerTool({ name: "fixture_stop_dialog", label: "Stop dialog fixture", description: "Ask without an abort signal", parameters: { type: "object", properties: {} },
+        async execute(_id, _params, _signal, _update, ctx) {
+            const first = await ctx.ui.select("Stop dialog fixture", ["Answer"]);
+            const second = await ctx.ui.select("Must not open while stopping", ["Answer"]);
+            write("Stop dialog result: " + first + "; next: " + second);
+            return { content: [], details: {} };
         }
     });
     pi.registerTool({ name: "fixture_wait", label: "Wait fixture", description: "Wait until stopped", parameters: { type: "object", properties: {} },
@@ -1395,6 +1424,132 @@ it("does not open new dialogs with no window and clears pending dialogs on abort
 	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
 	const after = await f.connect();
 	expect((await attach(after, f.activeSessionId, f.locations)).dialogs).toEqual([]);
+});
+
+function promptInWindow(
+	window: Client,
+	{ activeSessionId, bindingId }: { activeSessionId: string; bindingId: string },
+	locations: Record<string, string>,
+	message: string,
+) {
+	window.send(message, { type: "prompt", activeSessionId, bindingId, message }, undefined, locations);
+}
+
+async function openStopDialog(f: Awaited<ReturnType<typeof fixture>>, window: Client) {
+	const source = await attach(window, f.activeSessionId, f.locations);
+	promptInWindow(window, source, f.locations, "ask-stop-dialog");
+	const event = (await readThrough(window, (event) => event.type === "ui_request")).at(-1)?.event;
+	if (event?.type !== "ui_request") throw new Error("Missing dialog");
+	expect(event.request).toMatchObject({ method: "select", title: "Stop dialog fixture" });
+	return { source, request: event.request };
+}
+
+async function dismissBeforeNotice(window: Client, message: string, id: string) {
+	const events = await readThrough(
+		window,
+		(event) => event.type === "ui_request" && event.request.method === "notify" && event.request.message === message,
+	);
+	expect(events.flatMap(({ event }) => (event.type === "ui_dismiss" ? [event.id] : []))).toEqual([id]);
+}
+
+it.for(["attached", "detached"])("clears a signal-less dialog on extension abort while %s", async (state, ctx) => {
+	const f = await fixture(ctx);
+	let window = await f.connect();
+	const { source: initial, request } = await openStopDialog(f, window);
+	let source = initial;
+	if (state === "attached") {
+		promptInWindow(window, source, f.locations, "/fixture-abort");
+		await dismissBeforeNotice(window, "Fixture abort requested", request.id);
+		const end = await readThrough(
+			window,
+			(event) => event.type === "ui_request" || (event.type === "run_state" && !event.active),
+		);
+		expect(end.at(-1)?.event).toEqual({ type: "run_state", active: false });
+		expect(end.some(({ event }) => event.type === "ui_dismiss")).toBe(false);
+	} else {
+		await window.end();
+		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-abort" });
+		window = await f.connect();
+		source = await attach(window, f.activeSessionId, f.locations);
+		expect(source.dialogs).toEqual([]);
+	}
+	await f.wait();
+	expect(readFileSync(f.trace, "utf8")).toContain("Stop dialog result: undefined; next: undefined");
+	expect(existsSync(`${f.root.sessionPath}.held-inputs.json`)).toBe(false);
+	const next = await firstQuestion(window, source, f.locations);
+	expect(await answerDialog(window, "next-after-abort", source, next.id, { value: "Defer" })).toMatchObject({
+		success: true,
+	});
+	await f.wait();
+	expect(f.transcript()).toContain("Deferred without an answer");
+});
+
+it("dismisses a signal-less dialog before extension compaction proceeds", async (ctx) => {
+	const f = await fixture(ctx, { finishCompaction: true });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "more history" });
+	await f.wait();
+	const window = await f.connect();
+	const { source, request } = await openStopDialog(f, window);
+	promptInWindow(window, source, f.locations, "/start-compact with-dialog");
+	await dismissBeforeNotice(window, "Fixture compaction requested", request.id);
+	await f.compactionCommitted;
+	f.releaseCompactionReport.resolve();
+	await f.wait();
+	expect(f.transcript()).toContain("fixture compaction summary");
+});
+
+it.for(["NaN", "Infinity"])(
+	"keeps a dialog with timeout %s answerable before and after reconnect",
+	async (timeout, ctx) => {
+		const f = await fixture(ctx);
+		const window = await f.connect();
+		const original = await attach(window, f.activeSessionId, f.locations);
+		async function ask() {
+			promptInWindow(window, original, f.locations, `/fixture-timeout ${timeout}`);
+			const event = (await readThrough(window, (event) => event.type === "ui_request")).at(-1)?.event;
+			if (event?.type !== "ui_request") throw new Error("Missing dialog");
+			expect(event.request).toMatchObject({ method: "select", title: "Timeout fixture" });
+			expect(event.request).not.toHaveProperty("timeout");
+			return event.request;
+		}
+		const answered = (event: AttachEventFrame["event"]) =>
+			event.type === "message" &&
+			event.message.role === "notice" &&
+			event.message.text === "Timeout fixture result: Answer";
+		const first = await ask();
+		expect(await answerDialog(window, "answer-timeout", original, first.id, { value: "Answer" })).toMatchObject({
+			success: true,
+		});
+		await readThrough(window, answered);
+		const pending = await ask();
+		await window.end();
+		const reopened = await f.connect();
+		const current = await attach(reopened, f.activeSessionId, f.locations);
+		expect(current.dialogs).toEqual([pending]);
+		expect(await answerDialog(reopened, "answer-reopened", current, pending.id, { value: "Answer" })).toMatchObject({
+			success: true,
+		});
+		await readThrough(reopened, answered);
+	},
+);
+
+it("still cancels a dialog with a finite timeout", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const source = await attach(window, f.activeSessionId, f.locations);
+	promptInWindow(window, source, f.locations, "/fixture-timeout 50");
+	const frames = await readThrough(
+		window,
+		(event) =>
+			event.type === "message" &&
+			event.message.role === "notice" &&
+			event.message.text === "Timeout fixture result: undefined",
+	);
+	const request = frames.map(({ event }) => event).find((event) => event.type === "ui_request");
+	expect(request?.request).toMatchObject({ method: "select", timeout: 50, id: expect.any(String) });
+	expect(frames.filter(({ event }) => event.type === "ui_dismiss").map(({ event }) => event)).toEqual([
+		{ type: "ui_dismiss", id: request?.request.id },
+	]);
 });
 
 it("renders native dialogs in the built terminal and preserves partial progress for an explicit reopen", async (ctx) => {

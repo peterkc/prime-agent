@@ -307,6 +307,7 @@ it("refuses a second rename while the disconnected window's rename is pending", 
 							sessionId: "root",
 							history: [],
 							runActive: false,
+							dialogs: [],
 						},
 					});
 					return true;

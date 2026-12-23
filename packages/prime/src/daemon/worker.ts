@@ -743,9 +743,11 @@ export async function serveWorker(channel: WorkerChannel) {
 			})) as AgentMessageReceipt;
 		},
 	};
-	const inputController = new DaemonInput();
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
+	const inputController = new DaemonInput(() => {
+		if (hosted) dialogs.stopUntilIdle(hosted.session);
+	});
 	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
 	function withWorkerLocations(handle: (command: WorkerCommand, selected: ResolvedLocations) => Promise<unknown>) {
 		return (command: WorkerCommand) => {
@@ -914,7 +916,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						// Even a valid Escape can arrive after the run has settled.
 						if (session.isIdle) return { aborted: false };
 					}
-					const stopping = dialogs.abort(() => session.abort({ reason: "user-stop" }));
+					const stopping = session.abort({ reason: "user-stop" });
 					try {
 						inputController.savePause(true);
 					} finally {

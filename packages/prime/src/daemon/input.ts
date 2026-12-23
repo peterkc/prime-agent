@@ -212,6 +212,10 @@ export class DaemonInput implements SessionInputController {
 	private lease?: SessionLease;
 	private epoch = 0;
 	private lastStopEpoch = 0;
+	private readonly onSuspend?: () => void;
+	constructor(onSuspend?: () => void) {
+		this.onSuspend = onSuspend;
+	}
 	bind(port: SessionInputPort) {
 		this.port = port;
 	}
@@ -417,6 +421,7 @@ export class DaemonInput implements SessionInputController {
 		}
 	}
 	suspend(reason: "restart" | "user-stop" | "abort" | "dispose") {
+		this.onSuspend?.();
 		if (reason === "abort") return;
 		this.epoch++;
 		if (reason === "user-stop") {
