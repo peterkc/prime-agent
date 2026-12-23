@@ -116,6 +116,7 @@ describe("InteractiveMode /import parsing", () => {
 		["fork", "fatal"],
 		["continue", "refused"],
 		["fork", "refused"],
+		["continue", "missing file"],
 	] as const)("classifies a %s import choice's %s replacement error", async (choice, outcome) => {
 		const inputPath = "/fixture/session.jsonl";
 		const fallbackCwd = "/fixture/current";
@@ -127,7 +128,9 @@ describe("InteractiveMode /import parsing", () => {
 		const replacementError =
 			outcome === "fatal"
 				? new Error("runtime creation failed")
-				: new SessionReplacementRefusedError("session held");
+				: outcome === "missing file"
+					? new SessionImportFileNotFoundError(inputPath)
+					: new SessionReplacementRefusedError("session held");
 		const handledFatal = new Error("fatal exit");
 		const importFromJsonl = vi.fn().mockRejectedValueOnce(missingCwd).mockRejectedValue(replacementError);
 		const switchToForkedSession = vi.fn().mockRejectedValue(replacementError);
@@ -149,7 +152,14 @@ describe("InteractiveMode /import parsing", () => {
 		};
 
 		const result = interactiveModePrototype.handleImportCommand.call(context, `/import ${inputPath}`);
-		await expect(result).rejects.toBe(outcome === "fatal" ? handledFatal : replacementError);
+		if (outcome === "missing file") {
+			await expect(result).resolves.toBeUndefined();
+			expect(context.showError).toHaveBeenCalledExactlyOnceWith(
+				`Failed to import session: ${replacementError.message}`,
+			);
+		} else {
+			await expect(result).rejects.toBe(outcome === "fatal" ? handledFatal : replacementError);
+		}
 		if (outcome === "fatal") {
 			expect(handleFatalRuntimeError).toHaveBeenCalledExactlyOnceWith("Failed to import session", replacementError);
 		} else {

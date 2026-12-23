@@ -836,10 +836,10 @@ New fork-only files are not changes to pi-owned files.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
   When a start, a run or its final save fails, the session API reports the first
-  error and restores its live context from saved entries. Unsaved local next-turn notes, pending custom
-  messages, and Bash results stay queued in order. Saved entries and refused user
-  prompts are not queued again. Cache warming stops if it cannot save usage and
-  reports why in `/session`.
+  error and restores its live context from saved entries. Unsaved local
+  next-turn notes, pending custom messages, and Bash results stay queued. Saved
+  entries and refused user prompts are not queued again. Cache warming stops if
+  it cannot save usage and reports why in `/session`.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss.
   Rollback can remove an append from a writer that bypasses the guard. A slow
   synchronous write or `trash` can outlast the five-second guard stale limit.
@@ -848,7 +848,8 @@ New fork-only files are not changes to pi-owned files.
   the transcript between writes. The cached full-file `flushStorage()` has no
   freshness check and no production caller. Explicit export paths and other
   arbitrary file writes are outside the guard. A refused thinking-level change
-  may still take effect in memory.
+  may still take effect in memory. A message kept after a refused save can be
+  saved after a newer one sent while idle.
 
   A full rewrite needs a writable folder. It does not keep the owner, hard
   links, or extended attributes.

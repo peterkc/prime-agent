@@ -2370,7 +2370,9 @@ export class AgentSession {
 				failure ??= { error };
 			}
 			// Reconcile before settlement can admit the next run.
-			if (failure) this._recoverFailedRun(nextTurnNotes);
+			if (failure || nextTurnNotes?.some((note) => !this._entryIdsByMessage.has(note))) {
+				this._recoverFailedRun(nextTurnNotes);
+			}
 			try {
 				await this._emitAgentSettled();
 			} catch (error) {

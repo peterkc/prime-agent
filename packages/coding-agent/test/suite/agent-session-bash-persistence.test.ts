@@ -539,6 +539,88 @@ describe("AgentSession bash and persistence characterization", () => {
 		},
 	);
 
+	it("restores an unsaved local note when a refused prompt is followed by a saved error reply", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		await session.sendCustomMessage(
+			{ customType: "note", content: "held note", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		const refusal = new Error("session_already_active: fixture lease");
+		const appendMessage = sessionManager.appendMessage.bind(sessionManager);
+		const append = vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role === "user") throw refusal;
+			return appendMessage(message);
+		});
+		try {
+			await expect(session.prompt("refused prompt")).resolves.toBeUndefined();
+		} finally {
+			append.mockRestore();
+		}
+		const contextAfterRefusal = [...session.messages];
+		const savedAfterRefusal = sessionManager.buildSessionProjection().messages;
+		expect(savedAfterRefusal.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: refusal.message,
+		});
+
+		let request: string[] = [];
+		harness.setResponses([
+			(context) => {
+				request = context.messages.filter(({ role }) => role === "user").map(getMessageText);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await session.prompt("released");
+		expect.soft(request).toEqual(["released", "held note"]);
+		expect(contextAfterRefusal).toEqual(savedAfterRefusal);
+		expect(sessionManager.getEntries().filter((entry) => entry.type === "custom_message")).toHaveLength(1);
+	});
+
+	it.each(["stop", "error", "aborted"] as const)(
+		"does not send a saved next-turn note twice after a %s response",
+		async (stopReason) => {
+			const harness = await createHarness({ settings: { retry: { enabled: false } } });
+			harnesses.push(harness);
+			const { session, sessionManager } = harness;
+			const note = "saved note";
+			await session.sendCustomMessage(
+				{ customType: "note", content: note, display: false },
+				{ deliverAs: "nextTurn" },
+			);
+			let nextRequest: string[] = [];
+			harness.setResponses([
+				stopReason === "aborted"
+					? fauxAssistantMessage("x".repeat(20_000))
+					: fauxAssistantMessage("first reply", {
+							stopReason,
+							errorMessage: stopReason === "error" ? "fixture provider error" : undefined,
+						}),
+				(context) => {
+					nextRequest = context.messages.filter(({ role }) => role === "user").map(getMessageText);
+					return fauxAssistantMessage("second reply");
+				},
+			]);
+			const unsubscribe = session.subscribe((event) => {
+				if (stopReason === "aborted" && event.type === "message_update" && event.message.role === "assistant") {
+					unsubscribe();
+					void session.abort();
+				}
+			});
+			try {
+				await expect(session.prompt("first prompt")).resolves.toBeUndefined();
+			} finally {
+				unsubscribe();
+			}
+			expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason });
+			await session.prompt("second prompt");
+			expect(nextRequest).toEqual(["first prompt", note, "second prompt"]);
+			expect(sessionManager.getEntries().filter((entry) => entry.type === "custom_message")).toHaveLength(1);
+		},
+	);
+
 	it("executes bash commands and records the result", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

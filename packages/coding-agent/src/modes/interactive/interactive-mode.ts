@@ -6999,8 +6999,9 @@ export class InteractiveMode {
 				} catch (error) {
 					failure = error;
 				}
-			} else if (error instanceof SessionImportFileNotFoundError) {
-				this.showError(`Failed to import session: ${error.message}`);
+			}
+			if (failure instanceof SessionImportFileNotFoundError) {
+				this.showError(`Failed to import session: ${failure.message}`);
 				return;
 			}
 			if (failure instanceof SessionReplacementRefusedError) throw failure;
