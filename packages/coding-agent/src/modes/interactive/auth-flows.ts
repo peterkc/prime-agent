@@ -936,20 +936,13 @@ export class ProviderAuthFlows {
 					dialog.showAuth(info.url, info.instructions);
 
 					if (usesCallbackServer) {
-						dialog
-							.showManualInput("Paste redirect URL below, or complete login in browser:")
-							.then((value) => {
-								if (value && manualCodeResolve) {
-									manualCodeResolve(value);
-									manualCodeResolve = undefined;
-								}
-							})
-							.catch(() => {
-								if (manualCodeReject) {
-									manualCodeReject(new Error("Login cancelled"));
-									manualCodeReject = undefined;
-								}
-							});
+						void (async () => {
+							let value = await dialog.showManualInput("Paste the redirect URL here:");
+							while (!value.trim()) {
+								value = await dialog.waitForInput();
+							}
+							manualCodeResolve?.(value);
+						})().catch(() => manualCodeReject?.(new Error("Login cancelled")));
 					} else if (providerId === "github-copilot") {
 						dialog.showWaiting("Waiting for browser authentication...");
 					}

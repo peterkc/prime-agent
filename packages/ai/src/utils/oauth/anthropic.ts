@@ -234,7 +234,19 @@ export async function loginAnthropic(options: {
 	onManualCodeInput?: () => Promise<string>;
 }): Promise<OAuthCredentials> {
 	const { verifier, challenge } = await generatePKCE();
-	const server = await startCallbackServer(verifier);
+	// Without the callback server the login can still finish by pasting the redirect URL.
+	const server = await startCallbackServer(verifier).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "EADDRINUSE") throw error;
+		if (!options.onManualCodeInput) {
+			throw new Error(
+				`Anthropic login needs port ${CALLBACK_PORT}, but another process is already using it. Close that process and try again.`,
+				{ cause: error },
+			);
+		}
+		return undefined;
+	});
+	// Whoever holds a taken port receives the browser redirect, so its state must not reveal the PKCE verifier.
+	const expectedState = server ? verifier : crypto.randomUUID();
 
 	let code: string | undefined;
 	let state: string | undefined;
@@ -249,13 +261,14 @@ export async function loginAnthropic(options: {
 			scope: SCOPES,
 			code_challenge: challenge,
 			code_challenge_method: "S256",
-			state: verifier,
+			state: expectedState,
 		});
 
 		options.onAuth({
 			url: `${AUTHORIZE_URL}?${authParams.toString()}`,
-			instructions:
-				"Complete login in your browser. If the browser is on another machine, paste the final redirect URL here.",
+			instructions: server
+				? "Complete login in your browser. If the browser is on another machine, paste the final redirect URL here."
+				: `Port ${CALLBACK_PORT} is in use, so the browser page cannot finish this login by itself. After you sign in, copy the full address from the browser and paste it here.`,
 		});
 
 		if (options.onManualCodeInput) {
@@ -265,14 +278,14 @@ export async function loginAnthropic(options: {
 				.onManualCodeInput()
 				.then((input) => {
 					manualInput = input;
-					server.cancelWait();
+					server?.cancelWait();
 				})
 				.catch((err) => {
 					manualError = err instanceof Error ? err : new Error(String(err));
-					server.cancelWait();
+					server?.cancelWait();
 				});
 
-			const result = await server.waitForCode();
+			const result = await server?.waitForCode();
 
 			if (manualError) {
 				throw manualError;
@@ -284,11 +297,11 @@ export async function loginAnthropic(options: {
 				redirectUriForExchange = REDIRECT_URI;
 			} else if (manualInput) {
 				const parsed = parseAuthorizationInput(manualInput);
-				if (parsed.state && parsed.state !== verifier) {
+				if (parsed.state && parsed.state !== expectedState) {
 					throw new Error("OAuth state mismatch");
 				}
 				code = parsed.code;
-				state = parsed.state ?? verifier;
+				state = parsed.state ?? expectedState;
 			}
 
 			if (!code) {
@@ -298,15 +311,15 @@ export async function loginAnthropic(options: {
 				}
 				if (manualInput) {
 					const parsed = parseAuthorizationInput(manualInput);
-					if (parsed.state && parsed.state !== verifier) {
+					if (parsed.state && parsed.state !== expectedState) {
 						throw new Error("OAuth state mismatch");
 					}
 					code = parsed.code;
-					state = parsed.state ?? verifier;
+					state = parsed.state ?? expectedState;
 				}
 			}
 		} else {
-			const result = await server.waitForCode();
+			const result = await server?.waitForCode();
 			if (result?.code) {
 				code = result.code;
 				state = result.state;
@@ -320,11 +333,11 @@ export async function loginAnthropic(options: {
 				placeholder: REDIRECT_URI,
 			});
 			const parsed = parseAuthorizationInput(input);
-			if (parsed.state && parsed.state !== verifier) {
+			if (parsed.state && parsed.state !== expectedState) {
 				throw new Error("OAuth state mismatch");
 			}
 			code = parsed.code;
-			state = parsed.state ?? verifier;
+			state = parsed.state ?? expectedState;
 		}
 
 		if (!code) {
@@ -338,7 +351,7 @@ export async function loginAnthropic(options: {
 		options.onProgress?.("Exchanging authorization code for tokens...");
 		return exchangeAuthorizationCode(code, state, verifier, redirectUriForExchange);
 	} finally {
-		server.server.close();
+		server?.server.close();
 	}
 }
 

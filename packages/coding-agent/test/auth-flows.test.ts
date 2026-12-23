@@ -96,6 +96,41 @@ function createHost(authStorage: AuthStorage): {
 	};
 }
 
+describe("OAuth login by pasted redirect URL", () => {
+	beforeAll(() => initTheme("dark"));
+
+	it.each([
+		{ name: "completes with a later paste", keys: ["u", "r", "l", "\r"], outcome: "url", status: "failed" },
+		{ name: "can still be cancelled", keys: ["\x1b"], outcome: "Login cancelled", status: "cancelled" },
+	])("$name after Enter on an empty field (peterkc/prime-agent#404)", async ({ keys, outcome, status }) => {
+		const authStorage = AuthStorage.inMemory();
+		let received: string | undefined;
+		// Like the Anthropic login without its callback server: only the pasted value can end it.
+		vi.spyOn(authStorage, "login").mockImplementation(async (_provider, callbacks) => {
+			callbacks.onAuth({ url: "about:blank", instructions: "Paste the full address." });
+			received = await callbacks.onManualCodeInput?.().catch((error: Error) => error.message);
+			throw new Error(received === "Login cancelled" ? received : "stop after the paste");
+		});
+		const { host, panels } = createHost(authStorage);
+		const flows = new ProviderAuthFlows(host) as unknown as {
+			showLoginDialog(providerId: string, providerName: string): Promise<AuthenticationResult>;
+		};
+
+		const login = flows.showLoginDialog("anthropic", "Anthropic");
+		const dialog = panels[0] as LoginDialogComponent;
+		const shown = stripAnsi(dialog.render(88).join("\n"));
+		expect(shown).toContain("Paste the redirect URL here:");
+		expect(shown).not.toContain("complete login in browser");
+		dialog.handleInput("\r");
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(received).toBeUndefined();
+		for (const key of keys) dialog.handleInput(key);
+
+		await expect(login).resolves.toEqual({ status });
+		expect(received).toBe(outcome);
+	});
+});
+
 describe("Prime login completion guard", () => {
 	it("does not complete the Prime login after the dialog was aborted", async () => {
 		const onAuthChanged = vi.fn();
