@@ -263,6 +263,43 @@ function getJsonBody(init?: RequestInit): Record<string, string> {
 	return JSON.parse(init.body) as Record<string, string>;
 }
 
+/** Fails the callback server bind without touching the real port. */
+function failListen(code: string): void {
+	vi.spyOn(Server.prototype, "listen").mockImplementation(function (this: Server) {
+		queueMicrotask(() => this.emit("error", Object.assign(new Error(`listen ${code}`), { code })));
+		return this;
+	});
+}
+
+/** Runs a login where the user pastes a redirect URL built from the shown authorization URL. */
+async function loginByPaste(paste: (shownState: string) => Promise<string> | string) {
+	let authUrl = "";
+	let instructions = "";
+	const requests: Record<string, string>[] = [];
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async (input: unknown, init?: RequestInit): Promise<Response> => {
+			expect(getUrl(input)).toBe("https://platform.claude.com/v1/oauth/token");
+			requests.push(getJsonBody(init));
+			return jsonResponse({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 });
+		}),
+	);
+	const login = loginAnthropic({
+		onAuth: (info) => {
+			authUrl = info.url;
+			instructions = info.instructions ?? "";
+		},
+		onPrompt: async () => "",
+		onManualCodeInput: async () => paste(new URL(authUrl).searchParams.get("state") ?? ""),
+	});
+	const credentials = await login.catch((error: Error) => error);
+	return { credentials, requests, authUrl, instructions };
+}
+
+function redirectWith(state: string): string {
+	return `http://localhost:53692/callback?code=manual-code&state=${state}`;
+}
+
 describe.sequential("Anthropic OAuth", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
@@ -314,8 +351,60 @@ describe.sequential("Anthropic OAuth", () => {
 			code: "manual-code",
 			redirect_uri: "http://localhost:53692/callback",
 		});
+		expect(requests[0].state).toBe(requests[0].code_verifier);
+		expect(new URL(authUrl).searchParams.get("state")).toBe(requests[0].code_verifier);
 		expect(credentials.access).toBe("access-token");
 		expect(credentials.refresh).toBe("refresh-token");
+	});
+
+	it("completes a pasted login when the port is taken, without exposing the verifier (#404)", async () => {
+		failListen("EADDRINUSE");
+
+		const { credentials, requests, authUrl, instructions } = await loginByPaste(redirectWith);
+
+		expect(credentials).toMatchObject({ access: "access-token" });
+		expect(requests).toHaveLength(1);
+		const shown = new URL(authUrl).searchParams;
+		expect(shown.get("redirect_uri")).toBe("http://localhost:53692/callback");
+		expect(requests[0].state).toBe(shown.get("state"));
+		expect(requests[0].state).not.toBe(requests[0].code_verifier);
+		expect(`${authUrl} ${instructions}`).not.toContain(requests[0].code_verifier);
+		expect(instructions).toContain("paste");
+	});
+
+	it("refuses a pasted URL with the wrong state when the port is taken (#404)", async () => {
+		failListen("EADDRINUSE");
+
+		const { credentials, requests } = await loginByPaste(() => redirectWith("other-state"));
+
+		expect(credentials).toEqual(new Error("OAuth state mismatch"));
+		expect(requests).toHaveLength(0);
+	});
+
+	it("ends the login when manual input is cancelled and the port is taken (#404)", async () => {
+		failListen("EADDRINUSE");
+
+		const { credentials, requests } = await loginByPaste(() => Promise.reject(new Error("Login cancelled")));
+
+		expect(credentials).toEqual(new Error("Login cancelled"));
+		expect(requests).toHaveLength(0);
+	});
+
+	it.each([
+		{ code: "EADDRINUSE", manual: false, message: /port 53692.*another process/ },
+		{ code: "EACCES", manual: true, message: /listen EACCES/ },
+	])("fails before showing a URL on $code with manual input $manual (#404)", async ({ code, manual, message }) => {
+		failListen(code);
+		const onAuth = vi.fn();
+
+		await expect(
+			loginAnthropic({
+				onAuth,
+				onPrompt: async () => "",
+				onManualCodeInput: manual ? async () => "" : undefined,
+			}),
+		).rejects.toThrow(message);
+		expect(onAuth).not.toHaveBeenCalled();
 	});
 
 	it("omits scope from refresh token requests", async () => {
