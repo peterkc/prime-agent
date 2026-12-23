@@ -14,7 +14,6 @@ import {
 } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import {
 	resolveLocations,
 	resolveProjectLocation,
@@ -40,6 +39,7 @@ import {
 	greeting,
 	type OpenMode,
 	type Reply,
+	readSocketLines,
 	requiresMatchingLocations,
 	type WorkerCommand,
 	type WorkerOpened,
@@ -426,6 +426,13 @@ export async function supervise(
 		for (const event of attachment.pendingEvents ?? []) attachment.socket.write(event);
 		attachment.pendingEvents = undefined;
 	}
+	function assertTargetIdentity(root: Root, sessionId: string, stage: "before" | "after") {
+		const currentId = root.endpoint?.sessionId;
+		if (stage === "before" && root.endpoint && currentId !== sessionId)
+			throw new DaemonError("location_mismatch", "Target session header differs from the hosted session");
+		if (stage === "after" && currentId !== sessionId)
+			throw new DaemonError("location_mismatch", "Target session identity changed before attachment");
+	}
 	async function attach(root: Root, socket: Socket, id: string) {
 		if (attachments.has(socket))
 			throw new DaemonError("session_already_active", "An answering window is already attached");
@@ -434,11 +441,9 @@ export async function supervise(
 		if (root.opening || !root.worker) {
 			assertSocketOpen(socket);
 			const { sessionId } = checkedSession(root.descriptor.sessionPath);
-			if (root.endpoint && root.endpoint.sessionId !== sessionId)
-				throw new DaemonError("location_mismatch", "Target session header differs from the hosted session");
+			assertTargetIdentity(root, sessionId, "before");
 			await open(root, "reopen", undefined, { checkedHeader: { sessionId } });
-			if (root.endpoint?.sessionId !== sessionId)
-				throw new DaemonError("location_mismatch", "Target session identity changed before attachment");
+			assertTargetIdentity(root, sessionId, "after");
 			if (attachments.has(socket))
 				throw new DaemonError("session_already_active", "An answering window is already attached");
 		}
@@ -871,8 +876,7 @@ export async function supervise(
 				const sessionId =
 					(resident && candidate.endpoint?.sessionId) ??
 					checkedSession(candidate.descriptor.sessionPath).sessionId;
-				if (candidate.endpoint && candidate.endpoint.sessionId !== sessionId)
-					throw new DaemonError("location_mismatch", "Target session header differs from the hosted session");
+				assertTargetIdentity(candidate, sessionId, "before");
 				// One-shot create --session may run from a folder other than the transcript's original cwd.
 				assertLocations(clientLocations, candidate.descriptor.cwd);
 				await source.worker.send({
@@ -893,8 +897,7 @@ export async function supervise(
 					await open(candidate, "reopen", undefined, { checkedHeader: { sessionId } });
 					assertAttachment(source);
 				}
-				if (candidate.endpoint?.sessionId !== sessionId)
-					throw new DaemonError("location_mismatch", "Target session identity changed before attachment");
+				assertTargetIdentity(candidate, sessionId, "after");
 				target = candidate;
 			} else if (operation.type === "import") {
 				const path = canonicalSessionPath(resolve(cwd, operation.path));
@@ -1144,8 +1147,7 @@ export async function supervise(
 		});
 		socket.on("error", () => socket.destroy());
 		socket.write(`${JSON.stringify(greeting)}\n`);
-		const lines = createInterface({ input: socket, crlfDelay: Infinity });
-		lines.on("line", async (line) => {
+		async function handleLine(line: string) {
 			let id = "invalid";
 			let reply: Reply;
 			try {
@@ -1180,7 +1182,11 @@ export async function supervise(
 				reply = failure(id, error);
 			}
 			if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
-		});
+		}
+		void (async () => {
+			// A slow command must not block the next command on the window.
+			for await (const line of readSocketLines(socket)) void handleLine(line);
+		})().catch(() => socket.destroy());
 	});
 	let published = false;
 	try {

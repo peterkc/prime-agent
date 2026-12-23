@@ -363,7 +363,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), name);
 		}
 		const services = resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime));
-		const restoreEmptySession = mode !== "create";
+		const restoreEmptySession = mode !== "create" || fork !== undefined;
 		if (restoreEmptySession) {
 			const context = sessionManager.buildSessionContext();
 			if (!context.messages.length) {
@@ -384,6 +384,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			resourceLoader: services.resourceLoader,
 			restoreEmptySession: restoreEmptySession ? true : undefined,
 		});
+		const lastModelChange = () => sessionManager.getBranch().findLast((entry) => entry.type === "model_change")?.id;
+		const startupModelChange = modelFallbackMessage && lastModelChange();
 		const hostedRuntime = new AgentSessionRuntime(session, services, async () => {
 			throw new Error("Hosted session replacement is not supported");
 		});
@@ -577,7 +579,11 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			familyHandlers,
 			rename,
 			heartbeats: scheduled,
-			modelFallbackMessage: restoreEmptySession ? modelFallbackMessage : undefined,
+			get modelFallbackMessage() {
+				return restoreEmptySession && modelFallbackMessage && startupModelChange === lastModelChange()
+					? modelFallbackMessage
+					: undefined;
+			},
 		};
 	} catch (error) {
 		meshReady.reject(error);
@@ -603,20 +609,44 @@ function sequentialChildReopen() {
 type WithoutId<T> = T extends { id: string } ? Omit<T, "id"> : never;
 type OutboundFamilyRequest = WithoutId<FamilyRequest>;
 
-function displayText(content: UserMessage["content"]): string {
+function displayText(content: UserMessage["content"] | null): string {
 	return typeof content === "string"
 		? content
-		: content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+		: (content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
 function displayAssistant(message: AssistantMessage): AttachedAssistant {
 	const { api, provider, model, usage, timestamp, stopReason, errorMessage } = message;
+	const normalizedUsage = {
+		input: usage?.input ?? 0,
+		output: usage?.output ?? 0,
+		cacheRead: usage?.cacheRead ?? 0,
+		cacheWrite: usage?.cacheWrite ?? 0,
+		totalTokens: usage?.totalTokens ?? 0,
+		cost: {
+			input: usage?.cost?.input ?? 0,
+			output: usage?.cost?.output ?? 0,
+			cacheRead: usage?.cost?.cacheRead ?? 0,
+			cacheWrite: usage?.cost?.cacheWrite ?? 0,
+			total: usage?.cost?.total ?? 0,
+		},
+	};
 	const content: AttachedAssistant["content"] = [];
-	for (const [index, block] of message.content.entries()) {
+	for (const [index, block] of (message.content ?? []).entries()) {
 		if (block.type === "text") content.push({ index, type: "text", text: block.text });
 		else if (block.type === "thinking") content.push({ index, type: "thinking", thinking: block.thinking });
 	}
-	return { role: "assistant", api, provider, model, usage, timestamp, stopReason, errorMessage, content };
+	return {
+		role: "assistant",
+		api,
+		provider,
+		model,
+		usage: normalizedUsage,
+		timestamp,
+		stopReason,
+		errorMessage,
+		content,
+	};
 }
 
 function displayMessage(message: AgentSession["messages"][number]): AttachedMessage | undefined {
@@ -641,6 +671,7 @@ export async function serveWorker(channel: WorkerChannel) {
 	let partial: AttachedAssistant | undefined;
 	let runActive = false;
 	let shownCompaction: string | undefined;
+	let promptedFromWindow = false;
 	function publish(event: AttachEventFrame["event"]) {
 		if (bindingId !== undefined && channel.connected) {
 			channel.send?.({ type: "attach_event", bindingId, event }, (error) => {
@@ -834,7 +865,8 @@ export async function serveWorker(channel: WorkerChannel) {
 						const message = displayEntry(entry);
 						if (message) history.push(message);
 					}
-					if (hosted.modelFallbackMessage) history.push({ role: "notice", text: hosted.modelFallbackMessage });
+					const fallback = !promptedFromWindow && hosted.modelFallbackMessage;
+					if (fallback) history.push({ role: "notice", text: fallback });
 					bindingId = command.bindingId;
 					dialogs.attach(session.extensionRunner);
 					runActive = !session.isIdle;
@@ -910,16 +942,21 @@ export async function serveWorker(channel: WorkerChannel) {
 				}
 				case "rename":
 					return hosted.rename(command.name);
-				case "prompt":
+				case "prompt": {
+					const bound = command.bindingId !== undefined && command.bindingId === bindingId;
 					return new Promise((resolve, reject) => {
 						void session
 							.prompt(command.message, {
 								source: "rpc",
 								streamingBehavior: "followUp",
-								preflightResult: (disposition) => resolve({ disposition }),
+								preflightResult: (disposition) => {
+									if (bound) promptedFromWindow = true;
+									resolve({ disposition });
+								},
 							})
 							.catch(reject);
 					});
+				}
 				case "family_deliver":
 					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
 				case "abort": {

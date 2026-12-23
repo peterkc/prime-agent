@@ -1,4 +1,5 @@
 import { fork, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -7,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { ENV_AGENT_DIR, resolveLocations, SessionManager } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, resolveLocations, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { expect, it, type TestContext, vi } from "vitest";
 import {
@@ -40,9 +41,11 @@ async function fixture(
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
 	const cleanups: Cleanup[] = [];
 	const releaseSwitch = Promise.withResolvers<void>();
+	const releaseBeforeStart = Promise.withResolvers<void>();
 	const releaseCompactionReport = Promise.withResolvers<void>();
 	onTestFinished(async () => {
 		releaseSwitch.resolve();
+		releaseBeforeStart.resolve();
 		releaseCompactionReport.resolve();
 		try {
 			for (const cleanup of cleanups.reverse()) await cleanup();
@@ -72,6 +75,11 @@ async function fixture(
 	const routed: Array<{ route: string; model: string; effort?: string | number }> = [];
 	const workerErrors = new Map<number, string>();
 	const provider = createServer(async (incoming, response) => {
+		if (incoming.url === "/before-start") {
+			await releaseBeforeStart.promise;
+			response.end();
+			return;
+		}
 		if (incoming.url === "/switch-entered") {
 			switchEntered.resolve();
 			await releaseSwitch.promise;
@@ -147,8 +155,8 @@ async function fixture(
 				choices: [{ index: 0, delta, finish_reason }],
 			})}\n\n`;
 		response.setHeader("content-type", "text/event-stream");
-		if (text === "split") {
-			response.write(chunk({ content: "stream-first" }, null));
+		if (text === "split" || text === "split-unicode") {
+			response.write(chunk({ content: text === "split" ? "stream-first" : "initial\u2028unicode-delta" }, null));
 			await releaseStream.promise;
 			response.end(`${chunk({ content: " stream-last" }, "stop")}data: [DONE]\n\n`);
 		} else if (text === "ask-dialog") {
@@ -174,7 +182,10 @@ async function fixture(
 			response.end(
 				`${chunk({ content: "one" }, null)}${chunk({ content: " two" }, null)}${chunk({ content: " three" }, "stop")}data: [DONE]\n\n`,
 			);
-		} else response.end(`${chunk({ content: `answer-${text}` }, "stop")}data: [DONE]\n\n`);
+		} else {
+			const content = text === "unicode-answer" ? "answer\u2029separator" : `answer-${text}`;
+			response.end(`${chunk({ content }, "stop")}data: [DONE]\n\n`);
+		}
 	});
 	provider.listen(0, "127.0.0.1");
 	await once(provider, "listening");
@@ -240,6 +251,11 @@ const write = (event) => appendFileSync(${JSON.stringify(trace)}, JSON.stringify
 export default (pi) => {
     pi.on("session_start", () => { write("started"); });
     pi.on("input", ({text}) => { write(text); });
+    pi.on("before_agent_start", async (event, ctx) => {
+        if (event.prompt !== "hold before start") return;
+        ctx.ui.notify("Waiting in before_agent_start");
+        await fetch(${JSON.stringify(`${origin}/before-start`)});
+    });
     pi.registerCommand("fixture-selection", { handler: async (args, ctx) => {
         const [selector, effort] = args.split(" ");
         const [provider, id] = selector.split("/");
@@ -421,6 +437,7 @@ export default (pi) => {
 		env,
 		cleanups,
 		releaseStream,
+		releaseBeforeStart,
 		toolStarted: toolStarted.promise,
 		compactionStarted: compactionStarted.promise,
 		compactionCommitted: compactionCommitted.promise,
@@ -593,7 +610,14 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	const python = fileURLToPath(new URL("../../runtime/.venv/bin/python", import.meta.url));
 	const child = spawn(python, ["-c", pty, process.execPath, cliEntry, "daemon", "attach", target, "--socket", path], {
 		cwd: f.dir,
-		env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, TERM: "xterm-256color", PI_OFFLINE: "1" },
+		env: {
+			...f.env,
+			PATH: process.env.PATH,
+			USER: process.env.USER,
+			TERM: "xterm-256color",
+			PI_TRUE_COLOR: "1",
+			PI_OFFLINE: "1",
+		},
 	});
 	const exit = once(child, "close");
 	f.cleanups.push(async () => {
@@ -606,10 +630,11 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	}
 	child.stdout.on("data", append);
 	child.stderr.on("data", append);
-	async function rendered(text: string) {
+	async function rendered(text: string | RegExp) {
 		const seen = Promise.withResolvers<void>();
+		const matches = () => (typeof text === "string" ? output.includes(text) : text.test(output));
 		function check() {
-			if (output.includes(text)) seen.resolve();
+			if (matches()) seen.resolve();
 		}
 		child.stdout.on("data", check);
 		child.stderr.on("data", check);
@@ -619,7 +644,7 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 				seen.promise,
 				exit.then(([code]) => {
 					check();
-					if (!output.includes(text)) throw new Error(`Window exited (${code}) before ${text}: ${output}`);
+					if (!matches()) throw new Error(`Window exited (${code}) before ${text}: ${output}`);
 				}),
 			]);
 		} finally {
@@ -630,6 +655,7 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	return {
 		exit,
 		rendered,
+		output: () => output,
 		send: (text: string) => child.stdin.write(text),
 		async disconnect() {
 			child.stdin.end();
@@ -704,6 +730,98 @@ it("runs the packaged terminal as a data-only window and does not replay on reco
 			.split("\n")
 			.map((line) => JSON.parse(line)),
 	).toEqual(["started", "saved", "lost", "split"].map((event) => ({ event, pid: f.root.workerPid })));
+});
+
+function importTranscript(f: Awaited<ReturnType<typeof fixture>>, editEntry: (entry: SessionEntry) => void) {
+	const sessionPath = join(f.dir, "old transcript.jsonl");
+	const rows = f
+		.transcript()
+		.trimEnd()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	rows[0].id = randomUUID();
+	for (const row of rows.slice(1)) editEntry(row);
+	const bytes = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
+	writeFileSync(sessionPath, bytes);
+	return { sessionPath, sessionId: rows[0].id as string, bytes };
+}
+
+it("opens attachment history containing U+2028 and U+2029", async (ctx) => {
+	const f = await fixture(ctx);
+	const old = importTranscript(f, (row) => {
+		if (row.type === "message" && row.message.role === "user") row.message.content = "past\u2028more\u2029history";
+	});
+	const imported = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor;
+	const window = terminal(f, f.path, imported.activeSessionId);
+	await window.rendered("answer-saved");
+	expect(window.output()).toContain("past\u2028more\u2029history");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
+it("renders a streamed delta containing U+2028 before the answer completes", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("split-unicode\r");
+	await window.rendered("unicode-delta");
+	f.releaseStream.resolve();
+	await window.rendered("stream-last");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
+it("sends an intact attached prompt containing U+2028", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("unicode\u2028request\r");
+	await window.rendered("answer-unicode");
+	expect(f.calls).toEqual(["saved", "unicode\u2028request"]);
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
+it("reads a one-shot wait result containing U+2029", async (ctx) => {
+	const f = await fixture(ctx);
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "unicode-answer" });
+	await expect(f.wait()).resolves.toEqual({ text: "answer\u2029separator" });
+});
+
+it.for(["legacy usage", "null content"])(
+	"attaches to an old transcript with %s without rewriting it",
+	async (problem, ctx) => {
+		const f = await fixture(ctx);
+		const old = importTranscript(f, (row) => {
+			if (row.type !== "message") return;
+			if (problem === "legacy usage" && row.message.role === "assistant")
+				Reflect.deleteProperty(row.message.usage, "totalTokens");
+			if (problem === "null content") Object.assign(row.message, { content: null });
+		});
+		const imported = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor;
+		const client = await f.connect();
+		const snapshot = await attach(client, imported.activeSessionId, f.locations, old.sessionId);
+		expect(snapshot.history).toMatchObject([
+			{ role: "user", text: problem === "null content" ? "" : "saved" },
+			{ role: "assistant", content: problem === "null content" ? [] : [{ type: "text", text: "answer-saved" }] },
+		]);
+		expect(readFileSync(old.sessionPath, "utf8")).toBe(old.bytes);
+	},
+);
+
+it("stops a run on Escape while before_agent_start is still pending", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("hold before start\r");
+	await window.rendered("Waiting in before_agent_start");
+	window.send("\x1b[27u/name Escape observed\r");
+	await window.rendered("Session renamed.");
+	f.releaseBeforeStart.resolve();
+	await f.wait();
+	expect(f.calls).toEqual(["saved"]);
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
 });
 
 it("does not stop hosted input when Escape is pressed in an idle window", async (ctx) => {
@@ -947,6 +1065,171 @@ it("imports the original file using its header identity and cwd, then renames in
 			{ activeSessionId: imported.activeSessionId, name: "renamed original" },
 		],
 	});
+});
+
+it.for(["before any prompt", "before the first user entry", "with an unavailable saved model"])(
+	"forks %s without replacing the saved model or effort",
+	async (scenario, ctx) => {
+		const f = await fixture(ctx, { hostedModels: true });
+		const meridian = "meridian/claude-opus-5-5";
+		const source = (await f.send({ type: "create", cwd: f.dir, model: meridian, thinking: "high" })) as Descriptor;
+		let operation: object = { type: "fork", position: "at" };
+		if (scenario === "before the first user entry") {
+			await f.send({ type: "prompt", activeSessionId: source.activeSessionId, message: "source prompt" });
+			await f.send({ type: "wait_for_idle", activeSessionId: source.activeSessionId });
+			const first = SessionManager.open(source.sessionPath)
+				.getBranch()
+				.find((entry) => entry.type === "message" && entry.message.role === "user");
+			if (first?.type !== "message" || first.message.role !== "user") throw new Error("Missing source prompt");
+			operation = { type: "fork", entryId: first.id, position: "before" };
+		}
+		const unavailable = scenario === "with an unavailable saved model";
+		if (unavailable) f.configureMeridian("removed");
+		const window = await f.connect();
+		const before = await attach(window, source.activeSessionId, f.locations);
+		const fork = moved(await change(window, f, before, operation));
+		const roster = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+		const path = roster.sessions.find((row) => row.activeSessionId === fork.activeSessionId)?.sessionPath;
+		if (!path) throw new Error("Missing fork transcript");
+		const context = SessionManager.open(path).buildSessionContext();
+		expect(context.messages.filter((message) => message.role === "user" || message.role === "assistant")).toEqual([]);
+		expect(context).toMatchObject({
+			model: { provider: "meridian", modelId: "claude-opus-5-5" },
+			thinkingLevel: "high",
+		});
+		expect(fork.history).toEqual(unavailable ? [fallbackNotice] : []);
+		if (!unavailable) {
+			promptInWindow(window, fork, f.locations, "fork prompt");
+			await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+			expect(f.routed.at(-1)).toEqual({ route: "meridian", model: "claude-opus-5-5", effort: 16_384 });
+		}
+	},
+);
+
+const fallbackNotice = { role: "notice", text: "Could not restore model meridian/claude-opus-5-5. Using local/echo" };
+
+it.for(["bound prompt", "operator model change"])(
+	"retires the startup fallback notice after %s",
+	async (action, ctx) => {
+		const f = await fixture(ctx, { hostedModels: true });
+		const { activeSessionId } = f;
+		await f.send({ type: "prompt", activeSessionId, message: "/fixture-selection meridian/claude-opus-5-5 high" });
+		f.configureMeridian("removed");
+		const worker = f.workers.get(f.root.workerPid);
+		if (!worker) throw new Error("Missing fixture worker");
+		const exited = once(worker, "exit");
+		worker.kill("SIGKILL");
+		await exited;
+		writeFileSync(
+			`${f.root.sessionPath}.held-inputs.json`,
+			JSON.stringify([
+				{
+					kind: "local",
+					id: randomUUID(),
+					input: { type: "user", text: "before first attach", behavior: "followUp" },
+				},
+			]),
+		);
+		await f.send({ type: "restart", activeSessionId });
+		await expect(f.wait()).resolves.toEqual({ text: "answer-before first attach" });
+		const first = await f.connect();
+		const snapshot = await attach(first, activeSessionId, f.locations);
+		expect(snapshot.history).toContainEqual(fallbackNotice);
+		if (action === "bound prompt") {
+			promptInWindow(first, snapshot, f.locations, "bound turn");
+			await readThrough(first, (event) => event.type === "message" && event.message.role === "assistant");
+			await first.end();
+		} else {
+			await first.end();
+			await f.send({ type: "prompt", activeSessionId, message: "/fixture-selection codex-lb/gpt-6.2-sol low" });
+		}
+		const second = await f.connect();
+		expect((await attach(second, activeSessionId, f.locations)).history).not.toContainEqual(fallbackNotice);
+	},
+);
+
+it.for(["'~/old transcript.jsonl'", '"./old transcript.jsonl"'])(
+	"imports %s with the attached terminal",
+	async (argument, ctx) => {
+		const f = await fixture(ctx);
+		const original = importTranscript(f, () => {});
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send(`/import ${argument}\r`);
+		await window.rendered(/Imported the original session file in place|ENOENT/);
+		expect(window.output()).toContain("Imported the original session file in place");
+		expect(await f.send({ type: "list" })).toMatchObject({
+			sessions: [{ activeSessionId: f.activeSessionId }, { sessionPath: original.sessionPath }],
+		});
+		expect(SessionManager.open(original.sessionPath).getSessionId()).toBe(original.sessionId);
+		window.send("\x04");
+		expect(await window.exit).toEqual([0, null]);
+	},
+);
+
+it("honors the attached terminal's configured theme and hardware cursor", async (ctx) => {
+	const f = await fixture(ctx);
+	const themeDir = join(f.env[ENV_AGENT_DIR], "themes");
+	mkdirSync(themeDir);
+	const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
+	const theme = JSON.parse(readFileSync(builtIn, "utf8"));
+	writeFileSync(
+		join(themeDir, "fixture.json"),
+		JSON.stringify({
+			...theme,
+			name: "fixture",
+			colors: { ...theme.colors, userMessageBg: "#112233" },
+		}),
+	);
+	const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(settingsPath, "utf8")),
+			theme: "fixture",
+			showHardwareCursor: true,
+		}),
+	);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/host-notice\r");
+	await window.rendered("host-only notice");
+	expect.soft(window.output()).toContain("\x1b[48;2;17;34;51m");
+	expect(window.output()).toContain("\x1b[?25h");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
+it("keeps the same identity refusal for direct attach and resume of a replaced stopped transcript", async (ctx) => {
+	const f = await fixture(ctx);
+	const target = (await f.send({ type: "create", cwd: f.dir, message: "target" })) as Descriptor & {
+		workerPid: number;
+	};
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const worker = f.workers.get(target.workerPid);
+	if (!worker) throw new Error("Missing target worker");
+	const exited = once(worker, "exit");
+	worker.kill("SIGKILL");
+	await exited;
+	const [header, ...entries] = readFileSync(target.sessionPath, "utf8").split("\n");
+	writeFileSync(
+		target.sessionPath,
+		[JSON.stringify({ ...JSON.parse(header), id: randomUUID() }), ...entries].join("\n"),
+	);
+	const refused = {
+		success: false,
+		code: "location_mismatch",
+		error: "Target session header differs from the hosted session",
+	};
+	const direct = await f.connect();
+	direct.send("target", { type: "attach", activeSessionId: target.activeSessionId }, undefined, f.locations);
+	expect(await direct.read()).toMatchObject({ id: "target", ...refused });
+	const window = await f.connect();
+	const source = await attach(window, f.activeSessionId, f.locations);
+	expect(await change(window, f, source, { type: "switch", targetId: target.activeSessionId })).toMatchObject(refused);
+	promptInWindow(window, source, f.locations, "still bound");
+	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(f.calls.at(-1)).toBe("still bound");
 });
 
 it("forks a named source before and at an entry without inheriting its name", async (ctx) => {

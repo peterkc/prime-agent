@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createConnection } from "node:net";
-import { createInterface } from "node:readline";
+import { createConnection, type Socket } from "node:net";
 import type { StopReason } from "@earendil-works/pi-ai";
 import {
 	getDaemonSocket,
@@ -354,6 +353,23 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 	};
 }
 
+/** Split JSONL on LF only, like the RPC reader. Raw U+2028/U+2029 are valid in JSON strings. */
+export async function* readSocketLines(socket: Socket): AsyncGenerator<string> {
+	socket.setEncoding("utf8");
+	let buffer = "";
+	for await (const chunk of socket as AsyncIterable<string>) {
+		let start = 0;
+		for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+			const line = buffer + chunk.slice(start, end);
+			buffer = "";
+			start = end + 1;
+			yield line.endsWith("\r") ? line.slice(0, -1) : line;
+		}
+		buffer += chunk.slice(start);
+	}
+	if (buffer) yield buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+}
+
 /** One connection, one request. Losing a result never causes another send. */
 export async function request(command: Command, agentDirFlag?: string, socketFlag?: string): Promise<unknown> {
 	const selected = requiresMatchingLocations(command)
@@ -365,11 +381,10 @@ export async function request(command: Command, agentDirFlag?: string, socketFla
 		: undefined;
 	const locations = selected && workerLocationFrame(selected);
 	const socket = createConnection(selected?.daemonSocket.path ?? socketPath(socketFlag));
-	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let sent = false;
 	const id = randomUUID();
 	try {
-		for await (const line of lines) {
+		for await (const line of readSocketLines(socket)) {
 			const frame: unknown = JSON.parse(line);
 			if (!sent) {
 				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
@@ -392,7 +407,6 @@ export async function request(command: Command, agentDirFlag?: string, socketFla
 		if (error instanceof DaemonError) throw error;
 		if (!sent) throw error;
 	} finally {
-		lines.close();
 		socket.destroy();
 	}
 	throw new DaemonError(

@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
-import { createInterface } from "node:readline";
+import { homedir } from "node:os";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { createAttachedWindow, type RpcExtensionUIResponse, resolveLocations } from "@earendil-works/pi-coding-agent";
+import {
+	createAttachedWindow,
+	type ResolvedLocations,
+	type RpcExtensionUIResponse,
+	resolveLocations,
+	withResolvedLocations,
+} from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import {
 	type AttachedAssistant,
@@ -15,6 +21,7 @@ import {
 	hello,
 	type MoveOperation,
 	protocol,
+	readSocketLines,
 	reply,
 	workerLocationFrame,
 } from "./protocol.ts";
@@ -36,8 +43,13 @@ function windowMove(text: string): MoveOperation | string | undefined {
 			return argument ? "Usage: /new" : { type: "new" };
 		case "/resume":
 			return argument ? { type: "switch", targetId: argument } : "Usage: /resume ID|NAME";
-		case "/import":
-			return argument ? { type: "import", path: argument } : "Usage: /import PATH";
+		case "/import": {
+			const quote = argument[0];
+			const path = (quote === '"' || quote === "'") && argument.endsWith(quote) ? argument.slice(1, -1) : argument;
+			return path
+				? { type: "import", path: path.startsWith("~/") ? homedir() + path.slice(1) : path }
+				: "Usage: /import PATH";
+		}
 		case "/name":
 			return argument ? { type: "rename", name: argument } : "Usage: /name NAME";
 		case "/fork": {
@@ -58,15 +70,17 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 		agentSource: agentDir === undefined ? undefined : "flag",
 		daemonSocketFlag: socketFlag,
 	});
+	return withResolvedLocations(selected, () => attachSelectedWindow(activeSessionId, selected));
+}
+
+async function attachSelectedWindow(activeSessionId: string, selected: ResolvedLocations): Promise<void> {
 	const locations = workerLocationFrame(selected);
 	const socket = createConnection(selected.daemonSocket.path);
-	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let socketError: Error | undefined;
 	let exiting = false;
 	let view: ReturnType<typeof createAttachedWindow> | undefined;
 	let binding: Pick<AttachmentSnapshot, "activeSessionId" | "bindingId" | "sessionId"> | undefined;
 	let partial: AttachedAssistant | undefined;
-	let runActive = false;
 	const dialogs = new Map<string, AttachmentSnapshot["dialogs"][number]>();
 	let shownDialog: AttachmentSnapshot["dialogs"][number] | undefined;
 	const pending = new Map<string, Command>();
@@ -75,12 +89,10 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 	let canMove = false;
 	function close() {
 		exiting = true;
-		lines.close();
 		socket.destroy();
 	}
 	socket.on("error", (error) => {
 		socketError = error;
-		lines.close();
 	});
 	process.on("SIGTERM", close);
 	process.on("SIGHUP", close);
@@ -154,13 +166,12 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 		const { activeSessionId, sessionId, name, bindingId, history, draft } = snapshot;
 		binding = { activeSessionId, sessionId, bindingId };
 		partial = snapshot.partial;
-		runActive = snapshot.runActive;
 		const starting = view === undefined;
 		view ??= createAttachedWindow({
 			agentDir: selected.agent.path,
 			submit,
 			abort: () => {
-				if (binding && runActive)
+				if (binding)
 					send({ type: "abort", activeSessionId: binding.activeSessionId, bindingId: binding.bindingId });
 			},
 			close,
@@ -178,7 +189,7 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 	let greeted = false;
 	let readError: unknown;
 	try {
-		for await (const line of lines) {
+		for await (const line of readSocketLines(socket)) {
 			if (exiting) break;
 			const frame: unknown = JSON.parse(line);
 			if (!greeted) {
@@ -208,9 +219,6 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 							partial = undefined;
 							view.message(assistantMessage(event.message));
 						} else view.message(event.message);
-						break;
-					case "run_state":
-						runActive = event.active;
 						break;
 					case "name":
 						view.showSession(binding.sessionId, event.name);
@@ -276,9 +284,8 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			} else if (!movePending) view?.notice("");
 		}
 	} catch (error) {
-		readError = error;
+		if (!exiting && error !== socketError) readError = error;
 	} finally {
-		lines.close();
 		socket.destroy();
 		try {
 			await view?.stop();

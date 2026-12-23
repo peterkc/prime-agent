@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type Component, Container, Spacer, setKeybindings, Text } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../../core/keybindings.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
 import { flushStdout } from "../../utils/flush-stdout.ts";
 import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "../rpc/rpc-types.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
@@ -9,7 +10,8 @@ import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
-import { getEditorTheme, initTheme } from "./theme/theme.ts";
+import { getEditorTheme, stopThemeWatcher } from "./theme/theme.ts";
+import { InteractiveThemeController } from "./theme/theme-controller.ts";
 import { createInteractiveTui } from "./tui-renderer.ts";
 
 type Message = AssistantMessage | { readonly role: "user" | "notice"; readonly text: string };
@@ -26,13 +28,22 @@ interface WindowOptions {
 
 /** Fork-internal data-only presentation. Session custody and transport belong to Prime. */
 export function createAttachedWindow(options: WindowOptions) {
-	initTheme();
+	const settings = SettingsManager.create(process.cwd(), options.agentDir, { projectTrusted: false });
 	const keys = KeybindingsManager.create(options.agentDir);
 	setKeybindings(keys);
-	const ui = createInteractiveTui({ tuiMode: "regular", showHardwareCursor: false, logDirectory: options.agentDir });
+	const ui = createInteractiveTui({
+		tuiMode: "regular",
+		showHardwareCursor: settings.getShowHardwareCursor(),
+		logDirectory: options.agentDir,
+	});
 	const title = new Text("", 1, 0);
 	const chat = new Container();
 	const status = new Text("", 1, 0);
+	const themeController = new InteractiveThemeController(ui, {
+		getSettingsManager: () => settings,
+		showError: (text) => message({ role: "notice", text }),
+		onChanged: () => ui.requestRender(),
+	});
 	const editor = new CustomEditor(ui, getEditorTheme(), keys);
 	const input = new Container();
 	let disposeDialog: (() => void) | undefined;
@@ -121,7 +132,10 @@ export function createAttachedWindow(options: WindowOptions) {
 
 	return {
 		showDialog,
-		start: () => ui.start(),
+		start() {
+			ui.start();
+			themeController.applyFromSettings();
+		},
 		message,
 		assistant,
 		clearHistory() {
@@ -142,8 +156,11 @@ export function createAttachedWindow(options: WindowOptions) {
 		},
 		async stop() {
 			disposeDialog?.();
+			themeController.dispose();
 			ui.setFocus(null);
 			ui.stop();
+			await themeController.waitForTerminalColors();
+			stopThemeWatcher();
 			await flushStdout();
 		},
 	};
