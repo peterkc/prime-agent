@@ -692,7 +692,7 @@ class BashHandle:
 
         activity = {"id": secrets.token_hex(16), "pid": self._pid, "active": True}
         # Publish synchronously before bash() returns and the creating cell can end.
-        repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "command": self.command[:256]}})
+        repl.emit({"application/vnd.prime-agent.bash-activity+json": activity})
         notice = self._notify_background_completion(cell_finished, activity)
         try:
             task = loop.create_task(notice)

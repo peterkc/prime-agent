@@ -84,7 +84,7 @@ export interface HeadlessCompletionOptions {
 	/** Include descendant settlement and the parent turns caused by their results. */
 	waitForRlmQuiescence?: boolean;
 	/** One-shot runs own their background commands, but don't hold terminal provider errors open. */
-	oneShot?: { readonly onWaitForBash?: (command: string | undefined) => void };
+	oneShot?: { readonly onWaitForBash?: (pid: number) => void };
 }
 
 export async function waitForHeadlessCompletion(
@@ -99,10 +99,10 @@ export async function waitForHeadlessCompletion(
 			const { primary } = selectHeadlessTerminalResult(session.state.messages);
 			return primary?.role === "assistant" && (primary.stopReason === "error" || primary.stopReason === "aborted");
 		},
-		onWaitForBash: (command: string | undefined) => {
+		onWaitForBash: (pid: number) => {
 			if (announcedBash) return;
 			announcedBash = true;
-			options.oneShot?.onWaitForBash?.(command);
+			options.oneShot?.onWaitForBash?.(pid);
 		},
 	};
 	while (true) {

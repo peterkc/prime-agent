@@ -1322,7 +1322,7 @@ export function isUnknownDaemonCommandError(error: unknown, command: DaemonComma
 type DaemonHeadlessBashWaitProgress = {
 	readonly type: "headless_bash_wait";
 	readonly id: string;
-	readonly commandPreview?: string;
+	readonly pid: number;
 };
 
 export function isDaemonHeadlessBashWaitProgress(value: unknown): value is DaemonHeadlessBashWaitProgress {
@@ -1331,7 +1331,9 @@ export function isDaemonHeadlessBashWaitProgress(value: unknown): value is Daemo
 	return (
 		progress.type === "headless_bash_wait" &&
 		typeof progress.id === "string" &&
-		(progress.commandPreview === undefined || typeof progress.commandPreview === "string")
+		typeof progress.pid === "number" &&
+		Number.isSafeInteger(progress.pid) &&
+		progress.pid > 0
 	);
 }
 

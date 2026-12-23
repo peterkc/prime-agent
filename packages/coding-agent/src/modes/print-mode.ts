@@ -7,7 +7,6 @@
  */
 
 import type { ImageContent } from "@earendil-works/pi-ai";
-import stripAnsi from "strip-ansi";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.js";
 import { type AgentAutonomousStatus, type AutonomousLimitReason, autonomousLimitReason } from "../core/autonomous.js";
 import { type CompactionOutcomeMessage, isCompactionOutcomeMessage } from "../core/messages.js";
@@ -37,14 +36,6 @@ function isNoProgressStop(message: unknown): message is CompactionOutcomeMessage
 		message.details.outcome === "skipped" &&
 		message.details.stoppedForNoProgress === true
 	);
-}
-
-function describeBashWait(command: string | undefined): string {
-	const clean = stripAnsi(command ?? "")
-		.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")
-		.trim();
-	const preview = clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
-	return `Waiting for background bash()${preview ? `: ${preview}` : ""}. Press Ctrl-C to end the run.`;
 }
 
 function describeAutonomousLimit(status: AgentAutonomousStatus, reason: AutonomousLimitReason): string {
@@ -162,10 +153,10 @@ async function runPrintModeWithConnectionInternal(
 			}),
 		]);
 
-		function onWaitForBash(command: string | undefined): void {
+		function onWaitForBash(pid: number): void {
 			if (announcedBash) return;
 			announcedBash = true;
-			console.error(describeBashWait(command));
+			console.error(`Waiting for background bash() (process ${pid}). Press Ctrl-C to end the run.`);
 		}
 		const finalMessages = await connection.getMessages();
 		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));

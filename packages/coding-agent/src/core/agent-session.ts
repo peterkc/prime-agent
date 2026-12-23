@@ -1286,7 +1286,7 @@ class RlmQuiescenceWaitCancelledError extends Error {}
 
 interface RlmQuiescenceOneShotOptions {
 	readonly skipBackgroundBash: () => boolean;
-	readonly onWaitForBash?: (command: string | undefined) => void;
+	readonly onWaitForBash?: (pid: number) => void;
 }
 
 interface RlmChildRun {
@@ -14666,8 +14666,9 @@ export class AgentSession {
 				const unsettledRuns = [...this._unsettledRlmChildRuns].filter((run) => !run.settled);
 				const childSessions = this._rlmChildSessionSnapshot();
 				if (unsettledRuns.length === 0 && !this._hasUnsettledRlmQuiescenceWork(mode === "execution")) {
-					if (oneShot && this._hasLiveBackgroundBashHandles() && !oneShot.skipBackgroundBash()) {
-						oneShot.onWaitForBash?.(this._ipythonKernelProvisioner?.manager?.backgroundBashCommand);
+					const bashPid = this._ipythonKernelProvisioner?.manager?.backgroundBashPid;
+					if (oneShot && bashPid !== undefined && !oneShot.skipBackgroundBash()) {
+						oneShot.onWaitForBash?.(bashPid);
 						await wait(this._waitForSessionActivityChange(cancellation.signal));
 						continue;
 					}

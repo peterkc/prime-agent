@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "../../src/index.js";
 export default function registerPrintBashFixture(pi: ExtensionAPI): void {
 	const port = Number(process.env.TEST_PRINT_BASH_PORT);
 	if (!Number.isInteger(port) || port < 1) throw new Error("Expected the Bash fixture server port");
-	const script = `const socket = require("node:net").connect(${port}, "127.0.0.1"); socket.write(String(process.pid) + "\\n"); socket.resume()`;
+	const script = `/* fixture-marker */ const socket = require("node:net").connect(${port}, "127.0.0.1"); socket.write(process.pid + " " + process.ppid + "\\n"); socket.resume()`;
 	const args = JSON.stringify([process.execPath, "-e", script]);
 	const code = `import json, shlex
 from rlm import bash

@@ -786,6 +786,7 @@ describe("runPrintMode with a live session", () => {
 			const printed = output.write.mock.calls.length;
 			let run: Promise<number> | undefined;
 			let childTurn: Promise<void> | undefined;
+			let bashPid: string | undefined;
 			const followUpStarted = createDeferred();
 			const releaseFollowUp = createDeferred();
 			try {
@@ -798,13 +799,18 @@ describe("runPrintMode with a live session", () => {
 				const code =
 					outcome === "detached process"
 						? `import json, subprocess\nsubprocess.Popen(json.loads(${JSON.stringify(args)}), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)`
-						: `import json, shlex\nfrom rlm import bash\njob = bash(shlex.join(json.loads(${JSON.stringify(args)})))`;
+						: `import json, shlex\nfrom rlm import bash\njob = bash(shlex.join(json.loads(${JSON.stringify(args)})))\nprint(f"handle-pid:{job.pid}")`;
 				worker.setResponses([
 					fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" }),
 					async (context) => {
 						const result = context.messages.at(-1);
 						if (result?.role !== "toolResult" || result.isError) {
 							throw new Error("Expected the ipython tool to launch the command");
+						}
+						if (outcome !== "detached process") {
+							const text = result.content.find((part) => part.type === "text")?.text;
+							bashPid = text?.match(/handle-pid:([1-9]\d*)/)?.[1];
+							if (!bashPid) throw new Error("The Bash fixture did not report its process number");
 						}
 						await wait(connected.promise);
 						return outcome === "provider error" || outcome === "child provider error"
@@ -834,12 +840,12 @@ describe("runPrintMode with a live session", () => {
 				expect(active).toBe(!childOutcome && outcome !== "detached process");
 				const command = await wait(Promise.race([connected.promise, run.then(() => undefined)]));
 				if (!command) throw new Error("Print exited before the command connected");
+				const notice = `Waiting for background bash() (process ${bashPid}). Press Ctrl-C to end the run.`;
 				if (outcome === "finite" || outcome === "user stop" || childOutcome) {
 					await setImmediate();
 					expect(shutdown, "print must not start shutdown while bash() is live").not.toHaveBeenCalled();
 					if (mode === "text") expect(output.write.mock.calls.slice(printed)).toEqual([]);
-					if (childOutcome)
-						expect(stderr).toHaveBeenCalledWith(expect.stringContaining("Waiting for background bash"));
+					if (childOutcome) expect(stderr).toHaveBeenCalledWith(notice);
 					if (outcome === "user stop") session.requestAbort({ userStop: true, persistUserStop: false });
 					else command.socket.end();
 				}
@@ -869,15 +875,9 @@ describe("runPrintMode with a live session", () => {
 				const notices = stderr.mock.calls
 					.flat()
 					.filter((line) => String(line).includes("Waiting for background bash"));
-				if (mode === "text" && (outcome === "finite" || outcome === "user stop" || childOutcome)) {
-					expect(notices).toEqual([expect.stringContaining("fixture-marker")]);
-					const [notice] = notices as [string];
-					expect(notice).toContain("Ctrl-C");
-					expect(notice).not.toMatch(/[\p{Cc}\p{Cf}]/u);
-					expect(notice.length).toBeLessThan(200);
-				} else {
-					expect(notices).toEqual([]);
-				}
+				const shouldAnnounce = mode === "text" && (outcome === "finite" || outcome === "user stop" || childOutcome);
+				expect(notices).toEqual(shouldAnnounce ? [notice] : []);
+				expect(stderr.mock.calls.flat().join("\n")).not.toContain("fixture-marker");
 				if (childOutcome) expect(output.write).toHaveBeenLastCalledWith("Parent answer.\n");
 				if (outcome === "finite") {
 					if (mode === "text")
@@ -924,14 +924,17 @@ describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () 
 		const root = mkdtempSync(join(tmpdir(), "print-"));
 		const socketPath = join(root, "d.sock");
 		const sockets = new Set<Socket>();
-		const command = createDeferred<{ pid: number; closed: Promise<unknown> }>();
+		const command = createDeferred<{ pid: number; shellPid: number; closed: Promise<unknown> }>();
 		const address = createServer((socket) => {
 			sockets.add(socket);
 			const closed = once(socket, "close");
 			let line = "";
 			socket.on("data", (part) => {
 				line += part.toString("utf8");
-				if (line.includes("\n")) command.resolve({ pid: Number(line.trim()), closed });
+				if (line.includes("\n")) {
+					const [pid, shellPid] = line.trim().split(" ").map(Number);
+					command.resolve({ pid, shellPid, closed });
+				}
 			});
 		});
 		const wait = testDeadline(20_000, "Timed out waiting for the isolated print CLI");
@@ -1008,6 +1011,7 @@ describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () 
 			await wait(frontend.ready);
 			const bash = await wait(command.promise);
 			expect(bash.pid).toBeGreaterThan(1);
+			expect(bash.shellPid).toBeGreaterThan(1);
 			expect(frontend.child.exitCode).toBeNull();
 			expect(frontend.stdout()).toBe("");
 			frontend.child.kill(signal);
@@ -1018,7 +1022,10 @@ describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () 
 				.stderr()
 				.split("\n")
 				.filter((line) => line.startsWith("Waiting for background bash()"));
-			expect(notices).toEqual([expect.stringContaining("node")]);
+			expect(notices).toEqual([
+				`Waiting for background bash() (process ${bash.shellPid}). Press Ctrl-C to end the run.`,
+			]);
+			expect(frontend.stderr()).not.toContain("fixture-marker");
 			expect(frontend.stdout()).toBe("");
 		} finally {
 			for (const socket of sockets) socket.destroy();

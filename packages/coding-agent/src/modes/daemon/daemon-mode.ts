@@ -5419,8 +5419,8 @@ export class AgentDaemon {
 						oneShot: command.oneShot && {
 							onWaitForBash:
 								command.oneShot === "text" && requestId
-									? (commandPreview) => {
-											this.write(client, { type: "headless_bash_wait", id: requestId, commandPreview });
+									? (pid) => {
+											this.write(client, { type: "headless_bash_wait", id: requestId, pid });
 										}
 									: undefined,
 						},

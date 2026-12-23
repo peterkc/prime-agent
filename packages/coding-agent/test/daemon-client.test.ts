@@ -595,6 +595,48 @@ describe("DaemonClient", () => {
 		client.close();
 	});
 
+	it("peterkc/prime-agent#411 reports a Bash wait only with a valid process number", async () => {
+		const client = new DaemonClient("/tmp/prime-agent.sock");
+		try {
+			const connect = client.connect();
+			const socket = netMock.sockets[0];
+			socket.emit("connect");
+			await connect;
+			emitHello(
+				socket,
+				DAEMON_PROTOCOL_VERSION,
+				["rlm_quiescence_barrier", "one_shot_completion"],
+				DAEMON_SCHEMA_REVISION,
+			);
+			const onProgress = vi.fn();
+			const response = client.request(
+				{
+					type: "wait_for_headless_completion",
+					activeSessionId: "active-1",
+					waitForRlmQuiescence: true,
+					oneShot: "text",
+				},
+				30000,
+				{ onProgress },
+			);
+			const { id } = JSON.parse(socket.writes[0]);
+			const valid = { type: "headless_bash_wait", id, pid: 12345 };
+			for (const pid of [undefined, "12345", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+				socket.emit("data", `${JSON.stringify({ ...valid, pid })}\n`);
+			}
+			expect(onProgress).not.toHaveBeenCalled();
+			socket.emit("data", `${JSON.stringify(valid)}\n`);
+			expect(onProgress).toHaveBeenCalledExactlyOnceWith(valid);
+			socket.emit(
+				"data",
+				`${JSON.stringify({ type: "response", id, command: "wait_for_headless_completion", success: true })}\n`,
+			);
+			await expect(response).resolves.toMatchObject({ id, success: true });
+		} finally {
+			client.close();
+		}
+	});
+
 	it("routes request progress by response id without notifying general listeners", async () => {
 		const client = new DaemonClient("/tmp/prime-agent.sock");
 

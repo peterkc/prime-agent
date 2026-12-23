@@ -1571,7 +1571,7 @@ export class DaemonAgentConnection implements AgentConnection {
 			oneShot && {
 				noResponseTimeout: true,
 				onProgress: (progress) => {
-					if (progress.type === "headless_bash_wait") oneShot.onWaitForBash?.(progress.commandPreview);
+					if (progress.type === "headless_bash_wait") oneShot.onWaitForBash?.(progress.pid);
 				},
 			},
 		);

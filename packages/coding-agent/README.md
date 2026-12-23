@@ -572,7 +572,7 @@ prime-agent config                             # Enable/disable package resource
 | `--mode json` | Output all events as JSON lines (see [docs/json.md](docs/json.md)) |
 | `--mode rpc` | RPC mode for process integration (see [docs/rpc.md](docs/rpc.md)) |
 
-Print and JSON modes wait for subagents, pending quality-gate decisions, continuation turns, and running `bash()` handles before exiting. There is no time limit on waiting for a handle. After a terminal provider error, the run skips waiting for its own handles but can still wait for subagents. In print mode, Prime Agent reports the command once on stderr when it is waiting for the handle. Press Ctrl-C to end the run and stop its command.
+Print and JSON modes wait for subagents, pending quality-gate decisions, continuation turns, and running `bash()` handles before exiting. There is no time limit on waiting for a handle. After a terminal provider error, the run skips waiting for its own handles but can still wait for subagents. In print mode, Prime Agent reports the handle’s process number once on stderr when it is waiting for the handle. Press Ctrl-C to end the run and stop its command.
 
 In print mode, Prime Agent also reads piped stdin and merges it into the initial prompt:
 
