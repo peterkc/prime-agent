@@ -1,5 +1,140 @@
-import { describe, expect, it } from "vitest";
-import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { type CustomEntry, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
+import { virtualStorage } from "../fixtures/host-storage-backend.ts";
+import { assistantMsg, userMsg } from "../utilities.ts";
+
+function fileSession(): { root: string; session: SessionManager; file: string } {
+	const root = fs.mkdtempSync(join(tmpdir(), "session-save-"));
+	onTestFinished(() => {
+		vi.restoreAllMocks();
+		syncBuiltinESMExports();
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const session = SessionManager.create(root, join(root, "sessions"));
+	return { root, session, file: session.getSessionFile()! };
+}
+
+/** The next session write stores only a prefix of its data, then fails. */
+function failNextWrite(): void {
+	const write = fs.writeFileSync;
+	vi.spyOn(fs, "writeFileSync").mockImplementationOnce((target, data) => {
+		write(target, String(data).slice(0, 20));
+		throw new Error("ENOSPC: injected write failure");
+	});
+	syncBuiltinESMExports();
+}
+
+function savedIds(file: string): string[] {
+	return SessionManager.open(file)
+		.getEntries()
+		.map((entry) => entry.id);
+}
+
+describe("SessionManager local save failure (fork #303)", () => {
+	it("reopens every entry in order with its parent after normal appends", () => {
+		const { session, file } = fileSession();
+		const first = session.appendMessage(userMsg("first"));
+		const second = session.appendMessage(assistantMsg("second"));
+		const third = session.appendMessage(userMsg("third"));
+
+		expect(fs.readFileSync(file, "utf8").endsWith("\n")).toBe(true);
+		const entries = SessionManager.open(file).getEntries();
+
+		expect(entries.map((entry) => [entry.id, entry.parentId])).toEqual([
+			[first, null],
+			[second, first],
+			[third, second],
+		]);
+	});
+
+	it("keeps earlier entries and saves the next one once after a partial append", () => {
+		const { session, file } = fileSession();
+		const first = session.appendMessage(userMsg("first"));
+		const before = fs.readFileSync(file, "utf8");
+		failNextWrite();
+
+		expect(() => session.appendMessage(assistantMsg("lost"))).toThrow("ENOSPC");
+		expect(fs.readFileSync(file, "utf8")).toBe(before);
+		expect(session.getLeafId()).toBe(first);
+
+		const next = session.appendMessage(userMsg("next"));
+		expect(savedIds(file)).toEqual([first, next]);
+		expect(SessionManager.open(file).getEntry(next)?.parentId).toBe(first);
+	});
+
+	it("removes a partly created file so the next save creates a readable log", () => {
+		const { session, file } = fileSession();
+		failNextWrite();
+
+		expect(() => session.appendMessage(userMsg("lost"))).toThrow("ENOSPC");
+		expect(fs.existsSync(file)).toBe(false);
+
+		const next = session.appendMessage(userMsg("next"));
+		expect(loadEntriesFromFile(file)[0]?.type).toBe("session");
+		expect(savedIds(file)).toEqual([next]);
+	});
+
+	it("reports both errors when the rollback fails, and still saves the next entry once", () => {
+		const { session, file } = fileSession();
+		const first = session.appendMessage(userMsg("first"));
+		failNextWrite();
+		vi.spyOn(fs, "ftruncateSync").mockImplementationOnce(() => {
+			throw new Error("EIO: injected truncate failure");
+		});
+		syncBuiltinESMExports();
+
+		expect(() => session.appendMessage(assistantMsg("lost"))).toThrow(/ENOSPC.*EIO/);
+
+		const next = session.appendMessage(userMsg("next"));
+		expect(savedIds(file)).toEqual([first, next]);
+	});
+
+	it("reports both errors when a partly created file cannot be removed", () => {
+		const { session } = fileSession();
+		failNextWrite();
+		vi.spyOn(fs, "rmSync").mockImplementationOnce(() => {
+			throw new Error("EPERM: injected remove failure");
+		});
+		syncBuiltinESMExports();
+
+		expect(() => session.appendMessage(userMsg("lost"))).toThrow(/ENOSPC.*EPERM/);
+	});
+
+	it("never removes a file that already exists when creating the log", () => {
+		const { root, session, file } = fileSession();
+		fs.mkdirSync(join(root, "sessions"), { recursive: true });
+		fs.writeFileSync(file, "someone else's log\n");
+
+		expect(() => session.appendMessage(userMsg("lost"))).toThrow("EEXIST");
+		expect(fs.readFileSync(file, "utf8")).toBe("someone else's log\n");
+	});
+
+	it("leaves hosted storage saves and their errors to the backend", () => {
+		const root = fs.mkdtempSync(join(tmpdir(), "session-save-"));
+		onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
+		const { backend } = virtualStorage();
+		const session = SessionManager.create(root, join(root, "sessions"), { storage: backend });
+		const first = session.appendMessage(userMsg("first"));
+		const failure = new Error("host append failed");
+		vi.spyOn(backend, "append").mockImplementationOnce(() => {
+			throw failure;
+		});
+
+		expect(() => session.appendMessage(assistantMsg("lost"))).toThrow(failure);
+		const next = session.appendMessage(userMsg("next"));
+
+		expect(backend.read(session.getSessionFile()!)?.map((entry) => entry.type === "session" || entry.id)).toEqual([
+			true,
+			first,
+			next,
+		]);
+		expect(fs.existsSync(session.getSessionFile()!)).toBe(false);
+	});
+});
 
 describe("SessionManager.saveCustomEntry", () => {
 	it("saves custom entries and includes them in tree traversal", () => {

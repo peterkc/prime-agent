@@ -17,10 +17,13 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fstatSync,
+	ftruncateSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
+	rmSync,
 	type Stats,
 	statSync,
 	writeFileSync,
@@ -687,6 +690,37 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	return entries;
 }
 
+/** Undo a partial session write, then rethrow its error. Report both errors if the undo fails too. */
+function undoFailedWrite(writeError: unknown, undo: () => void, sessionFile: string): never {
+	try {
+		undo();
+	} catch (undoError) {
+		throw new AggregateError(
+			[writeError, undoError],
+			`Could not undo failed session write to ${sessionFile}: ${String(writeError)}; ${String(undoError)}`,
+		);
+	}
+	throw writeError;
+}
+
+/** Append one line. A failed write leaves the file at its previous length. */
+function appendSessionLine(sessionFile: string, line: string): void {
+	const fd = openSync(sessionFile, "a+");
+	try {
+		const { size } = fstatSync(fd);
+		const lastByte = Buffer.alloc(1);
+		// An unterminated last line, left by a failed undo, must not swallow this one.
+		const separator = size > 0 && readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== 10 ? "\n" : "";
+		try {
+			writeFileSync(fd, `${separator}${line}\n`);
+		} catch (error) {
+			undoFailedWrite(error, () => ftruncateSync(fd, size), sessionFile);
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Inspect a physical line while searching for the first parsed session entry.
  * Blank and malformed lines are skipped to match loadEntriesFromFile().
@@ -1251,17 +1285,23 @@ export class SessionManager {
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const fd = openSync(this.sessionFile, "wx");
+			const sessionFile = this.sessionFile;
+			// Outside the try: a file that "wx" refuses to create is not ours to remove.
+			const fd = openSync(sessionFile, "wx");
 			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+				try {
+					for (const e of this.fileEntries) {
+						writeFileSync(fd, `${JSON.stringify(e)}\n`);
+					}
+				} finally {
+					closeSync(fd);
 				}
-			} finally {
-				closeSync(fd);
+			} catch (error) {
+				undoFailedWrite(error, () => rmSync(sessionFile, { force: true }), sessionFile);
 			}
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			appendSessionLine(this.sessionFile, JSON.stringify(entry));
 		}
 	}
 
