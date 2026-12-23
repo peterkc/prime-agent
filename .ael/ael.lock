@@ -3,7 +3,7 @@
     "invariant.aborted_stop_rollback": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-monitor.test.ts": {
-          "content_hash": "9e762053d0cf3cd6cac1323391bd2b7c49d8f81278e52e1ee4991f8839020fce"
+          "content_hash": "2526c54f03e4e555c8990be718df042ee43345f60bf5fc8aff2715e6df74f8d0"
         }
       }
     },
@@ -42,7 +42,7 @@
       "verifier_symbols": {
         "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::exits_without_launching_when_a_sigterm_stop_record_arrives_under_the_replacement_lock": {
           "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
-          "body_hash": "ff33732db992d0d7d296894be82bd2c677fd2330aa3c56e9fe7959d0dc761d70"
+          "body_hash": "5ea8bd2e936fdefb349853057d96e77c8c2a2895127e46772996591635232d81"
         },
         "packages::coding-agent::test::daemon-supervisor-monitor.test::daemon_worker_supervisor_monitoring::persists_a_sigterm_tombstone_when_joining_a_stop_after_a_failed_write": {
           "file": "packages/coding-agent/test/daemon-supervisor-monitor.test.ts",
