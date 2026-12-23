@@ -449,9 +449,8 @@ export class DaemonInput implements SessionInputController {
 			const row = toHeldRow(a, this.paused);
 			return row ? [row] : [];
 		});
-		lease.assertHeld();
 		// The broker holds its own messages, so a paused queue may have no local rows.
-		writeAtomic(heldPath(lease), JSON.stringify(this.paused && !pending.length ? { paused: true } : pending));
+		writeHeldFile(lease, pending, this.paused);
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
 	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {

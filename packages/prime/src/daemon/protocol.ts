@@ -198,7 +198,6 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 		project: locations.project.path,
 		sessions: locations.sessionRoot.path,
 		sessionLayout: locations.sessionRoot.layout,
-		daemonSocket: locations.daemonSocket.path,
 		kernelVenv: locations.kernelVenv.path,
 		kernelPython: locations.kernelPython.path,
 		...(sessionSetting === undefined ? {} : { sessionSetting }),

@@ -153,7 +153,9 @@ class RootWorker {
 				`Session ${sessionId} did not close in time and was terminated; unsaved Python variables may be lost`,
 			);
 		} catch (error) {
-			if (this.child.exitCode === null && this.child.signalCode === null) throw error;
+			// A worker that exited before it answered may have lost its final save. Only an unsent close is silent.
+			const exited = this.child.exitCode !== null || this.child.signalCode !== null;
+			if (!(exited && error instanceof DaemonError && error.code === "command_not_dispatched")) throw error;
 		} finally {
 			await this.terminate();
 		}
@@ -189,7 +191,6 @@ export async function supervise(
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const stat = lstatSync(dir);
 	if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error("Unsafe daemon socket directory");
-	chmodSync(dir, 0o700);
 	let lease: SessionLease;
 	try {
 		// One owner per state folder, whatever its socket is called. Builds without --socket hold this same lock.
@@ -700,6 +701,7 @@ export async function supervise(
 	});
 	let published = false;
 	try {
+		chmodSync(dir, 0o700);
 		if (existsSync(path)) {
 			if (!lstatSync(path).isSocket()) throw new Error("Daemon path is not a socket");
 			const probe = createConnection(path);

@@ -1,6 +1,7 @@
 import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -355,18 +356,76 @@ it("returns the created id alongside a rejected initial prompt", async () => {
 	expect(root).toMatchObject({ promptError: { code: "input_not_delivered" } });
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: root.activeSessionId }] });
 });
-it("removes a worker that exits before replying to close", async () => {
+// A worker that exits when it gets `close`, before it answers. Its replacements behave.
+function diesClosing() {
+	let launched = 0;
+	return () =>
+		launched++
+			? childFor()
+			: childFor((child, r) => {
+					if (r.command.type !== "close") return;
+					Object.assign(child, { connected: false, exitCode: 1 });
+					child.emit("exit", 1, null);
+					return true;
+				});
+}
+const lostClose = { code: "command_result_uncertain", message: "Worker exited after dispatch" };
+it.each(["kill", "restart"] as const)(
+	"reports a worker that dies during %s and finishes when run again",
+	async (verb) => {
+		await start(diesClosing());
+		const { activeSessionId } = await create();
+		await expect(request({ type: verb, activeSessionId })).rejects.toMatchObject(lostClose);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+		await request({ type: verb, activeSessionId });
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: verb === "kill" ? [] : [{ activeSessionId, state: "running" }],
+		});
+	},
+);
+it("reports a worker that dies during daemon stop", async () => {
+	await start(diesClosing());
+	await create();
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject(lostClose);
+	await running;
+});
+it.each(["kill", "shutdown"] as const)("stays silent on %s when the worker was already gone", async (verb) => {
+	const child = childFor();
+	await start(() => child);
+	const { activeSessionId } = await create();
+	Object.assign(child, { connected: false, signalCode: "SIGKILL" });
+	child.emit("exit", null, "SIGKILL");
+	expect(await request(verb === "kill" ? { type: verb, activeSessionId } : { type: verb })).toEqual(
+		verb === "kill" ? { closed: true } : { stopped: true },
+	);
+});
+it("stays silent on daemon stop when a worker is gone before close is sent", async () => {
+	writeRoster(["a"]);
+	const opening = Promise.withResolvers<() => void>();
 	await start(() =>
 		childFor((child, r) => {
-			if (r.command.type !== "close") return;
-			Object.assign(child, { connected: false, exitCode: 1 });
-			child.emit("exit", 1, null);
+			if (r.command.type !== "open") return;
+			// The open succeeds and the worker exits before the waiting stop can send `close`.
+			opening.resolve(() => {
+				child.emit("message", { id: r.id, success: true, data: {} });
+				Object.assign(child, { connected: false, exitCode: 1 });
+				child.emit("exit", 1, null);
+			});
 			return true;
 		}),
 	);
-	const { activeSessionId } = await create();
-	expect(await request({ type: "kill", activeSessionId })).toEqual({ closed: true });
-	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+	const openThenExit = await opening.promise;
+	const c = await wire(socketPath());
+	try {
+		c.send("stop", { type: "shutdown" });
+		c.send("barrier", { type: "list" });
+		expect(await c.read()).toMatchObject({ id: "barrier", code: "command_not_dispatched" });
+		openThenExit();
+		expect(await c.read()).toMatchObject({ id: "stop", success: true, data: { stopped: true } });
+	} finally {
+		c.close();
+		await running;
+	}
 });
 it("keeps empty error fields valid on the wire", async () => {
 	const error = Object.assign(new Error(""), { code: "" });
@@ -960,8 +1019,14 @@ const stateFolder = () => {
 };
 
 it("refuses another socket in an owned state folder before any write, also through a folder alias", async () => {
+	mkdirSync(join(dir, "daemon"));
+	chmodSync(join(dir, "daemon"), 0o755);
 	await start();
+	const mode = () => lstatSync(join(dir, "daemon")).mode & 0o777;
+	expect(mode()).toBe(0o700);
 	await create();
+	// A later mode change must survive a refused start.
+	chmodSync(join(dir, "daemon"), 0o750);
 	const before = stateFolder();
 	symlinkSync(dir, join(dir, "alias"), "dir");
 	for (const folder of ["daemon", "alias/daemon"]) {
@@ -970,6 +1035,7 @@ it("refuses another socket in an owned state folder before any write, also throu
 	}
 	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", undefined);
 	expect(stateFolder()).toEqual(before);
+	expect(mode()).toBe(0o750);
 });
 
 // A build without --socket holds only the lock beside its default socket.
