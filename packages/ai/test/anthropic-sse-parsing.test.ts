@@ -148,6 +148,37 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.errorMessage).not.toContain("Provider server error");
 	});
 
+	it.each([
+		{ stopReason: "refusal", explanation: "Declined: policy text.", errorType: "api_error", kind: "refusal" },
+		{ stopReason: "refusal", explanation: "Declined: policy text.", errorType: "overloaded_error", kind: "refusal" },
+		{ stopReason: "sensitive", errorType: "api_error", kind: "safety" },
+		{ errorType: "overloaded_error", kind: "overloaded" },
+	])("#412: stop reason $stopReason then $errorType frame is $kind", async (row) => {
+		const stopDetails = row.explanation
+			? { type: "refusal", category: null, explanation: row.explanation }
+			: undefined;
+		const delta = {
+			type: "message_delta",
+			delta: { stop_reason: row.stopReason, stop_details: stopDetails },
+			usage: { output_tokens: 5 },
+		};
+		const error = { type: "error", error: { type: row.errorType, message: "rewritten by proxy" } };
+		const response = createSseResponse([
+			minimalAnthropicEvents[0],
+			...(row.stopReason ? [{ event: "message_delta", data: JSON.stringify(delta) }] : []),
+			{ event: "error", data: JSON.stringify(error) },
+		]);
+		const result = await streamAnthropic(
+			getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5"),
+			{ messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+			{ client: createFakeAnthropicClient(response) },
+		).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.diagnostics?.[0]).toMatchObject({ details: { kind: row.kind } });
+		expect(result.usage.output).toBe(row.stopReason ? 5 : 0);
+		expect(result.errorMessage).toContain(row.explanation ?? "");
+	});
+
 	it.each([...malformedToolArguments, repairedToolArguments])(
 		"finalizes tool arguments %s (pi #10897)",
 		async (raw) => {

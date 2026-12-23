@@ -1,0 +1,1 @@
+- Fixed Anthropic refusals being reported as a different error when a proxy sends an error event after them, showed the provider's explanation, and matched the capitalized safeguard wording ([#412](https://github.com/peterkc/prime-agent/issues/412)).

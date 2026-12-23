@@ -537,6 +537,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
+			let stopExplanation: string | undefined;
 
 			for await (const event of iterateAnthropicEvents(response, options?.signal, requestId)) {
 				if (event.type === "message_start") {
@@ -686,6 +687,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						output.stopReason = mapStopReason(event.delta.stop_reason);
 						if (output.stopReason === "error") {
 							output.stopReasonRaw = event.delta.stop_reason;
+							// A proxy may omit stop_details or send null.
+							const explanation: unknown = event.delta.stop_details?.explanation;
+							if (typeof explanation === "string") stopExplanation = explanation;
 						}
 					}
 					// Only update usage fields if present (not null).
@@ -719,6 +723,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						output.usage,
 						cacheWriteCost === undefined ? undefined : { cacheWrite: cacheWriteCost },
 					);
+					// A refusal is final: a proxy's later `error` event must not replace its kind.
+					if (output.stopReason === "error") break;
 				}
 			}
 
@@ -727,7 +733,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			}
 
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw streamFailureFromStopReason(output.stopReasonRaw, { requestId });
+				throw streamFailureFromStopReason(output.stopReasonRaw, { requestId }, stopExplanation);
 			}
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
