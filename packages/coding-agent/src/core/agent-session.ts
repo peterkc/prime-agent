@@ -2381,13 +2381,11 @@ export class AgentSession {
 				if (this._agentRunAbortRequested) this._finishCancelledRetry();
 				else if (failed) {
 					const thrown = failure?.error;
-					const finalError =
-						savedError ??
-						(failure
-							? thrown instanceof Error
-								? thrown.message
-								: String(thrown)
-							: "Session event handling failed");
+					const finalError = failure
+						? thrown instanceof Error
+							? thrown.message
+							: String(thrown)
+						: (savedError ?? "Session event handling failed");
 					this._finishFailedRetry(finalError);
 				}
 			} catch (error) {
@@ -2758,15 +2756,7 @@ export class AgentSession {
 			return false;
 		}
 
-		if (message.stopReason === "error" && this._retryAttempt > 0) {
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: message.errorMessage,
-			});
-			this._retryAttempt = 0;
-		}
+		if (message.stopReason === "error") this._finishFailedRetry(message.errorMessage ?? "Unknown error");
 
 		if (await this._checkCompaction(message)) {
 			return !this._agentRunAbortRequested;

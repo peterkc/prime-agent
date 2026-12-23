@@ -524,6 +524,59 @@ describe("AgentSession recovery from an incomplete run write", () => {
 		expect(session.getLastAssistantText()).toBe("recovered");
 	});
 
+	it("emits only one final retry failure when a listener throws", async () => {
+		const harness = await setup({ settings: { retry } });
+		const { session } = harness;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "auto_retry_end") return;
+			unsubscribe();
+			throw refusal;
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "provider timeout" }),
+		]);
+		await expect(session.prompt("start")).rejects.toBe(refusal);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([
+			{ success: false, attempt: 1, finalError: "provider timeout" },
+		]);
+	});
+
+	it("reports the thrown write error instead of the saved retry reply's provider error", async () => {
+		const harness = await setup({
+			settings: { retry },
+			extensionFactories: [
+				(pi) => {
+					pi.on("turn_end", ({ message }) => {
+						if (message.role === "assistant" && message.errorMessage === "overloaded_error")
+							return { entries: [{ type: "custom_message", ...queuedNote }] };
+					});
+				},
+			],
+		});
+		const { session, sessionManager } = harness;
+		const boundaryError = new Error("turn-end append refused");
+		vi.spyOn(sessionManager, "appendCustomMessageEntry").mockImplementationOnce(() => {
+			throw boundaryError;
+		});
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role === "assistant" && message.errorMessage === boundaryError.message) throw refusal;
+			return append(message);
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "provider timeout" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+		]);
+		await expect(session.prompt("start")).rejects.toBe(refusal);
+		expect
+			.soft(sessionManager.buildSessionProjection().messages.at(-1))
+			.toMatchObject({ errorMessage: "overloaded_error" });
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([
+			{ success: false, attempt: 1, finalError: refusal.message },
+		]);
+	});
+
 	it("reports the thrown save error when neither the retried answer nor its error reply saves", async () => {
 		const harness = await setup({ settings: { retry } });
 		const { session, sessionManager } = harness;
