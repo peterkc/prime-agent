@@ -372,7 +372,7 @@ describe("runPrintMode exit codes", () => {
 	});
 
 	it.each(["terminal", "recovers"] as const)(
-		"peterkc/prime-agent#411: handles a daemon disconnect during completion: %s",
+		"peterkc/prime-agent#411: handles mocked daemon connection events during completion: %s",
 		async (outcome) => {
 			const runtime = createRuntimeHost(createAssistantMessage({ text: "Final response." }));
 			const connection = new InProcessAgentConnection(runtime as unknown as AgentSessionRuntime);
@@ -679,6 +679,28 @@ function connectionForHarness({ session }: Harness): InProcessAgentConnection {
 }
 
 describe("runPrintMode with a live session", () => {
+	it("peterkc/prime-agent#411: prints a saved answer when resuming a stopped session without a prompt", async () => {
+		const original = await createHarness({ persistSession: true });
+		let resumed: Harness | undefined;
+		try {
+			original.setResponses([fauxAssistantMessage("Saved answer.")]);
+			await original.session.promptAndWait("Answer this.");
+			original.session.requestAbort({ userStop: true });
+			await original.session.disposeAsync({ kernelSnapshot: false });
+			const existingSessionFile = original.sessionManager.getSessionFile();
+			if (!existingSessionFile) throw new Error("Expected a saved session file");
+			resumed = await createHarness({ existingSessionFile });
+			expect(resumed.session.isUserStopped).toBe(true);
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			await expect(runPrintModeWithConnection(connectionForHarness(resumed), { mode: "text" })).resolves.toBe(0);
+			expect(output.write).toHaveBeenLastCalledWith("Saved answer.\n");
+			expect(stderr).not.toHaveBeenCalled();
+		} finally {
+			resumed?.cleanup();
+			original.cleanup();
+		}
+	});
+
 	it("peterkc/prime-agent#427 waits for an in-flight autonomous gate before printing the final result", async () => {
 		const child = await createHarness();
 		const finishChild = createDeferred();
@@ -748,7 +770,7 @@ describe("runPrintMode with a live session", () => {
 			["json", "provider error", 0],
 			["text", "detached process", 0],
 			["text", "user stop", 1],
-			["text", "stop before wait", 1],
+			["text", "stop before wait", 0],
 			["text", "child command", 0],
 			["text", "child provider error", 0],
 		] as const)("peterkc/prime-agent#411: %s mode waits correctly for %s", async (mode, outcome, expected) => {

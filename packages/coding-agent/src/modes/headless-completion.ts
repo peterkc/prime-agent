@@ -96,6 +96,7 @@ export async function waitForHeadlessCompletion(
 	let announcedBash = false;
 	const oneShot = options.oneShot && {
 		skipBackgroundBash: () => {
+			if (session.isUserStopped) return true;
 			const { primary } = selectHeadlessTerminalResult(session.state.messages);
 			return primary?.role === "assistant" && (primary.stopReason === "error" || primary.stopReason === "aborted");
 		},
@@ -106,7 +107,6 @@ export async function waitForHeadlessCompletion(
 		},
 	};
 	while (true) {
-		if (oneShot && session.isUserStopped) throw new Error("Run stopped by user");
 		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence(undefined, oneShot);
 		else await session.waitForHeadlessIdle();
 		const status = session.getAutonomousStatus();
