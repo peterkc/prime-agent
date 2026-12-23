@@ -3106,6 +3106,7 @@ export class AgentDaemon {
 				sessionManager,
 				sessionStartEvent: { type: "session_start", reason: "startup" },
 				sessionConfig: parentState.runtime.runtimeConfig,
+				cliApiKeyProvider: parentState.runtime.cliApiKeyProvider,
 				sessionOptions: {
 					...spec.sessionOptions,
 					agentMessageController: this.createAgentMessageController(() => stateRef),
@@ -3509,6 +3510,7 @@ export class AgentDaemon {
 					sessionManager,
 					sessionStartEvent: { type: "session_start", reason: "startup" },
 					sessionConfig: parentState.runtime.runtimeConfig,
+					cliApiKeyProvider: parentState.runtime.cliApiKeyProvider,
 					sessionLease,
 					sessionOptions: {
 						...(rehydratedModel ? { model: rehydratedModel } : {}),

@@ -784,6 +784,7 @@ export function createDefaultRuntimeFactory(
 		sessionOptions: runtimeSessionOptions,
 		runtimeMetadata,
 		modelOnReplacement,
+		cliApiKeyProvider,
 	}) => {
 		const config = mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
 		const prepared = await prepareRuntimeServices({
@@ -795,6 +796,8 @@ export function createDefaultRuntimeFactory(
 			sessionOptionsOverride: runtimeSessionOptions,
 			rehydratedSubagent: runtimeMetadata?.rehydratedCompleted,
 			modelOnReplacement,
+			cliApiKeyProvider,
+			derivedRuntime: modelOnReplacement !== undefined || runtimeMetadata?.kind === "subagent",
 		});
 		const { services, sessionOptions, diagnostics } = prepared;
 		const resolvedSessionOptions = resolveRuntimeSessionOptions(sessionOptions, runtimeSessionOptions);
@@ -838,6 +841,17 @@ export function createDefaultRuntimeFactory(
 	};
 }
 
+/** Match a --provider value to the registered provider it names, ignoring case. */
+function canonicalProviderName(modelRegistry: ModelRegistry, name: string): string {
+	const lower = name.toLowerCase();
+	if (lower === PRIME_INFERENCE_PROVIDER_ID) return PRIME_INFERENCE_PROVIDER_ID;
+	return (
+		modelRegistry.findModelDiscoveryProvider(name) ??
+		modelRegistry.getAll().find((model) => model.provider.toLowerCase() === lower)?.provider ??
+		name
+	);
+}
+
 async function prepareRuntimeServices(options: {
 	config: AgentSessionRuntimeConfig;
 	cwd: string;
@@ -847,6 +861,9 @@ async function prepareRuntimeServices(options: {
 	sessionOptionsOverride?: CreateAgentSessionOptions;
 	rehydratedSubagent?: boolean;
 	modelOnReplacement?: ModelOnReplacement;
+	cliApiKeyProvider?: string;
+	/** A replacement or subagent runtime, whose session model does not say whose --api-key it is. */
+	derivedRuntime?: boolean;
 	servicesOnly?: true;
 }): Promise<PreparedRuntimeServices> {
 	const { config, sessionManager, modelOnReplacement } = options;
@@ -899,13 +916,10 @@ async function prepareRuntimeServices(options: {
 
 	// Rehydrated subagents restore from their own session, not the parent's CLI model.
 	const resolveModel = !options.sessionOptionsOverride?.model && !options.rehydratedSubagent;
-	// An ID prefix can belong to a different provider (for example, an OpenRouter ID).
-	const explicitProvider = resolveModel && config.model ? config.provider : undefined;
-	const earlyAuthProvider =
-		explicitProvider &&
-		(modelRegistry.findModelDiscoveryProvider(explicitProvider) ??
-			(explicitProvider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
-	if (config.apiKey && earlyAuthProvider) authStorage.setRuntimeApiKey(earlyAuthProvider, config.apiKey);
+	// The --api-key belongs to one provider for every runtime, whatever model each one runs.
+	let cliApiKeyProvider =
+		options.cliApiKeyProvider ?? (config.provider && canonicalProviderName(modelRegistry, config.provider));
+	if (config.apiKey && cliApiKeyProvider) authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 
 	const modelPatterns = config.models ?? settingsManager.getEnabledModels();
 	const scopedModels =
@@ -928,24 +942,20 @@ async function prepareRuntimeServices(options: {
 	diagnostics.push(...sessionOptionDiagnostics);
 
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
-	let cliApiKeyProvider = modelOnReplacement?.cliApiKeyProvider;
 	if (config.apiKey) {
-		cliApiKeyProvider = earlyAuthProvider ?? cliApiKeyProvider;
 		const effectiveProvider =
 			effectiveSessionModel?.provider ?? (modelFallback === "saved" ? existingSession.model?.provider : undefined);
-		if (effectiveProvider === undefined) {
-			if (!options.rehydratedSubagent && !modelFallback) {
-				diagnostics.push({
-					type: "error",
-					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
-				});
-			}
-		} else if (
-			effectiveProvider !== earlyAuthProvider &&
-			(!modelFallback || effectiveProvider === cliApiKeyProvider)
-		) {
-			authStorage.setRuntimeApiKey(effectiveProvider, config.apiKey);
-			if (!options.sessionOptionsOverride?.model) cliApiKeyProvider = effectiveProvider;
+		if (effectiveProvider === undefined && !options.rehydratedSubagent && !modelFallback) {
+			diagnostics.push({
+				type: "error",
+				message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+			});
+		}
+		// Without --provider, only --model or the first root session's model names the key's provider.
+		const namesKeyProvider = !options.derivedRuntime || (resolveModel && config.model !== undefined);
+		if (!cliApiKeyProvider && !modelFallback && namesKeyProvider && effectiveSessionModel) {
+			cliApiKeyProvider = effectiveSessionModel.provider;
+			authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 		}
 	}
 

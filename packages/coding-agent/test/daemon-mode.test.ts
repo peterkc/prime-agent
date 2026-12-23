@@ -197,6 +197,7 @@ describe("daemon mode helpers", () => {
 				>["extensionsResult"],
 				services: makeRuntimeServices(options.cwd, options.agentDir),
 				diagnostics: [],
+				cliApiKeyProvider: "key-provider",
 			}));
 			const daemon = new AgentDaemon(join(tempDir, "daemon.sock"), {
 				defaultSessionConfig: { agentDir: tempDir, cwd: tempDir, sessionDir },
@@ -262,6 +263,7 @@ describe("daemon mode helpers", () => {
 			const spec = rlmSubagentRuntimeSpec(spawnOptions("child-1"));
 			expect(createRuntime).toHaveBeenCalledWith(
 				expect.objectContaining({
+					cliApiKeyProvider: "key-provider",
 					sessionOptions: expect.objectContaining(spec.sessionOptions),
 					runtimeMetadata: {
 						...spec.runtimeMetadata,
@@ -2368,6 +2370,8 @@ describe("daemon mode helpers", () => {
 			// The nested header depth must win over the legacy depth-1 default so the
 			// woken child does not come up shallower than persisted.
 			expect(fixture.createRuntime.mock.calls[1]?.[0].sessionOptions?.rlmDepth).toBe(2);
+			// peterkc/prime-agent#246: a restored child inherits its parent's --api-key provider.
+			expect(fixture.createRuntime.mock.calls[1]?.[0].cliApiKeyProvider).toBe("key-provider");
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -3548,6 +3552,7 @@ function makePersistedRlmDaemonFixture(
 			>["extensionsResult"],
 			services: makeRuntimeServices(runtimeOptions.cwd, runtimeOptions.agentDir),
 			diagnostics: [],
+			cliApiKeyProvider: "key-provider",
 		};
 	});
 	const daemon = new AgentDaemon(join(tempDir, "daemon.sock"), {
