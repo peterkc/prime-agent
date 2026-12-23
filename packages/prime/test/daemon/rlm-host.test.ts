@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, {
+	chmodSync,
 	existsSync,
 	globSync,
 	mkdirSync,
@@ -1597,6 +1598,70 @@ it.each(["idle", "routed", "re-emitted"] as const)("#372 native RLM child-termin
 	}
 });
 
+it("records a child task as failed when run-start auth refuses its saved prompt (#251)", async () => {
+	const f = await host();
+	await f.close("restart");
+	const target = await reopenForHostRequests(f);
+	// The terminal notice is unrelated to the child's provider requests.
+	target.inputController.suspend("user-stop");
+	const bind = DaemonInput.prototype.bind;
+	const gate = vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+		bind.call(this, {
+			...port,
+			async run(inputs, valid) {
+				if (!inputs.some((input) => input.type === "user" && input.text === "child task"))
+					return port.run(inputs, valid);
+				const configured = vi
+					.spyOn(f.runtime, "hasConfiguredAuth")
+					.mockReturnValueOnce(true)
+					.mockReturnValueOnce(false);
+				const check = vi.spyOn(f.runtime, "checkAuth").mockResolvedValueOnce(undefined);
+				try {
+					return await port.run(inputs, valid);
+				} finally {
+					check.mockRestore();
+					configured.mockRestore();
+				}
+			},
+		});
+	});
+	const settled = Promise.withResolvers<void>();
+	const write = childStorage.writeChildLedger;
+	const observe = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+		write(lease, records);
+		if (
+			lease.sessionPath === f.descriptor.sessionPath &&
+			records.some((row) => row.status === "error" || row.status === "done")
+		)
+			settled.resolve();
+	});
+	try {
+		await target.rlm.handlers["rlm.run"]({
+			prompt: "child task",
+			kwargs: { name: "refused-child", model: childModel },
+		});
+		await settled.promise;
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		const path = childSessionPath(f.descriptor.sessionPath, child.id);
+		expect(child).toMatchObject({
+			status: "error",
+			error: expect.stringContaining(`No API key found for ${provider}`),
+		});
+		expect(SessionManager.open(path).buildSessionContext().messages).toMatchObject([
+			{ role: "user", content: [{ type: "text", text: "child task" }] },
+			{
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+			},
+		]);
+		expect(f.faux.state.callCount).toBe(0);
+	} finally {
+		observe.mockRestore();
+		gate.mockRestore();
+	}
+});
+
 it("AC-5 failed save (retained child close): includes the child's snapshot failure in parent close error", async () => {
 	const f = await host({ allowCloseFailure: true });
 	const settled = payload(
@@ -1651,6 +1716,35 @@ it("AC-5 failed save (child delete): succeeds when deleting a child whose snapsh
 	expect(logged).toMatch(/Extension error \(.*\): Final Python snapshot failed/i);
 	await expect(f.close("restart")).resolves.toBeUndefined();
 });
+
+it.each(["restart", "delete", "restart after the file is moved"] as const)(
+	"skipped final snapshot (%s): reports the path to repair only when a save is lost on close",
+	async (mode) => {
+		const f = await host({ allowCloseFailure: true });
+		const snapshots = join(agent, "session-artifacts", f.session.sessionId);
+		const path = join(snapshots, "kernel-state.dill");
+		mkdirSync(snapshots, { recursive: true });
+		writeFileSync(path, "broken snapshot");
+		// A read-only folder keeps the rejected snapshot in place, which blocks every later save.
+		chmodSync(snapshots, 0o500);
+		cleanups.push(() => chmodSync(snapshots, 0o700));
+		await f.cell("x = 42");
+		const consoleError = vi.spyOn(console, "error");
+		if (mode === "restart after the file is moved") {
+			chmodSync(snapshots, 0o700);
+			rmSync(path);
+			await f.close("restart");
+			expect(existsSync(path)).toBe(true);
+			expect(consoleError).not.toHaveBeenCalled();
+			return;
+		}
+		if (mode === "restart") await expect(f.close(mode)).rejects.toThrow(`previous snapshot at ${path}`);
+		else await f.close(mode);
+		const logged = consoleError.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+		expect(logged).toContain(`previous snapshot at ${path}`);
+		expect(readFileSync(path, "utf8")).toBe("broken snapshot");
+	},
+);
 
 const requestBeforeSpy = request;
 function terminalNotices(session: AgentSession) {

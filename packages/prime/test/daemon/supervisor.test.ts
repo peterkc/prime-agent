@@ -1,22 +1,29 @@
 import { ChildProcess, fork } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
+	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ENV_AGENT_DIR, ENV_PREFIX } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as cotal from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
-import { failure, request, socketPath, type WorkerRequest } from "../../src/daemon/protocol.ts";
+import { failure, request, socketPath, type WorkerRequest, workerLocationFrame } from "../../src/daemon/protocol.ts";
+import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
@@ -27,9 +34,12 @@ beforeEach(() => {
 	dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-unit-")));
 	vi.stubEnv(ENV_AGENT_DIR, dir);
 	vi.stubEnv("PI_AGENT_HOME", dir);
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", undefined);
 });
 afterEach(async () => {
 	vi.useRealTimers();
+	// A failed selector test must still shut down the daemon in the default folder.
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", undefined);
 	try {
 		if (existsSync(socketPath())) await request({ type: "shutdown" });
 		await running;
@@ -67,19 +77,40 @@ const roster = () => join(dir, "daemon", "roster.json");
 it("refuses to replace a live supervisor", async () => {
 	await start();
 	await expect(supervise()).rejects.toMatchObject({ code: "ELOCKED" });
-	expect(await request({ type: "list" })).toEqual({ pid: process.pid, sessions: [] });
+	expect(await request({ type: "list" })).toEqual({
+		pid: process.pid,
+		name: "default",
+		socket: socketPath(),
+		sessions: [],
+	});
 });
 
-it("preserves a non-socket at the startup path", async () => {
-	mkdirSync(join(dir, "daemon"));
-	writeFileSync(socketPath(), "ordinary");
-	try {
-		await expect(supervise()).rejects.toThrow("not a socket");
-		expect(readFileSync(socketPath(), "utf8")).toBe("ordinary");
-	} finally {
-		rmSync(socketPath(), { force: true });
-	}
-});
+it.each(["folder", "file", "dangling link"])(
+	"refuses a %s as its socket without changing the parent mode",
+	async (kind) => {
+		const path = join(dir, "custom.sock");
+		vi.stubEnv("PI_AGENT_DAEMON_SOCKET", path);
+		if (kind === "folder") mkdirSync(path);
+		else if (kind === "file") writeFileSync(path, "ordinary");
+		else symlinkSync(join(dir, "missing"), path);
+		chmodSync(dir, 0o750);
+		const inode = lstatSync(path).ino;
+		const ready = Promise.withResolvers<void>();
+		let published = false;
+		const starting = supervise(undefined, () => {
+			published = true;
+			ready.resolve();
+		});
+		try {
+			await expect(Promise.race([starting, ready.promise])).rejects.toThrow("not a socket");
+			expect(lstatSync(dir).mode & 0o777).toBe(0o750);
+			expect(lstatSync(path).ino).toBe(inode);
+		} finally {
+			if (published) await request({ type: "shutdown" });
+			await starting.catch(() => {});
+		}
+	},
+);
 
 it("advertises commands and optional features and rejects unsupported requests before dispatch", async () => {
 	const launch = vi.fn(() => childFor());
@@ -341,18 +372,89 @@ it("returns the created id alongside a rejected initial prompt", async () => {
 	expect(root).toMatchObject({ promptError: { code: "input_not_delivered" } });
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: root.activeSessionId }] });
 });
-it("removes a worker that exits before replying to close", async () => {
+// A worker that exits when it gets `close`, before it answers. Its replacements behave.
+function diesClosing() {
+	let launched = 0;
+	return () =>
+		launched++
+			? childFor()
+			: childFor((child, r) => {
+					if (r.command.type !== "close") return;
+					Object.assign(child, { connected: false, exitCode: 1 });
+					child.emit("exit", 1, null);
+					return true;
+				});
+}
+const lostCloseText = (id: string) =>
+	`Session ${id} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`;
+const lostClose = (id: string) => ({ code: "command_result_uncertain", message: lostCloseText(id) });
+it.each(["kill", "restart"] as const)(
+	"reports a worker that dies during %s and finishes when run again",
+	async (verb) => {
+		await start(diesClosing());
+		const { activeSessionId } = await create();
+		await expect(request({ type: verb, activeSessionId })).rejects.toMatchObject(lostClose(activeSessionId));
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+		await request({ type: verb, activeSessionId });
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: verb === "kill" ? [] : [{ activeSessionId, state: "running" }],
+		});
+	},
+);
+it("reports a worker that dies during daemon stop", async () => {
+	await start(diesClosing());
+	const { activeSessionId } = await create();
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject(lostClose(activeSessionId));
+	await running;
+});
+it("names every session whose worker dies during daemon stop", async () => {
+	const first = diesClosing(),
+		second = diesClosing();
+	let launched = 0;
+	await start(() => (launched++ ? second() : first()));
+	const ids = [(await create("first")).activeSessionId, (await create("second")).activeSessionId];
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject({
+		message: ids.map(lostCloseText).join("; "),
+	});
+	await running;
+});
+it.each(["kill", "shutdown"] as const)("stays silent on %s when the worker was already gone", async (verb) => {
+	const child = childFor();
+	await start(() => child);
+	const { activeSessionId } = await create();
+	Object.assign(child, { connected: false, signalCode: "SIGKILL" });
+	child.emit("exit", null, "SIGKILL");
+	expect(await request(verb === "kill" ? { type: verb, activeSessionId } : { type: verb })).toEqual(
+		verb === "kill" ? { closed: true } : { stopped: true },
+	);
+});
+it("stays silent on daemon stop when a worker is gone before close is sent", async () => {
+	writeRoster(["a"]);
+	const opening = Promise.withResolvers<() => void>();
 	await start(() =>
 		childFor((child, r) => {
-			if (r.command.type !== "close") return;
-			Object.assign(child, { connected: false, exitCode: 1 });
-			child.emit("exit", 1, null);
+			if (r.command.type !== "open") return;
+			// The open succeeds and the worker exits before the waiting stop can send `close`.
+			opening.resolve(() => {
+				child.emit("message", { id: r.id, success: true, data: {} });
+				Object.assign(child, { connected: false, exitCode: 1 });
+				child.emit("exit", 1, null);
+			});
 			return true;
 		}),
 	);
-	const { activeSessionId } = await create();
-	expect(await request({ type: "kill", activeSessionId })).toEqual({ closed: true });
-	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+	const openThenExit = await opening.promise;
+	const c = await wire(socketPath());
+	try {
+		c.send("stop", { type: "shutdown" });
+		c.send("barrier", { type: "list" });
+		expect(await c.read()).toMatchObject({ id: "barrier", code: "command_not_dispatched" });
+		openThenExit();
+		expect(await c.read()).toMatchObject({ id: "stop", success: true, data: { stopped: true } });
+	} finally {
+		c.close();
+		await running;
+	}
 });
 it("keeps empty error fields valid on the wire", async () => {
 	const error = Object.assign(new Error(""), { code: "" });
@@ -417,6 +519,130 @@ it("persists removal of a failed concurrent create before next start", async () 
 	await running;
 	await start();
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: good.activeSessionId }] });
+});
+// Holds one root's open until the test answers it, and records whether its worker was closed and released.
+function heldOpenChild() {
+	const opening = Promise.withResolvers<{ id: string; succeed: () => void }>();
+	const commands: string[] = [];
+	const child = childFor((ch, r) => {
+		commands.push(r.command.type);
+		if (r.command.type !== "open") return;
+		opening.resolve({
+			id: r.command.descriptor.activeSessionId,
+			succeed: () => ch.emit("message", { id: r.id, success: true, data: {} }),
+		});
+		return true;
+	});
+	return { child, opening: opening.promise, commands };
+}
+it("neither saves nor lists a root that is still opening", async () => {
+	const held = heldOpenChild();
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : held.child));
+	const first = create("first");
+	const open = await held.opening;
+	try {
+		const { activeSessionId } = await create("second");
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ activeSessionId }]);
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toHaveLength(1);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId }] });
+		await expect(request({ type: "kill", activeSessionId: open.id })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+		});
+	} finally {
+		open.succeed();
+		await first;
+	}
+	const names = [{ name: "second" }, { name: "first" }];
+	expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject(names);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: names });
+});
+it.each(["answers", "fails", "never answers"] as const)(
+	"releases the worker and keeps the create error when the roster cannot be saved and close %s",
+	async (close) => {
+		const closing = Promise.withResolvers<void>();
+		const child = childFor((ch, r) => {
+			if (r.command.type !== "close") return;
+			closing.resolve();
+			if (close === "never answers") return true;
+			if (close === "answers") return;
+			ch.emit("message", { id: r.id, success: false, code: "close_failed", error: "fixture" });
+			return true;
+		});
+		if (close === "never answers") {
+			child.disconnect = () => Object.assign(child, { connected: false });
+			child.kill = (signal) => {
+				if (signal === "SIGKILL") child.emit("exit", null, signal);
+				return true;
+			};
+		}
+		let launched = 0;
+		await start(() => (launched++ ? childFor() : child));
+		// A folder in the roster's place makes both the publishing save and any later save fail.
+		mkdirSync(roster());
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const failed = create("lead").catch((e) => e);
+		await closing.promise;
+		if (close === "never answers") await vi.advanceTimersByTimeAsync(40_000);
+		expect(await failed).toMatchObject({ code: "EISDIR" });
+		expect(child.connected).toBe(false);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		rmSync(roster(), { recursive: true });
+		const { activeSessionId } = await create("lead");
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ activeSessionId }]);
+	},
+);
+it("removes the row when a save fails after it replaced the roster", async () => {
+	await start();
+	const write = storage.writeAtomic;
+	const spy = vi.spyOn(storage, "writeAtomic").mockImplementationOnce((path, data) => {
+		write(path, data);
+		throw new Error("injected directory sync failure");
+	});
+	try {
+		await expect(create()).rejects.toMatchObject({ message: "injected directory sync failure" });
+	} finally {
+		spy.mockRestore();
+	}
+	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
+});
+it("releases the worker and the name when an open fails", async () => {
+	const child = childFor((ch, r) => {
+		if (r.command.type !== "open") return;
+		ch.emit("message", { id: r.id, success: false, code: "open_failed", error: "fixture" });
+		return true;
+	});
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : child));
+	await expect(create("lead")).rejects.toMatchObject({ code: "open_failed" });
+	expect(child.connected).toBe(false);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+	const { activeSessionId } = await create("lead");
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId }] });
+});
+it("reaps a root that is still opening on daemon stop, without saving it", async () => {
+	const held = heldOpenChild();
+	await start(() => held.child);
+	const first = create().catch((e) => e);
+	const open = await held.opening;
+	const c = await wire(socketPath());
+	try {
+		c.send("stop", { type: "shutdown" });
+		c.send("barrier", { type: "list" });
+		expect(await c.read()).toMatchObject({ id: "barrier", code: "command_not_dispatched" });
+		// The daemon waits for the opening root, so it still owns its socket.
+		expect(existsSync(socketPath())).toBe(true);
+		open.succeed();
+		expect(await c.read()).toMatchObject({ id: "stop", success: true, data: { stopped: true } });
+	} finally {
+		open.succeed();
+		c.close();
+		await running;
+	}
+	expect(held.commands).toEqual(["open", "close"]);
+	expect(held.child.connected).toBe(false);
+	expect(existsSync(roster())).toBe(false);
+	await first;
 });
 function writeRoster(ids: string[]) {
 	mkdirSync(join(dir, "daemon"));
@@ -599,31 +825,120 @@ it("kill during restart cannot open an unlisted worker", async () => {
 	expect(launch).toHaveBeenCalledTimes(1);
 	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 });
-it.each(["kill", "shutdown"] as const)("escalates an unresponsive worker on %s", async (verb) => {
+function unresponsiveChild(receive?: Receive) {
 	const closing = Promise.withResolvers<void>();
-	const child = childFor((_, r) => {
-		if (r.command.type !== "close") return;
+	const signals: string[] = [];
+	const child = childFor((ch, r) => {
+		if (r.command.type !== "close") return receive?.(ch, r);
 		closing.resolve();
 		return true;
 	});
 	child.disconnect = () => Object.assign(child, { connected: false });
-	const signals: string[] = [];
 	child.kill = (signal) => {
 		signals.push(String(signal));
 		if (signal === "SIGKILL") child.emit("exit", null, signal);
 		return true;
 	};
-	await start(() => child);
+	return { child, closing: closing.promise, signals };
+}
+const timedOut = (id: string) => ({
+	code: "worker_timeout",
+	message: `Session ${id} did not close in time and was terminated; unsaved Python variables may be lost`,
+});
+it.each(["kill", "restart", "shutdown"] as const)("escalates an unresponsive worker on %s", async (verb) => {
+	const { child, closing, signals } = unresponsiveChild();
+	let launched = 0;
+	await start(() => (launched++ ? childFor() : child));
 	const { activeSessionId } = await create();
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	const result = request(verb === "kill" ? { type: verb, activeSessionId } : { type: verb });
-	await closing.promise;
+	const result = request(verb === "shutdown" ? { type: verb } : { type: verb, activeSessionId }).catch((e) => e);
+	await closing;
 	await vi.advanceTimersByTimeAsync(40_000);
-	await result;
+	expect(await result).toMatchObject(timedOut(activeSessionId));
 	expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
-	if (verb === "kill") expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
-	else await running;
+	if (verb === "shutdown") return await running;
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+	// Running the command again finishes.
+	await request({ type: verb, activeSessionId });
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: verb === "kill" ? [] : [{ activeSessionId, state: "running" }],
+	});
 });
+it("closes every other session on daemon stop when one does not close", async () => {
+	const stuck = unresponsiveChild();
+	const closed: string[] = [];
+	let launched = 0;
+	await start(() =>
+		launched++
+			? childFor((_, r) => {
+					if (r.command.type === "close") closed.push("other");
+					return undefined;
+				})
+			: stuck.child,
+	);
+	const { activeSessionId } = await create("stuck");
+	await create("other");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const result = request({ type: "shutdown" }).catch((e) => e);
+	await stuck.closing;
+	await vi.advanceTimersByTimeAsync(40_000);
+	expect(await result).toMatchObject(timedOut(activeSessionId));
+	expect(closed).toEqual(["other"]);
+	await running;
+});
+it.each(["succeeds", "fails"] as const)(
+	"releases a woken root's mesh wake when its close times out and the release %s",
+	async (release) => {
+		writeRoster(["a"]);
+		const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+			kind: "cotal",
+			meshRoot: dir,
+			config: { space: "test", server: "nats://127.0.0.1:1" },
+			followUp: false,
+		});
+		const endpoint = { sessionId: "mesh-a", activeSessionId: "a", runtimeKind: "top-level" } as const;
+		const enrolled = vi
+			.spyOn(cotal.CotalMesh.prototype, "enrolledRoot")
+			.mockReturnValue({ endpoint, path: join(dir, "a") });
+		const parked = Promise.withResolvers<Parameters<cotal.CotalMesh["register"]>[2]>();
+		const register = vi.spyOn(cotal.CotalMesh.prototype, "register").mockImplementation(async (_, __, handoff) => {
+			parked.resolve(handoff);
+		});
+		const remove = vi.spyOn(cotal.CotalMesh.prototype, "remove").mockImplementation(async () => {
+			if (release === "fails") throw new Error("fixture release failure");
+		});
+		try {
+			const lost = childFor((child, r) => {
+				if (r.command.type !== "open") return;
+				child.emit("message", { id: r.id, success: false, code: "session_already_active", error: "fixture" });
+				return true;
+			});
+			const { child: woken, closing } = unresponsiveChild((child, r) => {
+				if (r.command.type !== "mesh_deliver") return;
+				child.emit("message", { id: r.id, success: true, data: { persisted: true } });
+				return true;
+			});
+			let launched = 0;
+			await start(() => [lost, woken][launched++] ?? childFor());
+			const handoff = await parked.promise;
+			const wake = () => handoff({} as Parameters<typeof handoff>[0], "offer", "steer");
+			await wake();
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const killed = request({ type: "kill", activeSessionId: "a" }).catch((e) => e);
+			await closing;
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(await killed).toMatchObject(timedOut("a"));
+			expect(remove).toHaveBeenCalledWith("mesh-a", expect.anything());
+			await expect(wake()).rejects.toMatchObject({ message: "Mesh recipient is closing" });
+			expect(launched).toBe(2);
+		} finally {
+			transport.mockRestore();
+			enrolled.mockRestore();
+			register.mockRestore();
+			remove.mockRestore();
+		}
+	},
+);
 it("disposes once when IPC disconnects during close", async () => {
 	const channel = Object.assign(new EventEmitter(), { connected: true });
 	const held = Promise.withResolvers<void>();
@@ -715,4 +1030,250 @@ it("rejects admission invalidated during prompt preparation", async () => {
 	resume.resolve();
 	await controller.waitForIdle();
 	await expect(ticket.accepted).rejects.toMatchObject({ code: "input_not_delivered" });
+});
+
+// Lease loss is driven by hand: an operator removes the lock and the socket, then starts a successor.
+function removeOwnership() {
+	rmSync(`${socketPath()}.lock`, { recursive: true });
+	rmSync(socketPath());
+}
+const stateFolder = () => {
+	const folder = join(dir, "daemon");
+	return {
+		names: readdirSync(folder).sort(),
+		roster: readFileSync(roster(), "utf8"),
+		owner: readFileSync(`${socketPath()}.lock/owner.json`, "utf8"),
+		socket: lstatSync(socketPath()).ino,
+	};
+};
+
+it("refuses another socket in an owned state folder before any write, also through a folder alias", async () => {
+	mkdirSync(join(dir, "daemon"));
+	chmodSync(join(dir, "daemon"), 0o755);
+	await start();
+	const mode = () => lstatSync(join(dir, "daemon")).mode & 0o777;
+	expect(mode()).toBe(0o700);
+	await create();
+	// A later mode change must survive a refused start.
+	chmodSync(join(dir, "daemon"), 0o750);
+	const before = stateFolder();
+	symlinkSync(dir, join(dir, "alias"), "dir");
+	for (const folder of ["daemon", "alias/daemon"]) {
+		vi.stubEnv("PI_AGENT_DAEMON_SOCKET", join(dir, folder, "other.sock"));
+		await expect(supervise()).rejects.toMatchObject({ code: "ELOCKED" });
+	}
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", undefined);
+	expect(stateFolder()).toEqual(before);
+	expect(mode()).toBe(0o750);
+});
+
+// A build without --socket holds only the lock beside its default socket.
+it.each([
+	["the lock of a build without --socket", true, { code: "ELOCKED" }],
+	["no lock", false, { message: "Daemon socket already in use" }],
+] as const)("never replaces a live daemon's socket when it holds %s", async (_, locked, refusal) => {
+	mkdirSync(join(dir, "daemon"));
+	const path = socketPath();
+	const live = createServer((socket) => socket.end());
+	live.listen(path);
+	await once(live, "listening");
+	const lease = locked ? acquireSessionLease(path) : undefined;
+	try {
+		const before = lstatSync(path).ino;
+		await expect(supervise()).rejects.toMatchObject(refusal);
+		expect(lstatSync(path).ino).toBe(before);
+		const client = createConnection(path);
+		await once(client, "connect");
+		client.destroy();
+	} finally {
+		lease?.release();
+		live.close();
+		await once(live, "close");
+	}
+});
+
+// The operating system sets the longest socket path, so find where a plain server stops binding.
+async function binds(path: string) {
+	const server = createServer();
+	const bound = await new Promise<boolean>((resolve) => {
+		server.once("error", () => resolve(false));
+		server.listen(path, () => resolve(true));
+	});
+	if (bound) await new Promise((done) => server.close(done));
+	return bound;
+}
+
+it("refuses a socket path too long to connect to, before it reports ready", async () => {
+	mkdirSync(join(dir, "daemon"));
+	let path = join(dir, "daemon", "x");
+	while (await binds(path)) path += "x";
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", path);
+	const ready = Promise.withResolvers<"ready">();
+	const supervised = supervise(
+		() => childFor(),
+		() => ready.resolve("ready"),
+	);
+	const outcome = await Promise.race([supervised.catch((error: unknown) => error), ready.promise]);
+	try {
+		expect(outcome).toMatchObject({ code: "EINVAL" });
+		expect(readdirSync(join(dir, "daemon"))).toEqual([]);
+	} finally {
+		// Only a signal reaches a daemon whose socket path cannot be connected to.
+		if (outcome === "ready") {
+			process.emit("SIGTERM");
+			await supervised;
+		}
+	}
+});
+
+it("leaves no socket when the lease is lost before the socket is published", async () => {
+	const listen = Server.prototype.listen;
+	const spy = vi.spyOn(Server.prototype, "listen").mockImplementationOnce(function (this: Server, ...args: unknown[]) {
+		const record = `${socketPath()}.lock/owner.json`;
+		writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), token: "successor" }));
+		return Reflect.apply(listen, this, args);
+	});
+	const ready = vi.fn();
+	try {
+		await expect(supervise(() => childFor(), ready)).rejects.toThrow("Session lease not held");
+	} finally {
+		spy.mockRestore();
+	}
+	expect(ready).not.toHaveBeenCalled();
+	// Only the successor's lock is left: no socket, under either name.
+	expect(readdirSync(join(dir, "daemon"))).toEqual(["sdk-v1.sock.lock"]);
+});
+
+it("a supervisor that lost its lease changes nothing of its successor's", async () => {
+	const held = Promise.withResolvers<() => void>();
+	const closed: string[] = [];
+	await start(() =>
+		childFor((child, r) => {
+			if (r.command.type === "close") closed.push("stale");
+			if (r.command.type !== "open" || r.command.descriptor.name !== "pending") return;
+			held.resolve(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	const { activeSessionId } = await create("first");
+	const stale = running!;
+	const locations = workerLocationFrame(resolveLocations());
+	const c = await wire(socketPath());
+	try {
+		c.send("pending", { type: "create", cwd: dir, name: "pending" }, [], locations);
+		const finishOpen = await held.promise;
+		removeOwnership();
+		await start();
+		await create("second");
+		const before = stateFolder();
+
+		// The create that was already past the check cannot reach the roster, and its worker is closed.
+		finishOpen();
+		expect(await c.read()).toMatchObject({
+			id: "pending",
+			success: false,
+			error: expect.stringContaining("Session lease not held"),
+		});
+		expect(closed).toEqual(["stale"]);
+		for (const command of [
+			{ type: "create", cwd: dir, name: "late" },
+			{ type: "kill", activeSessionId },
+			{ type: "restart", activeSessionId },
+			{ type: "prompt", activeSessionId, message: "late" },
+		]) {
+			c.send(command.type, command, [], locations);
+			expect(await c.read()).toMatchObject({
+				id: command.type,
+				success: false,
+				error: expect.stringContaining("Session lease not held"),
+			});
+		}
+		expect(stateFolder()).toEqual(before);
+
+		c.send("stop", { type: "shutdown" });
+		expect(await c.read()).toMatchObject({ id: "stop", success: true });
+		await stale;
+		expect(stateFolder()).toEqual(before);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ name: "first" }, { name: "second" }] });
+	} finally {
+		c.close();
+	}
+});
+
+function takeLease() {
+	const record = `${socketPath()}.lock/owner.json`;
+	writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), token: "successor" }));
+}
+// A socket file with no listener, as a killed supervisor leaves it.
+async function leaveDeadSocket(path: string) {
+	const server = createServer();
+	server.listen(`${path}.bound`);
+	await once(server, "listening");
+	renameSync(`${path}.bound`, path);
+	await new Promise((done) => server.close(done));
+}
+
+it("replaces a dead socket at its path on start", async () => {
+	mkdirSync(join(dir, "daemon"));
+	await leaveDeadSocket(socketPath());
+	await start();
+	expect(await request({ type: "list" })).toMatchObject({ pid: process.pid });
+});
+
+it("keeps a successor's socket that appears while a dead one is being probed", async () => {
+	mkdirSync(join(dir, "daemon"));
+	await leaveDeadSocket(socketPath());
+	const successor = createServer((socket) => socket.end());
+	const next = join(dir, "daemon", "next");
+	successor.listen(next);
+	await once(successor, "listening");
+	const inode = lstatSync(next).ino;
+	const connect = Socket.prototype.connect;
+	// The probe is the first connection. Its refusal is handled before the supervisor resumes.
+	const spy = vi.spyOn(Socket.prototype, "connect").mockImplementationOnce(function (
+		this: Socket,
+		...args: unknown[]
+	) {
+		this.prependOnceListener("error", () => {
+			takeLease();
+			renameSync(next, socketPath());
+		});
+		return Reflect.apply(connect, this, args);
+	});
+	try {
+		await expect(supervise(() => childFor())).rejects.toThrow("Session lease not held");
+		expect(lstatSync(socketPath()).ino).toBe(inode);
+		const client = createConnection(socketPath());
+		await once(client, "connect");
+		client.destroy();
+	} finally {
+		spy.mockRestore();
+		successor.close();
+		await once(successor, "close");
+		// Closing unlinks only the name it bound; the renamed socket would make teardown send a shutdown.
+		rmSync(socketPath(), { force: true });
+	}
+});
+
+it("launches no worker for a restart that loses the lease while the old worker closes", async () => {
+	const held = Promise.withResolvers<() => void>();
+	let holding = true;
+	const launch = vi.fn(() =>
+		childFor((child, r) => {
+			// Hold only the restart's close; a later shutdown closes normally.
+			if (r.command.type !== "close" || !holding) return;
+			holding = false;
+			held.resolve(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	await start(launch);
+	const { activeSessionId } = await create();
+	const restarted = request({ type: "restart", activeSessionId }).catch((error: unknown) => error);
+	const finishClose = await held.promise;
+	takeLease();
+	finishClose();
+	expect(await restarted).toMatchObject({ message: expect.stringContaining("Session lease not held") });
+	expect(launch).toHaveBeenCalledTimes(1);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
 });

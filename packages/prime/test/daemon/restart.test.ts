@@ -1,6 +1,7 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs, {
+	chmodSync,
 	existsSync,
 	globSync,
 	mkdirSync,
@@ -104,6 +105,7 @@ function users(root: Pick<Root, "sessionPath">) {
 		);
 }
 async function localModel() {
+	const requests: string[] = [];
 	const agent = join(dir, "a");
 	const held = Promise.withResolvers<void>();
 	const preflight = Promise.withResolvers<void>();
@@ -124,6 +126,7 @@ async function localModel() {
 		for await (const piece of req) body += piece;
 		const last = JSON.parse(body).messages.at(-1);
 		const content = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
+		requests.push(content);
 		if (content === "hold") {
 			held.resolve();
 			return;
@@ -201,6 +204,7 @@ async function localModel() {
 	);
 	return {
 		held: held.promise,
+		requests,
 		preflight: preflight.promise,
 		busyStarted: busyStarted.promise,
 		busyMarker,
@@ -215,6 +219,7 @@ async function daemonFixture(
 		}),
 ) {
 	const model = await localModel();
+	const workers: ChildProcess[] = [];
 	let running: Promise<void> | undefined;
 	const stop = async () => {
 		if (running) {
@@ -226,7 +231,14 @@ async function daemonFixture(
 	cleanups.push(stop);
 	const start = async () => {
 		const ready = Promise.withResolvers<void>();
-		running = supervise(launch, () => ready.resolve());
+		running = supervise(
+			() => {
+				const child = launch();
+				workers.push(child);
+				return child;
+			},
+			() => ready.resolve(),
+		);
 		await Promise.race([ready.promise, running]);
 	};
 	await start();
@@ -235,7 +247,7 @@ async function daemonFixture(
 		timed(`prompt ${message}`, () => request({ type: "prompt", activeSessionId: root.activeSessionId, message }));
 	const wait = () => timed("wait", () => request({ type: "wait_for_idle", activeSessionId: root.activeSessionId }));
 	const restart = () => timed("restart", () => request({ type: "restart", activeSessionId: root.activeSessionId }));
-	return { root, prompt, wait, start, stop, restart, ...model };
+	return { root, prompt, wait, start, stop, restart, workers, ...model };
 }
 
 describe("daemon recovery", () => {
@@ -334,25 +346,39 @@ describe("daemon recovery", () => {
 		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
 	});
 
-	it("AC-5 failed save (supervisor kill): returns snapshot error to caller and lets a second kill succeed", async () => {
-		await f.prompt("set-saved");
-		await f.wait();
-		const snapPath = join(dir, "a", "session-artifacts", f.root.activeSessionId, "kernel-state.dill");
-		rmSync(snapPath, { force: true });
-		mkdirSync(snapPath, { recursive: true });
+	it.each(["failed", "skipped"] as const)(
+		"AC-5 %s save (supervisor kill): returns snapshot error to caller and lets a second kill succeed",
+		async (save) => {
+			const snapshots = join(dir, "a", "session-artifacts", f.root.activeSessionId);
+			const snapPath = join(snapshots, "kernel-state.dill");
+			if (save === "skipped") {
+				mkdirSync(snapshots, { recursive: true });
+				writeFileSync(snapPath, "broken snapshot");
+				chmodSync(snapshots, 0o500);
+				cleanups.push(() => chmodSync(snapshots, 0o700));
+			}
+			await f.prompt("set-saved");
+			await f.wait();
+			expect(transcript(f.root).filter((m) => m.role === "toolResult")).toMatchObject([{ isError: false }]);
+			if (save === "failed") {
+				rmSync(snapPath, { force: true });
+				mkdirSync(snapPath, { recursive: true });
+			}
 
-		const firstError = await request({ type: "kill", activeSessionId: f.root.activeSessionId }).then(
-			() => undefined,
-			(error: unknown) => error,
-		);
-		expect(firstError).toBeInstanceOf(Error);
-		expect((firstError as Error).message).toMatch(/Final Python snapshot failed/i);
-		expect((firstError as Error).message).not.toMatch(/\bsaved\b/i);
-
-		expect(await request({ type: "kill", activeSessionId: f.root.activeSessionId })).toEqual({ closed: true });
-		const listed = (await request({ type: "list" })) as { sessions: Root[] };
-		expect(listed.sessions.map((row) => row.activeSessionId)).not.toContain(f.root.activeSessionId);
-	});
+			const kill = () => request({ type: "kill", activeSessionId: f.root.activeSessionId });
+			const firstError = await kill().catch((error: unknown) => error);
+			expect(firstError).toBeInstanceOf(Error);
+			const message = (firstError as Error).message;
+			expect(message).toMatch(/Final Python snapshot failed/i);
+			if (save === "skipped") {
+				expect(message).toContain(`move the previous snapshot at ${snapPath}`);
+				expect(readFileSync(snapPath, "utf8")).toBe("broken snapshot");
+			} else expect(message).not.toMatch(/\bsaved\b/i);
+			expect(await kill()).toEqual({ closed: true });
+			const listed = (await request({ type: "list" })) as { sessions: Root[] };
+			expect(listed.sessions.map((row) => row.activeSessionId)).not.toContain(f.root.activeSessionId);
+		},
+	);
 
 	it("AC-5 failed save (supervisor restart): returns snapshot error without claiming saved and opens intact on second restart after repair", async () => {
 		await f.prompt("set-saved");
@@ -437,7 +463,8 @@ process.exit(0);`,
 	});
 
 	it("keeps only the inputs owned by the last published snapshot after SIGKILL", async () => {
-		const stopped = operation === "snapshot" ? f.stop() : undefined;
+		const lost = `Session ${f.root.activeSessionId} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`;
+		const stopped = operation === "snapshot" ? expect(f.stop()).rejects.toMatchObject({ message: lost }) : undefined;
 		const worker = await boundary.promise;
 		const exited = once(worker, "exit");
 		rmSync(arm);
@@ -671,6 +698,25 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 			return reply;
 		},
 	};
+}
+
+async function openWorkerSession(worker: ReturnType<typeof workerFixture>, mode: OpenMode = "create") {
+	let session: AgentSession | undefined;
+	const bind = AgentSession.prototype.bindExtensions;
+	const observe = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		...args
+	) {
+		session = this;
+		await bind.apply(this, args);
+	});
+	try {
+		expect(await worker.open(mode)).toMatchObject({ success: true });
+		if (!session) throw new Error("Worker did not bind extensions");
+		return session;
+	} finally {
+		observe.mockRestore();
+	}
 }
 
 function heldPrompt(text: string, id = "held-id") {
@@ -955,6 +1001,599 @@ it("a user-stopped queue remains paused until a new prompt after reopen", async 
 	expect(users(worker.root)).toEqual(["hold", "saved", "resume"]);
 });
 
+it.each(["worker crash", "worker restart", "supervisor restart", "kill and reopen"] as const)(
+	"preserves user stop through %s (#298)",
+	async (transition) => {
+		const f = await daemonFixture();
+		const { activeSessionId, sessionPath } = f.root;
+		const path = heldPath(f.root);
+		await f.prompt("hold");
+		await f.held;
+		if (transition === "worker crash") {
+			// An older snapshot already owns this row. Stop must not replace it with RAM-only work.
+			writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
+			await f.prompt("memory only");
+		} else await f.prompt("saved");
+		await request({ type: "abort", activeSessionId });
+		let resumedId = activeSessionId;
+		if (transition === "worker crash") {
+			expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ ...heldPrompt("saved"), paused: true }]);
+			const child = f.workers[0];
+			const exited = once(child, "exit");
+			child.kill("SIGKILL");
+			expect(await exited).toEqual([null, "SIGKILL"]);
+		} else if (transition === "worker restart") await f.restart();
+		else if (transition === "supervisor restart") {
+			await f.stop();
+			await f.start();
+		} else {
+			await request({ type: "kill", activeSessionId });
+			resumedId = ((await request({ type: "create", cwd: dir, sessionPath })) as Root).activeSessionId;
+		}
+		await request({ type: "wait_for_idle", activeSessionId: resumedId });
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		expect(f.requests).toEqual(["hold"]);
+		expect(users(f.root)).toEqual(["hold"]);
+		await request({ type: "prompt", activeSessionId: resumedId, message: "resume" });
+		await request({ type: "wait_for_idle", activeSessionId: resumedId });
+		expect(users(f.root)).toEqual(["hold", "saved", "resume"]);
+	},
+);
+
+it("restores the pause before session_start can send input, and keeps it through a second crash (#298)", async () => {
+	const f = await daemonFixture();
+	const { activeSessionId } = f.root;
+	await request({ type: "abort", activeSessionId });
+	writeFileSync(
+		join(dir, "a", "extensions", "startup.ts"),
+		`export default pi => {
+		pi.on("session_start", () => pi.sendUserMessage("startup"));
+	};`,
+	);
+	for (const index of [0, 1]) {
+		const child = f.workers[index];
+		const exited = once(child, "exit");
+		child.kill("SIGKILL");
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		await f.wait();
+		expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual({ paused: true });
+		expect(f.requests).toEqual([]);
+	}
+	await f.prompt("resume");
+	await f.wait();
+	expect(users(f.root)).toEqual(["startup", "resume"]);
+});
+
+it("keeps recovered context-only rows through a second crash and appends them only after resume", async () => {
+	const f = await daemonFixture();
+	const path = heldPath(f.root);
+	await request({ type: "abort", activeSessionId: f.root.activeSessionId });
+	const saved = ["first", "second"].map((content) => ({
+		kind: "local",
+		id: content,
+		paused: true,
+		input: {
+			type: "custom",
+			message: { customType: "stop-note", display: true, content },
+			behavior: "steer",
+			triggerTurn: false,
+		},
+	}));
+	writeFileSync(path, JSON.stringify(saved));
+	const notes = () => transcript(f.root).flatMap((message) => (message.role === "custom" ? [message.content] : []));
+	for (const index of [0, 1]) {
+		const child = f.workers[index];
+		const exited = once(child, "exit");
+		child.kill("SIGKILL");
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		await f.wait();
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(saved);
+		expect(notes()).toEqual([]);
+		expect(f.requests).toEqual([]);
+	}
+	await f.prompt("resume");
+	await f.wait();
+	expect(notes()).toEqual(["first", "second"]);
+	expect(f.requests).toEqual(["resume"]);
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+});
+
+it.each(["handled", "command", "extension message"] as const)(
+	"does not resume held work for %s (#250)",
+	async (kind) => {
+		const model = await localModel();
+		writeFileSync(
+			join(dir, "a", "extensions", "stop.ts"),
+			`export default pi => {
+			pi.on("input", ({ text }) => text === "handled" ? { action: "handled" } : undefined);
+			pi.registerCommand("command", { handler: () => pi.appendEntry("command-ran", {}) });
+		};`,
+		);
+		const worker = workerFixture();
+		const path = makeTranscript(worker);
+		writeFileSync(path, JSON.stringify([{ ...heldPrompt("saved"), paused: true }]));
+		const session = await openWorkerSession(worker, "reopen");
+		if (kind === "extension message") await session.sendUserMessage("extension input");
+		else {
+			const prompt = kind === "command" ? "/command" : "handled";
+			expect(await worker.prompt(prompt)).toMatchObject({ success: true, data: { disposition: "handled" } });
+			if (kind === "command")
+				expect(session.sessionManager.getEntries()).toContainEqual(
+					expect.objectContaining({ customType: "command-ran" }),
+				);
+		}
+		await worker.wait();
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		expect(model.requests).toEqual([]);
+		expect(users(worker.root)).toEqual([]);
+		await worker.prompt("resume");
+		await worker.wait();
+		expect(users(worker.root)).toEqual(
+			kind === "extension message" ? ["saved", "extension input", "resume"] : ["saved", "resume"],
+		);
+	},
+);
+
+it.each(["closing", "user stop"] as const)(
+	"handles a streaming prompt across %s without running it (#250)",
+	async (boundary) => {
+		const model = await localModel();
+		const worker = workerFixture();
+		const session = await openWorkerSession(worker);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(session.extensionRunner, "hasHandlers").mockImplementation((event) => event === "input");
+		vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (text) => {
+			if (text !== "handled") return { action: "continue" };
+			entered.resolve();
+			await release.promise;
+			return { action: "handled" };
+		});
+		await worker.prompt("hold");
+		await model.held;
+		if (boundary === "user stop") await worker.prompt("saved");
+		const disposition = vi.fn();
+		const prompt = session.prompt("handled", { source: "extension", preflightResult: disposition });
+		try {
+			await entered.promise;
+			if (boundary === "user stop") expect(await worker.abort()).toMatchObject({ success: true });
+			else {
+				const abort = session.abort.bind(session);
+				vi.spyOn(session, "abort").mockImplementationOnce(async (...args) => {
+					// Closing has suspended the input controller, but must not finish before the hook answers.
+					release.resolve();
+					await Promise.allSettled([prompt]);
+					await abort(...args);
+				});
+				expect(await worker.close()).toMatchObject({ success: true });
+			}
+		} finally {
+			release.resolve();
+			await prompt;
+		}
+		expect(disposition).toHaveBeenCalledExactlyOnceWith("handled");
+		if (boundary === "user stop") {
+			await worker.wait();
+			expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+		}
+		expect(model.requests).toEqual(["hold"]);
+		expect(users(worker.root)).toEqual(["hold"]);
+	},
+);
+
+it("saves the clear before the held run, and prepares concurrent resume prompts once in delivery order (#298)", async () => {
+	await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	const worker = workerFixture();
+	const path = makeTranscript(worker);
+	writeFileSync(path, JSON.stringify([{ ...heldPrompt("saved"), paused: true }]));
+	const session = await openWorkerSession(worker, "reopen");
+	const ready = Promise.withResolvers<void>();
+	const first = Promise.withResolvers<void>();
+	const prepared: string[] = [];
+	const prepare = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (text) => {
+		prepared.push(text);
+		if (text === "first") {
+			ready.resolve();
+			await first.promise;
+		}
+		return { action: "continue" };
+	});
+	const clears: unknown[] = [];
+	const rename = fs.renameSync;
+	const observe = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (to === path) clears.push(JSON.parse(readFileSync(from, "utf8")));
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	const markersAtStart: unknown[] = [];
+	const emitBeforeAgentStart = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+	const heldRun = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart").mockImplementation((trigger, options) => {
+		markersAtStart.push(JSON.parse(readFileSync(path, "utf8")));
+		return emitBeforeAgentStart(trigger, options);
+	});
+	const firstReply = worker.prompt("first");
+	try {
+		await ready.promise;
+		expect(await worker.prompt("second")).toMatchObject({ success: true, data: { disposition: "queued" } });
+		const markerAtSecondAdmission = JSON.parse(readFileSync(path, "utf8"));
+		expect(markerAtSecondAdmission).toEqual([]);
+	} finally {
+		first.resolve();
+		await firstReply;
+		try {
+			await worker.wait();
+		} finally {
+			heldRun.mockRestore();
+			observe.mockRestore();
+			syncBuiltinESMExports();
+			prepare.mockRestore();
+		}
+	}
+	expect(await firstReply).toMatchObject({ success: true, data: { disposition: "queued" } });
+	expect(clears).toEqual([[]]);
+	expect(markersAtStart).toEqual([[], [], []]);
+	expect(prepared).toEqual(["first", "second", "saved"]);
+	expect(users(worker.root)).toEqual(["saved", "first", "second"]);
+});
+
+it.each(["ready", "no auth", "second stop"] as const)(
+	"prepares a resume sent while the stopped run settles: %s (#298)",
+	async (outcome) => {
+		const model = await localModel();
+		writeFileSync(
+			join(dir, "a", "extensions", "observe-input.ts"),
+			'export default pi => { pi.on("input", () => {}); };',
+		);
+		const worker = workerFixture();
+		const session = await openWorkerSession(worker);
+		const path = heldPath(worker.root);
+		const ending = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		const markers: unknown[] = [];
+		const emit = session.extensionRunner.emit.bind(session.extensionRunner);
+		vi.spyOn(session.extensionRunner, "emit").mockImplementation(async (event) => {
+			if (event.type === "agent_end" && session.isStreaming && model.requests.length === 1) {
+				ending.resolve();
+				await finish.promise;
+			}
+			return emit(event);
+		});
+		const input = session.extensionRunner.emitInput.bind(session.extensionRunner);
+		const inputs = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (...args) => {
+			if (args[0] === "resume") {
+				preparing.resolve();
+				if (outcome === "second stop") await prepared.promise;
+				resumed.resolve();
+			}
+			return input(...args);
+		});
+		await worker.prompt("hold");
+		await model.held;
+		await worker.prompt("saved");
+		const stop = worker.abort();
+		try {
+			await ending.promise;
+			const start = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+			vi.spyOn(session.extensionRunner, "emitBeforeAgentStart").mockImplementation((...args) => {
+				markers.push(JSON.parse(readFileSync(path, "utf8")));
+				return start(...args);
+			});
+			if (outcome === "no auth") {
+				vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+				vi.spyOn(session.modelRuntime, "checkAuth").mockResolvedValue(undefined);
+			}
+			const reply = worker.prompt("resume");
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+			expect(inputs.mock.calls.map(([text]) => text)).toEqual(["hold", "saved"]);
+			finish.resolve();
+			await stop;
+			if (outcome === "second stop") {
+				expect(await Promise.race([preparing.promise.then(() => "preparing"), reply])).toBe("preparing");
+				await worker.abort();
+				prepared.resolve();
+				await resumed.promise;
+				expect(await reply).toMatchObject({ success: false, code: "input_not_delivered" });
+			} else if (outcome === "no auth") {
+				expect(await reply).toMatchObject({ success: false, error: expect.stringContaining("No API key found") });
+			} else expect(await reply).toMatchObject({ success: true, data: { disposition: "queued" } });
+			await worker.wait();
+			const called = inputs.mock.calls.map(([text]) => text);
+			expect(called).toEqual(["hold", "saved", "resume"]);
+			if (outcome === "ready") {
+				expect(markers).toEqual([[], []]);
+				expect(users(worker.root)).toEqual(["hold", "saved", "resume"]);
+			} else {
+				expect(markers).toEqual([]);
+				expect(model.requests).toEqual(["hold"]);
+				expect(users(worker.root)).toEqual(["hold"]);
+				expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+			}
+		} finally {
+			finish.resolve();
+			prepared.resolve();
+			await stop;
+		}
+	},
+);
+
+it("a stop before the scheduled pump answers a held prompt without starting it (#298)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	await openWorkerSession(worker);
+	const reply = worker.prompt("saved");
+	expect(await worker.abort()).toMatchObject({ success: true });
+	expect(await reply).toMatchObject({ success: true, data: { disposition: "queued" } });
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	expect(model.requests).toEqual([]);
+	await worker.prompt("resume");
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["saved", "resume"]);
+});
+
+it("returns the stop error to an RPC prompt deferred by agent_settled (#298)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const settling = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const emit = session.extensionRunner.emit.bind(session.extensionRunner);
+	vi.spyOn(session.extensionRunner, "emit").mockImplementation(async (event) => {
+		if (event.type === "agent_settled") {
+			settling.resolve();
+			await finish.promise;
+		}
+		return emit(event);
+	});
+	try {
+		await worker.prompt("first");
+		await settling.promise;
+		const reply = worker.prompt("late");
+		expect(await worker.abort()).toMatchObject({ success: true });
+		finish.resolve();
+		expect(await reply).toMatchObject({ success: false, error: "Input interrupted before delivery" });
+		await worker.wait();
+		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+		expect(model.requests).toEqual(["first"]);
+		expect(users(worker.root)).toEqual(["first"]);
+	} finally {
+		finish.resolve();
+		await worker.wait();
+	}
+});
+
+it("blocks commands deferred before a user stop but accepts new commands (#298)", async () => {
+	const model = await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "record.ts"),
+		`export default pi => {
+		pi.registerCommand("record", { handler: (text) => pi.appendEntry("command-ran", text) });
+		pi.on("agent_settled", () => { pi.sendUserMessage("/record from extension", { expandPromptTemplates: true }); });
+	};`,
+	);
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const settling = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const emit = session.extensionRunner.emit.bind(session.extensionRunner);
+	vi.spyOn(session.extensionRunner, "emit").mockImplementation(async (event) => {
+		const result = await emit(event);
+		if (event.type === "agent_settled") {
+			settling.resolve();
+			await finish.promise;
+		}
+		return result;
+	});
+	const reported = vi.spyOn(session.extensionRunner, "emitError");
+	const recorded = () =>
+		session.sessionManager
+			.getEntries()
+			.flatMap((entry) => (entry.type === "custom" && entry.customType === "command-ran" ? [entry.data] : []));
+	try {
+		await worker.prompt("first");
+		await settling.promise;
+		const reply = worker.prompt("/record before stop");
+		expect(await worker.abort()).toMatchObject({ success: true });
+		finish.resolve();
+		expect(await reply).toMatchObject({ success: false, error: "Input interrupted before delivery" });
+		expect(reported).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				event: "send_user_message",
+				error: "Input interrupted before delivery",
+			}),
+		);
+		expect(recorded()).toEqual([]);
+		expect(await worker.prompt("/record after stop")).toMatchObject({
+			success: true,
+			data: { disposition: "handled" },
+		});
+		expect(recorded()).toEqual(["after stop"]);
+		expect(model.requests).toEqual(["first"]);
+	} finally {
+		finish.resolve();
+		await worker.wait();
+	}
+});
+
+it("a second stop rejects a resume still in its input hook (#298)", async () => {
+	const model = await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	expect(await worker.abort()).toMatchObject({ success: true });
+	const preparing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const finished = Promise.withResolvers<void>();
+	const hooks = vi.spyOn(session.extensionRunner, "emitInput").mockImplementationOnce(async () => {
+		preparing.resolve();
+		await release.promise;
+		finished.resolve();
+		return { action: "continue" };
+	});
+	const stale = worker.prompt("interrupted resume");
+	try {
+		await preparing.promise;
+		expect(await worker.abort()).toMatchObject({ success: true });
+	} finally {
+		release.resolve();
+		await finished.promise;
+		hooks.mockRestore();
+	}
+	expect(await stale).toMatchObject({ success: false, code: "input_not_delivered" });
+	await worker.wait();
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	expect(model.requests).toEqual([]);
+	expect(await worker.prompt("resume")).toMatchObject({ success: true, data: { disposition: "started" } });
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
+it("a stop during preparation of a selected follow-up prevents its delivery and replay (#253)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const starting = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const emitBeforeAgentStart = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+	const hook = vi
+		.spyOn(session.extensionRunner, "emitBeforeAgentStart")
+		.mockImplementation(async (trigger, options) => {
+			if (trigger.messageType === "user" && trigger.prompt === "late follow-up") {
+				starting.resolve();
+				await release.promise;
+			}
+			return emitBeforeAgentStart(trigger, options);
+		});
+	const runStarted = vi.fn();
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "agent_start") runStarted();
+	});
+	const queued = session.followUp("late follow-up");
+	try {
+		await starting.promise;
+		expect(await queued).toBe("queued");
+		const stopping = worker.abort();
+		release.resolve();
+		expect(await stopping).toMatchObject({ success: true });
+		await worker.wait();
+		expect(model.requests).toEqual([]);
+		expect(runStarted).not.toHaveBeenCalled();
+	} finally {
+		release.resolve();
+		await worker.wait();
+		hook.mockRestore();
+		unsubscribe();
+	}
+	await worker.prompt("resume");
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
+it("appends context-only notes while stopped but holds nextTurn for the next trigger", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	await worker.abort();
+	const note = (text: string) => ({ customType: "test-note", content: text, display: true });
+	const notes = () =>
+		transcript(worker.root).flatMap((message) => (message.role === "custom" ? [message.content] : []));
+	await session.sendCustomMessage(note("next"), { deliverAs: "nextTurn" });
+	await session.sendCustomMessage(note("now"));
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+	expect(notes()).toEqual(["now"]);
+	await worker.prompt("resume");
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+	expect(notes()).toEqual(["now", "next"]);
+});
+
+it("acknowledges repeated stops with no run active (#298)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	await openWorkerSession(worker);
+	for (let stop = 0; stop < 2; stop++) {
+		expect(await worker.abort()).toMatchObject({ success: true, data: { aborted: true } });
+		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	}
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+});
+
+it.each(["stop", "resume"] as const)("a failed %s save does not allow delivery (#298)", async (operation) => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const path = heldPath(worker.root);
+	const rename = fs.renameSync;
+	let fail = false;
+	const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (fail && to === path) throw new Error("held file save failed");
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		await worker.prompt("hold");
+		await model.held;
+		await worker.prompt("saved");
+		fail = operation === "stop";
+		const stopped = await worker.abort();
+		if (operation === "stop") expect(stopped).toMatchObject({ success: false, error: "held file save failed" });
+		else expect(stopped).toMatchObject({ success: true });
+		await worker.wait();
+		expect(transcript(worker.root).at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(users(worker.root)).toEqual(["hold"]);
+		await session.sendUserMessage("held while stopped");
+		if (operation === "resume") {
+			fail = true;
+			expect(await worker.prompt("failed resume")).toMatchObject({ success: false, error: "held file save failed" });
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		}
+		await worker.wait();
+		expect(model.requests).toEqual(["hold"]);
+		fail = false;
+		expect(await worker.abort()).toMatchObject({ success: true });
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		await worker.prompt("resume");
+		await worker.wait();
+		expect(users(worker.root)).toEqual(["hold", "saved", "held while stopped", "resume"]);
+	} finally {
+		fault.mockRestore();
+		syncBuiltinESMExports();
+	}
+});
+
+it("does not clear the pause when prompt preparation fails", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	await worker.abort();
+	const missing = vi.spyOn(session, "model", "get").mockReturnValue(undefined);
+	try {
+		expect(await worker.prompt("no model")).toMatchObject({
+			success: false,
+			error: expect.stringContaining("No model selected"),
+		});
+	} finally {
+		missing.mockRestore();
+	}
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	expect(await worker.prompt("resume")).toMatchObject({ success: true, data: { disposition: "started" } });
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
 it.each(["schema mismatch", "duplicate ID"] as const)("opens after quarantining held file: %s", async (kind) => {
 	const model = await localModel();
 	const worker = workerFixture();
@@ -1014,6 +1653,403 @@ function nextTurnNote(content: string) {
 		message: { customType: "queued-note", content, display: false },
 	} as const;
 }
+
+async function queuedAuthFixture() {
+	const faux = fauxProvider();
+	const provider = faux.getModel().provider;
+	const agentDir = join(dir, "a");
+	const authPath = join(agentDir, "auth.json");
+	writeFileSync(authPath, JSON.stringify({ [provider]: { type: "api_key", key: "queued-test-key" } }));
+	const modelRuntime = await ModelRuntime.create({ authPath, modelsPath: null });
+	modelRuntime.registerNativeProvider({
+		...faux.provider,
+		auth: {
+			apiKey: {
+				name: "Faux key",
+				resolve: async ({ credential }) => (credential ? { auth: { apiKey: credential.key } } : undefined),
+			},
+		},
+	});
+	await modelRuntime.refresh({ providers: [provider], allowNetwork: false });
+	mkdirSync(join(agentDir, "extensions"));
+	writeFileSync(
+		join(agentDir, "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+	const descriptor = { activeSessionId: "queued-auth", cwd: dir, sessionPath: join(dir, "queued-auth.jsonl") };
+	async function open(mode: "create" | "reopen") {
+		const hosted = await openHostedSession({
+			descriptor,
+			agentDir,
+			modelRuntime,
+			selection: { model: faux.getModel() },
+			mode,
+		});
+		cleanups.push(() => hosted.close("restart"));
+		return hosted;
+	}
+	return { faux, provider, descriptor, open, modelRuntime, ...(await open("create")) };
+}
+
+it.each(["finish", "restart", "user-stop"] as const)(
+	"hands an earlier preparing resume to the run before %s (#298)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const bind = DaemonInput.prototype.bind;
+		vi.spyOn(DaemonInput.prototype, "bind").mockImplementationOnce(function (this: DaemonInput, port) {
+			bind.call(this, {
+				...port,
+				run(inputs, valid) {
+					if (inputs[0]?.type === "user" && inputs[0].text === "first") selected.resolve();
+					return port.run(inputs, valid);
+				},
+			});
+		});
+		const { faux, descriptor, session, inputController, close, open } = await queuedAuthFixture();
+		faux.setResponses([
+			fauxAssistantMessage("warm"),
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+		]);
+		await session.prompt("warm");
+		await inputController.waitForIdle();
+		await session.abort({ reason: "user-stop" });
+		inputController.savePause(true);
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const emitInput = session.extensionRunner.emitInput.bind(session.extensionRunner);
+		const prepare = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (...args) => {
+			if (args[0] === "first") {
+				preparing.resolve();
+				await release.promise;
+			}
+			return emitInput(...args);
+		});
+		const rejected = vi.spyOn(inputController, "notDelivered");
+		const preflightResult = vi.fn();
+		const first = session.prompt("first", { source: "rpc", preflightResult }).then(
+			() => ({ disposition: preflightResult.mock.calls[0]?.[0] }),
+			(error: unknown) => ({ error }),
+		);
+		let closing: Promise<void> | undefined;
+		try {
+			await preparing.promise;
+			await session.prompt("second");
+			await selected.promise;
+			if (ending === "restart") closing = close("restart");
+			if (ending === "user-stop") {
+				await session.abort({ reason: "user-stop" });
+				inputController.savePause(true);
+			}
+			// Once the run took first, suspension must let the run settle it or retain it for restart.
+			expect(rejected).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await inputController.waitForIdle();
+			await closing;
+		}
+		expect(prepare.mock.calls.map(([text]) => text)).toEqual(["first", "second"]);
+		if (ending === "user-stop") {
+			expect(await first).toEqual({
+				error: expect.objectContaining({ message: "Input interrupted before delivery" }),
+			});
+			expect(preflightResult).not.toHaveBeenCalled();
+			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual({ paused: true });
+			expect(users(descriptor)).toEqual(["warm"]);
+			expect(faux.state.callCount).toBe(1);
+			return;
+		}
+		if (ending === "restart") {
+			expect(await first).toEqual({ disposition: "queued" });
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("queued");
+			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toMatchObject([
+				{ input: { text: "first" } },
+				{ input: { text: "second" } },
+			]);
+			const reopened = await open("reopen");
+			await reopened.inputController.waitForIdle();
+		} else {
+			expect(await first).toEqual({ disposition: "started" });
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
+		}
+		expect(users(descriptor)).toEqual(["warm", "first", "second"]);
+		expect(faux.state.callCount).toBe(3);
+	},
+);
+
+it.each(["taken", "still queued", "save fails"] as const)(
+	"answers a normal daemon prompt at restart when %s (#298)",
+	async (outcome) => {
+		const model = await localModel();
+		writeFileSync(
+			join(dir, "a", "extensions", "observe-input.ts"),
+			'export default pi => { pi.on("input", () => {}); };',
+		);
+		const worker = workerFixture();
+		const session = await openWorkerSession(worker);
+		expect(await worker.prompt("warm")).toMatchObject({ success: true });
+		await worker.wait();
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const emitInput = session.extensionRunner.emitInput.bind(session.extensionRunner);
+		const hook = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (...args) => {
+			preparing.resolve();
+			await release.promise;
+			return emitInput(...args);
+		});
+		const rename = fs.renameSync;
+		const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (outcome === "save fails" && to === heldPath(worker.root)) throw new Error("held file save failed");
+			rename(from, to);
+		});
+		syncBuiltinESMExports();
+		const reply = worker.prompt("pending");
+		try {
+			if (outcome !== "still queued") {
+				expect(await Promise.race([preparing.promise.then(() => "preparing"), reply])).toBe("preparing");
+			}
+			const closing = worker.close();
+			release.resolve();
+			const closed = await closing;
+			expect(hook).toHaveBeenCalledTimes(outcome === "still queued" ? 0 : 1);
+			if (outcome === "taken") {
+				expect(await reply).toMatchObject({ success: true, data: { disposition: "queued" } });
+			} else expect(await reply).toMatchObject({ success: false, error: "Session disposed" });
+			if (outcome === "save fails") {
+				expect(closed).toMatchObject({ success: false, error: expect.stringContaining("held file save failed") });
+				expect(existsSync(heldPath(worker.root))).toBe(false);
+			} else {
+				expect(closed).toMatchObject({ success: true });
+				expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toMatchObject([
+					{ input: { text: "pending" } },
+				]);
+			}
+		} finally {
+			release.resolve();
+			fault.mockRestore();
+			syncBuiltinESMExports();
+			hook.mockRestore();
+		}
+		const reopened = workerFixture(worker.root.sessionPath);
+		await openWorkerSession(reopened, "reopen");
+		await reopened.wait();
+		const expected = outcome === "save fails" ? ["warm"] : ["warm", "pending"];
+		expect(model.requests).toEqual(expected);
+		expect(users(worker.root)).toEqual(expected);
+	},
+);
+
+it("uses replacement credentials for a queued follow-up (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const keys: (string | undefined)[] = [];
+	faux.setResponses([
+		async (_context, options) => {
+			keys.push(options?.apiKey);
+			entered.resolve();
+			await release.promise;
+			return fauxAssistantMessage("first reply");
+		},
+		(_context, options) => {
+			keys.push(options?.apiKey);
+			return fauxAssistantMessage("queued reply");
+		},
+	]);
+	const first = session.prompt("first");
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), first.then(() => "finished")])).toBe("entered");
+		expect(await session.followUp("queued")).toBe("queued");
+		await modelRuntime.setRuntimeApiKey(provider, "replacement-test-key");
+	} finally {
+		release.resolve();
+		await first;
+		await inputController.waitForIdle();
+	}
+	expect(keys).toEqual(["queued-test-key", "replacement-test-key"]);
+	expect(users(descriptor)).toEqual(["first", "queued"]);
+	expect(session.getLastAssistantText()).toBe("queued reply");
+});
+
+it("records each queued prompt refused after credentials are removed and delivers its held note later (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	faux.setResponses([
+		async () => {
+			entered.resolve();
+			await release.promise;
+			return fauxAssistantMessage("first reply");
+		},
+	]);
+	const input = vi.spyOn(session.extensionRunner, "emitInput");
+	const starting = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
+	const first = session.prompt("first");
+	let note: ReturnType<DaemonInput["admit"]>;
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), first.then(() => "finished")])).toBe("entered");
+		for (const text of ["held user input", "second held input"]) {
+			const disposition = vi.fn();
+			await session.prompt(text, { source: "rpc", streamingBehavior: "followUp", preflightResult: disposition });
+			expect(disposition).toHaveBeenCalledExactlyOnceWith("queued");
+		}
+		note = inputController.admit(nextTurnNote("held note"));
+		await modelRuntime.logout(provider);
+	} finally {
+		release.resolve();
+		await first;
+		await inputController.waitForIdle();
+	}
+	expect(faux.state.callCount).toBe(1);
+	expect(starting).toHaveBeenCalledTimes(1);
+	expect(input.mock.calls.map(([text]) => text)).toEqual(["first", "held user input", "second held input"]);
+	const refusedReply = {
+		role: "assistant",
+		stopReason: "error",
+		provider,
+		model: faux.getModel().id,
+		errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+	};
+	expect(transcript(descriptor).slice(-4)).toMatchObject([
+		{ role: "user", content: [{ type: "text", text: "held user input" }] },
+		refusedReply,
+		{ role: "user", content: [{ type: "text", text: "second held input" }] },
+		refusedReply,
+	]);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toEqual([]);
+
+	await modelRuntime.setRuntimeApiKey(provider, "replacement-test-key");
+	faux.setResponses([fauxAssistantMessage("resume reply")]);
+	await session.prompt("new trigger");
+	await inputController.waitForIdle();
+	await expect(note.completed).resolves.toBeUndefined();
+	expect(users(descriptor)).toEqual(["first", "held user input", "second held input", "new trigger"]);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toMatchObject([
+		{ content: "held note" },
+	]);
+});
+
+function queuedCustomTrigger(content: string) {
+	return {
+		type: "custom",
+		triggerTurn: true,
+		message: { customType: "queued-trigger", content, display: true },
+	} as const;
+}
+
+it("does not count a recovered extension prompt as outside input at the compaction limit (#251)", async () => {
+	const { faux, descriptor, close, open } = await queuedAuthFixture();
+	await close("restart");
+	const saved = heldPrompt("extension prompt");
+	writeFileSync(heldPath(descriptor), JSON.stringify([{ ...saved, input: { ...saved.input, source: "extension" } }]));
+	const bind = AgentSession.prototype.bindExtensions;
+	vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		...args
+	) {
+		await bind.apply(this, args);
+		// Seed the exhausted budget before the next request makes the cutoff decision.
+		Object.assign(this, { _unproductiveThresholdCompactions: 3 });
+	});
+	faux.setResponses([fauxAssistantMessage("unexpected continuation")]);
+	const reopened = await open("reopen");
+	await reopened.inputController.waitForIdle();
+	expect(users(descriptor)).toEqual(["extension prompt"]);
+	expect(faux.state.callCount).toBe(0);
+});
+
+it("a user stop during run-start auth prevents even the start hook (#251)", async () => {
+	const { faux, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	vi.spyOn(modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+	vi.spyOn(modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+		entered.resolve();
+		await release.promise;
+		return { type: "api_key" };
+	});
+	const starting = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
+	const ticket = inputController.admit(queuedCustomTrigger("interrupted"));
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")])).toBe(
+			"entered",
+		);
+		await session.abort({ reason: "user-stop" });
+		inputController.savePause(true);
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
+	await expect(ticket.completed).rejects.toThrow("Input interrupted before delivery");
+	expect(starting).not.toHaveBeenCalled();
+	expect(faux.state.callCount).toBe(0);
+	expect(transcript(descriptor)).toEqual([]);
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual({ paused: true });
+});
+
+it("retains a selected row when restart interrupts a rejected auth check (#251)", async () => {
+	const { faux, descriptor, inputController, session, modelRuntime, close, open } = await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	vi.spyOn(modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+	vi.spyOn(modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+		entered.resolve();
+		await release.promise;
+		throw new Error("auth failed during restart");
+	});
+	const input = queuedCustomTrigger("restart-held trigger");
+	const ticket = inputController.admit(input);
+	try {
+		expect(await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")])).toBe(
+			"entered",
+		);
+		const closing = close("restart");
+		release.resolve();
+		await closing;
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toMatchObject([{ input }]);
+	faux.setResponses([fauxAssistantMessage("restored reply")]);
+	const reopened = await open("reopen");
+	await reopened.recovered[0].ticket.completed;
+	await reopened.inputController.waitForIdle();
+	expect(faux.state.callCount).toBe(2);
+	expect(transcript(descriptor).filter((message) => message.role === "custom")).toMatchObject([
+		{ content: "restart-held trigger" },
+	]);
+});
+
+it("records a recovered custom trigger and its missing-credentials error on reopen (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime, close, open } =
+		await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	await close("restart");
+	const input = queuedCustomTrigger("recovered trigger");
+	writeFileSync(heldPath(descriptor), JSON.stringify([{ kind: "local", id: "saved-trigger", input }]));
+	await modelRuntime.logout(provider);
+	const reopened = await open("reopen");
+	expect(reopened.recovered.map((row) => row.input)).toEqual([input]);
+	await reopened.recovered[0].ticket.completed;
+	await reopened.inputController.waitForIdle();
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual([]);
+	expect(faux.state.callCount).toBe(1);
+	expect(transcript(descriptor).slice(-2)).toMatchObject([
+		{ role: "custom", content: "recovered trigger" },
+		{
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: expect.stringContaining(`No API key found for ${provider}`),
+		},
+	]);
+});
 
 it("recovers one saved note and one model-context copy after a committed append failure (#211)", async () => {
 	const faux = fauxProvider();
@@ -1103,16 +2139,81 @@ it("recovers one saved note and one model-context copy after a committed append 
 	await expect(ticket.completed).resolves.toBeUndefined();
 });
 
-it("logs recovered input preparation failure without replay", async () => {
+it("records a recovered user prompt and its missing-credentials error without a run (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime, close, open } =
+		await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	await close("restart");
+	writeFileSync(heldPath(descriptor), JSON.stringify([heldPrompt("saved user prompt")]));
+	writeFileSync(
+		join(dir, "a", "extensions", "record-recovery.ts"),
+		`export default pi => {
+		pi.on("input", ({ text }) => { pi.appendEntry("input-seen", text); });
+		pi.on("before_agent_start", () => { pi.appendEntry("start-seen", null); });
+	};`,
+	);
+	await modelRuntime.logout(provider);
+
+	const reopened = await open("reopen");
+	await reopened.inputController.waitForIdle();
+	const noKey = `No API key found for ${provider}`;
+	expect(transcript(descriptor).slice(-2)).toMatchObject([
+		{ role: "user", content: [{ type: "text", text: "saved user prompt" }] },
+		{ role: "assistant", stopReason: "error", errorMessage: expect.stringContaining(noKey) },
+	]);
+	await expect(reopened.recovered[0].ticket.completed).resolves.toBeUndefined();
+	await expect(reopened.session.prompt("fresh user prompt")).rejects.toThrow(noKey);
+	await reopened.inputController.waitForIdle();
+	expect(users(descriptor)).toEqual(["first", "saved user prompt"]);
+	expect(
+		reopened.session.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && ["input-seen", "start-seen"].includes(entry.customType)),
+	).toMatchObject([
+		{ customType: "input-seen", data: "saved user prompt" },
+		{ customType: "input-seen", data: "fresh user prompt" },
+	]);
+	expect(faux.state.callCount).toBe(1);
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual([]);
+});
+
+it("restores the recorded model after a refusal while credentials were unavailable (#251)", async () => {
+	const model = await localModel();
+	const modelsPath = join(dir, "a", "models.json");
+	const configured = JSON.parse(readFileSync(modelsPath, "utf8"));
+	configured.providers.local.models.push({ id: "original" });
+	writeFileSync(modelsPath, JSON.stringify(configured));
 	const worker = workerFixture();
-	const path = makeTranscript(worker);
-	writeFileSync(path, JSON.stringify([heldPrompt("no model available")]));
-	const error = vi.spyOn(console, "error");
-	expect(await worker.open("reopen")).toMatchObject({ success: true });
+	const session = await openWorkerSession(worker);
+	const original = session.modelRuntime.getModel("local", "original");
+	if (!original) throw new Error("Missing original test model");
+	await session.setModel(original);
+	await worker.prompt("first");
 	await worker.wait();
-	expect(error).toHaveBeenCalledWith(expect.stringMatching(/Recovered input held-id failed: .*model/i));
-	expect(users(worker.root)).toEqual([]);
-	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+	expect(await worker.close()).toMatchObject({ success: true });
+
+	const { apiKey: _key, ...withoutCredentials } = configured.providers.local;
+	writeFileSync(modelsPath, JSON.stringify({ providers: { local: withoutCredentials } }));
+	const input = queuedCustomTrigger("saved trigger");
+	writeFileSync(heldPath(worker.root), JSON.stringify([{ kind: "local", id: "saved-trigger", input }]));
+	const unavailable = workerFixture(worker.root.sessionPath);
+	const offline = await openWorkerSession(unavailable, "reopen");
+	await unavailable.wait();
+	expect(offline.model).toMatchObject({ provider: "unknown", id: "unknown" });
+	const refused = transcript(worker.root).slice(-2);
+	expect(await unavailable.close()).toMatchObject({ success: true });
+
+	writeFileSync(modelsPath, JSON.stringify(configured));
+	const restored = workerFixture(worker.root.sessionPath);
+	const reopened = await openWorkerSession(restored, "reopen");
+	expect(reopened.model).toMatchObject({ provider: "local", id: "original" });
+	expect(refused).toMatchObject([
+		{ role: "custom", content: "saved trigger" },
+		{ role: "assistant", stopReason: "error", provider: "local", model: "original" },
+	]);
+	expect(model.requests).toEqual(["first"]);
 });
 
 it("reports a missing transcript with the original reopen error", async () => {
@@ -1141,12 +2242,100 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 	const lease = acquireSessionLease(join(dir, "input.jsonl"));
 	cleanups.push(() => lease.release());
 	const controller = createController(port);
+	controller.loadPause(lease);
 	const messages = () =>
 		JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
 			(item: { input: { text: string } }) => item.input.text,
 		);
 	return { lease, controller, messages };
 }
+
+it.each(["delivery", "restart"] as const)("answers a preparing steer at turn_end before %s (#298)", async (ending) => {
+	const preparing = Promise.withResolvers<boolean>();
+	const selected = Promise.withResolvers<SessionInput>();
+	const steer = { type: "user", text: "steer", behavior: "steer" } as const;
+	const f = controllerFixture({
+		async inject([input]) {
+			selected.resolve(input);
+			await preparing.promise;
+			if (ending === "delivery") f.controller.delivered(input);
+		},
+		async run([input], valid) {
+			f.controller.started([input]);
+			f.controller.delivered(input);
+			await f.controller.drain("turn_end");
+			return valid();
+		},
+	});
+	f.controller.suspend("user-stop");
+	f.controller.savePause(true);
+	f.controller.admit({ type: "user", text: "held", behavior: "followUp" });
+	const ticket = f.controller.admit(steer, () => preparing.promise);
+	f.controller.admit({ type: "user", text: "resume", behavior: "prompt" }, async () => true);
+	try {
+		expect(await selected.promise).toBe(steer);
+		const beforePreparationEnds = Promise.resolve().then(() => "still preparing");
+		expect(await Promise.race([ticket.accepted, beforePreparationEnds])).toBe("queued");
+		if (ending === "restart") f.controller.suspend("restart");
+	} finally {
+		preparing.resolve(true);
+		await f.controller.waitForIdle();
+	}
+	if (ending === "restart") {
+		f.controller.hold(f.lease);
+		expect(f.messages()).toEqual(["steer", "resume"]);
+		f.controller.suspend("dispose");
+	} else await expect(ticket.delivered).resolves.toBeUndefined();
+});
+
+it("keeps an unanswered recovered row through another restart (#298)", async () => {
+	const run = vi.fn<SessionInputPort["run"]>();
+	const f = controllerFixture({ run });
+	const saved = heldPrompt("recovered", "recovered-id");
+	writeFileSync(heldPath(f.lease), JSON.stringify([{ ...saved, input: { ...saved.input, behavior: "prompt" } }]));
+	const [recovered] = f.controller.recover(f.lease);
+	// Restart before the scheduled pump can select the recovered row.
+	f.controller.suspend("restart");
+	await f.controller.waitForIdle();
+	f.controller.hold(f.lease);
+	f.controller.suspend("dispose");
+	await expect(recovered.ticket.accepted).rejects.toThrow("Session disposed");
+	expect(f.messages()).toEqual(["recovered"]);
+	expect(run).not.toHaveBeenCalled();
+	const replayed: SessionInput[] = [];
+	const reopened = createController({
+		async run(inputs) {
+			replayed.push(...inputs);
+			reopened.started(inputs);
+			for (const input of inputs) reopened.delivered(input);
+			return true;
+		},
+	});
+	const [restored] = reopened.recover(f.lease);
+	await restored.ticket.completed;
+	expect(replayed.map((input) => input.type === "user" && input.text)).toEqual(["recovered"]);
+});
+
+it("answers a prepared resume as queued if its port became busy (#298)", async () => {
+	const prepare = Promise.withResolvers<boolean>();
+	const run = vi.fn<SessionInputPort["run"]>();
+	let busy = false;
+	const f = controllerFixture({ busy: () => busy, run });
+	f.controller.suspend("user-stop");
+	f.controller.savePause(true);
+	const ticket = f.controller.admit({ type: "user", text: "resume", behavior: "prompt" }, () => prepare.promise);
+	try {
+		busy = true;
+		prepare.resolve(true);
+		await expect(ticket.accepted).resolves.toBe("queued");
+		expect(run).not.toHaveBeenCalled();
+		f.controller.suspend("user-stop");
+		f.controller.hold(f.lease);
+		expect(f.messages()).toEqual(["resume"]);
+	} finally {
+		f.controller.suspend("dispose");
+	}
+});
 
 it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
 	"keeps only unwritten next-turn notes in order after %s (#211)",
@@ -1189,10 +2378,10 @@ it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
 		finish.resolve();
 		await f.controller.waitForIdle();
 		expect(runs).toBe(1);
-		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" }, async () => true);
+		await firstTicket.completed;
 		await f.controller.waitForIdle();
 		expect(written).toEqual(["first", "second", "later"]);
-		await firstTicket.completed;
 		expect(runs).toBe(2);
 	},
 );
@@ -1341,10 +2530,10 @@ it.each(["stopped commit", "stopped throw", "live handled trigger"] as const)(
 		expect(run.mock.calls[1][0]).toContain(note);
 		expect(f.controller.queuedCount).toBe(1);
 		expect(completion).not.toHaveBeenCalled();
-		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" }, async () => true);
+		await expect(ticket.completed).resolves.toBeUndefined();
 		await f.controller.waitForIdle();
 		expect(written).toEqual([note]);
-		await expect(ticket.completed).resolves.toBeUndefined();
 		expect(run).toHaveBeenCalledTimes(3);
 	},
 );
@@ -1462,17 +2651,24 @@ it("restores the file if synchronous submission fails after a durable dequeue", 
 	expect(readFileSync(path, "utf8")).toBe(data);
 });
 
-it("durably removes an input before its synchronous submission", () => {
+it("durably removes an input before submission and logs a preparation failure without replay", async () => {
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	const run = vi.fn<SessionInputPort["run"]>().mockRejectedValue(new Error("Input preparation failed"));
 	const f = controllerFixture({
 		busy: () => {
 			expect(f.messages()).toEqual([]);
-			return true;
+			return false;
 		},
+		run,
 	});
 	const path = `${f.lease.sessionPath}.held-inputs.json`;
 	writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
 	f.controller.recover(f.lease);
+	await f.controller.waitForIdle();
 	expect(f.messages()).toEqual([]);
+	expect(f.controller.recover(f.lease)).toEqual([]);
+	expect(run).toHaveBeenCalledTimes(1);
+	expect(error).toHaveBeenCalledExactlyOnceWith("Recovered input held-id failed: Error: Input preparation failed");
 });
 
 // ---------------------------------------------------------------------------
@@ -1732,7 +2928,7 @@ class AdmitLocalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 		m.queue.push(item);
 		tryStartRunInModel(m);
 
-		const ticket = r.controller.admit(input);
+		const ticket = r.controller.admit(input, this.behavior === "prompt" ? async () => true : undefined);
 		void ticket.completed.catch(() => {});
 		void ticket.delivered.catch(() => {});
 		if (!wasActive) await waitForPortOrIdle(r);
@@ -1978,6 +3174,7 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 			// Pre-existing bug tracked in peterkc/prime-agent#249: input.ts checks `a === trigger`,
 			// so unwritten injected broker steers are deleted without rejecting delivered().
 			rejectBroker(active.trigger);
+			if (active.epoch !== m.epoch) for (const inj of active.injected) rejectBroker(inj);
 		} else if (this.outcome === "interrupted") {
 			chargeMiss = false;
 			run.resolve(false);
@@ -1995,7 +3192,7 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 
 		const requeuedNotes: ModelItem[] = [];
 		for (const note of active.notes) {
-			if (note.written) continue;
+			if (note.written || (note.started && active.epoch !== m.epoch)) continue;
 			if (chargeMiss && active.epoch === m.epoch) {
 				if (note.missedNextTurn) continue;
 				note.missedNextTurn = true;
@@ -2041,6 +3238,10 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const { lease } = this;
 		const oldController = r.controller;
 		const oldRun = r.port.getActiveRun();
+		const cancelledByStop =
+			m.active && m.active.epoch !== m.epoch
+				? new Set([m.active.trigger, ...m.active.injected, ...m.active.notes.filter((note) => note.started)])
+				: undefined;
 
 		// Match production worker restart order: suspend, settle active run, waitForIdle, then hold.
 		oldController.suspend("restart");
@@ -2071,7 +3272,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const raw = JSON.parse(readFileSync(heldPath(lease), "utf8")) as
 			| { paused: true }
 			| Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
-		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written);
+		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written && !cancelledByStop?.has(it));
 		if (m.paused && expectedLocal.length === 0) {
 			expect(raw).toEqual({ paused: true });
 		} else {
@@ -2092,6 +3293,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const nextController = createController(nextPort.portOverrides);
 		r.controller = nextController;
 		r.port = nextPort;
+		r.controller.loadPause(lease);
 		r.controller.recover(lease);
 
 		m.queue = expectedLocal.map((it) => ({
@@ -2129,11 +3331,12 @@ describe("DaemonInput stateful reference-model verification", () => {
 		fc.constant(new UserStopCmd()),
 	];
 
-	function initModelSystem(): DaemonInputSystem {
+	function initModelSystem(lease: SessionLease): DaemonInputSystem {
 		const deliveredTags = new Set<string>();
 		const replayedTags: string[] = [];
 		const port = createControlledPort(deliveredTags, replayedTags);
 		const controller = createController(port.portOverrides);
+		controller.loadPause(lease);
 		return {
 			controller,
 			port,
@@ -2146,10 +3349,14 @@ describe("DaemonInput stateful reference-model verification", () => {
 
 	it("preserves queue, custody, pause, retry, and heartbeat invariants across in-memory interleavings", async () => {
 		const commands = fc.commands(memoryCommands, { maxCommands: 30, size: "max" });
+		const lease = acquireSessionLease(join(dir, "fc-memory.jsonl"));
+		cleanups.push(() => lease.release());
+		vi.spyOn(fs, "fsyncSync").mockImplementation(() => {});
+		syncBuiltinESMExports();
 
 		await fc.assert(
 			fc.asyncProperty(commands, async (cmds) => {
-				const sys = initModelSystem();
+				const sys = initModelSystem(lease);
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),
@@ -2176,7 +3383,7 @@ describe("DaemonInput stateful reference-model verification", () => {
 			fc.asyncProperty(commands, async (cmds) => {
 				rmSync(held, { force: true });
 				rmSync(`${held}.rejected`, { force: true });
-				const sys = initModelSystem();
+				const sys = initModelSystem(lease);
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),

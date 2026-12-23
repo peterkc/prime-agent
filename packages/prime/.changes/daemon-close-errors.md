@@ -1,0 +1,1 @@
+- Fixed `daemon kill`, `restart` and `stop` to return an error, after closing the session, when the session did not close in time, its worker exited before it confirmed the close, or its final Python snapshot was skipped because an older snapshot is in the way.

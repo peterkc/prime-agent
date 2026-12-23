@@ -557,13 +557,14 @@ describe("authenticated standalone broker", () => {
 			expect(statSync(path).mode & 0o777).toBe(0o600);
 			const reopened = (await request({ type: "create", cwd: root, sessionPath })) as typeof rootSession;
 			await reoffered.promise;
-			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
 			await request({ type: "wait_for_idle", activeSessionId: reopened.activeSessionId });
 			expect(model.requests).toEqual([]);
 			expect(entriesFor(sessionPath, receipt.cotalId)).toEqual([]);
 			expect(acks).toEqual([]);
 			expect(snapshot).toEqual({ paused: true });
 			await request({ type: "prompt", activeSessionId: reopened.activeSessionId, message: "resume" });
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
 			expect(await acked.promise).toBeGreaterThan(1);
 			await request({ type: "wait_for_idle", activeSessionId: reopened.activeSessionId });
 			expect(entriesFor(sessionPath, receipt.cotalId)).toHaveLength(1);
@@ -1352,7 +1353,7 @@ process.disconnect();`,
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
 		});
 
-		it("restarts when a worker exits during parked teardown", async () => {
+		it("reports a failed restart when a worker exits during parked teardown, then restarts", async () => {
 			const activeSessionId = target.activeSessionId;
 			await request({ type: "wait_for_idle", activeSessionId });
 			const restarted = request({ type: "restart", activeSessionId });
@@ -1365,7 +1366,15 @@ process.disconnect();`,
 			} finally {
 				releaseStop();
 			}
-			expect(await restarted).toMatchObject({ activeSessionId, state: "running" });
+			await expect(restarted).rejects.toMatchObject({
+				code: "command_result_uncertain",
+				message: `Session ${activeSessionId} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`,
+			});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			expect(await request({ type: "restart", activeSessionId })).toMatchObject({
+				activeSessionId,
+				state: "running",
+			});
 			const result = await mesh.send("sender", owner, "target", "after parked teardown", {});
 			expect(await received.promise).toBe(result.cotalId);
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
@@ -3278,7 +3287,8 @@ it("preserves exact-case native selection of siblings", async () => {
 	expect(upper).not.toHaveBeenCalled();
 });
 
-it.each(["idle", "routed", "reoffered"] as const)("#372 Cotal custody after cutoff: %s", async (arrival) => {
+const cutoffArrivals = ["idle", "routed", "reoffered", "user-stopped"] as const;
+it.each(cutoffArrivals)("#372 Cotal custody after cutoff: %s", async (arrival) => {
 	vi.stubEnv(ENV_AGENT_DIR, root);
 	writeFileSync(join(root, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
 	const faux = fauxProvider({ provider: "faux-cotal-cutoff", models: [{ id: "echo", ...cutoffModel }] });
@@ -3287,7 +3297,8 @@ it.each(["idle", "routed", "reoffered"] as const)("#372 Cotal custody after cuto
 		modelsPath: join(root, "models.json"),
 	});
 	modelRuntime.registerNativeProvider(faux.provider);
-	const fixture = cutoffFixture(root, root, faux, arrival !== "idle", cleanups);
+	const routed = arrival === "routed" || arrival === "reoffered";
+	const fixture = cutoffFixture(root, root, faux, routed, cleanups);
 	const path = join(root, "receiver.jsonl");
 	const options = {
 		descriptor: { activeSessionId: "receiver", sessionPath: path, cwd: root, name: "receiver" },
@@ -3324,7 +3335,7 @@ it.each(["idle", "routed", "reoffered"] as const)("#372 Cotal custody after cuto
 	await fixture.bind(target);
 	fixture.resumeBy(marker);
 	let acknowledged: Promise<void> | undefined;
-	if (arrival !== "idle")
+	if (routed)
 		beforeFourthCompaction(fixture, async () => {
 			acknowledged = offer();
 			expect(target.inputController.queuedCount).toBe(1);
@@ -3332,10 +3343,28 @@ it.each(["idle", "routed", "reoffered"] as const)("#372 Cotal custody after cuto
 			expect(acks).toEqual([]);
 		});
 	await target.session.prompt("Read all three files before answering.");
-	if (arrival === "idle") {
+	if (!routed) {
 		fixture.assertCutoff();
 		expect(fixture.requests).toHaveLength(6);
+		if (arrival === "user-stopped") {
+			await target.session.abort({ reason: "user-stop" });
+			target.inputController.savePause(true);
+		}
 		acknowledged = offer();
+		if (arrival === "user-stopped") {
+			await target.inputController.waitForIdle();
+			expect(fixture.requests).toHaveLength(6);
+			expect(entriesFor(path, id)).toEqual([]);
+			expect(acks).toEqual([]);
+			await target.session.prompt("explicit resume");
+			await acknowledged;
+			await target.inputController.waitForIdle();
+			const firstAfterResume = JSON.stringify(fixture.requests[6].context.messages);
+			expect(firstAfterResume).toContain(marker);
+			expect(firstAfterResume).not.toContain("explicit resume");
+			expect(entriesFor(path, id)).toHaveLength(1);
+			return;
+		}
 	}
 	await acknowledged;
 	await target.inputController.waitForIdle();

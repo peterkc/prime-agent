@@ -1,0 +1,1 @@
+- Fixed queued daemon input starting after its model or credentials became unavailable. The session keeps each refused prompt with an error reply ([#251](https://github.com/peterkc/prime-agent/issues/251)).

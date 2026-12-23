@@ -1884,7 +1884,14 @@ export class ReplKernelManager {
 			]);
 			if (timeout) globalThis.clearTimeout(timeout);
 			if (!queueSettled) throw new Error("Final kernel snapshot timed out waiting for executions");
-			await this.captureSnapshot({ executionTimeoutMs: SNAPSHOT_EXECUTION_TIMEOUT_MS, final: true });
+			const saved = await this.captureSnapshot({ executionTimeoutMs: SNAPSHOT_EXECUTION_TIMEOUT_MS, final: true });
+			// A blocked write returns no result instead of failing, but the namespace is lost all the same.
+			// A pending restore also returns no result, and then the blocked flag may name a file that is gone.
+			if (!saved && this.snapshotWriteBlocked && !this.pendingRestore) {
+				throw new Error(
+					`Final kernel snapshot was not written; move the previous snapshot at ${this.options.snapshot.path} so that later snapshots can be saved`,
+				);
+			}
 		} finally {
 			// Reset: a superseding start() can revive this kernel for new work.
 			this.flushingSnapshotForDispose = false;

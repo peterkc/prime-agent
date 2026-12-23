@@ -1,0 +1,1 @@
+- Fixed a failed `daemon create` to close its worker and release its transcript even when the roster cannot be saved, and to save and list a new session only after it opened.

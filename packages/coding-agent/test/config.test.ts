@@ -748,7 +748,7 @@ describe("the location resolver", () => {
 			agent: { path: agent },
 			product: { path: home },
 			project: { path: ".prime/agent" },
-			daemonSocket: join(home, "daemon", "sdk-v1.sock"),
+			daemonSocket: { path: join(home, "daemon", "sdk-v1.sock"), source: "default" },
 			sessionArtifacts: join(agent, "session-artifacts"),
 			harness: join(agent, "harness"),
 			kernelJournals: join(home, "kernel-journals"),
@@ -765,6 +765,39 @@ describe("the location resolver", () => {
 				extensions: { path: join(agent, "extensions") },
 			},
 		});
+	});
+
+	test("selects the daemon socket from the flag, then the environment, then the product home", () => {
+		const variable = "PI_AGENT_DAEMON_SOCKET";
+		vi.stubEnv(variable, undefined);
+		const fallback = join(tempDir!, ".pi-agent", "daemon", "sdk-v1.sock");
+		const fromEnv = join(tempDir!, "env.sock");
+		const fromFlag = join(tempDir!, "flag.sock");
+		const unselected = config.resolveLocations();
+		expect(unselected.daemonSocket).toEqual({ path: fallback, source: "default" });
+		expect(config.locationEnvironment(unselected)[variable]).toBeUndefined();
+		expect(config.getDaemonSocket()).toBe(fallback);
+
+		vi.stubEnv(variable, fromEnv);
+		const environment = config.resolveLocations();
+		expect(environment.daemonSocket).toEqual({ path: fromEnv, source: "environment" });
+		expect(config.locationEnvironment(environment)[variable]).toBe(fromEnv);
+		expect(config.getDaemonSocket()).toBe(fromEnv);
+
+		const flagged = config.resolveLocations({ daemonSocketFlag: fromFlag });
+		expect(flagged.daemonSocket).toEqual({ path: fromFlag, source: "flag" });
+		expect(config.locationEnvironment(flagged)[variable]).toBe(fromFlag);
+		expect(config.getDaemonSocket(fromFlag)).toBe(fromFlag);
+		config.withResolvedLocations(flagged, () => {
+			expect(config.getDaemonSocket()).toBe(fromFlag);
+			expect(config.resolveLocations({ daemonSocketFlag: fromEnv }).daemonSocket.path).toBe(fromEnv);
+		});
+
+		vi.stubEnv(variable, " ");
+		expect(() => config.resolveLocations()).toThrow(variable);
+		expect(() => config.getDaemonSocket()).toThrow(variable);
+		expect(() => config.getDaemonSocket("")).toThrow("--socket");
+		expect(config.getDaemonSocket(fromFlag)).toBe(fromFlag);
 	});
 
 	test("keeps flag winners and explicit layout even at the default pathname", () => {

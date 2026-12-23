@@ -2082,11 +2082,12 @@ await asyncio.sleep(0)
 			process.platform === "win32" ? "Scripts" : "bin",
 			process.platform === "win32" ? "python.exe" : "python",
 		);
+		// Importing mcp here compiles its bytecode in setup, not inside the first timed row of a freshly synced runtime.
 		const baseSiteRes = spawnSync(
 			python,
 			[
 				"-c",
-				"import site, pathlib, rlm; print(site.getsitepackages()[0]); print(pathlib.Path(rlm.__file__).resolve().parents[1])",
+				"import site, pathlib, rlm, mcp; print(site.getsitepackages()[0]); print(pathlib.Path(rlm.__file__).resolve().parents[1])",
 			],
 			{ encoding: "utf8", timeout: 10_000 },
 		);

@@ -533,6 +533,35 @@ describe("AgentSession queue characterization", () => {
 });
 
 describe("native session scheduling", () => {
+	it("queues native follow-up without a new run preflight (#251)", async () => {
+		const { harness, promptPromise, releaseToolExecution, waitForToolStart } = await createWaitingHarness();
+		const { session } = harness;
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth");
+		try {
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("first done"),
+				fauxAssistantMessage("follow-up done"),
+			]);
+			await Promise.race([waitForToolStart, promptPromise]);
+			check.mockClear().mockRejectedValue(new Error("not configured"));
+			configured.mockReturnValue(false);
+			expect(await session.followUp("native follow-up")).toBe("queued");
+			releaseToolExecution();
+			await promptPromise;
+			expect(getUserTexts(harness)).toEqual(["start", "native follow-up"]);
+			expect(session.getLastAssistantText()).toBe("follow-up done");
+			expect(check).not.toHaveBeenCalled();
+		} finally {
+			releaseToolExecution();
+			check.mockRestore();
+			configured.mockRestore();
+			await promptPromise.catch(() => {});
+			harness.cleanup();
+		}
+	});
+
 	it("emits only pi's custom message fields in JSON event order", async () => {
 		const harness = await createHarness();
 		try {
@@ -652,6 +681,185 @@ describe("host-controlled session input", () => {
 		await entered.promise;
 		return { ...result, running, release };
 	}
+
+	it.each(["removed", "changed", "unchanged"] as const)(
+		"uses the %s model when a queued input starts (#251)",
+		async (state) => {
+			const inputs: string[] = [];
+			const { host, harness, running, release } = await waiting({
+				models: [{ id: "original" }, { id: "replacement" }],
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", ({ text }) => {
+							inputs.push(text);
+						});
+					},
+				],
+			});
+			const pause = host.pause();
+			const { session } = harness;
+			try {
+				expect(await session.followUp("queued input")).toBe("queued");
+				if (state === "removed") {
+					host.followAll = true;
+					expect(await session.followUp("another queued input")).toBe("queued");
+				}
+				const queued = host.pending();
+				const [action] = queued;
+				expect(queued.map(({ input }) => inputText(input))).toEqual(
+					state === "removed" ? ["queued input", "another queued input"] : ["queued input"],
+				);
+				release.resolve();
+				await running;
+
+				const requestedModels: string[] = [];
+				harness.appendResponses([
+					(_context, _options, _state, model) => {
+						requestedModels.push(model.id);
+						return fauxAssistantMessage("queued reply");
+					},
+				]);
+				const missing =
+					state === "removed" ? vi.spyOn(session, "model", "get").mockReturnValue(undefined) : undefined;
+				if (state === "changed") await session.setModel(harness.models[1]);
+				try {
+					pause.release();
+					if (state === "removed") {
+						await Promise.all(queued.map(({ ticket }) => ticket.completed));
+						expect(requestedModels).toEqual([]);
+						expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+						const errorReply = {
+							role: "assistant",
+							stopReason: "error",
+							errorMessage: expect.stringContaining("No model selected"),
+						};
+						expect(harness.sessionManager.buildSessionContext().messages.slice(-4)).toMatchObject([
+							{ role: "user", content: [{ type: "text", text: "queued input" }] },
+							errorReply,
+							{ role: "user", content: [{ type: "text", text: "another queued input" }] },
+							errorReply,
+						]);
+					} else {
+						await action.ticket.completed;
+						expect(requestedModels).toEqual([state === "changed" ? "replacement" : "original"]);
+						expect(getUserTexts(harness)).toEqual(["start", "queued input"]);
+						expect(session.getLastAssistantText()).toBe("queued reply");
+					}
+					expect(inputs).toEqual(
+						state === "removed" ? ["start", "queued input", "another queued input"] : ["start", "queued input"],
+					);
+				} finally {
+					await host.waitForIdle();
+					missing?.mockRestore();
+				}
+			} finally {
+				release.resolve();
+				await running;
+				pause.release();
+				await host.waitForIdle();
+			}
+		},
+	);
+
+	it("reuses a queued input's hook result after restart interrupts preparation auth (#251)", async () => {
+		const inputs: string[] = [];
+		const { harness, host } = await fixture({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", ({ text }) => {
+						inputs.push(text);
+					});
+				},
+			],
+		});
+		const { session } = harness;
+		const entered = deferred();
+		const release = deferred();
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValue(false);
+		const check = vi.spyOn(session.modelRuntime, "checkAuth").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			throw new Error("interrupted auth check");
+		});
+		const ticket = host.admit(user("saved"));
+		try {
+			expect(
+				await Promise.race([entered.promise.then(() => "entered"), ticket.completed.then(() => "finished")]),
+			).toBe("entered");
+			await session.abort({ reason: "restart" });
+		} finally {
+			release.resolve();
+			await host.waitForIdle();
+			check.mockRestore();
+			configured.mockRestore();
+		}
+		expect(getUserTexts(harness)).toEqual([]);
+		harness.setResponses([fauxAssistantMessage("replayed reply")]);
+		host.resume();
+		await ticket.completed;
+		await host.waitForIdle();
+		expect(inputs).toEqual(["saved"]);
+		expect(getUserTexts(harness)).toEqual(["saved"]);
+	});
+
+	it("keeps the compaction hold after a queued trigger fails auth (#251)", async () => {
+		const { harness, host } = await fixture();
+		const { session } = harness;
+		const pause = host.pause();
+		// Seed the state left by a compaction cutoff; only a delivered outside trigger can reset it.
+		Object.assign(session, { _compactionRefusalRecorded: true, _compactionRunHeld: true });
+		const configured = vi.spyOn(session.modelRuntime, "hasConfiguredAuth");
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		try {
+			expect(await session.followUp("refused trigger")).toBe("queued");
+			const [trigger] = host.pending();
+			configured.mockReturnValue(false);
+			check.mockResolvedValue(undefined);
+			pause.release();
+			await trigger.ticket.completed;
+			expect(session.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: expect.stringContaining("No API key found for faux"),
+			});
+
+			const context = host.admit({
+				type: "user",
+				behavior: "followUp",
+				text: "extension context",
+				source: "extension",
+			});
+			await expect(context.delivered).resolves.toBeUndefined();
+			expect(getUserTexts(harness)).toEqual(["refused trigger", "extension context"]);
+			expect(harness.faux.state.callCount).toBe(0);
+		} finally {
+			pause.release();
+			await host.waitForIdle();
+			check.mockRestore();
+			configured.mockRestore();
+		}
+	});
+
+	it("appends a held extension follow-up without checking auth (#251)", async () => {
+		const { harness, host } = await fixture({ withConfiguredAuth: false });
+		const { session } = harness;
+		const pause = host.pause();
+		// A compaction cutoff leaves extension inputs eligible for context-only delivery.
+		Object.assign(session, { _compactionRefusalRecorded: true, _compactionRunHeld: true });
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		try {
+			expect(await session.followUp("extension context", undefined, { source: "extension" })).toBe("queued");
+			pause.release();
+			await host.waitForIdle();
+			expect(getUserTexts(harness)).toEqual(["extension context"]);
+			expect(harness.faux.state.callCount).toBe(0);
+			expect(check).not.toHaveBeenCalled();
+		} finally {
+			pause.release();
+			await host.waitForIdle();
+			check.mockRestore();
+		}
+	});
 
 	it("S1: delivers mid-run steering, follow-up, command, and custom inputs in order", async () => {
 		let extensionApi: ExtensionAPI | undefined;
@@ -1817,19 +2025,20 @@ describe("host-controlled session input", () => {
 	it.each(["before", "after"] as const)(
 		"keeps tool changes made %s the rejected loadout was applied",
 		async (when) => {
+			let prepared = false;
 			const { harness, host } = await fixture({
 				initialActiveToolNames: ["read"],
 				extensionFactories: [
 					(pi) => {
 						pi.on("before_agent_start", () => {
 							if (when === "before") harness.session.setActiveToolsByName(["bash"]);
+							prepared = true;
 						});
 					},
 				],
 			});
-			let validations = 0;
 			const committed = await host.port!.run([user("stale")], () => {
-				if (++validations === 1) return true;
+				if (!prepared) return true;
 				if (when === "after") harness.session.setActiveToolsByName(["bash"]);
 				return false;
 			});
@@ -1911,6 +2120,126 @@ describe("host-controlled session input", () => {
 		await expect(failed.ticket.completed).rejects.toBe(failure);
 	});
 
+	it.each(["turn_start", "message_start", "message_end"] as const)(
+		"drops the taken steering batch after a stop in %s (#253)",
+		async (point) => {
+			const selected = deferred();
+			const releaseTurn = deferred();
+			const ended: string[] = [];
+			async function pauseDelivery() {
+				selected.resolve();
+				await releaseTurn.promise;
+			}
+			const { host, harness, running, release } = await waiting({
+				extensionFactories: [
+					(pi) => {
+						pi.on("turn_start", ({ turnIndex }) => {
+							if (point === "turn_start" && turnIndex === 1) return pauseDelivery();
+						});
+						pi.on("message_start", ({ message }) => {
+							if (point === "message_start" && getMessageText(message) === "first taken") return pauseDelivery();
+						});
+						pi.on("message_end", ({ message }) => {
+							const text = getMessageText(message);
+							if (message.role === "user") ended.push(text);
+							if (point === "message_end" && text === "first taken") return pauseDelivery();
+						});
+					},
+				],
+			});
+			onTestFinished(() => {
+				release.resolve();
+				releaseTurn.resolve();
+			});
+			host.steerAll = true;
+			harness.session.agent.steeringMode = "all";
+			const provider = vi.spyOn(harness.session.agent, "streamFunction");
+			onTestFinished(() => provider.mockRestore());
+			await harness.session.steer("first taken");
+			await harness.session.steer("second taken");
+			release.resolve();
+			await selected.promise;
+			const stopping = harness.session.abort({ reason: "user-stop" });
+			releaseTurn.resolve();
+			await Promise.all([stopping, running]);
+			await host.waitForIdle();
+
+			const persisted = harness.sessionManager.buildSessionContext().messages;
+			expect(persisted.filter((message) => message.role === "user").map(getMessageText)).toEqual(["start"]);
+			expect(getUserTexts(harness)).toEqual(["start"]);
+			expect(provider).not.toHaveBeenCalled();
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(
+				harness
+					.eventsOfType("message_start")
+					.filter(({ message }) => message.role === "user")
+					.map(({ message }) => getMessageText(message)),
+			).toEqual(point === "turn_start" ? ["start"] : ["start", "first taken"]);
+			expect(ended).toEqual(point === "message_end" ? ["start", "first taken"] : ["start"]);
+			expect(
+				persisted.filter((message) => message.role === "assistant").map(({ stopReason }) => stopReason),
+			).toEqual(["toolUse", "aborted"]);
+			expect(persisted.at(-1)).toMatchObject({ role: "assistant", errorMessage: "Request was aborted" });
+			expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+			expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
+			expect(harness.session.agent.state.streamingMessage).toBeUndefined();
+			expect(harness.session.agent.hasQueuedMessages()).toBe(false);
+			host.resume();
+			await harness.session.prompt("resume");
+			await host.waitForIdle();
+			expect(getUserTexts(harness)).toEqual(["start", "resume"]);
+		},
+	);
+
+	it("does not hand a steer to the loop if stop arrived during input preparation (#253)", async () => {
+		const preparing = deferred();
+		const finish = deferred();
+		const { host, harness, running, release } = await waiting({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async ({ text }) => {
+						if (text !== "late steer") return;
+						preparing.resolve();
+						await finish.promise;
+					});
+				},
+			],
+		});
+		onTestFinished(() => {
+			release.resolve();
+			finish.resolve();
+		});
+		const steer = vi.spyOn(harness.session.agent, "steer");
+		try {
+			host.enqueue(user("late steer", "steer"));
+			release.resolve();
+			await preparing.promise;
+			const stopping = harness.session.abort({ reason: "user-stop" });
+			finish.resolve();
+			await Promise.all([stopping, running]);
+			await host.waitForIdle();
+			expect(steer).not.toHaveBeenCalled();
+			expect(getUserTexts(harness)).toEqual(["start"]);
+		} finally {
+			steer.mockRestore();
+		}
+	});
+
+	it("drops a context note pending at stop, but still appends a new note", async () => {
+		const { host, harness, running, release } = await waiting();
+		onTestFinished(() => release.resolve());
+		const note = (content: string) => ({ customType: "stop-note", content, display: true });
+		await harness.session.sendCustomMessage(note("old"), { triggerTurn: false });
+		const stopping = harness.session.abort({ reason: "user-stop" });
+		await harness.session.sendCustomMessage(note("new"), { triggerTurn: false });
+		release.resolve();
+		await Promise.all([stopping, running]);
+		await host.waitForIdle();
+		const messages = harness.sessionManager.buildSessionContext().messages;
+		expect(messages.filter((message) => message.role === "custom").map(getMessageText)).toEqual(["new"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+	});
+
 	it("reports a throwing suspend callback and still aborts the controlled run", async () => {
 		const { host, harness, running, release } = await waiting();
 		const failure = new Error("suspend callback failed");
@@ -1980,6 +2309,7 @@ describe("host-controlled session input", () => {
 			expect(host.admissions.map(inputText)).toEqual(["start"]);
 			await harness.session.prompt("consume", { preflightResult });
 			expect(preflightResult.mock.calls).toEqual([["handled"]]);
+			expect(host.admissions.map(inputText)).toEqual(["start"]);
 		} finally {
 			release.resolve();
 			await running;
@@ -2022,6 +2352,49 @@ describe("host-controlled session input", () => {
 		expect(delivered.mock.calls.map(([, message]) => getMessageText(message))).toEqual(["transformed extra"]);
 		expect(getUserTexts(harness)).toEqual(["start", "transformed extra"]);
 		expect(getAssistantTexts(harness)).toEqual(["", "original done", "extra done"]);
+	});
+
+	it("does not enter the start hook after a user stop during pre-prompt compaction", async () => {
+		const entered = deferred();
+		const release = deferred();
+		const { harness, host } = await fixture({
+			models: [{ id: "small", contextWindow: 2048, maxTokens: 100 }],
+			settings: { compaction: { enabled: false, reserveTokens: 1024, keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async () => {
+						entered.resolve();
+						await release.promise;
+						return { cancel: true };
+					});
+				},
+			],
+		});
+		const { session } = harness;
+		harness.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("long ".repeat(1100))]);
+		await session.prompt("older input");
+		await session.prompt("recent input");
+		await host.waitForIdle();
+		harness.settingsManager.setCompactionEnabled(true);
+		const hook = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart");
+		const running = host.port!.run([user("interrupted input")], () => !host.suspension);
+		const outcome = running.catch((error: unknown) => error);
+		try {
+			expect(await Promise.race([entered.promise.then(() => "entered"), outcome.then(() => "finished")])).toBe(
+				"entered",
+			);
+			const stopping = session.abort({ reason: "user-stop" });
+			release.resolve();
+			await stopping;
+			await outcome;
+			expect(hook).not.toHaveBeenCalled();
+			expect(getUserTexts(harness)).toEqual(["older input", "recent input"]);
+			expect(harness.faux.state.callCount).toBe(2);
+		} finally {
+			release.resolve();
+			await outcome;
+			hook.mockRestore();
+		}
 	});
 
 	it("holds a follow-up through the abort and end of manual compaction", async () => {

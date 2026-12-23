@@ -249,6 +249,20 @@ describe("hosted roots", () => {
 		expect(SessionManager.open(original.sessionPath).getSessionName()).toBe("beta");
 	});
 
+	it("releases the transcript lease when an opened create cannot be saved", async () => {
+		const roster = join(f.agent, "daemon", "roster.json");
+		const { activeSessionId: original, sessionPath } = await f.create();
+		await request({ type: "kill", activeSessionId: original });
+		// A folder in the roster's place fails the save that publishes the opened root.
+		rmSync(roster);
+		mkdirSync(roster);
+		await expect(f.create({ sessionPath })).rejects.toMatchObject({ code: "EISDIR" });
+		expect(existsSync(`${sessionPath}.lock`)).toBe(false);
+		rmSync(roster, { recursive: true });
+		const { activeSessionId } = await f.create({ sessionPath });
+		expect(JSON.parse(readFileSync(roster, "utf8"))).toMatchObject([{ activeSessionId }]);
+	});
+
 	it("rejects an unknown create model without a transcript", async () => {
 		await expect(f.create({ model: "missing-provider-4a80993e/no-such-model-4a80993e" })).rejects.toMatchObject({
 			code: "unknown_model",
@@ -292,6 +306,8 @@ describe("hosted roots", () => {
 		it.each(["list", "status"])("lists the running session with CLI %s", async (verb) => {
 			expect(await f.cli(verb)).toEqual({
 				pid: process.pid,
+				name: "default",
+				socket: f.path,
 				...(verb === "status" ? { agentMessageTransport: "native" } : {}),
 				sessions: [
 					expect.objectContaining({ activeSessionId: root.activeSessionId, name: "lead", state: "running" }),
@@ -511,7 +527,12 @@ describe("supervisor process", () => {
 				status: "rejected",
 				reason: { code: 1, stderr: "ELOCKED: Error: Supervisor already running\n" },
 			});
-			expect(await request({ type: "list" })).toEqual({ pid: original.child.pid, sessions: [] });
+			expect(await request({ type: "list" })).toEqual({
+				pid: original.child.pid,
+				name: "default",
+				socket: f.path,
+				sessions: [],
+			});
 		});
 	});
 
@@ -522,7 +543,7 @@ describe("supervisor process", () => {
 		const { child: replacement } = await f.launchSupervisor();
 		const { pid } = replacement;
 		expect(pid).not.toBe(original.child.pid);
-		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+		expect(await request({ type: "list" })).toEqual({ pid, name: "default", socket: f.path, sessions: [] });
 	});
 
 	describe("listener scope", () => {
@@ -536,7 +557,7 @@ describe("supervisor process", () => {
 			expect(statSync(f.path).mode & 0o777).toBe(0o600);
 			if (unix.error) throw unix.error;
 			expect(unix.status, unix.stderr).toBe(0);
-			expect(unix.stdout).toContain(f.path);
+			expect(unix.stdout).toContain(join(f.agent, "daemon", `.${original.child.pid}`));
 
 			const tcp = spawnSync("lsof", [...forSupervisor(), "-w", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8" });
 			if (tcp.error) throw tcp.error;
@@ -554,7 +575,7 @@ describe("supervisor process", () => {
 		const { child: replacement } = await f.launchSupervisor();
 		const { pid } = replacement;
 		expect(pid).not.toBe(original.child.pid);
-		expect(await request({ type: "list" })).toEqual({ pid, sessions: [] });
+		expect(await request({ type: "list" })).toEqual({ pid, name: "default", socket: f.path, sessions: [] });
 	});
 
 	describe("a root still owned by a worker after supervisor SIGKILL", () => {
@@ -672,6 +693,8 @@ describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) 
 		expect(existsSync(join(dir, "daemon"))).toBe(false);
 		expect(await request({ type: "list", status: true })).toEqual({
 			pid,
+			name: "default",
+			socket: f.path,
 			sessions: [],
 			agentMessageTransport: "native",
 		});

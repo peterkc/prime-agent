@@ -462,6 +462,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		);
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
+		inputController.loadPause(lease);
 		await session.bindExtensions({
 			mode: "rpc",
 			onError: (err) => {
@@ -627,9 +628,15 @@ export async function serveWorker(channel: WorkerChannel) {
 					});
 				case "family_deliver":
 					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
-				case "abort":
-					await session.abort({ reason: "user-stop" });
+				case "abort": {
+					const stopping = session.abort({ reason: "user-stop" });
+					try {
+						inputController.savePause(true);
+					} finally {
+						await stopping;
+					}
 					return { aborted: true };
+				}
 				case "wait_for_idle":
 					await inputController.waitForIdle();
 					return { text: session.getLastAssistantText() };

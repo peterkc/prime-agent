@@ -205,12 +205,16 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 }
 
 /** One connection, one request. Losing a result never causes another send. */
-export async function request(command: Command, agentDirFlag?: string): Promise<unknown> {
+export async function request(command: Command, agentDirFlag?: string, socketFlag?: string): Promise<unknown> {
 	const selected = requiresMatchingLocations(command)
-		? resolveLocations({ agentDir: agentDirFlag, agentSource: agentDirFlag === undefined ? undefined : "flag" })
+		? resolveLocations({
+				agentDir: agentDirFlag,
+				agentSource: agentDirFlag === undefined ? undefined : "flag",
+				daemonSocketFlag: socketFlag,
+			})
 		: undefined;
 	const locations = selected && workerLocationFrame(selected);
-	const socket = createConnection(selected?.daemonSocket ?? socketPath());
+	const socket = createConnection(selected?.daemonSocket.path ?? socketPath(socketFlag));
 	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let sent = false;
 	const id = randomUUID();

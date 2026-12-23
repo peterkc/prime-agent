@@ -1,0 +1,2 @@
+- Fixed stopped daemon sessions resuming work after worker loss, late input delivery, or a prompt handled by an extension.
+- Fixed daemon prompt replies hanging during a user stop and fresh prompts failing to resume while the stopped run settles.
