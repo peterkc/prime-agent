@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { ENV_AGENT_DIR, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, resolveLocations, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { expect, it, type TestContext, vi } from "vitest";
 import {
@@ -1037,6 +1037,22 @@ it("reports a rename whose transcript append succeeded but the roster could not 
 	} finally {
 		save.mockRestore();
 	}
+});
+
+it("shows only the newest compaction when its retained range contains an older one", async (ctx) => {
+	const f = await fixture(ctx);
+	const file = join(f.dir, "compacted.jsonl");
+	const session = SessionManager.open(file);
+	const firstKept = session.appendMessage({ role: "user", content: "retained message", timestamp: 0 });
+	session.appendCompaction("superseded checkpoint", firstKept, 500);
+	session.appendCompaction("latest checkpoint", firstKept, 1000);
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	const snapshot = moved(await change(window, f, original, { type: "import", path: file }));
+	expect(snapshot.history).toEqual([
+		{ role: "notice", text: "latest checkpoint" },
+		{ role: "user", text: "retained message" },
+	]);
 });
 
 function noticeTexts(frames: AttachEventFrame[]) {

@@ -64,6 +64,7 @@ import {
 	type WorkerOutbound,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
+import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, DaemonStorage, readChildLedger, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
@@ -1325,8 +1326,8 @@ const firstCard = Promise.withResolvers();
 const releaseFirst = Promise.withResolvers();
 let secondStarted = false;
 const refreshName = CotalMesh.prototype.refreshParkedName;
-CotalMesh.prototype.refreshParkedName = function (id, owner, name) {
-  const result = refreshName.call(this, id, owner, name);
+CotalMesh.prototype.refreshParkedName = function (id, owner, name, ...rest) {
+  const result = refreshName.call(this, id, owner, name, ...rest);
   if (name === "second name") {
     // A concurrent setter has entered by the time the first setter and this request have both yielded.
     // Let that request finish before releasing the first. A queued setter cannot have entered yet.
@@ -1341,6 +1342,7 @@ CotalEndpoint.prototype.setCardName = async function (name) {
     await releaseFirst.promise;
   }
   if (name === "second name") secondStarted = true;
+  if (name === "unpublished name") throw new Error("injected parked rename failure");
   if (name === "recovered name" && !refreshFailed) {
     refreshFailed = true;
     throw new Error("injected parked-name refresh failure");
@@ -1656,6 +1658,46 @@ process.disconnect();`,
 				card: { name: "recovered name" },
 			});
 			expect(await request({ type: "list", status: true })).not.toHaveProperty("meshError");
+		});
+
+		it("reports a partial attached rename when parked name publication fails", async () => {
+			const { activeSessionId, sessionPath } = target;
+			await wakeWithName("changed");
+			await request({ type: "wait_for_idle", activeSessionId });
+			const window = await wire(socketPath());
+			try {
+				const locations = workerLocationFrame(resolveLocations());
+				window.send("attach", { type: "attach", activeSessionId }, ["attach"], locations);
+				const attached = (await window.read()) as { success: boolean; data: { bindingId: string } };
+				expect(attached).toMatchObject({ success: true });
+				window.send(
+					"rename",
+					{
+						type: "move",
+						activeSessionId,
+						bindingId: attached.data.bindingId,
+						operation: { type: "rename", name: "unpublished name" },
+					},
+					["attach"],
+					locations,
+				);
+				expect(await window.read()).toMatchObject({
+					type: "attach_event",
+					event: { type: "name", name: "unpublished name" },
+				});
+				expect(await window.read()).toMatchObject({
+					id: "rename",
+					success: false,
+					code: "rename_partial",
+					error: expect.stringContaining("injected parked rename failure"),
+				});
+				expect(JSON.parse(readFileSync(sessionPath, "utf8").trimEnd().split("\n").at(-1)!)).toMatchObject({
+					type: "session_info",
+					name: "unpublished name",
+				});
+			} finally {
+				window.close();
+			}
 		});
 
 		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
@@ -3755,6 +3797,46 @@ it("waits for a local child to finish opening before sending through Cotal", asy
 		await sending;
 	}
 	expect(send).toHaveBeenCalledExactlyOnceWith("child", "wait", {});
+});
+
+it("keeps the committed rename as the parent after a mesh directory write fails", async () => {
+	const sessionPath = join(root, "named.jsonl");
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"),
+		modelsPath: join(root, "models.json"),
+	});
+	const hosted = await openHostedSession({
+		descriptor: { activeSessionId: "named", sessionPath, cwd: root },
+		agentDir: root,
+		modelRuntime,
+		mode: "create",
+		mesh: { root: meshRoot, register: vi.fn(), close: vi.fn(), delete: vi.fn(), send: vi.fn() },
+	});
+	cleanups.push(() => hosted.close("restart"));
+	const entries = join(meshRoot, "directory");
+	mkdirSync(entries);
+	writeFileSync(join(entries, "named.json"), '{"name":"old"}');
+	const changed = vi.fn();
+	hosted.session.subscribe((event) => {
+		if (event.type === "session_info_changed") changed(event.name);
+	});
+	vi.spyOn(storage, "writeAtomic").mockImplementationOnce(() => {
+		throw new Error("refused directory update");
+	});
+	await expect(hosted.rename("saved title")).rejects.toMatchObject({
+		code: "rename_partial",
+		message: expect.stringContaining("refused directory update"),
+	});
+	hosted.session.sessionManager.appendCustomEntry("fixture-next");
+	const [rename, next] = readFileSync(sessionPath, "utf8")
+		.trimEnd()
+		.split("\n")
+		.slice(-2)
+		.map((line) => JSON.parse(line));
+	expect(rename).toMatchObject({ type: "session_info", name: "saved title" });
+	expect(next).toMatchObject({ type: "custom", customType: "fixture-next", parentId: rename.id });
+	expect(changed).toHaveBeenCalledExactlyOnceWith("saved title");
+	expect(hosted.session.sessionName).toBe("saved title");
 });
 
 it("waits out a held names lease when creating a named hosted session", async () => {

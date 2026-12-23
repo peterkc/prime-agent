@@ -343,20 +343,31 @@ export class CotalMesh {
 		});
 	}
 
-	async refreshParkedName(sessionId: string, owner: object, name: string | undefined) {
-		await this.updateName(sessionId, owner, name, "publish");
+	async refreshParkedName(
+		sessionId: string,
+		owner: object,
+		name: string | undefined,
+		mode: "publish" | "publish-and-report" = "publish",
+	) {
+		await this.updateName(sessionId, owner, name, mode);
 	}
 
 	async rename(sessionId: string, owner: object, name: string | undefined) {
 		await this.updateName(sessionId, owner, name);
 	}
 
-	private async updateName(sessionId: string, owner: object, name: string | undefined, mode?: "publish") {
+	private async updateName(
+		sessionId: string,
+		owner: object,
+		name: string | undefined,
+		mode?: "publish" | "publish-and-report",
+	) {
+		const publish = mode !== undefined;
 		const row = this.sessions.get(sessionId);
 		if (row?.owner !== owner) return;
 		const session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
 		// A worker rename must reach any enrollment already in progress.
-		if (mode !== "publish") row.session = session;
+		if (!publish) row.session = session;
 		row.nameUpdate = (row.nameUpdate ?? Promise.resolve())
 			.catch(() => {})
 			.then(async () => {
@@ -365,15 +376,16 @@ export class CotalMesh {
 					if (row.abort.signal.aborted) return;
 					await row.endpoint?.setCardName(name ?? sessionId);
 					if (row.abort.signal.aborted) return;
-					if (mode === "publish" && row.endpoint && row.header) {
+					if (publish && row.endpoint && row.header) {
 						await this.publishName(row, row.endpoint, row.header, session);
 						row.failure = undefined;
 					}
-					if (mode === "publish") row.session = session;
+					if (publish) row.session = session;
 				} catch (error) {
-					if (mode !== "publish") throw error;
+					if (!publish) throw error;
 					row.failure = meshError(error);
 					console.error(`Mesh session ${sessionId}: ${row.failure}`);
+					if (mode === "publish-and-report") throw new Error(row.failure, { cause: error });
 				}
 			});
 		await row.nameUpdate;

@@ -479,7 +479,7 @@ export async function supervise(
 						persist();
 					}
 					return endpoint.sessionId === root.wakeMeshId
-						? mesh?.refreshParkedName(endpoint.sessionId, root, endpoint.sessionName)
+						? mesh?.refreshParkedName(endpoint.sessionId, root, endpoint.sessionName, "publish-and-report")
 						: mesh?.rename(endpoint.sessionId, worker, endpoint.sessionName);
 				}
 				if (request.type === "mesh_close")
@@ -812,6 +812,8 @@ export async function supervise(
 		try {
 			const { operation } = command;
 			if (operation.type === "rename") {
+				if (source.root.renamingTo !== undefined)
+					throw new DaemonError("session_change_pending", "A session change is already pending");
 				const name = normalizeStoredSessionName(operation.name);
 				if (!name) throw new DaemonError("invalid_command", "A session name is required");
 				const conflict = nameConflict(source.root, name);

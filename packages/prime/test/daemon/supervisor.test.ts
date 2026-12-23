@@ -282,6 +282,91 @@ it("clears a provisional startup name conflict without losing the real worker er
 	]);
 });
 
+it("refuses a second rename while the disconnected window's rename is pending", async () => {
+	const firstRename = Promise.withResolvers<() => void>();
+	const detached = Promise.withResolvers<void>();
+	let activeSessionId: string;
+	await start(() =>
+		childFor((child, { id, command }) => {
+			switch (command.type) {
+				case "open":
+					activeSessionId = command.descriptor.activeSessionId;
+					child.emit("message", {
+						id,
+						success: true,
+						data: { opened: true, endpoint: { activeSessionId, sessionId: "root" } },
+					});
+					return true;
+				case "attach_snapshot":
+					child.emit("message", {
+						id,
+						success: true,
+						data: {
+							bindingId: command.bindingId,
+							activeSessionId,
+							sessionId: "root",
+							history: [],
+							runActive: false,
+						},
+					});
+					return true;
+				case "detach":
+					detached.resolve();
+					return;
+				case "rename":
+					if (command.name !== "first title") return;
+					firstRename.resolve(() => child.emit("message", { id, success: true, data: { name: command.name } }));
+					return true;
+			}
+		}),
+	);
+	const root = await create();
+	const locations = workerLocationFrame(resolveLocations());
+	const first = await wire(socketPath());
+	const second = await wire(socketPath());
+	try {
+		first.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
+		const a = (await first.read()) as { success: boolean; data: { bindingId: string } };
+		expect(a).toMatchObject({ success: true });
+		first.send(
+			"rename",
+			{
+				type: "move",
+				activeSessionId: root.activeSessionId,
+				bindingId: a.data.bindingId,
+				operation: { type: "rename", name: "first title" },
+			},
+			["attach"],
+			locations,
+		);
+		const finish = await firstRename.promise;
+		try {
+			await first.end();
+			await detached.promise;
+			second.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
+			const b = (await second.read()) as { success: boolean; data: { bindingId: string } };
+			expect(b).toMatchObject({ success: true });
+			second.send(
+				"rename",
+				{
+					type: "move",
+					activeSessionId: root.activeSessionId,
+					bindingId: b.data.bindingId,
+					operation: { type: "rename", name: "second title" },
+				},
+				["attach"],
+				locations,
+			);
+			expect(await second.read()).toMatchObject({ id: "rename", success: false, code: "session_change_pending" });
+		} finally {
+			finish();
+		}
+	} finally {
+		first.close();
+		second.close();
+	}
+});
+
 it("refuses a conflicting explicit import name before launching a worker", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);

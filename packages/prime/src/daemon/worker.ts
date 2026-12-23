@@ -221,6 +221,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	} = options;
 	const lease = (recovering ? waitForSessionLease : acquireSessionLease)(descriptor.sessionPath);
 	const names = mesh?.root;
+	let renameWrite: { publicationError?: string } | undefined;
 	const storage = new DaemonStorage(
 		lease,
 		names
@@ -241,10 +242,9 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 						);
 					} catch (error) {
 						if (!written) throw error;
-						throw new DaemonError(
-							"rename_partial",
-							`Name saved to the transcript; publication failed: ${String(error)}`,
-						);
+						// Throwing after commit would roll back the manager's leaf, not the file.
+						if (renameWrite) renameWrite.publicationError = String(error);
+						else console.error(`Name saved to the transcript; publication failed: ${String(error)}`);
 					}
 				}
 			: undefined,
@@ -500,15 +500,23 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			});
 		async function rename(name: string) {
 			nameReport = undefined;
-			session.setSessionName(name);
+			const write: { publicationError?: string } = {};
+			renameWrite = write;
+			try {
+				session.setSessionName(name);
+			} finally {
+				renameWrite = undefined;
+			}
 			try {
 				await nameReport;
 			} catch (error) {
+				write.publicationError ??= String(error);
+			}
+			if (write.publicationError !== undefined)
 				throw new DaemonError(
 					"rename_partial",
-					`Name saved to the transcript; publication failed: ${String(error)}`,
+					`Name saved to the transcript; publication failed: ${write.publicationError}`,
 				);
-			}
 			return { name: session.sessionName };
 		}
 		const familyHandlers = familyMessageHostHandlers(
@@ -803,9 +811,12 @@ export async function serveWorker(channel: WorkerChannel) {
 				case "attach_snapshot": {
 					const history: AttachedMessage[] = [];
 					shownCompaction = undefined;
-					for (const entry of session.sessionManager.buildContextEntries()) {
-						// The entry can be in history before session_compact finishes and compaction_end arrives.
-						if (entry.type === "compaction") shownCompaction = entry.id;
+					for (const [index, entry] of session.sessionManager.buildContextEntries().entries()) {
+						if (entry.type === "compaction") {
+							if (index > 0) continue; // The retained range can include a superseded checkpoint.
+							// The entry can be in history before session_compact finishes and compaction_end arrives.
+							shownCompaction = entry.id;
+						}
 						const message = displayEntry(entry);
 						if (message) history.push(message);
 					}

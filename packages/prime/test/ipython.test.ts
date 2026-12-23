@@ -1387,7 +1387,11 @@ finally:
 				process.emitWarning("ignored");
 			});
 			await run(["--version"], main);
-			expect(main).toHaveBeenCalledWith(["--version"], { extensionFactories: [ipython] });
+			expect(main).toHaveBeenCalledWith(["--version"], {
+				extensionFactories: [ipython],
+				agentDirFlag: undefined,
+				useCliLocationFallback: true,
+			});
 			expect(process.title).toBe(APP_NAME);
 			expect(warned).not.toHaveBeenCalled();
 			const entry = readFileSync(new URL("../src/cli.ts", import.meta.url), "utf8");
