@@ -656,7 +656,7 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 		send(reply: WorkerOutbound, flushed: () => void) {
 			if (reply.type === "session_name_at_open") {
 				channel.emit("message", { type: "family_result", reply: { id: reply.id, success: true } });
-			} else channel.emit(reply.id, reply);
+			} else if (reply.type !== "attach_event") channel.emit(reply.id, reply);
 			flushed();
 			return true;
 		},

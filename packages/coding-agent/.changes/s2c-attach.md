@@ -1,0 +1,1 @@
+- Added a native terminal view for attaching to a Prime-hosted session.

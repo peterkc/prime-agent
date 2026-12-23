@@ -13,13 +13,15 @@ import {
 	resolveLocations,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
+import { attachWindow } from "./daemon/attach.ts";
 import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
+const ATTACHED = Symbol("attached");
 const DAEMON_USAGE =
-	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|wait ID|kill ID|restart ID [--socket PATH]";
+	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID|wait ID|kill ID|restart ID [--socket PATH]";
 
 /** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
 function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
@@ -120,6 +122,10 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 	}
 	const [activeSessionId, ...message] = rest;
 	if (activeSessionId) {
+		if (verb === "attach" && !message.length && !activeSessionId.startsWith("-")) {
+			await attachWindow(activeSessionId, agentDir, socket);
+			return ATTACHED;
+		}
 		if (!message.length && (verb === "wait" || verb === "kill" || verb === "restart"))
 			return send({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();
@@ -156,8 +162,10 @@ export async function run(
 			return;
 		}
 		applyNetworkDefault(args);
-		if (daemonCommand) console.log(JSON.stringify(await daemon(args.slice(1), parsed.agentDir)));
-		else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
+		if (daemonCommand) {
+			const result = await daemon(args.slice(1), parsed.agentDir);
+			if (result !== ATTACHED) console.log(JSON.stringify(result));
+		} else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
 	} catch (error) {
 		process.exitCode = 1;
 		if (error instanceof DaemonError)

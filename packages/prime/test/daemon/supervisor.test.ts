@@ -124,6 +124,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"list",
 				"create",
 				"prompt",
+				"attach",
 				"abort",
 				"wait_for_idle",
 				"kill",

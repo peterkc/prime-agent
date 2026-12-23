@@ -475,6 +475,7 @@ export {
 	runPrintMode,
 	runRpcMode,
 } from "./modes/index.ts";
+export { createAttachedWindow } from "./modes/interactive/attached-window.ts";
 // UI components for extensions
 export {
 	ArminComponent,

@@ -1,0 +1,524 @@
+import { fork, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { type AddressInfo, createConnection, createServer as createSocketServer, Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { ENV_AGENT_DIR, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/value";
+import { expect, it, type TestContext, vi } from "vitest";
+import {
+	type AttachEventFrame,
+	attachEventFrame,
+	attachmentSnapshot,
+	type Command,
+	type Descriptor,
+	reply,
+	request,
+	workerLocationFrame,
+} from "../../src/daemon/protocol.ts";
+import { supervise } from "../../src/daemon/supervisor.ts";
+import { cliEntry, writeLocalModel } from "./fixtures.ts";
+import { wire } from "./wire.ts";
+
+type Cleanup = () => void | Promise<void>;
+
+async function fixture({ onTestFinished }: TestContext) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
+	const cleanups: Cleanup[] = [];
+	onTestFinished(async () => {
+		try {
+			for (const cleanup of cleanups.reverse()) await cleanup();
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	const agent = join(dir, "agent");
+	const path = join(dir, "daemon", "test.sock");
+	const trace = join(dir, "extension.log");
+	const env = {
+		HOME: dir,
+		TMPDIR: dir,
+		[ENV_AGENT_DIR]: agent,
+		PI_AGENT_HOME: dir,
+		PI_AGENT_DAEMON_SOCKET: path,
+		PI_AGENT_KERNEL_VENV: join(dir, "kernel"),
+	};
+	for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+	const releaseStream = Promise.withResolvers<void>();
+	const toolStarted = Promise.withResolvers<void>();
+	const calls: string[] = [];
+	const provider = createServer(async (incoming, response) => {
+		if (incoming.url === "/tool-started") {
+			toolStarted.resolve();
+			return;
+		}
+		let body = "";
+		for await (const chunk of incoming) body += chunk;
+		const content = JSON.parse(body).messages.at(-1).content;
+		const text: string = typeof content === "string" ? content : content[0].text;
+		calls.push(text);
+		const chunk = (delta: object, finish_reason: string | null) =>
+			`data: ${JSON.stringify({
+				id: "local",
+				object: "chat.completion.chunk",
+				model: "echo",
+				choices: [{ index: 0, delta, finish_reason }],
+			})}\n\n`;
+		response.setHeader("content-type", "text/event-stream");
+		if (text === "split") {
+			response.write(chunk({ content: "stream-first" }, null));
+			await releaseStream.promise;
+			response.end(`${chunk({ content: " stream-last" }, "stop")}data: [DONE]\n\n`);
+		} else if (text === "wait-tool") {
+			const call = { index: 0, id: "wait", type: "function", function: { name: "fixture_wait", arguments: "{}" } };
+			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
+		} else if (text === "burst") {
+			response.end(
+				`${chunk({ content: "one" }, null)}${chunk({ content: " two" }, null)}${chunk({ content: " three" }, "stop")}data: [DONE]\n\n`,
+			);
+		} else response.end(`${chunk({ content: `answer-${text}` }, "stop")}data: [DONE]\n\n`);
+	});
+	provider.listen(0, "127.0.0.1");
+	await once(provider, "listening");
+	cleanups.push(async () => {
+		releaseStream.resolve();
+		provider.closeAllConnections();
+		await new Promise<void>((resolve) => provider.close(() => resolve()));
+	});
+	mkdirSync(join(agent, "extensions"), { recursive: true });
+	const origin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
+		agentMessageTransport: "native",
+	});
+	writeFileSync(
+		join(agent, "extensions", "trace.ts"),
+		`
+import { appendFileSync } from "node:fs";
+const write = (event) => appendFileSync(${JSON.stringify(trace)}, JSON.stringify({pid:process.pid,event}) + "\\n");
+export default (pi) => {
+    pi.on("session_start", () => { write("started"); });
+    pi.on("input", ({text}) => { write(text); });
+    pi.registerCommand("host-notice", { handler: async () => {
+        pi.sendMessage({customType:"attach-fixture",content:"host-only notice",display:true});
+    } });
+    pi.registerTool({ name: "fixture_wait", label: "Wait fixture", description: "Wait until stopped", parameters: { type: "object", properties: {} },
+        async execute(_id, _params, signal) {
+            await fetch(${JSON.stringify(`${origin}/tool-started`)}, { signal });
+            return { content: [], details: {} };
+        }
+    });
+};`,
+	);
+	const ready = Promise.withResolvers<void>();
+	const daemon = supervise(
+		() =>
+			fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+				cwd: dir,
+				env: { ...env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+				execArgv: [],
+			}),
+		() => ready.resolve(),
+	);
+	const send = (command: Command) => request(command, agent, path);
+	await Promise.race([
+		ready.promise,
+		daemon.then(() => {
+			throw new Error("Supervisor closed before readiness");
+		}),
+	]);
+	cleanups.push(async () => {
+		await send({ type: "shutdown" });
+		await daemon;
+	});
+	const root = (await send({ type: "create", cwd: dir, model: "local/echo", message: "saved" })) as Descriptor & {
+		workerPid: number;
+	};
+	const { activeSessionId } = root;
+	const wait = () => send({ type: "wait_for_idle", activeSessionId });
+	await wait();
+	const locations = workerLocationFrame(resolveLocations());
+	async function connect() {
+		const client = await wire(path);
+		cleanups.push(client.close);
+		return client;
+	}
+	const transcript = () => readFileSync(root.sessionPath, "utf8");
+	return {
+		activeSessionId,
+		root,
+		locations,
+		wait,
+		send,
+		connect,
+		transcript,
+		trace,
+		calls,
+		path,
+		dir,
+		env,
+		cleanups,
+		releaseStream,
+		toolStarted: toolStarted.promise,
+	};
+}
+
+type Client = Awaited<ReturnType<typeof wire>>;
+async function attach(client: Client, activeSessionId: string, locations: Record<string, string>) {
+	client.send("attach", { type: "attach", activeSessionId }, ["attach", "matching_locations"], locations);
+	const result = await client.read();
+	expect(result).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId: activeSessionId } });
+	if (!Check(reply, result) || !result.success || !Check(attachmentSnapshot, result.data))
+		throw new Error("Invalid attachment snapshot");
+	return result.data;
+}
+
+async function readThrough(client: Client, until: (event: AttachEventFrame["event"]) => boolean) {
+	const frames: AttachEventFrame[] = [];
+	for (;;) {
+		const frame = await client.read();
+		if (Check(attachEventFrame, frame)) {
+			frames.push(frame);
+			if (until(frame.event)) return frames;
+		} else if (!Check(reply, frame) || !frame.success)
+			throw new Error(`Unexpected attach frame: ${JSON.stringify(frame)}`);
+	}
+}
+
+it("refuses mismatched, absent and competing claims and prompts, but keeps operator abort available", async (ctx) => {
+	const f = await fixture(ctx);
+	const { activeSessionId, locations } = f;
+	const other = await f.connect();
+	const before = f.transcript();
+	other.send("wrong", { type: "attach", activeSessionId }, undefined, {
+		...locations,
+		productHome: join(f.dir, "other"),
+	});
+	expect(await other.read()).toMatchObject({ id: "wrong", success: false, code: "location_mismatch" });
+	other.send("absent", { type: "attach", activeSessionId: "absent" }, undefined, locations);
+	expect(await other.read()).toMatchObject({ id: "absent", success: false, code: "command_not_dispatched" });
+
+	const window = await f.connect();
+	const { bindingId, runActive } = await attach(window, activeSessionId, locations);
+	expect(runActive).toBe(false);
+	window.send("idle-escape", { type: "abort", activeSessionId, bindingId }, undefined, locations);
+	expect(await window.read()).toEqual({ id: "idle-escape", success: true, data: { aborted: false } });
+	expect(existsSync(`${f.root.sessionPath}.held-inputs.json`)).toBe(false);
+	other.send("claim", { type: "attach", activeSessionId }, undefined, locations);
+	expect(await other.read()).toMatchObject({ id: "claim", success: false, code: "session_already_active" });
+	await expect(f.send({ type: "prompt", activeSessionId, message: "plain competitor" })).rejects.toMatchObject({
+		code: "session_already_active",
+	});
+	other.send(
+		"copy",
+		{ type: "prompt", activeSessionId, bindingId, message: "copied competitor" },
+		undefined,
+		locations,
+	);
+	expect(await other.read()).toMatchObject({ id: "copy", success: false, code: "session_already_active" });
+	expect(f.transcript()).toBe(before);
+
+	window.send("held", { type: "prompt", activeSessionId, bindingId, message: "split" }, undefined, locations);
+	const running = await readThrough(
+		window,
+		(event) => event.type === "assistant_delta" && event.delta === "stream-first",
+	);
+	expect(running).toContainEqual({ type: "attach_event", bindingId, event: { type: "run_state", active: true } });
+	await expect(f.send({ type: "abort", activeSessionId })).resolves.toEqual({ aborted: true });
+	const stopped = await readThrough(
+		window,
+		(event) =>
+			event.type === "message" && event.message.role === "assistant" && event.message.stopReason === "aborted",
+	);
+	expect(stopped.at(-1)).toMatchObject({
+		event: { type: "message", message: { role: "assistant", stopReason: "aborted" } },
+	});
+	const settled = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
+	expect(settled).toContainEqual({ type: "attach_event", bindingId, event: { type: "run_state", active: false } });
+	expect(settled.at(-1)).toMatchObject({
+		event: { type: "message", message: { role: "notice", text: "Run stopped." } },
+	});
+	window.send("next", { type: "prompt", activeSessionId, bindingId, message: "next" }, undefined, locations);
+	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(await f.wait()).toEqual({ text: "answer-next" });
+	expect(f.calls).toEqual(["saved", "split", "next"]);
+});
+
+it("reattaches during streaming with one current partial and displays host extension input", async (ctx) => {
+	const f = await fixture(ctx);
+	const { activeSessionId, locations } = f;
+	const first = await f.connect();
+	const { bindingId } = await attach(first, activeSessionId, locations);
+	first.send("input", { type: "prompt", activeSessionId, bindingId, message: "/host-notice" }, undefined, locations);
+	const notice = await readThrough(first, (event) => event.type === "message" && event.message.role === "notice");
+	expect(notice.at(-1)).toMatchObject({
+		event: { type: "message", message: { role: "notice", text: "host-only notice" } },
+	});
+	first.send("split", { type: "prompt", activeSessionId, bindingId, message: "split" }, undefined, locations);
+	const started = await readThrough(
+		first,
+		(event) => event.type === "assistant_delta" && event.delta === "stream-first",
+	);
+	expect(started.at(-1)).toMatchObject({ event: { type: "assistant_delta", delta: "stream-first" } });
+	await first.end();
+
+	const second = await f.connect();
+	const snap = await attach(second, activeSessionId, locations);
+	expect(snap).not.toHaveProperty("bindingId", bindingId);
+	expect(snap).toMatchObject({
+		runActive: true,
+		history: [
+			{ role: "user", text: "saved" },
+			{ role: "assistant", content: [{ type: "text", text: "answer-saved" }] },
+			{ role: "notice", text: "host-only notice" },
+			{ role: "user", text: "split" },
+		],
+		partial: { role: "assistant", content: [{ type: "text", text: "stream-first" }] },
+	});
+	f.releaseStream.resolve();
+	const frames = await readThrough(second, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(frames).toMatchObject([
+		{ bindingId: snap.bindingId, event: { type: "assistant_delta", delta: " stream-last" } },
+		{
+			bindingId: snap.bindingId,
+			event: {
+				type: "message",
+				message: { role: "assistant", content: [{ type: "text", text: "stream-first stream-last" }] },
+			},
+		},
+	]);
+	expect(f.calls).toEqual(["saved", "split"]);
+});
+
+// Relay the test's piped stdin/stdout through a real PTY, waiting on rendered output (not a delay).
+const pty = `
+import errno, fcntl, os, pty, select, struct, sys, termios
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+inputs = [fd, 0]
+try:
+    while True:
+        ready, _, _ = select.select(inputs, [], [])
+        if 0 in ready:
+            keys = os.read(0, 65536)
+            if keys: os.write(fd, keys)
+            else: inputs.remove(0)
+        if fd in ready:
+            data = os.read(fd, 65536)
+            if not data: break
+            os.write(1, data)
+except OSError as error:
+    if error.errno != errno.EIO: raise
+finally:
+    os.close(fd)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+
+function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string) {
+	const python = fileURLToPath(new URL("../../runtime/.venv/bin/python", import.meta.url));
+	const child = spawn(
+		python,
+		["-c", pty, process.execPath, cliEntry, "daemon", "attach", f.activeSessionId, "--socket", path],
+		{
+			cwd: f.dir,
+			env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, TERM: "xterm-256color", PI_OFFLINE: "1" },
+		},
+	);
+	const exit = once(child, "close");
+	f.cleanups.push(async () => {
+		child.kill();
+		await exit;
+	});
+	let output = "";
+	function append(data: Buffer) {
+		output += data.toString();
+	}
+	child.stdout.on("data", append);
+	child.stderr.on("data", append);
+	async function rendered(text: string) {
+		const seen = Promise.withResolvers<void>();
+		function check() {
+			if (output.includes(text)) seen.resolve();
+		}
+		child.stdout.on("data", check);
+		child.stderr.on("data", check);
+		try {
+			check();
+			await Promise.race([
+				seen.promise,
+				exit.then(([code]) => {
+					check();
+					if (!output.includes(text)) throw new Error(`Window exited (${code}) before ${text}: ${output}`);
+				}),
+			]);
+		} finally {
+			child.stdout.off("data", check);
+			child.stderr.off("data", check);
+		}
+	}
+	return { exit, rendered, send: (text: string) => child.stdin.write(text) };
+}
+
+async function dropPromptReply(f: Awaited<ReturnType<typeof fixture>>) {
+	const path = join(f.dir, "proxy.sock");
+	const sockets = new Set<Socket>();
+	const proxy = createSocketServer((window) => {
+		const daemon = createConnection(f.path);
+		for (const socket of [window, daemon]) {
+			sockets.add(socket);
+			socket.on("close", () => sockets.delete(socket));
+		}
+		window.on("close", () => daemon.destroy());
+		daemon.on("close", () => window.destroy());
+		let promptId: string | undefined;
+		createInterface({ input: window }).on("line", (line) => {
+			const request = JSON.parse(line);
+			if (request.command.type === "prompt") promptId = request.id;
+			daemon.write(`${line}\n`);
+		});
+		createInterface({ input: daemon }).on("line", (line) => {
+			const reply = JSON.parse(line);
+			if (promptId !== undefined && reply.id === promptId && reply.success) daemon.end();
+			else window.write(`${line}\n`);
+		});
+	});
+	proxy.listen(path);
+	await once(proxy, "listening");
+	f.cleanups.push(async () => {
+		for (const socket of sockets) socket.destroy();
+		await new Promise<void>((resolve) => proxy.close(() => resolve()));
+	});
+	return path;
+}
+
+it("runs the packaged terminal as a data-only window and does not replay on reconnect after a lost reply", async (ctx) => {
+	const f = await fixture(ctx);
+	const first = terminal(f, await dropPromptReply(f));
+	await first.rendered("answer-saved");
+	first.send("lost\r");
+	await first.rendered("command_result_uncertain");
+	expect(await first.exit).toEqual([1, null]);
+	await f.wait();
+
+	const second = terminal(f, f.path);
+	await second.rendered("answer-lost");
+	const competitor = terminal(f, f.path);
+	await competitor.rendered("session_already_active");
+	expect(await competitor.exit).toEqual([1, null]);
+	second.send("split\r");
+	await second.rendered("stream-first");
+	f.releaseStream.resolve();
+	await second.rendered("stream-last");
+	await f.wait();
+	second.send("\x04");
+	expect(await second.exit).toEqual([0, null]);
+	expect(f.calls).toEqual(["saved", "lost", "split"]);
+	const messages = f
+		.transcript()
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	expect(messages.filter((entry) => entry.type === "message" && entry.message.role === "user")).toHaveLength(3);
+	expect(
+		readFileSync(f.trace, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line)),
+	).toEqual(["started", "saved", "lost", "split"].map((event) => ({ event, pid: f.root.workerPid })));
+});
+
+it("does not stop hosted input when Escape is pressed in an idle window", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	const held = `${f.root.sessionPath}.held-inputs.json`;
+	expect(existsSync(held)).toBe(false);
+	// Send a complete Kitty Escape key, then wait for an extension command that does not start a run.
+	window.send("\x1b[27u/host-notice\r");
+	await window.rendered("host-only notice");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+	expect(existsSync(held)).toBe(false);
+});
+
+it("can stop a run from a window opened while only a hosted tool is running", async (ctx) => {
+	const f = await fixture(ctx);
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "wait-tool" });
+	await f.toolStarted;
+	const client = await f.connect();
+	expect(await attach(client, f.activeSessionId, f.locations)).toMatchObject({ runActive: true });
+	await client.end();
+	const window = terminal(f, f.path);
+	await window.rendered("wait-tool");
+	window.send("\x1b[27u");
+	await window.rendered("Run stopped.");
+	await f.wait();
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+	expect(f.calls).toEqual(["saved", "wait-tool"]);
+});
+
+it("keeps a reading window through a burst and drops only a window above the output cap", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const writes = vi.spyOn(Socket.prototype, "write");
+	let bindingId: string;
+	let output: Socket;
+	try {
+		({ bindingId } = await attach(window, f.activeSessionId, f.locations));
+		const snapshotWrite = writes.mock.calls.findIndex(
+			([line]) => typeof line === "string" && line.includes(bindingId),
+		);
+		const socket = writes.mock.contexts[snapshotWrite];
+		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment's output socket");
+		output = socket;
+	} finally {
+		writes.mockRestore();
+	}
+	// Report the queue size at the real socket boundary without filling 64 MiB of buffers in CI.
+	let buffered = 64 * 1024 * 1024;
+	Object.defineProperty(output, "writableLength", { get: () => buffered, configurable: true });
+	ctx.onTestFinished(() => {
+		Reflect.deleteProperty(output, "writableLength");
+	});
+	const prompt = (message: string) =>
+		window.send(
+			message,
+			{ type: "prompt", activeSessionId: f.activeSessionId, bindingId, message },
+			undefined,
+			f.locations,
+		);
+	prompt("burst");
+	const burst = await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(burst.flatMap(({ event }) => (event.type === "assistant_delta" ? [event.delta] : []))).toEqual([
+		"one",
+		" two",
+		" three",
+	]);
+	await f.wait();
+	prompt("split");
+	await readThrough(window, (event) => event.type === "assistant_delta" && event.delta === "stream-first");
+	window.pause();
+	buffered++;
+	f.releaseStream.resolve();
+	expect(await f.wait()).toEqual({ text: "stream-first stream-last" });
+	window.resume();
+	await expect(window.read()).rejects.toThrow("Socket closed before reply");
+
+	const reconnected = await f.connect();
+	const { history } = await attach(reconnected, f.activeSessionId, f.locations);
+	expect(history.at(-1)).toMatchObject({
+		role: "assistant",
+		content: [{ type: "text", text: "stream-first stream-last" }],
+	});
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: f.activeSessionId, workerPid: f.root.workerPid }],
+	});
+});

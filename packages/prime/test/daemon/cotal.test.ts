@@ -3457,7 +3457,7 @@ it("waits out a held names lease when creating a named hosted session", async ()
 function checkedReply(channel: EventEmitter, id: string): Promise<void> {
 	return new Promise((resolve, reject) => {
 		function reply(frame: WorkerOutbound) {
-			if (frame.id !== id || frame.type !== undefined) return;
+			if (frame.type !== undefined || frame.id !== id) return;
 			channel.off("reply", reply);
 			if (frame.success) resolve();
 			else reject(new Error(frame.error));

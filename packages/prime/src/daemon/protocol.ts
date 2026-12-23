@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
+import type { StopReason } from "@earendil-works/pi-ai";
 import {
 	getDaemonSocket,
 	type ResolvedLocations,
@@ -17,6 +18,7 @@ export const capabilities = [
 	"list",
 	"create",
 	"prompt",
+	"attach",
 	"abort",
 	"wait_for_idle",
 	"kill",
@@ -41,14 +43,16 @@ const commandSchema = Type.Union([
 		thinking: Type.Optional(thinking),
 		message: Type.Optional(text),
 	}),
-	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }),
 	Type.Object({
-		type: Type.Union([
-			Type.Literal("abort"),
-			Type.Literal("wait_for_idle"),
-			Type.Literal("kill"),
-			Type.Literal("restart"),
-		]),
+		type: Type.Literal("prompt"),
+		activeSessionId: text,
+		message: text,
+		bindingId: Type.Optional(text),
+	}),
+	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
+	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
+	Type.Object({
+		type: Type.Union([Type.Literal("wait_for_idle"), Type.Literal("kill"), Type.Literal("restart")]),
 		activeSessionId: text,
 	}),
 ]);
@@ -62,7 +66,11 @@ const envelope = Type.Object({
 	requires: Type.Optional(Type.Array(text)),
 	locations: Type.Optional(Type.Record(text, text)),
 });
-const hello = Type.Object({ type: Type.Literal("hello"), protocol: protocolSchema, capabilities: Type.Array(text) });
+export const hello = Type.Object({
+	type: Type.Literal("hello"),
+	protocol: protocolSchema,
+	capabilities: Type.Array(text),
+});
 export const greeting = { type: "hello", protocol, capabilities: [...capabilities, ...features] };
 export class DaemonError extends Error {
 	readonly code: string;
@@ -114,6 +122,7 @@ export type WorkerCommand =
 			mesh?: { root?: string };
 	  }
 	| Extract<Command, { type: "prompt" }>
+	| { type: "attach_snapshot" | "detach"; bindingId: string }
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {
 			type: "mesh_deliver";
@@ -122,7 +131,8 @@ export type WorkerCommand =
 			cotalId: string;
 			mode: "steer" | "follow_up";
 	  }
-	| { type: "abort" | "wait_for_idle" | "close" };
+	| { type: "abort"; bindingId?: string }
+	| { type: "wait_for_idle" | "close" };
 export interface WorkerRequest {
 	type?: undefined;
 	id: string;
@@ -146,7 +156,7 @@ export type FamilyRequest =
 			scheduling: AgentMessageSchedulingOptions;
 	  };
 export type WorkerInbound = WorkerRequest | { type: "family_result"; reply: Reply };
-export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest;
+export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | AttachEventFrame;
 export interface WorkerOpened {
 	opened: true;
 	endpoint: AgentSessionMessageEndpoint;
@@ -166,13 +176,91 @@ export const topLevelRoster = Type.Object({
 		}),
 	),
 });
-const reply = Type.Union([
+export const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(true), data: Type.Unknown() }),
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
 ]);
 
+// The attached window gets display data, not stored entries, tool arguments, or extension state.
+const blockIndex = Type.Integer({ minimum: 0 });
+const string = Type.String();
+const count = Type.Number();
+const usage = Type.Object({
+	input: count,
+	output: count,
+	cacheRead: count,
+	cacheWrite: count,
+	totalTokens: count,
+	cost: Type.Object({ input: count, output: count, cacheRead: count, cacheWrite: count, total: count }),
+});
+const attachedAssistant = Type.Object({
+	role: Type.Literal("assistant"),
+	api: string,
+	provider: string,
+	model: string,
+	usage,
+	timestamp: count,
+	stopReason: Type.Unsafe<StopReason>({
+		type: "string",
+		enum: ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"],
+	}),
+	errorMessage: Type.Optional(string),
+	content: Type.Array(
+		Type.Union([
+			Type.Object({ index: blockIndex, type: Type.Literal("text"), text: string }),
+			Type.Object({ index: blockIndex, type: Type.Literal("thinking"), thinking: string }),
+		]),
+	),
+});
+const attachedMessage = Type.Union([
+	attachedAssistant,
+	Type.Object({ role: Type.Union([Type.Literal("user"), Type.Literal("notice")]), text: string }),
+]);
+export type AttachedAssistant = Static<typeof attachedAssistant>;
+export type AttachedMessage = Static<typeof attachedMessage>;
+export const attachmentSnapshot = Type.Object({
+	bindingId: text,
+	activeSessionId: text,
+	sessionId: text,
+	name: Type.Optional(string),
+	history: Type.Array(attachedMessage),
+	runActive: Type.Boolean(),
+	partial: Type.Optional(attachedAssistant),
+});
+export type AttachmentSnapshot = Static<typeof attachmentSnapshot>;
+const assistantDelta = Type.Object({
+	type: Type.Literal("assistant_delta"),
+	index: blockIndex,
+	blockType: Type.Union([Type.Literal("text"), Type.Literal("thinking")]),
+	delta: string,
+});
+export const attachEventFrame = Type.Object({
+	type: Type.Literal("attach_event"),
+	bindingId: text,
+	event: Type.Union([
+		Type.Object({ type: Type.Literal("assistant_start"), message: attachedAssistant }),
+		assistantDelta,
+		Type.Object({ type: Type.Literal("message"), message: attachedMessage }),
+		Type.Object({ type: Type.Literal("name"), name: Type.Optional(string) }),
+		Type.Object({ type: Type.Literal("run_state"), active: Type.Boolean() }),
+	]),
+});
+export type AttachEventFrame = Static<typeof attachEventFrame>;
+
+// Provider partials are shared mutable objects. Track only deltas observed at the session boundary.
+export function appendAssistantDelta(
+	message: AttachedAssistant,
+	{ index, blockType, delta }: Static<typeof assistantDelta>,
+) {
+	const existing = message.content.find((block) => block.index === index);
+	if (existing?.type === "text" && blockType === "text") existing.text += delta;
+	else if (existing?.type === "thinking" && blockType === "thinking") existing.thinking += delta;
+	else if (blockType === "text") message.content.push({ index, type: "text", text: delta });
+	else message.content.push({ index, type: "thinking", thinking: delta });
+}
+
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -180,6 +268,7 @@ export function requiresMatchingLocations(command: Command): command is Location
 	return (
 		command.type === "create" ||
 		command.type === "prompt" ||
+		command.type === "attach" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||
 		command.type === "abort"

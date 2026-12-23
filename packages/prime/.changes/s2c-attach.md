@@ -1,0 +1,1 @@
+- Added `pi-agent daemon attach ID` to view a hosted session and send prompts without starting a local session.

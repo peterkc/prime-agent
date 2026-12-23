@@ -11,10 +11,13 @@ import {
 	resolveSessionLocation,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/value";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
+	type AttachEventFrame,
+	attachmentSnapshot,
 	type Command,
 	DaemonError,
 	type Descriptor,
@@ -38,6 +41,7 @@ const OPEN_MS = 60_000;
 // Allow 10s more for the remaining extension cleanup and credential writes before escalation.
 const CLOSE_MS = 30_000;
 const ROSTER_OPEN_CONCURRENCY = 2;
+const ATTACH_OUTPUT_LIMIT = 64 * 1024 * 1024;
 // Give disconnect and each signal time to take effect before escalating.
 const EXIT_MS = 5_000;
 async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -67,9 +71,14 @@ class RootWorker {
 		child: ReturnType<typeof launchWorker>,
 		onExit: () => void,
 		onFamilyRequest: (request: FamilyRequest) => Promise<unknown>,
+		onAttachEvent: (event: AttachEventFrame) => void,
 	) {
 		this.child = child;
 		this.child.on("message", async (reply: WorkerOutbound) => {
+			if (reply.type === "attach_event") {
+				onAttachEvent(reply);
+				return;
+			}
 			if (reply.type !== undefined) {
 				const { id } = reply;
 				let result: Reply;
@@ -170,7 +179,16 @@ class RootWorker {
 function normalizeStoredSessionName(name?: string): string | undefined {
 	return name?.replace(/[\r\n]+/g, " ").trim() || undefined;
 }
+interface Attachment {
+	readonly id: string;
+	readonly socket: Socket;
+	readonly worker: RootWorker;
+	readonly root: Root;
+	readonly sessionId: string;
+	pendingEvents: string[] | undefined;
+}
 interface Root {
+	attachment?: Attachment;
 	descriptor: Descriptor;
 	endpoint?: AgentSessionMessageEndpoint;
 	worker?: RootWorker;
@@ -211,6 +229,7 @@ export async function supervise(
 	const creating = new Set<Root>();
 	const familyWakes = new Set<Promise<void>>();
 	const clients = new Set<Socket>();
+	const attachments = new Map<Socket, Attachment>();
 	let stopping = false;
 	const persist = () => {
 		lease.assertHeld();
@@ -298,6 +317,70 @@ export async function supervise(
 			await deliverMesh(root, worker, id, delivery, cotalId, mode);
 		});
 	}
+	function releaseAttachment(attachment: Attachment) {
+		if (attachment.root.attachment !== attachment) return;
+		attachment.root.attachment = undefined;
+		attachments.delete(attachment.socket);
+		if (attachment.worker.child.connected) {
+			void attachment.worker.send({ type: "detach", bindingId: attachment.id }).catch((error: unknown) => {
+				if (attachment.worker.child.connected) console.error(`Could not detach window: ${String(error)}`);
+			});
+		}
+	}
+	function disconnectAttachment(root: Root, worker = root.worker) {
+		const attachment = root.attachment;
+		if (attachment && attachment.worker === worker) {
+			releaseAttachment(attachment);
+			attachment.socket.destroy();
+		}
+	}
+	async function attach(activeSessionId: string, socket: Socket, id: string) {
+		lease.assertHeld();
+		const root = roots.get(activeSessionId);
+		if (!root || root.opening || root.closing || root.removing || !root.worker || !root.endpoint)
+			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+		if (root.attachment || attachments.has(socket))
+			throw new DaemonError("session_already_active", "An answering window is already attached");
+		if (socket.destroyed || socket.readableEnded)
+			throw new DaemonError("command_not_dispatched", "Window disconnected before attachment");
+		const worker = root.worker;
+		const attachment: Attachment = {
+			id: randomUUID(),
+			socket,
+			worker,
+			root,
+			sessionId: root.endpoint.sessionId,
+			pendingEvents: [],
+		};
+		root.attachment = attachment;
+		attachments.set(socket, attachment);
+		try {
+			const snapshot = await worker.send({ type: "attach_snapshot", bindingId: attachment.id });
+			lease.assertHeld();
+			if (
+				stopping ||
+				root.worker !== worker ||
+				root.attachment !== attachment ||
+				socket.destroyed ||
+				socket.readableEnded
+			)
+				throw new DaemonError("command_not_dispatched", "Session or window is no longer available to attach");
+			if (
+				!Check(attachmentSnapshot, snapshot) ||
+				snapshot.bindingId !== attachment.id ||
+				snapshot.activeSessionId !== activeSessionId ||
+				snapshot.sessionId !== attachment.sessionId
+			)
+				throw new DaemonError("invalid_envelope", "Worker returned an invalid attachment snapshot");
+			// No await between the snapshot and the events queued since the worker captured it.
+			socket.write(`${JSON.stringify({ id, success: true, data: snapshot })}\n`);
+			for (const event of attachment.pendingEvents ?? []) socket.write(event);
+			attachment.pendingEvents = undefined;
+		} catch (error) {
+			releaseAttachment(attachment);
+			throw error;
+		}
+	}
 	async function open(root: Root, mode: OpenMode, recovering?: true): Promise<RootWorker> {
 		if (stopping || root.removing || (roots.get(root.descriptor.activeSessionId) !== root && !creating.has(root)))
 			throw new DaemonError("command_not_dispatched", "Session is closing");
@@ -314,6 +397,7 @@ export async function supervise(
 		const worker = new RootWorker(
 			launch(),
 			() => {
+				disconnectAttachment(root, worker);
 				if (root.worker === worker) root.worker = undefined;
 				if (mesh) {
 					const closing = mesh.close(worker).finally(() => {
@@ -423,6 +507,13 @@ export async function supervise(
 					delivery: { ...request.delivery, from: root.endpoint, fromRelationship: "sibling" },
 				});
 			},
+			(frame) => {
+				const binding = root.attachment;
+				if (binding?.worker !== worker || binding.id !== frame.bindingId || binding.socket.destroyed) return;
+				if (binding.pendingEvents) binding.pendingEvents.push(`${JSON.stringify(frame)}\n`);
+				else if (binding.socket.writableLength > ATTACH_OUTPUT_LIMIT) disconnectAttachment(root, worker);
+				else binding.socket.write(`${JSON.stringify(frame)}\n`);
+			},
 		);
 		root.worker = worker;
 		root.opening = (async () => {
@@ -457,6 +548,7 @@ export async function supervise(
 	}
 	function close(root: Root) {
 		root.closing ??= (async () => {
+			disconnectAttachment(root);
 			const w = root.opening
 				? await root.opening.catch((error) => {
 						if (root.worker) throw error;
@@ -540,7 +632,28 @@ export async function supervise(
 			yield* childRows(child, cwd, workerPid, visited);
 		}
 	}
-	async function dispatch(command: Exclude<Command, { type: "shutdown" }>): Promise<unknown> {
+	function assertInputBinding(command: Extract<Command, { type: "prompt" | "abort" }>, root: Root, socket: Socket) {
+		const binding = root.attachment;
+		if (command.type === "prompt" && binding && binding.socket !== socket)
+			throw new DaemonError("session_already_active", "Use the attached answering window to prompt this session");
+		if (binding || command.bindingId !== undefined || attachments.has(socket)) {
+			if (
+				!binding ||
+				binding.socket !== socket ||
+				command.bindingId !== binding.id ||
+				binding.worker !== root.worker ||
+				binding.sessionId !== root.endpoint?.sessionId ||
+				binding.pendingEvents ||
+				socket.destroyed ||
+				socket.readableEnded
+			)
+				throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
+		}
+	}
+	async function dispatch(
+		command: Exclude<Command, { type: "shutdown" | "attach" }>,
+		socket: Socket,
+	): Promise<unknown> {
 		if (command.type === "list") {
 			const roster = Array.from(roots.values(), summary);
 			const visited = new Set<string>();
@@ -630,10 +743,19 @@ export async function supervise(
 			persist();
 			return { closed: true };
 		}
+		if (command.type === "prompt" || (command.type === "abort" && command.bindingId !== undefined)) {
+			assertInputBinding(command, root, socket);
+			const worker = await open(root, "reopen");
+			lease.assertHeld();
+			if (stopping || root.closing || root.removing || root.worker !== worker)
+				throw new DaemonError("command_not_dispatched", "Session is not available");
+			assertInputBinding(command, root, socket);
+			return worker.send(command);
+		}
 		if (command.type === "restart") await close(root);
 		const worker = await open(root, "reopen");
 		if (command.type === "restart") return summary(root);
-		return worker.send(command.type === "prompt" ? command : { type: command.type });
+		return worker.send({ type: command.type });
 	}
 	let shutdown: { socket: Socket; id: string } | undefined;
 	let stop!: () => void;
@@ -642,7 +764,15 @@ export async function supervise(
 	});
 	const server = createServer((socket) => {
 		clients.add(socket);
-		socket.on("close", () => clients.delete(socket));
+		const detach = () => {
+			const attachment = attachments.get(socket);
+			if (attachment) releaseAttachment(attachment);
+		};
+		socket.on("end", detach);
+		socket.on("close", () => {
+			detach();
+			clients.delete(socket);
+		});
 		socket.on("error", () => socket.destroy());
 		socket.write(`${JSON.stringify(greeting)}\n`);
 		const lines = createInterface({ input: socket, crlfDelay: Infinity });
@@ -696,7 +826,11 @@ export async function supervise(
 					stop();
 					return;
 				}
-				const data = await dispatch(command);
+				if (command.type === "attach") {
+					await attach(command.activeSessionId, socket, id);
+					return;
+				}
+				const data = await dispatch(command, socket);
 				reply = { id, success: true, data };
 			} catch (error) {
 				reply = failure(id, error);

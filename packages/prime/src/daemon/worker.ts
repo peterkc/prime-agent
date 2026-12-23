@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
+	type AgentSession,
 	AgentSessionRuntime,
 	buildSessionContext,
 	type CreateAgentSessionOptions,
@@ -35,6 +37,11 @@ import {
 	type PeerRoot,
 } from "./messages.ts";
 import {
+	type AttachEventFrame,
+	type AttachedAssistant,
+	type AttachedMessage,
+	type AttachmentSnapshot,
+	appendAssistantDelta,
 	DaemonError,
 	type Descriptor,
 	type FamilyRequest,
@@ -173,6 +180,7 @@ interface HostedSessionOptions {
 	readonly peers?: FamilyPeers;
 	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
+	readonly observeSession?: (session: AgentSession) => () => void;
 	readonly syncRootName?: (name: string | undefined) => Promise<unknown>;
 	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => void;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
@@ -196,6 +204,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		peers,
 		mesh,
 		inputController = new DaemonInput(),
+		observeSession,
 		syncRootName,
 		reportName,
 		scheduleChildReopen = sequentialChildReopen(),
@@ -224,6 +233,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	let opened = false;
 	let meshSessionId: string | undefined;
 	let snapshotError: string | undefined;
+	let stopObserving: (() => void) | undefined;
 	const onSnapshotError = (message: string) => {
 		snapshotError = message;
 	};
@@ -243,6 +253,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	}
 	async function dispose(reason: "restart" | "delete") {
 		inputController.suspend(reason === "delete" ? "dispose" : "restart");
+		stopObserving?.();
 		const errors: string[] = [];
 		async function step(label: string, run: () => void | Promise<void>) {
 			try {
@@ -366,7 +377,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			mesh?.delete,
 		);
 		host = rlm;
-		function current(): LocalFamilyRow {
+		function current() {
 			return {
 				kind: "local",
 				endpoint: {
@@ -379,7 +390,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				parentSessionId: parent?.current().endpoint.sessionId,
 				childId,
 				runtime: { session, inputController },
-			};
+			} satisfies LocalFamilyRow;
 		}
 		function children(): LocalFamilyRow[] {
 			return rlm.familyChildren().map(({ record, path, name, runtime, awaitRuntime }) => ({
@@ -440,6 +451,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				...localChildren.sort(byName),
 			];
 		}
+		stopObserving = observeSession?.(session);
 		if (reportName)
 			session.subscribe((event) => {
 				if (event.type === "session_info_changed") reportName(current().endpoint);
@@ -507,7 +519,74 @@ function sequentialChildReopen() {
 type WithoutId<T> = T extends { id: string } ? Omit<T, "id"> : never;
 type OutboundFamilyRequest = WithoutId<FamilyRequest>;
 
+function displayText(content: UserMessage["content"]): string {
+	return typeof content === "string"
+		? content
+		: content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+}
+
+function displayAssistant(message: AssistantMessage): AttachedAssistant {
+	const { api, provider, model, usage, timestamp, stopReason, errorMessage } = message;
+	const content: AttachedAssistant["content"] = [];
+	for (const [index, block] of message.content.entries()) {
+		if (block.type === "text") content.push({ index, type: "text", text: block.text });
+		else if (block.type === "thinking") content.push({ index, type: "thinking", thinking: block.thinking });
+	}
+	return { role: "assistant", api, provider, model, usage, timestamp, stopReason, errorMessage, content };
+}
+
+function displayMessage(message: AgentSession["messages"][number]): AttachedMessage | undefined {
+	if (message.role === "assistant") return displayAssistant(message);
+	if (message.role === "user") return { role: "user", text: displayText(message.content) };
+	if (message.role === "custom" && message.display) return { role: "notice", text: displayText(message.content) };
+	if (message.role === "toolResult")
+		return { role: "notice", text: `Tool: ${message.toolName}${message.isError ? " (error)" : ""}` };
+}
+
 export async function serveWorker(channel: WorkerChannel) {
+	let bindingId: string | undefined;
+	let partial: AttachedAssistant | undefined;
+	let runActive = false;
+	function publish(event: AttachEventFrame["event"]) {
+		if (bindingId !== undefined && channel.connected) {
+			channel.send?.({ type: "attach_event", bindingId, event }, (error) => {
+				if (error && channel.connected) console.error(`Could not publish attached session event: ${error.message}`);
+			});
+		}
+	}
+	function observeSession(session: AgentSession) {
+		return session.subscribe((event) => {
+			if (event.type === "agent_start") {
+				if (!runActive) publish({ type: "run_state", active: true });
+				runActive = true;
+			} else if (event.type === "message_start" && event.message.role === "assistant") {
+				// The provider can mutate the shared partial before message_start reaches subscribers.
+				partial = displayAssistant({ ...event.message, content: [] });
+				publish({ type: "assistant_start", message: partial });
+			} else if (event.type === "message_update" && partial) {
+				const update = event.assistantMessageEvent;
+				if (update.type === "text_delta" || update.type === "thinking_delta") {
+					const delta = {
+						type: "assistant_delta" as const,
+						index: update.contentIndex,
+						blockType: update.type === "text_delta" ? ("text" as const) : ("thinking" as const),
+						delta: update.delta,
+					};
+					appendAssistantDelta(partial, delta);
+					publish(delta);
+				}
+			} else if (event.type === "message_end") {
+				if (event.message.role === "assistant") partial = undefined;
+				const message = displayMessage(event.message);
+				if (message) publish({ type: "message", message });
+			} else if (event.type === "agent_settled") {
+				runActive = false;
+				publish({ type: "run_state", active: false });
+				if (event.aborted) publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
+			} else if (event.type === "session_info_changed") publish({ type: "name", name: event.name });
+		});
+	}
+
 	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
 	async function requestFamily(command: OutboundFamilyRequest): Promise<unknown> {
 		if (!channel.connected || !channel.send)
@@ -595,6 +674,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						modelRuntime,
 						agentDir: selected.agent.path,
 						inputController,
+						observeSession,
 						peers,
 						mode: command.mode,
 						syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
@@ -616,6 +696,32 @@ export async function serveWorker(channel: WorkerChannel) {
 			if (!hosted) throw new DaemonError("command_not_dispatched", "Session is not available");
 			const { session } = hosted;
 			switch (command.type) {
+				case "attach_snapshot": {
+					const history: AttachedMessage[] = [];
+					for (const entry of session.sessionManager.buildContextEntries()) {
+						if (entry.type === "message") {
+							const message = displayMessage(entry.message);
+							if (message) history.push(message);
+						} else if (entry.type === "custom_message" && entry.display) {
+							history.push({ role: "notice", text: displayText(entry.content) });
+						} else if (entry.type === "compaction" || entry.type === "branch_summary") {
+							history.push({ role: "notice", text: entry.summary });
+						}
+					}
+					bindingId = command.bindingId;
+					return {
+						bindingId,
+						activeSessionId: hosted.current().endpoint.activeSessionId,
+						sessionId: session.sessionId,
+						name: session.sessionName,
+						history,
+						runActive: runActive && session.isStreaming,
+						partial: partial && { ...partial, content: partial.content.map((block) => ({ ...block })) },
+					} satisfies AttachmentSnapshot;
+				}
+				case "detach":
+					if (bindingId === command.bindingId) bindingId = undefined;
+					return;
 				case "prompt":
 					return new Promise((resolve, reject) => {
 						void session
@@ -629,6 +735,12 @@ export async function serveWorker(channel: WorkerChannel) {
 				case "family_deliver":
 					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
 				case "abort": {
+					if (command.bindingId !== undefined) {
+						if (command.bindingId !== bindingId)
+							throw new DaemonError("command_not_dispatched", "Window is no longer attached");
+						// Even a valid Escape can arrive after the run has settled.
+						if (!session.isStreaming) return { aborted: false };
+					}
 					const stopping = session.abort({ reason: "user-stop" });
 					try {
 						inputController.savePause(true);
@@ -643,6 +755,7 @@ export async function serveWorker(channel: WorkerChannel) {
 			}
 		}),
 		async () => {
+			bindingId = undefined;
 			for (const waiter of pending.values())
 				waiter.reject(new DaemonError("command_result_uncertain", "Supervisor closed during family request"));
 			// Refuse recovery before waiting for a disconnected open to release its lease.
