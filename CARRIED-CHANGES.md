@@ -598,7 +598,7 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (563 added + 54 deleted = 617): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error without starting a run, and block stale commands and input hooks after a user stop. Preserve upstream #12708 native prompt race guards.
+  - `packages/coding-agent/src/core/agent-session.ts` (573 added + 54 deleted = 627): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error, with the session's own model, without starting a run. A user prompt recovered on reopen is checked at run start, so its refusal is recorded too. After a user stop, do not run commands sent before it, and do not emit `message_end` or `before_agent_start` for stopped input. Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
   - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2220 added + 2 deleted = 2222): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
@@ -750,6 +750,7 @@ New fork-only files are not changes to pi-owned files.
   processes writing one session file are not coordinated: the rollback can remove
   a line the other one appended during the failed write. A full rewrite needs a
   writable folder and does not keep the owner, hard links or extended attributes.
+  It also converts an old-format file that is itself read-only.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi's `SessionManager` leaves no partial line
   or partial new file after a failed local save, and keeps the old file when a
