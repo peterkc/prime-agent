@@ -1189,6 +1189,11 @@ describe("daemon worker supervisor monitoring", () => {
 		"release",
 		"shutdown begins",
 		"joined shutdown",
+		"shutdown waiting for eviction",
+		"late shutdown",
+		"owned attach after rollback",
+		"ownership lost during eviction",
+		"user stop during admission",
 		"no admission",
 		"other session",
 		"lost ownership",
@@ -1204,6 +1209,7 @@ describe("daemon worker supervisor monitoring", () => {
 			workerLaunchTestState.fixtureMode = "successful-gate";
 			workerLaunchTestState.gateMarkerPath = markerPath;
 			const existing = createExistingLaunchWorker(root, root);
+			if (scenario === "owned attach after rollback") Object.assign(existing.descriptor, { ownerClientId: "owner" });
 			const socketPath = existing.descriptor.supervisorSocketPath;
 			const sessionId = "existing-session";
 			// Session artifacts sit beside the session directory, so nest it inside the temporary root.
@@ -1232,7 +1238,11 @@ describe("daemon worker supervisor monitoring", () => {
 				appVersion: "test",
 			});
 			const admissionPath = join(root, "owners", "shutdown-admission.json");
+			const waitForEviction =
+				scenario === "shutdown waiting for eviction" || scenario === "ownership lost during eviction";
+			const sweep = createDeferred();
 			let joinedShutdown: Promise<void> | undefined;
+			let lateAttach: Promise<unknown> | undefined;
 			const recoverWorker = vi.fn(async () => {});
 			const workers = new Map<string, typeof existing & { deferredRecovery?: Promise<void> }>([
 				[existing.descriptor.workerId, existing],
@@ -1246,16 +1256,29 @@ describe("daemon worker supervisor monitoring", () => {
 				ownership,
 				workers,
 				shuttingDown: false,
+				startupComplete: true,
 				pendingWorkerFate: { kind: "archive" },
 				activeSessionMoves: new Set<string>(),
-				catalog: { archive },
+				openingWorkers: new Map(),
+				catalogOpeningWorkers: new Map(),
+				protocolClientIds: new WeakMap(),
+				catalog: { archive, stop: async () => {} },
+				idleEvictionSweep: sweep.promise,
+				cleanupSocket() {},
+				snapshotCacheRoot: join(root, "cache"),
 				recoverWorker,
 				async connectWorker() {
 					await waitForStartupMarker(markerPath);
 					const child = workerLaunchTestState.spawned.at(-1)!.child;
+					if (scenario === "late shutdown") {
+						// No client or live process: the rollback can finish before its caller gets the promise.
+						child.kill("SIGTERM");
+						await waitForCapturedChildClose(child);
+						throw new Error("launch failed");
+					}
 					Object.assign(existing, {
 						client: {
-							// The rollback stop: what happens here lands between the launch failure and re-registration.
+							// The rollback stop runs between the launch failure and the admission check.
 							async request() {
 								vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 								if (scenario === "lost ownership") await ownership.release();
@@ -1264,13 +1287,19 @@ describe("daemon worker supervisor monitoring", () => {
 									await Promise.resolve();
 									supervisor.shuttingDown = true;
 									joinedShutdown = supervisor.commitWorkerFate(false);
+								} else if (waitForEviction) {
+									joinedShutdown = supervisor.shutdown(0, { kind: "archive" });
 								} else if (scenario !== "no admission" && scenario !== "other session") {
 									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
 								}
-								if (scenario === "shutdown begins") {
+								if (scenario === "shutdown begins" || scenario === "user stop during admission") {
 									const serving = supervisor.assertServingCurrentOwnership.bind(supervisor);
 									vi.spyOn(supervisor, "assertServingCurrentOwnership").mockImplementationOnce(async () => {
 										await serving();
+										if (scenario === "user stop during admission") {
+											await supervisor.stopWorker(existing, true, false, true);
+											return;
+										}
 										// Starts while the admission probe is in flight; a later write would restore the file.
 										supervisor.shuttingDown = true;
 										rmSync(existing.descriptorPath);
@@ -1288,19 +1317,77 @@ describe("daemon worker supervisor monitoring", () => {
 			}) as {
 				launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
 				commitWorkerFate(requireOwnership: boolean): Promise<void>;
+				shutdown(exitCode: number, fate: { kind: "archive" }): Promise<never>;
+				attachClient(client: object, command: DaemonCommand): Promise<unknown>;
+				flipWorkerRosterEntriesInactive(worker: object): void;
+				stopWorker(worker: object, remove: boolean, force: boolean, archive: boolean): Promise<void>;
 				assertRecoveryAllowed(): Promise<void>;
 				assertServingCurrentOwnership(): Promise<void>;
 				shuttingDown: boolean;
 			};
+			if (scenario === "late shutdown" || scenario === "owned attach after rollback") {
+				const flip = supervisor.flipWorkerRosterEntriesInactive.bind(supervisor);
+				vi.spyOn(supervisor, "flipWorkerRosterEntriesInactive").mockImplementationOnce((worker) => {
+					flip(worker);
+					// Commit after the last archive check but before the stop promise's finally handler.
+					queueMicrotask(() => {
+						if (scenario === "owned attach after rollback") {
+							lateAttach = supervisor
+								.attachClient(
+									{ id: "owner" },
+									{
+										type: "attach",
+										activeSessionId: existing.descriptor.rootActiveSessionId,
+										launchEnv: {},
+									},
+								)
+								.catch((error: unknown) => error);
+							return;
+						}
+						supervisor.shuttingDown = true;
+						joinedShutdown = supervisor.commitWorkerFate(false);
+					});
+				});
+			}
+			const exit = waitForEviction ? vi.spyOn(process, "exit").mockReturnValue(undefined as never) : undefined;
 			const probes = vi.spyOn(supervisor, "assertRecoveryAllowed");
 			const sessionPath = scenario === "other session" ? join(root, "sessions", "other.jsonl") : sessionFile;
 			const relaunch = { type: "create", sessionPath, config: { cwd: root, agentDir: root } } as const;
 			try {
-				await expect(supervisor.launchWorker(relaunch, existing)).rejects.toThrow();
+				try {
+					await expect(supervisor.launchWorker(relaunch, existing)).rejects.toThrow();
+					if (scenario === "ownership lost during eviction") {
+						await ownership.release();
+						writeFileSync(existing.descriptorPath, "successor");
+					}
+				} finally {
+					sweep.resolve();
+					await joinedShutdown;
+				}
 				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
 
-				if (scenario === "joined shutdown") {
-					await joinedShutdown;
+				if (scenario === "ownership lost during eviction") {
+					expect(workers.size).toBe(0);
+					expect(readFileSync(existing.descriptorPath, "utf8")).toBe("successor");
+					expect(archive).not.toHaveBeenCalled();
+					expect(cronStore.list().map((job) => job.status)).toEqual(["active"]);
+					expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+					return;
+				}
+				if (scenario === "owned attach after rollback") {
+					expect(await lateAttach).toBeInstanceOf(Error);
+					expect(recoverWorker).not.toHaveBeenCalled();
+					return;
+				}
+				if (
+					scenario === "joined shutdown" ||
+					scenario === "shutdown waiting for eviction" ||
+					scenario === "late shutdown" ||
+					scenario === "user stop during admission"
+				) {
+					if (waitForEviction) expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+					expect(workers.size).toBe(0);
+					expect(deferred).toBeUndefined();
 					expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, sessionId);
 					expect(cronStore.list().map((job) => job.status)).toEqual(["cancelled"]);
 					expect(existsSync(existing.descriptorPath)).toBe(false);
@@ -1358,6 +1445,7 @@ describe("daemon worker supervisor monitoring", () => {
 				}
 				expect(recoverWorker).not.toHaveBeenCalled();
 			} finally {
+				exit?.mockRestore();
 				vi.useRealTimers();
 				await ownership.release();
 			}

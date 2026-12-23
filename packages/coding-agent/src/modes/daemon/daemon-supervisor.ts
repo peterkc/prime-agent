@@ -4791,6 +4791,8 @@ export class DaemonSupervisor {
 				// The registered worker belongs to shutdown's stop snapshot or the successor supervisor.
 				throw error;
 			}
+			const stillRegisteredForRecovery = () =>
+				!this.isWorkerCleanupCancelled(worker) && worker.stopRevision === recoveryStopRevision;
 			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				let rolledBack = false;
 				try {
@@ -4802,19 +4804,9 @@ export class DaemonSupervisor {
 				} catch (cleanupError) {
 					this.reportCleanupFailure(`cancelled worker launch ${workerId}`, cleanupError);
 				}
-				const mappedWorker = this.workers.get(workerId);
-				if (
-					rolledBack &&
-					existing &&
-					previousDescriptor &&
-					!this.shuttingDown &&
-					existing.stopRevision === recoveryStopRevision &&
-					existing.descriptor.stopRequestedAt === undefined &&
-					(mappedWorker === undefined || mappedWorker === existing)
-				) {
+				if (rolledBack && existing && previousDescriptor && stillRegisteredForRecovery()) {
 					existing.descriptor = previousDescriptor;
 					existing.intentionalStop = previousIntentionalStop ?? false;
-					this.workers.set(workerId, existing);
 					try {
 						this.persistWorker(existing);
 					} catch (cleanupError) {
@@ -4825,33 +4817,17 @@ export class DaemonSupervisor {
 				throw error;
 			}
 			await this.assertRecoveryAllowed();
-			const shouldResumeRecovery =
-				existing !== undefined &&
-				!this.shuttingDown &&
-				worker.descriptor.stopRequestedAt === undefined &&
-				worker.stopRevision === recoveryStopRevision;
+			const shouldResumeRecovery = existing !== undefined && stillRegisteredForRecovery();
 			await this.stopWorker(worker, existing === undefined, true, false, existing !== undefined).catch((stopError) =>
 				this.log(`Could not stop failed worker ${workerId}: ${String(stopError)}`),
 			);
-			if (
-				shouldResumeRecovery &&
-				!this.shuttingDown &&
-				worker.descriptor.stopRequestedAt === undefined &&
-				worker.stopRevision === recoveryStopRevision
-			) {
-				// Make the recovering descriptor visible to shutdown before the admission probe yields.
-				const wasUnregistered = !this.workers.has(workerId);
-				if (wasUnregistered) this.workers.set(workerId, worker);
-				const stillRegisteredForRecovery = () =>
-					this.workers.get(workerId) === worker &&
-					worker.stopRevision === recoveryStopRevision &&
-					worker.descriptor.stopRequestedAt === undefined;
+			if (shouldResumeRecovery && stillRegisteredForRecovery()) {
 				try {
 					await this.assertRecoveryAllowed();
 				} catch (recoveryError) {
 					if (isSupervisorShutdownAdmissionCancelled(recoveryError)) {
 						// Stay registered so an archive shutdown finds the worker; otherwise recovery resumes on release.
-						if (!this.shuttingDown && stillRegisteredForRecovery()) {
+						if (stillRegisteredForRecovery()) {
 							worker.intentionalStop = false;
 							worker.descriptor.lifecycle = "recovering";
 							try {
@@ -4861,7 +4837,7 @@ export class DaemonSupervisor {
 							}
 							this.deferWorkerRecovery(worker, recoveryError as Error);
 						}
-					} else if (wasUnregistered && !this.shuttingDown && stillRegisteredForRecovery()) {
+					} else if (stillRegisteredForRecovery()) {
 						this.workers.delete(workerId);
 					}
 					throw recoveryError;
@@ -6926,7 +6902,10 @@ export class DaemonSupervisor {
 		if (descriptorWorker) {
 			// The descriptor lookup is universal; owner-only attach payload stays in the owned branch.
 			if (descriptorWorker.descriptor.ownerClientId !== undefined) {
-				if (descriptorWorker.descriptor.ownerClientId !== this.protocolClientId(client)) {
+				if (
+					descriptorWorker.descriptor.ownerClientId !== this.protocolClientId(client) ||
+					this.isWorkerStopping(descriptorWorker)
+				) {
 					throw new Error(`Unknown active session: ${command.activeSessionId}`);
 				}
 				this.assertTelemetryAttachAllowed(descriptorWorker, command.telemetryDisabled);
@@ -8551,18 +8530,16 @@ export class DaemonSupervisor {
 			}
 		}
 		const releaseStopOwnership = this.acquireWorkerStopOwnership(worker);
-		const promise = this.stopWorkerUntracked(
-			worker,
-			removeDescriptor,
-			force,
-			archiveSession,
-			recoveryCleanup,
-			directChild,
-		).finally(() => {
-			worker.stop = undefined;
+		// Publish the stop first: a rollback can finish synchronously if the child has already exited.
+		let complete!: (cleanup: Promise<void>) => void;
+		const promise = new Promise<void>((resolve) => {
+			complete = resolve;
+		}).finally(() => {
+			if (worker.stop?.promise === promise) worker.stop = undefined;
 			releaseStopOwnership();
 		});
 		worker.stop = { promise, force };
+		complete(this.stopWorkerUntracked(worker, removeDescriptor, force, archiveSession, recoveryCleanup, directChild));
 		return promise;
 	}
 
@@ -8728,7 +8705,12 @@ export class DaemonSupervisor {
 			// A joined stop can request archival while schedule cancellation is in flight.
 			if (!archivedBeforeCancel && archiveRequested()) await archive();
 		}
-		this.workers.delete(worker.descriptor.workerId);
+		if (!recoveryCleanup || shouldDeleteDescriptor()) {
+			this.workers.delete(worker.descriptor.workerId);
+		} else {
+			// A stronger stop must not join after the final archive check.
+			worker.stop = undefined;
+		}
 		this.flipWorkerRosterEntriesInactive(worker);
 		// A failed cancel keeps the stop tombstone as the durable intent; the enumeration retry or the next boot finishes it.
 		if (shouldDeleteDescriptor() && ephemeralCancelSettled) {
@@ -9335,6 +9317,8 @@ export class DaemonSupervisor {
 		this.clearScheduledWakeTimer();
 		this.clearRosterWatchdogTimer();
 		await this.idleEvictionSweep?.catch(() => undefined);
+		// The registry owner can change while shutdown waits for the sweep.
+		if (fate.kind === "archive" && this.startupComplete) await this.assertCurrentOwnership();
 		await this.commitWorkerFate();
 		await this.catalog.stop();
 		for (const client of this.clients) {
