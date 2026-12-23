@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { createAttachedWindow, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { createAttachedWindow, type RpcExtensionUIResponse, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import {
 	type AttachedAssistant,
@@ -67,6 +67,8 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 	let binding: Pick<AttachmentSnapshot, "activeSessionId" | "bindingId" | "sessionId"> | undefined;
 	let partial: AttachedAssistant | undefined;
 	let runActive = false;
+	const dialogs = new Map<string, AttachmentSnapshot["dialogs"][number]>();
+	let shownDialog: AttachmentSnapshot["dialogs"][number] | undefined;
 	const pending = new Map<string, Command>();
 	let movePending = false;
 	let draftHeld = false;
@@ -123,6 +125,31 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			send({ type: "move", activeSessionId, bindingId, operation });
 		} else send({ type: "prompt", activeSessionId, bindingId, message: text });
 	}
+	function showNextDialog() {
+		const request = Array.from(dialogs.values()).at(-1);
+		if (request === shownDialog) return;
+		shownDialog = request;
+		const owner = binding;
+		view?.showDialog(request && owner ? { request, respond } : undefined);
+		function respond(response: RpcExtensionUIResponse) {
+			if (!owner || owner !== binding || request !== shownDialog) return;
+			if (
+				[...pending.values()].some(
+					(command) =>
+						command.type === "extension_ui_response" &&
+						command.bindingId === owner.bindingId &&
+						command.response.id === response.id,
+				)
+			)
+				return;
+			send({
+				type: "extension_ui_response",
+				activeSessionId: owner.activeSessionId,
+				bindingId: owner.bindingId,
+				response,
+			});
+		}
+	}
 	function applySnapshot(snapshot: AttachmentSnapshot) {
 		const { activeSessionId, sessionId, name, bindingId, history, draft } = snapshot;
 		binding = { activeSessionId, sessionId, bindingId };
@@ -143,6 +170,9 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 		for (const item of history) view.message(item.role === "assistant" ? assistantMessage(item) : item);
 		if (partial) view.assistant(assistantMessage(partial));
 		if (draft) view.restoreDraft(draft);
+		dialogs.clear();
+		for (const request of snapshot.dialogs) dialogs.set(request.id, request);
+		showNextDialog();
 		if (starting) view.start();
 	}
 	let greeted = false;
@@ -184,6 +214,17 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 						break;
 					case "name":
 						view.showSession(binding.sessionId, event.name);
+						break;
+					case "ui_request":
+						if (event.request.method === "notify") view.message({ role: "notice", text: event.request.message });
+						else {
+							dialogs.set(event.request.id, event.request);
+							showNextDialog();
+						}
+						break;
+					case "ui_dismiss":
+						dialogs.delete(event.id);
+						showNextDialog();
 						break;
 				}
 				continue;
@@ -249,7 +290,11 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			process.off("SIGINT", close);
 		}
 	}
-	if ([...pending.values()].some(({ type }) => type === "prompt" || type === "abort" || type === "move"))
+	if (
+		[...pending.values()].some(
+			({ type }) => type === "prompt" || type === "abort" || type === "move" || type === "extension_ui_response",
+		)
+	)
 		throw new DaemonError(
 			"command_result_uncertain",
 			"Disconnected before the result. Reopen the window to see current history; input was not resent.",

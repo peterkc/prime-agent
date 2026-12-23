@@ -714,7 +714,11 @@ export async function supervise(
 		}
 		if (cwd) resolveProjectLocation(locations.project, cwd);
 	}
-	function assertInputBinding(command: Extract<Command, { type: "prompt" | "abort" }>, root: Root, socket: Socket) {
+	function assertInputBinding(
+		command: Extract<Command, { type: "prompt" | "abort" | "extension_ui_response" }>,
+		root: Root,
+		socket: Socket,
+	) {
 		const binding = root.attachment;
 		if (command.type === "prompt" && binding?.socket === socket && binding.moving)
 			throw new DaemonError("session_change_pending", "Wait for the session change before sending a prompt");
@@ -1072,7 +1076,11 @@ export async function supervise(
 			persist();
 			return { closed: true };
 		}
-		if (command.type === "prompt" || (command.type === "abort" && command.bindingId !== undefined)) {
+		if (
+			command.type === "prompt" ||
+			command.type === "extension_ui_response" ||
+			(command.type === "abort" && command.bindingId !== undefined)
+		) {
 			assertInputBinding(command, root, socket);
 			const worker = await open(root, "reopen");
 			lease.assertHeld();

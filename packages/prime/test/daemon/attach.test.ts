@@ -101,6 +101,14 @@ async function fixture(
 			response.write(chunk({ content: "stream-first" }, null));
 			await releaseStream.promise;
 			response.end(`${chunk({ content: " stream-last" }, "stop")}data: [DONE]\n\n`);
+		} else if (text === "ask-dialog") {
+			const call = {
+				index: 0,
+				id: "questionnaire",
+				type: "function",
+				function: { name: "questionnaire", arguments: "{}" },
+			};
+			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
 		} else if (text === "wait-tool") {
 			const call = { index: 0, id: "wait", type: "function", function: { name: "fixture_wait", arguments: "{}" } };
 			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
@@ -145,6 +153,21 @@ export default (pi) => {
         if (${options.cancelSwitch === true}) return { cancel: true };
         if (${options.holdSwitch === true}) await fetch(${JSON.stringify(`${origin}/switch-entered`)});
     });
+    let cachedUI;
+    pi.registerCommand("fixture-cache-ui", { handler: async (_args, ctx) => { cachedUI = ctx.ui; } });
+    pi.registerCommand("fixture-use-cached-ui", { handler: async () => {
+        const answer = await cachedUI.select("Cached UI question", ["From window two"]);
+        write("cached UI answer: " + answer);
+    } });
+    pi.registerCommand("fixture-window-state", { handler: async (_args, ctx) => {
+        const response = await ctx.ui.confirm("Detached fixture", "Must not be shown");
+        write("detached context: " + ctx.hasUI + "; confirm: " + response);
+    } });
+    pi.registerCommand("fixture-native-dialogs", { handler: async (_args, ctx) => {
+        if (!(await ctx.ui.confirm("Native confirm fixture", "Choose Yes to edit"))) return;
+        const value = await ctx.ui.editor("Native editor fixture", "Prefilled reply");
+        pi.sendMessage({ customType: "fixture", content: "Native editor answered: " + value, display: true }, { triggerTurn: false });
+    } });
     pi.registerCommand("try-replacement", { handler: async (_args, ctx) => {
         const results = [];
         for (const action of [() => ctx.newSession(), () => ctx.fork("missing"), () => ctx.switchSession("missing")]) {
@@ -168,6 +191,24 @@ export default (pi) => {
     pi.on("turn_end", ({ message }) => {
         if (message.content.some((part) => part.type === "text" && part.text === "answer-boundary"))
             return { entries: [{ type: "custom_message", customType: "boundary-draft", content: "fixture boundary draft", display: true }] };
+    });
+    pi.registerTool({ name: "questionnaire", label: "Fixture questionnaire", description: "Dialog wire fixture", parameters: { type: "object", properties: {} },
+        async execute(_id, _params, signal, _update, ctx) {
+            const finish = (text) => ({ content: [{ type: "text", text }], details: {}, terminate: true });
+            if (!ctx.hasUI) return finish("No window");
+            const custom = await ctx.ui.custom(() => { write("factory ran"); });
+            if (custom !== undefined) return finish("Unexpected custom result");
+            const saved = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === "fixture-saved-answer");
+            const first = saved?.data ?? await ctx.ui.select("Fixture first question", ["Choice A", "Defer"], { signal });
+            if (first === "Defer") return finish("Deferred without an answer");
+            if (first === undefined) return finish("Cancelled");
+            const second = await ctx.ui.input(saved ? "Saved answer: " + first : "Fixture second question", "Type here", { signal });
+            if (second === "Defer") {
+                pi.appendEntry("fixture-saved-answer", first);
+                return finish("Progress saved; reopen explicitly");
+            }
+            return finish(second === undefined ? "Cancelled" : "Submitted: " + first + "; " + second);
+        }
     });
     pi.registerTool({ name: "fixture_wait", label: "Wait fixture", description: "Wait until stopped", parameters: { type: "object", properties: {} },
         async execute(_id, _params, signal) {
@@ -393,7 +434,7 @@ try:
         if 0 in ready:
             keys = os.read(0, 65536)
             if keys: os.write(fd, keys)
-            else: inputs.remove(0)
+            else: break
         if fd in ready:
             data = os.read(fd, 65536)
             if not data: break
@@ -447,7 +488,15 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string) {
 			child.stderr.off("data", check);
 		}
 	}
-	return { exit, rendered, send: (text: string) => child.stdin.write(text) };
+	return {
+		exit,
+		rendered,
+		send: (text: string) => child.stdin.write(text),
+		async disconnect() {
+			child.stdin.end();
+			await exit;
+		},
+	};
 }
 
 async function dropPromptReply(f: Awaited<ReturnType<typeof fixture>>) {
@@ -1139,3 +1188,275 @@ it.for(["live", "stopped"] as const)(
 		});
 	},
 );
+
+async function resultFor(client: Client, id: string) {
+	for (;;) {
+		const frame = await client.read();
+		if (Check(reply, frame) && frame.id === id) return frame;
+	}
+}
+
+async function firstQuestion(
+	client: Client,
+	{ activeSessionId, bindingId }: { activeSessionId: string; bindingId: string },
+	locations: Record<string, string>,
+) {
+	client.send("ask", { type: "prompt", activeSessionId, bindingId, message: "ask-dialog" }, undefined, locations);
+	const frames = await readThrough(
+		client,
+		(event) => event.type === "ui_request" && event.request.method === "select",
+	);
+	const requests = frames.flatMap(({ event }) => (event.type === "ui_request" ? [event.request] : []));
+	expect(requests).toEqual([
+		{
+			type: "extension_ui_request",
+			method: "notify",
+			id: expect.any(String),
+			message: expect.stringContaining("Custom UI"),
+			notifyType: "warning",
+		},
+		{
+			type: "extension_ui_request",
+			method: "select",
+			id: expect.any(String),
+			title: "Fixture first question",
+			options: ["Choice A", "Defer"],
+		},
+	]);
+	return requests[1];
+}
+
+function answerDialog(
+	client: Client,
+	id: string,
+	binding: { activeSessionId: string; bindingId: string },
+	question: string,
+	answer: object,
+) {
+	client.send(id, {
+		type: "extension_ui_response",
+		activeSessionId: binding.activeSessionId,
+		bindingId: binding.bindingId,
+		response: { type: "extension_ui_response", id: question, ...answer },
+	});
+	return resultFor(client, id);
+}
+
+it("attaches native dialogs and rejects competing, malformed and duplicate answers without changing the form", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	expect(original.dialogs).toEqual([]);
+	const first = await firstQuestion(window, original, f.locations);
+	const before = f.transcript();
+	const foreign = await f.connect();
+	foreign.send("claim", { type: "attach", activeSessionId: original.activeSessionId }, undefined, f.locations);
+	expect(await foreign.read()).toMatchObject({ id: "claim", success: false, code: "session_already_active" });
+	expect(await answerDialog(foreign, "foreign", original, first.id, { value: "Choice A" })).toMatchObject({
+		success: false,
+		code: "command_not_dispatched",
+	});
+	for (const [answer, code] of [
+		[{ cancelled: true, value: "Choice A" }, "invalid_command"],
+		[{ confirmed: true }, "invalid_dialog_response"],
+		[{ value: "Not offered" }, "invalid_dialog_response"],
+	] as const) {
+		expect(await answerDialog(window, "invalid", original, first.id, answer)).toMatchObject({ success: false, code });
+	}
+	expect(f.transcript()).toBe(before);
+	window.send("valid", {
+		type: "extension_ui_response",
+		activeSessionId: original.activeSessionId,
+		bindingId: original.bindingId,
+		response: { type: "extension_ui_response", id: first.id, value: "Choice A" },
+	});
+	const events = await readThrough(window, (event) => event.type === "ui_request" && event.request.method === "input");
+	const next = events.at(-1)?.event;
+	if (next?.type !== "ui_request") throw new Error("Expected the next question");
+	expect(events.map(({ event }) => event)).toContainEqual({ type: "ui_dismiss", id: first.id });
+	expect(await answerDialog(window, "duplicate", original, first.id, { value: "Choice A" })).toMatchObject({
+		success: false,
+		code: "dialog_not_pending",
+	});
+	expect(await answerDialog(window, "complete", original, next.request.id, { value: "Edited answer" })).toMatchObject({
+		success: true,
+	});
+	await f.wait();
+	expect(f.transcript()).toContain("Submitted: Choice A; Edited answer");
+	expect(readFileSync(f.trace, "utf8")).not.toContain("factory ran");
+});
+
+it("keeps a pending dialog through move-away, move-back and reconnect without accepting answers under old bindings", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	expect(original.dialogs).toEqual([]);
+	const target = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "target history",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const first = await firstQuestion(window, original, f.locations);
+	const sourceBefore = f.transcript();
+	const targetBefore = readFileSync(target.sessionPath, "utf8");
+	window.send(
+		"away",
+		{
+			type: "move",
+			activeSessionId: original.activeSessionId,
+			bindingId: original.bindingId,
+			operation: { type: "switch", targetId: target.activeSessionId },
+		},
+		undefined,
+		f.locations,
+	);
+	const away = await resultFor(window, "away");
+	if (!away.success || !Check(attachmentSnapshot, away.data)) throw new Error(JSON.stringify(away));
+	expect(away.data.dialogs).toEqual([]);
+	expect(await answerDialog(window, "wrong-session-dialog", away.data, first.id, { value: "Defer" })).toMatchObject({
+		success: false,
+		code: "dialog_not_pending",
+	});
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-window-state" });
+	expect(readFileSync(f.trace, "utf8")).toContain("detached context: false; confirm: false");
+	expect(await answerDialog(window, "old-while-away", original, first.id, { value: "Defer" })).toMatchObject({
+		success: false,
+		code: "command_not_dispatched",
+	});
+	expect(f.transcript()).toBe(sourceBefore);
+	expect(readFileSync(target.sessionPath, "utf8")).toBe(targetBefore);
+	window.send(
+		"back",
+		{
+			type: "move",
+			activeSessionId: target.activeSessionId,
+			bindingId: away.data.bindingId,
+			operation: { type: "switch", targetId: original.activeSessionId },
+		},
+		undefined,
+		f.locations,
+	);
+	expect(await resultFor(window, "back")).toMatchObject({ success: true, data: { dialogs: [first] } });
+	await window.end();
+	const reopened = await f.connect();
+	const current = await attach(reopened, original.activeSessionId, f.locations);
+	expect(current.dialogs).toEqual([first]);
+	expect(f.transcript()).toBe(sourceBefore);
+	expect(await answerDialog(reopened, "old-on-new-socket", original, first.id, { value: "Defer" })).toMatchObject({
+		success: false,
+		code: "command_not_dispatched",
+	});
+	expect(await answerDialog(reopened, "defer", current, first.id, { value: "Defer" })).toMatchObject({
+		success: true,
+	});
+	await f.wait();
+	expect(f.transcript()).toContain("Deferred without an answer");
+	expect(f.transcript()).not.toContain("Submitted:");
+	await reopened.end();
+	const fresh = await f.connect();
+	expect((await attach(fresh, original.activeSessionId, f.locations)).dialogs).toEqual([]);
+});
+
+it("does not open new dialogs with no window and clears pending dialogs on abort or teardown", async (ctx) => {
+	const f = await fixture(ctx);
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "ask-dialog" });
+	await f.wait();
+	expect(f.transcript()).toContain("No window");
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	expect(original.dialogs).toEqual([]);
+	const first = await firstQuestion(window, original, f.locations);
+	await f.send({ type: "abort", activeSessionId: f.activeSessionId });
+	await readThrough(window, (event) => event.type === "ui_dismiss" && event.id === first.id);
+	expect(await answerDialog(window, "after-abort", original, first.id, { value: "Defer" })).toMatchObject({
+		success: false,
+		code: "dialog_not_pending",
+	});
+	await firstQuestion(window, original, f.locations);
+	await window.end();
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	const after = await f.connect();
+	expect((await attach(after, f.activeSessionId, f.locations)).dialogs).toEqual([]);
+});
+
+it("renders native dialogs in the built terminal and preserves partial progress for an explicit reopen", async (ctx) => {
+	const f = await fixture(ctx);
+	const ui = terminal(f, f.path);
+	await ui.rendered("Attached to");
+	ui.send("/fixture-native-dialogs\r");
+	await ui.rendered("Native confirm fixture");
+	ui.send("\r");
+	await ui.rendered("Native editor fixture");
+	ui.send("\r");
+	await ui.rendered("Native editor answered: Prefilled reply");
+	ui.send("ask-dialog\r");
+	await ui.rendered("Custom UI is not available");
+	await ui.rendered("Fixture first question");
+	ui.send("\r");
+	await ui.rendered("Fixture second question");
+	ui.send("Defer\r");
+	await ui.rendered("Progress saved; reopen explicitly");
+	await f.wait();
+	expect(f.calls).toEqual(["saved", "ask-dialog"]);
+	expect(f.transcript()).toContain('"customType":"fixture-saved-answer","data":"Choice A"');
+	expect(f.transcript()).not.toContain("Submitted:");
+	ui.send("ask-dialog\r");
+	await ui.rendered("Saved answer: Choice A");
+	await ui.disconnect();
+	const wire = await f.connect();
+	const now = await attach(wire, f.activeSessionId, f.locations);
+	expect(now.dialogs).toEqual([expect.objectContaining({ method: "input", title: "Saved answer: Choice A" })]);
+	expect(await answerDialog(wire, "finish", now, now.dialogs[0].id, { value: "Reopened reply" })).toMatchObject({
+		success: true,
+	});
+	await f.wait();
+	expect(f.transcript()).toContain("Submitted: Choice A; Reopened reply");
+});
+
+it("uses a cached UI context after reattach and returns no answer while detached", async (ctx) => {
+	const f = await fixture(ctx);
+	const first = await f.connect();
+	const old = await attach(first, f.activeSessionId, f.locations);
+	first.send(
+		"cache",
+		{ type: "prompt", activeSessionId: old.activeSessionId, bindingId: old.bindingId, message: "/fixture-cache-ui" },
+		undefined,
+		f.locations,
+	);
+	expect(await resultFor(first, "cache")).toMatchObject({ success: true });
+	await first.end();
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-use-cached-ui" });
+	const traceBefore = readFileSync(f.trace, "utf8");
+	expect(traceBefore).toContain("cached UI answer: undefined");
+	const second = await f.connect();
+	const current = await attach(second, f.activeSessionId, f.locations);
+	second.send(
+		"use-cache",
+		{
+			type: "prompt",
+			activeSessionId: current.activeSessionId,
+			bindingId: current.bindingId,
+			message: "/fixture-use-cached-ui",
+		},
+		undefined,
+		f.locations,
+	);
+	const asking = await second.read();
+	expect(asking).toMatchObject({
+		bindingId: current.bindingId,
+		event: { type: "ui_request", request: { method: "select", title: "Cached UI question" } },
+	});
+	if (!Check(attachEventFrame, asking) || asking.event.type !== "ui_request")
+		throw new Error("Expected live question");
+	second.send("answer-cache", {
+		type: "extension_ui_response",
+		activeSessionId: current.activeSessionId,
+		bindingId: current.bindingId,
+		response: { type: "extension_ui_response", id: asking.event.request.id, value: "From window two" },
+	});
+	expect(await resultFor(second, "use-cache")).toMatchObject({ success: true });
+	const trace = readFileSync(f.trace, "utf8");
+	expect(trace.slice(traceBefore.length)).toContain("cached UI answer: From window two");
+});

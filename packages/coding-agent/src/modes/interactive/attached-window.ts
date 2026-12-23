@@ -1,14 +1,22 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { Container, Spacer, setKeybindings, Text } from "@earendil-works/pi-tui";
+import { type Component, Container, Spacer, setKeybindings, Text } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import { flushStdout } from "../../utils/flush-stdout.ts";
+import type { RpcExtensionUIRequest, RpcExtensionUIResponse } from "../rpc/rpc-types.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
+import { ExtensionEditorComponent } from "./components/extension-editor.ts";
+import { ExtensionInputComponent } from "./components/extension-input.ts";
+import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
 import { getEditorTheme, initTheme } from "./theme/theme.ts";
 import { createInteractiveTui } from "./tui-renderer.ts";
 
 type Message = AssistantMessage | { readonly role: "user" | "notice"; readonly text: string };
+interface WindowDialog {
+	readonly request: Extract<RpcExtensionUIRequest, { method: "select" | "confirm" | "input" | "editor" }>;
+	readonly respond: (response: RpcExtensionUIResponse) => void;
+}
 interface WindowOptions {
 	readonly agentDir: string;
 	readonly submit: (text: string) => void;
@@ -26,11 +34,14 @@ export function createAttachedWindow(options: WindowOptions) {
 	const chat = new Container();
 	const status = new Text("", 1, 0);
 	const editor = new CustomEditor(ui, getEditorTheme(), keys);
+	const input = new Container();
+	let disposeDialog: (() => void) | undefined;
 	let streaming: AssistantMessageComponent | undefined;
 	ui.addChild(title);
 	ui.addChild(chat);
 	ui.addChild(status);
-	ui.addChild(editor);
+	input.addChild(editor);
+	ui.addChild(input);
 	ui.setFocus(editor);
 	editor.onSubmit = (input) => {
 		const text = input.trim();
@@ -66,7 +77,50 @@ export function createAttachedWindow(options: WindowOptions) {
 		ui.requestRender();
 	}
 
+	function showDialog(dialog?: WindowDialog) {
+		disposeDialog?.();
+		disposeDialog = undefined;
+		input.clear();
+		let component: Component = editor;
+		if (dialog) {
+			const { request, respond } = dialog;
+			const reply = { type: "extension_ui_response", id: request.id } as const;
+			const cancel = () => respond({ ...reply, cancelled: true });
+			const submitValue = (value: string) => respond({ ...reply, value });
+			switch (request.method) {
+				case "select":
+				case "confirm": {
+					const selector =
+						request.method === "select"
+							? new ExtensionSelectorComponent(request.title, request.options, submitValue, cancel)
+							: new ExtensionSelectorComponent(
+									`${request.title}\n${request.message}`,
+									["Yes", "No"],
+									(value) => respond({ ...reply, confirmed: value === "Yes" }),
+									cancel,
+								);
+					component = selector;
+					disposeDialog = () => selector.dispose();
+					break;
+				}
+				case "input": {
+					const field = new ExtensionInputComponent(request.title, request.placeholder, submitValue, cancel);
+					component = field;
+					disposeDialog = () => field.dispose();
+					break;
+				}
+				case "editor":
+					component = new ExtensionEditorComponent(ui, keys, request.title, request.prefill, submitValue, cancel);
+					break;
+			}
+		}
+		input.addChild(component);
+		ui.setFocus(component);
+		ui.requestRender();
+	}
+
 	return {
+		showDialog,
 		start: () => ui.start(),
 		message,
 		assistant,
@@ -87,6 +141,7 @@ export function createAttachedWindow(options: WindowOptions) {
 			ui.requestRender();
 		},
 		async stop() {
+			disposeDialog?.();
 			ui.setFocus(null);
 			ui.stop();
 			await flushStdout();

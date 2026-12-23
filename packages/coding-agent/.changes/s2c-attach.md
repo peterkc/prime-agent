@@ -1,1 +1,2 @@
 - Added a native terminal view for attaching to a Prime-hosted session.
+- Added native select, confirm, input and editor dialogs to the attached terminal view.

@@ -24,6 +24,7 @@ import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
 import { assertMeshNameAvailable, readSessionHeader, withMeshName } from "./cotal-names.ts";
+import { workerDialogs } from "./dialogs.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import { acquireSessionLease, waitForSessionLease } from "./lease.ts";
@@ -602,8 +603,11 @@ function displayMessage(message: AgentSession["messages"][number]): AttachedMess
 	if (message.role === "assistant") return displayAssistant(message);
 	if (message.role === "user") return { role: "user", text: displayText(message.content) };
 	if (message.role === "custom" && message.display) return { role: "notice", text: displayText(message.content) };
-	if (message.role === "toolResult")
-		return { role: "notice", text: `Tool: ${message.toolName}${message.isError ? " (error)" : ""}` };
+	if (message.role === "toolResult") {
+		// The questionnaire can end the turn on Defer, so its result is the only saved-progress notice.
+		const text = message.toolName === "questionnaire" ? displayText(message.content) : "";
+		return { role: "notice", text: text || `Tool: ${message.toolName}${message.isError ? " (error)" : ""}` };
+	}
 }
 
 function displayEntry(entry: SessionEntry): AttachedMessage | undefined {
@@ -624,6 +628,7 @@ export async function serveWorker(channel: WorkerChannel) {
 			});
 		}
 	}
+	const dialogs = workerDialogs(publish);
 	function publishEntry(entry: SessionEntry) {
 		if (entry.type === "compaction") {
 			if (shownCompaction === entry.id) return;
@@ -805,6 +810,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						if (message) history.push(message);
 					}
 					bindingId = command.bindingId;
+					dialogs.attach(session.extensionRunner);
 					runActive = !session.isIdle;
 					return {
 						bindingId,
@@ -813,12 +819,21 @@ export async function serveWorker(channel: WorkerChannel) {
 						name: session.sessionName,
 						history,
 						runActive,
+						dialogs: dialogs.pending(),
 						partial: partial && { ...partial, content: partial.content.map((block) => ({ ...block })) },
 					} satisfies AttachmentSnapshot;
 				}
 				case "detach":
-					if (bindingId === command.bindingId) bindingId = undefined;
+					if (bindingId === command.bindingId) {
+						bindingId = undefined;
+						dialogs.detach();
+					}
 					return;
+				case "extension_ui_response":
+					if (bindingId !== command.bindingId || command.activeSessionId !== launch?.descriptor.activeSessionId)
+						throw new DaemonError("command_not_dispatched", "Window is no longer attached");
+					dialogs.respond(command.response);
+					return { answered: true };
 				case "before_switch": {
 					const result = await session.extensionRunner.emit({
 						type: "session_before_switch",
@@ -888,7 +903,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						// Even a valid Escape can arrive after the run has settled.
 						if (session.isIdle) return { aborted: false };
 					}
-					const stopping = session.abort({ reason: "user-stop" });
+					const stopping = dialogs.abort(() => session.abort({ reason: "user-stop" }));
 					try {
 						inputController.savePause(true);
 					} finally {
@@ -903,6 +918,8 @@ export async function serveWorker(channel: WorkerChannel) {
 		}),
 		async () => {
 			bindingId = undefined;
+			dialogs.detach();
+			dialogs.cancel();
 			for (const waiter of pending.values())
 				waiter.reject(new DaemonError("command_result_uncertain", "Supervisor closed during family request"));
 			// Refuse recovery before waiting for a disconnected open to release its lease.

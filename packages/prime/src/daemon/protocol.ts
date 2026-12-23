@@ -20,6 +20,7 @@ export const capabilities = [
 	"create",
 	"prompt",
 	"attach",
+	"extension_ui_response",
 	"move",
 	"abort",
 	"wait_for_idle",
@@ -46,6 +47,12 @@ const moveOperation = Type.Union([
 	}),
 ]);
 export type MoveOperation = Static<typeof moveOperation>;
+const rpcReply = { type: Type.Literal("extension_ui_response"), id: text };
+const rpcUIResponse = Type.Union([
+	Type.Object({ ...rpcReply, value: Type.String() }, { additionalProperties: false }),
+	Type.Object({ ...rpcReply, confirmed: Type.Boolean() }, { additionalProperties: false }),
+	Type.Object({ ...rpcReply, cancelled: Type.Literal(true) }, { additionalProperties: false }),
+]);
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
 	Type.Object({ type: Type.Literal("shutdown") }),
@@ -65,6 +72,12 @@ const commandSchema = Type.Union([
 		bindingId: Type.Optional(text),
 	}),
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
+	Type.Object({
+		type: Type.Literal("extension_ui_response"),
+		activeSessionId: text,
+		bindingId: text,
+		response: rpcUIResponse,
+	}),
 	Type.Object({ type: Type.Literal("move"), activeSessionId: text, bindingId: text, operation: moveOperation }),
 	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
 	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
@@ -145,7 +158,7 @@ export type WorkerCommand =
 			fork?: ForkProjection;
 			mesh?: { root?: string };
 	  }
-	| Extract<Command, { type: "prompt" }>
+	| Extract<Command, { type: "prompt" | "extension_ui_response" }>
 	| { type: "attach_snapshot" | "detach"; bindingId: string }
 	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
 	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<MoveOperation, { type: "fork" }>, "type">)
@@ -245,6 +258,21 @@ const attachedMessage = Type.Union([
 ]);
 export type AttachedAssistant = Static<typeof attachedAssistant>;
 export type AttachedMessage = Static<typeof attachedMessage>;
+const rpcRequest = { type: Type.Literal("extension_ui_request"), id: text, title: string };
+const timeout = Type.Optional(Type.Number());
+const dialogRequest = Type.Union([
+	Type.Object({ ...rpcRequest, method: Type.Literal("select"), options: Type.Array(string), timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("confirm"), message: string, timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("input"), placeholder: Type.Optional(string), timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("editor"), prefill: Type.Optional(string) }),
+]);
+const rpcNotify = Type.Object({
+	type: rpcRequest.type,
+	id: text,
+	method: Type.Literal("notify"),
+	message: string,
+	notifyType: Type.Optional(Type.Union([Type.Literal("info"), Type.Literal("warning"), Type.Literal("error")])),
+});
 export const attachmentSnapshot = Type.Object({
 	bindingId: text,
 	activeSessionId: text,
@@ -253,6 +281,7 @@ export const attachmentSnapshot = Type.Object({
 	draft: Type.Optional(string),
 	history: Type.Array(attachedMessage),
 	runActive: Type.Boolean(),
+	dialogs: Type.Array(dialogRequest),
 	partial: Type.Optional(attachedAssistant),
 });
 export type AttachmentSnapshot = Static<typeof attachmentSnapshot>;
@@ -271,6 +300,8 @@ export const attachEventFrame = Type.Object({
 		Type.Object({ type: Type.Literal("message"), message: attachedMessage }),
 		Type.Object({ type: Type.Literal("name"), name: Type.Optional(string) }),
 		Type.Object({ type: Type.Literal("run_state"), active: Type.Boolean() }),
+		Type.Object({ type: Type.Literal("ui_request"), request: Type.Union([dialogRequest, rpcNotify]) }),
+		Type.Object({ type: Type.Literal("ui_dismiss"), id: text }),
 	]),
 });
 export type AttachEventFrame = Static<typeof attachEventFrame>;
