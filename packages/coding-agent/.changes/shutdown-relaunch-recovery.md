@@ -1,0 +1,1 @@
+- Fixed sessions being recovered after `prime-agent shutdown` when a worker relaunch failed while the shutdown was starting ([#326](https://github.com/peterkc/prime-agent/issues/326)).

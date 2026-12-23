@@ -43,7 +43,10 @@ import {
 	handshakeBudgetMs,
 	workerCheckpointBudgetMs,
 } from "../src/modes/daemon/daemon-supervisor.js";
-import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import {
+	acquireDaemonShutdownAdmission,
+	acquireDaemonSupervisorOwnership,
+} from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import {
 	DaemonWorkerAuthenticationError,
 	DaemonWorkerClient,
@@ -1176,6 +1179,133 @@ describe("daemon worker supervisor monitoring", () => {
 			} finally {
 				release.resolve();
 				await expect(launched).rejects.toBe(stale);
+			}
+		},
+	);
+
+	it.each(["archive", "release", "shutdown begins", "no admission", "lost ownership"] as const)(
+		"peterkc/prime-agent#326 handles a failed relaunch rollback: %s",
+		async (scenario) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-admitted-rollback-"));
+			supervisorRegistryDirs.add(root);
+			process.env[supervisorRegistryDirEnv] = join(root, "owners");
+			const markerPath = join(root, "startup-marker");
+			workerLaunchTestState.capture = true;
+			workerLaunchTestState.fixtureMode = "successful-gate";
+			workerLaunchTestState.gateMarkerPath = markerPath;
+			const existing = createExistingLaunchWorker(root, root);
+			const socketPath = existing.descriptor.supervisorSocketPath;
+			const supervisorConfigPath = join(root, "supervisor-config");
+			writeFileSync(supervisorConfigPath, "{}");
+			const ownership = await acquireDaemonSupervisorOwnership({
+				socketPath,
+				descriptorDir: root,
+				agentDir: root,
+				generation: "test-generation",
+				appVersion: "test",
+			});
+			let admission: { release(): Promise<void> } | undefined;
+			const recoverWorker = vi.fn(async () => {});
+			const workers = new Map<string, typeof existing & { deferredRecovery?: Promise<void> }>([
+				[existing.descriptor.workerId, existing],
+			]);
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSupervisorSnapshotState(),
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				socketPath,
+				descriptorDir: root,
+				supervisorConfigPath,
+				ownership,
+				workers,
+				shuttingDown: false,
+				pendingWorkerFate: { kind: "archive" },
+				recoverWorker,
+				async connectWorker() {
+					await waitForStartupMarker(markerPath);
+					const child = workerLaunchTestState.spawned.at(-1)!.child;
+					Object.assign(existing, {
+						client: {
+							// The rollback stop: what happens here lands between the launch failure and re-registration.
+							async request() {
+								vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+								if (scenario === "lost ownership") await ownership.release();
+								else if (scenario !== "no admission") {
+									admission = await acquireDaemonShutdownAdmission(socketPath);
+								}
+								if (scenario === "shutdown begins") {
+									const serving = supervisor.assertServingCurrentOwnership.bind(supervisor);
+									vi.spyOn(supervisor, "assertServingCurrentOwnership").mockImplementationOnce(async () => {
+										await serving();
+										// Starts while the admission probe is in flight; a later write would restore the file.
+										supervisor.shuttingDown = true;
+										rmSync(existing.descriptorPath);
+									});
+								}
+								child.kill("SIGTERM");
+								await waitForCapturedChildClose(child);
+							},
+							close() {},
+						},
+					});
+					throw new Error("launch failed");
+				},
+				log: vi.fn(),
+			}) as {
+				launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
+				commitWorkerFate(requireOwnership: boolean): Promise<void>;
+				assertRecoveryAllowed(): Promise<void>;
+				assertServingCurrentOwnership(): Promise<void>;
+				shuttingDown: boolean;
+			};
+			const probes = vi.spyOn(supervisor, "assertRecoveryAllowed");
+			try {
+				await expect(
+					supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing),
+				).rejects.toThrow();
+				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
+
+				if (scenario === "lost ownership") {
+					expect(workers.size).toBe(0);
+					expect(deferred).toBeUndefined();
+					return;
+				}
+				if (scenario === "shutdown begins") {
+					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					expect(existing.intentionalStop).toBe(true);
+					expect(deferred).toBeUndefined();
+					return;
+				}
+				if (scenario !== "archive") {
+					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
+					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8")).lifecycle).toBe("recovering");
+				}
+				if (scenario === "archive") {
+					await supervisor.commitWorkerFate(false);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					expect(existsSync(supervisorConfigPath)).toBe(false);
+					await vi.advanceTimersByTimeAsync(5000);
+				} else if (scenario === "release") {
+					await vi.advanceTimersByTimeAsync(5000);
+					// The probe reads the admission file, so await it before releasing.
+					await expect(probes.mock.results.at(-1)!.value).rejects.toThrow("admission");
+					expect(recoverWorker).not.toHaveBeenCalled();
+					await admission!.release();
+					admission = undefined;
+					await vi.advanceTimersByTimeAsync(5000);
+					await deferred;
+					await vi.advanceTimersByTimeAsync(10_000);
+					expect(recoverWorker).toHaveBeenCalledExactlyOnceWith(existing);
+					expect(workerLaunchTestState.spawned).toHaveLength(1);
+					return;
+				} else {
+					expect(deferred).toBeUndefined();
+				}
+				expect(recoverWorker).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+				await admission?.release();
+				await ownership.release();
 			}
 		},
 	);

@@ -4841,7 +4841,21 @@ export class DaemonSupervisor {
 				try {
 					await this.assertRecoveryAllowed();
 				} catch (recoveryError) {
-					if (wasUnregistered && !this.shuttingDown && stillRegisteredForRecovery()) this.workers.delete(workerId);
+					if (isSupervisorShutdownAdmissionCancelled(recoveryError)) {
+						// Stay registered so an archive shutdown finds the worker; otherwise recovery resumes on release.
+						if (!this.shuttingDown && stillRegisteredForRecovery()) {
+							worker.intentionalStop = false;
+							worker.descriptor.lifecycle = "recovering";
+							try {
+								this.persistWorker(worker);
+							} catch (cleanupError) {
+								this.reportCleanupFailure(`cancelled worker recovery ${workerId}`, cleanupError);
+							}
+							this.deferWorkerRecovery(worker, recoveryError as Error);
+						}
+					} else if (wasUnregistered && !this.shuttingDown && stillRegisteredForRecovery()) {
+						this.workers.delete(workerId);
+					}
 					throw recoveryError;
 				}
 				if (stillRegisteredForRecovery()) {
