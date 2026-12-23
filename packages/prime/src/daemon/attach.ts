@@ -13,6 +13,7 @@ import {
 	type Command,
 	DaemonError,
 	hello,
+	type MoveOperation,
 	protocol,
 	reply,
 	workerLocationFrame,
@@ -25,6 +26,27 @@ function assistantMessage(message: AttachedAssistant): AssistantMessage {
 			block.type === "text" ? { type: "text", text: block.text } : { type: "thinking", thinking: block.thinking },
 		),
 	};
+}
+
+function windowMove(text: string): MoveOperation | string | undefined {
+	const [verb, ...words] = text.split(/\s+/);
+	const argument = text.slice(verb.length).trim();
+	switch (verb) {
+		case "/new":
+			return argument ? "Usage: /new" : { type: "new" };
+		case "/resume":
+			return words.length === 1 ? { type: "switch", targetId: words[0] } : "Usage: /resume ID";
+		case "/import":
+			return argument ? { type: "import", path: argument } : "Usage: /import PATH";
+		case "/name":
+			return argument ? { type: "rename", name: argument } : "Usage: /name NAME";
+		case "/fork": {
+			const [entryId, position = entryId ? "before" : "at"] = words;
+			return words.length <= 2 && (position === "before" || position === "at")
+				? { type: "fork", entryId, position }
+				: "Usage: /fork [ENTRY [before|at]]";
+		}
+	}
 }
 
 /** Run one window on one connection. Dropped connections never replay input. */
@@ -42,10 +64,13 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 	let socketError: Error | undefined;
 	let exiting = false;
 	let view: ReturnType<typeof createAttachedWindow> | undefined;
-	let binding: Pick<AttachmentSnapshot, "bindingId" | "sessionId"> | undefined;
+	let binding: Pick<AttachmentSnapshot, "activeSessionId" | "bindingId" | "sessionId"> | undefined;
 	let partial: AttachedAssistant | undefined;
 	let runActive = false;
-	const pending = new Map<string, Command["type"]>();
+	const pending = new Map<string, Command>();
+	let movePending = false;
+	let draftHeld = false;
+	let canMove = false;
 	function close() {
 		exiting = true;
 		lines.close();
@@ -65,17 +90,60 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			return;
 		}
 		const id = randomUUID();
-		pending.set(id, command.type);
+		pending.set(id, command);
 		socket.write(
 			`${JSON.stringify({
 				type: "command",
 				id,
 				protocol,
 				command,
-				requires: ["attach", "matching_locations"],
+				requires:
+					command.type === "move" ? ["attach", "move", "matching_locations"] : ["attach", "matching_locations"],
 				locations,
 			})}\n`,
 		);
+	}
+	function submit(text: string) {
+		if (!view || !binding) return;
+		if (movePending) {
+			draftHeld = true;
+			view.restoreDraft(text);
+			view.notice("Session change pending. Input was not sent.");
+			return;
+		}
+		const operation = windowMove(text);
+		if (typeof operation === "string" || (operation && !canMove)) {
+			view.restoreDraft(text);
+			view.notice(typeof operation === "string" ? operation : "This daemon does not support changing sessions");
+			return;
+		}
+		const { activeSessionId, bindingId } = binding;
+		if (operation) {
+			movePending = true;
+			send({ type: "move", activeSessionId, bindingId, operation });
+		} else send({ type: "prompt", activeSessionId, bindingId, message: text });
+	}
+	function applySnapshot(snapshot: AttachmentSnapshot) {
+		const { activeSessionId, sessionId, name, bindingId, history, draft } = snapshot;
+		binding = { activeSessionId, sessionId, bindingId };
+		partial = snapshot.partial;
+		runActive = snapshot.runActive;
+		const starting = view === undefined;
+		view ??= createAttachedWindow({
+			agentDir: selected.agent.path,
+			submit,
+			abort: () => {
+				if (binding && runActive)
+					send({ type: "abort", activeSessionId: binding.activeSessionId, bindingId: binding.bindingId });
+			},
+			close,
+		});
+		view.clearHistory();
+		view.showSession(sessionId, name);
+		for (const item of history) view.message(item.role === "assistant" ? assistantMessage(item) : item);
+		if (partial) view.assistant(assistantMessage(partial));
+		if (draft) view.restoreDraft(draft);
+		if (starting) view.start();
 	}
 	let greeted = false;
 	let readError: unknown;
@@ -88,6 +156,7 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 				if (!frame.capabilities.includes("attach") || !frame.capabilities.includes("matching_locations"))
 					throw new DaemonError("unsupported_capability", "The selected daemon does not support attach");
 				greeted = true;
+				canMove = frame.capabilities.includes("move");
 				send({ type: "attach", activeSessionId });
 				continue;
 			}
@@ -123,30 +192,41 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			const command = pending.get(frame.id);
 			if (!command) throw new DaemonError("invalid_envelope", "Unexpected daemon result");
 			pending.delete(frame.id);
-			if (!frame.success) {
+			if (command.type === "move") {
+				movePending = false;
+				const held = draftHeld ? " Pending input was not sent." : "";
+				draftHeld = false;
+				if (!frame.success) {
+					view?.notice(`${frame.code}: ${frame.error}${held}`);
+				} else if (command.operation.type === "rename") {
+					view?.notice(`Session renamed.${held}`);
+				} else {
+					if (
+						!Check(attachmentSnapshot, frame.data) ||
+						(command.operation.type === "switch" && frame.data.activeSessionId !== command.operation.targetId)
+					)
+						throw new DaemonError("invalid_envelope", "Invalid replacement attachment snapshot");
+					applySnapshot(frame.data);
+					const result =
+						command.operation.type === "import"
+							? "Imported the original session file in place. No copy was made."
+							: command.operation.type === "fork"
+								? "Forked into an unnamed session. Use /name NAME to name it."
+								: "Session changed.";
+					view?.notice(`${result}${held}`);
+				}
+			} else if (!frame.success) {
 				if (!view) throw new DaemonError(frame.code, frame.error);
+				if (command.type === "prompt" && frame.code === "session_change_pending")
+					view.restoreDraft(command.message);
 				view.notice(`${frame.code}: ${frame.error}`);
-			} else if (command === "attach") {
+			} else if (command.type === "attach") {
 				if (!Check(attachmentSnapshot, frame.data) || frame.data.activeSessionId !== activeSessionId)
 					throw new DaemonError("invalid_envelope", "Invalid daemon attachment snapshot");
-				const { sessionId, name, bindingId, history } = frame.data;
-				binding = { sessionId, bindingId };
-				partial = frame.data.partial;
-				runActive = frame.data.runActive;
-				view = createAttachedWindow({
-					agentDir: selected.agent.path,
-					submit: (message) => send({ type: "prompt", activeSessionId, bindingId, message }),
-					abort: () => {
-						if (runActive) send({ type: "abort", activeSessionId, bindingId });
-					},
-					close,
-				});
-				view.showSession(sessionId, name);
-				for (const item of history) view.message(item.role === "assistant" ? assistantMessage(item) : item);
-				if (partial) view.assistant(assistantMessage(partial));
-				view.start();
+				applySnapshot(frame.data);
+				if (canMove) view?.notice("/new · /resume ID · /fork · /import PATH · /name NAME");
 			} else if (
-				command === "prompt" &&
+				command.type === "prompt" &&
 				view &&
 				frame.data &&
 				typeof frame.data === "object" &&
@@ -154,7 +234,7 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 				(frame.data.disposition === "queued" || frame.data.disposition === "handled")
 			) {
 				view.notice(frame.data.disposition === "queued" ? "Prompt queued" : "Prompt handled by the session");
-			} else view?.notice("");
+			} else if (!movePending) view?.notice("");
 		}
 	} catch (error) {
 		readError = error;
@@ -169,7 +249,7 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 			process.off("SIGINT", close);
 		}
 	}
-	if ([...pending.values()].some((command) => command === "prompt" || command === "abort"))
+	if ([...pending.values()].some(({ type }) => type === "prompt" || type === "abort" || type === "move"))
 		throw new DaemonError(
 			"command_result_uncertain",
 			"Disconnected before the result. Reopen the window to see current history; input was not resent.",

@@ -1,7 +1,7 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -13,16 +13,19 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
+import { readSessionHeader } from "./cotal-names.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
 import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
 import {
 	type AttachEventFrame,
+	type AttachmentSnapshot,
 	attachmentSnapshot,
 	type Command,
 	DaemonError,
 	type Descriptor,
 	decodeCommand,
 	type FamilyRequest,
+	type ForkProjection,
 	failure,
 	greeting,
 	type OpenMode,
@@ -186,9 +189,11 @@ interface Attachment {
 	readonly root: Root;
 	readonly sessionId: string;
 	pendingEvents: string[] | undefined;
+	moving?: true;
 }
 interface Root {
 	attachment?: Attachment;
+	renamingTo?: string;
 	descriptor: Descriptor;
 	endpoint?: AgentSessionMessageEndpoint;
 	worker?: RootWorker;
@@ -248,7 +253,11 @@ export async function supervise(
 	function nameConflict(root: Root, name: string) {
 		const key = name.toLowerCase();
 		for (const existing of [...roots.values(), ...creating]) {
-			if (existing !== root && normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key)
+			if (
+				existing !== root &&
+				(normalizeStoredSessionName(existing.descriptor.name)?.toLowerCase() === key ||
+					existing.renamingTo?.toLowerCase() === key)
+			)
 				return new DaemonError(
 					"session_name_in_use",
 					`Agent name "${name}" is already used by top-level session ${existing.descriptor.activeSessionId}`,
@@ -320,7 +329,7 @@ export async function supervise(
 	function releaseAttachment(attachment: Attachment) {
 		if (attachment.root.attachment !== attachment) return;
 		attachment.root.attachment = undefined;
-		attachments.delete(attachment.socket);
+		if (attachments.get(attachment.socket) === attachment) attachments.delete(attachment.socket);
 		if (attachment.worker.child.connected) {
 			void attachment.worker.send({ type: "detach", bindingId: attachment.id }).catch((error: unknown) => {
 				if (attachment.worker.child.connected) console.error(`Could not detach window: ${String(error)}`);
@@ -330,58 +339,85 @@ export async function supervise(
 	function disconnectAttachment(root: Root, worker = root.worker) {
 		const attachment = root.attachment;
 		if (attachment && attachment.worker === worker) {
+			const connected = attachments.get(attachment.socket) === attachment;
 			releaseAttachment(attachment);
-			attachment.socket.destroy();
+			if (connected) attachment.socket.destroy();
 		}
 	}
-	async function attach(activeSessionId: string, socket: Socket, id: string) {
+	function assertSocketOpen(socket: Socket) {
 		lease.assertHeld();
-		const root = roots.get(activeSessionId);
-		if (!root || root.opening || root.closing || root.removing || !root.worker || !root.endpoint)
+		if (stopping || socket.destroyed || socket.readableEnded)
+			throw new DaemonError("command_not_dispatched", "Daemon or window disconnected before the session change");
+	}
+	function reserveAttachment(root: Root, socket: Socket): Attachment {
+		assertSocketOpen(socket);
+		if (root.opening || root.closing || root.removing || !root.worker || !root.endpoint)
 			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
-		if (root.attachment || attachments.has(socket))
-			throw new DaemonError("session_already_active", "An answering window is already attached");
-		if (socket.destroyed || socket.readableEnded)
-			throw new DaemonError("command_not_dispatched", "Window disconnected before attachment");
-		const worker = root.worker;
+		if (root.attachment) throw new DaemonError("session_already_active", "An answering window is already attached");
 		const attachment: Attachment = {
 			id: randomUUID(),
 			socket,
-			worker,
+			worker: root.worker,
 			root,
 			sessionId: root.endpoint.sessionId,
 			pendingEvents: [],
 		};
 		root.attachment = attachment;
+		return attachment;
+	}
+	function assertAttachment(attachment: Attachment) {
+		const { root, worker, socket, sessionId } = attachment;
+		assertSocketOpen(socket);
+		if (
+			root.closing ||
+			root.removing ||
+			root.worker !== worker ||
+			!worker.child.connected ||
+			root.attachment !== attachment ||
+			root.endpoint?.sessionId !== sessionId
+		)
+			throw new DaemonError("command_not_dispatched", "Session is no longer available to attach");
+	}
+	async function readSnapshot(attachment: Attachment) {
+		const snapshot = await attachment.worker.send({ type: "attach_snapshot", bindingId: attachment.id });
+		assertAttachment(attachment);
+		if (
+			!Check(attachmentSnapshot, snapshot) ||
+			snapshot.bindingId !== attachment.id ||
+			snapshot.activeSessionId !== attachment.root.descriptor.activeSessionId ||
+			snapshot.sessionId !== attachment.sessionId
+		)
+			throw new DaemonError("invalid_envelope", "Worker returned an invalid attachment snapshot");
+		return snapshot;
+	}
+	function publishSnapshot(attachment: Attachment, id: string, snapshot: AttachmentSnapshot) {
+		// No await between the snapshot and the events queued since the worker captured it.
+		attachment.socket.write(`${JSON.stringify({ id, success: true, data: snapshot })}\n`);
+		for (const event of attachment.pendingEvents ?? []) attachment.socket.write(event);
+		attachment.pendingEvents = undefined;
+	}
+	async function attach(activeSessionId: string, socket: Socket, id: string) {
+		const root = roots.get(activeSessionId);
+		if (!root) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+		if (attachments.has(socket))
+			throw new DaemonError("session_already_active", "An answering window is already attached");
+		const attachment = reserveAttachment(root, socket);
 		attachments.set(socket, attachment);
 		try {
-			const snapshot = await worker.send({ type: "attach_snapshot", bindingId: attachment.id });
-			lease.assertHeld();
-			if (
-				stopping ||
-				root.worker !== worker ||
-				root.attachment !== attachment ||
-				socket.destroyed ||
-				socket.readableEnded
-			)
-				throw new DaemonError("command_not_dispatched", "Session or window is no longer available to attach");
-			if (
-				!Check(attachmentSnapshot, snapshot) ||
-				snapshot.bindingId !== attachment.id ||
-				snapshot.activeSessionId !== activeSessionId ||
-				snapshot.sessionId !== attachment.sessionId
-			)
-				throw new DaemonError("invalid_envelope", "Worker returned an invalid attachment snapshot");
-			// No await between the snapshot and the events queued since the worker captured it.
-			socket.write(`${JSON.stringify({ id, success: true, data: snapshot })}\n`);
-			for (const event of attachment.pendingEvents ?? []) socket.write(event);
-			attachment.pendingEvents = undefined;
+			const snapshot = await readSnapshot(attachment);
+			assertAttachment(attachment);
+			publishSnapshot(attachment, id, snapshot);
 		} catch (error) {
 			releaseAttachment(attachment);
 			throw error;
 		}
 	}
-	async function open(root: Root, mode: OpenMode, recovering?: true): Promise<RootWorker> {
+	async function open(
+		root: Root,
+		mode: OpenMode,
+		recovering?: true,
+		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+	): Promise<RootWorker> {
 		if (stopping || root.removing || (roots.get(root.descriptor.activeSessionId) !== root && !creating.has(root)))
 			throw new DaemonError("command_not_dispatched", "Session is closing");
 		if (root.opening) return root.opening;
@@ -389,7 +425,7 @@ export async function supervise(
 		const closing = root.wakeMeshClosing ?? root.meshClosing;
 		if (closing) {
 			await closing;
-			return open(root, mode, recovering);
+			return open(root, mode, recovering, preparation);
 		}
 		// Recovery, wakes and restarts get here after awaiting; only the state folder's owner starts workers.
 		lease.assertHeld();
@@ -526,6 +562,7 @@ export async function supervise(
 						sessionSetting: sessionSetting ?? null,
 						mode,
 						recovering,
+						...preparation,
 						...(transport.kind !== "native"
 							? { mesh: { root: transport.kind === "cotal" ? transport.meshRoot : undefined } }
 							: {}),
@@ -632,8 +669,44 @@ export async function supervise(
 			yield* childRows(child, cwd, workerPid, visited);
 		}
 	}
+	function assertLocations(clientLocations: Record<string, string> | undefined, cwd: string | undefined) {
+		if (!clientLocations) {
+			throw new DaemonError("location_mismatch", "The client must provide its resolved daemon locations");
+		}
+		const project = clientLocations.project;
+		const clientSessionSetting = clientLocations.sessionSetting;
+		const paths: Readonly<Record<string, string>> = selection;
+		const selectorsMatch = (left: string | undefined, right: string | undefined) =>
+			left === right ||
+			(cwd !== undefined &&
+				left !== undefined &&
+				right !== undefined &&
+				canonicalSessionPath(resolve(cwd, left)) === canonicalSessionPath(resolve(cwd, right)));
+		const mismatch =
+			Object.keys(paths).find((key) => {
+				const left = paths[key];
+				const right = clientLocations[key];
+				return (
+					left !== right &&
+					(key === "sessionLayout" ||
+						right === undefined ||
+						canonicalSessionPath(left) !== canonicalSessionPath(right))
+				);
+			}) ??
+			(!selectorsMatch(clientSessionSetting, sessionSetting) ? "sessionSetting" : undefined) ??
+			(!selectorsMatch(project, projectSelector) ? "project" : undefined);
+		if (mismatch) {
+			throw new DaemonError(
+				"location_mismatch",
+				`Client and running daemon resolve ${mismatch} differently. Use the daemon's launch locations or a separate PI_AGENT_HOME.`,
+			);
+		}
+		if (cwd) resolveProjectLocation(locations.project, cwd);
+	}
 	function assertInputBinding(command: Extract<Command, { type: "prompt" | "abort" }>, root: Root, socket: Socket) {
 		const binding = root.attachment;
+		if (command.type === "prompt" && binding?.socket === socket && binding.moving)
+			throw new DaemonError("session_change_pending", "Wait for the session change before sending a prompt");
 		if (command.type === "prompt" && binding && binding.socket !== socket)
 			throw new DaemonError("session_already_active", "Use the attached answering window to prompt this session");
 		if (binding || command.bindingId !== undefined || attachments.has(socket)) {
@@ -650,8 +723,191 @@ export async function supervise(
 				throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
 		}
 	}
+	async function createRoot(
+		command: Extract<Command, { type: "create" }>,
+		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+	) {
+		const id = randomUUID(),
+			cwd = resolve(command.cwd);
+		const path = command.sessionPath
+			? resolve(cwd, command.sessionPath)
+			: join(resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path, `${id}.jsonl`);
+		const name = normalizeStoredSessionName(command.name);
+		const root: Root = {
+			descriptor: {
+				activeSessionId: id,
+				cwd,
+				sessionPath: path,
+				name,
+				model: command.model,
+				thinking: command.thinking,
+			},
+		};
+		// A starting root already owns its requested name. Check and insert before awaiting worker open.
+		const conflict = name ? nameConflict(root, name) : undefined;
+		if (conflict) throw conflict;
+		creating.add(root);
+		let worker: RootWorker;
+		try {
+			worker = await open(root, command.sessionPath ? "import" : "create", undefined, preparation);
+			if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
+			roots.set(id, root);
+			persist();
+		} catch (error) {
+			// Cleanup failures must not replace the create error. A save can fail after it replaced the file.
+			try {
+				if (roots.delete(id)) persist();
+			} catch (cleanup) {
+				console.error(`Cannot remove ${id} from the roster: ${String(cleanup)}`);
+			}
+			// close() terminates the worker even when it reports a failure.
+			await close(root).catch(() => {});
+			throw error;
+		} finally {
+			creating.delete(root);
+		}
+		return { root, worker };
+	}
+	function checkedSession(path: string) {
+		if (!statSync(path).isFile()) throw new DaemonError("invalid_session", "Target is not a session file");
+		return readSessionHeader(path);
+	}
+	async function moveAttachment(
+		command: Extract<Command, { type: "move" }>,
+		socket: Socket,
+		id: string,
+		clientLocations?: Record<string, string>,
+	) {
+		const source = attachments.get(socket);
+		if (
+			!source ||
+			source.pendingEvents ||
+			source.id !== command.bindingId ||
+			source.root.descriptor.activeSessionId !== command.activeSessionId
+		)
+			throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
+		assertAttachment(source);
+		if (source.moving) throw new DaemonError("session_change_pending", "A session change is already pending");
+		source.moving = true;
+		let created: Root | undefined;
+		let provisional: Attachment | undefined;
+		const releaseProvisional = () => {
+			if (provisional) releaseAttachment(provisional);
+		};
+		try {
+			const { operation } = command;
+			if (operation.type === "rename") {
+				const name = normalizeStoredSessionName(operation.name);
+				if (!name) throw new DaemonError("invalid_command", "A session name is required");
+				const conflict = nameConflict(source.root, name);
+				if (conflict) throw conflict;
+				source.root.renamingTo = name;
+				try {
+					const data = await source.worker.send({ type: "rename", bindingId: source.id, name });
+					if (!socket.destroyed) socket.write(`${JSON.stringify({ id, success: true, data })}\n`);
+				} finally {
+					source.root.renamingTo = undefined;
+				}
+				return;
+			}
+			const bindingId = source.id;
+			const { cwd } = source.root.descriptor;
+			let target: Root;
+			let draft: string | undefined;
+			if (operation.type === "switch") {
+				const candidate = roots.get(operation.targetId);
+				if (!candidate || candidate.closing || candidate.removing)
+					throw new DaemonError("command_not_dispatched", "Target session is not available");
+				if (candidate.attachment)
+					throw new DaemonError("session_already_active", "An answering window is already attached to the target");
+				const resident = candidate.opening ? undefined : candidate.worker;
+				const sessionId =
+					(resident && candidate.endpoint?.sessionId) ??
+					checkedSession(candidate.descriptor.sessionPath).sessionId;
+				if (candidate.endpoint && candidate.endpoint.sessionId !== sessionId)
+					throw new DaemonError("location_mismatch", "Target session header differs from the hosted session");
+				// One-shot create --session may run from a folder other than the transcript's original cwd.
+				assertLocations(clientLocations, candidate.descriptor.cwd);
+				await source.worker.send({
+					type: "before_switch",
+					bindingId,
+					reason: "resume",
+					path: candidate.descriptor.sessionPath,
+				});
+				assertAttachment(source);
+				if (
+					candidate.closing ||
+					candidate.removing ||
+					candidate.attachment ||
+					(resident && candidate.worker !== resident)
+				)
+					throw new DaemonError("command_not_dispatched", "Target session changed before attachment");
+				if (candidate.opening || !candidate.worker) {
+					await open(candidate, "reopen", undefined, { checkedHeader: { sessionId } });
+					assertAttachment(source);
+				}
+				if (candidate.endpoint?.sessionId !== sessionId)
+					throw new DaemonError("location_mismatch", "Target session identity changed before attachment");
+				target = candidate;
+			} else if (operation.type === "import") {
+				const path = canonicalSessionPath(resolve(cwd, operation.path));
+				const header = checkedSession(path);
+				if (!header.cwd || !statSync(header.cwd).isDirectory())
+					throw new DaemonError("invalid_session", "Target session project is not available");
+				const checkedHeader = { sessionId: header.sessionId, cwd: resolve(header.cwd) };
+				assertLocations(clientLocations, checkedHeader.cwd);
+				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
+				assertAttachment(source);
+				({ root: created } = await createRoot(
+					{ type: "create", cwd: checkedHeader.cwd, sessionPath: path },
+					{ checkedHeader },
+				));
+				target = created;
+			} else if (operation.type === "fork") {
+				// The fork projection comes from the bound worker, not from the public SDK request.
+				const fork = (await source.worker.send({
+					...operation,
+					type: "project_fork",
+					bindingId,
+				})) as ForkProjection;
+				assertAttachment(source);
+				({ root: created } = await createRoot({ type: "create", cwd }, { fork }));
+				target = created;
+				draft = fork.draft;
+			} else {
+				await source.worker.send({ type: "before_switch", bindingId, reason: "new" });
+				assertAttachment(source);
+				({ root: created } = await createRoot({ type: "create", cwd }));
+				target = created;
+			}
+			assertAttachment(source);
+			provisional = reserveAttachment(target, socket);
+			socket.once("end", releaseProvisional);
+			socket.once("close", releaseProvisional);
+			const snapshot = await readSnapshot(provisional);
+			assertAttachment(provisional);
+			assertAttachment(source);
+			const replacement = provisional;
+			// Commit the binding once, with no await while the source is being detached.
+			attachments.set(socket, replacement);
+			provisional = undefined;
+			releaseAttachment(source);
+			publishSnapshot(replacement, id, { ...snapshot, draft });
+		} catch (error) {
+			if (!created) throw error;
+			throw new DaemonError(
+				"session_change_incomplete",
+				`Target ${created.descriptor.activeSessionId} remains hosted; window did not move: ${String(error)}`,
+			);
+		} finally {
+			releaseProvisional();
+			socket.off("end", releaseProvisional);
+			socket.off("close", releaseProvisional);
+			source.moving = undefined;
+		}
+	}
 	async function dispatch(
-		command: Exclude<Command, { type: "shutdown" | "attach" }>,
+		command: Exclude<Command, { type: "shutdown" | "attach" | "move" }>,
 		socket: Socket,
 	): Promise<unknown> {
 		if (command.type === "list") {
@@ -679,50 +935,17 @@ export async function supervise(
 		// Every other command changes a session, and only the state folder's owner may.
 		lease.assertHeld();
 		if (command.type === "create") {
-			const id = randomUUID(),
-				cwd = resolve(command.cwd);
-			const path = command.sessionPath
-				? resolve(cwd, command.sessionPath)
-				: join(resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path, `${id}.jsonl`);
-			const name = normalizeStoredSessionName(command.name);
-			const root: Root = {
-				descriptor: {
-					activeSessionId: id,
-					cwd,
-					sessionPath: path,
-					name,
-					model: command.model,
-					thinking: command.thinking,
-				},
-			};
-			// A starting root already owns its requested name. Check and insert before awaiting worker open.
-			const conflict = name ? nameConflict(root, name) : undefined;
-			if (conflict) throw conflict;
-			creating.add(root);
-			let worker: RootWorker;
-			try {
-				worker = await open(root, command.sessionPath ? "import" : "create");
-				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
-				roots.set(id, root);
-				persist();
-			} catch (error) {
-				// Cleanup failures must not replace the create error. A save can fail after it replaced the file.
-				try {
-					if (roots.delete(id)) persist();
-				} catch (cleanup) {
-					console.error(`Cannot remove ${id} from the roster: ${String(cleanup)}`);
-				}
-				// close() terminates the worker even when it reports a failure.
-				await close(root).catch(() => {});
-				throw error;
-			} finally {
-				creating.delete(root);
-			}
+			const { root, worker } = await createRoot(command);
+
 			if (command.message) {
 				try {
-					await worker.send({ type: "prompt", activeSessionId: id, message: command.message });
+					await worker.send({
+						type: "prompt",
+						activeSessionId: root.descriptor.activeSessionId,
+						message: command.message,
+					});
 				} catch (error) {
-					const result = failure(id, error);
+					const result = failure(root.descriptor.activeSessionId, error);
 					return { ...summary(root), promptError: { code: result.code, message: result.error } };
 				}
 			}
@@ -785,39 +1008,8 @@ export async function supervise(
 					id = frame.id;
 				const { command, locations: clientLocations } = decodeCommand(frame);
 				if (requiresMatchingLocations(command)) {
-					if (!clientLocations) {
-						throw new DaemonError("location_mismatch", "The client must provide its resolved daemon locations");
-					}
 					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
-					const project = clientLocations.project;
-					const clientSessionSetting = clientLocations.sessionSetting;
-					const paths: Readonly<Record<string, string>> = selection;
-					const selectorsMatch = (left: string | undefined, right: string | undefined) =>
-						left === right ||
-						(cwd !== undefined &&
-							left !== undefined &&
-							right !== undefined &&
-							canonicalSessionPath(resolve(cwd, left)) === canonicalSessionPath(resolve(cwd, right)));
-					const mismatch =
-						Object.keys(paths).find((key) => {
-							const left = paths[key];
-							const right = clientLocations[key];
-							return (
-								left !== right &&
-								(key === "sessionLayout" ||
-									right === undefined ||
-									canonicalSessionPath(left) !== canonicalSessionPath(right))
-							);
-						}) ??
-						(!selectorsMatch(clientSessionSetting, sessionSetting) ? "sessionSetting" : undefined) ??
-						(!selectorsMatch(project, projectSelector) ? "project" : undefined);
-					if (mismatch) {
-						throw new DaemonError(
-							"location_mismatch",
-							`Client and running daemon resolve ${mismatch} differently. Use the daemon's launch locations or a separate PI_AGENT_HOME.`,
-						);
-					}
-					if (cwd) resolveProjectLocation(locations.project, cwd);
+					assertLocations(clientLocations, cwd);
 				}
 				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
 				if (command.type === "shutdown") {
@@ -828,6 +1020,10 @@ export async function supervise(
 				}
 				if (command.type === "attach") {
 					await attach(command.activeSessionId, socket, id);
+					return;
+				}
+				if (command.type === "move") {
+					await moveAttachment(command, socket, id, clientLocations);
 					return;
 				}
 				const data = await dispatch(command, socket);

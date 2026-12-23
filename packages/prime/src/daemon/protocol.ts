@@ -7,6 +7,7 @@ import {
 	type ResolvedLocations,
 	readSelectedSettingsSessionDir,
 	resolveLocations,
+	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
@@ -19,6 +20,7 @@ export const capabilities = [
 	"create",
 	"prompt",
 	"attach",
+	"move",
 	"abort",
 	"wait_for_idle",
 	"kill",
@@ -31,6 +33,18 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
 export const socketPath = getDaemonSocket;
 const text = Type.String({ minLength: 1 });
+const moveOperation = Type.Union([
+	Type.Object({ type: Type.Literal("new") }),
+	Type.Object({ type: Type.Literal("switch"), targetId: text }),
+	Type.Object({ type: Type.Literal("import"), path: text }),
+	Type.Object({ type: Type.Literal("rename"), name: text }),
+	Type.Object({
+		type: Type.Literal("fork"),
+		entryId: Type.Optional(text),
+		position: Type.Union([Type.Literal("before"), Type.Literal("at")]),
+	}),
+]);
+export type MoveOperation = Static<typeof moveOperation>;
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
 	Type.Object({ type: Type.Literal("shutdown") }),
@@ -50,6 +64,7 @@ const commandSchema = Type.Union([
 		bindingId: Type.Optional(text),
 	}),
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
+	Type.Object({ type: Type.Literal("move"), activeSessionId: text, bindingId: text, operation: moveOperation }),
 	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
 	Type.Object({
 		type: Type.Union([Type.Literal("wait_for_idle"), Type.Literal("kill"), Type.Literal("restart")]),
@@ -111,6 +126,11 @@ export interface Descriptor {
 	thinking?: ThinkingLevel;
 }
 export type OpenMode = "create" | "import" | "reopen";
+export interface ForkProjection {
+	readonly entries: SessionEntry[];
+	readonly parentSession: string;
+	readonly draft?: string;
+}
 export type WorkerCommand =
 	| {
 			type: "open";
@@ -119,10 +139,15 @@ export type WorkerCommand =
 			sessionSetting: string | null;
 			mode: OpenMode;
 			recovering?: true;
+			checkedHeader?: { sessionId: string; cwd?: string };
+			fork?: ForkProjection;
 			mesh?: { root?: string };
 	  }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_snapshot" | "detach"; bindingId: string }
+	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
+	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<MoveOperation, { type: "fork" }>, "type">)
+	| { type: "rename"; bindingId: string; name: string }
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {
 			type: "mesh_deliver";
@@ -223,6 +248,7 @@ export const attachmentSnapshot = Type.Object({
 	activeSessionId: text,
 	sessionId: text,
 	name: Type.Optional(string),
+	draft: Type.Optional(string),
 	history: Type.Array(attachedMessage),
 	runActive: Type.Boolean(),
 	partial: Type.Optional(attachedAssistant),
@@ -260,7 +286,7 @@ export function appendAssistantDelta(
 }
 
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" | "attach" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "move" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -269,6 +295,7 @@ export function requiresMatchingLocations(command: Command): command is Location
 		command.type === "create" ||
 		command.type === "prompt" ||
 		command.type === "attach" ||
+		command.type === "move" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||
 		command.type === "abort"

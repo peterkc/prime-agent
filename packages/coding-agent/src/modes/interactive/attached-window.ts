@@ -70,6 +70,14 @@ export function createAttachedWindow(options: WindowOptions) {
 		start: () => ui.start(),
 		message,
 		assistant,
+		clearHistory() {
+			streaming = undefined;
+			chat.clear();
+		},
+		restoreDraft(text: string) {
+			if (!editor.getText()) editor.setText(text);
+			ui.requestRender();
+		},
 		showSession(sessionId: string, name: string | undefined) {
 			title.setText(`Attached to ${name ?? sessionId}  ·  /quit to detach`);
 			ui.requestRender();

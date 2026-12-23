@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
 	type AgentSession,
@@ -13,6 +15,7 @@ import {
 	type ResolvedLocations,
 	resolveCliModel,
 	resolveProjectTrusted,
+	type SessionEntry,
 	SessionManager,
 	SettingsManager,
 	withResolvedLocations,
@@ -45,6 +48,7 @@ import {
 	DaemonError,
 	type Descriptor,
 	type FamilyRequest,
+	type ForkProjection,
 	failure,
 	type OpenMode,
 	type Reply,
@@ -170,6 +174,9 @@ interface WorkerMesh {
 }
 interface HostedSessionOptions {
 	readonly descriptor: Descriptor;
+	readonly checkedHeader?: { readonly sessionId: string; readonly cwd?: string };
+	readonly fork?: ForkProjection;
+
 	readonly recovering?: true;
 	readonly modelRuntime: ModelRuntime;
 	readonly agentDir: string;
@@ -182,7 +189,7 @@ interface HostedSessionOptions {
 	readonly inputController?: DaemonInput;
 	readonly observeSession?: (session: AgentSession) => () => void;
 	readonly syncRootName?: (name: string | undefined) => Promise<unknown>;
-	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => void;
+	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => Promise<unknown>;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
 
@@ -193,6 +200,8 @@ type HostedOpenMode =
 export async function openHostedSession(options: HostedSessionOptions & HostedOpenMode) {
 	const {
 		descriptor,
+		checkedHeader,
+		fork,
 		mode,
 		recovering,
 		modelRuntime,
@@ -218,12 +227,24 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					const session = runtime?.session;
 					const header = session?.sessionManager.getHeader();
 					if (!session || !header) throw new Error("Session header is missing");
-					withMeshName(
-						names,
-						{ sessionId: header.id, depth: sessionDepth(session), parent: header.parentSession },
-						name,
-						write,
-					);
+					let written = false;
+					try {
+						withMeshName(
+							names,
+							{ sessionId: header.id, depth: sessionDepth(session), parent: header.parentSession },
+							name,
+							() => {
+								write();
+								written = true;
+							},
+						);
+					} catch (error) {
+						if (!written) throw error;
+						throw new DaemonError(
+							"rename_partial",
+							`Name saved to the transcript; publication failed: ${String(error)}`,
+						);
+					}
 				}
 			: undefined,
 	);
@@ -283,6 +304,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	}
 	try {
 		const cwd = descriptor.cwd;
+		if (checkedHeader) {
+			if (!statSync(lease.sessionPath).isFile())
+				throw new DaemonError("invalid_session", "Session file is not available");
+			const header = readSessionHeader(lease.sessionPath, checkedHeader.sessionId);
+			if (
+				checkedHeader.cwd !== undefined &&
+				(!header.cwd ||
+					resolve(header.cwd) !== checkedHeader.cwd ||
+					cwd !== checkedHeader.cwd ||
+					!statSync(cwd).isDirectory())
+			)
+				throw new DaemonError("location_mismatch", "Session project changed before opening");
+		}
 		const handlers: HostRequestHandlers = {};
 		// Imports must reserve their name before loading extensions.
 		const resources =
@@ -300,7 +334,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				descriptor.activeSessionId,
 				options.depth ?? 0,
 				options.maxDepth,
-				options.parentSession,
+				fork?.parentSession ?? options.parentSession,
+				fork?.entries,
 			);
 		} else {
 			try {
@@ -342,13 +377,14 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			settingsManager,
 			resourceLoader,
 		});
-		runtime = new AgentSessionRuntime(
+		const hostedRuntime = new AgentSessionRuntime(
 			session,
 			{ cwd, agentDir, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
 			async () => {
 				throw new Error("Hosted session replacement is not supported");
 			},
 		);
+		runtime = hostedRuntime;
 		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
 			session.setSessionName(descriptor.name);
 		const rlm = new RlmHost(
@@ -452,10 +488,28 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			];
 		}
 		stopObserving = observeSession?.(session);
+		let nameReport: Promise<unknown> | undefined;
 		if (reportName)
 			session.subscribe((event) => {
-				if (event.type === "session_info_changed") reportName(current().endpoint);
+				if (event.type !== "session_info_changed") return;
+				nameReport = reportName(current().endpoint);
+				void nameReport.catch((error: unknown) =>
+					console.error(`Could not report session rename: ${String(error)}`),
+				);
 			});
+		async function rename(name: string) {
+			nameReport = undefined;
+			session.setSessionName(name);
+			try {
+				await nameReport;
+			} catch (error) {
+				throw new DaemonError(
+					"rename_partial",
+					`Name saved to the transcript; publication failed: ${String(error)}`,
+				);
+			}
+			return { name: session.sessionName };
+		}
 		const familyHandlers = familyMessageHostHandlers(
 			current,
 			family,
@@ -477,6 +531,15 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		inputController.loadPause(lease);
 		await session.bindExtensions({
 			mode: "rpc",
+			commandContextActions: {
+				newSession: (options) => hostedRuntime.newSession(options),
+				fork: (entryId, options) => hostedRuntime.fork(entryId, options),
+				switchSession: (path, options) => hostedRuntime.switchSession(path, options),
+				// Keep the existing hosted defaults for commands unrelated to replacing a session.
+				waitForIdle: async () => {},
+				navigateTree: async () => ({ cancelled: false }),
+				reload: async () => {},
+			},
 			onError: (err) => {
 				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
 			},
@@ -494,7 +557,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		opened = true;
 		if (mode !== "create") rlm.recover(recovered);
 		meshReady.resolve();
-		return { session, inputController, close, recovered, current, familyHandlers, heartbeats: scheduled };
+		return { session, inputController, close, recovered, current, familyHandlers, rename, heartbeats: scheduled };
 	} catch (error) {
 		meshReady.reject(error);
 		try {
@@ -543,10 +606,17 @@ function displayMessage(message: AgentSession["messages"][number]): AttachedMess
 		return { role: "notice", text: `Tool: ${message.toolName}${message.isError ? " (error)" : ""}` };
 }
 
+function displayEntry(entry: SessionEntry): AttachedMessage | undefined {
+	if (entry.type === "message") return displayMessage(entry.message);
+	if (entry.type === "custom_message" && entry.display) return { role: "notice", text: displayText(entry.content) };
+	if (entry.type === "compaction" || entry.type === "branch_summary") return { role: "notice", text: entry.summary };
+}
+
 export async function serveWorker(channel: WorkerChannel) {
 	let bindingId: string | undefined;
 	let partial: AttachedAssistant | undefined;
 	let runActive = false;
+	let shownCompaction: string | undefined;
 	function publish(event: AttachEventFrame["event"]) {
 		if (bindingId !== undefined && channel.connected) {
 			channel.send?.({ type: "attach_event", bindingId, event }, (error) => {
@@ -554,11 +624,41 @@ export async function serveWorker(channel: WorkerChannel) {
 			});
 		}
 	}
+	function publishEntry(entry: SessionEntry) {
+		if (entry.type === "compaction") {
+			if (shownCompaction === entry.id) return;
+			shownCompaction = entry.id;
+		}
+		const message = displayEntry(entry);
+		if (message) publish({ type: "message", message });
+	}
 	function observeSession(session: AgentSession) {
 		return session.subscribe((event) => {
-			if (event.type === "agent_start") {
-				if (!runActive) publish({ type: "run_state", active: true });
-				runActive = true;
+			if (
+				event.type === "agent_start" ||
+				event.type === "agent_settled" ||
+				event.type === "compaction_start" ||
+				event.type === "compaction_end"
+			) {
+				const active = !session.isIdle;
+				if (runActive !== active) {
+					runActive = active;
+					publish({ type: "run_state", active });
+				}
+				if (event.type === "agent_settled" && event.aborted)
+					publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
+				if (event.type === "compaction_end" && bindingId !== undefined) {
+					if (event.result) {
+						const entry = session.sessionManager.getBranch().findLast((entry) => entry.type === "compaction");
+						if (entry) publishEntry(entry);
+					} else {
+						const text = event.aborted ? "Compaction stopped." : event.errorMessage;
+						if (text) publish({ type: "message", message: { role: "notice", text } });
+					}
+				}
+			} else if (event.type === "entry_appended" && event.entry.type !== "message") {
+				// Boundary drafts emit entry_appended; ordinary custom messages emit message_end instead.
+				publishEntry(event.entry);
 			} else if (event.type === "message_start" && event.message.role === "assistant") {
 				// The provider can mutate the shared partial before message_start reaches subscribers.
 				partial = displayAssistant({ ...event.message, content: [] });
@@ -579,10 +679,6 @@ export async function serveWorker(channel: WorkerChannel) {
 				if (event.message.role === "assistant") partial = undefined;
 				const message = displayMessage(event.message);
 				if (message) publish({ type: "message", message });
-			} else if (event.type === "agent_settled") {
-				runActive = false;
-				publish({ type: "run_state", active: false });
-				if (event.aborted) publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
 			} else if (event.type === "session_info_changed") publish({ type: "name", name: event.name });
 		});
 	}
@@ -670,6 +766,8 @@ export async function serveWorker(channel: WorkerChannel) {
 				}).then((modelRuntime) =>
 					openHostedSession({
 						descriptor: command.descriptor,
+						checkedHeader: command.checkedHeader,
+						fork: command.fork,
 						recovering: command.recovering,
 						modelRuntime,
 						agentDir: selected.agent.path,
@@ -678,11 +776,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						peers,
 						mode: command.mode,
 						syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
-						reportName: (endpoint) => {
-							void requestFamily({ type: "session_renamed", endpoint }).catch((error: unknown) => {
-								console.error(`Could not report session rename: ${String(error)}`);
-							});
-						},
+						reportName: (endpoint) => requestFamily({ type: "session_renamed", endpoint }),
 						mesh: command.mesh && { ...mesh, root: command.mesh.root },
 					}),
 				);
@@ -695,33 +789,86 @@ export async function serveWorker(channel: WorkerChannel) {
 			}
 			if (!hosted) throw new DaemonError("command_not_dispatched", "Session is not available");
 			const { session } = hosted;
+			if (
+				(command.type === "before_switch" || command.type === "project_fork" || command.type === "rename") &&
+				command.bindingId !== bindingId
+			)
+				throw new DaemonError("command_not_dispatched", "Window is no longer attached");
 			switch (command.type) {
 				case "attach_snapshot": {
 					const history: AttachedMessage[] = [];
+					shownCompaction = undefined;
 					for (const entry of session.sessionManager.buildContextEntries()) {
-						if (entry.type === "message") {
-							const message = displayMessage(entry.message);
-							if (message) history.push(message);
-						} else if (entry.type === "custom_message" && entry.display) {
-							history.push({ role: "notice", text: displayText(entry.content) });
-						} else if (entry.type === "compaction" || entry.type === "branch_summary") {
-							history.push({ role: "notice", text: entry.summary });
-						}
+						// The entry can be in history before session_compact finishes and compaction_end arrives.
+						if (entry.type === "compaction") shownCompaction = entry.id;
+						const message = displayEntry(entry);
+						if (message) history.push(message);
 					}
 					bindingId = command.bindingId;
+					runActive = !session.isIdle;
 					return {
 						bindingId,
 						activeSessionId: hosted.current().endpoint.activeSessionId,
 						sessionId: session.sessionId,
 						name: session.sessionName,
 						history,
-						runActive: runActive && session.isStreaming,
+						runActive,
 						partial: partial && { ...partial, content: partial.content.map((block) => ({ ...block })) },
 					} satisfies AttachmentSnapshot;
 				}
 				case "detach":
 					if (bindingId === command.bindingId) bindingId = undefined;
 					return;
+				case "before_switch": {
+					const result = await session.extensionRunner.emit({
+						type: "session_before_switch",
+						reason: command.reason,
+						targetSessionFile: command.path,
+					});
+					if (result?.cancel)
+						throw new DaemonError("session_change_cancelled", "An extension cancelled the session change");
+					return;
+				}
+				case "project_fork": {
+					const manager = session.sessionManager;
+					const entryId = command.entryId ?? manager.getLeafId();
+					const entry = entryId ? manager.getEntry(entryId) : undefined;
+					if (
+						!entry ||
+						(command.position === "before" && (entry.type !== "message" || entry.message.role !== "user"))
+					)
+						throw new DaemonError("invalid_session_entry", "Invalid entry ID for forking");
+					const result = await session.extensionRunner.emit({
+						type: "session_before_fork",
+						entryId: entry.id,
+						position: command.position,
+					});
+					if (result?.cancel) throw new DaemonError("session_change_cancelled", "An extension cancelled the fork");
+					const parentSession = session.sessionFile;
+					const header = manager.getHeader();
+					if (!parentSession || !header) throw new DaemonError("invalid_session", "Fork source is not persisted");
+					const leaf = command.position === "before" ? entry.parentId : entry.id;
+					const projected = SessionManager.inMemory(manager.getCwd(), undefined, [
+						header,
+						...manager.getEntries(),
+					]);
+					if (leaf) {
+						projected.createBranchedSession(leaf);
+						// The source keeps its title. A copied session_info would otherwise claim the same title on open.
+						if (projected.getSessionName()) projected.appendSessionInfo("");
+					}
+					const draft =
+						command.position === "before" && entry.type === "message" && entry.message.role === "user"
+							? displayText(entry.message.content)
+							: undefined;
+					return {
+						parentSession,
+						entries: leaf ? projected.getEntries() : [],
+						draft,
+					} satisfies ForkProjection;
+				}
+				case "rename":
+					return hosted.rename(command.name);
 				case "prompt":
 					return new Promise((resolve, reject) => {
 						void session
@@ -739,7 +886,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						if (command.bindingId !== bindingId)
 							throw new DaemonError("command_not_dispatched", "Window is no longer attached");
 						// Even a valid Escape can arrive after the run has settled.
-						if (!session.isStreaming) return { aborted: false };
+						if (session.isIdle) return { aborted: false };
 					}
 					const stopping = session.abort({ reason: "user-stop" });
 					try {

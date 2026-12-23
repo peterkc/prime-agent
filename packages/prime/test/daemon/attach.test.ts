@@ -20,16 +20,24 @@ import {
 	request,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
+import * as storage from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { cliEntry, writeLocalModel } from "./fixtures.ts";
+import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
 import { wire } from "./wire.ts";
 
 type Cleanup = () => void | Promise<void>;
 
-async function fixture({ onTestFinished }: TestContext) {
+async function fixture(
+	{ onTestFinished }: TestContext,
+	options: { cancelSwitch?: true; holdSwitch?: true; finishCompaction?: true; sourceName?: string } = {},
+) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
 	const cleanups: Cleanup[] = [];
+	const releaseSwitch = Promise.withResolvers<void>();
+	const releaseCompactionReport = Promise.withResolvers<void>();
 	onTestFinished(async () => {
+		releaseSwitch.resolve();
+		releaseCompactionReport.resolve();
 		try {
 			for (const cleanup of cleanups.reverse()) await cleanup();
 		} finally {
@@ -51,8 +59,27 @@ async function fixture({ onTestFinished }: TestContext) {
 	for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
 	const releaseStream = Promise.withResolvers<void>();
 	const toolStarted = Promise.withResolvers<void>();
+	const compactionStarted = Promise.withResolvers<void>();
+	const compactionCommitted = Promise.withResolvers<void>();
+	const switchEntered = Promise.withResolvers<void>();
 	const calls: string[] = [];
 	const provider = createServer(async (incoming, response) => {
+		if (incoming.url === "/switch-entered") {
+			switchEntered.resolve();
+			await releaseSwitch.promise;
+			response.end();
+			return;
+		}
+		if (incoming.url === "/compaction-committed") {
+			compactionCommitted.resolve();
+			await releaseCompactionReport.promise;
+			response.end();
+			return;
+		}
+		if (incoming.url === "/compaction-started") {
+			compactionStarted.resolve();
+			return;
+		}
 		if (incoming.url === "/tool-started") {
 			toolStarted.resolve();
 			return;
@@ -95,6 +122,14 @@ async function fixture({ onTestFinished }: TestContext) {
 	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
 		agentMessageTransport: "native",
 	});
+	const settingsPath = join(agent, "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(settingsPath, "utf8")),
+			compaction: { enabled: false, keepRecentTokens: 1 },
+		}),
+	);
 	writeFileSync(
 		join(agent, "extensions", "trace.ts"),
 		`
@@ -104,8 +139,36 @@ export default (pi) => {
     pi.on("session_start", () => { write("started"); });
     pi.on("input", ({text}) => { write(text); });
     pi.registerCommand("host-notice", { handler: async () => {
-        pi.sendMessage({customType:"attach-fixture",content:"host-only notice",display:true});
+        pi.sendMessage({customType:"attach-fixture",content:"host-only notice",display:true}, { triggerTurn: false });
     } });
+    pi.on("session_before_switch", async () => {
+        if (${options.cancelSwitch === true}) return { cancel: true };
+        if (${options.holdSwitch === true}) await fetch(${JSON.stringify(`${origin}/switch-entered`)});
+    });
+    pi.registerCommand("try-replacement", { handler: async (_args, ctx) => {
+        const results = [];
+        for (const action of [() => ctx.newSession(), () => ctx.fork("missing"), () => ctx.switchSession("missing")]) {
+            try { await action(); results.push("unexpected success"); }
+            catch (error) { results.push(error.message); }
+        }
+        pi.sendMessage({ customType: "extension-refusal", content: results.join(" | "), display: true }, { triggerTurn: false });
+    } });
+    pi.registerCommand("start-compact", { handler: async (_args, ctx) => {
+        const finished = () => pi.sendMessage({ customType: "fixture", content: "compact operation finished", display: true }, { triggerTurn: false });
+        ctx.compact({ onComplete: finished, onError: ${options.finishCompaction === true} ? finished : undefined });
+    } });
+    pi.on("session_before_compact", async ({ signal, preparation }) => {
+        if (${options.finishCompaction === true}) return { compaction: { summary: "fixture compaction summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+        try { await fetch(${JSON.stringify(`${origin}/compaction-started`)}, { signal }); } catch (error) { if (!signal.aborted) throw error; }
+        return { cancel: true };
+    });
+    pi.on("session_compact", async () => {
+        if (${options.finishCompaction === true}) await fetch(${JSON.stringify(`${origin}/compaction-committed`)});
+    });
+    pi.on("turn_end", ({ message }) => {
+        if (message.content.some((part) => part.type === "text" && part.text === "answer-boundary"))
+            return { entries: [{ type: "custom_message", customType: "boundary-draft", content: "fixture boundary draft", display: true }] };
+    });
     pi.registerTool({ name: "fixture_wait", label: "Wait fixture", description: "Wait until stopped", parameters: { type: "object", properties: {} },
         async execute(_id, _params, signal) {
             await fetch(${JSON.stringify(`${origin}/tool-started`)}, { signal });
@@ -115,14 +178,18 @@ export default (pi) => {
 };`,
 	);
 	const ready = Promise.withResolvers<void>();
+	const workers = new Map<number, ReturnType<typeof fork>>();
 	const daemon = supervise(
-		() =>
-			fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+		() => {
+			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
 				cwd: dir,
 				env: { ...env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
 				stdio: ["ignore", "ignore", "inherit", "ipc"],
 				execArgv: [],
-			}),
+			});
+			if (child.pid !== undefined) workers.set(child.pid, child);
+			return child;
+		},
 		() => ready.resolve(),
 	);
 	const send = (command: Command) => request(command, agent, path);
@@ -136,7 +203,13 @@ export default (pi) => {
 		await send({ type: "shutdown" });
 		await daemon;
 	});
-	const root = (await send({ type: "create", cwd: dir, model: "local/echo", message: "saved" })) as Descriptor & {
+	const root = (await send({
+		type: "create",
+		cwd: dir,
+		model: "local/echo",
+		message: "saved",
+		name: options.sourceName,
+	})) as Descriptor & {
 		workerPid: number;
 	};
 	const { activeSessionId } = root;
@@ -165,14 +238,25 @@ export default (pi) => {
 		cleanups,
 		releaseStream,
 		toolStarted: toolStarted.promise,
+		compactionStarted: compactionStarted.promise,
+		compactionCommitted: compactionCommitted.promise,
+		releaseCompactionReport,
+		switchEntered: switchEntered.promise,
+		releaseSwitch,
+		workers,
 	};
 }
 
 type Client = Awaited<ReturnType<typeof wire>>;
-async function attach(client: Client, activeSessionId: string, locations: Record<string, string>) {
+async function attach(
+	client: Client,
+	activeSessionId: string,
+	locations: Record<string, string>,
+	sessionId = activeSessionId,
+) {
 	client.send("attach", { type: "attach", activeSessionId }, ["attach", "matching_locations"], locations);
 	const result = await client.read();
-	expect(result).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId: activeSessionId } });
+	expect(result).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId } });
 	if (!Check(reply, result) || !result.success || !Check(attachmentSnapshot, result.data))
 		throw new Error("Invalid attachment snapshot");
 	return result.data;
@@ -522,3 +606,536 @@ it("keeps a reading window through a burst and drops only a window above the out
 		sessions: [{ activeSessionId: f.activeSessionId, workerPid: f.root.workerPid }],
 	});
 });
+
+it("can stop compaction before a model run is streaming", async (ctx) => {
+	const f = await fixture(ctx);
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "more history" });
+	await f.wait();
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/start-compact" });
+	await f.compactionStarted;
+	const client = await f.connect();
+	expect(await attach(client, f.activeSessionId, f.locations)).toMatchObject({ runActive: true });
+	await client.end();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-more history");
+	window.send("\x1b[27u");
+	await window.rendered("Compaction stopped.");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+	expect(f.calls).toEqual(["saved", "more history"]);
+});
+
+function change(
+	client: Client,
+	f: Awaited<ReturnType<typeof fixture>>,
+	binding: { bindingId: string; activeSessionId: string },
+	operation: object,
+) {
+	client.send(
+		"move",
+		{ type: "move", bindingId: binding.bindingId, activeSessionId: binding.activeSessionId, operation },
+		["attach"],
+		f.locations,
+	);
+	return client.read();
+}
+
+function moved(result: unknown) {
+	expect(result).toMatchObject({ id: "move", success: true });
+	if (!Check(reply, result) || !result.success || !Check(attachmentSnapshot, result.data))
+		throw new Error("Move did not return the target snapshot");
+	return result.data;
+}
+
+it("moves the answering window to a new root and back; refuses a target with another window without changing either", async (ctx) => {
+	const f = await fixture(ctx);
+	const client = await f.connect();
+	const original = await attach(client, f.activeSessionId, f.locations);
+	const other = await f.connect();
+	const target = (await f.send({ type: "create", cwd: f.dir, name: "other", message: "other input" })) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const otherView = await attach(other, target.activeSessionId, f.locations);
+	const sourceBytes = f.transcript();
+	await expect(change(client, f, original, { type: "rename", name: "Other" })).resolves.toMatchObject({
+		success: false,
+		code: "session_name_in_use",
+	});
+	await expect(change(client, f, original, { type: "import", path: target.sessionPath })).resolves.toMatchObject({
+		success: false,
+		code: "session_already_active",
+	});
+	expect(f.transcript()).toBe(sourceBytes);
+	await expect(
+		change(client, f, original, { type: "switch", targetId: target.activeSessionId }),
+	).resolves.toMatchObject({ success: false, code: "session_already_active" });
+	await expect(change(other, f, original, { type: "new" })).resolves.toMatchObject({ success: false });
+	const fresh = moved(await change(client, f, original, { type: "new" }));
+	expect(fresh.activeSessionId).not.toBe(original.activeSessionId);
+	expect(fresh.history).toEqual([]);
+	await expect(f.wait()).resolves.toEqual({ text: "answer-saved" });
+	const switched = moved(await change(client, f, fresh, { type: "switch", targetId: original.activeSessionId }));
+	expect(switched).toMatchObject({
+		activeSessionId: original.activeSessionId,
+		sessionId: original.sessionId,
+		history: original.history,
+	});
+	expect(switched.bindingId).not.toBe(original.bindingId);
+	other.send(
+		"unmoved",
+		{
+			type: "prompt",
+			activeSessionId: otherView.activeSessionId,
+			bindingId: otherView.bindingId,
+			message: "other still works",
+		},
+		undefined,
+		f.locations,
+	);
+	await readThrough(other, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(await f.send({ type: "wait_for_idle", activeSessionId: otherView.activeSessionId })).toEqual({
+		text: "answer-other still works",
+	});
+});
+
+it("imports the original file using its header identity and cwd, then renames in place", async (ctx) => {
+	const f = await fixture(ctx);
+	const otherCwd = join(f.dir, "other-cwd");
+	mkdirSync(otherCwd);
+	const original = (await f.send({
+		type: "create",
+		cwd: otherCwd,
+		name: "unhosted",
+		message: "foreign history",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: original.activeSessionId });
+	await f.send({ type: "kill", activeSessionId: original.activeSessionId });
+	const window = await f.connect();
+	const source = await attach(window, f.activeSessionId, f.locations);
+	const badPath = join(f.dir, "bad.jsonl");
+	const badText = `${JSON.stringify({ type: "session", id: "bad", cwd: join(f.dir, "missing") })}\n`;
+	writeFileSync(badPath, badText);
+	expect(await change(window, f, source, { type: "import", path: badPath })).toMatchObject({ success: false });
+	expect(readFileSync(badPath, "utf8")).toBe(badText);
+	const imported = moved(await change(window, f, source, { type: "import", path: original.sessionPath }));
+	expect(imported.activeSessionId).not.toBe(original.activeSessionId);
+	expect(imported).toMatchObject({ sessionId: original.activeSessionId, name: "unhosted" });
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: f.activeSessionId },
+			{ activeSessionId: imported.activeSessionId, cwd: otherCwd, sessionPath: original.sessionPath },
+		],
+	});
+	window.send(
+		"move",
+		{
+			type: "move",
+			bindingId: imported.bindingId,
+			activeSessionId: imported.activeSessionId,
+			operation: { type: "rename", name: "renamed original" },
+		},
+		["attach"],
+		f.locations,
+	);
+	const frames = [];
+	for (;;) {
+		const frame = await window.read();
+		frames.push(frame);
+		if (Check(reply, frame) && frame.id === "move") break;
+	}
+	expect(frames).toMatchObject([
+		{ bindingId: imported.bindingId, event: { type: "name", name: "renamed original" } },
+		{ success: true, id: "move" },
+	]);
+	expect(
+		readFileSync(original.sessionPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line))
+			.at(-1),
+	).toMatchObject({ type: "session_info", name: "renamed original" });
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: f.activeSessionId },
+			{ activeSessionId: imported.activeSessionId, name: "renamed original" },
+		],
+	});
+});
+
+it("forks a named source before and at an entry without inheriting its name", async (ctx) => {
+	const f = await fixture(ctx, { sourceName: "named source" });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "second" });
+	await f.wait();
+	const sourceBytes = f.transcript();
+	const selected = sourceBytes
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line))
+		.find(
+			({ type, message }) =>
+				type === "message" && message.role === "user" && JSON.stringify(message.content).includes("second"),
+		);
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	expect(original.name).toBe("named source");
+	expect(await change(window, f, original, { type: "fork", entryId: "missing", position: "before" })).toMatchObject({
+		success: false,
+	});
+	const before = moved(await change(window, f, original, { type: "fork", entryId: selected.id, position: "before" }));
+	expect(before.history).toEqual(original.history.slice(0, 2));
+	expect(before.name).toBeUndefined();
+	const restored = moved(await change(window, f, before, { type: "switch", targetId: original.activeSessionId }));
+	expect(restored.name).toBe("named source");
+	const at = moved(await change(window, f, restored, { type: "fork", entryId: selected.id, position: "at" }));
+	expect(at.history).toEqual(original.history.slice(0, 3));
+	expect(at.name).toBeUndefined();
+	const list = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const forked = list.sessions.find((row) => row.activeSessionId === at.activeSessionId)!;
+	expect(JSON.parse(readFileSync(forked.sessionPath, "utf8").split("\n")[0])).toMatchObject({
+		id: at.sessionId,
+		parentSession: f.root.sessionPath,
+		rlmDepth: 0,
+	});
+	await window.end();
+	for (const snapshot of [before, at]) {
+		await f.send({ type: "restart", activeSessionId: snapshot.activeSessionId });
+		const after = await f.connect();
+		const opened = await attach(after, snapshot.activeSessionId, f.locations);
+		expect(opened.name).toBeUndefined();
+		expect(opened.history).toEqual(snapshot.history);
+	}
+	expect(f.transcript()).toBe(sourceBytes);
+});
+
+it("keeps the source usable when a hook cancels a move or an installed extension requests hosted replacement", async (ctx) => {
+	const f = await fixture(ctx, { cancelSwitch: true });
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	expect(await change(window, f, original, { type: "new" })).toMatchObject({
+		success: false,
+		code: "session_change_cancelled",
+	});
+	window.send(
+		"extension",
+		{
+			type: "prompt",
+			activeSessionId: original.activeSessionId,
+			bindingId: original.bindingId,
+			message: "/try-replacement",
+		},
+		undefined,
+		f.locations,
+	);
+	const notices = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
+	expect(notices.at(-1)).toMatchObject({
+		event: {
+			type: "message",
+			message: { role: "notice", text: Array(3).fill("Cannot replace a session using host storage").join(" | ") },
+		},
+	});
+	window.send(
+		"original",
+		{
+			type: "prompt",
+			activeSessionId: original.activeSessionId,
+			bindingId: original.bindingId,
+			message: "still original",
+		},
+		undefined,
+		f.locations,
+	);
+	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(await f.wait()).toEqual({ text: "answer-still original" });
+});
+
+it("retains a prompt typed during a pending terminal import instead of sending it to either session", async (ctx) => {
+	const f = await fixture(ctx, { holdSwitch: true });
+	const other = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "in-place target",
+		message: "import history",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: other.activeSessionId });
+	await f.send({ type: "kill", activeSessionId: other.activeSessionId });
+	const source = f.transcript();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/import ${other.sessionPath}\r`);
+	await f.switchEntered;
+	window.send("kept in editor\r");
+	await window.rendered("Session change pending. Input was not sent.");
+	f.releaseSwitch.resolve();
+	await window.rendered("Imported the original session file in place. No copy was made.");
+	expect(f.calls).toEqual(["saved", "import history"]);
+	expect(f.transcript()).toBe(source);
+	const roster = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const imported = roster.sessions.find((row) => row.sessionPath === other.sessionPath);
+	if (!imported) throw new Error("Imported root is missing");
+	window.send("\r/host-notice\r");
+	await window.rendered("host-only notice");
+	await f.send({ type: "wait_for_idle", activeSessionId: imported.activeSessionId });
+	expect(f.calls).toEqual(["saved", "import history", "kept in editor"]);
+	await window.rendered("answer-kept in editor");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+	expect(f.transcript()).toBe(source);
+	expect(f.calls).toEqual(["saved", "import history", "kept in editor"]);
+});
+
+it.for(["target closes", "window disconnects"] as const)(
+	"preserves independent session custody when %s before a provisional snapshot",
+	async (loss, ctx) => {
+		const f = await fixture(ctx);
+		const client = await f.connect();
+		const source = await attach(client, f.activeSessionId, f.locations);
+		const target = (await f.send({ type: "create", cwd: f.dir })) as Descriptor & { workerPid: number };
+		const worker = f.workers.get(target.workerPid);
+		if (!worker) throw new Error("Missing target worker");
+		const waitingForSnapshot = Promise.withResolvers<void>();
+		const gate = vi.spyOn(worker, "send").mockImplementationOnce(() => {
+			waitingForSnapshot.resolve();
+			return true;
+		});
+		try {
+			client.send(
+				"move",
+				{
+					type: "move",
+					activeSessionId: source.activeSessionId,
+					bindingId: source.bindingId,
+					operation: { type: "switch", targetId: target.activeSessionId },
+				},
+				undefined,
+				f.locations,
+			);
+			await waitingForSnapshot.promise;
+		} finally {
+			gate.mockRestore();
+		}
+		if (loss === "target closes") {
+			client.send(
+				"pending",
+				{
+					type: "prompt",
+					activeSessionId: source.activeSessionId,
+					bindingId: source.bindingId,
+					message: "not dispatched",
+				},
+				undefined,
+				f.locations,
+			);
+			expect(await client.read()).toMatchObject({ id: "pending", success: false, code: "session_change_pending" });
+			await f.send({ type: "kill", activeSessionId: target.activeSessionId });
+			expect(await client.read()).toMatchObject({ id: "move", success: false });
+			client.send(
+				"old",
+				{
+					type: "prompt",
+					activeSessionId: source.activeSessionId,
+					bindingId: source.bindingId,
+					message: "kept working",
+				},
+				undefined,
+				f.locations,
+			);
+			await readThrough(client, (event) => event.type === "message" && event.message.role === "assistant");
+			expect(await f.wait()).toEqual({ text: "answer-kept working" });
+		} else {
+			await client.end();
+			const targetWindow = await f.connect();
+			await attach(targetWindow, target.activeSessionId, f.locations);
+			const sourceWindow = await f.connect();
+			await attach(sourceWindow, source.activeSessionId, f.locations);
+		}
+	},
+);
+
+it("reports a rename whose transcript append succeeded but the roster could not be saved", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const original = await attach(window, f.activeSessionId, f.locations);
+	const disk = join(f.dir, "daemon", "roster.json");
+	const before = readFileSync(disk, "utf8");
+	const save = vi.spyOn(storage, "writeAtomic").mockImplementationOnce(() => {
+		throw new Error("roster write refused");
+	});
+	try {
+		window.send(
+			"rename",
+			{
+				type: "move",
+				activeSessionId: original.activeSessionId,
+				bindingId: original.bindingId,
+				operation: { type: "rename", name: "saved title" },
+			},
+			undefined,
+			f.locations,
+		);
+		expect(await window.read()).toMatchObject({
+			type: "attach_event",
+			bindingId: original.bindingId,
+			event: { type: "name", name: "saved title" },
+		});
+		expect(await window.read()).toMatchObject({
+			id: "rename",
+			success: false,
+			code: "rename_partial",
+			error: expect.stringContaining("roster write refused"),
+		});
+		const entry = JSON.parse(f.transcript().trim().split("\n").at(-1)!);
+		expect(entry).toMatchObject({ type: "session_info", name: "saved title" });
+		expect(readFileSync(disk, "utf8")).toBe(before);
+	} finally {
+		save.mockRestore();
+	}
+});
+
+function noticeTexts(frames: AttachEventFrame[]) {
+	return frames.flatMap(({ event }) =>
+		event.type === "message" && event.message.role === "notice" ? [event.message.text] : [],
+	);
+}
+
+it.for(["already attached", "attaches during session_compact"] as const)(
+	"shows a persisted compaction summary exactly once when the window %s",
+	async (timing, ctx) => {
+		const f = await fixture(ctx, { finishCompaction: true });
+		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "more history" });
+		await f.wait();
+		const window = await f.connect();
+		let history: ReturnType<typeof moved>["history"] = [];
+		if (timing === "already attached") {
+			const source = await attach(window, f.activeSessionId, f.locations);
+			window.send(
+				"compact",
+				{
+					type: "prompt",
+					activeSessionId: source.activeSessionId,
+					bindingId: source.bindingId,
+					message: "/start-compact",
+				},
+				undefined,
+				f.locations,
+			);
+			await f.compactionCommitted;
+		} else {
+			await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/start-compact" });
+			await f.compactionCommitted;
+			({ history } = await attach(window, f.activeSessionId, f.locations));
+		}
+		f.releaseCompactionReport.resolve();
+		const frames = await readThrough(
+			window,
+			(event) =>
+				event.type === "message" &&
+				event.message.role === "notice" &&
+				event.message.text === "compact operation finished",
+		);
+		const allNotices = [
+			...history.flatMap((message) => (message.role === "notice" ? [message.text] : [])),
+			...noticeTexts(frames),
+		];
+		expect(allNotices).toEqual(["fixture compaction summary", "compact operation finished"]);
+	},
+);
+
+it("shows a boundary draft and an ordinary custom message once each while the window stays attached", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const source = await attach(window, f.activeSessionId, f.locations);
+	const prompt = (message: string) =>
+		window.send(
+			message,
+			{ type: "prompt", activeSessionId: source.activeSessionId, bindingId: source.bindingId, message },
+			undefined,
+			f.locations,
+		);
+	prompt("/host-notice");
+	const first = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
+	prompt("boundary");
+	const second = await readThrough(window, (event) => event.type === "run_state" && !event.active);
+	expect(noticeTexts([...first, ...second])).toEqual(["host-only notice", "fixture boundary draft"]);
+});
+
+it("shows a compaction error without displaying it as a saved summary", async (ctx) => {
+	const f = await fixture(ctx, { finishCompaction: true });
+	const empty = (await f.send({ type: "create", cwd: f.dir })) as Descriptor;
+	const window = await f.connect();
+	const source = await attach(window, empty.activeSessionId, f.locations);
+	window.send(
+		"compact",
+		{
+			type: "prompt",
+			bindingId: source.bindingId,
+			activeSessionId: source.activeSessionId,
+			message: "/start-compact",
+		},
+		undefined,
+		f.locations,
+	);
+	const frames = await readThrough(
+		window,
+		(event) =>
+			event.type === "message" &&
+			event.message.role === "notice" &&
+			event.message.text === "compact operation finished",
+	);
+	expect(noticeTexts(frames)).toEqual([
+		"Compaction failed: Nothing to compact (session too small)",
+		"compact operation finished",
+	]);
+	expect(
+		readFileSync(empty.sessionPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line))
+			.filter(({ type }) => type === "compaction"),
+	).toEqual([]);
+});
+
+it.for(["live", "stopped"] as const)(
+	"resumes a %s session imported with create --session from another folder",
+	async (state, ctx) => {
+		const f = await fixture(ctx);
+		const original = (await f.send({
+			type: "create",
+			cwd: f.dir,
+			message: "history from another folder",
+		})) as Descriptor;
+		await f.send({ type: "wait_for_idle", activeSessionId: original.activeSessionId });
+		await f.send({ type: "kill", activeSessionId: original.activeSessionId });
+		const cwd = join(f.dir, "caller-project");
+		mkdirSync(cwd);
+		const target = JSON.parse(
+			await runCli(["daemon", "create", "--session", original.sessionPath], {
+				cwd,
+				env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+			}),
+		) as Descriptor & { workerPid: number };
+		expect(target.cwd).toBe(cwd);
+		const direct = await f.connect();
+		const directView = await attach(direct, target.activeSessionId, f.locations, original.activeSessionId);
+		await direct.end();
+		if (state === "stopped") {
+			const worker = f.workers.get(target.workerPid);
+			if (!worker) throw new Error("Target did not start");
+			const exited = once(worker, "exit");
+			worker.kill("SIGKILL");
+			await exited;
+		}
+		const window = await f.connect();
+		const source = await attach(window, f.activeSessionId, f.locations);
+		const resumed = moved(await change(window, f, source, { type: "switch", targetId: target.activeSessionId }));
+		expect(resumed).toMatchObject({
+			activeSessionId: target.activeSessionId,
+			sessionId: original.activeSessionId,
+			history: directView.history,
+		});
+		expect(await f.send({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId: f.activeSessionId },
+				{ activeSessionId: target.activeSessionId, cwd, state: "running" },
+			],
+		});
+	},
+);

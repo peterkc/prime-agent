@@ -120,7 +120,7 @@ export function directoryEntries(root: string): DirectoryEntry[] {
 		});
 }
 
-export function readSessionHeader(file: string, sessionId?: string): HostedName {
+export function readSessionHeader(file: string, sessionId?: string): HostedName & { readonly cwd?: string } {
 	const fd = openSync(file, "r");
 	const byte = Buffer.allocUnsafe(1);
 	const line: number[] = [];
@@ -142,7 +142,7 @@ export function readSessionHeader(file: string, sessionId?: string): HostedName 
 		throw new Error("Enrollment transcript identity mismatch");
 	const parent = typeof header.parentSession === "string" ? canonicalSessionPath(header.parentSession) : undefined;
 	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
-	return { sessionId: header.id, depth, parent };
+	return { sessionId: header.id, depth, parent, cwd: typeof header.cwd === "string" ? header.cwd : undefined };
 }
 
 /** Check current published name claims without changing the directory. */
