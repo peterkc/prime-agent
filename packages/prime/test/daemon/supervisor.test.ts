@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as cotal from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { failure, request, socketPath, type WorkerRequest, workerLocationFrame } from "../../src/daemon/protocol.ts";
@@ -611,11 +612,11 @@ it("kill during restart cannot open an unlisted worker", async () => {
 	expect(launch).toHaveBeenCalledTimes(1);
 	expect(JSON.parse(readFileSync(roster(), "utf8"))).toEqual([]);
 });
-function unresponsiveChild() {
+function unresponsiveChild(receive?: Receive) {
 	const closing = Promise.withResolvers<void>();
 	const signals: string[] = [];
-	const child = childFor((_, r) => {
-		if (r.command.type !== "close") return;
+	const child = childFor((ch, r) => {
+		if (r.command.type !== "close") return receive?.(ch, r);
 		closing.resolve();
 		return true;
 	});
@@ -672,6 +673,59 @@ it("closes every other session on daemon stop when one does not close", async ()
 	expect(closed).toEqual(["other"]);
 	await running;
 });
+it.each(["succeeds", "fails"] as const)(
+	"releases a woken root's mesh wake when its close times out and the release %s",
+	async (release) => {
+		writeRoster(["a"]);
+		const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+			kind: "cotal",
+			meshRoot: dir,
+			config: { space: "test", server: "nats://127.0.0.1:1" },
+			followUp: false,
+		});
+		const endpoint = { sessionId: "mesh-a", activeSessionId: "a", runtimeKind: "top-level" } as const;
+		const enrolled = vi
+			.spyOn(cotal.CotalMesh.prototype, "enrolledRoot")
+			.mockReturnValue({ endpoint, path: join(dir, "a") });
+		const parked = Promise.withResolvers<Parameters<cotal.CotalMesh["register"]>[2]>();
+		const register = vi.spyOn(cotal.CotalMesh.prototype, "register").mockImplementation(async (_, __, handoff) => {
+			parked.resolve(handoff);
+		});
+		const remove = vi.spyOn(cotal.CotalMesh.prototype, "remove").mockImplementation(async () => {
+			if (release === "fails") throw new Error("fixture release failure");
+		});
+		try {
+			const lost = childFor((child, r) => {
+				if (r.command.type !== "open") return;
+				child.emit("message", { id: r.id, success: false, code: "session_already_active", error: "fixture" });
+				return true;
+			});
+			const { child: woken, closing } = unresponsiveChild((child, r) => {
+				if (r.command.type !== "mesh_deliver") return;
+				child.emit("message", { id: r.id, success: true, data: { persisted: true } });
+				return true;
+			});
+			let launched = 0;
+			await start(() => [lost, woken][launched++] ?? childFor());
+			const handoff = await parked.promise;
+			const wake = () => handoff({} as Parameters<typeof handoff>[0], "offer", "steer");
+			await wake();
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const killed = request({ type: "kill", activeSessionId: "a" }).catch((e) => e);
+			await closing;
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(await killed).toMatchObject(timedOut("a"));
+			expect(remove).toHaveBeenCalledWith("mesh-a", expect.anything());
+			await expect(wake()).rejects.toMatchObject({ message: "Mesh recipient is closing" });
+			expect(launched).toBe(2);
+		} finally {
+			transport.mockRestore();
+			enrolled.mockRestore();
+			register.mockRestore();
+			remove.mockRestore();
+		}
+	},
+);
 it("disposes once when IPC disconnects during close", async () => {
 	const channel = Object.assign(new EventEmitter(), { connected: true });
 	const held = Promise.withResolvers<void>();

@@ -455,9 +455,23 @@ export async function supervise(
 						return undefined;
 					})
 				: root.worker;
-			if (w) await w.close(root.descriptor.activeSessionId);
-			await root.meshClosing;
-			await removeWakeMesh(root);
+			const releaseMesh = async () => {
+				try {
+					await root.meshClosing;
+				} finally {
+					await removeWakeMesh(root);
+				}
+			};
+			try {
+				if (w) await w.close(root.descriptor.activeSessionId);
+			} catch (error) {
+				// Release anyway, or a new mesh message could reopen the root. The close error wins.
+				await releaseMesh().catch((cleanup: unknown) => {
+					console.error(`Cannot release mesh state of ${root.descriptor.activeSessionId}: ${String(cleanup)}`);
+				});
+				throw error;
+			}
+			await releaseMesh();
 		})().finally(() => {
 			root.closing = undefined;
 		});
