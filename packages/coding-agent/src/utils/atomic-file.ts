@@ -14,7 +14,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 
 /** Replace the symlink target, not the link. Follow dangling links on first write too. */
-function resolveTarget(path: string): string {
+export function resolveTarget(path: string): string {
 	for (let hops = 0; hops < 32; hops++) {
 		try {
 			return realpathSync(path);

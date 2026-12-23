@@ -235,6 +235,36 @@ describe("AuthStorage", () => {
 		}
 	});
 
+	test.each(["sync", "async"] as const)("creates the missing target of a symlinked auth file (%s)", async (kind) => {
+		const target = join(tempDir, "credentials.json");
+		symlinkSync("credentials.json", authJsonPath);
+		const login = { anthropic: { type: "api_key", key: "first-login" } };
+		const backend = new FileAuthStorageBackend(authJsonPath, "atomic");
+		const save = () => ({ result: undefined, next: JSON.stringify(login) });
+		if (kind === "sync") backend.withLock(save);
+		else await backend.withLockAsync(async () => save());
+		expect(JSON.parse(readFileSync(target, "utf8"))).toEqual(login);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(fs.readlinkSync(authJsonPath)).toBe("credentials.json");
+	});
+
+	test("keeps a competing first login at the target of a symlinked auth file", () => {
+		const target = join(tempDir, "credentials.json");
+		symlinkSync("credentials.json", authJsonPath);
+		const login = '{"anthropic":{"type":"api_key","key":"first-login"}}';
+		const write = fs.writeFileSync;
+		vi.spyOn(fs, "writeFileSync").mockImplementationOnce((...args) => {
+			// The competing writer creates the target before our exclusive create.
+			write(target, login, { flag: "wx", mode: 0o600 });
+			write(...args);
+		});
+		syncBuiltinESMExports();
+		const saved = new FileAuthStorageBackend(authJsonPath, "atomic").withLock((current) => ({ result: current }));
+		expect(saved).toBe(login);
+		expect(readFileSync(target, "utf8")).toBe(login);
+		expect(fs.readlinkSync(authJsonPath)).toBe("credentials.json");
+	});
+
 	test("retains auth and cleans up the temp file when replacement fails", async () => {
 		const old = { anthropic: { type: "api_key", key: "before" } };
 		writeAuthJson(old);

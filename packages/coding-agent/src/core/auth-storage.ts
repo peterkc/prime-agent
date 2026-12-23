@@ -10,7 +10,7 @@ import lockfile from "proper-lockfile";
 import { setTimeout as sleep } from "timers/promises";
 import { getAuthPath } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
-import { writeFileAtomicSync } from "../utils/atomic-file.ts";
+import { resolveTarget, writeFileAtomicSync } from "../utils/atomic-file.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
@@ -79,7 +79,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 	private ensureFileExists(): void {
 		if (existsSync(this.authPath)) return;
 		try {
-			writeFileSync(this.authPath, "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
+			writeFileSync(resolveTarget(this.authPath), "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		}
