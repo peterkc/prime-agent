@@ -1692,6 +1692,86 @@ async function queuedAuthFixture() {
 	return { faux, provider, descriptor, open, modelRuntime, ...(await open("create")) };
 }
 
+it.each(["finish", "restart", "user-stop"] as const)(
+	"hands an earlier preparing resume to the run before %s (#298)",
+	async (ending) => {
+		const selected = Promise.withResolvers<void>();
+		const bind = DaemonInput.prototype.bind;
+		vi.spyOn(DaemonInput.prototype, "bind").mockImplementationOnce(function (this: DaemonInput, port) {
+			bind.call(this, {
+				...port,
+				run(inputs, valid) {
+					if (inputs[0]?.type === "user" && inputs[0].text === "first") selected.resolve();
+					return port.run(inputs, valid);
+				},
+			});
+		});
+		const { faux, descriptor, session, inputController, close, open } = await queuedAuthFixture();
+		faux.setResponses([
+			fauxAssistantMessage("warm"),
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+		]);
+		await session.prompt("warm");
+		await inputController.waitForIdle();
+		await session.abort({ reason: "user-stop" });
+		inputController.savePause(true);
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const emitInput = session.extensionRunner.emitInput.bind(session.extensionRunner);
+		const prepare = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (...args) => {
+			if (args[0] === "first") {
+				preparing.resolve();
+				await release.promise;
+			}
+			return emitInput(...args);
+		});
+		const rejected = vi.spyOn(inputController, "notDelivered");
+		const preflightResult = vi.fn();
+		const first = session.prompt("first", { preflightResult });
+		void first.catch(() => {});
+		let closing: Promise<void> | undefined;
+		try {
+			await preparing.promise;
+			await session.prompt("second");
+			await selected.promise;
+			if (ending === "restart") closing = close("restart");
+			if (ending === "user-stop") {
+				await session.abort({ reason: "user-stop" });
+				inputController.savePause(true);
+			}
+			// Once the run took first, suspension must let the run settle it or retain it for restart.
+			expect(rejected).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await inputController.waitForIdle();
+			await closing;
+		}
+		expect(prepare.mock.calls.map(([text]) => text)).toEqual(["first", "second"]);
+		if (ending === "user-stop") {
+			await expect(first).rejects.toThrow("Input interrupted before delivery");
+			expect(preflightResult).not.toHaveBeenCalled();
+			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual({ paused: true });
+			expect(users(descriptor)).toEqual(["warm"]);
+			expect(faux.state.callCount).toBe(1);
+			return;
+		}
+		if (ending === "restart") {
+			expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toMatchObject([
+				{ input: { text: "first" } },
+				{ input: { text: "second" } },
+			]);
+			const reopened = await open("reopen");
+			await reopened.inputController.waitForIdle();
+		} else {
+			await first;
+			expect(preflightResult).toHaveBeenCalledExactlyOnceWith("started");
+		}
+		expect(users(descriptor)).toEqual(["warm", "first", "second"]);
+		expect(faux.state.callCount).toBe(3);
+	},
+);
+
 it("uses replacement credentials for a queued follow-up (#251)", async () => {
 	const { faux, provider, descriptor, inputController, session, modelRuntime } = await queuedAuthFixture();
 	const entered = Promise.withResolvers<void>();
@@ -2101,6 +2181,39 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 		);
 	return { lease, controller, messages };
 }
+
+it("answers queued when a turn takes a steer still preparing its resume (#298)", async () => {
+	const preparing = Promise.withResolvers<boolean>();
+	const selected = Promise.withResolvers<SessionInput>();
+	const steer = { type: "user", text: "steer", behavior: "steer" } as const;
+	const f = controllerFixture({
+		async inject([input]) {
+			selected.resolve(input);
+			await preparing.promise;
+			f.controller.delivered(input);
+		},
+		async run([input]) {
+			f.controller.started([input]);
+			await f.controller.drain("turn_end");
+			f.controller.delivered(input);
+			return true;
+		},
+	});
+	f.controller.suspend("user-stop");
+	f.controller.savePause(true);
+	f.controller.admit({ type: "user", text: "held", behavior: "followUp" });
+	const ticket = f.controller.admit(steer, () => preparing.promise);
+	f.controller.admit({ type: "user", text: "resume", behavior: "prompt" }, async () => true);
+	try {
+		expect(await selected.promise).toBe(steer);
+		const beforePreparationEnds = Promise.resolve().then(() => "still preparing");
+		expect(await Promise.race([ticket.accepted, beforePreparationEnds])).toBe("queued");
+	} finally {
+		preparing.resolve(true);
+		await f.controller.waitForIdle();
+	}
+	await expect(ticket.delivered).resolves.toBeUndefined();
+});
 
 it("answers a prepared resume as queued if its port became busy (#298)", async () => {
 	const prepare = Promise.withResolvers<boolean>();

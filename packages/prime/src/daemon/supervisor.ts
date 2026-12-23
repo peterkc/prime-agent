@@ -706,9 +706,10 @@ export async function supervise(
 	});
 	let published = false;
 	try {
+		const existing = lstatSync(path, { throwIfNoEntry: false });
+		if (existing && !existing.isSocket()) throw new Error("Daemon path is not a socket");
 		chmodSync(dir, 0o700);
-		if (existsSync(path)) {
-			if (!lstatSync(path).isSocket()) throw new Error("Daemon path is not a socket");
+		if (existing) {
 			const probe = createConnection(path);
 			try {
 				await once(probe, "connect");

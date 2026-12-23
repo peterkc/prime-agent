@@ -120,7 +120,7 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 	}
 	const [activeSessionId, ...message] = rest;
 	if (activeSessionId) {
-		if (verb === "wait" || verb === "kill" || verb === "restart")
+		if (!message.length && (verb === "wait" || verb === "kill" || verb === "restart"))
 			return send({ type: verb === "wait" ? "wait_for_idle" : verb, activeSessionId });
 		if (verb === "prompt" && message[0] === "--") message.shift();
 		if (verb === "prompt" && message.length)

@@ -365,7 +365,7 @@ export class DaemonInput implements SessionInputController {
 				this.notDelivered(a.input, { handled: true });
 				return;
 			}
-			if (!this.actions.has(a.input)) return;
+			if (!this.queue.includes(a)) return;
 			if (this.paused) {
 				this.savePause(false);
 				this.paused = false;
@@ -440,6 +440,8 @@ export class DaemonInput implements SessionInputController {
 		const i = this.queue.findIndex((a) => a.input.behavior === "steer" && !contextOnly(a.input));
 		if (i < 0) return;
 		const [a] = this.queue.splice(i, 1);
+		a.preparingResume = undefined;
+		a.accepted.resolve("queued");
 		this.injected.push(a);
 		await this.port.inject([a.input]);
 	}
@@ -535,6 +537,7 @@ export class DaemonInput implements SessionInputController {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
 			if (i < 0) return;
 			const [trigger] = this.queue.splice(i, 1);
+			trigger.preparingResume = undefined;
 			const context = contextOnly(trigger.input);
 			if (context) {
 				this.appendRecoveredContext(trigger, context);

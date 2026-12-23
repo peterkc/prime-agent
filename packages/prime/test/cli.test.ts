@@ -38,7 +38,7 @@ import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
 import { readEnrollment } from "../src/daemon/cotal-names.ts";
-import { workerLocationFrame } from "../src/daemon/protocol.ts";
+import * as daemonProtocol from "../src/daemon/protocol.ts";
 import { bootstrapBroker, reserveLoopback, startBroker, writeMeshConfig } from "./daemon/fixtures.ts";
 
 const provider = "openai-codex";
@@ -121,6 +121,23 @@ afterEach(async () => {
 		vi.unstubAllGlobals();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it.each(["wait", "kill", "restart"])("refuses extra arguments to daemon %s without sending", async (verb) => {
+	const send = vi.spyOn(daemonProtocol, "request").mockResolvedValue(undefined);
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	if (verb === "wait") {
+		await run(["daemon", "wait", "--help"], main);
+		expect(process.exitCode).toBe(0);
+		expect(output).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Wait returns when no run is active"));
+		output.mockClear();
+	}
+	await run(["daemon", verb, "session-id", "extra"], main);
+	expect(send).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(1);
+	expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Usage: pi-agent daemon"));
+	expect(output).not.toHaveBeenCalled();
 });
 
 it("runs later fixture cleanups even if an earlier cleanup throws", async () => {
@@ -1102,11 +1119,11 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 				locations,
 				() => {
 					put(settings, '{"sessionDir":"edited-sessions"}');
-					expect(workerLocationFrame(locations).sessionSetting).toBe(snapshot ?? undefined);
+					expect(daemonProtocol.workerLocationFrame(locations).sessionSetting).toBe(snapshot ?? undefined);
 				},
 				snapshot,
 			);
-			expect(workerLocationFrame(locations).sessionSetting).toBe("edited-sessions");
+			expect(daemonProtocol.workerLocationFrame(locations).sessionSetting).toBe("edited-sessions");
 		},
 	);
 

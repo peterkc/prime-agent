@@ -85,16 +85,32 @@ it("refuses to replace a live supervisor", async () => {
 	});
 });
 
-it("preserves a non-socket at the startup path", async () => {
-	mkdirSync(join(dir, "daemon"));
-	writeFileSync(socketPath(), "ordinary");
-	try {
-		await expect(supervise()).rejects.toThrow("not a socket");
-		expect(readFileSync(socketPath(), "utf8")).toBe("ordinary");
-	} finally {
-		rmSync(socketPath(), { force: true });
-	}
-});
+it.each(["folder", "file", "dangling link"])(
+	"refuses a %s as its socket without changing the parent mode",
+	async (kind) => {
+		const path = join(dir, "custom.sock");
+		vi.stubEnv("PI_AGENT_DAEMON_SOCKET", path);
+		if (kind === "folder") mkdirSync(path);
+		else if (kind === "file") writeFileSync(path, "ordinary");
+		else symlinkSync(join(dir, "missing"), path);
+		chmodSync(dir, 0o750);
+		const inode = lstatSync(path).ino;
+		const ready = Promise.withResolvers<void>();
+		let published = false;
+		const starting = supervise(undefined, () => {
+			published = true;
+			ready.resolve();
+		});
+		try {
+			await expect(Promise.race([starting, ready.promise])).rejects.toThrow("not a socket");
+			expect(lstatSync(dir).mode & 0o777).toBe(0o750);
+			expect(lstatSync(path).ino).toBe(inode);
+		} finally {
+			if (published) await request({ type: "shutdown" });
+			await starting.catch(() => {});
+		}
+	},
+);
 
 it("advertises commands and optional features and rejects unsupported requests before dispatch", async () => {
 	const launch = vi.fn(() => childFor());
