@@ -6977,29 +6977,34 @@ export class InteractiveMode {
 			}
 			this.showStatus(`Session imported from: ${inputPath}`);
 		} catch (error: unknown) {
+			let failure = error;
 			if (error instanceof MissingSessionCwdError) {
-				switch (await this.promptForMissingSessionCwd(error)) {
-					case "continue": {
-						const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
-						this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
-						return;
+				const choice = await this.promptForMissingSessionCwd(error);
+				try {
+					switch (choice) {
+						case "continue": {
+							const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
+							this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
+							return;
+						}
+						case "fork": {
+							const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
+							if (result.cancelled) this.showStatus("Import cancelled");
+							return;
+						}
+						case undefined:
+							this.showStatus("Import cancelled");
+							return;
 					}
-					case "fork": {
-						const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
-						if (result.cancelled) this.showStatus("Import cancelled");
-						return;
-					}
-					case undefined:
-						this.showStatus("Import cancelled");
-						return;
+				} catch (error) {
+					failure = error;
 				}
-			}
-			if (error instanceof SessionImportFileNotFoundError) {
+			} else if (error instanceof SessionImportFileNotFoundError) {
 				this.showError(`Failed to import session: ${error.message}`);
 				return;
 			}
-			if (error instanceof SessionReplacementRefusedError) throw error;
-			await this.handleFatalRuntimeError("Failed to import session", error);
+			if (failure instanceof SessionReplacementRefusedError) throw failure;
+			await this.handleFatalRuntimeError("Failed to import session", failure);
 		}
 	}
 

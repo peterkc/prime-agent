@@ -831,13 +831,15 @@ New fork-only files are not changes to pi-owned files.
   or `EROFS`, an unheld writable transcript can still be appended to. The
   interactive editor and pickers report a refused write instead of exiting or
   showing an unsaved name or label. A replacement refused before teardown keeps
-  the current session and draft. Refused transcript writes during start or
-  cleanup still release idle waiters. A start that fails before dispatch does
-  not report a started or settled run. The session API rejects with the first
-  error. A refused Bash result remains pending for a later save, and saved results
-  are not saved again. Local next-turn notes return to the queue when a start is
-  refused. Cache warming stops if it cannot save usage and reports why in
-  `/session`.
+  the current session and draft. A failed replacement after teardown is fatal,
+  including after choosing to continue or fork an import with a missing folder.
+  Refused transcript writes during a run or its cleanup release idle waiters.
+  A start that fails before dispatch does not report a started or settled run.
+  When a run throws, the session API reports the first error and restores its
+  live context from saved entries. Unsaved local next-turn notes, pending custom
+  messages, and Bash results stay queued in order. Saved entries and refused user
+  prompts are not queued again. Cache warming stops if it cannot save usage and
+  reports why in `/session`.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss.
   Rollback can remove an append from a writer that bypasses the guard. A slow
   synchronous write or `trash` can outlast the five-second guard stale limit.

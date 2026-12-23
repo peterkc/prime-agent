@@ -2313,10 +2313,6 @@ export class AgentSession {
 			this._eligibleCompactionStart = false;
 			this._compactionRunHeld = this._compactionRefusalRecorded;
 			this._runSystemPromptOptions = undefined;
-			if (nextTurnNotes?.length) {
-				// These are local notes only. The input controller owns the hosted notes.
-				this._pendingNextTurnMessages = [...nextTurnNotes, ...this._pendingNextTurnMessages];
-			}
 			try {
 				// If the startup flush already began, do not retry a refused write here.
 				if (!messages) {
@@ -2324,8 +2320,9 @@ export class AgentSession {
 					this._flushPendingCustomMessages();
 				}
 			} catch {
-				// Report the first error. A refused Bash result stays pending.
+				// Report the first error. Unwritten messages stay pending.
 			}
+			this._recoverFailedRun(nextTurnNotes);
 			this._resolveIdleWaitIfIdle();
 			throw error;
 		}
@@ -2372,15 +2369,35 @@ export class AgentSession {
 			} catch (error) {
 				failure ??= { error };
 			}
+			// Reconcile before settlement can admit the next run.
+			if (failure) this._recoverFailedRun(nextTurnNotes);
 			try {
 				await this._emitAgentSettled();
 			} catch (error) {
-				failure ??= { error };
+				if (!failure) {
+					failure = { error };
+					this._recoverFailedRun(nextTurnNotes);
+				}
 			}
 			this._resolveIdleWaitIfIdle();
 		}
 		if (failure) throw failure.error;
 		return true;
+	}
+
+	private _recoverFailedRun(nextTurnNotes: CustomMessage[] | undefined): void {
+		// These are local notes only. The input controller owns the hosted notes.
+		this._pendingNextTurnMessages = this._prependUnwrittenMessages(nextTurnNotes, this._pendingNextTurnMessages);
+		try {
+			this._refreshFinalizedContext();
+		} catch {
+			// Do not mask the first error.
+		}
+	}
+
+	private _prependUnwrittenMessages<T extends AgentMessage>(messages: T[] | undefined, queue: T[]): T[] {
+		if (!messages?.length) return queue;
+		return [...messages.filter((message) => !this._entryIdsByMessage.has(message)), ...queue];
 	}
 
 	/**
@@ -2427,12 +2444,11 @@ export class AgentSession {
 			if (inputs) this._controlledInputs.set(message, { input: inputs[index], stopEpoch });
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
-		const nextTurnNotes = this._pendingNextTurnMessages;
+		const nextTurnNotes = this._pendingNextTurnMessages.slice();
 		for (const note of nextTurnNotes) {
 			this._localNextTurnNotes.add(note);
 			messages.push(note);
 		}
-		this._pendingNextTurnMessages = [];
 		for (const msg of result.messages) {
 			messages.push({
 				role: "custom",
@@ -2449,6 +2465,8 @@ export class AgentSession {
 		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
+		// Preparation succeeded. Leave any newer notes queued for the next turn.
+		this._pendingNextTurnMessages = this._pendingNextTurnMessages.slice(nextTurnNotes.length);
 		if (!inputs) return { messages, nextTurnNotes };
 		const tools = this.agent.state.tools;
 		const hidden = this._hiddenDeclarations;
@@ -3454,6 +3472,7 @@ export class AgentSession {
 			appMessage.display,
 			appMessage.details,
 		);
+		this._entryIdsByMessage.set(appMessage, entryId);
 		this._refreshFinalizedContext();
 		this._emit({ type: "message_start", message: appMessage });
 		this._emit({ type: "message_end", message: appMessage });
@@ -3470,14 +3489,23 @@ export class AgentSession {
 
 		const pending = this._pendingCustomMessages;
 		this._pendingCustomMessages = [];
-		for (const message of pending) {
-			const controlled = this._controlledInputs.get(message);
-			if (controlled && controlled.stopEpoch !== this._userStopEpoch) {
-				this._reportNotDelivered(controlled.input, { error: new Error("Input interrupted before delivery") });
-				continue;
+		let next = 0;
+		try {
+			while (next < pending.length) {
+				const message = pending[next];
+				const controlled = this._controlledInputs.get(message);
+				if (controlled && controlled.stopEpoch !== this._userStopEpoch) {
+					next++;
+					this._reportNotDelivered(controlled.input, { error: new Error("Input interrupted before delivery") });
+					continue;
+				}
+				if (message.role === "custom") this._appendCustomMessage(message);
+				else this._appendContextOnlyMessage(message);
+				next++;
 			}
-			if (message.role === "custom") this._appendCustomMessage(message);
-			else this._appendContextOnlyMessage(message);
+		} catch (error) {
+			this._pendingCustomMessages = this._prependUnwrittenMessages(pending.slice(next), this._pendingCustomMessages);
+			throw error;
 		}
 	}
 
