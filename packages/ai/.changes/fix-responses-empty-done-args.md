@@ -1,0 +1,1 @@
+- Fixed Responses streams losing tool arguments when the argument completion event contains an empty or whitespace-only payload.
