@@ -3012,6 +3012,49 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 		);
 	});
 
+	it("treats fork provenance as sibling delivery without changing child links or name conflicts", async () => {
+		const mesh = createMesh("fork-relations");
+		const owner = {};
+		const source = session("source");
+		const fork = session("fork");
+		const child = session("child", "Shared", source.path);
+		const legacy = session("legacy", "legacy", source.path);
+		writeFileSync(
+			fork.path,
+			`${JSON.stringify({ type: "session", id: "fork", cwd: root, rlmDepth: 0, parentSession: source.path })}\n`,
+		);
+		writeFileSync(
+			legacy.path,
+			`${JSON.stringify({ type: "session", id: "legacy", cwd: root, parentSession: source.path })}\n`,
+		);
+		const received = new Map<string, { relationship?: string; mode: string }>();
+		const done = Promise.withResolvers<void>();
+		for (const ctx of [source, fork, child, legacy]) {
+			await mesh.register(ctx, owner, async ({ message, fromRelationship }, _id, mode) => {
+				received.set(message, { relationship: fromRelationship, mode });
+				if (received.size === 4) done.resolve();
+			});
+		}
+		const claimant = readSessionHeader(fork.path);
+		expect(claimant.unparentedRoot).toBe(false);
+		const write = vi.fn();
+		expect(() => withMeshName(meshRoot, claimant, "shared", write)).toThrow("already used");
+		expect(write).not.toHaveBeenCalled();
+		await mesh.send("source", owner, "fork", "to fork", { canWait: true });
+		await mesh.send("fork", owner, "source", "from fork", { canWait: true });
+		await mesh.send("source", owner, "child", "to child", { canWait: true });
+		await mesh.send("source", owner, "legacy", "to legacy child", { canWait: true });
+		await done.promise;
+		expect(received).toEqual(
+			new Map([
+				["to fork", { relationship: "sibling", mode: "follow_up" }],
+				["from fork", { relationship: "sibling", mode: "follow_up" }],
+				["to child", { relationship: "parent", mode: "steer" }],
+				["to legacy child", { relationship: "parent", mode: "steer" }],
+			]),
+		);
+	});
+
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
 		configure(await createSpaceAuth("prime"), server);
 		const mesh = createMesh("bad-auth");

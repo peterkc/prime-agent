@@ -239,7 +239,11 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					try {
 						withMeshName(
 							names,
-							{ sessionId: header.id, depth: sessionDepth(session), parent: header.parentSession },
+							{
+								sessionId: header.id,
+								depth: sessionDepth(session),
+								parent: "rlmDepth" in header && header.rlmDepth === 0 ? undefined : header.parentSession,
+							},
 							name,
 							() => {
 								write();

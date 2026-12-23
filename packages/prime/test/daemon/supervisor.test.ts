@@ -17,12 +17,20 @@ import {
 import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as cotal from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
-import { failure, request, socketPath, type WorkerRequest, workerLocationFrame } from "../../src/daemon/protocol.ts";
+import {
+	failure,
+	protocol,
+	request,
+	socketPath,
+	type WorkerRequest,
+	workerLocationFrame,
+} from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
@@ -150,6 +158,27 @@ it("advertises commands and optional features and rejects unsupported requests b
 		expect(launch).not.toHaveBeenCalled();
 	} finally {
 		c.close();
+	}
+});
+
+it("handles the complete supervisor command before a cut and discards the command without LF", async () => {
+	await start();
+	const socket = createConnection(socketPath());
+	const lines = createInterface({ input: socket });
+	const iterator = lines[Symbol.asyncIterator]();
+	try {
+		const command = (id: string, type: "list" | "shutdown") =>
+			JSON.stringify({ type: "command", id, protocol, command: { type } });
+		expect(JSON.parse((await iterator.next()).value)).toMatchObject({ type: "hello" });
+		socket.write(`${command("complete", "list")}\n${command("cut", "shutdown")}`);
+		expect(JSON.parse((await iterator.next()).value)).toMatchObject({ id: "complete", success: true });
+		const closed = once(socket, "close");
+		socket.end();
+		await closed;
+		await expect(request({ type: "list" })).resolves.toMatchObject({ sessions: [] });
+	} finally {
+		lines.close();
+		socket.destroy();
 	}
 });
 

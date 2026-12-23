@@ -353,7 +353,7 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 	};
 }
 
-/** Split JSONL on LF only, like the RPC reader. Raw U+2028/U+2029 are valid in JSON strings. */
+/** Yield only LF-terminated JSONL frames. Raw U+2028/U+2029 are valid in JSON strings. */
 export async function* readSocketLines(socket: Socket): AsyncGenerator<string> {
 	socket.setEncoding("utf8");
 	let buffer = "";
@@ -367,7 +367,6 @@ export async function* readSocketLines(socket: Socket): AsyncGenerator<string> {
 		}
 		buffer += chunk.slice(start);
 	}
-	if (buffer) yield buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
 }
 
 /** One connection, one request. Losing a result never causes another send. */

@@ -17,6 +17,7 @@ import {
 	attachmentSnapshot,
 	type Command,
 	type Descriptor,
+	greeting,
 	reply,
 	request,
 	workerLocationFrame,
@@ -730,6 +731,41 @@ it("runs the packaged terminal as a data-only window and does not replay on reco
 			.split("\n")
 			.map((line) => JSON.parse(line)),
 	).toEqual(["started", "saved", "lost", "split"].map((event) => ({ event, pid: f.root.workerPid })));
+});
+
+it("reports a daemon disconnect instead of parsing the cut attachment frame", async (ctx) => {
+	const f = await fixture(ctx);
+	const source = await f.connect();
+	const snapshot = await attach(source, f.activeSessionId, f.locations);
+	await source.end();
+	const path = join(f.dir, "cut.sock");
+	const connected = Promise.withResolvers<Socket>();
+	const server = createSocketServer((socket) => {
+		connected.resolve(socket);
+		socket.write(`${JSON.stringify(greeting)}\n`);
+		const lines = createInterface({ input: socket });
+		lines.once("line", (line) => {
+			lines.close();
+			socket.write(`${JSON.stringify({ id: JSON.parse(line).id, success: true, data: snapshot })}\n`);
+		});
+	});
+	server.listen(path);
+	await once(server, "listening");
+	f.cleanups.push(async () => {
+		const closed = once(server, "close");
+		server.close();
+		await closed;
+	});
+	const window = terminal(f, path);
+	const socket = await connected.promise;
+	f.cleanups.push(() => {
+		socket.destroy();
+	});
+	await window.rendered("answer-saved");
+	socket.end('{"type":"attach_event","bindingId":"cut');
+	expect(await window.exit).toEqual([1, null]);
+	expect(window.output()).toContain("connection_closed: Daemon disconnected.");
+	expect(window.output()).not.toContain("SyntaxError");
 });
 
 function importTranscript(f: Awaited<ReturnType<typeof fixture>>, editEntry: (entry: SessionEntry) => void) {

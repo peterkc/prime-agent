@@ -143,7 +143,11 @@ export function readSessionHeader(
 		(sessionId !== undefined && header.id !== sessionId)
 	)
 		throw new Error("Enrollment transcript identity mismatch");
-	const parent = typeof header.parentSession === "string" ? canonicalSessionPath(header.parentSession) : undefined;
+	// A top-level fork keeps its source in the header as provenance, not as a family link.
+	const parent =
+		header.rlmDepth !== 0 && typeof header.parentSession === "string"
+			? canonicalSessionPath(header.parentSession)
+			: undefined;
 	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
 	return {
 		sessionId: header.id,
