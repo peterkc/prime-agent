@@ -21,6 +21,7 @@ export type HeartbeatActivity = Pick<
 >;
 
 const sessionDisposed = new Error("Session disposed");
+const inputInterrupted = new DaemonError("input_not_delivered", "Input interrupted before delivery");
 const compactionResumeInput = Symbol.for("peterkc/prime-agent.compaction-resume-input");
 
 /** Internal admission marker; never serialized with held input or a transcript. */
@@ -88,6 +89,24 @@ function decodeHeldInputs(raw: string) {
 	return { paused: held.some((item) => item.paused), items: held };
 }
 
+function heldPath(lease: SessionLease): string {
+	return `${lease.sessionPath}.held-inputs.json`;
+}
+
+function readHeldFile(lease: SessionLease): string | undefined {
+	try {
+		return readFileSync(heldPath(lease), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+}
+
+function writeHeldFile(lease: SessionLease, items: ReturnType<typeof decodeHeldInputs>["items"], paused: boolean) {
+	lease.assertHeld();
+	const record = paused ? (items.length ? items.map((item) => ({ ...item, paused: true })) : { paused: true }) : items;
+	writeAtomic(heldPath(lease), JSON.stringify(record));
+}
+
 type ActionCustody = { readonly kind: "local" | "broker"; readonly id: string };
 
 type UnwrittenPhase =
@@ -100,6 +119,7 @@ interface Action {
 	readonly custody: ActionCustody;
 	readonly input: SessionInput;
 	phase: ActionPhase;
+	preparingResume?: true;
 	readonly accepted: ReturnType<typeof deferred<Disposition>>;
 	readonly delivered: ReturnType<typeof deferred<void>>;
 	readonly completed: ReturnType<typeof deferred<void>>;
@@ -162,6 +182,10 @@ function toHeldRow(a: Action, paused: boolean) {
 	}
 }
 
+function contextOnly(input: SessionInput) {
+	if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) return input;
+}
+
 function agentMessageId(message: Extract<SessionInput, { type: "custom" }>["message"]): string | undefined {
 	const details = message.details;
 	if (
@@ -185,13 +209,33 @@ export class DaemonInput implements SessionInputController {
 	private running?: Promise<void>;
 	private suspended?: "restart" | "dispose";
 	private paused = false;
+	private lease?: SessionLease;
 	private epoch = 0;
+	private lastStopEpoch = 0;
 	bind(port: SessionInputPort) {
 		this.port = port;
 	}
-	admit(input: SessionInput): InputTicket {
-		if (!this.suspended && input.behavior === "prompt") this.paused = false;
-		return this.admitLocal(input, randomUUID());
+	admit(input: SessionInput, prepareUser?: () => Promise<boolean>): InputTicket {
+		return this.admitLocal(input, randomUUID(), { prepareUser });
+	}
+	/** Read the stop before binding extensions; recovery still owns dequeue and quarantine. */
+	loadPause(lease: SessionLease) {
+		this.lease = lease;
+		const raw = readHeldFile(lease);
+		if (raw === undefined) return;
+		try {
+			this.paused ||= decodeHeldInputs(raw).paused;
+		} catch {
+			// Leave an invalid file untouched until recovery, even if extension binding fails.
+		}
+	}
+	/** Write only the pause, not the worker's in-memory queue. */
+	savePause(paused: boolean) {
+		const lease = this.lease;
+		if (!lease) throw new Error("Session input lease is not bound");
+		const raw = readHeldFile(lease);
+		const items = raw === undefined ? [] : decodeHeldInputs(raw).items;
+		writeHeldFile(lease, paused ? items : items.map(({ paused: _paused, ...item }) => item), paused);
 	}
 	get queuedCount(): number {
 		return this.queue.length;
@@ -237,7 +281,7 @@ export class DaemonInput implements SessionInputController {
 		const ticket = this.admitLocal(
 			markCompactionResumeInput({ type: "custom", message, triggerTurn: true, behavior }),
 			randomUUID(),
-			true,
+			{ broker: true },
 		);
 		await ticket.delivered;
 	}
@@ -283,24 +327,57 @@ export class DaemonInput implements SessionInputController {
 			if (key === undefined || id === key) this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
 		}
 	}
-	private admitLocal(input: SessionInput, id: string, broker = false): InputTicket {
+	private admitLocal(
+		input: SessionInput,
+		id: string,
+		{
+			broker,
+			prepareUser,
+			holdContext,
+		}: { broker?: true; prepareUser?: () => Promise<boolean>; holdContext?: boolean } = {},
+	): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
 		const a = createAction(input, { kind: broker ? "broker" : "local", id });
 		this.actions.set(input, a);
-		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
+		const note = contextOnly(input);
+		if (note && !holdContext) {
 			try {
-				this.port.append(input);
+				this.port.append(note);
 				a.accepted.resolve("queued");
 			} catch (error) {
 				this.notDelivered(input, { error });
 			}
+		} else if (this.paused && prepareUser) {
+			const queued =
+				this.running !== undefined || this.port.busy() || this.queue.some((a) => a.input.behavior !== "nextTurn");
+			a.preparingResume = true;
+			this.queue.push(a);
+			void this.resume(a, prepareUser, queued);
 		} else {
-			if (this.running || this.suspended || this.paused || this.port.busy() || input.behavior !== "prompt")
+			if (this.running || this.paused || this.port.busy() || input.behavior !== "prompt")
 				a.accepted.resolve("queued");
 			this.queue.push(a);
 			this.schedule();
 		}
 		return { accepted: a.accepted.promise, delivered: a.delivered.promise, completed: a.completed.promise };
+	}
+	private async resume(a: Action, prepareUser: () => Promise<boolean>, queued: boolean) {
+		try {
+			if (!(await prepareUser())) {
+				this.notDelivered(a.input, { handled: true });
+				return;
+			}
+			if (!this.actions.has(a.input)) return;
+			if (this.paused) {
+				this.savePause(false);
+				this.paused = false;
+			}
+			a.preparingResume = undefined;
+			if (queued) a.accepted.resolve("queued");
+			this.schedule();
+		} catch (error) {
+			this.notDelivered(a.input, { error });
+		}
 	}
 	started(inputs: readonly SessionInput[]) {
 		for (const input of inputs) {
@@ -315,7 +392,7 @@ export class DaemonInput implements SessionInputController {
 		if (!a) return;
 		a.phase = { kind: "written" };
 		a.delivered.resolve();
-		if (input.type === "custom" && input.behavior !== "nextTurn" && !input.triggerTurn) {
+		if (contextOnly(input)) {
 			a.completed.resolve();
 			this.actions.delete(input);
 		}
@@ -337,12 +414,17 @@ export class DaemonInput implements SessionInputController {
 	}
 	suspend(reason: "restart" | "user-stop" | "abort" | "dispose") {
 		if (reason === "abort") return;
-		if (reason === "user-stop") this.paused = true;
-		else this.suspended = reason;
 		this.epoch++;
-		for (const a of this.actions.values())
-			if (reason === "dispose" || (reason === "restart" && a.custody.kind === "broker" && !isWritten(a)))
+		if (reason === "user-stop") {
+			this.paused = true;
+			this.lastStopEpoch = this.epoch;
+		} else this.suspended = reason;
+		for (const a of this.actions.values()) {
+			if (a.preparingResume)
+				this.notDelivered(a.input, { error: reason === "user-stop" ? inputInterrupted : sessionDisposed });
+			else if (reason === "dispose" || (reason === "restart" && a.custody.kind === "broker" && !isWritten(a)))
 				this.notDelivered(a.input, { error: sessionDisposed });
+		}
 	}
 	async drain(point: "turn_end" | "settled") {
 		if (point === "settled") {
@@ -350,7 +432,7 @@ export class DaemonInput implements SessionInputController {
 			return;
 		}
 		if (this.suspended || this.paused) return;
-		const i = this.queue.findIndex((a) => a.input.behavior === "steer");
+		const i = this.queue.findIndex((a) => a.input.behavior === "steer" && !contextOnly(a.input));
 		if (i < 0) return;
 		const [a] = this.queue.splice(i, 1);
 		this.injected.push(a);
@@ -364,51 +446,40 @@ export class DaemonInput implements SessionInputController {
 		});
 		lease.assertHeld();
 		// The broker holds its own messages, so a paused queue may have no local rows.
-		writeAtomic(
-			`${lease.sessionPath}.held-inputs.json`,
-			JSON.stringify(this.paused && !pending.length ? { paused: true } : pending),
-		);
+		writeAtomic(heldPath(lease), JSON.stringify(this.paused && !pending.length ? { paused: true } : pending));
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
 	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {
-		const path = `${lease.sessionPath}.held-inputs.json`;
-		let raw: string;
-		try {
-			raw = readFileSync(path, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		}
+		const raw = readHeldFile(lease);
+		if (raw === undefined) return [];
 		let held: ReturnType<typeof decodeHeldInputs>;
 		try {
 			held = decodeHeldInputs(raw);
 		} catch (error) {
 			lease.assertHeld();
-			const destination = quarantineFile(path);
+			const destination = quarantineFile(heldPath(lease));
 			console.error(`Held input file moved to ${destination}: ${String(error)}`);
 			return [];
 		}
 		const recovered: { input: SessionInput; ticket: InputTicket }[] = [];
 		if (this.suspended && (held.paused || held.items.length)) throw new Error("Session input is suspended");
 		this.paused ||= held.paused;
-		if (held.paused && !held.items.length) {
-			lease.assertHeld();
-			writeAtomic(path, "[]");
-		}
+		const retained: typeof held.items = [];
 		for (const [index, item] of held.items.entries()) {
 			if (this.suspended) throw new Error("Session input is suspended");
-			lease.assertHeld();
-			writeAtomic(path, JSON.stringify(held.items.slice(index + 1)));
+			// Pi takes display as given at runtime, even when an untyped extension omits it.
+			const input = markCompactionResumeInput(item.input as SessionInput);
+			const holdContext = this.paused && contextOnly(input) !== undefined;
+			if (holdContext) retained.push(item);
+			else writeHeldFile(lease, [...retained, ...held.items.slice(index + 1)], this.paused);
 			let ticket: InputTicket;
 			try {
-				// Pi takes display as given at runtime, even when an untyped extension omits it.
-				ticket = this.admitLocal(markCompactionResumeInput(item.input as SessionInput), item.id);
+				ticket = this.admitLocal(input, item.id, { holdContext });
 			} catch (error) {
-				lease.assertHeld();
-				writeAtomic(path, JSON.stringify(held.items.slice(index)));
+				if (!holdContext) writeHeldFile(lease, [...retained, ...held.items.slice(index)], this.paused);
 				throw error;
 			}
-			recovered.push({ input: item.input as SessionInput, ticket });
+			recovered.push({ input, ticket });
 			// Preparation and run failures reject completed even if accepted already settled.
 			void ticket.completed.catch((error) => {
 				if (error !== sessionDisposed) console.error(`Recovered input ${item.id} failed: ${String(error)}`);
@@ -435,11 +506,33 @@ export class DaemonInput implements SessionInputController {
 				this.schedule();
 			});
 	}
+	private appendRecoveredContext(a: Action, input: NonNullable<ReturnType<typeof contextOnly>>) {
+		try {
+			const lease = this.lease;
+			if (!lease) throw new Error("Session input lease is not bound");
+			const raw = readHeldFile(lease);
+			if (raw === undefined) throw inputInterrupted;
+			const { items } = decodeHeldInputs(raw);
+			// As with other recovered rows, never append before consuming the saved row.
+			const index = items.findIndex((item) => item.id === a.custody.id);
+			if (index < 0) throw inputInterrupted;
+			items.splice(index, 1);
+			writeHeldFile(lease, items, false);
+			this.port.append(input);
+		} catch (error) {
+			this.notDelivered(a.input, { error });
+		}
+	}
 	private async run() {
 		while (!this.suspended && !this.paused && !this.port.busy()) {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
 			if (i < 0) return;
 			const [trigger] = this.queue.splice(i, 1);
+			const context = contextOnly(trigger.input);
+			if (context) {
+				this.appendRecoveredContext(trigger, context);
+				continue;
+			}
 			const notes = this.queue.filter((a) => a.input.behavior === "nextTurn");
 			const batch = [trigger, ...notes];
 			this.queue = this.queue.filter((a) => a.input.behavior !== "nextTurn");
@@ -459,16 +552,16 @@ export class DaemonInput implements SessionInputController {
 						this.actions.delete(trigger.input);
 						continue;
 					}
-					if (this.suspended === "restart") return;
-					const error = new DaemonError("input_not_delivered", "Input interrupted before delivery");
-					for (const a of this.injected) this.notDelivered(a.input, { error });
-					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error });
+					if (this.suspended === "restart" && epoch >= this.lastStopEpoch) return;
+					for (const a of this.injected) this.notDelivered(a.input, { error: inputInterrupted });
+					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error: inputInterrupted });
 					else if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
 					return;
 				}
 				for (const a of [trigger, ...this.injected]) {
-					if (this.suspended === "restart" && !isWritten(a)) continue;
-					if (a === trigger && a.custody.kind === "broker" && !isWritten(a)) {
+					if (!isWritten(a) && epoch < this.lastStopEpoch) a.delivered.reject(inputInterrupted);
+					else if (this.suspended === "restart" && !isWritten(a)) continue;
+					else if (a === trigger && a.custody.kind === "broker" && !isWritten(a)) {
 						this.notDelivered(a.input, {
 							error: new DaemonError("input_not_delivered", "Run ended before message delivery"),
 						});
@@ -486,7 +579,8 @@ export class DaemonInput implements SessionInputController {
 				const unwritten: Action[] = [];
 				for (const note of notes) {
 					if (this.actions.get(note.input) !== note) continue;
-					if (note.phase.kind === "written") {
+					if (note.phase.kind === "written" || (note.phase.kind === "started" && epoch < this.lastStopEpoch)) {
+						if (!isWritten(note)) note.delivered.reject(inputInterrupted);
 						note.completed.resolve();
 						this.actions.delete(note.input);
 						continue;

@@ -1911,6 +1911,119 @@ describe("host-controlled session input", () => {
 		await expect(failed.ticket.completed).rejects.toBe(failure);
 	});
 
+	it.each(["turn_start", "message_end"] as const)(
+		"drops the taken steering batch after a stop in %s (#253)",
+		async (point) => {
+			const selected = deferred();
+			const releaseTurn = deferred();
+			async function pauseDelivery() {
+				selected.resolve();
+				await releaseTurn.promise;
+			}
+			const { host, harness, running, release } = await waiting({
+				extensionFactories: [
+					(pi) => {
+						pi.on("turn_start", ({ turnIndex }) => {
+							if (point === "turn_start" && turnIndex === 1) return pauseDelivery();
+						});
+						pi.on("message_end", ({ message }) => {
+							if (point === "message_end" && getMessageText(message) === "first taken") return pauseDelivery();
+						});
+					},
+				],
+			});
+			onTestFinished(() => {
+				release.resolve();
+				releaseTurn.resolve();
+			});
+			host.steerAll = true;
+			harness.session.agent.steeringMode = "all";
+			const provider = vi.spyOn(harness.session.agent, "streamFunction");
+			onTestFinished(() => provider.mockRestore());
+			await harness.session.steer("first taken");
+			await harness.session.steer("second taken");
+			release.resolve();
+			await selected.promise;
+			const stopping = harness.session.abort({ reason: "user-stop" });
+			releaseTurn.resolve();
+			await Promise.all([stopping, running]);
+			await host.waitForIdle();
+
+			const persisted = harness.sessionManager.buildSessionContext().messages;
+			expect(persisted.filter((message) => message.role === "user").map(getMessageText)).toEqual(["start"]);
+			expect(getUserTexts(harness)).toEqual(["start"]);
+			expect(provider).not.toHaveBeenCalled();
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(
+				harness
+					.eventsOfType("message_start")
+					.filter(({ message }) => message.role === "user")
+					.map(({ message }) => getMessageText(message)),
+			).toEqual(point === "turn_start" ? ["start"] : ["start", "first taken"]);
+			expect(
+				persisted.filter((message) => message.role === "assistant").map(({ stopReason }) => stopReason),
+			).toEqual(["toolUse", "aborted"]);
+			expect(persisted.at(-1)).toMatchObject({ role: "assistant", errorMessage: "Request was aborted" });
+			expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+			expect(harness.eventsOfType("agent_settled")).toMatchObject([{ aborted: true }]);
+			expect(harness.session.agent.state.streamingMessage).toBeUndefined();
+			expect(harness.session.agent.hasQueuedMessages()).toBe(false);
+			host.resume();
+			await harness.session.prompt("resume");
+			await host.waitForIdle();
+			expect(getUserTexts(harness)).toEqual(["start", "resume"]);
+		},
+	);
+
+	it("does not hand a steer to the loop if stop arrived during input preparation (#253)", async () => {
+		const preparing = deferred();
+		const finish = deferred();
+		const { host, harness, running, release } = await waiting({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async ({ text }) => {
+						if (text !== "late steer") return;
+						preparing.resolve();
+						await finish.promise;
+					});
+				},
+			],
+		});
+		onTestFinished(() => {
+			release.resolve();
+			finish.resolve();
+		});
+		const steer = vi.spyOn(harness.session.agent, "steer");
+		try {
+			host.enqueue(user("late steer", "steer"));
+			release.resolve();
+			await preparing.promise;
+			const stopping = harness.session.abort({ reason: "user-stop" });
+			finish.resolve();
+			await Promise.all([stopping, running]);
+			await host.waitForIdle();
+			expect(steer).not.toHaveBeenCalled();
+			expect(getUserTexts(harness)).toEqual(["start"]);
+		} finally {
+			steer.mockRestore();
+		}
+	});
+
+	it("drops a context note pending at stop, but still appends a new note", async () => {
+		const { host, harness, running, release } = await waiting();
+		onTestFinished(() => release.resolve());
+		const note = (content: string) => ({ customType: "stop-note", content, display: true });
+		await harness.session.sendCustomMessage(note("old"), { triggerTurn: false });
+		const stopping = harness.session.abort({ reason: "user-stop" });
+		await harness.session.sendCustomMessage(note("new"), { triggerTurn: false });
+		release.resolve();
+		await Promise.all([stopping, running]);
+		await host.waitForIdle();
+		const messages = harness.sessionManager.buildSessionContext().messages;
+		expect(messages.filter((message) => message.role === "custom").map(getMessageText)).toEqual(["new"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+	});
+
 	it("reports a throwing suspend callback and still aborts the controlled run", async () => {
 		const { host, harness, running, release } = await waiting();
 		const failure = new Error("suspend callback failed");

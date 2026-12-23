@@ -61,8 +61,10 @@ export interface SessionInputPort {
  * The host owns its queue's idle state. Session waitForIdle() and abort() wait only for pi. */
 export interface SessionInputController {
 	bind(port: SessionInputPort): void;
-	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run. */
-	admit(input: SessionInput): InputTicket;
+	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run.
+	 * For a live user prompt only, prepareUser returns whether pi prepared it without interception.
+	 * A stopped host can await this before releasing its queue. Pi reuses the same result on delivery. */
+	admit(input: SessionInput, prepareUser?: () => Promise<boolean>): InputTicket;
 	/** Pi awaits turn_end drain (and any port.inject it calls) inside the agent's turn_end listener.
 	 * Settled drain can run inside port.run, after ordered submission of deferred inputs, or outside port.run
 	 * when compact() or navigateTree() finishes.

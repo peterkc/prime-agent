@@ -597,10 +597,10 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (456 added + 45 deleted = 501): Offer model input to the host and report actual outcomes, delivery and session boundaries, while preserving upstream #12708 native prompt race guards.
-  - `packages/coding-agent/src/core/input-controller.ts` (79 added + 0 deleted = 79): New fork-only file. Define the controller, session port and ticket.
+  - `packages/coding-agent/src/core/agent-session.ts` (503 added + 54 deleted = 557): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Preserve upstream #12708 native prompt race guards.
+  - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
   - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
-  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1848 added + 2 deleted = 1850): Check admission, delivery order, cancellation and idle behavior with a host controller.
+  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (1961 added + 2 deleted = 1963): Check admission, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
   - `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` (77 added + 0 deleted = 77): Check intercepted input and the order of the started RPC response.
@@ -608,8 +608,8 @@ New fork-only files are not changes to pi-owned files.
   The session reports delivery after append. The append is durable only for a
   session opened from a backend-written file.
 - **Kind:** upstreamable hook
-- **Removal condition:** Remove the controller hook when pi offers an
-  equivalent SDK capability.
+- **Removal condition:** Remove the controller hook when pi offers equivalent
+  SDK controls for prepared input and cancelling delivery before append.
 
 ## Host storage backend
 

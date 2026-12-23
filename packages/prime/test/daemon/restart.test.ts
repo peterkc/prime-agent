@@ -104,6 +104,7 @@ function users(root: Pick<Root, "sessionPath">) {
 		);
 }
 async function localModel() {
+	const requests: string[] = [];
 	const agent = join(dir, "a");
 	const held = Promise.withResolvers<void>();
 	const preflight = Promise.withResolvers<void>();
@@ -124,6 +125,7 @@ async function localModel() {
 		for await (const piece of req) body += piece;
 		const last = JSON.parse(body).messages.at(-1);
 		const content = typeof last.content === "string" ? last.content : last.content?.[0]?.text;
+		requests.push(content);
 		if (content === "hold") {
 			held.resolve();
 			return;
@@ -201,6 +203,7 @@ async function localModel() {
 	);
 	return {
 		held: held.promise,
+		requests,
 		preflight: preflight.promise,
 		busyStarted: busyStarted.promise,
 		busyMarker,
@@ -215,6 +218,7 @@ async function daemonFixture(
 		}),
 ) {
 	const model = await localModel();
+	const workers: ChildProcess[] = [];
 	let running: Promise<void> | undefined;
 	const stop = async () => {
 		if (running) {
@@ -226,7 +230,14 @@ async function daemonFixture(
 	cleanups.push(stop);
 	const start = async () => {
 		const ready = Promise.withResolvers<void>();
-		running = supervise(launch, () => ready.resolve());
+		running = supervise(
+			() => {
+				const child = launch();
+				workers.push(child);
+				return child;
+			},
+			() => ready.resolve(),
+		);
 		await Promise.race([ready.promise, running]);
 	};
 	await start();
@@ -235,7 +246,7 @@ async function daemonFixture(
 		timed(`prompt ${message}`, () => request({ type: "prompt", activeSessionId: root.activeSessionId, message }));
 	const wait = () => timed("wait", () => request({ type: "wait_for_idle", activeSessionId: root.activeSessionId }));
 	const restart = () => timed("restart", () => request({ type: "restart", activeSessionId: root.activeSessionId }));
-	return { root, prompt, wait, start, stop, restart, ...model };
+	return { root, prompt, wait, start, stop, restart, workers, ...model };
 }
 
 describe("daemon recovery", () => {
@@ -673,6 +684,25 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	};
 }
 
+async function openWorkerSession(worker: ReturnType<typeof workerFixture>, mode: OpenMode = "create") {
+	let session: AgentSession | undefined;
+	const bind = AgentSession.prototype.bindExtensions;
+	const observe = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		...args
+	) {
+		session = this;
+		await bind.apply(this, args);
+	});
+	try {
+		expect(await worker.open(mode)).toMatchObject({ success: true });
+		if (!session) throw new Error("Worker did not bind extensions");
+		return session;
+	} finally {
+		observe.mockRestore();
+	}
+}
+
 function heldPrompt(text: string, id = "held-id") {
 	return { kind: "local", id, input: { type: "user", text, behavior: "followUp" } };
 }
@@ -955,6 +985,371 @@ it("a user-stopped queue remains paused until a new prompt after reopen", async 
 	expect(users(worker.root)).toEqual(["hold", "saved", "resume"]);
 });
 
+it.each(["worker crash", "worker restart", "supervisor restart", "kill and reopen"] as const)(
+	"preserves user stop through %s (#298)",
+	async (transition) => {
+		const f = await daemonFixture();
+		const { activeSessionId, sessionPath } = f.root;
+		const path = heldPath(f.root);
+		await f.prompt("hold");
+		await f.held;
+		if (transition === "worker crash") {
+			// An older snapshot already owns this row. Stop must not replace it with RAM-only work.
+			writeFileSync(path, JSON.stringify([heldPrompt("saved")]));
+			await f.prompt("memory only");
+		} else await f.prompt("saved");
+		await request({ type: "abort", activeSessionId });
+		let resumedId = activeSessionId;
+		if (transition === "worker crash") {
+			expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject([{ ...heldPrompt("saved"), paused: true }]);
+			const child = f.workers[0];
+			const exited = once(child, "exit");
+			child.kill("SIGKILL");
+			expect(await exited).toEqual([null, "SIGKILL"]);
+		} else if (transition === "worker restart") await f.restart();
+		else if (transition === "supervisor restart") {
+			await f.stop();
+			await f.start();
+		} else {
+			await request({ type: "kill", activeSessionId });
+			resumedId = ((await request({ type: "create", cwd: dir, sessionPath })) as Root).activeSessionId;
+		}
+		await request({ type: "wait_for_idle", activeSessionId: resumedId });
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		expect(f.requests).toEqual(["hold"]);
+		expect(users(f.root)).toEqual(["hold"]);
+		await request({ type: "prompt", activeSessionId: resumedId, message: "resume" });
+		await request({ type: "wait_for_idle", activeSessionId: resumedId });
+		expect(users(f.root)).toEqual(["hold", "saved", "resume"]);
+	},
+);
+
+it("restores the pause before session_start can send input, and keeps it through a second crash (#298)", async () => {
+	const f = await daemonFixture();
+	const { activeSessionId } = f.root;
+	await request({ type: "abort", activeSessionId });
+	writeFileSync(
+		join(dir, "a", "extensions", "startup.ts"),
+		`export default pi => {
+		pi.on("session_start", () => pi.sendUserMessage("startup"));
+	};`,
+	);
+	for (const index of [0, 1]) {
+		const child = f.workers[index];
+		const exited = once(child, "exit");
+		child.kill("SIGKILL");
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		await f.wait();
+		expect(JSON.parse(readFileSync(heldPath(f.root), "utf8"))).toEqual({ paused: true });
+		expect(f.requests).toEqual([]);
+	}
+	await f.prompt("resume");
+	await f.wait();
+	expect(users(f.root)).toEqual(["startup", "resume"]);
+});
+
+it("keeps recovered context-only rows through a second crash and appends them only after resume", async () => {
+	const f = await daemonFixture();
+	const path = heldPath(f.root);
+	await request({ type: "abort", activeSessionId: f.root.activeSessionId });
+	const saved = ["first", "second"].map((content) => ({
+		kind: "local",
+		id: content,
+		paused: true,
+		input: {
+			type: "custom",
+			message: { customType: "stop-note", display: true, content },
+			behavior: "steer",
+			triggerTurn: false,
+		},
+	}));
+	writeFileSync(path, JSON.stringify(saved));
+	const notes = () => transcript(f.root).flatMap((message) => (message.role === "custom" ? [message.content] : []));
+	for (const index of [0, 1]) {
+		const child = f.workers[index];
+		const exited = once(child, "exit");
+		child.kill("SIGKILL");
+		expect(await exited).toEqual([null, "SIGKILL"]);
+		await f.wait();
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(saved);
+		expect(notes()).toEqual([]);
+		expect(f.requests).toEqual([]);
+	}
+	await f.prompt("resume");
+	await f.wait();
+	expect(notes()).toEqual(["first", "second"]);
+	expect(f.requests).toEqual(["resume"]);
+	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+});
+
+it.each(["handled", "command", "extension message"] as const)(
+	"does not resume held work for %s (#250)",
+	async (kind) => {
+		const model = await localModel();
+		writeFileSync(
+			join(dir, "a", "extensions", "stop.ts"),
+			`export default pi => {
+			pi.on("input", ({ text }) => text === "handled" ? { action: "handled" } : undefined);
+			pi.registerCommand("command", { handler: () => pi.appendEntry("command-ran", {}) });
+		};`,
+		);
+		const worker = workerFixture();
+		const path = makeTranscript(worker);
+		writeFileSync(path, JSON.stringify([{ ...heldPrompt("saved"), paused: true }]));
+		const session = await openWorkerSession(worker, "reopen");
+		if (kind === "extension message") await session.sendUserMessage("extension input");
+		else {
+			const prompt = kind === "command" ? "/command" : "handled";
+			expect(await worker.prompt(prompt)).toMatchObject({ success: true, data: { disposition: "handled" } });
+			if (kind === "command")
+				expect(session.sessionManager.getEntries()).toContainEqual(
+					expect.objectContaining({ customType: "command-ran" }),
+				);
+		}
+		await worker.wait();
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		expect(model.requests).toEqual([]);
+		expect(users(worker.root)).toEqual([]);
+		await worker.prompt("resume");
+		await worker.wait();
+		expect(users(worker.root)).toEqual(
+			kind === "extension message" ? ["saved", "extension input", "resume"] : ["saved", "resume"],
+		);
+	},
+);
+
+it("saves the clear before the held run, and prepares concurrent resume prompts once in delivery order (#298)", async () => {
+	await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	const worker = workerFixture();
+	const path = makeTranscript(worker);
+	writeFileSync(path, JSON.stringify([{ ...heldPrompt("saved"), paused: true }]));
+	const session = await openWorkerSession(worker, "reopen");
+	const ready = Promise.withResolvers<void>();
+	const first = Promise.withResolvers<void>();
+	const prepared: string[] = [];
+	const prepare = vi.spyOn(session.extensionRunner, "emitInput").mockImplementation(async (text) => {
+		prepared.push(text);
+		if (text === "first") {
+			ready.resolve();
+			await first.promise;
+		}
+		return { action: "continue" };
+	});
+	const clears: unknown[] = [];
+	const rename = fs.renameSync;
+	const observe = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (to === path) clears.push(JSON.parse(readFileSync(from, "utf8")));
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	const markersAtStart: unknown[] = [];
+	const emitBeforeAgentStart = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+	const heldRun = vi.spyOn(session.extensionRunner, "emitBeforeAgentStart").mockImplementation((trigger, options) => {
+		markersAtStart.push(JSON.parse(readFileSync(path, "utf8")));
+		return emitBeforeAgentStart(trigger, options);
+	});
+	const firstReply = worker.prompt("first");
+	try {
+		await ready.promise;
+		expect(await worker.prompt("second")).toMatchObject({ success: true, data: { disposition: "queued" } });
+		const markerAtSecondAdmission = JSON.parse(readFileSync(path, "utf8"));
+		expect(markerAtSecondAdmission).toEqual([]);
+	} finally {
+		first.resolve();
+		await firstReply;
+		try {
+			await worker.wait();
+		} finally {
+			heldRun.mockRestore();
+			observe.mockRestore();
+			syncBuiltinESMExports();
+			prepare.mockRestore();
+		}
+	}
+	expect(await firstReply).toMatchObject({ success: true, data: { disposition: "queued" } });
+	expect(clears).toEqual([[]]);
+	expect(markersAtStart).toEqual([[], [], []]);
+	expect(prepared).toEqual(["first", "second", "saved"]);
+	expect(users(worker.root)).toEqual(["saved", "first", "second"]);
+});
+
+it("a second stop rejects a resume still in its input hook (#298)", async () => {
+	const model = await localModel();
+	writeFileSync(
+		join(dir, "a", "extensions", "observe-input.ts"),
+		'export default pi => { pi.on("input", () => {}); };',
+	);
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	expect(await worker.abort()).toMatchObject({ success: true });
+	const preparing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const finished = Promise.withResolvers<void>();
+	const hooks = vi.spyOn(session.extensionRunner, "emitInput").mockImplementationOnce(async () => {
+		preparing.resolve();
+		await release.promise;
+		finished.resolve();
+		return { action: "continue" };
+	});
+	const stale = worker.prompt("interrupted resume");
+	try {
+		await preparing.promise;
+		expect(await worker.abort()).toMatchObject({ success: true });
+	} finally {
+		release.resolve();
+		await finished.promise;
+		hooks.mockRestore();
+	}
+	expect(await stale).toMatchObject({ success: false, code: "input_not_delivered" });
+	await worker.wait();
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	expect(model.requests).toEqual([]);
+	expect(await worker.prompt("resume")).toMatchObject({ success: true, data: { disposition: "started" } });
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
+it("a stop during preparation of a selected follow-up prevents its delivery and replay (#253)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const starting = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const emitBeforeAgentStart = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+	const hook = vi
+		.spyOn(session.extensionRunner, "emitBeforeAgentStart")
+		.mockImplementation(async (trigger, options) => {
+			if (trigger.messageType === "user" && trigger.prompt === "late follow-up") {
+				starting.resolve();
+				await release.promise;
+			}
+			return emitBeforeAgentStart(trigger, options);
+		});
+	const runStarted = vi.fn();
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "agent_start") runStarted();
+	});
+	const queued = session.followUp("late follow-up");
+	try {
+		await starting.promise;
+		expect(await queued).toBe("queued");
+		const stopping = worker.abort();
+		release.resolve();
+		expect(await stopping).toMatchObject({ success: true });
+		await worker.wait();
+		expect(model.requests).toEqual([]);
+		expect(runStarted).not.toHaveBeenCalled();
+	} finally {
+		release.resolve();
+		await worker.wait();
+		hook.mockRestore();
+		unsubscribe();
+	}
+	await worker.prompt("resume");
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
+it("appends context-only notes while stopped but holds nextTurn for the next trigger", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	await worker.abort();
+	const note = (text: string) => ({ customType: "test-note", content: text, display: true });
+	const notes = () =>
+		transcript(worker.root).flatMap((message) => (message.role === "custom" ? [message.content] : []));
+	await session.sendCustomMessage(note("next"), { deliverAs: "nextTurn" });
+	await session.sendCustomMessage(note("now"));
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+	expect(notes()).toEqual(["now"]);
+	await worker.prompt("resume");
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+	expect(notes()).toEqual(["now", "next"]);
+});
+
+it("acknowledges repeated stops with no run active (#298)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	await openWorkerSession(worker);
+	for (let stop = 0; stop < 2; stop++) {
+		expect(await worker.abort()).toMatchObject({ success: true, data: { aborted: true } });
+		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	}
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+});
+
+it.each(["stop", "resume"] as const)("a failed %s save does not allow delivery (#298)", async (operation) => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	const path = heldPath(worker.root);
+	const rename = fs.renameSync;
+	let fail = false;
+	const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (fail && to === path) throw new Error("held file save failed");
+		rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		await worker.prompt("hold");
+		await model.held;
+		await worker.prompt("saved");
+		fail = operation === "stop";
+		const stopped = await worker.abort();
+		if (operation === "stop") expect(stopped).toMatchObject({ success: false, error: "held file save failed" });
+		else expect(stopped).toMatchObject({ success: true });
+		await worker.wait();
+		expect(transcript(worker.root).at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(users(worker.root)).toEqual(["hold"]);
+		await session.sendUserMessage("held while stopped");
+		if (operation === "resume") {
+			fail = true;
+			expect(await worker.prompt("failed resume")).toMatchObject({ success: false, error: "held file save failed" });
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		}
+		await worker.wait();
+		expect(model.requests).toEqual(["hold"]);
+		fail = false;
+		expect(await worker.abort()).toMatchObject({ success: true });
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ paused: true });
+		await worker.prompt("resume");
+		await worker.wait();
+		expect(users(worker.root)).toEqual(["hold", "saved", "held while stopped", "resume"]);
+	} finally {
+		fault.mockRestore();
+		syncBuiltinESMExports();
+	}
+});
+
+it("does not clear the pause when prompt preparation fails", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	await worker.abort();
+	const missing = vi.spyOn(session, "model", "get").mockReturnValue(undefined);
+	try {
+		expect(await worker.prompt("no model")).toMatchObject({
+			success: false,
+			error: expect.stringContaining("No model selected"),
+		});
+	} finally {
+		missing.mockRestore();
+	}
+	await worker.wait();
+	expect(model.requests).toEqual([]);
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	expect(await worker.prompt("resume")).toMatchObject({ success: true, data: { disposition: "started" } });
+	await worker.wait();
+	expect(users(worker.root)).toEqual(["resume"]);
+});
+
 it.each(["schema mismatch", "duplicate ID"] as const)("opens after quarantining held file: %s", async (kind) => {
 	const model = await localModel();
 	const worker = workerFixture();
@@ -1141,6 +1536,7 @@ function controllerFixture(port: Partial<SessionInputPort> = {}) {
 	const lease = acquireSessionLease(join(dir, "input.jsonl"));
 	cleanups.push(() => lease.release());
 	const controller = createController(port);
+	controller.loadPause(lease);
 	const messages = () =>
 		JSON.parse(readFileSync(`${lease.sessionPath}.held-inputs.json`, "utf8")).map(
 			(item: { input: { text: string } }) => item.input.text,
@@ -1189,10 +1585,10 @@ it.each(["throw", "partial throw", "committed return", "user stop"] as const)(
 		finish.resolve();
 		await f.controller.waitForIdle();
 		expect(runs).toBe(1);
-		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" }, async () => true);
+		await firstTicket.completed;
 		await f.controller.waitForIdle();
 		expect(written).toEqual(["first", "second", "later"]);
-		await firstTicket.completed;
 		expect(runs).toBe(2);
 	},
 );
@@ -1341,10 +1737,10 @@ it.each(["stopped commit", "stopped throw", "live handled trigger"] as const)(
 		expect(run.mock.calls[1][0]).toContain(note);
 		expect(f.controller.queuedCount).toBe(1);
 		expect(completion).not.toHaveBeenCalled();
-		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" });
+		f.controller.admit({ type: "user", behavior: "prompt", text: "resume" }, async () => true);
+		await expect(ticket.completed).resolves.toBeUndefined();
 		await f.controller.waitForIdle();
 		expect(written).toEqual([note]);
-		await expect(ticket.completed).resolves.toBeUndefined();
 		expect(run).toHaveBeenCalledTimes(3);
 	},
 );
@@ -1732,7 +2128,7 @@ class AdmitLocalCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyst
 		m.queue.push(item);
 		tryStartRunInModel(m);
 
-		const ticket = r.controller.admit(input);
+		const ticket = r.controller.admit(input, this.behavior === "prompt" ? async () => true : undefined);
 		void ticket.completed.catch(() => {});
 		void ticket.delivered.catch(() => {});
 		if (!wasActive) await waitForPortOrIdle(r);
@@ -1978,6 +2374,7 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 			// Pre-existing bug tracked in peterkc/prime-agent#249: input.ts checks `a === trigger`,
 			// so unwritten injected broker steers are deleted without rejecting delivered().
 			rejectBroker(active.trigger);
+			if (active.epoch !== m.epoch) for (const inj of active.injected) rejectBroker(inj);
 		} else if (this.outcome === "interrupted") {
 			chargeMiss = false;
 			run.resolve(false);
@@ -1995,7 +2392,7 @@ class FinishRunCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputSyste
 
 		const requeuedNotes: ModelItem[] = [];
 		for (const note of active.notes) {
-			if (note.written) continue;
+			if (note.written || (note.started && active.epoch !== m.epoch)) continue;
 			if (chargeMiss && active.epoch === m.epoch) {
 				if (note.missedNextTurn) continue;
 				note.missedNextTurn = true;
@@ -2041,6 +2438,10 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const { lease } = this;
 		const oldController = r.controller;
 		const oldRun = r.port.getActiveRun();
+		const cancelledByStop =
+			m.active && m.active.epoch !== m.epoch
+				? new Set([m.active.trigger, ...m.active.injected, ...m.active.notes.filter((note) => note.started)])
+				: undefined;
 
 		// Match production worker restart order: suspend, settle active run, waitForIdle, then hold.
 		oldController.suspend("restart");
@@ -2071,7 +2472,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const raw = JSON.parse(readFileSync(heldPath(lease), "utf8")) as
 			| { paused: true }
 			| Array<{ kind: string; id: string; input: SessionInput; paused?: boolean }>;
-		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written);
+		const expectedLocal = allTracked.filter((it) => it.kind !== "broker" && !it.written && !cancelledByStop?.has(it));
 		if (m.paused && expectedLocal.length === 0) {
 			expect(raw).toEqual({ paused: true });
 		} else {
@@ -2092,6 +2493,7 @@ class RestartWorkerCmd implements fc.AsyncCommand<DaemonInputModel, DaemonInputS
 		const nextController = createController(nextPort.portOverrides);
 		r.controller = nextController;
 		r.port = nextPort;
+		r.controller.loadPause(lease);
 		r.controller.recover(lease);
 
 		m.queue = expectedLocal.map((it) => ({
@@ -2129,11 +2531,12 @@ describe("DaemonInput stateful reference-model verification", () => {
 		fc.constant(new UserStopCmd()),
 	];
 
-	function initModelSystem(): DaemonInputSystem {
+	function initModelSystem(lease: SessionLease): DaemonInputSystem {
 		const deliveredTags = new Set<string>();
 		const replayedTags: string[] = [];
 		const port = createControlledPort(deliveredTags, replayedTags);
 		const controller = createController(port.portOverrides);
+		controller.loadPause(lease);
 		return {
 			controller,
 			port,
@@ -2146,10 +2549,14 @@ describe("DaemonInput stateful reference-model verification", () => {
 
 	it("preserves queue, custody, pause, retry, and heartbeat invariants across in-memory interleavings", async () => {
 		const commands = fc.commands(memoryCommands, { maxCommands: 30, size: "max" });
+		const lease = acquireSessionLease(join(dir, "fc-memory.jsonl"));
+		cleanups.push(() => lease.release());
+		vi.spyOn(fs, "fsyncSync").mockImplementation(() => {});
+		syncBuiltinESMExports();
 
 		await fc.assert(
 			fc.asyncProperty(commands, async (cmds) => {
-				const sys = initModelSystem();
+				const sys = initModelSystem(lease);
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),
@@ -2176,7 +2583,7 @@ describe("DaemonInput stateful reference-model verification", () => {
 			fc.asyncProperty(commands, async (cmds) => {
 				rmSync(held, { force: true });
 				rmSync(`${held}.rejected`, { force: true });
-				const sys = initModelSystem();
+				const sys = initModelSystem(lease);
 				const model = createDaemonInputModel();
 				await fc.asyncModelRun(() => ({ model, real: sys }), cmds);
 			}),

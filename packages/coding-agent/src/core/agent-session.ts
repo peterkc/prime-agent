@@ -475,7 +475,11 @@ export class AgentSession {
 		SessionInput,
 		Promise<Extract<BeforeAgentStartTrigger, { messageType: "user" }> | undefined>
 	>();
-	private readonly _controlledInputs = new WeakMap<AgentMessage, SessionInput>();
+	private readonly _controlledInputs = new WeakMap<
+		AgentMessage,
+		{ readonly input: SessionInput; readonly stopEpoch: number }
+	>();
+	private _userStopEpoch = 0;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -651,7 +655,7 @@ export class AgentSession {
 			inject: (inputs) => this._injectControlledInputs(inputs),
 			append: (input) => {
 				const message = customMessage(input.message);
-				this._controlledInputs.set(message, input);
+				this._controlledInputs.set(message, { input, stopEpoch: this._userStopEpoch });
 				if (this.isStreaming) this._pendingCustomMessages.push(message);
 				else this._appendCustomMessage(message);
 			},
@@ -1467,6 +1471,7 @@ export class AgentSession {
 				this._nestedToolCalls.clear();
 			}
 		}
+		if (event.type === "message_start") this._assertInputNotStopped(event.message);
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -1499,6 +1504,7 @@ export class AgentSession {
 
 		// Handle session persistence
 		if (event.type === "message_end") {
+			this._assertInputNotStopped(event.message);
 			let entryId: string | undefined;
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
@@ -2354,6 +2360,7 @@ export class AgentSession {
 		inputs?: readonly SessionInput[],
 		localSource?: InputSource,
 	): Promise<{ messages: AgentMessage[]; rollback?: () => void }> {
+		const stopEpoch = this._userStopEpoch;
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2382,7 +2389,7 @@ export class AgentSession {
 			const message = item.messageType === "custom" ? item.message : await this._createUserPromptMessage(item);
 			if (message.role === "user" && !inputs && localSource !== "extension") this._localUserInputs.add(message);
 			messages.push(message);
-			if (inputs) this._controlledInputs.set(message, inputs[index]);
+			if (inputs) this._controlledInputs.set(message, { input: inputs[index], stopEpoch });
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		for (const note of this._pendingNextTurnMessages) {
@@ -2469,7 +2476,12 @@ export class AgentSession {
 		preflightResult?: PromptOptions["preflightResult"],
 	): Promise<{ ticket: InputTicket; disposition: PromptDisposition }> {
 		const controller = this._inputController!;
-		const ticket = controller.admit(input);
+		const ticket = controller.admit(
+			input,
+			input.behavior === "prompt" && input.source !== "extension"
+				? async () => (await this._prepareControlledUser(input)) !== undefined
+				: undefined,
+		);
 		onAdmitted?.();
 		// A port run reports started before agent_start. Queued inputs and host commands report from the ticket.
 		let report = preflightResult;
@@ -2541,7 +2553,7 @@ export class AgentSession {
 			if (!valid()) return false;
 			this._startControlledInputs(contextOnly.map(({ input }) => input));
 			for (const { input, message } of contextOnly) {
-				this._controlledInputs.set(message, input);
+				this._controlledInputs.set(message, { input, stopEpoch: this._userStopEpoch });
 				if (message.role === "custom") this._appendCustomMessage(message);
 				else this._appendContextOnlyUserMessage(message);
 			}
@@ -2564,6 +2576,7 @@ export class AgentSession {
 	}
 
 	private async _injectControlledInputs(inputs: readonly SessionInput[]): Promise<void> {
+		const stopEpoch = this._userStopEpoch;
 		for (const input of inputs) {
 			try {
 				let message: AgentMessage;
@@ -2571,6 +2584,7 @@ export class AgentSession {
 					message = customMessage(input.message);
 				} else {
 					const trigger = await this._prepareControlledUser(input).catch(() => undefined);
+					if (stopEpoch !== this._userStopEpoch) return;
 					if (!trigger) continue;
 					message = {
 						role: "user",
@@ -2579,7 +2593,7 @@ export class AgentSession {
 					};
 					if (trigger.images?.length) this._queuedMessagesWithImages.add(message);
 				}
-				this._controlledInputs.set(message, input);
+				this._controlledInputs.set(message, { input, stopEpoch });
 				this.agent.steer(message);
 			} catch (error) {
 				this._reportNotDelivered(input, { error });
@@ -2741,7 +2755,8 @@ export class AgentSession {
 	 */
 	prompt(text: string, options?: PromptOptions): Promise<void> {
 		if (this._inputController) {
-			return this._submitOrDefer((admitted) => this._submitPrompt(text, options, admitted), undefined);
+			const stopEpoch = this._userStopEpoch;
+			return this._submitOrDefer((admitted) => this._submitPrompt(text, options, admitted, stopEpoch), undefined);
 		}
 		if (!this._isEmittingAgentSettled) return this._submitPrompt(text, options);
 		this._deferredSettledActions.push(async () => await this.prompt(text, options));
@@ -2780,7 +2795,12 @@ export class AgentSession {
 		return Promise.resolve(deferredResult);
 	}
 
-	private async _submitPrompt(text: string, options?: PromptOptions, onAdmitted?: () => void): Promise<void> {
+	private async _submitPrompt(
+		text: string,
+		options?: PromptOptions,
+		onAdmitted?: () => void,
+		stopEpoch = this._userStopEpoch,
+	): Promise<void> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 		// Handle extension commands first (execute immediately, even during streaming)
@@ -2828,6 +2848,7 @@ export class AgentSession {
 				}
 				this._processedInputs.set(input, processed);
 			}
+			if (stopEpoch !== this._userStopEpoch) throw new Error("Input interrupted before delivery");
 			const { ticket, disposition } = await this._admitUser(input, onAdmitted, preflightResult);
 			if (disposition === "started") await ticket.completed;
 			return;
@@ -3252,8 +3273,16 @@ export class AgentSession {
 		}
 	}
 
+	private _assertInputNotStopped(message: AgentMessage): void {
+		const controlled = this._controlledInputs.get(message);
+		if (!controlled || controlled.stopEpoch === this._userStopEpoch) return;
+		// Agent adds the message to its state before awaiting message_end listeners.
+		this.agent.state.messages = this.agent.state.messages.filter((item) => item !== message);
+		throw new Error("Request was aborted");
+	}
+
 	private _reportInputDelivery(message: AgentMessage, entryId?: string): void {
-		const input = this._controlledInputs.get(message);
+		const input = this._controlledInputs.get(message)?.input;
 		if (entryId && !this._agentRunAbortRequested) {
 			const userInput =
 				message.role === "user" &&
@@ -3341,6 +3370,11 @@ export class AgentSession {
 		const pending = this._pendingCustomMessages;
 		this._pendingCustomMessages = [];
 		for (const message of pending) {
+			const controlled = this._controlledInputs.get(message);
+			if (controlled && controlled.stopEpoch !== this._userStopEpoch) {
+				this._reportNotDelivered(controlled.input, { error: new Error("Input interrupted before delivery") });
+				continue;
+			}
 			if (message.role === "custom") this._appendCustomMessage(message);
 			else this._appendContextOnlyUserMessage(message);
 		}
@@ -3445,6 +3479,10 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(options?: { reason: "user-stop" | "restart" | "abort" }): Promise<void> {
+		if (this._inputController && options?.reason === "user-stop") {
+			this._userStopEpoch++;
+			this.agent.clearSteeringQueue();
+		}
 		try {
 			this._inputController?.suspend(options?.reason ?? "abort");
 		} catch (error) {

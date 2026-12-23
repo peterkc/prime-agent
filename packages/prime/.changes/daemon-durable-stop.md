@@ -1,0 +1,1 @@
+- Fixed stopped daemon sessions resuming work after worker loss, late input delivery, or a prompt handled by an extension.
