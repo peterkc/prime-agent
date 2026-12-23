@@ -448,10 +448,8 @@ process.exit(0);`,
 	});
 
 	it("keeps only the inputs owned by the last published snapshot after SIGKILL", async () => {
-		const stopped =
-			operation === "snapshot"
-				? expect(f.stop()).rejects.toMatchObject({ message: "Worker exited after dispatch" })
-				: undefined;
+		const lost = `Session ${f.root.activeSessionId} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`;
+		const stopped = operation === "snapshot" ? expect(f.stop()).rejects.toMatchObject({ message: lost }) : undefined;
 		const worker = await boundary.promise;
 		const exited = once(worker, "exit");
 		rmSync(arm);

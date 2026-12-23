@@ -369,13 +369,15 @@ function diesClosing() {
 					return true;
 				});
 }
-const lostClose = { code: "command_result_uncertain", message: "Worker exited after dispatch" };
+const lostCloseText = (id: string) =>
+	`Session ${id} did not confirm the close (Worker exited after dispatch); unsaved Python variables may be lost`;
+const lostClose = (id: string) => ({ code: "command_result_uncertain", message: lostCloseText(id) });
 it.each(["kill", "restart"] as const)(
 	"reports a worker that dies during %s and finishes when run again",
 	async (verb) => {
 		await start(diesClosing());
 		const { activeSessionId } = await create();
-		await expect(request({ type: verb, activeSessionId })).rejects.toMatchObject(lostClose);
+		await expect(request({ type: verb, activeSessionId })).rejects.toMatchObject(lostClose(activeSessionId));
 		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
 		await request({ type: verb, activeSessionId });
 		expect(await request({ type: "list" })).toMatchObject({
@@ -385,8 +387,19 @@ it.each(["kill", "restart"] as const)(
 );
 it("reports a worker that dies during daemon stop", async () => {
 	await start(diesClosing());
-	await create();
-	await expect(request({ type: "shutdown" })).rejects.toMatchObject(lostClose);
+	const { activeSessionId } = await create();
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject(lostClose(activeSessionId));
+	await running;
+});
+it("names every session whose worker dies during daemon stop", async () => {
+	const first = diesClosing(),
+		second = diesClosing();
+	let launched = 0;
+	await start(() => (launched++ ? second() : first()));
+	const ids = [(await create("first")).activeSessionId, (await create("second")).activeSessionId];
+	await expect(request({ type: "shutdown" })).rejects.toMatchObject({
+		message: ids.map(lostCloseText).join("; "),
+	});
 	await running;
 });
 it.each(["kill", "shutdown"] as const)("stays silent on %s when the worker was already gone", async (verb) => {

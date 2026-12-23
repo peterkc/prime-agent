@@ -155,6 +155,11 @@ class RootWorker {
 		} catch (error) {
 			// A worker that exited before it answered may have lost its final save. Only an unsent close is silent.
 			const exited = this.child.exitCode !== null || this.child.signalCode !== null;
+			if (error instanceof DaemonError && error.code === "command_result_uncertain")
+				throw new DaemonError(
+					error.code,
+					`Session ${sessionId} did not confirm the close (${error.message}); unsaved Python variables may be lost`,
+				);
 			if (!(exited && error instanceof DaemonError && error.code === "command_not_dispatched")) throw error;
 		} finally {
 			await this.terminate();
