@@ -275,6 +275,25 @@ export async function supervise(
 				);
 		}
 	}
+	function resolveAttachRoot(selector: string): Root {
+		const exactId = roots.get(selector);
+		if (exactId) return exactId;
+		const name = normalizeStoredSessionName(selector)?.toLowerCase();
+		const matches = name
+			? [...roots.values()].filter(
+					(root) => normalizeStoredSessionName(root.descriptor.name)?.toLowerCase() === name,
+				)
+			: [];
+		if (matches.length === 1) return matches[0];
+		if (matches.length > 1) {
+			const ids = matches.map((root) => root.descriptor.activeSessionId).join(", ");
+			throw new DaemonError(
+				"command_not_dispatched",
+				`Several sessions match ${JSON.stringify(selector)}: ${ids}. Use an exact ID.`,
+			);
+		}
+		throw new DaemonError("command_not_dispatched", `No session matches ${JSON.stringify(selector)} in this daemon`);
+	}
 	async function openFamilyTarget(target: Root, assertAvailable: () => void, recovering?: true): Promise<RootWorker> {
 		// Only count new wakes. A send to a resident or already-opening root can join it immediately.
 		while (!target.worker && !target.opening && familyWakes.size >= ROSTER_OPEN_CONCURRENCY)
@@ -407,11 +426,22 @@ export async function supervise(
 		for (const event of attachment.pendingEvents ?? []) attachment.socket.write(event);
 		attachment.pendingEvents = undefined;
 	}
-	async function attach(activeSessionId: string, socket: Socket, id: string) {
-		const root = roots.get(activeSessionId);
-		if (!root) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+	async function attach(root: Root, socket: Socket, id: string) {
 		if (attachments.has(socket))
 			throw new DaemonError("session_already_active", "An answering window is already attached");
+		if (root.closing || root.removing)
+			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+		if (root.opening || !root.worker) {
+			assertSocketOpen(socket);
+			const { sessionId } = checkedSession(root.descriptor.sessionPath);
+			if (root.endpoint && root.endpoint.sessionId !== sessionId)
+				throw new DaemonError("location_mismatch", "Target session header differs from the hosted session");
+			await open(root, "reopen", undefined, { checkedHeader: { sessionId } });
+			if (root.endpoint?.sessionId !== sessionId)
+				throw new DaemonError("location_mismatch", "Target session identity changed before attachment");
+			if (attachments.has(socket))
+				throw new DaemonError("session_already_active", "An answering window is already attached");
+		}
 		const attachment = reserveAttachment(root, socket);
 		attachments.set(socket, attachment);
 		try {
@@ -832,8 +862,8 @@ export async function supervise(
 			let target: Root;
 			let draft: string | undefined;
 			if (operation.type === "switch") {
-				const candidate = roots.get(operation.targetId);
-				if (!candidate || candidate.closing || candidate.removing)
+				const candidate = resolveAttachRoot(operation.targetId);
+				if (candidate.closing || candidate.removing)
 					throw new DaemonError("command_not_dispatched", "Target session is not available");
 				if (candidate.attachment)
 					throw new DaemonError("session_already_active", "An answering window is already attached to the target");
@@ -1123,7 +1153,7 @@ export async function supervise(
 				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
 					id = frame.id;
 				const { command, locations: clientLocations } = decodeCommand(frame);
-				if (requiresMatchingLocations(command)) {
+				if (command.type !== "attach" && requiresMatchingLocations(command)) {
 					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
 					assertLocations(clientLocations, cwd);
 				}
@@ -1135,7 +1165,9 @@ export async function supervise(
 					return;
 				}
 				if (command.type === "attach") {
-					await attach(command.activeSessionId, socket, id);
+					const root = resolveAttachRoot(command.activeSessionId);
+					assertLocations(clientLocations, root.descriptor.cwd);
+					await attach(root, socket, id);
 					return;
 				}
 				if (command.type === "move") {

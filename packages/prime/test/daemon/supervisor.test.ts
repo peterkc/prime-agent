@@ -409,6 +409,10 @@ it("lists a root's child beside the canonical transcript, including through a sy
 				{ sessionId, sessionPath: childPath, parentSessionPath: path, name: "child" },
 			],
 		});
+		await expect(request({ type: "attach", activeSessionId: "child" })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+			message: expect.stringContaining("No session matches"),
+		});
 		await request({ type: "kill", activeSessionId });
 	}
 });

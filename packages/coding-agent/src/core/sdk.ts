@@ -100,6 +100,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: SessionManager.create(cwd) */
 	sessionManager?: SessionManager;
+	/** Restore saved selection in an existing hosted transcript even when it has no messages. */
+	restoreEmptySession?: true;
 	/** Only createAgentSession takes this controller, not createAgentSessionFromServices. */
 	inputController?: SessionInputController;
 	/** Only createAgentSession takes this backend; it refuses a session manager with a different backend. */
@@ -251,19 +253,18 @@ async function createSession(options: CreateAgentSessionOptions, cwd: string, lo
 	// Check if session has existing data to restore
 	const existingSession = sessionManager.buildSessionContext();
 	const hasExistingSession = existingSession.messages.length > 0;
-	const hasThinkingEntry = sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
+	const restoreEmptySession = options.restoreEmptySession === true;
+	const branch = sessionManager.getBranch();
+	const hasThinkingEntry = branch.some((entry) => entry.type === "thinking_level_change");
 
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 
 	// Assistant messages name the physical model that answered, so a virtual selection is only in
 	// model_change entries.
-	const sessionModel = getBranchSelection(sessionManager.getBranch(), (provider, modelId) =>
-		modelRuntime.getModel(provider, modelId),
-	);
+	const sessionModel = getBranchSelection(branch, (provider, modelId) => modelRuntime.getModel(provider, modelId));
 
-	// If session has data, try to restore model from it
-	if (!model && hasExistingSession && sessionModel) {
+	if (!model && (hasExistingSession || restoreEmptySession) && sessionModel) {
 		const restoredModel = modelRuntime.getModel(sessionModel.provider, sessionModel.modelId);
 		if (restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider)) {
 			model = restoredModel;
@@ -294,8 +295,7 @@ async function createSession(options: CreateAgentSessionOptions, cwd: string, lo
 
 	let thinkingLevel = options.thinkingLevel;
 
-	// If session has data, restore thinking level from it
-	if (thinkingLevel === undefined && hasExistingSession) {
+	if (thinkingLevel === undefined && (hasExistingSession || (restoreEmptySession && hasThinkingEntry))) {
 		thinkingLevel = hasThinkingEntry
 			? (existingSession.thinkingLevel as ThinkingLevel)
 			: (settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL);
@@ -481,16 +481,15 @@ async function createSession(options: CreateAgentSessionOptions, cwd: string, lo
 	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (#11520).
 	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
-	// Restore missing settings metadata for older sessions.
-	if (hasExistingSession) {
-		if (!hasThinkingEntry) {
-			sessionManager.appendThinkingLevelChange(thinkingLevel);
-		}
-	} else {
-		// Save initial model and thinking level for new sessions so they can be restored on resume
-		if (model) {
-			sessionManager.appendModelChange(model.provider, model.id);
-		}
+	// Save initial metadata for new sessions. On hosted reopen, keep the branch's saved
+	// selection intact, including when startup could not restore it.
+	if (!hasExistingSession && model && !(restoreEmptySession && sessionModel)) {
+		sessionManager.appendModelChange(model.provider, model.id);
+	}
+	if (
+		(!hasExistingSession || !hasThinkingEntry) &&
+		!(restoreEmptySession && (hasThinkingEntry || modelFallbackMessage))
+	) {
 		sessionManager.appendThinkingLevelChange(thinkingLevel);
 	}
 

@@ -23,7 +23,7 @@ import { applyNetworkDefault } from "./network.ts";
 
 const ATTACHED = Symbol("attached");
 const DAEMON_USAGE =
-	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID|wait ID|kill ID|delete ID|restart ID [--socket PATH]";
+	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID_OR_NAME|wait ID|kill ID|delete ID|restart ID [--socket PATH]";
 
 /** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
 function takeSocketOption(args: string[]): { socket?: string; args: string[] } {

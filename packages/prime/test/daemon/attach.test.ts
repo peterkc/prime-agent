@@ -29,7 +29,13 @@ type Cleanup = () => void | Promise<void>;
 
 async function fixture(
 	{ onTestFinished }: TestContext,
-	options: { cancelSwitch?: true; holdSwitch?: true; finishCompaction?: true; sourceName?: string } = {},
+	options: {
+		cancelSwitch?: true;
+		holdSwitch?: true;
+		finishCompaction?: true;
+		sourceName?: string;
+		hostedModels?: true;
+	} = {},
 ) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
 	const cleanups: Cleanup[] = [];
@@ -63,6 +69,8 @@ async function fixture(
 	const compactionCommitted = Promise.withResolvers<void>();
 	const switchEntered = Promise.withResolvers<void>();
 	const calls: string[] = [];
+	const routed: Array<{ route: string; model: string; effort?: string | number }> = [];
+	const workerErrors = new Map<number, string>();
 	const provider = createServer(async (incoming, response) => {
 		if (incoming.url === "/switch-entered") {
 			switchEntered.resolve();
@@ -86,7 +94,49 @@ async function fixture(
 		}
 		let body = "";
 		for await (const chunk of incoming) body += chunk;
-		const content = JSON.parse(body).messages.at(-1).content;
+		const payload = JSON.parse(body);
+		if (incoming.url?.startsWith("/meridian/")) {
+			routed.push({
+				route: "meridian",
+				model: payload.model,
+				effort: payload.output_config?.effort ?? payload.thinking?.budget_tokens,
+			});
+			const events = [
+				{
+					type: "message_start",
+					message: { id: "fixture-meridian", usage: { input_tokens: 1, output_tokens: 0 } },
+				},
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "meridian answer" } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			];
+			response.setHeader("content-type", "text/event-stream");
+			response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+			return;
+		}
+		if (incoming.url?.startsWith("/codex-lb/")) {
+			routed.push({ route: "codex-lb", model: payload.model, effort: payload.reasoning?.effort });
+			const id = `fixture-codex-${routed.length}`;
+			const item = {
+				type: "message",
+				id: `msg_${id}`,
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: "codex-lb answer", annotations: [] }],
+			};
+			const events = [
+				{ type: "response.created", response: { id } },
+				{ type: "response.output_item.added", output_index: 0, item },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { id, status: "completed" } },
+			];
+			response.setHeader("content-type", "text/event-stream");
+			response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+			return;
+		}
+		const content = payload.messages.at(-1).content;
 		const text: string = typeof content === "string" ? content : content[0].text;
 		calls.push(text);
 		const chunk = (delta: object, finish_reason: string | null) =>
@@ -138,6 +188,42 @@ async function fixture(
 	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
 		agentMessageTransport: "native",
 	});
+	const meridianPath = join(agent, "extensions", "meridian-fixture.ts");
+	const meridianModel = {
+		id: "claude-opus-5-5",
+		name: "Fixture Opus",
+		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high" },
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 100_000,
+		maxTokens: 128_000,
+	};
+	function configureMeridian(state: "ready" | "no auth" | "removed") {
+		if (state === "removed") {
+			rmSync(meridianPath);
+			return;
+		}
+		const config = {
+			api: "anthropic-messages",
+			baseUrl: `${origin}/meridian`,
+			apiKey: state === "ready" ? "fixture-key" : "$FIXTURE_MERIDIAN_UNSET_KEY",
+			models: [meridianModel],
+		};
+		writeFileSync(meridianPath, `export default pi => pi.registerProvider("meridian", ${JSON.stringify(config)});`);
+	}
+	if (options.hostedModels) {
+		configureMeridian("ready");
+		const modelsPath = join(agent, "models.json");
+		const config = JSON.parse(readFileSync(modelsPath, "utf8"));
+		config.providers["codex-lb"] = {
+			baseUrl: `${origin}/codex-lb/v1`,
+			api: "openai-responses",
+			apiKey: "fixture-key",
+			models: [{ id: "gpt-6.2-sol", reasoning: true }],
+		};
+		writeFileSync(modelsPath, JSON.stringify(config));
+	}
 	const settingsPath = join(agent, "settings.json");
 	writeFileSync(
 		settingsPath,
@@ -154,6 +240,14 @@ const write = (event) => appendFileSync(${JSON.stringify(trace)}, JSON.stringify
 export default (pi) => {
     pi.on("session_start", () => { write("started"); });
     pi.on("input", ({text}) => { write(text); });
+    pi.registerCommand("fixture-selection", { handler: async (args, ctx) => {
+        const [selector, effort] = args.split(" ");
+        const [provider, id] = selector.split("/");
+        const model = ctx.modelRegistry.find(provider, id);
+        if (!model || !await pi.setModel(model)) throw new Error("Unknown fixture model: " + selector);
+        pi.setThinkingLevel(effort);
+    } });
+    pi.registerCommand("fixture-set-name", { handler: async (name) => { pi.setSessionName(name); } });
     pi.registerCommand("host-notice", { handler: async () => {
         pi.sendMessage({customType:"attach-fixture",content:"host-only notice",display:true}, { triggerTurn: false });
     } });
@@ -247,32 +341,45 @@ export default (pi) => {
     });
 };`,
 	);
-	const ready = Promise.withResolvers<void>();
 	const workers = new Map<number, ReturnType<typeof fork>>();
-	const daemon = supervise(
-		() => {
-			const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
-				cwd: dir,
-				env: { ...env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
-				stdio: ["ignore", "ignore", "inherit", "ipc"],
-				execArgv: [],
-			});
-			if (child.pid !== undefined) workers.set(child.pid, child);
-			return child;
-		},
-		() => ready.resolve(),
-	);
 	const send = (command: Command) => request(command, agent, path);
-	await Promise.race([
-		ready.promise,
-		daemon.then(() => {
-			throw new Error("Supervisor closed before readiness");
-		}),
-	]);
-	cleanups.push(async () => {
+	let daemon: Promise<void> | undefined;
+	async function startDaemon() {
+		const ready = Promise.withResolvers<void>();
+		daemon = supervise(
+			() => {
+				const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+					cwd: dir,
+					env: { ...env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+					stdio: ["ignore", "ignore", options.hostedModels ? "pipe" : "inherit", "ipc"],
+					execArgv: [],
+				});
+				const pid = child.pid;
+				if (pid !== undefined) {
+					workers.set(pid, child);
+					child.stderr?.on("data", (data: Buffer) =>
+						workerErrors.set(pid, (workerErrors.get(pid) ?? "") + data.toString()),
+					);
+				}
+				return child;
+			},
+			() => ready.resolve(),
+		);
+		await Promise.race([
+			ready.promise,
+			daemon.then(() => {
+				throw new Error("Supervisor closed before readiness");
+			}),
+		]);
+	}
+	async function stopDaemon() {
+		if (!daemon) return;
 		await send({ type: "shutdown" });
 		await daemon;
-	});
+		daemon = undefined;
+	}
+	await startDaemon();
+	cleanups.push(stopDaemon);
 	const root = (await send({
 		type: "create",
 		cwd: dir,
@@ -302,6 +409,13 @@ export default (pi) => {
 		transcript,
 		trace,
 		calls,
+		routed,
+		workerErrors,
+		configureMeridian,
+		async restartDaemon() {
+			await stopDaemon();
+			await startDaemon();
+		},
 		path,
 		dir,
 		env,
@@ -475,16 +589,12 @@ finally:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
-function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string) {
+function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target = f.activeSessionId) {
 	const python = fileURLToPath(new URL("../../runtime/.venv/bin/python", import.meta.url));
-	const child = spawn(
-		python,
-		["-c", pty, process.execPath, cliEntry, "daemon", "attach", f.activeSessionId, "--socket", path],
-		{
-			cwd: f.dir,
-			env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, TERM: "xterm-256color", PI_OFFLINE: "1" },
-		},
-	);
+	const child = spawn(python, ["-c", pty, process.execPath, cliEntry, "daemon", "attach", target, "--socket", path], {
+		cwd: f.dir,
+		env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, TERM: "xterm-256color", PI_OFFLINE: "1" },
+	});
 	const exit = once(child, "close");
 	f.cleanups.push(async () => {
 		child.kill();
@@ -1233,6 +1343,281 @@ it.for(["live", "stopped"] as const)(
 		});
 	},
 );
+
+it("attaches a stopped named session across folders and resumes it from a live window", async (ctx) => {
+	const f = await fixture(ctx);
+	const cwd = join(f.dir, "another-project");
+	mkdirSync(cwd);
+	const target = (await f.send({
+		type: "create",
+		cwd,
+		name: "Cross Project",
+		message: "cross-project",
+	})) as Descriptor & {
+		workerPid: number;
+	};
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const stopped = f.workers.get(target.workerPid);
+	if (!stopped) throw new Error("Missing fixture worker");
+	const exit = once(stopped, "exit");
+	stopped.kill("SIGKILL");
+	await exit;
+
+	const byName = terminal(f, f.path, "  CROSS PROJECT  ");
+	await byName.rendered("answer-cross-project");
+	await byName.disconnect();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/resume Missing Session\r");
+	await window.rendered("No session matches");
+	window.send("after-refusal\r");
+	await window.rendered("answer-after-refusal");
+	window.send("/resume cross project\r");
+	await window.rendered("answer-cross-project");
+	window.send("after-resume\r");
+	await window.rendered("answer-after-resume");
+	await window.disconnect();
+	const sourceText = f.transcript();
+	expect(sourceText).toContain("after-refusal");
+	expect(sourceText).not.toContain("after-resume");
+	expect(readFileSync(target.sessionPath, "utf8")).toContain("after-resume");
+});
+
+it("refuses ambiguous and off-roster names without moving, and gives exact active IDs precedence", async (ctx) => {
+	const f = await fixture(ctx);
+	const first = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "Same Name",
+		message: "first match",
+	})) as Descriptor;
+	const second = (await f.send({ type: "create", cwd: f.dir, name: "other", message: "second match" })) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: first.activeSessionId });
+	await f.send({ type: "wait_for_idle", activeSessionId: second.activeSessionId });
+	await f.send({ type: "prompt", activeSessionId: second.activeSessionId, message: "/fixture-set-name SAME NAME" });
+	await f.send({ type: "create", cwd: f.dir, name: first.activeSessionId, message: "shadowed by ID" });
+	const outside = join(f.dir, "unhosted.jsonl");
+	writeFileSync(outside, f.transcript());
+	SessionManager.open(outside).appendSessionInfo("Off Roster");
+	const before = await f.send({ type: "list" });
+	const window = await f.connect();
+	const origin = await attach(window, f.activeSessionId, f.locations);
+	const ambiguous = await change(window, f, origin, { type: "switch", targetId: " same name " });
+	expect(ambiguous).toMatchObject({
+		success: false,
+		code: "command_not_dispatched",
+		error: expect.stringContaining("Several sessions match"),
+	});
+	expect(ambiguous).toMatchObject({ error: expect.stringContaining(first.activeSessionId) });
+	expect(ambiguous).toMatchObject({ error: expect.stringContaining(second.activeSessionId) });
+	expect(await change(window, f, origin, { type: "switch", targetId: "Off Roster" })).toMatchObject({
+		success: false,
+		code: "command_not_dispatched",
+		error: expect.stringContaining("No session matches"),
+	});
+	expect(await f.send({ type: "list" })).toEqual(before);
+	const exact = moved(await change(window, f, origin, { type: "switch", targetId: first.activeSessionId }));
+	expect(exact.activeSessionId).toBe(first.activeSessionId);
+});
+
+it.for([undefined, "local/retained"])(
+	"keeps native defaults or the descriptor on a bare header (%s)",
+	async (model, ctx) => {
+		const f = await fixture(ctx);
+		const modelsPath = join(f.dir, "agent", "models.json");
+		const config = JSON.parse(readFileSync(modelsPath, "utf8"));
+		config.providers.local.models.push({ id: "retained", reasoning: true });
+		writeFileSync(modelsPath, JSON.stringify(config));
+		const row = (await f.send({
+			type: "create",
+			cwd: f.dir,
+			model,
+			thinking: model ? "high" : undefined,
+		})) as Descriptor & { workerPid: number };
+		const child = f.workers.get(row.workerPid);
+		if (!child) throw new Error("Missing fixture worker");
+		const exit = once(child, "exit");
+		child.kill("SIGKILL");
+		await exit;
+		const { activeSessionId, sessionPath } = row;
+		const [header] = readFileSync(sessionPath, "utf8").split("\n");
+		writeFileSync(sessionPath, `${header}\n`);
+		await f.send({ type: "restart", activeSessionId });
+		const startup = SessionManager.open(sessionPath);
+		expect(startup.getSessionId()).toBe(activeSessionId);
+		expect(startup.buildSessionContext()).toMatchObject({
+			messages: [],
+			model: { provider: "local", modelId: model ? "retained" : "echo" },
+			thinkingLevel: model ? "high" : "off",
+		});
+	},
+);
+
+const routeCases = [
+	{ route: "meridian", model: "claude-opus-5-5", wireEffort: 16_384 },
+	{ route: "codex-lb", model: "gpt-6.2-sol", wireEffort: "high" },
+];
+
+it.for(routeCases.flatMap((route) => [false, true].map((populated) => ({ ...route, populated }))))(
+	"restores $route and its effort (messages present: $populated)",
+	async ({ route, model, populated, wireEffort }, ctx) => {
+		const f = await fixture(ctx, { hostedModels: true });
+		const row = JSON.parse(
+			await runCli(["daemon", "create", "--model", `${route}/${model}`, "--name", "route fixture"], {
+				cwd: f.dir,
+				env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+			}),
+		) as Descriptor;
+		const { activeSessionId } = row;
+		const send = (message: string) => f.send({ type: "prompt", activeSessionId, message });
+		const idle = () => f.send({ type: "wait_for_idle", activeSessionId });
+		const entries = () => SessionManager.open(row.sessionPath).getEntries();
+		expect(entries().filter((entry) => entry.type === "model_change")).toMatchObject([
+			{ provider: route, modelId: model },
+		]);
+		await send(`/fixture-selection ${route}/${model} high`);
+		expect(entries().findLast((entry) => entry.type === "thinking_level_change")).toMatchObject({
+			thinkingLevel: "high",
+		});
+		if (populated) {
+			await send("before recovery");
+			await expect(idle()).resolves.toEqual({ text: `${route} answer` });
+		} else expect(entries().some((entry) => entry.type === "message")).toBe(false);
+		const before = readFileSync(row.sessionPath, "utf8");
+		if (populated) await f.restartDaemon();
+		else await f.send({ type: "restart", activeSessionId });
+		await idle();
+		const window = await f.connect();
+		const resumed = await attach(window, activeSessionId, f.locations);
+		expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
+		promptInWindow(window, resumed, f.locations, "after recovery");
+		await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+		await expect(idle()).resolves.toEqual({ text: `${route} answer` });
+		expect(f.routed).toEqual(Array.from({ length: populated ? 2 : 1 }, () => ({ route, model, effort: wireEffort })));
+		expect(f.calls).toEqual(["saved"]);
+	},
+);
+
+it.for([
+	{ unavailable: "removed", next: "no prompt" },
+	{ unavailable: "no auth", next: "fallback prompt" },
+	{ unavailable: "removed", next: "explicit choice" },
+] as const)("warns on $unavailable and preserves native selection after $next", async ({ unavailable, next }, ctx) => {
+	const f = await fixture(ctx, { hostedModels: true });
+	const target = (await f.send({ type: "create", cwd: f.dir, model: "local/echo" })) as Descriptor;
+	const { activeSessionId } = target;
+	const send = (message: string) => f.send({ type: "prompt", activeSessionId, message });
+	const restart = () => f.send({ type: "restart", activeSessionId });
+	const idle = () => f.send({ type: "wait_for_idle", activeSessionId });
+	const meridian = "meridian/claude-opus-5-5";
+	await send(`/fixture-selection ${meridian} high`);
+	if (next === "fallback prompt") {
+		await send("before fallback");
+		await expect(idle()).resolves.toEqual({ text: "meridian answer" });
+	}
+	const before = readFileSync(target.sessionPath, "utf8");
+	f.configureMeridian(unavailable);
+	await restart();
+	const window = await f.connect();
+	const fallback = await attach(window, activeSessionId, f.locations);
+	expect(fallback.history).toContainEqual({
+		role: "notice",
+		text: `Could not restore model ${meridian}. Using local/echo`,
+	});
+	expect(readFileSync(target.sessionPath, "utf8")).toBe(before);
+	await window.end();
+	if (next === "fallback prompt") {
+		await send("fallback turn");
+		await expect(idle()).resolves.toEqual({ text: "answer-fallback turn" });
+	} else if (next === "explicit choice") {
+		await send("/fixture-selection codex-lb/gpt-6.2-sol low");
+		expect(SessionManager.open(target.sessionPath).getEntries().slice(-2)).toMatchObject([
+			{ type: "model_change", provider: "codex-lb", modelId: "gpt-6.2-sol" },
+			{ type: "thinking_level_change", thinkingLevel: "low" },
+		]);
+	}
+	f.configureMeridian("ready");
+	await restart();
+	await send("after restoring route");
+	if (next === "fallback prompt") {
+		await expect(idle()).resolves.toEqual({ text: "answer-after restoring route" });
+		expect(f.routed).toEqual([{ route: "meridian", model: "claude-opus-5-5", effort: 16_384 }]);
+		expect(f.calls).toEqual(["saved", "fallback turn", "after restoring route"]);
+	} else {
+		const expected =
+			next === "explicit choice"
+				? { route: "codex-lb", model: "gpt-6.2-sol", effort: "low" }
+				: { route: "meridian", model: "claude-opus-5-5", effort: 16_384 };
+		await expect(idle()).resolves.toEqual({ text: `${expected.route} answer` });
+		expect(f.routed).toEqual([expected]);
+	}
+});
+
+it("restores a metadata-only extension model on import after reserving the transcript name", async (ctx) => {
+	const f = await fixture(ctx, { hostedModels: true });
+	const row = (await f.send({ type: "create", cwd: f.dir, name: "Import route" })) as Descriptor;
+	await f.send({
+		type: "prompt",
+		activeSessionId: row.activeSessionId,
+		message: "/fixture-selection meridian/claude-opus-5-5 high",
+	});
+	await f.send({ type: "kill", activeSessionId: row.activeSessionId });
+	const competing = (await f.send({ type: "create", cwd: f.dir, name: "IMPORT ROUTE" })) as Descriptor;
+	const before = readFileSync(row.sessionPath, "utf8");
+	const open = () => f.send({ type: "create", cwd: f.dir, sessionPath: row.sessionPath }) as Promise<Descriptor>;
+	await expect(open()).rejects.toMatchObject({ code: "session_name_in_use" });
+	expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
+	await f.send({ type: "kill", activeSessionId: competing.activeSessionId });
+	const imported = await open();
+	const window = await f.connect();
+	const snapshot = await attach(window, imported.activeSessionId, f.locations, row.activeSessionId);
+	expect(snapshot.name).toBe("Import route");
+	expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
+	promptInWindow(window, snapshot, f.locations, "after import");
+	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(f.routed).toEqual([{ route: "meridian", model: "claude-opus-5-5", effort: 16_384 }]);
+});
+
+it("selects an extension native provider before create, logs a broken registration once and restores the working model", async (ctx) => {
+	const f = await fixture(ctx, { hostedModels: true });
+	writeFileSync(join(f.dir, "agent", "models.json"), "{");
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "broken-fixture.ts"),
+		`export default pi => pi.registerProvider("broken-fixture", { streamSimple() {} });`,
+	);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "native-fixture.ts"),
+		`
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default pi => {
+    const faux = fauxProvider({ provider: "native-fixture", models: [{ id: "echo" }] });
+    faux.setResponses([fauxAssistantMessage("native answer")]);
+    pi.registerProvider(faux.provider);
+};`,
+	);
+	const row = JSON.parse(
+		await runCli(["daemon", "create", "--model", "native-fixture/echo"], {
+			cwd: f.dir,
+			env: { ...f.env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+		}),
+	) as Descriptor & { workerPid: number };
+	const child = f.workers.get(row.workerPid);
+	if (!child?.stderr) throw new Error("Missing fixture worker stderr");
+	const drained = once(child.stderr, "end");
+	const { activeSessionId } = row;
+	await f.send({ type: "restart", activeSessionId });
+	await drained;
+	const diagnostic = f.workerErrors.get(row.workerPid) ?? "";
+	expect(diagnostic.match(/broken-fixture\.ts" error: Provider broken-fixture: "api" is required/g)).toHaveLength(1);
+	expect(diagnostic.match(/models\.json error:/g)).toHaveLength(1);
+	const window = await f.connect();
+	const reopened = await attach(window, activeSessionId, f.locations);
+	promptInWindow(window, reopened, f.locations, "native route");
+	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	await expect(f.send({ type: "wait_for_idle", activeSessionId })).resolves.toEqual({ text: "native answer" });
+	expect(f.calls).toEqual(["saved"]);
+	expect(f.routed).toEqual([]);
+});
 
 async function resultFor(client: Client, id: string) {
 	for (;;) {

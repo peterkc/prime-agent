@@ -8,7 +8,7 @@ import {
 	buildSessionContext,
 	type CreateAgentSessionOptions,
 	createAgentSession,
-	DefaultResourceLoader,
+	createAgentSessionServices,
 	hasTrustRequiringProjectResources,
 	ModelRuntime,
 	ProjectTrustStore,
@@ -66,45 +66,51 @@ export async function loadWorkerResources(
 	agentDir: string,
 	hostHandlers?: HostRequestHandlers,
 	onSnapshotError?: (message: string) => void,
+	modelRuntime?: ModelRuntime,
 ) {
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-	const resourceLoader = new DefaultResourceLoader({
+	const services = await createAgentSessionServices({
 		cwd,
 		agentDir,
+		modelRuntime,
 		settingsManager,
-		extensionFactories: [
-			(pi) => ipython(pi, hostHandlers, onSnapshotError ? { onShutdownSnapshotError: onSnapshotError } : undefined),
-		],
-	});
-	await resourceLoader.reload({
-		resolveProjectTrust: async ({ extensionsResult }) => {
-			// Fail closed when no project resources exist at session open: resources added
-			// later load only after the session is reopened, or in a new session, so an
-			// empty workspace is never trusted and never bypasses global project_trust hooks.
-			if (!hasTrustRequiringProjectResources(cwd)) return false;
-			const trustStore = new ProjectTrustStore(agentDir);
-			const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
-			return resolveProjectTrusted({
-				cwd,
-				trustStore,
-				defaultProjectTrust,
-				extensionsResult,
-				projectTrustContext: {
+		resourceLoaderOptions: {
+			extensionFactories: [
+				(pi) =>
+					ipython(pi, hostHandlers, onSnapshotError ? { onShutdownSnapshotError: onSnapshotError } : undefined),
+			],
+		},
+		resourceLoaderReloadOptions: {
+			resolveProjectTrust: async ({ extensionsResult }) => {
+				// Fail closed when no project resources exist at session open: resources added
+				// later load only after the session is reopened, or in a new session, so an
+				// empty workspace is never trusted and never bypasses global project_trust hooks.
+				if (!hasTrustRequiringProjectResources(cwd)) return false;
+				const trustStore = new ProjectTrustStore(agentDir);
+				const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
+				return resolveProjectTrusted({
 					cwd,
-					mode: "rpc",
-					hasUI: false,
-					ui: {
-						select: async () => undefined,
-						confirm: async () => false,
-						input: async () => undefined,
-						notify: () => undefined,
+					trustStore,
+					defaultProjectTrust,
+					extensionsResult,
+					projectTrustContext: {
+						cwd,
+						mode: "rpc",
+						hasUI: false,
+						ui: {
+							select: async () => undefined,
+							confirm: async () => false,
+							input: async () => undefined,
+							notify: () => undefined,
+						},
 					},
-				},
-				onExtensionError: console.error,
-			});
+					onExtensionError: console.error,
+				});
+			},
 		},
 	});
-	return { settingsManager, resourceLoader };
+	for (const diagnostic of services.diagnostics) console.error(diagnostic.message);
+	return services;
 }
 
 interface WorkerChannel {
@@ -321,7 +327,9 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		const handlers: HostRequestHandlers = {};
 		// Imports must reserve their name before loading extensions.
 		const resources =
-			mode === "import" ? undefined : await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError);
+			mode === "import"
+				? undefined
+				: await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime);
 		const preferred = { ...selection };
 		if (mode === "create") {
 			if (!preferred.model && descriptor.model) {
@@ -354,20 +362,17 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			if (mode === "import" && names && name)
 				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), name);
 		}
-		const { settingsManager, resourceLoader } =
-			resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError));
-		if (mode !== "create") {
+		const services = resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime));
+		const restoreEmptySession = mode !== "create";
+		if (restoreEmptySession) {
 			const context = sessionManager.buildSessionContext();
 			if (!context.messages.length) {
-				preferred.model =
-					(context.model && modelRuntime.getModel(context.model.provider, context.model.modelId)) ||
-					resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
-				const thinking = sessionManager.getBranch().findLast((entry) => entry.type === "thinking_level_change");
-				preferred.thinkingLevel =
-					(thinking?.thinkingLevel as CreateAgentSessionOptions["thinkingLevel"]) ?? descriptor.thinking;
+				if (!context.model) preferred.model = resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
+				if (!sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change"))
+					preferred.thinkingLevel = descriptor.thinking;
 			}
 		}
-		const { session } = await createAgentSession({
+		const { session, modelFallbackMessage } = await createAgentSession({
 			...preferred,
 			cwd,
 			agentDir,
@@ -375,16 +380,13 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			sessionManager,
 			storage,
 			inputController,
-			settingsManager,
-			resourceLoader,
+			settingsManager: services.settingsManager,
+			resourceLoader: services.resourceLoader,
+			restoreEmptySession: restoreEmptySession ? true : undefined,
 		});
-		const hostedRuntime = new AgentSessionRuntime(
-			session,
-			{ cwd, agentDir, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
-			async () => {
-				throw new Error("Hosted session replacement is not supported");
-			},
-		);
+		const hostedRuntime = new AgentSessionRuntime(session, services, async () => {
+			throw new Error("Hosted session replacement is not supported");
+		});
 		runtime = hostedRuntime;
 		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
 			session.setSessionName(descriptor.name);
@@ -566,7 +568,17 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		opened = true;
 		if (mode !== "create") rlm.recover(recovered);
 		meshReady.resolve();
-		return { session, inputController, close, recovered, current, familyHandlers, rename, heartbeats: scheduled };
+		return {
+			session,
+			inputController,
+			close,
+			recovered,
+			current,
+			familyHandlers,
+			rename,
+			heartbeats: scheduled,
+			modelFallbackMessage: restoreEmptySession ? modelFallbackMessage : undefined,
+		};
 	} catch (error) {
 		meshReady.reject(error);
 		try {
@@ -822,6 +834,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						const message = displayEntry(entry);
 						if (message) history.push(message);
 					}
+					if (hosted.modelFallbackMessage) history.push({ role: "notice", text: hosted.modelFallbackMessage });
 					bindingId = command.bindingId;
 					dialogs.attach(session.extensionRunner);
 					runActive = !session.isIdle;

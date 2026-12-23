@@ -35,7 +35,7 @@ function windowMove(text: string): MoveOperation | string | undefined {
 		case "/new":
 			return argument ? "Usage: /new" : { type: "new" };
 		case "/resume":
-			return words.length === 1 ? { type: "switch", targetId: words[0] } : "Usage: /resume ID";
+			return argument ? { type: "switch", targetId: argument } : "Usage: /resume ID|NAME";
 		case "/import":
 			return argument ? { type: "import", path: argument } : "Usage: /import PATH";
 		case "/name":
@@ -242,10 +242,8 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 				} else if (command.operation.type === "rename") {
 					view?.notice(`Session renamed.${held}`);
 				} else {
-					if (
-						!Check(attachmentSnapshot, frame.data) ||
-						(command.operation.type === "switch" && frame.data.activeSessionId !== command.operation.targetId)
-					)
+					// The supervisor resolves the selector and checks the returned snapshot against that root.
+					if (!Check(attachmentSnapshot, frame.data))
 						throw new DaemonError("invalid_envelope", "Invalid replacement attachment snapshot");
 					applySnapshot(frame.data);
 					const result =
@@ -262,10 +260,10 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 					view.restoreDraft(command.message);
 				view.notice(`${frame.code}: ${frame.error}`);
 			} else if (command.type === "attach") {
-				if (!Check(attachmentSnapshot, frame.data) || frame.data.activeSessionId !== activeSessionId)
+				if (!Check(attachmentSnapshot, frame.data))
 					throw new DaemonError("invalid_envelope", "Invalid daemon attachment snapshot");
 				applySnapshot(frame.data);
-				if (canMove) view?.notice("/new · /resume ID · /fork · /import PATH · /name NAME");
+				if (canMove) view?.notice("/new · /resume ID|NAME · /fork · /import PATH · /name NAME");
 			} else if (
 				command.type === "prompt" &&
 				view &&
