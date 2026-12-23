@@ -495,7 +495,15 @@ function sessionPythonSkills(pi: ExtensionAPI): PythonSkillSpec[] {
 	return detectPythonSkills(skills);
 }
 
-export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHandlers): void {
+export interface IpythonExtensionOptions {
+	readonly onShutdownSnapshotError?: (message: string) => void;
+}
+
+export default function ipython(
+	pi: ExtensionAPI,
+	hostHandlers?: HostRequestHandlers,
+	options?: IpythonExtensionOptions,
+): void {
 	registerNetworkHooks(pi);
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let stopped = false;
@@ -516,6 +524,7 @@ export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHand
 			await provisioner?.shutdown();
 		} catch (error) {
 			const message = `Final Python snapshot failed: ${errorMessage(error)}`;
+			options?.onShutdownSnapshotError?.(message);
 			if (event.reason === "quit" && ctx.hasUI) {
 				// Signal shutdown disposes extensions before restoring the terminal. Never write during dispose.
 				process.once("exit", () => {
