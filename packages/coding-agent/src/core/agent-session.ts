@@ -2456,7 +2456,11 @@ export class AgentSession {
 					return undefined;
 				}
 				// A user input prepared for context-only delivery is not starting a run.
-				if (!this.isStreaming && (!this._compactionRunHeld || this._isCompactionResumeTrigger(input))) {
+				if (
+					!Object.hasOwn(input, compactionResumeInput) &&
+					!this.isStreaming &&
+					(!this._compactionRunHeld || this._isCompactionResumeTrigger(input))
+				) {
 					try {
 						await this._validateModelAndAuth();
 					} catch (error) {
@@ -2574,12 +2578,18 @@ export class AgentSession {
 				else this._appendContextOnlyMessage(message);
 				if (refusal !== undefined) {
 					const model = this.agent.state.model;
+					const recorded =
+						model.api === "unknown" && model.provider === "unknown" && model.id === "unknown"
+							? getBranchSelection(this.sessionManager.getBranch(), (provider, modelId) =>
+									this._modelRuntime.getModel(provider, modelId),
+								)
+							: undefined;
 					this._appendContextOnlyMessage({
 						role: "assistant",
 						content: [],
 						api: model.api,
-						provider: model.provider,
-						model: model.id,
+						provider: recorded?.provider ?? model.provider,
+						model: recorded?.modelId ?? model.id,
 						usage: {
 							input: 0,
 							output: 0,
@@ -3354,7 +3364,7 @@ export class AgentSession {
 				(message.role === "custom" && this._localNextTurnNotes.has(message))
 			) {
 				this._requestInputs.set(entryId, "note");
-			} else if (input && Object.hasOwn(input, compactionResumeInput)) {
+			} else if (input?.type === "custom" && Object.hasOwn(input, compactionResumeInput)) {
 				this._requestInputs.set(entryId, "outside");
 			}
 		}

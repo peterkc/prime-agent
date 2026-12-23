@@ -472,7 +472,10 @@ export class DaemonInput implements SessionInputController {
 		for (const [index, item] of held.items.entries()) {
 			if (this.suspended) throw new Error("Session input is suspended");
 			// Pi takes display as given at runtime, even when an untyped extension omits it.
-			const input = markCompactionResumeInput(item.input as SessionInput);
+			const input = item.input as SessionInput;
+			// On user inputs this marker defers the auth check to run start, not compaction accounting.
+			if (input.type === "user") Object.defineProperty(input, compactionResumeInput, { value: true });
+			else markCompactionResumeInput(input);
 			const holdContext = this.paused && contextOnly(input) !== undefined;
 			if (holdContext) retained.push(item);
 			else writeHeldFile(lease, [...retained, ...held.items.slice(index + 1)], this.paused);

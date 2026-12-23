@@ -1876,16 +1876,81 @@ it("recovers one saved note and one model-context copy after a committed append 
 	await expect(ticket.completed).resolves.toBeUndefined();
 });
 
-it("logs recovered input preparation failure without replay", async () => {
+it("records a recovered user prompt and its missing-credentials error without a run (#251)", async () => {
+	const { faux, provider, descriptor, inputController, session, modelRuntime, close, open } =
+		await queuedAuthFixture();
+	faux.setResponses([fauxAssistantMessage("ready")]);
+	await session.prompt("first");
+	await inputController.waitForIdle();
+	await close("restart");
+	writeFileSync(heldPath(descriptor), JSON.stringify([heldPrompt("saved user prompt")]));
+	writeFileSync(
+		join(dir, "a", "extensions", "record-recovery.ts"),
+		`export default pi => {
+		pi.on("input", ({ text }) => { pi.appendEntry("input-seen", text); });
+		pi.on("before_agent_start", () => { pi.appendEntry("start-seen", null); });
+	};`,
+	);
+	await modelRuntime.logout(provider);
+
+	const reopened = await open("reopen");
+	await reopened.inputController.waitForIdle();
+	const noKey = `No API key found for ${provider}`;
+	expect(transcript(descriptor).slice(-2)).toMatchObject([
+		{ role: "user", content: [{ type: "text", text: "saved user prompt" }] },
+		{ role: "assistant", stopReason: "error", errorMessage: expect.stringContaining(noKey) },
+	]);
+	await expect(reopened.recovered[0].ticket.completed).resolves.toBeUndefined();
+	await expect(reopened.session.prompt("fresh user prompt")).rejects.toThrow(noKey);
+	await reopened.inputController.waitForIdle();
+	expect(users(descriptor)).toEqual(["first", "saved user prompt"]);
+	expect(
+		reopened.session.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && ["input-seen", "start-seen"].includes(entry.customType)),
+	).toMatchObject([
+		{ customType: "input-seen", data: "saved user prompt" },
+		{ customType: "input-seen", data: "fresh user prompt" },
+	]);
+	expect(faux.state.callCount).toBe(1);
+	expect(JSON.parse(readFileSync(heldPath(descriptor), "utf8"))).toEqual([]);
+});
+
+it("restores the recorded model after a refusal while credentials were unavailable (#251)", async () => {
+	const model = await localModel();
+	const modelsPath = join(dir, "a", "models.json");
+	const configured = JSON.parse(readFileSync(modelsPath, "utf8"));
+	configured.providers.local.models.push({ id: "original" });
+	writeFileSync(modelsPath, JSON.stringify(configured));
 	const worker = workerFixture();
-	const path = makeTranscript(worker);
-	writeFileSync(path, JSON.stringify([heldPrompt("no model available")]));
-	const error = vi.spyOn(console, "error");
-	expect(await worker.open("reopen")).toMatchObject({ success: true });
+	const session = await openWorkerSession(worker);
+	const original = session.modelRuntime.getModel("local", "original");
+	if (!original) throw new Error("Missing original test model");
+	await session.setModel(original);
+	await worker.prompt("first");
 	await worker.wait();
-	expect(error).toHaveBeenCalledWith(expect.stringMatching(/Recovered input held-id failed: .*model/i));
-	expect(users(worker.root)).toEqual([]);
-	expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([]);
+	expect(await worker.close()).toMatchObject({ success: true });
+
+	const { apiKey: _key, ...withoutCredentials } = configured.providers.local;
+	writeFileSync(modelsPath, JSON.stringify({ providers: { local: withoutCredentials } }));
+	const input = queuedCustomTrigger("saved trigger");
+	writeFileSync(heldPath(worker.root), JSON.stringify([{ kind: "local", id: "saved-trigger", input }]));
+	const unavailable = workerFixture(worker.root.sessionPath);
+	const offline = await openWorkerSession(unavailable, "reopen");
+	await unavailable.wait();
+	expect(offline.model).toMatchObject({ provider: "unknown", id: "unknown" });
+	const refused = transcript(worker.root).slice(-2);
+	expect(await unavailable.close()).toMatchObject({ success: true });
+
+	writeFileSync(modelsPath, JSON.stringify(configured));
+	const restored = workerFixture(worker.root.sessionPath);
+	const reopened = await openWorkerSession(restored, "reopen");
+	expect(reopened.model).toMatchObject({ provider: "local", id: "original" });
+	expect(refused).toMatchObject([
+		{ role: "custom", content: "saved trigger" },
+		{ role: "assistant", stopReason: "error", provider: "local", model: "original" },
+	]);
+	expect(model.requests).toEqual(["first"]);
 });
 
 it("reports a missing transcript with the original reopen error", async () => {
