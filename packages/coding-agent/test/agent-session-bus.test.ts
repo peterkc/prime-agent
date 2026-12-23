@@ -480,13 +480,15 @@ describe("agent session bus", () => {
 		["role", "request without a cell", 0, { receiver_role: "sibling", receiver_name: "sibling" }],
 		["broadcast", "request after the cell ended", 0, { target: "all" }],
 		["new child", "cell", 0, { receiver_role: "child", receiver_name: "child" }],
-		["role", "kernel teardown", 1, { receiver_role: "sibling", receiver_name: "sibling" }],
-	])("#401 %s send resolving its target, %s abort: %i sent", async (_path, source, sent, target) => {
+		["role", "teardown without a cell", 1, { receiver_role: "sibling", receiver_name: "sibling" }],
+		["role", "teardown of a live cell", 0, { receiver_role: "sibling", receiver_name: "sibling" }],
+	])("#401 %s send resolving its target, %s abort: %i sent", async (path, source, sent, target) => {
 		const resolving = createDeferred<void>();
 		const sendAgentMessage = vi.fn().mockResolvedValue({ id: "receipt" });
 		const send = createAgentMessageHostHandlers({
 			family: async () => {
-				await resolving.promise;
+				// The new child row blocks only in the publication wait.
+				if (path !== "new child") await resolving.promise;
 				return [
 					{ relationship: "sibling", entry: sibling },
 					{ relationship: "child", entry: child },
@@ -501,10 +503,14 @@ describe("agent session bus", () => {
 		const cell = new AbortController();
 		const cancel = new AbortController();
 		if (source === "request after the cell ended") cell.abort(KERNEL_CELL_ENDED);
-		const context = source === "request without a cell" ? undefined : cellContext(cell, cancel);
+		const detached = source === "request without a cell" || source === "teardown without a cell";
+		const context = detached ? undefined : cellContext(cell, cancel);
 		const sending = send({ ...target, message: "status" }, context, cancel.signal);
+		// Lets the handler run up to the wait that blocks it.
+		await new Promise((resolve) => setImmediate(resolve));
 		if (source === "cell") cell.abort(KERNEL_CELL_INTERRUPTED);
-		else cancel.abort(source === "kernel teardown" ? undefined : HOST_REQUEST_CANCELLED);
+		else if (source === "teardown of a live cell") cell.abort();
+		else cancel.abort(source === "teardown without a cell" ? undefined : HOST_REQUEST_CANCELLED);
 		resolving.resolve();
 		if (sent) await sending;
 		else await expect(sending).rejects.toThrow("agent_message.send was stopped before sending; nothing was sent");

@@ -73,9 +73,11 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   via `PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL=1`) when an awaiting
   `host_request()` call is cancelled before its reply arrives (for example by
   `asyncio.wait_for` or task cancellation). Native tool calls abort on
-  `host_request_cancel`, and `agent_message.send` sends nothing if it has not
-  started to send. For other request types, the host handler continues running
-  and only the reply is dropped. Unknown or already-finished ids are ignored.
+  `host_request_cancel`. `agent_message.send` sends nothing if the host
+  receives the cancel before it starts the send; after that, a timeout does not
+  tell whether the message was sent. For other request types, the host handler
+  continues running and only the reply is dropped. Unknown or already-finished
+  ids are ignored.
 - `{"event":"error","id":str|null,"ename":str,"evalue":str,"traceback":[str,...]}`
   — `evalue` and each `traceback` entry are capped like `result` text (same
   cap, same trailing marker).
@@ -154,9 +156,10 @@ runtime-minted id and an optional `cellId`, then awaits the matching
 `host_reply` and returns its `data` dict verbatim. If the await is cancelled
 before a reply arrives and `PRIME_AGENT_KERNEL_HOST_REQUEST_CANCEL=1` is set,
 the runtime emits `host_request_cancel` with the same id. Native tool calls
-abort on it, and `agent_message.send` sends nothing if it has not started to
-send. For other request types, the host handler continues running and only the
-reply is dropped. The runtime takes `cellId`
+abort on it. `agent_message.send` sends nothing if the host receives the cancel
+before it starts the send; after that, a timeout does not tell whether the
+message was sent. For other request types, the host handler continues running
+and only the reply is dropped. The runtime takes `cellId`
 from the initiating cell's context; tasks retain that id after a cell ends.
 The host uses it to scope native tool calls to the originating cell. Replies are routed on the reader thread like `interrupt` —
 never through the request queue, since the awaiting cell is itself the

@@ -42,8 +42,8 @@ export interface PythonToolCallContext {
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
  * Cell context is only available while the originating user cell is active.
- * `requestSignal` outlives the cell. It aborts with HOST_REQUEST_CANCELLED when Python
- * stops awaiting this request, and with another reason on kernel teardown.
+ * `requestSignal` outlives the cell. It aborts with HOST_REQUEST_CANCELLED when the host
+ * receives Python's cancel for this request, and with another reason on kernel teardown.
  */
 export type HostRequestHandler = (
 	payload: Record<string, unknown>,
