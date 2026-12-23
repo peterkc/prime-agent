@@ -1,3 +1,4 @@
+import type * as FsModule from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -1749,7 +1750,7 @@ describe("AgentCronJobStore mutation locks", () => {
 describe("scheduled-jobs lock at daemon exit (#381)", () => {
 	const tempDirs: string[] = [];
 	// The module instance proper-lockfile itself uses.
-	const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof import("node:fs");
+	const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof FsModule;
 	const heldSteps: Array<() => void> = [];
 	const startedWork: Promise<unknown>[] = [];
 
