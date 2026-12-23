@@ -241,6 +241,9 @@ export class DaemonInput implements SessionInputController {
 		const items = raw === undefined ? [] : decodeHeldInputs(raw).items;
 		writeHeldFile(lease, paused ? items : items.map(({ paused: _paused, ...item }) => item), paused);
 	}
+	get busy(): boolean {
+		return this.port.busy() || this.running !== undefined || this.queue.some((action) => action.preparingResume);
+	}
 	get queuedCount(): number {
 		return this.queue.length;
 	}

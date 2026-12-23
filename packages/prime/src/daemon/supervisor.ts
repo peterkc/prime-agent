@@ -773,6 +773,16 @@ export async function supervise(
 				throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
 		}
 	}
+	function assertUnownedSessionPath(path: string) {
+		const canonical = canonicalSessionPath(path);
+		for (const root of [...roots.values(), ...creating]) {
+			if (canonicalSessionPath(root.descriptor.sessionPath) === canonical)
+				throw new DaemonError(
+					"session_already_active",
+					`Session file is already hosted by ${root.descriptor.activeSessionId}`,
+				);
+		}
+	}
 	async function createRoot(
 		command: Extract<Command, { type: "create" }>,
 		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
@@ -782,6 +792,7 @@ export async function supervise(
 		const path = command.sessionPath
 			? resolve(cwd, command.sessionPath)
 			: join(resolveSessionLocation(locations, cwd, undefined, () => sessionSetting).path, `${id}.jsonl`);
+		if (command.sessionPath) assertUnownedSessionPath(path);
 		const name = normalizeStoredSessionName(command.name);
 		const root: Root = {
 			descriptor: {
@@ -901,6 +912,7 @@ export async function supervise(
 				target = candidate;
 			} else if (operation.type === "import") {
 				const path = canonicalSessionPath(resolve(cwd, operation.path));
+				assertUnownedSessionPath(path);
 				const header = checkedSession(path);
 				if (!header.cwd || !statSync(header.cwd).isDirectory())
 					throw new DaemonError("invalid_session", "Target session project is not available");

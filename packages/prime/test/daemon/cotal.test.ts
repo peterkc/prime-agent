@@ -1755,6 +1755,17 @@ process.disconnect();`,
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
 		});
 
+		it("refuses create for a startup-parked root and names its roster owner", async () => {
+			const { activeSessionId, sessionPath } = target;
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			await expect(request({ type: "create", cwd: root, sessionPath, name: "second name" })).rejects.toMatchObject({
+				code: "session_already_active",
+				message: expect.stringContaining(activeSessionId),
+			});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			expect(existsSync(`${enrollment}.lock`)).toBe(true);
+		});
+
 		it("kills a parked root before any offer and leaves its inbox pending", async () => {
 			expect(existsSync(`${enrollment}.lock`)).toBe(true);
 			await request({ type: "kill", activeSessionId: target.activeSessionId });

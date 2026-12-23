@@ -473,9 +473,16 @@ it("lists a canonical child tree once and skips a child symlink to an ancestor",
 	} finally {
 		lease.release();
 	}
+	// An older daemon could save duplicate rows. Keep testing how that roster is listed.
+	mkdirSync(join(dir, "daemon"));
+	writeFileSync(
+		roster(),
+		JSON.stringify([
+			{ activeSessionId: "alias", cwd: dir, sessionPath: alias },
+			{ activeSessionId: "original", cwd: dir, sessionPath: path },
+		]),
+	);
 	await start();
-	await request({ type: "create", cwd: dir, sessionPath: alias });
-	await request({ type: "create", cwd: dir, sessionPath: path });
 	for (const status of [false, true]) {
 		expect(await request({ type: "list", status })).toMatchObject({
 			sessions: [{ sessionPath: alias }, { sessionPath: path }, { sessionId: children[0].sessionId, name: "child" }],

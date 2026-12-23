@@ -647,7 +647,8 @@ New fork-only files are not changes to pi-owned files.
   dialogs. Only the bound window can answer, and each reply resolves at most
   one pending dialog. Detaching and reopening does not replay input or answers.
   The worker clears dialogs through the input controller's suspend hook and
-  suppresses new ones until idle. Non-finite dialog timeouts are ignored.
+  suppresses new ones until idle. Dialog timeouts that are not positive or
+  exceed the timer limit are ignored.
 - **Limits:** The window does not display images or native tool widgets, and
   custom UI factories do not run. Reopen manually after a disconnect. If the
   window lost a command result, it reports uncertainty rather than resending.

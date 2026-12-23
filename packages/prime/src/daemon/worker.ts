@@ -683,6 +683,11 @@ export async function serveWorker(channel: WorkerChannel) {
 			});
 		}
 	}
+	let stopNotices = 0;
+	function publishRunStopped() {
+		stopNotices++;
+		publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
+	}
 	const dialogs = workerDialogs(publish);
 	function publishEntry(entry: SessionEntry) {
 		if (entry.type === "compaction") {
@@ -706,8 +711,7 @@ export async function serveWorker(channel: WorkerChannel) {
 					// The window does not read this, but clients can observe run transitions.
 					publish({ type: "run_state", active });
 				}
-				if (event.type === "agent_settled" && event.aborted)
-					publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
+				if (event.type === "agent_settled" && event.aborted) publishRunStopped();
 				if (event.type === "compaction_end" && bindingId !== undefined) {
 					if (event.result) {
 						const entry = session.sessionManager.getBranch().findLast((entry) => entry.type === "compaction");
@@ -968,15 +972,18 @@ export async function serveWorker(channel: WorkerChannel) {
 					if (command.bindingId !== undefined) {
 						if (command.bindingId !== bindingId)
 							throw new DaemonError("command_not_dispatched", "Window is no longer attached");
-						// Even a valid Escape can arrive after the run has settled.
-						if (session.isIdle) return { aborted: false };
+						if (!inputController.busy) return { aborted: false };
 					}
+					const priorNotices = stopNotices;
+					const notify = command.bindingId !== undefined && !session.isCompacting;
+					// Abort invalidates the input synchronously before preparation can start a run.
 					const stopping = session.abort({ reason: "user-stop" });
 					try {
 						inputController.savePause(true);
 					} finally {
 						await stopping;
 					}
+					if (notify && bindingId === command.bindingId && stopNotices === priorNotices) publishRunStopped();
 					return { aborted: true };
 				}
 				case "wait_for_idle":

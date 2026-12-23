@@ -1,11 +1,20 @@
 import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createConnection, createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { ENV_AGENT_DIR, resolveLocations, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -251,7 +260,13 @@ import { appendFileSync } from "node:fs";
 const write = (event) => appendFileSync(${JSON.stringify(trace)}, JSON.stringify({pid:process.pid,event}) + "\\n");
 export default (pi) => {
     pi.on("session_start", () => { write("started"); });
-    pi.on("input", ({text}) => { write(text); });
+    pi.on("input", async ({text}, ctx) => {
+        write(text);
+        if (text !== "hold input hook") return;
+        ctx.ui.notify("Waiting in input hook");
+        await fetch(${JSON.stringify(`${origin}/before-start`)});
+        ctx.ui.notify("Released input hook");
+    });
     pi.on("before_agent_start", async (event, ctx) => {
         if (event.prompt !== "hold before start") return;
         ctx.ui.notify("Waiting in before_agent_start");
@@ -854,11 +869,77 @@ it("stops a run on Escape while before_agent_start is still pending", async (ctx
 	window.send("\x1b[27u/name Escape observed\r");
 	await window.rendered("Session renamed.");
 	f.releaseBeforeStart.resolve();
+	await window.rendered(/Input interrupted before delivery|answer-hold before start/);
 	await f.wait();
+	window.send("/host-notice\r");
+	await window.rendered("host-only notice");
+	expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
 	expect(f.calls).toEqual(["saved"]);
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
 });
+
+it.for(["open queue", "paused queue with held note"] as const)(
+	"stops a bound prompt during the async input hook with a %s",
+	async (state, ctx) => {
+		const f = await fixture(ctx);
+		const held = `${f.root.sessionPath}.held-inputs.json`;
+		const paused = state === "paused queue with held note";
+		if (paused) {
+			// Operator abort still pauses a truly idle unbound session.
+			expect(await f.send({ type: "abort", activeSessionId: f.activeSessionId })).toEqual({ aborted: true });
+			expect(JSON.parse(readFileSync(held, "utf8"))).toEqual({ paused: true });
+			const worker = f.workers.get(f.root.workerPid);
+			if (!worker) throw new Error("Missing source worker");
+			const exited = once(worker, "exit");
+			worker.kill("SIGKILL");
+			await exited;
+			writeFileSync(
+				held,
+				JSON.stringify([
+					{
+						kind: "local",
+						id: "held-note",
+						paused: true,
+						input: {
+							type: "custom",
+							behavior: "followUp",
+							message: { customType: "fixture", content: "kept held note", display: true },
+						},
+					},
+				]),
+			);
+			await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+		}
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		if (paused) {
+			const before = readFileSync(held, "utf8");
+			window.send("\x1b[27u/host-notice\r");
+			await window.rendered("host-only notice");
+			expect(readFileSync(held, "utf8")).toBe(before);
+			expect(window.output()).not.toContain("Run stopped.");
+		}
+		window.send("hold input hook\r");
+		await window.rendered("Waiting in input hook");
+		window.send("\x1b[27u/name Escape observed\r");
+		await window.rendered("Session renamed.");
+		f.releaseBeforeStart.resolve();
+		await window.rendered("Released input hook");
+		await window.rendered(/Input interrupted before delivery|answer-hold input hook/);
+		expect(f.calls).toEqual(["saved"]);
+		expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
+		expect(window.output()).toContain("Input interrupted before delivery");
+		window.send("new prompt after stop\r");
+		await window.rendered("answer-new prompt after stop");
+		await f.wait();
+		expect(f.calls).toEqual(["saved", "new prompt after stop"]);
+		expect(f.transcript()).not.toContain('"text":"hold input hook"');
+		if (paused) expect(f.transcript()).toContain("kept held note");
+		window.send("\x04");
+		expect(await window.exit).toEqual([0, null]);
+	},
+);
 
 it("does not stop hosted input when Escape is pressed in an idle window", async (ctx) => {
 	const f = await fixture(ctx);
@@ -888,6 +969,7 @@ it("can stop a run from a window opened while only a hosted tool is running", as
 	await f.wait();
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
+	expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
 	expect(f.calls).toEqual(["saved", "wait-tool"]);
 });
 
@@ -1352,6 +1434,118 @@ it("keeps the source usable when a hook cancels a move or an installed extension
 	);
 	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
 	expect(await f.wait()).toEqual({ text: "answer-still original" });
+});
+
+it.for(
+	(["direct", "symlink", "relative"] as const).flatMap((spelling) =>
+		(["import", "create"] as const).map((command) => ({ spelling, command })),
+	),
+)("refuses $command for a stopped transcript via $spelling path", async ({ spelling, command }, ctx) => {
+	const f = await fixture(ctx);
+	const owner = (await f.send({ type: "create", cwd: f.dir, message: "already hosted" })) as Descriptor & {
+		workerPid: number;
+	};
+	await f.send({ type: "wait_for_idle", activeSessionId: owner.activeSessionId });
+	const ownerWorker = f.workers.get(owner.workerPid);
+	const sourceWorker = f.workers.get(f.root.workerPid);
+	if (!ownerWorker || !sourceWorker) throw new Error("Missing fixture worker");
+	const exited = once(ownerWorker, "exit");
+	ownerWorker.kill("SIGKILL");
+	await exited;
+	const roster = async () => (await f.send({ type: "list" })) as { sessions: (Descriptor & { state: string })[] };
+	expect((await roster()).sessions).toMatchObject([
+		{ activeSessionId: f.activeSessionId },
+		{ activeSessionId: owner.activeSessionId, state: "stopped" },
+	]);
+	let path = owner.sessionPath;
+	if (spelling === "relative") path = relative(f.dir, path);
+	if (spelling === "symlink") {
+		path = join(f.dir, "alias.jsonl");
+		symlinkSync(owner.sessionPath, path);
+	}
+	const client = await f.connect();
+	const source = await attach(client, f.activeSessionId, f.locations);
+	const sourceCommands = vi.spyOn(sourceWorker, "send");
+	try {
+		const code = "session_already_active";
+		const message = expect.stringContaining(owner.activeSessionId);
+		if (command === "import") {
+			expect(await change(client, f, source, { type: "import", path })).toMatchObject({
+				success: false,
+				code,
+				error: message,
+			});
+			expect(sourceCommands.mock.calls.map(([frame]) => frame)).not.toContainEqual(
+				expect.objectContaining({ command: expect.objectContaining({ type: "before_switch" }) }),
+			);
+		} else
+			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: path })).rejects.toMatchObject({
+				code,
+				message,
+			});
+		expect((await roster()).sessions.map((row) => row.activeSessionId)).toEqual([
+			f.activeSessionId,
+			owner.activeSessionId,
+		]);
+		promptInWindow(client, source, f.locations, "source still works");
+		await readThrough(client, (event) => event.type === "run_state" && !event.active);
+		expect(await f.wait()).toEqual({ text: "answer-source still works" });
+		await f.send({ type: "kill", activeSessionId: owner.activeSessionId });
+		expect(moved(await change(client, f, source, { type: "import", path })).sessionId).toBe(owner.activeSessionId);
+	} finally {
+		sourceCommands.mockRestore();
+	}
+});
+
+it("makes concurrent creates of one transcript name the winner before a second worker opens", async (ctx) => {
+	const f = await fixture(ctx);
+	const old = importTranscript(f, () => {});
+	const alias = join(f.dir, "same concurrent file.jsonl");
+	symlinkSync(old.sessionPath, alias);
+	const results = await Promise.allSettled(
+		[old.sessionPath, alias].map((sessionPath) => f.send({ type: "create", cwd: f.dir, sessionPath })),
+	);
+	const winners = results.flatMap((result) => (result.status === "fulfilled" ? [result.value as Descriptor] : []));
+	expect(winners).toHaveLength(1);
+	expect(results).toContainEqual(
+		expect.objectContaining({
+			status: "rejected",
+			reason: expect.objectContaining({
+				code: "session_already_active",
+				message: expect.stringContaining(winners[0].activeSessionId),
+			}),
+		}),
+	);
+	expect(f.workers.size).toBe(2);
+});
+
+it("refuses an import whose transcript becomes owned during before_switch", async (ctx) => {
+	const f = await fixture(ctx, { holdSwitch: true });
+	const old = importTranscript(f, () => {});
+	const client = await f.connect();
+	const source = await attach(client, f.activeSessionId, f.locations);
+	const moving = change(client, f, source, { type: "import", path: old.sessionPath });
+	await f.switchEntered;
+	const owner = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor & {
+		workerPid: number;
+	};
+	const worker = f.workers.get(owner.workerPid);
+	if (!worker) throw new Error("Missing target worker");
+	const exited = once(worker, "exit");
+	worker.kill("SIGKILL");
+	await exited;
+	f.releaseSwitch.resolve();
+	expect(await moving).toMatchObject({
+		success: false,
+		code: "session_already_active",
+		error: expect.stringContaining(owner.activeSessionId),
+	});
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: owner.activeSessionId }],
+	});
+	promptInWindow(client, source, f.locations, "after late owner");
+	await readThrough(client, (event) => event.type === "message" && event.message.role === "assistant");
+	expect(await f.wait()).toEqual({ text: "answer-after late owner" });
 });
 
 it("retains a prompt typed during a pending terminal import instead of sending it to either session", async (ctx) => {
@@ -2236,6 +2430,26 @@ it.for(["NaN", "Infinity"])(
 		await readThrough(reopened, answered);
 	},
 );
+
+it.for(["-1", "0", "2147483648"])("ignores out-of-range dialog timeout %s", async (timeout, ctx) => {
+	const f = await fixture(ctx);
+	const client = await f.connect();
+	const source = await attach(client, f.activeSessionId, f.locations);
+	promptInWindow(client, source, f.locations, `/fixture-timeout ${timeout}`);
+	const event = (await readThrough(client, (event) => event.type === "ui_request")).at(-1)?.event;
+	if (event?.type !== "ui_request") throw new Error("Missing timeout dialog");
+	expect(event.request).not.toHaveProperty("timeout");
+	expect(await answerDialog(client, "answer-valid", source, event.request.id, { value: "Answer" })).toMatchObject({
+		success: true,
+	});
+	await readThrough(
+		client,
+		(event) =>
+			event.type === "message" &&
+			event.message.role === "notice" &&
+			event.message.text === "Timeout fixture result: Answer",
+	);
+});
 
 it("still cancels a dialog with a finite timeout", async (ctx) => {
 	const f = await fixture(ctx);
