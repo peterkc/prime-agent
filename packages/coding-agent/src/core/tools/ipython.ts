@@ -9,7 +9,7 @@ import { IMAGE_MIME_TYPES } from "../../utils/mime.js";
 import { resolveKernelBashShell } from "../../utils/shell.js";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.js";
 import { withKernelBootPermit } from "../kernel/boot-gate.js";
-import { isKernelPythonReady, type KernelBootstrapProgressHandler } from "../kernel/bootstrap.js";
+import type { KernelBootstrapProgressHandler } from "../kernel/bootstrap.js";
 import {
 	type ExecuteResult,
 	type HostRequestHandlers,
@@ -517,16 +517,16 @@ export class IpythonKernelProvisioner {
 				(m) => {
 					if (this.managerPromise === startup) {
 						this.startedManager = m;
+						this.settleStartup();
 					}
-					this.settleStartup();
 				},
 				() => {
 					// Clear the memo so the next ensure() retries instead of
 					// rethrowing a cached rejection forever.
 					if (this.managerPromise === startup) {
 						this.managerPromise = undefined;
+						this.settleStartup();
 					}
-					this.settleStartup();
 				},
 			);
 		}
@@ -561,18 +561,6 @@ export class IpythonKernelProvisioner {
 					startupSignal,
 				);
 			}
-			if (!this.startupRequested && !this.options?.python) {
-				const ready = await raceWithAbort(
-					isKernelPythonReady(this.options?.pythonSkills).catch(() => false),
-					startupSignal,
-				);
-				// Read the flag again: a caller that joined during the check gets the normal setup.
-				if (!ready && !this.startupRequested) {
-					// Drop the memo now, so no later ensure() joins this skipped startup.
-					this.managerPromise = undefined;
-					throw new Error("Python kernel prewarm skipped: setup needs uv and PI_OFFLINE is set");
-				}
-			}
 			const snapshotDir = this.options?.snapshotDir;
 			// Always inject an absolute trusted shell (undefined only on win32
 			// without bash, where the runtime's teaching error fires instead).
@@ -592,6 +580,12 @@ export class IpythonKernelProvisioner {
 				hostHandlers: this.options?.hostHandlers,
 				onBackgroundWorkSettled: this.options?.onBackgroundWorkSettled,
 				pythonSkills: this.options?.pythonSkills,
+				noSetup: () => {
+					if (this.startupRequested) return false;
+					// Drop the memo in the same tick, so no later ensure() joins this refused startup.
+					this.managerPromise = undefined;
+					return true;
+				},
 				// Only persistent sessions (which have an artifact dir) get a revivable snapshot.
 				snapshot: snapshotDir
 					? { path: snapshotPathIn(snapshotDir), manifestPath: manifestPathIn(snapshotDir) }

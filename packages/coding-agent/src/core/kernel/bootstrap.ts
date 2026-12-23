@@ -11,7 +11,12 @@ import stripAnsi from "strip-ansi";
 import { getPackageDir } from "../../config.js";
 import { isProcessAlive, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import { tryAcquireDirLock } from "../../utils/dir-lock.js";
-import { sanitizeBinaryOutput } from "../../utils/shell.js";
+import {
+	killProcessTree,
+	sanitizeBinaryOutput,
+	trackDetachedChildPid,
+	untrackDetachedChildPid,
+} from "../../utils/shell.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 
 const BOOTSTRAP_SCHEMA = 10;
@@ -118,6 +123,14 @@ export type KernelBootstrapProgressHandler = (message: string) => void;
 export interface EnsureKernelPythonOptions {
 	pythonSkills?: readonly KernelPythonSkill[];
 	onProgress?: KernelBootstrapProgressHandler;
+	/** Asked when the environment is not ready: true makes the call fail instead of setting it up. */
+	noSetup?: () => boolean;
+}
+
+class KernelSetupSkippedError extends Error {
+	constructor() {
+		super("Python kernel setup skipped: it needs uv and PI_OFFLINE is set");
+	}
 }
 
 interface BootstrapPythonSkill {
@@ -427,6 +440,28 @@ function isBatchShim(command: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 }
 
+/** Set in a daemon session worker: the setup commands running now, each leading its own process group. */
+let setupPids: Set<number> | undefined;
+
+/**
+ * For a daemon session worker (peterkc/prime-agent#338): setup commands get their own process
+ * groups, which are killed when the worker exits. Elsewhere they stay in the caller's group,
+ * where terminal Ctrl-C reaches them.
+ */
+export function stopKernelSetupOnExit(): void {
+	if (process.platform === "win32" || setupPids) return;
+	const pids = new Set<number>();
+	setupPids = pids;
+	// On "exit", so it also covers a process.exit() from any signal handler.
+	// Not killTrackedDetachedChildren(): that would also end bash tool and autonomous commands.
+	process.on("exit", () => {
+		for (const pid of pids) {
+			killProcessTree(pid);
+			untrackDetachedChildPid(pid);
+		}
+	});
+}
+
 async function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
 	// CPython must read UTF-8 .pth files even under a Windows legacy code page.
 	const env = { ...process.env, ...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}) };
@@ -435,14 +470,26 @@ async function run(command: string, args: string[], options: { stdio?: "ignore" 
 		env: batch?.env ?? env,
 		stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
 		...(batch ? { windowsVerbatimArguments: true } : {}),
+		...(setupPids ? { detached: true } : {}),
 	});
+	const groupPid = setupPids ? child.pid : undefined;
+	if (groupPid) {
+		setupPids?.add(groupPid);
+		// Journaled, so that the supervisor can also reap it after a SIGKILL of the worker.
+		trackDetachedChildPid(groupPid);
+	}
 	let stderrTail = "";
 	child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
 		// One character over the limit marks a cut tail.
 		stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS - 1);
 	});
 	// Not "close": a surviving grandchild can hold stderr open indefinitely.
-	const code = await waitForChildProcess(child);
+	const code = await waitForChildProcess(child).finally(() => {
+		if (groupPid) {
+			setupPids?.delete(groupPid);
+			untrackDetachedChildPid(groupPid);
+		}
+	});
 	if (code === 0) return;
 	const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
 	const detail = setupErrorDetail(stderrTail);
@@ -965,28 +1012,6 @@ function formatBootstrapFailure(error: unknown): Error {
 	);
 }
 
-// No-skill callers (postinstall, runtime-bootstrap, bootstrap-cli) never sync skills;
-// letting them reach syncPythonSkills would rewrite the marker with an empty list,
-// wiping the recorded skills and forcing the next real session to re-sync every
-// skill. They only need the base kernel to be ready.
-async function kernelVenvReady(
-	venv: string,
-	runtimeIdentity: string,
-	pythonSkills: readonly BootstrapPythonSkill[],
-): Promise<boolean> {
-	const python = kernelVenvPython(venv);
-	return pythonSkills.length === 0
-		? kernelBaseReady(python, venv, runtimeIdentity)
-		: kernelReady(python, venv, runtimeIdentity, pythonSkills);
-}
-
-/** Whether ensureKernelPython() would return without running uv. Changes nothing in the venv. */
-export async function isKernelPythonReady(pythonSkills?: readonly KernelPythonSkill[]): Promise<boolean> {
-	if (process.env.PRIME_AGENT_KERNEL_PYTHON) return true;
-	const venv = await resolveWritableKernelVenvDir();
-	return kernelVenvReady(venv, await resolveRuntimeIdentity(), normalizePythonSkills(pythonSkills));
-}
-
 async function ensureKernelPythonUncached(
 	options: EnsureKernelPythonOptions,
 	pythonSkills: readonly BootstrapPythonSkill[],
@@ -1027,8 +1052,16 @@ async function ensureKernelPythonUncached(
 	const venv = await resolveWritableKernelVenvDir();
 	const python = kernelVenvPython(venv);
 	const runtimeIdentity = await resolveRuntimeIdentity();
-	const readyForCaller = (): Promise<boolean> => kernelVenvReady(venv, runtimeIdentity, pythonSkills);
+	// No-skill callers (postinstall, runtime-bootstrap, bootstrap-cli) never sync skills;
+	// letting them reach syncPythonSkills would rewrite the marker with an empty list,
+	// wiping the recorded skills and forcing the next real session to re-sync every
+	// skill. They only need the base kernel to be ready.
+	const readyForCaller = async (): Promise<boolean> =>
+		pythonSkills.length === 0
+			? kernelBaseReady(python, venv, runtimeIdentity)
+			: kernelReady(python, venv, runtimeIdentity, pythonSkills);
 	if (await readyForCaller()) return python;
+	if (options.noSetup?.()) throw new KernelSetupSkippedError();
 
 	const releaseLock = await acquireBootstrapLock(venv);
 	try {
@@ -1059,7 +1092,13 @@ async function ensureKernelPythonUncached(
 export function ensureKernelPython(options: EnsureKernelPythonOptions = {}): Promise<string> {
 	const pythonSkills = normalizePythonSkills(options.pythonSkills);
 	const key = ensureKernelPythonKey(pythonSkills);
-	if (inFlightEnsureKernelPython?.key === key) return inFlightEnsureKernelPython.promise;
+	if (inFlightEnsureKernelPython?.key === key) {
+		return inFlightEnsureKernelPython.promise.catch((error) => {
+			// Only the caller that started this work refused the setup; a joiner decides for itself.
+			if (error instanceof KernelSetupSkippedError) return ensureKernelPython(options);
+			throw error;
+		});
+	}
 
 	const promise = ensureKernelPythonUncached(options, pythonSkills).finally(() => {
 		if (inFlightEnsureKernelPython?.promise === promise) inFlightEnsureKernelPython = null;

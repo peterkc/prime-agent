@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,7 +15,6 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -1192,24 +1191,30 @@ export default function(pi) {
 		expect(supervisor.exitCode).toBe(1);
 	});
 
-	it.each([
+	it.for([
 		{ stop: "targeted shutdown", exitCode: "0" },
 		{ stop: "SIGTERM to the worker", exitCode: "143" },
 	])(
-		"leaves no setup process and keeps the exit code on $stop (peterkc/prime-agent#338)",
-		async ({ stop, exitCode }) => {
+		"ends only the setup processes and keeps the exit code on $stop (peterkc/prime-agent#338)",
+		async ({ stop, exitCode }, { signal }) => {
 			const root = tempDir();
 			const agentDir = join(root, "agent");
 			const socketPath = join(root, "d.sock");
 			const extensionPath = join(root, "python-call.mts");
 			const exitPath = join(root, "worker-exit");
 			const startedPath = join(root, "uv-started");
+			const otherPath = join(root, "other-child");
 			const ai = JSON.stringify(pathToFileURL(resolve(__dirname, "../../ai/src/index.ts")).href);
 			writeFileSync(
 				extensionPath,
-				`import { writeFileSync } from "node:fs";
+				`import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { fauxAssistantMessage, fauxToolCall, getApiProvider, registerFauxProvider } from ${ai};
 export default (pi) => {
+ // Not a setup process, though it shares the worker's group, like a dev server that Python code starts.
+ const other = spawn("sleep", ["30"], { stdio: "ignore" });
+ other.unref();
+ writeFileSync(${JSON.stringify(otherPath)}, String(other.pid));
  // reallyExit runs after every "exit" handler, so a worker that a signal kills records nothing.
  const exit = process.reallyExit;
  process.reallyExit = (code) => {
@@ -1222,10 +1227,12 @@ export default (pi) => {
  pi.registerProvider(model.provider, { api: faux.api, apiKey: "faux-key", baseUrl: model.baseUrl, streamSimple: getApiProvider(faux.api).streamSimple, models: faux.models });
 };`,
 			);
-			execFileSync("mkfifo", [startedPath]);
 			mkdirSync(join(root, "bin"));
 			// uv starts build backends of its own, so the fake has a child too.
-			writeFileSync(join(root, "bin", "uv"), `#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${startedPath}"\nwait\n`);
+			writeFileSync(
+				join(root, "bin", "uv"),
+				`#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${startedPath}.tmp"\nmv "${startedPath}.tmp" "${startedPath}"\nwait\n`,
+			);
 			chmodSync(join(root, "bin", "uv"), 0o755);
 			const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {
 				HOME: root,
@@ -1256,16 +1263,21 @@ export default (pi) => {
 				if (!activeSessionId || !workerPid) throw new Error("Missing resident worker session");
 				workerPids.add(workerPid);
 				// An explicit Python call starts the setup: an offline prewarm does not.
-				await client.request({ type: "prompt", activeSessionId, message: "run python" });
-				setupPids = (await readFile(startedPath, "utf8")).trim().split(" ").map(Number);
+				const prompted = await client.request({ type: "prompt", activeSessionId, message: "run python" });
+				if (!prompted.success) throw new Error(prompted.error);
+				await meshPath(startedPath, signal);
+				setupPids = readFileSync(startedPath, "utf8").trim().split(" ").map(Number);
+				const otherPid = Number(readFileSync(otherPath, "utf8"));
 				if (stop === "targeted shutdown") await client.request({ type: "shutdown" }, 10_000);
 				else process.kill(workerPid, "SIGTERM");
 				await waitForProcessGone(workerPid);
 				await Promise.all(setupPids.map((pid) => waitForProcessGone(pid)));
 				expect(readFileSync(exitPath, "utf8")).toBe(exitCode);
+				expect(() => process.kill(otherPid, 0)).not.toThrow();
 			} finally {
 				client.close();
-				for (const pid of setupPids) {
+				const otherPid = existsSync(otherPath) ? [Number(readFileSync(otherPath, "utf8"))] : [];
+				for (const pid of [...setupPids, ...otherPid]) {
 					try {
 						process.kill(pid, "SIGKILL");
 					} catch {

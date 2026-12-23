@@ -506,6 +506,61 @@ describe("kernel bootstrap", () => {
 		}
 	});
 
+	it("runs no uv when the venv stops being ready after an offline prewarm started (peterkc/prime-agent#338)", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PI_OFFLINE = "1";
+		writeReadyVenv(venv);
+		// Passes the first readiness probe only.
+		writeExecutable(
+			kernelVenvPython(venv),
+			'#!/bin/sh\n[ "$1" = "-c" ] || exit 0\n[ -e "$0.probed" ] && exit 1\n: > "$0.probed"\n',
+		);
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		try {
+			provisioner.prewarm();
+			await prewarmSettled(provisioner);
+			expect(existsSync(`${kernelVenvPython(venv)}.probed`)).toBe(true);
+			expect(existsSync(logPath)).toBe(false);
+		} finally {
+			await provisioner.dispose();
+		}
+	});
+
+	it("sets Python up for a caller that shares work which refused the setup (peterkc/prime-agent#338)", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		const refused = ensureKernelPython({ noSetup: () => true });
+		const explicit = ensureKernelPython();
+
+		await expect(refused).rejects.toThrow("setup skipped");
+		await expect(explicit).resolves.toBe(kernelVenvPython(venv));
+	});
+
+	it("keeps the listeners of a startup that replaced a failing one (peterkc/prime-agent#338)", async () => {
+		let release = () => {};
+		const readyGate = new Promise<void>((resolveGate) => {
+			release = resolveGate;
+		});
+		const provisioner = new IpythonKernelProvisioner(tempDir, { python: join(tempDir, "no-python"), readyGate });
+		const controller = new AbortController();
+		const replaced = provisioner.ensure(undefined, controller.signal).catch(() => {});
+		const replacedStartup = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+		void provisioner.kill();
+		const messages: string[] = [];
+		const current = provisioner.ensure((message) => messages.push(message));
+
+		controller.abort();
+		await Promise.all([replaced, replacedStartup.catch(() => {})]);
+		release();
+		await current.catch(() => {});
+
+		expect(messages).toContain("Starting Python kernel...");
+	});
+
 	it("restores a snapshot in an offline prewarm when the venv is ready (peterkc/prime-agent#338)", async () => {
 		const venv = join(tempDir, "kernel-venv");
 		process.env.PRIME_AGENT_KERNEL_VENV = venv;

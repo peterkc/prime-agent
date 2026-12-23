@@ -74,6 +74,8 @@ export interface KernelManagerOptions {
 	/** Fires when the last live background bash() handle settles (its activity track empties or the kernel tears down). */
 	onBackgroundWorkSettled?: () => void;
 	pythonSkills?: readonly KernelPythonSkill[];
+	/** See EnsureKernelPythonOptions.noSetup. */
+	noSetup?: () => boolean;
 	/** Persist/revive the user namespace across kernel restarts and session resume. */
 	snapshot?: KernelSnapshotConfig;
 	kernelIdleShutdownMinutes?: number | "off";
