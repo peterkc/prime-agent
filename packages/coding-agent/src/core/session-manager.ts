@@ -17,12 +17,15 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fchmodSync,
 	fstatSync,
 	ftruncateSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
+	realpathSync,
+	renameSync,
 	rmSync,
 	type Stats,
 	statSync,
@@ -1218,13 +1221,23 @@ export class SessionManager {
 			return;
 		}
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
-		const fd = openSync(this.sessionFile, "w");
+		// Opening the session itself with "w" would empty it before a write that can fail.
+		const exists = existsSync(this.sessionFile);
+		const target = exists ? realpathSync(this.sessionFile) : this.sessionFile;
+		const temporary = join(dirname(target), `${randomUUID()}.tmp`);
 		try {
-			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+			const fd = openSync(temporary, "wx");
+			try {
+				if (exists) fchmodSync(fd, statSync(target).mode);
+				for (const entry of this.fileEntries) {
+					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				}
+			} finally {
+				closeSync(fd);
 			}
+			renameSync(temporary, target);
 		} finally {
-			closeSync(fd);
+			rmSync(temporary, { force: true });
 		}
 	}
 

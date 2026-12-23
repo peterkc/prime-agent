@@ -136,6 +136,45 @@ describe("SessionManager local save failure (fork #303)", () => {
 	});
 });
 
+describe("SessionManager local migration of an old log", () => {
+	const oldLog = [
+		{ type: "session", id: "old", timestamp: "2025-01-01T00:00:00.000Z", cwd: "/old" },
+		{ type: "message", timestamp: "2025-01-01T00:00:01.000Z", message: userMsg("kept") },
+	]
+		.map((entry) => `${JSON.stringify(entry)}\n`)
+		.join("");
+
+	it("keeps the old log and leaves no temporary file when the rewrite fails", () => {
+		const { root } = fileSession();
+		const file = join(root, "old.jsonl");
+		fs.writeFileSync(file, oldLog);
+		failNextWrite();
+
+		expect(() => SessionManager.open(file)).toThrow("ENOSPC");
+		expect(fs.readFileSync(file, "utf8")).toBe(oldLog);
+		expect(fs.readdirSync(root)).toEqual(["old.jsonl"]);
+
+		expect(SessionManager.open(file).getEntries()).toMatchObject([{ message: { content: "kept" } }]);
+		expect(loadEntriesFromFile(file)[0]).toMatchObject({ type: "session", version: 3 });
+	});
+
+	it("migrates through a symlink without replacing the link or widening the file mode", () => {
+		const { root } = fileSession();
+		const target = join(root, "target.jsonl");
+		const link = join(root, "link.jsonl");
+		fs.writeFileSync(target, oldLog);
+		fs.chmodSync(target, 0o600);
+		fs.symlinkSync(target, link);
+
+		SessionManager.open(link);
+
+		expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+		expect(fs.lstatSync(target).mode & 0o777).toBe(0o600);
+		expect(loadEntriesFromFile(target)[0]).toMatchObject({ version: 3 });
+		expect(fs.readdirSync(root).sort()).toEqual(["link.jsonl", "target.jsonl"]);
+	});
+});
+
 describe("SessionManager.saveCustomEntry", () => {
 	it("saves custom entries and includes them in tree traversal", () => {
 		const session = SessionManager.inMemory();

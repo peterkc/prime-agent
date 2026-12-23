@@ -735,13 +735,16 @@ New fork-only files are not changes to pi-owned files.
 ## Local session append rollback (fork #303)
 
 - **Files:** `packages/coding-agent/src/core/session-manager.ts` (`_persist`
-  without a host storage backend),
+  and `_rewriteFile` without a host storage backend),
   `packages/coding-agent/test/session-manager/save-entry.test.ts`
 - **Reason:** A local save that failed partway left a partial line, and reopening
   then dropped the next saved entry. A failed append now truncates the file to its
   previous length, and a failed first write removes the file it just created. The
   save still reports its error, and reports both errors if the undo also fails.
-  An append after an unterminated last line starts on a new line.
+  An append after an unterminated last line starts on a new line. A full rewrite,
+  including the migration of an old session file, writes a temporary file beside
+  the session and renames it over the target, so a failed write leaves the old
+  file unchanged.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss. Two
   processes writing one session file are not coordinated: the rollback can remove
   a line the other one appended during the failed write.
