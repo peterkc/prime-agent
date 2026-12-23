@@ -148,6 +148,42 @@ describe("DaemonWorkerClient direct decoding", () => {
 		client.close();
 	});
 
+	it("peterkc/prime-agent#411: a worker request can wait past the normal response timeout", async () => {
+		const { client, internals } = makeDirectClient();
+		vi.useFakeTimers();
+		try {
+			const timeoutMs = 24 * 60 * 60 * 1000;
+			const command = {
+				type: "wait_for_headless_completion",
+				activeSessionId: "active-1",
+				oneShot: "text",
+			} as const;
+			const waiting = client.request(command, timeoutMs, { noResponseTimeout: true });
+			const settled = vi.fn();
+			void waiting.then(settled, settled);
+			const timedOut = vi.fn();
+			void client.request(command, timeoutMs).catch(timedOut);
+
+			await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+			expect(settled).not.toHaveBeenCalled();
+			expect(timedOut).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					message: "Timed out waiting for daemon worker response to wait_for_headless_completion",
+				}),
+			);
+			const { requestId } = internals.channel.send.mock.calls[0][0];
+			const reply = { type: "response", command: command.type, success: true };
+			internals.handleFrame({
+				header: { kind: "outbound", outboundType: "response", requestId },
+				payload: Buffer.from(JSON.stringify(reply)),
+			});
+			await expect(waiting).resolves.toEqual(reply);
+		} finally {
+			client.close();
+			vi.useRealTimers();
+		}
+	});
+
 	it("emits decoded outbound frames to message listeners", () => {
 		const { client, internals } = makeDirectClient();
 		const messages: DaemonOutbound[] = [];

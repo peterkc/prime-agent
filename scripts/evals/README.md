@@ -66,16 +66,10 @@ uv run --locked python runner.py --fixture fixtures/csv-metrics --model anthropi
 The runner prints the scored outcome as JSON and exits 0 only when the
 run is resolved. `--timeout` (default 1800s) bounds the agent run.
 
-Real-model runs should be planned against one constraint: a one-shot
-`--mode json` session is client-owned, and when the CLI process exits
-the daemon stops its worker (after a 30s grace), taking still-running
-children with it. The task prompt therefore requires the parent to keep
-its run active until every child has replied. If a real-model datapoint
-shows models reliably ending their turn before the fan-in completes,
-drive the parent as a resident session over the daemon protocol
-(`create` + `prompt` + `wait_for_headless_completion` with
-`waitForRlmQuiescence: true`) instead and re-check; the scorer needs no
-changes either way, since it reads only the artifacts.
+A one-shot `--mode json` run waits for its child agents and for any
+parent follow-up turns triggered by their results before the CLI exits.
+The runner's `--timeout` still bounds the eval. The scorer reads only the
+artifacts.
 
 ### Self-tests
 

@@ -1050,6 +1050,57 @@ describe("DaemonClient", () => {
 		client.close();
 	});
 
+	it.each([false, true])(
+		"peterkc/prime-agent#411: preserves an unlimited Bash wait (reconnected=%s)",
+		async (reconnect) => {
+			vi.useFakeTimers();
+			const client = new DaemonClient("/tmp/prime-agent.sock");
+			const timeoutMs = 24 * 60 * 60 * 1000;
+			try {
+				client.enableRequestRecovery();
+				const capabilities = ["rlm_quiescence_barrier", "one_shot_completion"];
+				const connect = client.connect();
+				const first = netMock.sockets[0]!;
+				first.emit("connect");
+				await connect;
+				emitHello(first, DAEMON_PROTOCOL_VERSION, capabilities, DAEMON_SCHEMA_REVISION);
+				const command = {
+					type: "wait_for_headless_completion",
+					activeSessionId: "active-1",
+					waitForRlmQuiescence: true,
+					oneShot: "text",
+				} as const;
+				const waiting = client.request(command, timeoutMs, { noResponseTimeout: true });
+				const settled = vi.fn();
+				void waiting.then(settled, settled);
+				const timedOut = vi.fn();
+				void client.request(command, timeoutMs).catch(timedOut);
+				let socket = first;
+				if (reconnect) {
+					first.emit("close");
+					const retry = client.connect();
+					socket = netMock.sockets[1]!;
+					socket.emit("connect");
+					await retry;
+					emitHello(socket, DAEMON_PROTOCOL_VERSION, capabilities, DAEMON_SCHEMA_REVISION);
+					expect(socket.writes).toEqual(first.writes);
+				}
+
+				await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+				expect(settled).not.toHaveBeenCalled();
+				expect(timedOut).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ message: expect.stringContaining(`Timed out after ${timeoutMs}ms`) }),
+				);
+				const { id } = JSON.parse(socket.writes[0]!) as { id: string };
+				const reply = { id, type: "response", command: command.type, success: true };
+				socket.emit("data", `${JSON.stringify(reply)}\n`);
+				await expect(waiting).resolves.toEqual(reply);
+			} finally {
+				client.close();
+			}
+		},
+	);
+
 	it("pauses request timeouts while a recoverable connection is disconnected", async () => {
 		vi.useFakeTimers();
 		const client = new DaemonClient("/tmp/prime-agent.sock");
