@@ -10,6 +10,7 @@ import {
 	type HostRequestHandlers,
 	ReplKernelManager,
 } from "../src/core/kernel/index.js";
+import { HOST_REQUEST_CANCELLED } from "../src/core/kernel/shared.js";
 import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
 
 describe("ReplKernelManager execute (real runtime)", () => {
@@ -120,6 +121,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 		const abortStarted = createDeferred<void>();
 		const failSettled = createDeferred<void>();
 		const abortSettled = createDeferred<void>();
+		let cancelReason: unknown;
 		const hostHandlers: HostRequestHandlers = {
 			"test.late-fail": async () => {
 				failStarted.resolve();
@@ -134,7 +136,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 				await failStarted.promise;
 				return { marker: "fail-started" };
 			},
-			"test.abort-clean": async (_payload, cell) => {
+			"test.abort-clean": async (_payload, cell, requestSignal) => {
 				abortStarted.resolve();
 				const signal = cell?.requestSignal;
 				await new Promise<void>((resolve) => {
@@ -142,6 +144,7 @@ describe("ReplKernelManager execute (real runtime)", () => {
 					signal?.addEventListener("abort", () => resolve(), { once: true });
 				});
 				try {
+					cancelReason = requestSignal?.reason;
 					throw signal?.reason ?? new DOMException("Host request cancelled", "AbortError");
 				} finally {
 					abortSettled.resolve();
@@ -187,6 +190,7 @@ except asyncio.CancelledError:
 			expect(result.status, result.error?.evalue).toBe("ok");
 			expect(result.result).toBe("'done'");
 			await abortSettled.promise;
+			expect(cancelReason).toBe(HOST_REQUEST_CANCELLED);
 			releaseFail.resolve();
 			await failSettled.promise;
 			await Promise.all(internals.inFlightHostRequests);

@@ -1,0 +1,1 @@
+- Fixed `agent_message.send` still sending after its Python call was cancelled, such as by an `asyncio.wait_for` timeout, before the send started, so a retry no longer delivers the message twice ([peterkc/prime-agent#401](https://github.com/peterkc/prime-agent/issues/401)).
