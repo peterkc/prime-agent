@@ -1228,7 +1228,7 @@ export default (pi) => {
 };`,
 			);
 			mkdirSync(join(root, "bin"));
-			// uv starts build backends of its own, so the fake has a child too.
+			// The fake waits for a child of its own, as uv does for a build. Only the cleanup ends that child.
 			writeFileSync(
 				join(root, "bin", "uv"),
 				`#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${startedPath}.tmp"\nmv "${startedPath}.tmp" "${startedPath}"\nwait\n`,
@@ -1243,7 +1243,14 @@ export default (pi) => {
 			});
 			await waitForSupervisorReady(supervisor, socketPath);
 			const client = new DaemonClient(socketPath);
-			let setupPids: number[] = [];
+			// Never 0 or 1: process.kill(0) would signal the test runner's own group.
+			const readPids = (path: string) =>
+				existsSync(path)
+					? readFileSync(path, "utf8")
+							.split(/\s+/)
+							.map(Number)
+							.filter((pid) => pid > 1)
+					: [];
 			try {
 				await client.connect();
 				await client.waitForHello();
@@ -1266,18 +1273,19 @@ export default (pi) => {
 				const prompted = await client.request({ type: "prompt", activeSessionId, message: "run python" });
 				if (!prompted.success) throw new Error(prompted.error);
 				await meshPath(startedPath, signal);
-				setupPids = readFileSync(startedPath, "utf8").trim().split(" ").map(Number);
-				const otherPid = Number(readFileSync(otherPath, "utf8"));
+				const [uvPid] = readPids(startedPath);
+				const [otherPid] = readPids(otherPath);
+				if (!uvPid || !otherPid) throw new Error("Missing setup or unrelated process id");
 				if (stop === "targeted shutdown") await client.request({ type: "shutdown" }, 10_000);
 				else process.kill(workerPid, "SIGTERM");
 				await waitForProcessGone(workerPid);
-				await Promise.all(setupPids.map((pid) => waitForProcessGone(pid)));
+				await waitForProcessGone(uvPid);
 				expect(readFileSync(exitPath, "utf8")).toBe(exitCode);
 				expect(() => process.kill(otherPid, 0)).not.toThrow();
 			} finally {
 				client.close();
-				const otherPid = existsSync(otherPath) ? [Number(readFileSync(otherPath, "utf8"))] : [];
-				for (const pid of [...setupPids, ...otherPid]) {
+				// Read again here, so that a failure before the reads above still cleans up.
+				for (const pid of [...readPids(startedPath), ...readPids(otherPath)]) {
 					try {
 						process.kill(pid, "SIGKILL");
 					} catch {

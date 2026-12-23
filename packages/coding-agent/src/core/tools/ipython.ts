@@ -394,8 +394,8 @@ export interface IpythonToolOptions {
  */
 export class IpythonKernelProvisioner {
 	private managerPromise?: Promise<KernelClient>;
-	/** False while only an offline prewarm waits for the startup, which then must not set up Python. */
-	private startupRequested = false;
+	/** One per startup. Not requested while only an offline prewarm waits, which then must not set up Python. */
+	private startupIntent = { requested: false };
 	private startedManager?: KernelClient;
 	private readonly startupListeners = new Set<KernelBootstrapProgressHandler>();
 	private lastStartupMessage?: string;
@@ -508,10 +508,10 @@ export class IpythonKernelProvisioner {
 				onProgress(this.lastStartupMessage);
 			}
 		}
-		if (!this.managerPromise) this.startupRequested = false;
-		this.startupRequested ||= !onlyIfReady;
+		if (!this.managerPromise) this.startupIntent = { requested: false };
+		this.startupIntent.requested ||= !onlyIfReady;
 		if (!this.managerPromise) {
-			const startup = this.startKernel(signal);
+			const startup = this.startKernel(this.startupIntent, signal);
 			this.managerPromise = startup;
 			startup.then(
 				(m) => {
@@ -547,7 +547,7 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	private async startKernel(signal?: AbortSignal): Promise<KernelClient> {
+	private async startKernel(intent: { requested: boolean }, signal?: AbortSignal): Promise<KernelClient> {
 		const startupAbort = createLinkedAbortSignal([this.disposeController.signal, signal]);
 		const startupSignal = startupAbort.signal;
 		// Wait for a previous provisioner (e.g. on /reload) to finish disposing — and
@@ -581,9 +581,10 @@ export class IpythonKernelProvisioner {
 				onBackgroundWorkSettled: this.options?.onBackgroundWorkSettled,
 				pythonSkills: this.options?.pythonSkills,
 				noSetup: () => {
-					if (this.startupRequested) return false;
+					if (intent.requested) return false;
 					// Drop the memo in the same tick, so no later ensure() joins this refused startup.
-					this.managerPromise = undefined;
+					// A replaced startup must leave its successor's memo alone.
+					if (this.startupIntent === intent) this.managerPromise = undefined;
 					return true;
 				},
 				// Only persistent sessions (which have an artifact dir) get a revivable snapshot.

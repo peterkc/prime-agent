@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -11,12 +12,7 @@ import stripAnsi from "strip-ansi";
 import { getPackageDir } from "../../config.js";
 import { isProcessAlive, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import { tryAcquireDirLock } from "../../utils/dir-lock.js";
-import {
-	killProcessTree,
-	sanitizeBinaryOutput,
-	trackDetachedChildPid,
-	untrackDetachedChildPid,
-} from "../../utils/shell.js";
+import { sanitizeBinaryOutput } from "../../utils/shell.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 
 const BOOTSTRAP_SCHEMA = 10;
@@ -440,25 +436,20 @@ function isBatchShim(command: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 }
 
-/** Set in a daemon session worker: the setup commands running now, each leading its own process group. */
-let setupPids: Set<number> | undefined;
+/** Set in a daemon session worker: the setup commands running now. */
+let setupChildren: Set<ChildProcess> | undefined;
 
 /**
- * For a daemon session worker (peterkc/prime-agent#338): setup commands get their own process
- * groups, which are killed when the worker exits. Elsewhere they stay in the caller's group,
- * where terminal Ctrl-C reaches them.
+ * For a daemon session worker (peterkc/prime-agent#338): ends Prime's own setup commands, and nothing
+ * else, when the worker exits. They stay in the worker's process group, so a forced group kill and
+ * Ctrl-C still reach them. child.kill() sends nothing once Node has seen the exit.
  */
 export function stopKernelSetupOnExit(): void {
-	if (process.platform === "win32" || setupPids) return;
-	const pids = new Set<number>();
-	setupPids = pids;
-	// On "exit", so it also covers a process.exit() from any signal handler.
-	// Not killTrackedDetachedChildren(): that would also end bash tool and autonomous commands.
+	if (process.platform === "win32" || setupChildren) return;
+	const children = new Set<ChildProcess>();
+	setupChildren = children;
 	process.on("exit", () => {
-		for (const pid of pids) {
-			killProcessTree(pid);
-			untrackDetachedChildPid(pid);
-		}
+		for (const child of children) child.kill("SIGTERM");
 	});
 }
 
@@ -470,26 +461,15 @@ async function run(command: string, args: string[], options: { stdio?: "ignore" 
 		env: batch?.env ?? env,
 		stdio: options.stdio ?? ["ignore", "ignore", "pipe"],
 		...(batch ? { windowsVerbatimArguments: true } : {}),
-		...(setupPids ? { detached: true } : {}),
 	});
-	const groupPid = setupPids ? child.pid : undefined;
-	if (groupPid) {
-		setupPids?.add(groupPid);
-		// Journaled, so that the supervisor can also reap it after a SIGKILL of the worker.
-		trackDetachedChildPid(groupPid);
-	}
+	setupChildren?.add(child);
 	let stderrTail = "";
 	child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
 		// One character over the limit marks a cut tail.
 		stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS - 1);
 	});
 	// Not "close": a surviving grandchild can hold stderr open indefinitely.
-	const code = await waitForChildProcess(child).finally(() => {
-		if (groupPid) {
-			setupPids?.delete(groupPid);
-			untrackDetachedChildPid(groupPid);
-		}
-	});
+	const code = await waitForChildProcess(child).finally(() => setupChildren?.delete(child));
 	if (code === 0) return;
 	const reason = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
 	const detail = setupErrorDetail(stderrTail);

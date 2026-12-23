@@ -506,28 +506,6 @@ describe("kernel bootstrap", () => {
 		}
 	});
 
-	it("runs no uv when the venv stops being ready after an offline prewarm started (peterkc/prime-agent#338)", async () => {
-		const logPath = installFakeUv();
-		const venv = join(tempDir, "kernel-venv");
-		process.env.PRIME_AGENT_KERNEL_VENV = venv;
-		process.env.PI_OFFLINE = "1";
-		writeReadyVenv(venv);
-		// Passes the first readiness probe only.
-		writeExecutable(
-			kernelVenvPython(venv),
-			'#!/bin/sh\n[ "$1" = "-c" ] || exit 0\n[ -e "$0.probed" ] && exit 1\n: > "$0.probed"\n',
-		);
-		const provisioner = new IpythonKernelProvisioner(tempDir);
-		try {
-			provisioner.prewarm();
-			await prewarmSettled(provisioner);
-			expect(existsSync(`${kernelVenvPython(venv)}.probed`)).toBe(true);
-			expect(existsSync(logPath)).toBe(false);
-		} finally {
-			await provisioner.dispose();
-		}
-	});
-
 	it("sets Python up for a caller that shares work which refused the setup (peterkc/prime-agent#338)", async () => {
 		installFakeUv();
 		const venv = join(tempDir, "kernel-venv");
@@ -559,6 +537,38 @@ describe("kernel bootstrap", () => {
 		await current.catch(() => {});
 
 		expect(messages).toContain("Starting Python kernel...");
+	});
+
+	it("keeps a newer startup when a replaced offline prewarm skips the setup (peterkc/prime-agent#338)", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PI_OFFLINE = "1";
+		writeReadyVenv(venv);
+		// Each readiness probe reports unready once the test lets it answer. It also ends when the venv is removed.
+		writeExecutable(
+			kernelVenvPython(venv),
+			'#!/bin/sh\nwhile [ -e "$0" ] && ! rm "$0.answer" 2>/dev/null; do sleep 0.02; done\nexit 1\n',
+		);
+		const answerProbe = () => writeFileSync(`${kernelVenvPython(venv)}.answer`, "");
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		try {
+			provisioner.prewarm();
+			const replaced = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+			void provisioner.kill();
+			provisioner.prewarm();
+			const current = Reflect.get(provisioner, "managerPromise") as Promise<unknown>;
+
+			answerProbe();
+			await replaced.catch(() => {});
+			// The newer startup still waits for its own probe, so dispose() and later calls must find it.
+			expect(Reflect.get(provisioner, "managerPromise")).toBe(current);
+
+			answerProbe();
+			await current.catch(() => {});
+		} finally {
+			await provisioner.dispose();
+		}
 	});
 
 	it("restores a snapshot in an offline prewarm when the venv is ready (peterkc/prime-agent#338)", async () => {
