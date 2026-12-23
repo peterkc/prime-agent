@@ -3423,7 +3423,7 @@ export class InteractiveMode {
 	}
 
 	private setupEditorSubmitHandler(): void {
-		this.defaultEditor.onSubmit = async (text: string) => {
+		const submit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
 
@@ -3623,6 +3623,8 @@ export class InteractiveMode {
 			}
 			this.editor.addToHistory?.(text);
 		};
+		this.defaultEditor.onSubmit = (text) =>
+			submit(text).catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
 	private subscribeToAgent(): void {
@@ -4842,13 +4844,17 @@ export class InteractiveMode {
 	}
 
 	private cycleThinkingLevel(): void {
-		const newLevel = this.session.cycleThinkingLevel();
-		if (newLevel === undefined) {
-			this.showStatus("Current model does not support thinking");
-		} else {
-			this.footer.invalidate();
-			this.updateEditorBorderColor();
-			this.showStatus(`Thinking level: ${newLevel}`);
+		try {
+			const newLevel = this.session.cycleThinkingLevel();
+			if (newLevel === undefined) {
+				this.showStatus("Current model does not support thinking");
+			} else {
+				this.footer.invalidate();
+				this.updateEditorBorderColor();
+				this.showStatus(`Thinking level: ${newLevel}`);
+			}
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
 
@@ -5230,6 +5236,17 @@ export class InteractiveMode {
 	private showSettingsSelector(): void {
 		this.showSelector((done) => {
 			let selector: SettingsSelectorComponent | undefined;
+			const applyCurrentModelThinkingLevel = (provider: string, modelId: string, level: ThinkingLevel) => {
+				const current = this.session.model;
+				if (current?.provider !== provider || current.id !== modelId) return;
+				try {
+					this.session.setThinkingLevel(level);
+					this.footer.invalidate();
+					this.updateEditorBorderColor();
+				} catch (error) {
+					this.showError(error instanceof Error ? error.message : String(error));
+				}
+			};
 			const defaultProvider = this.settingsManager.getDefaultProvider();
 			const defaultModelId = this.settingsManager.getDefaultModel();
 			const defaultModel = defaultProvider && defaultModelId ? `${defaultProvider}/${defaultModelId}` : "not set";
@@ -5332,24 +5349,12 @@ export class InteractiveMode {
 					},
 					onModelThinkingLevelChange: (provider, modelId, level) => {
 						this.settingsManager.setModelThinkingLevel(provider, modelId, level);
-						// If the override is for the current model, apply it to the session too
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							this.session.setThinkingLevel(level);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
+						applyCurrentModelThinkingLevel(provider, modelId, level);
 					},
 					onModelThinkingLevelRemove: (provider, modelId) => {
 						this.settingsManager.removeModelThinkingLevel(provider, modelId);
-						// If the override was for the current model, revert to global default
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
-							this.session.setThinkingLevel(globalDefault);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
+						const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
+						applyCurrentModelThinkingLevel(provider, modelId, globalDefault);
 					},
 					onThemeChange: (themeSetting) => {
 						this.settingsManager.setTheme(themeSetting);
@@ -6011,8 +6016,14 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 				(entryId, label) => {
-					this.sessionManager.appendLabelChange(entryId, label);
-					this.ui.requestRender();
+					try {
+						this.sessionManager.appendLabelChange(entryId, label);
+						this.ui.requestRender();
+						return true;
+					} catch (error) {
+						this.showError(error instanceof Error ? error.message : String(error));
+						return false;
+					}
 				},
 				initialSelectedId,
 				initialFilterMode,
@@ -7380,8 +7391,8 @@ export class InteractiveMode {
 			);
 
 			// Record the result in session
-			this.session.recordBashResult(command, result, { excludeFromContext });
 			this.bashComponent = undefined;
+			this.session.recordBashResult(command, result, { excludeFromContext });
 			this.ui.requestRender();
 			return;
 		}

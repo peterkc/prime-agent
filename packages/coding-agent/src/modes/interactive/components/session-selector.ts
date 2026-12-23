@@ -962,6 +962,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
+		} catch (error) {
+			this.sessionList.onError?.(`Failed to rename: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			this.exitRenameMode();
 		}

@@ -262,13 +262,21 @@ export class CacheWarmer {
 				.result();
 			if (!this.validateRun(run)) return;
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-				const entry = this.sessionManager.appendUsage(
-					"cache_warm",
-					message.provider,
-					message.responseModel ?? message.model,
-					message.usage,
-					extensionOverride ? "extension override" : undefined,
-				);
+				let entry: UsageEntry;
+				try {
+					entry = this.sessionManager.appendUsage(
+						"cache_warm",
+						message.provider,
+						message.responseModel ?? message.model,
+						message.usage,
+						extensionOverride ? "extension override" : undefined,
+					);
+				} catch (error) {
+					this.stop(
+						`could not record cache warming usage: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					return;
+				}
 				this.onWarmed?.(entry);
 			}
 		} catch {

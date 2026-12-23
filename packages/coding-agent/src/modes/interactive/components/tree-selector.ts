@@ -1344,7 +1344,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 	private labelInput: LabelInput | null = null;
 	private labelInputContainer: Container;
 	private treeContainer: Container;
-	private onLabelChangeCallback?: (entryId: string, label: string | undefined) => void;
+	private onLabelChangeCallback?: (entryId: string, label: string | undefined) => boolean;
 	public onCopy?: (text: string | undefined) => void;
 
 	// Focusable implementation - propagate to the active input for IME cursor positioning
@@ -1366,7 +1366,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 		terminalHeight: number,
 		onSelect: (entryId: string) => void,
 		onCancel: () => void,
-		onLabelChange?: (entryId: string, label: string | undefined) => void,
+		onLabelChange?: (entryId: string, label: string | undefined) => boolean,
 		initialSelectedId?: string,
 		initialFilterMode?: FilterMode,
 	) {
@@ -1407,8 +1407,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 	private showLabelInput(entryId: string, currentLabel: string | undefined): void {
 		this.labelInput = new LabelInput(entryId, currentLabel);
 		this.labelInput.onSubmit = (id, label) => {
-			this.treeList.updateNodeLabel(id, label);
-			this.onLabelChangeCallback?.(id, label);
+			if (this.onLabelChangeCallback?.(id, label) !== false) this.treeList.updateNodeLabel(id, label);
 			this.hideLabelInput();
 		};
 		this.labelInput.onCancel = () => this.hideLabelInput();

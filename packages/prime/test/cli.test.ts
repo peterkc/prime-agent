@@ -1117,6 +1117,106 @@ try {
 		}
 	});
 
+	it("AC-2: /resume reports a held-session rename refusal and stays usable", () => {
+		const { path, sessionDir } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+		const before = readFileSync(path, "utf8");
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model"],
+			[
+				["Press ctrl+o to show full startup help", "/resume\r"],
+				["writer-fixture", "\x12"],
+				["Rename Session", "refused-rename\r"],
+				["Failed to rename", "\x1b"],
+				["Press ctrl+o to show full startup help", "/quit\r"],
+			],
+			env,
+		);
+		expect(readFileSync(path, "utf8")).toBe(before);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Failed to rename");
+		expect(result.stdout).toContain("session_already_active");
+	});
+
+	it.each(["name", "thinking", "set model thinking", "clear model thinking", "label", "extension bash"] as const)(
+		"AC-2: plain %s reports a write refusal after a worker opens the session",
+		(operation) => {
+			const { path, sessionDir } = writerFixture();
+			SessionManager.open(path).appendThinkingLevelChange("low");
+			const env = writerEnv(sessionDir);
+			const modelsPath = join(env.PI_AGENT_CODING_AGENT_DIR, "models.json");
+			const models = JSON.parse(readFileSync(modelsPath, "utf8"));
+			models.providers.fixture.models[0].reasoning = true;
+			put(modelsPath, JSON.stringify(models));
+			if (operation === "clear model thinking") {
+				put(
+					join(env.PI_AGENT_CODING_AGENT_DIR, "settings.json"),
+					'{"agentMessageTransport":"native","defaultThinkingLevel":"high","modelThinkingLevels":{"fixture/fixture-model":"low"}}',
+				);
+			}
+			startDaemon(env);
+			const before = readFileSync(path, "utf8");
+			const extension = join(dir, "plain-writer.ts");
+			put(
+				extension,
+				`
+import { execFileSync } from "node:child_process";
+export default function (pi) {
+	pi.registerCommand("hold-here", { description: "Start fixture worker", handler: (_args, ctx) => {
+		execFileSync(process.execPath, [${JSON.stringify(binEntry)}, "daemon", "create", "--session", ${JSON.stringify(path)}, "--model", "fixture-model"]);
+		ctx.ui.notify("Fixture worker owns session");
+	}});
+	pi.on("user_bash", () => ({ result: { output: "fixture shell output", exitCode: 0, cancelled: false, truncated: false } }));
+}`,
+			);
+			const steps: [string, string][] = [["Press ctrl+o to show full startup help", "/hold-here\r"]];
+			if (operation === "label") {
+				steps.push(
+					["Fixture worker owns session", "/tree\r"],
+					["Session Tree", "L"],
+					["Label (empty to remove)", "refused-label\r"],
+					["session_already_active", "\x1b"],
+					["Press ctrl+o to show full startup help", "/quit\r"],
+				);
+			} else if (operation === "set model thinking" || operation === "clear model thinking") {
+				steps.push(
+					["Fixture worker owns session", "/settings\r"],
+					["Type to search", "default thinking level per model\r"],
+					["Select a model to configure", "\r"],
+					[
+						"Select default thinking level for this model",
+						operation === "clear model thinking" ? "\x1b[6~\r" : "\r",
+					],
+					["session_already_active", "\x1b"],
+					["Type to search", "\x1b"],
+					["Press ctrl+o to show full startup help", "/quit\r"],
+				);
+			} else {
+				steps.push(
+					[
+						"Fixture worker owns session",
+						operation === "name"
+							? "/name refused-name\r"
+							: operation === "thinking"
+								? "\x1b[Z"
+								: "!fixture-shell\r",
+					],
+					["session_already_active", "/quit\r"],
+				);
+			}
+			const result = launchInteractiveSteps(
+				["--no-approve", "--model", "fixture-model", "--thinking", "low", "--session", path, "-e", extension],
+				steps,
+				env,
+			);
+			expect(readFileSync(path, "utf8")).toBe(before);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			expect(result.stdout).toContain("session_already_active");
+		},
+	);
+
 	it("AC-2: an RPC stdin rename cannot write after a worker takes the session", async () => {
 		const { cwd, path, sessionDir } = writerFixture();
 		const env = writerEnv(sessionDir);
