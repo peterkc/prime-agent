@@ -2481,14 +2481,9 @@ export class AgentSession {
 		input: Extract<SessionInput, { type: "user" }>,
 		onAdmitted?: () => void,
 		preflightResult?: PromptOptions["preflightResult"],
+		prepareUser?: () => Promise<boolean>,
 	): Promise<{ ticket: InputTicket; disposition: PromptDisposition }> {
-		const controller = this._inputController!;
-		const ticket = controller.admit(
-			input,
-			input.behavior === "prompt" && input.source !== "extension"
-				? async () => (await this._prepareControlledUser(input)) !== undefined
-				: undefined,
-		);
+		const ticket = this._inputController!.admit(input, prepareUser);
 		onAdmitted?.();
 		// A port run reports started before agent_start. Queued inputs and host commands report from the ticket.
 		let report = preflightResult;
@@ -2774,7 +2769,14 @@ export class AgentSession {
 	prompt(text: string, options?: PromptOptions): Promise<void> {
 		if (this._inputController) {
 			const stopEpoch = this._userStopEpoch;
-			return this._submitOrDefer((admitted) => this._submitPrompt(text, options, admitted, stopEpoch), undefined);
+			const submit = (admitted?: () => void) => this._submitPrompt(text, options, admitted, stopEpoch);
+			if (this._isEmittingAgentSettled && options?.source === "rpc" && options.preflightResult) {
+				// The RPC adapter needs the eventual error. Awaited extension hooks must still return early.
+				const result = Promise.withResolvers<void>();
+				void this._submitOrDefer((admitted) => submit(admitted).then(result.resolve, result.reject), undefined);
+				return result.promise;
+			}
+			return this._submitOrDefer(submit, undefined);
 		}
 		if (!this._isEmittingAgentSettled) return this._submitPrompt(text, options);
 		this._deferredSettledActions.push(async () => await this.prompt(text, options));
@@ -2867,7 +2869,21 @@ export class AgentSession {
 				this._processedInputs.set(input, processed);
 			}
 			if (stopEpoch !== this._userStopEpoch) throw new Error("Input interrupted before delivery");
-			const { ticket, disposition } = await this._admitUser(input, onAdmitted, preflightResult);
+			const { ticket, disposition } = await this._admitUser(
+				input,
+				onAdmitted,
+				preflightResult,
+				input.source === "extension"
+					? undefined
+					: async () => {
+							// Streaming queue preparation can skip auth. A stopped host must validate before clearing.
+							if (this.isStreaming) {
+								await this.waitForIdle();
+								if (stopEpoch !== this._userStopEpoch) throw new Error("Input interrupted before delivery");
+							}
+							return (await this._prepareControlledUser(input)) !== undefined;
+						},
+			);
 			if (disposition === "started") await ticket.completed;
 			return;
 		}

@@ -348,11 +348,9 @@ export class DaemonInput implements SessionInputController {
 				this.notDelivered(input, { error });
 			}
 		} else if (this.paused && prepareUser) {
-			const queued =
-				this.running !== undefined || this.port.busy() || this.queue.some((a) => a.input.behavior !== "nextTurn");
 			a.preparingResume = true;
 			this.queue.push(a);
-			void this.resume(a, prepareUser, queued);
+			void this.resume(a, prepareUser);
 		} else {
 			if (this.running || this.paused || this.port.busy() || input.behavior !== "prompt")
 				a.accepted.resolve("queued");
@@ -361,7 +359,7 @@ export class DaemonInput implements SessionInputController {
 		}
 		return { accepted: a.accepted.promise, delivered: a.delivered.promise, completed: a.completed.promise };
 	}
-	private async resume(a: Action, prepareUser: () => Promise<boolean>, queued: boolean) {
+	private async resume(a: Action, prepareUser: () => Promise<boolean>) {
 		try {
 			if (!(await prepareUser())) {
 				this.notDelivered(a.input, { handled: true });
@@ -373,7 +371,13 @@ export class DaemonInput implements SessionInputController {
 				this.paused = false;
 			}
 			a.preparingResume = undefined;
-			if (queued) a.accepted.resolve("queued");
+			if (
+				this.running ||
+				this.port.busy() ||
+				a.input.behavior !== "prompt" ||
+				this.queue.find((item) => item.input.behavior !== "nextTurn") !== a
+			)
+				a.accepted.resolve("queued");
 			this.schedule();
 		} catch (error) {
 			this.notDelivered(a.input, { error });
@@ -425,6 +429,7 @@ export class DaemonInput implements SessionInputController {
 			else if (reason === "dispose" || (reason === "restart" && a.custody.kind === "broker" && !isWritten(a)))
 				this.notDelivered(a.input, { error: sessionDisposed });
 		}
+		if (reason === "user-stop") for (const a of this.queue) a.accepted.resolve("queued");
 	}
 	async drain(point: "turn_end" | "settled") {
 		if (point === "settled") {

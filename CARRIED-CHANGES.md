@@ -597,7 +597,7 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (521 added + 54 deleted = 575): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Preserve upstream #12708 native prompt race guards.
+  - `packages/coding-agent/src/core/agent-session.ts` (537 added + 54 deleted = 591): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
   - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2124 added + 2 deleted = 2126): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
