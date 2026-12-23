@@ -16272,16 +16272,28 @@ export class AgentSession {
 	 * A turn that ended in a plain error after the wake's probe consumed the
 	 * marker is neither a resume nor a re-park: the park would sit `waking` with
 	 * no timer or job left, never resuming. Re-arm the wake (bounded) instead,
-	 * or drop the park once the retries are spent. A marker still queued owns
-	 * the resume, so an error from another turn must not re-arm under it.
+	 * or drop the park once the retries are spent. A permanent failure ends the
+	 * park at once, since another wake would fail the same way. A marker still
+	 * queued owns the resume, so an error from another turn changes nothing.
 	 */
 	private async _handleErroredQuotaParkProbe(message: AssistantMessage): Promise<void> {
 		const park = this._quotaPark;
 		if (message.stopReason !== "error" || park?.waking !== true || this._hasQueuedQuotaResumeMarker()) {
 			return;
 		}
+		if (this._isStructuredPermanentProviderRetryExhausted(message)) {
+			await this._endQuotaPark("wake-error");
+			return;
+		}
 		park.waking = false;
 		await this._recoverQuotaParkWake("wake-error");
+	}
+
+	/** Give up the park without a resume, so neither a wake nor a restart brings it back. */
+	private async _endQuotaPark(outcome: "wake-failed" | "wake-aborted" | "wake-error"): Promise<void> {
+		await this._cancelQuotaParkWake(this._quotaPark);
+		this._quotaPark = undefined;
+		this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
 	}
 
 	/**
@@ -16297,9 +16309,7 @@ export class AgentSession {
 		}
 		const retries = (park.wakeRetries ?? 0) + 1;
 		if (retries > QUOTA_WAKE_MAX_RETRIES) {
-			await this._cancelQuotaParkWake(park);
-			this._quotaPark = undefined;
-			this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
+			await this._endQuotaPark(outcome);
 			return;
 		}
 		park.wakeRetries = retries;

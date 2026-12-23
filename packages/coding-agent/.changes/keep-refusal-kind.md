@@ -1,0 +1,1 @@
+- Fixed a quota-parked session re-arming its wake after the resumed turn failed permanently, such as on a refusal ([#413](https://github.com/peterkc/prime-agent/issues/413)).
