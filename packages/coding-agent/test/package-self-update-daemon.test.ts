@@ -1944,7 +1944,7 @@ describe("self-update daemon restart", () => {
 		{ name: "subagent with a relative folder", transcript: "subagent", stopped: true },
 		{ name: "symlinked folder", transcript: "symlinked", stopped: true },
 		{ name: "unstopped session without a configured folder", transcript: "default", stopped: false },
-	] as const)("keeps a user stop across the worker checkpoint: $name", async ({ transcript, stopped }) => {
+	] as const)("#377 keeps a user stop across the worker checkpoint: $name", async ({ transcript, stopped }) => {
 		const workerDir = join(tempDir, "worker");
 		mkdirSync(workerDir);
 		process.chdir(workerDir);
@@ -2009,6 +2009,7 @@ describe("self-update daemon restart", () => {
 				},
 			},
 		});
+		const transcriptPath = resolve(manager.getSessionFile()!);
 		process.chdir(projectDir);
 		mockState.prepareManifest = { formatVersion: 1, createdAt: "2026-07-07T00:00:00.000Z", sessions: [entry] };
 
@@ -2019,7 +2020,7 @@ describe("self-update daemon restart", () => {
 			mockState.requestPayloads.map(({ type }) => type).filter((type) => /^(prompt|resume_queue)$/.test(type)),
 		).toEqual(stopped ? [] : ["resume_queue"]);
 		expect(readUserStop(record).status).toBe(stopped ? "stopped" : "missing");
-		expect(entry.sessionFile).toBe(resolve(workerDir, entry.sessionFile));
+		expect(entry.sessionFile).toBe(transcriptPath);
 		expect("sessionDir" in entry.config).toBe(transcript !== "default");
 		if (transcript === "subagent") expect(entry.config.sessionDir).toBe(bootRuntime.runtimeConfig.sessionDir);
 		expect({ runtimeConfig, metadata }).toEqual(bootRuntime);
