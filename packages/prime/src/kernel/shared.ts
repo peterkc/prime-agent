@@ -22,11 +22,20 @@ export class KernelBusyAfterInterruptError extends Error {
 	}
 }
 
+/** Per-request cell attribution metadata supplied to host request handlers. */
+export interface HostRequestContext {
+	readonly cellId?: string;
+	readonly isActiveCell: boolean;
+}
+
 /**
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
  */
-export type HostRequestHandler = (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+export type HostRequestHandler = (
+	payload: Record<string, unknown>,
+	context?: HostRequestContext,
+) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */
 export type HostRequestHandlers = Record<string, HostRequestHandler>;
@@ -74,6 +83,8 @@ export interface ExecuteOptions {
 	signal?: AbortSignal;
 	onStream?: (chunk: string, name: "stdout" | "stderr") => void;
 	onLateSentAgentMessage?: (message: KernelSentAgentMessage) => void;
+	/** Called when this execution actually becomes the active kernel cell with its wire request ID. */
+	onExecutionStart?: (requestId: string) => void;
 	/** Cap stdout / stderr / result at this many characters. Default 65536. */
 	maxOutputChars?: number;
 	/** Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution. */

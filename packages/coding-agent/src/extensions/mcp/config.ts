@@ -34,7 +34,10 @@ import { dirname, join } from "node:path";
 import { isMcpServerOverride, mcpNamespace } from "@earendil-works/pi-mcp";
 import { getMcpConfigPath, getProjectConfigDir } from "../../config.ts";
 import { type McpExposure, type McpServerConfig, validateMcpServerConfig } from "../../core/mcp-servers.ts";
+import { resolveConfigValueOrThrowAsync, resolveHeadersOrThrowAsync } from "../../core/resolve-config-value.ts";
 import { stripBom } from "../../utils/text.ts";
+
+export { mcpNamespace };
 
 export type {
 	McpExposure,
@@ -146,6 +149,47 @@ export function loadMcpConfig(options: { agentDir: string; cwd: string; projectT
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
 	};
+}
+
+/**
+ * Resolve MCP server header or stdio env values asynchronously based on entry origin so `!command`
+ * entries run off the event loop. Extension-registered entries (`scope === "extension"`) preserve
+ * all values verbatim; `mcp.json` entries resolve environment and command references natively.
+ */
+export async function resolveMcpServerConfigValuesAsync(
+	entry: McpServerEntry,
+	env?: Record<string, string>,
+): Promise<McpServerConfig> {
+	const { config, name, scope } = entry;
+	if (scope === "extension") return config;
+	if ("url" in config) {
+		const headers = await resolveHeadersOrThrowAsync(config.headers, `MCP server "${name}"`, env);
+		return { ...config, headers };
+	}
+	if (config.env === undefined) return config;
+	const resolvedEnv: Record<string, string> = {};
+	for (const [key, value] of Object.entries(config.env)) {
+		resolvedEnv[key] = await resolveConfigValueOrThrowAsync(value, `MCP server "${name}" env "${key}"`, env);
+	}
+	return { ...config, env: resolvedEnv };
+}
+
+/**
+ * Resolve an MCP server's OAuth clientSecret asynchronously based on entry origin.
+ * Extension-registered entries (`scope === "extension"`) preserve the value verbatim;
+ * `mcp.json` entries resolve environment and command references natively.
+ */
+export async function resolveMcpOAuthClientSecretAsync(
+	entry: McpServerEntry,
+	env?: Record<string, string>,
+): Promise<string | undefined> {
+	if (!("url" in entry.config) || entry.config.oauth?.clientSecret === undefined) return undefined;
+	if (entry.scope === "extension") return entry.config.oauth.clientSecret;
+	return resolveConfigValueOrThrowAsync(
+		entry.config.oauth.clientSecret,
+		`MCP server "${entry.name}" oauth.clientSecret`,
+		env,
+	);
 }
 
 /** Settings `/mcp` changes. `enabled: true` and `exposure: "codemode"` are the defaults and remove the key. */

@@ -1,6 +1,7 @@
 import { type ChildProcess, spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -11,10 +12,25 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ENV_PRODUCT_HOME,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
+import ipython from "../src/ipython.ts";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 import { RESTORE_EXECUTION_TIMEOUT_MS } from "../src/kernel/shared.ts";
 
@@ -345,6 +361,258 @@ process.exit(23);
 		expect(child.status, child.stderr).toBe(23);
 		expect(readdirSync(parent)).toEqual([]);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-5 (#256): busy shutdown interrupts the active cell, snapshots prior state without replay, and surfaces snapshot failure", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-busy-snap-"));
+	const path = join(dir, "kernel-state.dill");
+	const manifestPath = join(dir, "kernel-state.json");
+	const busyLog = join(dir, "busy-runs.log");
+	const first = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		snapshot: { path, manifestPath, debounceMs: 60_000 },
+	});
+	const reopened = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		snapshot: { path, manifestPath, debounceMs: 60_000 },
+	});
+	try {
+		await first.start();
+		expect((await first.execute("import asyncio\ncommitted = 41")).status).toBe("ok");
+		const started = Promise.withResolvers<void>();
+		const busy = first.execute(
+			`from pathlib import Path\nwith Path(${JSON.stringify(busyLog)}).open("a") as f:\n    f.write("run\\n")\nprint("BUSY_READY", flush=True)\nawait asyncio.Event().wait()\nafter_busy = 99`,
+			{
+				onStream: (chunk) => {
+					if (chunk.includes("BUSY_READY")) started.resolve();
+				},
+			},
+		);
+		await started.promise;
+		await first.shutdown({ snapshot: true });
+		const busyResult = await busy;
+		expect(busyResult.status).not.toBe("ok");
+
+		await reopened.start();
+		const restored = await reopened.restoreState();
+		expect(restored?.restored).toContain("committed");
+		expect((await reopened.execute("committed")).result).toBe("41");
+		expect((await reopened.execute("'after_busy' in globals()")).result).toBe("False");
+		expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["run"]);
+
+		// Rejection: unwritable final snapshot target surfaces visibly while stopping the kernel.
+		rmSync(path, { force: true });
+		mkdirSync(path, { recursive: true });
+		await expect(reopened.shutdown({ snapshot: true })).rejects.toThrow(/snapshot/i);
+		expect(reopened.isDefunct).toBe(true);
+	} finally {
+		await first.kill();
+		await reopened.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-7: missing declared Python skill fails visibly with setup hint and triggers no installer or network call", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-missing-skill-"));
+	const agentDir = join(dir, "agent");
+	const productDir = join(dir, "product");
+	const binDir = join(dir, "bin");
+	const uvMarker = join(dir, "uv-invoked");
+	const skillDir = join(agentDir, "skills", "missing-tool");
+	mkdirSync(join(skillDir, "src", "missing_tool"), { recursive: true });
+	mkdirSync(productDir, { recursive: true });
+	mkdirSync(binDir, { recursive: true });
+	writeFileSync(
+		join(skillDir, "SKILL.md"),
+		"---\nname: missing-tool\ndescription: Uninstalled Python skill fixture\n---\nUse `import missing_tool`.\n",
+	);
+	writeFileSync(join(skillDir, "pyproject.toml"), '[project]\nname = "missing-tool"\nversion = "0.1.0"\n');
+	writeFileSync(join(skillDir, "src", "missing_tool", "__init__.py"), "def ping():\n    return 'pong'\n");
+	writeFileSync(join(binDir, "uv"), `#!/bin/sh\n: > "${uvMarker}"\nexit 99\n`, { mode: 0o700 });
+
+	vi.stubEnv(`${ENV_PREFIX}_KERNEL_PYTHON`, python);
+	vi.stubEnv(ENV_AGENT_DIR, agentDir);
+	vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+	vi.stubEnv("PATH", binDir);
+	const network = vi.fn(() => {
+		throw new Error("No network is allowed");
+	});
+	vi.stubGlobal("fetch", network);
+	const tcp = vi.spyOn(net, "connect");
+	const secure = vi.spyOn(tls, "connect");
+
+	const faux = fauxProvider();
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(dir, "auth.json"),
+		modelsPath: join(dir, "models.json"),
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const runtime = await createAgentSessionRuntime(
+		async ({ sessionManager, sessionStartEvent }) => {
+			const services = await createAgentSessionServices({
+				cwd: dir,
+				agentDir,
+				modelRuntime,
+				settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" }),
+				resourceLoaderOptions: {
+					extensionFactories: [ipython],
+					noExtensions: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+				},
+			});
+			return {
+				...(await createAgentSessionFromServices({
+					services,
+					sessionManager,
+					sessionStartEvent,
+					model: faux.getModel(),
+					tools: ["ipython"],
+				})),
+				services,
+				diagnostics: services.diagnostics,
+			};
+		},
+		{ cwd: dir, agentDir, sessionManager: SessionManager.inMemory(dir) },
+	);
+	try {
+		await runtime.session.bindExtensions({});
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code: "import missing_tool" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await runtime.session.prompt("Import uninstalled Python skill");
+		const result = runtime.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
+		const output = result.content
+			.filter((b) => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		expect(result.isError).toBe(true);
+		expect(output).toContain("ModuleNotFoundError");
+		expect(output).toContain("missing_tool");
+		expect(output).toContain(`${ENV_PREFIX}_KERNEL_PYTHON`);
+		expect(output).toContain(python);
+		expect(existsSync(uvMarker)).toBe(false);
+		expect(network).not.toHaveBeenCalled();
+		expect(tcp).not.toHaveBeenCalled();
+		expect(secure).not.toHaveBeenCalled();
+	} finally {
+		await runtime.dispose();
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-6: settled aborted cell reports isActiveCell=false for late host requests during cleanup", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-settled-hostreq-"));
+	const observed: Array<{ cellId?: string; isActiveCell: boolean }> = [];
+	const lateArrived = Promise.withResolvers<void>();
+	const connected = Promise.withResolvers<net.Socket>();
+	const gate = net.createServer((socket) => connected.resolve(socket));
+	await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+	const address = gate.address();
+	if (!address || typeof address === "string") throw new Error("Gate server did not bind a port");
+	const manager = new ReplKernelManager({
+		python,
+		cwd: dir,
+		orphanJournalParent: dir,
+		hostHandlers: {
+			"probe.late": async (_payload, context) => {
+				observed.push({ cellId: context?.cellId, isActiveCell: context?.isActiveCell ?? false });
+				lateArrived.resolve();
+				return { ok: true };
+			},
+		},
+	});
+	try {
+		await manager.start();
+		const entered = Promise.withResolvers<void>();
+		const abort = new AbortController();
+		const run = manager.execute(
+			`import asyncio, rlm
+try:
+    print("ENTERED", flush=True)
+    await asyncio.Event().wait()
+except BaseException:
+    reader, writer = await asyncio.open_connection("127.0.0.1", ${address.port})
+    try:
+        while True:
+            try:
+                data = await reader.read(1)
+                if data or data == b"":
+                    break
+            except BaseException:
+                pass
+    finally:
+        writer.close()
+    await rlm.host_request("probe.late", {})
+    raise`,
+			{
+				signal: abort.signal,
+				onStream: (chunk) => {
+					if (chunk.includes("ENTERED")) entered.resolve();
+				},
+			},
+		);
+		await entered.promise;
+		abort.abort();
+		const [settledResult, peer] = await Promise.all([run, connected.promise]);
+		expect(settledResult.status).toBe("aborted");
+		peer.end("g");
+		await lateArrived.promise;
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.isActiveCell).toBe(false);
+	} finally {
+		gate.close();
+		await manager.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("AC-7: _MissingSkillFinder hints on missing top-level skills but ignores missing submodules", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-missing-submodule-"));
+	const manager = new ReplKernelManager({ python, cwd: dir, orphanJournalParent: dir });
+	try {
+		await manager.start();
+		const result = await manager.execute(`
+import sys, types
+from rlm.skill import prepare_skills
+
+prepare_skills(["missing_top_skill"], "Run pi-agent kernel setup.")
+try:
+    import missing_top_skill
+    top_err = "unexpected"
+except ModuleNotFoundError as exc:
+    top_err = str(exc)
+
+pkg = types.ModuleType("missing_top_skill")
+pkg.__path__ = []
+sys.modules["missing_top_skill"] = pkg
+try:
+    import missing_top_skill.nonexistent_sub
+    sub_err = "unexpected"
+except ModuleNotFoundError as exc:
+    sub_err = str(exc)
+
+f"{top_err}|||{sub_err}"
+`);
+		expect(result.status, result.error?.evalue).toBe("ok");
+		const [topErr, subErr] = (result.result ?? "").replace(/^'|'$/g, "").split("|||");
+		expect(topErr).toContain("Python skill 'missing_top_skill' is not installed");
+		expect(topErr).toContain("Run pi-agent kernel setup.");
+		expect(subErr).toContain("No module named 'missing_top_skill.nonexistent_sub'");
+		expect(subErr).not.toContain("not installed in the kernel environment");
+	} finally {
+		await manager.kill();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

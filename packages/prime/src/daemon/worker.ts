@@ -5,9 +5,12 @@ import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	DefaultResourceLoader,
+	hasTrustRequiringProjectResources,
 	ModelRuntime,
+	ProjectTrustStore,
 	type ResolvedLocations,
 	resolveCliModel,
+	resolveProjectTrusted,
 	SessionManager,
 	SettingsManager,
 	withResolvedLocations,
@@ -54,7 +57,34 @@ export async function loadWorkerResources(cwd: string, agentDir: string, hostHan
 		settingsManager,
 		extensionFactories: [(pi) => ipython(pi, hostHandlers)],
 	});
-	await resourceLoader.reload();
+	await resourceLoader.reload({
+		resolveProjectTrust: async ({ extensionsResult }) => {
+			// Fail closed when no project resources exist at session open: resources added
+			// later load only after the session is reopened, or in a new session, so an
+			// empty workspace is never trusted and never bypasses global project_trust hooks.
+			if (!hasTrustRequiringProjectResources(cwd)) return false;
+			const trustStore = new ProjectTrustStore(agentDir);
+			const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
+			return resolveProjectTrusted({
+				cwd,
+				trustStore,
+				defaultProjectTrust,
+				extensionsResult,
+				projectTrustContext: {
+					cwd,
+					mode: "rpc",
+					hasUI: false,
+					ui: {
+						select: async () => undefined,
+						confirm: async () => false,
+						input: async () => undefined,
+						notify: () => undefined,
+					},
+				},
+				onExtensionError: console.error,
+			});
+		},
+	});
 	return { settingsManager, resourceLoader };
 }
 

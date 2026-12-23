@@ -1,18 +1,89 @@
-"""Shared CLI helpers for Prime Agent Python skills."""
+"""Shared CLI and kernel import helpers for Prime Agent Python skills."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.abc
+import importlib.util
 import inspect
+import site
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-import tyro
+
+class _MissingSkillFinder(importlib.abc.MetaPathFinder):
+    """Tail finder that turns uninstalled declared Python skills into actionable setup errors."""
+
+    def __init__(self) -> None:
+        self._missing: dict[str, str] = {}
+
+    def update(self, missing: dict[str, str]) -> None:
+        self._missing = dict(missing)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: Any = None,
+    ) -> Any:
+        if path is not None:
+            return None
+        hint = self._missing.get(fullname)
+        if hint is not None:
+            raise ModuleNotFoundError(
+                f"Python skill {fullname!r} is not installed in the kernel environment. {hint}",
+                name=fullname,
+            )
+        return None
+
+
+_missing_finder: _MissingSkillFinder | None = None
+
+
+def _add_project_skill_paths(roots: Sequence[str]) -> None:
+    if not roots:
+        return
+    sites = set(site.getsitepackages())
+
+    def is_site(entry: str) -> bool:
+        return entry in sites or Path(entry).name == "site-packages"
+
+    runtime = str(Path(__file__).resolve().parents[1])
+    first = [*([] if is_site(runtime) else [runtime]), *roots]
+    rest = [entry for entry in sys.path if entry not in first]
+    last_site = max((i for i, entry in enumerate(rest) if is_site(entry)), default=len(rest) - 1)
+    sys.path[:] = [*rest[: last_site + 1], *first, *rest[last_site + 1 :]]
+
+
+def prepare_skills(skill_names: Sequence[str], setup_hint: str) -> None:
+    """Register missing-skill setup hints for declared Python skills."""
+    global _missing_finder
+    if _missing_finder is not None:
+        _missing_finder.update({})
+
+    missing: dict[str, str] = {}
+    for name in skill_names:
+        if not name or not name.isidentifier():
+            continue
+        if importlib.util.find_spec(name) is None:
+            missing[name] = setup_hint
+
+    if not missing:
+        return
+    if _missing_finder is None:
+        _missing_finder = _MissingSkillFinder()
+    _missing_finder.update(missing)
+    if _missing_finder in sys.meta_path:
+        sys.meta_path.remove(_missing_finder)
+    sys.meta_path.append(_missing_finder)
 
 
 async def run_cli(func: Callable[..., Any], prog: str | None = None) -> None:
     """Parse CLI arguments for a skill function and print a non-None result."""
+    import tyro
+
     result = tyro.cli(func, prog=prog)  # ty: ignore[invalid-type-form] -- tyro accepts functions as CLI targets.
     if inspect.isawaitable(result):
         result = await result

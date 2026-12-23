@@ -1,10 +1,11 @@
-import childProcess from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,18 +22,24 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
 	createAgentSessionServices,
+	createMcpExtension,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ENV_PRODUCT_HOME,
+	type ExtensionFactory,
 	getAgentDir,
+	type McpTransportFactory,
 	ModelRuntime,
+	ProjectTrustStore,
 	SessionManager,
 	SettingsManager,
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { openHostedSession } from "../src/daemon/worker.ts";
 import ipython from "../src/ipython.ts";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, type ExecuteOptions, type ExecuteResult } from "../src/kernel/shared.ts";
@@ -59,7 +66,7 @@ afterEach(async () => {
 	}
 });
 
-async function host(persisted = true) {
+async function host(persisted = true, extensions: ExtensionFactory[] = [], tools: string[] | null = ["ipython"]) {
 	vi.stubEnv(pythonVariable, python);
 	const dir = mkdtempSync(join(tmpdir(), "prime-ipython-"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -79,7 +86,7 @@ async function host(persisted = true) {
 			modelRuntime,
 			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" }),
 			resourceLoaderOptions: {
-				extensionFactories: [ipython],
+				extensionFactories: [ipython, ...extensions],
 				noExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
@@ -93,7 +100,7 @@ async function host(persisted = true) {
 				sessionManager,
 				sessionStartEvent,
 				model: faux.getModel(),
-				tools: ["ipython"],
+				...(tools ? { tools } : {}),
 			})),
 			services,
 			diagnostics: services.diagnostics,
@@ -1414,5 +1421,1015 @@ finally:
 			if (aiAgent === undefined) delete process.env.AI_AGENT;
 			else process.env.AI_AGENT = aiAgent;
 		}
+	});
+
+	it("AC-5 (#312): direct interactive CLI external SIGINT flushes final kernel snapshot without marking busy cell completed", async () => {
+		// test-policy: allow environment-gated-path -- POSIX PTY and SIGINT delivery require a Unix platform; CI runs on Linux and macOS.
+		if (process.platform === "win32") return;
+		const packageDir = fileURLToPath(new URL("../", import.meta.url));
+		const bin = join(packageDir, "dist", "cli.js");
+		const dir = mkdtempSync(join(tmpdir(), "prime-sigint-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectDir = join(dir, "project");
+		const sessionFile = join(productDir, "sessions", "sigint.jsonl");
+		const busyLog = join(dir, "sigint-busy.log");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(productDir, "sessions"), { recursive: true });
+		mkdirSync(projectDir, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+
+		const extPath = join(dir, "sigint-provider.mjs");
+		writeFileSync(
+			extPath,
+			`import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+let step = 0;
+export default function (pi) {
+	pi.registerProvider("faux-sigint", {
+		api: "faux-sigint-api",
+		apiKey: "fixture",
+		baseUrl: "http://127.0.0.1:1",
+		models: [{ id: "faux-sigint-model", name: "Faux SIGINT", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+		streamSimple() {
+			const stream = createAssistantMessageEventStream();
+			const turn = step++;
+			let msg;
+			if (turn === 0) {
+				msg = fauxAssistantMessage(fauxToolCall("ipython", { code: "saved = 41" }), { stopReason: "toolUse" });
+			} else if (turn === 1) {
+				const port = Number(process.env.TEST_SIGINT_READY_PORT);
+				const busyCode = [
+					"import socket",
+					"from pathlib import Path",
+					"with Path(" + JSON.stringify(process.env.TEST_SIGINT_BUSY_LOG) + ").open('a') as f:",
+					"    f.write('busy\\\\n')",
+					"with socket.create_connection(('127.0.0.1', " + port + ")) as s:",
+					"    s.sendall(b'ready')",
+					"await asyncio.Event().wait()",
+					"after_busy = 99",
+				].join("\\n");
+				msg = fauxAssistantMessage(fauxToolCall("ipython", { code: busyCode }), { stopReason: "toolUse" });
+			} else {
+				msg = fauxAssistantMessage("done");
+			}
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: msg.stopReason, message: msg });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+}
+`,
+		);
+
+		const driver = `
+import errno, os, pty, select, signal, socket, struct, sys, termios, fcntl
+srv = socket.create_server(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.setblocking(False)
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TEST_SIGINT_READY_PORT"] = str(port)
+    os.execv(sys.argv[1], sys.argv[1:])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+sent = False
+try:
+    while True:
+        watch = [fd] if sent else [fd, srv]
+        readable, _, _ = select.select(watch, [], [])
+        if srv in readable and not sent:
+            conn, _ = srv.accept()
+            conn.setblocking(True)
+            conn.recv(16)
+            conn.close()
+            srv.close()
+            os.kill(pid, signal.SIGINT)
+            sent = True
+        if fd in readable:
+            try:
+                data = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            sys.stdout.buffer.write(data)
+finally:
+    os.close(fd)
+    try:
+        srv.close()
+    except OSError:
+        pass
+_, status = os.waitpid(pid, 0)
+if os.WIFSIGNALED(status):
+    sys.exit(128 + os.WTERMSIG(status))
+sys.exit(os.WEXITSTATUS(status))
+`;
+
+		const runResult = childProcess.spawnSync(
+			python,
+			[
+				"-c",
+				driver,
+				process.execPath,
+				bin,
+				"--session",
+				sessionFile,
+				"--provider",
+				"faux-sigint",
+				"--model",
+				"faux-sigint-model",
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+				"-e",
+				extPath,
+				"run busy snapshot test",
+			],
+			{
+				cwd: projectDir,
+				env: {
+					PATH: process.env.PATH,
+					USER: process.env.USER,
+					HOME: dir,
+					TMPDIR: dir,
+					TERM: "xterm-256color",
+					COLORTERM: "truecolor",
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: productDir,
+					[pythonVariable]: python,
+					TEST_SIGINT_BUSY_LOG: busyLog,
+				},
+				encoding: "utf8",
+				timeout: 30_000,
+			},
+		);
+		expect(runResult.error).toBeUndefined();
+		expect(runResult.status, runResult.stderr || runResult.stdout).toBe(0);
+
+		const loaded = SessionManager.open(sessionFile);
+		const snapFile = join(agentDir, "session-artifacts", loaded.getSessionId(), "kernel-state.dill");
+		expect(existsSync(snapFile)).toBe(true);
+		const toolResults = loaded
+			.buildSessionContext()
+			.messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(toolResults.length).toBeGreaterThanOrEqual(2);
+		expect(toolResults[0].isError).toBe(false);
+		expect(toolResults[1].isError).toBe(true);
+
+		const verifyManager = new ReplKernelManager({
+			python,
+			cwd: projectDir,
+			orphanJournalParent: dir,
+			snapshot: {
+				path: snapFile,
+				manifestPath: join(agentDir, "session-artifacts", loaded.getSessionId(), "kernel-state.json"),
+			},
+		});
+		cleanups.push(() => verifyManager.kill());
+		await verifyManager.start();
+		const restored = await verifyManager.restoreState();
+		expect(restored?.restored).toContain("saved");
+		expect((await verifyManager.execute("(saved, 'after_busy' in globals())")).result).toBe("(41, False)");
+		expect(readFileSync(busyLog, "utf8").trim().split("\n")).toEqual(["busy"]);
+	});
+
+	it("AC-6: rlm.tools.call executes registered typed tools through ctx.executeTool with native nested traces across cells", async () => {
+		const typedSpy = vi.fn(async (_id, params: { count: number; label: string }) => ({
+			content: [{ type: "text" as const, text: `${params.label}:${params.count * 2}` }],
+			structuredContent: { doubled: params.count * 2, tag: params.label },
+			details: {},
+		}));
+		const plainSpy = vi.fn(async (_id, params: { msg: string }) => ({
+			content: [{ type: "text" as const, text: `plain:${params.msg}` }],
+			details: {},
+		}));
+		const imageSpy = vi.fn(async () => ({
+			content: [{ type: "image" as const, data: "AA==", mimeType: "image/png" }],
+			details: {},
+		}));
+		const { runtime, cell } = await host(
+			false,
+			[
+				(pi) => {
+					pi.registerTool({
+						name: "typed_echo",
+						label: "Typed Echo",
+						description: "Doubles a count and returns typed output.",
+						parameters: Type.Object({ count: Type.Number(), label: Type.String() }),
+						outputSchema: Type.Object({ doubled: Type.Number(), tag: Type.String() }),
+						execute: typedSpy,
+					});
+					pi.registerTool({
+						name: "plain_echo",
+						label: "Plain Echo",
+						description: "Returns plain text.",
+						parameters: Type.Object({ msg: Type.String() }),
+						execute: plainSpy,
+					});
+					pi.registerTool({
+						name: "image_echo",
+						label: "Image Echo",
+						description: "Returns an image block.",
+						parameters: Type.Object({}),
+						execute: imageSpy,
+					});
+				},
+			],
+			null,
+		);
+
+		const events: Array<{ type: string; toolName: string; toolCallId: string; parentToolCallId?: string }> = [];
+		runtime.session.subscribe((event) => {
+			if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+				events.push({
+					type: event.type,
+					toolName: event.toolName,
+					toolCallId: event.toolCallId,
+					parentToolCallId: event.parentToolCallId,
+				});
+			}
+		});
+
+		const first = await cell(`
+import json, rlm
+listed = [t["name"] for t in await rlm.tools.list()]
+typed_val = await rlm.tools.call("typed_echo", {"count": 21, "label": "ok"})
+plain_val = await rlm.tools.plain_echo(msg="hi")
+image_val = await rlm.tools.call("image_echo", {})
+print(json.dumps({"listed": listed, "typed": typed_val, "plain": plain_val, "image": image_val}))
+`);
+		expect(first.isError, text(first)).toBe(false);
+		const parsedFirst = JSON.parse(text(first).trim());
+		expect(parsedFirst.listed).toContain("typed_echo");
+		expect(parsedFirst.listed).toContain("plain_echo");
+		expect(parsedFirst.listed).not.toContain("ipython");
+		expect(parsedFirst.typed).toEqual({ doubled: 42, tag: "ok" });
+		expect(parsedFirst.plain).toBe("plain:hi");
+		expect(parsedFirst.image).toBe("[image omitted: image/png]");
+		expect(typedSpy).toHaveBeenCalledTimes(1);
+		expect(plainSpy).toHaveBeenCalledTimes(1);
+		expect(imageSpy).toHaveBeenCalledTimes(1);
+		expect(first.nestedCalls?.complete).toBe(true);
+		expect(first.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo", "plain_echo", "image_echo"]);
+		const firstNestedStarts = events.filter(
+			(e) => e.type === "tool_execution_start" && e.parentToolCallId === first.toolCallId,
+		);
+		expect(firstNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo", "plain_echo", "image_echo"]);
+
+		const second = await cell(`
+import json, rlm
+print(json.dumps(await rlm.tools.call("typed_echo", {"count": 3, "label": "two"})))
+`);
+		expect(second.isError, text(second)).toBe(false);
+		expect(JSON.parse(text(second).trim())).toEqual({ doubled: 6, tag: "two" });
+		expect(second.toolCallId).not.toBe(first.toolCallId);
+		expect(second.nestedCalls?.complete).toBe(true);
+		expect(second.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["typed_echo"]);
+		const secondNestedStarts = events.filter(
+			(e) => e.type === "tool_execution_start" && e.parentToolCallId === second.toolCallId,
+		);
+		expect(secondNestedStarts.map((e) => e.toolName)).toEqual(["typed_echo"]);
+	});
+
+	it("AC-6: rlm.tools.call rejects malformed args, approval blocks, error results, excluded/unknown tools, detached tasks, and abort", async () => {
+		const typedSpy = vi.fn(async (_id, params: { count: number }) => ({
+			content: [{ type: "text" as const, text: String(params.count) }],
+			structuredContent: { count: params.count },
+			details: {},
+		}));
+		const failWithStructuredSpy = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "structured failure" }],
+			structuredContent: { partial: true },
+			isError: true,
+			details: {},
+		}));
+		const slowStarted = Promise.withResolvers<void>();
+		const slowAborted = Promise.withResolvers<void>();
+		const cellEndStarted = Promise.withResolvers<void>();
+		const cellEndAborted = Promise.withResolvers<void>();
+		const { runtime, cell, faux } = await host(
+			false,
+			[
+				(pi) => {
+					pi.registerTool({
+						name: "typed_guard",
+						label: "Typed Guard",
+						description: "Guarded typed tool.",
+						parameters: Type.Object({ count: Type.Number() }),
+						outputSchema: Type.Object({ count: Type.Number() }),
+						execute: typedSpy,
+					});
+					pi.registerTool({
+						name: "fail_structured",
+						label: "Fail Structured",
+						description: "Returns isError with structuredContent.",
+						parameters: Type.Object({}),
+						outputSchema: Type.Object({ partial: Type.Boolean() }),
+						execute: failWithStructuredSpy,
+					});
+					pi.registerTool({
+						name: "slow_wait",
+						label: "Slow Wait",
+						description: "Waits for abort.",
+						parameters: Type.Object({ kind: Type.Optional(Type.String()) }),
+						execute: async (_id, params: { kind?: string }, signal) => {
+							const started = params.kind === "cell-end" ? cellEndStarted : slowStarted;
+							const aborted = params.kind === "cell-end" ? cellEndAborted : slowAborted;
+							started.resolve();
+							await new Promise<void>((resolve) => {
+								if (signal?.aborted) {
+									aborted.resolve();
+									resolve();
+									return;
+								}
+								signal?.addEventListener(
+									"abort",
+									() => {
+										aborted.resolve();
+										resolve();
+									},
+									{ once: true },
+								);
+							});
+							return { content: [{ type: "text", text: "cancelled" }], isError: true, details: {} };
+						},
+					});
+					pi.on("tool_call", (event) => {
+						if (event.toolName === "typed_guard" && (event.input as { count?: unknown }).count === 999) {
+							return { block: true, reason: "denied by approval hook" };
+						}
+						return undefined;
+					});
+				},
+			],
+			null,
+		);
+
+		// Malformed args, non-object args, approval denial, excluded self-call, unknown tool, and isError+structuredContent.
+		const rejections = await cell(`
+import json, rlm
+async def catch(coro):
+    try:
+        await coro
+        return "UNEXPECTED_OK"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+results = {
+    "bad_schema": await catch(rlm.tools.call("typed_guard", {"count": "not-a-number"})),
+    "bad_args_type": await catch(rlm.tools.call("typed_guard", "not-a-dict")),
+    "blocked": await catch(rlm.tools.call("typed_guard", {"count": 999})),
+    "self_ipython": await catch(rlm.tools.call("ipython", {"code": "1"})),
+    "unknown": await catch(rlm.tools.call("no_such_tool", {})),
+    "error_structured": await catch(rlm.tools.call("fail_structured", {})),
+}
+print(json.dumps(results))
+`);
+		expect(rejections.isError, text(rejections)).toBe(false);
+		const errs = JSON.parse(text(rejections).trim()) as Record<string, string>;
+		expect(errs.bad_schema).not.toBe("UNEXPECTED_OK");
+		expect(errs.bad_args_type).toMatch(/TypeError|object/);
+		expect(errs.blocked).toContain("denied by approval hook");
+		expect(errs.self_ipython).toContain("cannot be called from Python");
+		expect(errs.unknown).toContain("not available");
+		expect(errs.error_structured).toContain("structured failure");
+		expect(typedSpy).not.toHaveBeenCalled();
+		expect(failWithStructuredSpy).toHaveBeenCalledTimes(1);
+
+		// Detached background task after cell completion must be refused without executing the tool.
+		const scheduleDetached = await cell(`
+import asyncio, rlm
+_detached_gate = asyncio.Event()
+async def _detached():
+    await _detached_gate.wait()
+    try:
+        await rlm.tools.call("typed_guard", {"count": 1})
+        return "UNEXPECTED_OK"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+_detached_task = asyncio.create_task(_detached())
+"scheduled"
+`);
+		expect(scheduleDetached.isError, text(scheduleDetached)).toBe(false);
+		const detachedOutcome = await cell(`
+_detached_gate.set()
+await _detached_task
+`);
+		expect(detachedOutcome.isError, text(detachedOutcome)).toBe(false);
+		expect(text(detachedOutcome)).toContain("originating cell");
+		expect(typedSpy).not.toHaveBeenCalled();
+
+		// In-flight nested tool launched inside a cell must be aborted when its originating cell ends.
+		const inflightCell = cell(`
+import asyncio, rlm
+_bg_tool = asyncio.create_task(rlm.tools.call("slow_wait", {"kind": "cell-end"}))
+await asyncio.sleep(0)
+"cell-finished"
+`);
+		await cellEndStarted.promise;
+		const inflightResult = await inflightCell;
+		expect(inflightResult.isError, text(inflightResult)).toBe(false);
+		await cellEndAborted.promise;
+
+		// Aborting the outer ipython cell cancels an in-flight nested tool via its AbortSignal.
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("ipython", { code: 'await rlm.tools.call("slow_wait", {})' }), {
+				stopReason: "toolUse",
+			}),
+		]);
+		const prompt = runtime.session.prompt("Run cancellable nested tool");
+		await slowStarted.promise;
+		await runtime.session.abort();
+		await slowAborted.promise;
+		await prompt;
+	});
+
+	it("AC-6: ipython reachesTools waits only for named connecting MCP servers or tools.list()", async () => {
+		const fastListed = Promise.withResolvers<void>();
+		const slowInitArrived = Promise.withResolvers<void>();
+		const releaseSlow = Promise.withResolvers<void>();
+		const slowerInitArrived = Promise.withResolvers<void>();
+		const releaseSlower = Promise.withResolvers<void>();
+		const slowCallEntered = Promise.withResolvers<void>();
+		const listCallEntered = Promise.withResolvers<void>();
+		cleanups.push(() => {
+			releaseSlow.resolve();
+			releaseSlower.resolve();
+		});
+
+		const makeTransport = (
+			name: string,
+			toolName: string,
+			replyText: string,
+			gate?: { arrived: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> },
+			onListed?: () => void,
+		): ReturnType<McpTransportFactory> => {
+			const listeners = new Set<(message: unknown) => void>();
+			const closeListeners = new Set<() => void>();
+			const emit = (message: unknown) => {
+				for (const listener of listeners) listener(message);
+			};
+			return {
+				async start() {},
+				async send(message: unknown) {
+					const req = message as {
+						id?: number | string;
+						method?: string;
+						params?: { protocolVersion?: string };
+					};
+					if (req.id === undefined) return;
+					if (req.method === "initialize") {
+						const reply = () =>
+							emit({
+								jsonrpc: "2.0",
+								id: req.id,
+								result: {
+									protocolVersion: req.params?.protocolVersion ?? "2025-11-25",
+									capabilities: { tools: {} },
+									serverInfo: { name, version: "1.0.0" },
+								},
+							});
+						if (gate) {
+							gate.arrived.resolve();
+							void gate.release.promise.then(reply);
+						} else {
+							reply();
+						}
+						return;
+					}
+					if (req.method === "tools/list") {
+						emit({
+							jsonrpc: "2.0",
+							id: req.id,
+							result: {
+								tools: [
+									{
+										name: toolName,
+										description: `Call ${name}.`,
+										inputSchema: { type: "object", properties: {} },
+									},
+								],
+							},
+						});
+						onListed?.();
+						return;
+					}
+					if (req.method === "tools/call") {
+						emit({
+							jsonrpc: "2.0",
+							id: req.id,
+							result: { content: [{ type: "text", text: replyText }] },
+						});
+					}
+				},
+				async close() {
+					for (const listener of closeListeners) listener();
+				},
+				onMessage(listener) {
+					listeners.add(listener as (message: unknown) => void);
+					return () => {
+						listeners.delete(listener as (message: unknown) => void);
+					};
+				},
+				onError() {
+					return () => {};
+				},
+				onClose(listener) {
+					closeListeners.add(listener);
+					return () => {
+						closeListeners.delete(listener);
+					};
+				},
+			};
+		};
+
+		const mcpExt = createMcpExtension({
+			loadConfig: () => ({
+				servers: [
+					{ name: "fast", config: { url: "http://fast.invalid", exposure: "codemode" }, source: "test" },
+					{ name: "slow", config: { url: "http://slow.invalid", exposure: "codemode" }, source: "test" },
+					{ name: "slower", config: { url: "http://slower.invalid", exposure: "codemode" }, source: "test" },
+				],
+				errors: [],
+			}),
+			createTransport: (entry) => {
+				if (entry.name === "fast") {
+					return makeTransport("fast", "echo", "pong-from-fast", undefined, () => fastListed.resolve());
+				}
+				if (entry.name === "slow") {
+					return makeTransport("slow", "ping", "pong-from-slow", {
+						arrived: slowInitArrived,
+						release: releaseSlow,
+					});
+				}
+				return makeTransport("slower", "ping", "pong-from-slower", {
+					arrived: slowerInitArrived,
+					release: releaseSlower,
+				});
+			},
+		});
+
+		const localToolExt: ExtensionFactory = (pi) => {
+			pi.registerTool({
+				name: "local_echo",
+				label: "Local Echo",
+				description: "Local non-MCP tool.",
+				parameters: Type.Object({}),
+				execute: async () => ({ content: [{ type: "text", text: "local-ok" }], details: {} }),
+			});
+		};
+
+		let toolsAfterSlowWait: string[] = [];
+		let toolsAfterListWait: string[] = [];
+		const beforeMcpExt: ExtensionFactory = (pi) => {
+			pi.on("tool_call", (event) => {
+				if (event.toolName !== "ipython") return;
+				const code = String(event.input.code ?? "");
+				if (code.includes("mcp__slow__ping")) slowCallEntered.resolve();
+				if (code.includes("tools.list(")) listCallEntered.resolve();
+			});
+		};
+		const afterMcpExt: ExtensionFactory = (pi) => {
+			pi.on("tool_call", (event) => {
+				if (event.toolName !== "ipython") return;
+				const code = String(event.input.code ?? "");
+				if (code.includes("mcp__slow__ping")) toolsAfterSlowWait = pi.getAllTools().map((tool) => tool.name);
+				if (code.includes("tools.list(")) toolsAfterListWait = pi.getAllTools().map((tool) => tool.name);
+			});
+		};
+
+		const { runtime, cell } = await host(false, [localToolExt, beforeMcpExt, mcpExt, afterMcpExt], null);
+		await Promise.all([fastListed.promise, slowInitArrived.promise, slowerInitArrived.promise]);
+
+		// Ordinary cell, non-MCP rlm.tools.call, and connected MCP server call must not wait on held servers.
+		const ordinary = await cell("1 + 1");
+		expect(ordinary.isError, text(ordinary)).toBe(false);
+		expect(text(ordinary).trim()).toBe("2");
+
+		const nonMcp = await cell('import rlm\nawait rlm.tools.call("local_echo", {})');
+		expect(nonMcp.isError, text(nonMcp)).toBe(false);
+		expect(text(nonMcp)).toContain("local-ok");
+
+		const connectedMcp = await cell('import rlm\nawait rlm.tools.call("mcp__fast__echo", {})');
+		expect(connectedMcp.isError, text(connectedMcp)).toBe(false);
+		expect(text(connectedMcp)).toContain("pong-from-fast");
+		expect(runtime.session.getCallableToolNames()).toContain("mcp__fast__echo");
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slow__ping");
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slower__ping");
+
+		// Naming a held server (including via `from rlm import tools`) waits only for that server, not other held servers.
+		const slowCall = cell('from rlm import tools\nawait tools.call("mcp__slow__ping", {})');
+		await slowCallEntered.promise;
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slow__ping");
+		releaseSlow.resolve();
+		const slowResult = await slowCall;
+		expect(toolsAfterSlowWait).toContain("mcp__slow__ping");
+		expect(toolsAfterSlowWait).not.toContain("mcp__slower__ping");
+		expect(slowResult.isError, text(slowResult)).toBe(false);
+		expect(text(slowResult)).toContain("pong-from-slow");
+
+		// rlm.tools.list() waits for all remaining connecting servers before executing.
+		const listCall = cell('import json, rlm\nprint(json.dumps([t["name"] for t in await rlm.tools.list()]))');
+		await listCallEntered.promise;
+		expect(runtime.session.getCallableToolNames()).not.toContain("mcp__slower__ping");
+		releaseSlower.resolve();
+		const listResult = await listCall;
+		expect(toolsAfterListWait).toContain("mcp__slower__ping");
+		expect(listResult.isError, text(listResult)).toBe(false);
+		const listedNames = JSON.parse(text(listResult).trim()) as string[];
+		expect(listedNames).toContain("mcp__slower__ping");
+		expect(listedNames).toContain("mcp__slow__ping");
+		expect(listedNames).toContain("mcp__fast__echo");
+		expect(listedNames).toContain("local_echo");
+	});
+
+	function createOfflineSkillFixture() {
+		const realUv = (process.env.PATH ?? "")
+			.split(delimiter)
+			.map((entry) => join(entry, process.platform === "win32" ? "uv.exe" : "uv"))
+			.find((candidate) => existsSync(candidate));
+		expect(realUv, "uv must be on PATH").toBeTruthy();
+
+		const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+		const dir = mkdtempSync(join(tmpdir(), "prime-proj-skill-e2e-"));
+		const homeDir = join(dir, "home");
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectDir = join(dir, "project");
+		const subDir = join(projectDir, "packages", "sub");
+		const otherDir = join(dir, "other");
+		const testVenv = join(dir, "test-venv");
+		const shimBin = join(dir, "shim-bin");
+		for (const p of [homeDir, agentDir, productDir, projectDir, subDir, otherDir, shimBin]) {
+			mkdirSync(p, { recursive: true });
+		}
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+
+		// Build a disposable venv inheriting the runtime venv's site-packages so real uv installs never mutate the shared venv.
+		const venvCreate = spawnSync(python, ["-m", "venv", "--without-pip", testVenv], {
+			encoding: "utf8",
+			timeout: 15_000,
+		});
+		expect(venvCreate.status, venvCreate.stderr).toBe(0);
+		const testVenvPython = join(
+			testVenv,
+			process.platform === "win32" ? "Scripts" : "bin",
+			process.platform === "win32" ? "python.exe" : "python",
+		);
+		const baseSiteRes = spawnSync(
+			python,
+			[
+				"-c",
+				"import site, pathlib, rlm; print(site.getsitepackages()[0]); print(pathlib.Path(rlm.__file__).resolve().parents[1])",
+			],
+			{ encoding: "utf8", timeout: 10_000 },
+		);
+		expect(baseSiteRes.status, baseSiteRes.stderr).toBe(0);
+		const testSiteRes = spawnSync(testVenvPython, ["-c", "import site; print(site.getsitepackages()[0])"], {
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		expect(testSiteRes.status, testSiteRes.stderr).toBe(0);
+		writeFileSync(join(testSiteRes.stdout.trim(), "_prime_runtime_base.pth"), `${baseSiteRes.stdout.trim()}\n`);
+
+		// Shim uv so `sync` keeps the disposable venv intact, `pip freeze` reads the real runtime venv's locked
+		// packages, and `pip install` runs real uv --offline against the disposable venv.
+		writeFileSync(
+			join(shimBin, "uv"),
+			`#!/bin/sh
+if [ "$1" = "sync" ]; then
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  exec "${realUv}" pip freeze --exclude-editable --python "${python}"
+fi
+if [ "$1" = "pip" ] && [ "$2" = "install" ]; then
+  shift 2
+  exec "${realUv}" pip install --offline "$@"
+fi
+exec "${realUv}" "$@"
+`,
+			{ mode: 0o700 },
+		);
+
+		const writeOfflineSkill = (
+			root: string,
+			name: string,
+			initSource: string,
+			options: { readonly layout?: "src" | "flat" } = {},
+		) => {
+			const importName = name.replaceAll("-", "_");
+			const layout = options.layout ?? "src";
+			const skillDir = join(root, name);
+			const pkgDir = layout === "src" ? join(skillDir, "src", importName) : join(skillDir, importName);
+			mkdirSync(pkgDir, { recursive: true });
+			writeFileSync(
+				join(skillDir, "SKILL.md"),
+				`---\nname: ${name}\ndescription: Offline Python skill ${name}\n---\nUse \`import ${importName}\`.\n`,
+			);
+			writeFileSync(
+				join(skillDir, "pyproject.toml"),
+				[
+					"[project]",
+					`name = ${JSON.stringify(name)}`,
+					'version = "0.1.0"',
+					'requires-python = ">=3.11"',
+					"",
+					"[build-system]",
+					"requires = []",
+					'build-backend = "_build"',
+					'backend-path = ["."]',
+				].join("\n"),
+			);
+			const editableRootExpr =
+				layout === "src"
+					? 'str((Path(__file__).parent / "src").resolve())'
+					: "str(Path(__file__).parent.resolve())";
+			writeFileSync(
+				join(skillDir, "_build.py"),
+				[
+					"from pathlib import Path",
+					"import zipfile",
+					`DIST = ${JSON.stringify(importName)}`,
+					`NAME = ${JSON.stringify(name)}`,
+					"def _write_meta(zf):",
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/METADATA", f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: 0.1.0\\n")',
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")',
+					'    zf.writestr(f"{DIST}-0.1.0.dist-info/RECORD", "")',
+					"def build_editable(wheel_directory, config_settings=None, metadata_directory=None):",
+					'    wheel = f"{DIST}-0.1.0-py3-none-any.whl"',
+					`    root = ${editableRootExpr}`,
+					'    with zipfile.ZipFile(Path(wheel_directory) / wheel, "w") as zf:',
+					'        zf.writestr(f"{DIST}.pth", root + "\\n")',
+					"        _write_meta(zf)",
+					"    return wheel",
+				].join("\n"),
+			);
+			writeFileSync(join(pkgDir, "__init__.py"), initSource);
+			return skillDir;
+		};
+
+		// User skill (installed editable by kernel setup).
+		writeOfflineSkill(
+			join(agentDir, "skills"),
+			"shared-skill",
+			'class SharedBox:\n    ORIGIN = "user"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return "from-user"\n',
+		);
+
+		// Project skills (never installed by kernel setup).
+		const projOnlyDir = writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"proj-only",
+			'import dill\nclass ProjBox:\n    ORIGIN = "project-only"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return f"from-project-only:{bool(dill.dumps(1))}"\n',
+		);
+		const flatSkillDir = writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"flat-skill",
+			'def value():\n    return "from-flat-project"\n',
+			{ layout: "flat" },
+		);
+		writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"shared-skill",
+			'class SharedBox:\n    ORIGIN = "project"\n    def __init__(self, v):\n        self.v = v\ndef value():\n    return "from-project"\n',
+		);
+		writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"mcp",
+			'SHADOWED_BY_PROJECT = True\ndef value():\n    return "fake-mcp"\n',
+		);
+		writeOfflineSkill(
+			join(projectDir, ".agents", "skills"),
+			"needs-missing-pkg",
+			"import definitely_missing_pkg_xyz\n",
+		);
+
+		const runSetup = () => {
+			new ProjectTrustStore(agentDir).set(projectDir, true);
+			const res = spawnSync(process.execPath, [cliEntry, "kernel", "setup"], {
+				cwd: projectDir,
+				env: {
+					...process.env,
+					HOME: homeDir,
+					PATH: `${shimBin}${delimiter}${process.env.PATH ?? ""}`,
+					[ENV_AGENT_DIR]: agentDir,
+					[ENV_PRODUCT_HOME]: productDir,
+					[venvVariable]: testVenv,
+					[pythonVariable]: undefined,
+				},
+				encoding: "utf8",
+				timeout: 30_000,
+			});
+			expect(res.status, res.stderr).toBe(0);
+		};
+
+		const runCell = async (opts: {
+			cwd: string;
+			trusted: boolean;
+			code: string;
+			customPython?: string;
+			sessionId?: string;
+			sessionPath?: string;
+			mode?: "create" | "reopen";
+		}) => {
+			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv(ENV_PRODUCT_HOME, productDir);
+			vi.stubEnv(venvVariable, testVenv);
+			if (opts.customPython) vi.stubEnv(pythonVariable, opts.customPython);
+			else vi.stubEnv(pythonVariable, undefined);
+			new ProjectTrustStore(agentDir).set(projectDir, opts.trusted);
+			const faux = fauxProvider();
+			const modelRuntime = await ModelRuntime.create({
+				authPath: join(dir, "auth.json"),
+				modelsPath: join(dir, "models.json"),
+			});
+			modelRuntime.registerNativeProvider(faux.provider);
+			const sessionId = opts.sessionId ?? randomUUID();
+			const opened = await openHostedSession({
+				descriptor: {
+					activeSessionId: sessionId,
+					cwd: opts.cwd,
+					sessionPath: opts.sessionPath ?? join(productDir, "sessions", `${sessionId}.jsonl`),
+				},
+				agentDir,
+				modelRuntime,
+				mode: opts.mode ?? "create",
+				selection: { model: faux.getModel() },
+			});
+			try {
+				faux.setResponses([
+					fauxAssistantMessage(fauxToolCall("ipython", { code: opts.code }), { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await opened.session.prompt("run skill check");
+				return opened.session.messages.findLast((m): m is ToolResultMessage => m.role === "toolResult")!;
+			} finally {
+				await opened.close("restart");
+			}
+		};
+
+		const dispose = () => rmSync(dir, { recursive: true, force: true });
+
+		return { productDir, projectDir, subDir, otherDir, projOnlyDir, flatSkillDir, runSetup, runCell, dispose };
+	}
+
+	describe("AC-7: project skills without kernel setup", () => {
+		let fixture: ReturnType<typeof createOfflineSkillFixture>;
+		beforeAll(() => {
+			fixture = createOfflineSkillFixture();
+		});
+		afterAll(() => {
+			fixture?.dispose();
+		});
+
+		it("AC-7: trusted project skills (src and flat) import without setup, keep runtime packages ahead, and report missing deps plainly", async () => {
+			const trustedRoot = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				code: `import mcp, proj_only, flat_skill, rlm, sys
+from pathlib import Path
+proj_src = str((Path(${JSON.stringify(fixture.projOnlyDir)}) / "src").resolve())
+flat_root = str(Path(${JSON.stringify(fixture.flatSkillDir)}).resolve())
+runtime_root = str(Path(rlm.__file__).resolve().parents[1])
+resolved_path = [str(Path(p).resolve()) if p else "" for p in sys.path]
+site_idx = max(i for i, p in enumerate(resolved_path) if Path(p).name in ("site-packages", "dist-packages"))
+runtime_idx = resolved_path.index(runtime_root)
+proj_idx = resolved_path.index(proj_src)
+flat_idx = resolved_path.index(flat_root)
+mcp_shadowed = getattr(mcp, "SHADOWED_BY_PROJECT", False)
+try:
+    import needs_missing_pkg
+    missing_err = "unexpected"
+except ModuleNotFoundError as exc:
+    missing_err = f"{exc.name}|{exc}"
+f"{proj_only.value()}|{flat_skill.value()}|{mcp_shadowed}|{site_idx < runtime_idx < flat_idx < proj_idx}|{missing_err}"`,
+			});
+			expect(trustedRoot.isError, text(trustedRoot)).toBe(false);
+			expect(text(trustedRoot)).toContain(
+				"from-project-only:True|from-flat-project|False|True|definitely_missing_pkg_xyz|",
+			);
+			expect(text(trustedRoot)).not.toContain("not installed in the kernel environment");
+		});
+
+		it("AC-7: trusted subdirectory discovers ancestor project skills without setup", async () => {
+			const trustedSub = await fixture.runCell({
+				cwd: fixture.subDir,
+				trusted: true,
+				code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+			});
+			expect(trustedSub.isError, text(trustedSub)).toBe(false);
+			expect(text(trustedSub)).toContain("from-project-only:True|from-flat-project");
+		});
+
+		it("AC-7: custom interpreter loads trusted project skills from sys.path without setup", async () => {
+			const customInterp = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				customPython: python,
+				code: "import proj_only, flat_skill\nf'{proj_only.value()}|{flat_skill.value()}'",
+			});
+			expect(customInterp.isError, text(customInterp)).toBe(false);
+			expect(text(customInterp)).toContain("from-project-only:True|from-flat-project");
+		});
+
+		it("AC-7: untrusted sessions add no project paths and refuse project-only skills", async () => {
+			const untrusted = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: false,
+				code: `import sys
+from pathlib import Path
+proj_src = str((Path(${JSON.stringify(fixture.projOnlyDir)}) / "src").resolve())
+in_path = any(p and str(Path(p).resolve()) == proj_src for p in sys.path)
+try:
+    import proj_only
+    imported = "unexpected"
+except ModuleNotFoundError:
+    imported = "blocked"
+f"{in_path}|{imported}"`,
+			});
+			expect(untrusted.isError, text(untrusted)).toBe(false);
+			expect(text(untrusted)).toContain("False|blocked");
+		});
+	});
+
+	describe("AC-7: project skills after kernel setup", () => {
+		let fixture: ReturnType<typeof createOfflineSkillFixture>;
+		beforeAll(() => {
+			fixture = createOfflineSkillFixture();
+			fixture.runSetup();
+		});
+		afterAll(() => {
+			fixture?.dispose();
+		});
+
+		it("AC-7: trusted project skill overrides installed user skill and revives saved project instances across reopen", async () => {
+			const sessionId = randomUUID();
+			const sessionPath = join(fixture.productDir, "sessions", `${sessionId}.jsonl`);
+			const inProject = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				sessionId,
+				sessionPath,
+				mode: "create",
+				code: `import shared_skill, proj_only
+pbox = proj_only.ProjBox(1)
+sbox = shared_skill.SharedBox(2)
+f"{shared_skill.value()}|{proj_only.value()}|{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}"`,
+			});
+			expect(inProject.isError, text(inProject)).toBe(false);
+			expect(text(inProject)).toContain("from-project|from-project-only:True|project-only:1|project:2");
+
+			const afterRestart = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: true,
+				sessionId,
+				sessionPath,
+				mode: "reopen",
+				code: `import os, proj_only, shared_skill
+env_leaked = "PI_AGENT_KERNEL_PROJECT_SKILL_PATHS" in os.environ
+f"{pbox.ORIGIN}:{pbox.v}|{sbox.ORIGIN}:{sbox.v}|{isinstance(pbox, proj_only.ProjBox)}|{isinstance(sbox, shared_skill.SharedBox)}|{env_leaked}"`,
+			});
+			expect(afterRestart.isError, text(afterRestart)).toBe(false);
+			expect(text(afterRestart)).not.toContain("Failed to revive");
+			expect(text(afterRestart)).toContain("project-only:1|project:2|True|True|False");
+		});
+
+		it("AC-7: outside the project the installed user skill wins and project-only skills are absent", async () => {
+			const elsewhere = await fixture.runCell({
+				cwd: fixture.otherDir,
+				trusted: true,
+				code: `import shared_skill
+try:
+    import proj_only
+    p = "leaked"
+except ModuleNotFoundError:
+    p = "absent"
+f"{shared_skill.value()}|{p}"`,
+			});
+			expect(elsewhere.isError, text(elsewhere)).toBe(false);
+			expect(text(elsewhere)).toContain("from-user|absent");
+		});
+
+		it("AC-7: untrusted session inside the project falls back to installed user skill and blocks project-only skills", async () => {
+			const untrusted = await fixture.runCell({
+				cwd: fixture.projectDir,
+				trusted: false,
+				code: `import shared_skill
+try:
+    import proj_only
+    p = "unexpected"
+except ModuleNotFoundError:
+    p = "blocked"
+f"{shared_skill.value()}|{p}"`,
+			});
+			expect(untrusted.isError, text(untrusted)).toBe(false);
+			expect(text(untrusted)).toContain("from-user|blocked");
+		});
 	});
 });

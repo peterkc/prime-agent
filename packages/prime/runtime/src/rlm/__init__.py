@@ -526,9 +526,45 @@ class _HarnessProxy:
 _harness_state = _HarnessProxy()
 
 
+_List = list
+
+
+class _ToolsNamespace:
+    async def list(self) -> _List[dict[str, Any]]:
+        reply = await host_request("tool.list")
+        found = reply.get("tools")
+        return found if isinstance(found, _List) else []
+
+    async def call(self, name: str, args: dict[str, Any] | None = None) -> Any:
+        if not isinstance(name, str) or not name:
+            raise ValueError("Tool name must be a non-empty string")
+        if args is not None and not isinstance(args, dict):
+            raise TypeError("Tool arguments must be a dict")
+        reply = await host_request("tool.call", {"name": name, "args": {} if args is None else args})
+        if reply.get("hasValue"):
+            return reply.get("value")
+        return reply.get("text", "")
+
+    def __getitem__(self, name: str) -> Any:
+        async def _invoke(**kwargs: Any) -> Any:
+            return await self.call(name, kwargs)
+
+        _invoke.__name__ = name
+        return _invoke
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self[name]
+
+
+tools = _ToolsNamespace()
+
+
 class _RLMNamespace:
     harness = _harness_state
     get_harness_state = staticmethod(get_harness_state)
+    tools = tools
 
     async def spawn(
         self,
@@ -612,6 +648,7 @@ __all__ = [
     "progress_note",
     "rlm",
     "spawn",
+    "tools",
 ]
 
 # Lazily re-export the generic MCP error type. Kept lazy so `import rlm` never

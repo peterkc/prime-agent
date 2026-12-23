@@ -70,7 +70,7 @@ import {
 	type SnapshotResult,
 } from "./state-snapshot.ts";
 
-const REPL_PROTOCOL_VERSION = 3;
+const REPL_PROTOCOL_VERSION = 4;
 const READY_TIMEOUT_MS = 30_000;
 const REPAIR_STEP_TIMEOUT_MS = 30_000;
 // Runtime-minted host-request ids never repeat; the bound only guards a
@@ -152,7 +152,7 @@ interface ActiveExecution {
 	reject: (error: Error) => void;
 }
 
-// Complete event vocabulary of protocol version 2 (see packages/prime/runtime/src/rlm/repl.md).
+// Complete event vocabulary of protocol version 4 (see packages/prime/runtime/src/rlm/repl.md).
 // The version handshake is exact, so an unknown kind is corruption, not a newer runtime.
 const PROTOCOL_EVENT_KINDS = new Set([
 	"ready",
@@ -898,7 +898,10 @@ export class ReplKernelManager {
 			return;
 		}
 		if (type === "host_request") {
-			if (typeof event.id === "string") this.startHostRequest(event.id, event.data);
+			if (typeof event.id === "string") {
+				const cellId = typeof event.cell_id === "string" ? event.cell_id : undefined;
+				this.startHostRequest(event.id, event.data, cellId);
+			}
 			return;
 		}
 
@@ -1151,6 +1154,7 @@ export class ReplKernelManager {
 
 		try {
 			this.activeExecution = execution;
+			opts.onExecutionStart?.(requestId);
 			opts.signal?.addEventListener("abort", onAbort, { once: true });
 			if (opts.signal?.aborted) {
 				onAbort();
@@ -1356,7 +1360,7 @@ export class ReplKernelManager {
 		}
 	}
 
-	private startHostRequest(requestId: string, data: unknown): void {
+	private startHostRequest(requestId: string, data: unknown, cellId?: string): void {
 		if (this.handledHostRequestIds.has(requestId)) {
 			return;
 		}
@@ -1369,7 +1373,7 @@ export class ReplKernelManager {
 
 		const task = (async () => {
 			try {
-				const result = await this.handleHostRequest(data);
+				const result = await this.handleHostRequest(data, cellId);
 				try {
 					await this.writeLine({ type: "host_reply", id: requestId, data: { status: "ok", result } });
 				} catch (replyError) {
@@ -1398,7 +1402,7 @@ export class ReplKernelManager {
 		});
 	}
 
-	private async handleHostRequest(data: unknown): Promise<Record<string, unknown>> {
+	private async handleHostRequest(data: unknown, cellId?: string): Promise<Record<string, unknown>> {
 		if (!isRecord(data)) {
 			throw new Error("host request payload must be an object");
 		}
@@ -1414,7 +1418,12 @@ export class ReplKernelManager {
 		// the in-flight execution; detached spawns (asyncio.create_task) fire after
 		// the scheduling cell goes idle, so fall back to that last cell's source.
 		const cellSourceCode = capCellSourceCode(this.activeExecution?.code ?? this.lastCellCode);
-		return handler({ ...data, cellSourceCode });
+		const isActiveCell =
+			cellId !== undefined &&
+			this.activeExecution !== undefined &&
+			!this.activeExecution.settled &&
+			this.activeExecution.requestId === cellId;
+		return handler({ ...data, cellSourceCode }, { cellId, isActiveCell });
 	}
 
 	private async interrupt(): Promise<void> {

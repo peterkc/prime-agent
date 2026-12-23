@@ -1,11 +1,13 @@
 import { existsSync, readFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
 	ENV_PREFIX,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ExtensionToolContext,
 	locationEnvironment,
+	type RegisteredMcpServer,
 	type ResolvedLocations,
 	resolveLocations,
 	type ToolDefinition,
@@ -24,16 +26,23 @@ import {
 	raceStartupWithAbort,
 } from "./kernel/shared.ts";
 import { manifestPathIn, snapshotPathIn } from "./kernel/state-snapshot.ts";
-import { kernelSetupHint } from "./kernel-setup.ts";
+import { detectPythonSkills, kernelSetupHint, type PythonSkillSpec, pythonSkillSetupHint } from "./kernel-setup.ts";
 import { registerNetworkHooks } from "./network.ts";
 import { spawnHidden, waitForChildProcess } from "./utils/child-process.ts";
 
 const schema = Type.Object({
 	code: Type.String({ description: "Python code to execute in the persistent Python REPL." }),
 });
-const bootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
+const baseBootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+const excludedKernelTools = new Set(["ipython", "codemode"]);
+
+function resultText(content: readonly (TextContent | ImageContent)[]): string {
+	return content
+		.map((block) => (block.type === "text" ? block.text : `[image omitted: ${block.mimeType}]`))
+		.join("\n");
+}
 
 interface IpythonDetails {
 	readonly status: ExecuteResult["status"];
@@ -46,6 +55,8 @@ class IpythonKernelProvisioner {
 	private readonly locations: ResolvedLocations;
 	private readonly sessionId: string;
 	private readonly hostHandlers: HostRequestHandlers;
+	private readonly getSkills: () => PythonSkillSpec[];
+	private readonly isProjectTrusted: () => boolean;
 	private readonly snapshotDir: string | undefined;
 	private readonly startupAbort = new AbortController();
 	private managerPromise?: Promise<ReplKernelManager>;
@@ -54,11 +65,26 @@ class IpythonKernelProvisioner {
 	private restoreNotice = "";
 	private replacingKernel = false;
 	private stopping = false;
+	private readonly activeCells = new Map<
+		string,
+		{ readonly ctx: ExtensionToolContext; readonly abort: AbortController }
+	>();
 
-	constructor(ctx: ExtensionContext, hostHandlers: HostRequestHandlers | undefined) {
+	constructor(
+		ctx: ExtensionContext,
+		hostHandlers: HostRequestHandlers | undefined,
+		getSkills: () => PythonSkillSpec[],
+		getMcpServers?: () => readonly RegisteredMcpServer[],
+	) {
 		this.cwd = ctx.cwd;
 		this.locations = resolveLocations();
-		this.hostHandlers = { ...hostHandlers, ...mcpHostHandlers(ctx, this.locations.agent.path) };
+		this.getSkills = getSkills;
+		this.isProjectTrusted = () => ctx.isProjectTrusted();
+		this.hostHandlers = {
+			...hostHandlers,
+			...mcpHostHandlers(ctx, this.locations.agent.path, getMcpServers),
+			...this.toolHostHandlers(),
+		};
 		this.sessionId = ctx.sessionManager.getSessionId();
 		// Session headers are loaded from disk; reject path-like IDs before joining.
 		this.snapshotDir =
@@ -146,6 +172,21 @@ class IpythonKernelProvisioner {
 		}
 		if (signal.aborted) throw new Error("Python kernel is shutting down");
 		const shellPath = resolveKernelBashShell();
+		const discoveredSkills = this.getSkills();
+		const skillNames = discoveredSkills.map((skill) => skill.importName);
+		const extraPaths = this.isProjectTrusted()
+			? discoveredSkills.filter((skill) => skill.scope === "project").map((skill) => skill.packageRoot)
+			: [];
+		const setupHint = pythonSkillSetupHint(this.locations);
+		const bootstrapCode =
+			skillNames.length === 0
+				? baseBootstrapCode
+				: [
+						baseBootstrapCode,
+						"from rlm.skill import prepare_skills as _prime_prepare_skills",
+						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)})`,
+						"del _prime_prepare_skills",
+					].join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
 		const manager = new ReplKernelManager({
 			orphanJournalParent: this.locations.kernelJournals,
@@ -160,6 +201,7 @@ class IpythonKernelProvisioner {
 				RLM_SESSION_DIR: this.snapshotDir,
 				RLM_HARNESS_STATE_DIR: undefined,
 				RLM_MAX_DEPTH: undefined,
+				PI_AGENT_KERNEL_PROJECT_SKILL_PATHS: extraPaths.length > 0 ? JSON.stringify(extraPaths) : undefined,
 				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
 				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
 				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),
@@ -214,6 +256,81 @@ class IpythonKernelProvisioner {
 			if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
 			throw error;
 		}
+	}
+
+	async runActiveCell<T>(
+		ctx: ExtensionToolContext,
+		signal: AbortSignal | undefined,
+		run: (onExecutionStart: (requestId: string) => void) => Promise<T>,
+	): Promise<T> {
+		const abort = new AbortController();
+		const onOuterAbort = () => abort.abort(signal?.reason);
+		if (signal?.aborted) abort.abort(signal.reason);
+		else signal?.addEventListener("abort", onOuterAbort, { once: true });
+		let registeredId: string | undefined;
+		try {
+			return await run((requestId) => {
+				registeredId = requestId;
+				this.activeCells.set(requestId, { ctx, abort });
+			});
+		} finally {
+			signal?.removeEventListener("abort", onOuterAbort);
+			if (registeredId !== undefined) this.activeCells.delete(registeredId);
+			abort.abort(new Error("Python cell ended"));
+		}
+	}
+
+	private toolHostHandlers(): HostRequestHandlers {
+		const callableTools = (ctx: ExtensionToolContext) =>
+			ctx.tools.filter((tool) => !excludedKernelTools.has(tool.name));
+		const activeCellFor = (context: { readonly cellId?: string; readonly isActiveCell: boolean } | undefined) => {
+			if (!context?.isActiveCell || !context.cellId) return undefined;
+			return this.activeCells.get(context.cellId);
+		};
+		return {
+			"tool.list": async (_payload, context) => {
+				const active = activeCellFor(context);
+				if (!active) {
+					throw new Error("Tool listing from Python requires their originating cell to be active");
+				}
+				return {
+					tools: callableTools(active.ctx).map(({ name, description, parameters }) => ({
+						name,
+						description,
+						parameters,
+					})),
+				};
+			},
+			"tool.call": async (payload, context) => {
+				const active = activeCellFor(context);
+				if (!active) {
+					throw new Error("Tool calls from Python require their originating cell to be active");
+				}
+				const { name, args } = payload;
+				if (typeof name !== "string" || !name) {
+					throw new Error("Tool name must be a non-empty string");
+				}
+				if (!isRecord(args)) {
+					throw new Error("Tool arguments must be an object");
+				}
+				if (excludedKernelTools.has(name)) {
+					throw new Error(`Tool "${name}" cannot be called from Python`);
+				}
+				const tool = callableTools(active.ctx).find((candidate) => candidate.name === name);
+				if (!tool) {
+					throw new Error(`Tool "${name}" is not available`);
+				}
+				const outcome = await active.ctx.executeTool(name, args, { signal: active.abort.signal });
+				const text = resultText(outcome.result.content);
+				if (outcome.isError) {
+					throw new Error(text || `Tool "${name}" failed`);
+				}
+				if (tool.outputSchema && outcome.result.structuredContent !== undefined) {
+					return { hasValue: true, value: outcome.result.structuredContent, text };
+				}
+				return { hasValue: false, text };
+			},
+		};
 	}
 
 	takeRestoreNotice(): string {
@@ -275,6 +392,15 @@ function imageBlocksFromAttachments(attachments: readonly KernelAttachment[] | u
 		.map((attachment) => ({ type: "image", data: attachment.data, mimeType: attachment.mimeType }));
 }
 
+const TOOLS_LIST_CALL = /\btools\s*\.\s*list\s*\(/;
+const MCP_TOOL_NAME = /\bmcp__[\w-]+/g;
+
+function getPythonToolReach(code: unknown): "all" | readonly string[] {
+	if (typeof code !== "string") return [];
+	if (TOOLS_LIST_CALL.test(code)) return "all";
+	return code.match(MCP_TOOL_NAME) ?? [];
+}
+
 function createIpythonToolDefinition(
 	getProvisioner: (ctx: ExtensionContext) => IpythonKernelProvisioner,
 	hostHandlers: HostRequestHandlers | undefined,
@@ -284,8 +410,9 @@ function createIpythonToolDefinition(
 		label: "ipython",
 		executionMode: "sequential",
 		parameters: schema,
+		reachesTools: (input) => getPythonToolReach(input.code),
 		description:
-			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
+			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Use await rlm.tools.list() and await rlm.tools.call(name, args) to call registered tools. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers
 				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send. Use await rlm_heartbeat.list() and rlm_heartbeat.create(instruction, interval=...) to manage recurring checks."
 				: "Daemon host services such as subagents are unavailable."),
@@ -323,7 +450,9 @@ function createIpythonToolDefinition(
 			}
 			let result: ExecuteResult;
 			try {
-				result = await manager.execute(params.code, { signal, onStream });
+				result = await provisioner.runActiveCell(ctx, signal, (onExecutionStart) =>
+					manager.execute(params.code, { signal, onStream, onExecutionStart }),
+				);
 			} catch (error) {
 				const notice = manager.takeSnapshotPreservationNotice();
 				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
@@ -355,13 +484,29 @@ function createIpythonToolDefinition(
 	};
 }
 
+function sessionPythonSkills(pi: ExtensionAPI): PythonSkillSpec[] {
+	const skills: Array<{ name: string; baseDir: string; scope?: "user" | "project" | "temporary" }> = [];
+	for (const command of pi.getCommands()) {
+		if (command.source !== "skill" || !command.name.startsWith("skill:")) continue;
+		const baseDir = command.sourceInfo.path ? dirname(command.sourceInfo.path) : command.sourceInfo.baseDir;
+		if (!baseDir) continue;
+		skills.push({ name: command.name.slice("skill:".length), baseDir, scope: command.sourceInfo.scope });
+	}
+	return detectPythonSkills(skills);
+}
+
 export default function ipython(pi: ExtensionAPI, hostHandlers?: HostRequestHandlers): void {
 	registerNetworkHooks(pi);
 	let provisioner: IpythonKernelProvisioner | undefined;
 	let stopped = false;
 	function getProvisioner(ctx: ExtensionContext): IpythonKernelProvisioner {
 		if (stopped) throw new Error("Python kernel is shutting down");
-		provisioner ??= new IpythonKernelProvisioner(ctx, hostHandlers);
+		provisioner ??= new IpythonKernelProvisioner(
+			ctx,
+			hostHandlers,
+			() => sessionPythonSkills(pi),
+			() => pi.getMcpServers(),
+		);
 		return provisioner;
 	}
 	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));

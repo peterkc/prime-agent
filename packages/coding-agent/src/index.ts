@@ -273,6 +273,11 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
+export {
+	type ResolveProjectTrustedOptions,
+	resolveProjectTrusted,
+} from "./core/project-trust.ts";
+export { ConfigValueResolutionError } from "./core/resolve-config-value.ts";
 export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
 export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
 // SDK for programmatic usage
@@ -441,7 +446,12 @@ export {
 export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
 export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
 export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
-export { loadMcpConfig } from "./extensions/mcp/config.ts";
+export {
+	loadMcpConfig,
+	mcpNamespace,
+	resolveMcpOAuthClientSecretAsync,
+	resolveMcpServerConfigValuesAsync,
+} from "./extensions/mcp/config.ts";
 export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
 export { createMcpAuthProvider, McpOAuthCredentialStore } from "./extensions/mcp/oauth.ts";
 export { createToolSearchExtension } from "./extensions/tool-search/index.ts";

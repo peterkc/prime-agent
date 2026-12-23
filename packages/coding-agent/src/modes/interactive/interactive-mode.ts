@@ -4568,6 +4568,7 @@ export class InteractiveMode {
 	 * repaint the final frame while the process is exiting.
 	 */
 	private isShuttingDown = false;
+	private isSuspended = false;
 	private terminalLost = false;
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
@@ -4699,7 +4700,7 @@ export class InteractiveMode {
 	private registerSignalHandlers(): void {
 		this.unregisterSignalHandlers();
 
-		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP", "SIGINT"];
 		// Without a listener, a console Ctrl+Break ends the process without running any JavaScript,
 		// leaving the alternate screen, mouse reporting and keyboard modes on (#12133). Raw mode does
 		// not block it, and a console child calling GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) on a
@@ -4708,6 +4709,7 @@ export class InteractiveMode {
 
 		for (const signal of signals) {
 			const handler = () => {
+				if (signal === "SIGINT" && this.isSuspended) return;
 				// SIGHUP no longer hard-exits: graceful shutdown emits session_shutdown
 				// first, then attempts terminal restore. A genuinely dead terminal
 				// surfaces as EIO, which the stream error handler turns into a bounded
@@ -4759,11 +4761,13 @@ export class InteractiveMode {
 
 		// Ignore SIGINT while suspended so Ctrl+C in the terminal does not
 		// kill the backgrounded process. The handler is removed on resume.
+		this.isSuspended = true;
 		const ignoreSigint = () => {};
 		process.on("SIGINT", ignoreSigint);
 
 		// Set up handler to restore TUI when resumed
 		process.once("SIGCONT", () => {
+			this.isSuspended = false;
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
 			this.ui.start();
@@ -4778,6 +4782,7 @@ export class InteractiveMode {
 			// Send SIGTSTP to process group (pid=0 means all processes in group)
 			process.kill(0, "SIGTSTP");
 		} catch (error) {
+			this.isSuspended = false;
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
 			throw error;

@@ -3,7 +3,7 @@
 `python -m rlm.repl` starts a CPython REPL runtime that executes code cells in
 one persistent `__main__` namespace on a single asyncio event loop. The wire
 format is newline-delimited JSON: one object per line, UTF-8, no other framing.
-The current protocol version is `3`; the runtime announces it in the `ready`
+The current protocol version is `4`; the runtime announces it in the `ready`
 event.
 
 ## Channels
@@ -44,7 +44,7 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
 
 ## Events
 
-- `{"event":"ready","protocol":3,"python":"3.13.11"}` — sent once at startup;
+- `{"event":"ready","protocol":4,"python":"3.13.11"}` — sent once at startup;
   the handshake. No banner precedes it.
 - `{"event":"stdout"|"stderr","id":str|null,"text":str}` — captured output.
   `id` is the cell whose Python execution context performed the write; asyncio
@@ -65,9 +65,14 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   `ValueError` in the calling cell. `id` rides task
   context: an asyncio task spawned by a cell keeps that cell's id even after
   the cell finishes; user threads emit `null`.
-- `{"event":"host_request","id":str,"data":{...}}` — one typed request from
-  runtime code to the host; the host answers with a `host_reply` request
-  carrying the same id. `data` is subject to the same encoding cap as a
+- `{"event":"host_request","id":str,"cell_id":str|null,"data":{...}}` — one typed request from
+  runtime code to the host; `cell_id` rides task context (like `display` `id`), so
+  an asyncio task spawned by a cell keeps its originating cell's ID even after that
+  cell finishes, while user threads emit `null`. Hosts enforcing cell-scoped handlers
+  such as `tool.list` and `tool.call` must verify `cell_id` against the currently
+  active, unsettled cell rather than treating a non-null `cell_id` as proof of an
+  active cell. The host answers with a `host_reply`
+  request carrying the same `id`. `data` is subject to the same encoding cap as a
   `display` payload: `host_request()` raises `ValueError` in the calling cell
   instead of sending an oversized request.
 - `{"event":"error","id":str|null,"ename":str,"evalue":str,"traceback":[str,...]}`

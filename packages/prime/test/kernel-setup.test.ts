@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const entry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -151,5 +151,177 @@ describe("kernel setup", () => {
 		expect(result.stdout + result.stderr).not.toMatch(/kernel setup|uv is missing|install.*uv/i);
 		expect(existsSync(log)).toBe(false);
 		expect(existsSync(join(dir, "home", ".pi-agent", "kernel-venv"))).toBe(false);
+	});
+
+	function seedPythonSkill(skillsRoot: string, name: string, returnValue: string) {
+		const importName = name.replaceAll("-", "_");
+		const skillDir = join(skillsRoot, name);
+		mkdirSync(join(skillDir, "src", importName), { recursive: true });
+		writeFileSync(
+			join(skillDir, "SKILL.md"),
+			`---\nname: ${name}\ndescription: Fixture Python skill ${name}\n---\nUse \`import ${importName}\`.\n`,
+		);
+		writeFileSync(
+			join(skillDir, "pyproject.toml"),
+			`[project]\nname = "${name}"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n\n[build-system]\nrequires = ["hatchling==1.33.0"]\nbuild-backend = "hatchling.build"\n\n[tool.hatch.build.targets.wheel]\npackages = ["src/${importName}"]\n`,
+		);
+		writeFileSync(
+			join(skillDir, "src", importName, "__init__.py"),
+			`def ping() -> str:\n    return ${JSON.stringify(returnValue)}\n`,
+		);
+		return skillDir;
+	}
+
+	function uvRecorderStub(callsLog: string, constraintsCopy: string, extraBody = "") {
+		writeFileSync(
+			join(path, "uv"),
+			`#!/bin/sh
+printf '%s\\n' "$*" >> "${callsLog}"
+if [ "$1" = "sync" ]; then
+  /bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+  : > "$UV_PROJECT_ENVIRONMENT/bin/python"
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  printf 'dill==0.4.1\\nmcp==2.0.0\\ntyro==0.9.0\\n'
+  exit 0
+fi
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--constraints" ]; then
+    /bin/cp "$arg" "${constraintsCopy}"
+  fi
+  prev="$arg"
+done
+${extraBody}
+exit 0
+`,
+			{ mode: 0o700 },
+		);
+	}
+
+	it("AC-7: kernel setup installs only user skills with locked constraints and skips project skills even when trusted", () => {
+		const homeDir = join(dir, "home");
+		const agentDir = join(dir, "agent");
+		const productDir = join(dir, "product");
+		const projectA = join(dir, "project-a");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		mkdirSync(projectA, { recursive: true });
+
+		// User skills: agentDir/skills, ~/.agents/skills, relative settings path, and a disabled skill via ! pattern.
+		const userSkill = seedPythonSkill(join(agentDir, "skills"), "sample-tool", "from-user");
+		const agentsSkill = seedPythonSkill(join(homeDir, ".agents", "skills"), "agents-tool", "from-agents");
+		const customSkill = seedPythonSkill(join(agentDir, "extra-skills"), "settings-tool", "from-settings");
+		const disabledSkill = seedPythonSkill(join(agentDir, "skills"), "disabled-tool", "disabled");
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ skills: ["./extra-skills", "!skills/disabled-tool"] }),
+		);
+
+		// Project skills (both .prime/agent/skills and .agents/skills) in a trusted project with an approving hook.
+		const projectOverride = seedPythonSkill(join(projectA, ".prime", "agent", "skills"), "sample-tool", "from-a");
+		const projectOnly = seedPythonSkill(join(projectA, ".agents", "skills"), "proj-a-tool", "from-a");
+		new ProjectTrustStore(agentDir).set(projectA, true);
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "trust-policy.js"),
+			'export default function (pi) { pi.on("project_trust", () => ({ trusted: "yes" })); }\n',
+		);
+
+		uvRecorderStub(callsLog, constraintsCopy);
+
+		const result = spawnSync(process.execPath, [entry, "kernel", "setup"], {
+			cwd: projectA,
+			env: {
+				...process.env,
+				HOME: homeDir,
+				PATH: path,
+				[ENV_AGENT_DIR]: agentDir,
+				[ENV_PRODUCT_HOME]: productDir,
+				[venvVariable]: join(dir, "test-venv"),
+			},
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		expect(result.status, result.stderr).toBe(0);
+		const calls = readFileSync(callsLog, "utf8");
+		expect(calls).toContain(`--editable ${userSkill}`);
+		expect(calls).toContain(`--editable ${agentsSkill}`);
+		expect(calls).toContain(`--editable ${customSkill}`);
+		expect(calls).not.toContain(disabledSkill);
+		expect(calls).not.toContain(projectOverride);
+		expect(calls).not.toContain(projectOnly);
+		expect(calls).not.toContain("--target");
+		expect(calls).not.toContain("--excludes");
+		expect(calls).toContain("--constraints");
+		expect(readFileSync(constraintsCopy, "utf8")).toContain("mcp==2.0.0");
+		expect(existsSync(join(productDir, "project-skills"))).toBe(false);
+	});
+
+	it("AC-7: kernel setup does not load user extensions and formats empty freeze stderr", () => {
+		const agentDir = join(dir, "agent");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		const ranMarker = join(dir, "extension-ran");
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		// If kernel setup loaded extensions, this would both write ranMarker and hang the process on a ref'd timer.
+		writeFileSync(
+			join(agentDir, "extensions", "keepalive.js"),
+			`import { writeFileSync } from "node:fs"; export default function () { writeFileSync(${JSON.stringify(ranMarker)}, "ran"); setInterval(() => {}, 60000); }\n`,
+		);
+		uvRecorderStub(callsLog, constraintsCopy);
+
+		const ok = cli(["kernel", "setup"], join(dir, "test-venv"));
+		expect(ok.error).toBeUndefined();
+		expect(ok.status, ok.stderr).toBe(0);
+		expect(existsSync(ranMarker)).toBe(false);
+
+		// Empty stderr on uv pip freeze failure falls back to exit code instead of blank detail.
+		seedPythonSkill(join(agentDir, "skills"), "freeze-check", "ok");
+		writeFileSync(
+			join(path, "uv"),
+			`#!/bin/sh
+if [ "$1" = "sync" ]; then
+  /bin/mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+  : > "$UV_PROJECT_ENVIRONMENT/bin/python"
+  exit 0
+fi
+if [ "$1" = "pip" ] && [ "$2" = "freeze" ]; then
+  exit 7
+fi
+exit 0
+`,
+			{ mode: 0o700 },
+		);
+		const freezeFailed = cli(["kernel", "setup"], join(dir, "test-venv"));
+		expect(freezeFailed.status).toBe(1);
+		expect(freezeFailed.stderr).toContain("uv exited with code 7");
+	});
+
+	it("AC-7: kernel setup tries every discovered Python skill and exits nonzero naming each failed skill and its error", () => {
+		const agentDir = join(dir, "agent");
+		const callsLog = join(dir, "uv-calls.log");
+		const constraintsCopy = join(dir, "constraints.txt");
+		seedPythonSkill(join(agentDir, "skills"), "alpha-broken", "broken");
+		seedPythonSkill(join(agentDir, "skills"), "beta-good", "good");
+		uvRecorderStub(
+			callsLog,
+			constraintsCopy,
+			`case "$*" in
+  *alpha-broken*)
+    echo "simulated wheel build error" >&2
+    exit 2
+    ;;
+esac`,
+		);
+
+		const result = cli(["kernel", "setup"]);
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain("alpha-broken");
+		expect(result.stderr).toContain("simulated wheel build error");
+		const recorded = readFileSync(callsLog, "utf8");
+		expect(recorded).toContain("alpha-broken");
+		expect(recorded).toContain("beta-good");
 	});
 });

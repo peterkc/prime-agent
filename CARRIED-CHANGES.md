@@ -10,6 +10,79 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files.
 
 
+## Stage 2c: project Python skills on `sys.path` (AC-7)
+
+- **Files:**
+  - `packages/prime/src/kernel-setup.ts`
+  - `packages/prime/src/ipython.ts`
+  - `packages/prime/runtime/src/rlm/repl.py`
+  - `packages/prime/runtime/src/rlm/skill.py`
+  - `packages/prime/README.md`
+  - `packages/prime/docs/privacy.md`
+- **Reason:** Unlike fork `main` (which installs project Python skills into the
+  shared kernel venv), `pi-agent kernel setup` installs only the user's own
+  local Python skills editable into `kernel-venv` with locked runtime
+  constraints. Trusted project Python skills are not installed or copied; their
+  package roots (`<skill>/src`, or `<skill>` for flat layout) are inserted on
+  `sys.path` when the kernel starts (before saved variables are restored), right
+  after `site-packages` (and Prime's editable runtime root) and ahead of
+  editable user skills' `.pth` paths, while untrusted projects add no paths. **Limits:** packages and console scripts of project skills are not
+  installed, declared versions are not checked, and a missing package raises
+  Python's normal `ModuleNotFoundError`. A skill that needs another package goes
+  in the user's own skills folder, followed by `pi-agent kernel setup`.
+- **Kind:** intentional difference (differs from fork `main`; Prime-only files).
+- **Removal condition:** Remove if project-scoped Python skill installation is
+  later adopted or upstream pi defines a unified Python skill lifecycle.
+
+## Stage 2c: hosted worker project trust export (AC-9)
+
+- **Files:**
+  - `packages/coding-agent/src/index.ts`
+- **Reason:** Export `resolveProjectTrusted` and `ResolveProjectTrustedOptions`
+  from `@earendil-works/pi-coding-agent` so Prime's hosted worker resource
+  loader (`packages/prime/src/daemon/worker.ts`) evaluates headless project
+  trust through the same native path as `sdk.ts` instead of hardcoding
+  `projectTrusted: false`.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi exports
+  `resolveProjectTrusted` and `ResolveProjectTrustedOptions` from
+  `@earendil-works/pi-coding-agent`.
+
+## Stage 2c: origin-aware async MCP config value resolution (D6 / AC-8)
+
+- **Files:**
+  - `packages/coding-agent/src/core/resolve-config-value.ts`
+  - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/test/resolve-config-value.test.ts`
+- **Reason:** Add and export async origin-aware MCP config value helpers
+  (`resolveMcpServerConfigValuesAsync`, `resolveMcpOAuthClientSecretAsync`,
+  `mcpNamespace`, and typed `ConfigValueResolutionError`) keyed on
+  `entry.scope === "extension"` so Prime's Python MCP host
+  (`packages/prime/src/daemon/mcp-host.ts`) sends extension-registered `headers`,
+  `env`, and `oauth.clientSecret` verbatim while resolving `mcp.json` references
+  asynchronously off the host event loop without altering pi's native MCP
+  runtime (`runtime.ts`).
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi exports async origin-aware MCP
+  config value helpers and a typed config resolution error from
+  `@earendil-works/pi-coding-agent`.
+
+## Stage 2c: direct interactive CLI external SIGINT shutdown (#312)
+
+- **Files:**
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/test/suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts`
+- **Reason:** Bind external `SIGINT` in `InteractiveMode.registerSignalHandlers()`
+  to graceful `shutdown({ fromSignal: true })` (exit `0`, matching pi's `SIGTERM`
+  and `SIGHUP` finalizer) so `session_shutdown` and the final Python kernel
+  snapshot flush before exit, while keeping `handleCtrlZ()` suspend ignoring
+  `SIGINT` until `SIGCONT` (or `SIGTSTP` failure).
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when upstream pi handles external `SIGINT` in
+  `InteractiveMode.registerSignalHandlers()` while preserving Ctrl+Z suspend
+  handling.
+
 ## Stage 2c: pi-agent shared resources and private state
 
 - **Files:**

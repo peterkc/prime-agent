@@ -3,7 +3,7 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
-import { execSync, spawnSync } from "child_process";
+import { execSync, spawn, spawnSync } from "child_process";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "../utils/shell.ts";
 
 // Cache for shell command results (persists for process lifetime)
@@ -228,28 +228,174 @@ export function resolveConfigValueUncached(config: string, env?: Record<string, 
 	return resolveTemplate(reference.parts, env);
 }
 
-export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
-	const resolvedValue = resolveConfigValueUncached(config, env);
-	if (resolvedValue !== undefined) {
-		return resolvedValue;
-	}
+const CONFIG_COMMAND_MAX_BUFFER = 1024 * 1024;
+const CONFIG_COMMAND_TIMEOUT_MS = 10000;
 
+export class ConfigValueResolutionError extends Error {
+	readonly description: string;
+	readonly reason: "command" | "env" | "unknown";
+	readonly safeMessage: string;
+
+	constructor(
+		message: string,
+		options: {
+			readonly description: string;
+			readonly reason: "command" | "env" | "unknown";
+			readonly safeMessage: string;
+		},
+	) {
+		super(message);
+		this.name = "ConfigValueResolutionError";
+		this.description = options.description;
+		this.reason = options.reason;
+		this.safeMessage = options.safeMessage;
+	}
+}
+
+function formatResolveError(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+): ConfigValueResolutionError {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		throw new Error(`Failed to resolve ${description} from shell command: ${reference.config.slice(1)}`);
+		const safeMessage = `Failed to resolve ${description} from shell command`;
+		return new ConfigValueResolutionError(`${safeMessage}: ${reference.config.slice(1)}`, {
+			description,
+			reason: "command",
+			safeMessage,
+		});
 	}
 
 	if (reference.type === "template") {
 		const missingEnvVars = getMissingConfigValueEnvVarNames(config, env);
 		if (missingEnvVars.length === 1) {
-			throw new Error(`Failed to resolve ${description} from environment variable: ${missingEnvVars[0]}`);
+			const message = `Failed to resolve ${description} from environment variable: ${missingEnvVars[0]}`;
+			return new ConfigValueResolutionError(message, { description, reason: "env", safeMessage: message });
 		}
 		if (missingEnvVars.length > 1) {
-			throw new Error(`Failed to resolve ${description} from environment variables: ${missingEnvVars.join(", ")}`);
+			const message = `Failed to resolve ${description} from environment variables: ${missingEnvVars.join(", ")}`;
+			return new ConfigValueResolutionError(message, { description, reason: "env", safeMessage: message });
 		}
 	}
 
-	throw new Error(`Failed to resolve ${description}`);
+	const message = `Failed to resolve ${description}`;
+	return new ConfigValueResolutionError(message, { description, reason: "unknown", safeMessage: message });
+}
+
+function runCommandAsync(
+	file: string,
+	args: string[],
+	options: { env?: NodeJS.ProcessEnv; input?: string; shell?: boolean },
+): Promise<{ executed: boolean; value: string | undefined }> {
+	return new Promise((resolve) => {
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let child: ReturnType<typeof spawn> | undefined;
+		const finish = (result: { executed: boolean; value: string | undefined }) => {
+			if (settled) return;
+			settled = true;
+			if (timer !== undefined) clearTimeout(timer);
+			child?.stdin?.destroy();
+			child?.stdout?.destroy();
+			child?.stderr?.destroy();
+			resolve(result);
+		};
+		try {
+			child = spawn(file, args, {
+				env: options.env,
+				stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "ignore"],
+				shell: options.shell ?? false,
+				windowsHide: true,
+			});
+		} catch {
+			finish({ executed: false, value: undefined });
+			return;
+		}
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		child.stdout?.on("error", () => {});
+		child.stdout?.on("data", (chunk: Buffer) => {
+			totalBytes += chunk.length;
+			if (totalBytes > CONFIG_COMMAND_MAX_BUFFER) {
+				child?.kill("SIGKILL");
+				finish({ executed: true, value: undefined });
+				return;
+			}
+			chunks.push(chunk);
+		});
+		if (options.input !== undefined && child.stdin) {
+			child.stdin.on("error", () => {});
+			child.stdin.end(options.input);
+		}
+		timer = setTimeout(() => {
+			child?.kill("SIGKILL");
+			finish({ executed: true, value: undefined });
+		}, CONFIG_COMMAND_TIMEOUT_MS);
+		timer.unref?.();
+		child.once("error", (error: NodeJS.ErrnoException) => {
+			finish({ executed: error.code !== "ENOENT", value: undefined });
+		});
+		child.once("close", (status) => {
+			if (status !== 0) {
+				finish({ executed: true, value: undefined });
+				return;
+			}
+			const value = Buffer.concat(chunks).toString("utf-8").trim();
+			finish({ executed: true, value: value || undefined });
+		});
+	});
+}
+
+async function executeCommandUncachedAsync(commandConfig: string): Promise<string | undefined> {
+	const command = commandConfig.slice(1);
+	if (process.platform === "win32") {
+		try {
+			const { shell, args, commandTransport } = getShellConfig();
+			const transport = commandTransport ?? "argv";
+			const configured = await runCommandAsync(shell, transport === "argv" ? [...args, command] : args, {
+				env: transport === "env" ? { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } : undefined,
+				input: transport === "stdin" ? command : undefined,
+				shell: false,
+			});
+			if (configured.executed) return configured.value;
+		} catch {
+			// Fall back to default shell.
+		}
+	}
+	const fallback = await runCommandAsync(command, [], { shell: true });
+	return fallback.value;
+}
+
+export async function resolveConfigValueUncachedAsync(
+	config: string,
+	env?: Record<string, string>,
+): Promise<string | undefined> {
+	const reference = parseConfigValueReference(config);
+	if (reference.type === "command") {
+		return executeCommandUncachedAsync(reference.config);
+	}
+	return resolveTemplate(reference.parts, env);
+}
+
+export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
+	const resolvedValue = resolveConfigValueUncached(config, env);
+	if (resolvedValue !== undefined) {
+		return resolvedValue;
+	}
+	throw formatResolveError(config, description, env);
+}
+
+export async function resolveConfigValueOrThrowAsync(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+): Promise<string> {
+	const resolvedValue = await resolveConfigValueUncachedAsync(config, env);
+	if (resolvedValue !== undefined) {
+		return resolvedValue;
+	}
+	throw formatResolveError(config, description, env);
 }
 
 /**
@@ -284,6 +430,22 @@ export function resolveHeadersOrThrow(
 		resolved[key] =
 			typeof value === "string"
 				? resolveConfigValueOrThrow(value, `${description} header "${key}"`, env)
+				: value.literal;
+	}
+	return Object.keys(resolved).length > 0 ? resolved : undefined;
+}
+
+export async function resolveHeadersOrThrowAsync(
+	headers: Record<string, RequestHeaderValue> | undefined,
+	description: string,
+	env?: Record<string, string>,
+): Promise<Record<string, string> | undefined> {
+	if (!headers) return undefined;
+	const resolved: Record<string, string> = {};
+	for (const [key, value] of Object.entries(headers)) {
+		resolved[key] =
+			typeof value === "string"
+				? await resolveConfigValueOrThrowAsync(value, `${description} header "${key}"`, env)
 				: value.literal;
 	}
 	return Object.keys(resolved).length > 0 ? resolved : undefined;

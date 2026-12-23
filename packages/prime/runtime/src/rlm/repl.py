@@ -32,7 +32,7 @@ from .bash import _kill_live_handles
 if TYPE_CHECKING:
     import asyncio
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
@@ -205,7 +205,7 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
     try:
-        _send({"event": "host_request", "id": rid, "data": data})
+        _send({"event": "host_request", "id": rid, "cell_id": _current_cell.get(), "data": data})
         return await future
     finally:
         _pending_host.pop(rid, None)
@@ -1502,6 +1502,11 @@ def main() -> None:
     # The host starts with -P. Restore project imports for cells and saved
     # values without letting the project shadow installed modules.
     sys.path.append(os.getcwd())
+    project_skill_paths = os.environ.pop("PI_AGENT_KERNEL_PROJECT_SKILL_PATHS", "")
+    if project_skill_paths:
+        from .skill import _add_project_skill_paths
+
+        _add_project_skill_paths(json.loads(project_skill_paths))
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
