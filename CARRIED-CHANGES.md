@@ -554,7 +554,8 @@ New fork-only files are not changes to pi-owned files.
   separate from Git options and paths. For fork #252, check Git package
   destinations, parents and sidecars against the canonical install root before
   writing or running Git. A root reached through a symlink still works. Keep the
-  cached checkout on fetch failure, not on containment refusal.
+  cached checkout when a temporary refresh fails after the containment checks; a
+  containment refusal still fails.
 - **Existing tests:** The two existing-checkout install rows now answer the
   ownership probe and expect `--` on reset. The update rows for npm peer settings,
   missing dependencies, cleaning failure and wrapped pnpm now answer the
@@ -597,10 +598,10 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (537 added + 54 deleted = 591): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Preserve upstream #12708 native prompt race guards.
+  - `packages/coding-agent/src/core/agent-session.ts` (563 added + 54 deleted = 617): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error without starting a run, and block stale commands and input hooks after a user stop. Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
   - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
-  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2145 added + 2 deleted = 2147): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
+  - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2220 added + 2 deleted = 2222): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
   - `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` (77 added + 0 deleted = 77): Check intercepted input and the order of the started RPC response.
@@ -747,7 +748,9 @@ New fork-only files are not changes to pi-owned files.
   file unchanged.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss. Two
   processes writing one session file are not coordinated: the rollback can remove
-  a line the other one appended during the failed write.
+  a line the other one appended during the failed write. A full rewrite needs a
+  writable folder and does not keep the owner, hard links or extended attributes.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi's `SessionManager` leaves no partial line
-  or partial new file after a failed local save.
+  or partial new file after a failed local save, and keeps the old file when a
+  full rewrite fails.
