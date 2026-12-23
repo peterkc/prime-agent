@@ -16,9 +16,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
+import { getSessionArtifactPathForFile } from "../src/core/session-manager.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
@@ -212,7 +214,7 @@ interface DeferredRecoveryHarness {
 	deferWorkerRecovery(worker: DeferredRecoveryWorker, error: Error): void;
 }
 
-function writeScopedAdmission(registryDir: string, socketPath: string): void {
+function writeScopedAdmission(registryDir: string, socketPath: string, ttlMs = 5000): void {
 	const now = new Date().toISOString();
 	writeFileSync(
 		join(registryDir, "shutdown-admission.json"),
@@ -223,7 +225,7 @@ function writeScopedAdmission(registryDir: string, socketPath: string): void {
 			socketPath,
 			createdAt: now,
 			updatedAt: now,
-			expiresAt: new Date(Date.now() + 5000).toISOString(),
+			expiresAt: new Date(Date.now() + ttlMs).toISOString(),
 		}),
 	);
 }
@@ -835,7 +837,9 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.fixtureMode = "successful-gate";
 		workerLaunchTestState.gateMarkerPath = markerPath;
 		const workers = new Map<string, unknown>();
-		const connectWorker = vi.fn(async (worker: { descriptor: { rootActiveSessionId: string } }) => {
+		const connectWorker = vi.fn(async (worker: { descriptor: Record<string, unknown> }) => {
+			expect(worker.descriptor.rootSessionId).toBeUndefined();
+			expect(worker.descriptor.sessionFile).toBeUndefined();
 			await waitForStartupMarker(markerPath);
 			return {
 				request: vi.fn(async () => ({
@@ -1180,6 +1184,272 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
+	const relaunchRollbackScenarios = [
+		"archive",
+		"release",
+		"shutdown begins",
+		"joined shutdown",
+		"shutdown waiting for eviction",
+		"late shutdown",
+		"owned attach after rollback",
+		"guard error",
+		"user stop during admission",
+		"no admission",
+		"other session",
+		"lost ownership",
+	] as const;
+	it.each(relaunchRollbackScenarios)(
+		"peterkc/prime-agent#326 handles a failed relaunch rollback: %s",
+		async (scenario) => {
+			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-admitted-rollback-"));
+			supervisorRegistryDirs.add(root);
+			process.env[supervisorRegistryDirEnv] = join(root, "owners");
+			const markerPath = join(root, "startup-marker");
+			workerLaunchTestState.capture = true;
+			workerLaunchTestState.fixtureMode = "successful-gate";
+			workerLaunchTestState.gateMarkerPath = markerPath;
+			const existing = createExistingLaunchWorker(root, root);
+			if (scenario === "owned attach after rollback") Object.assign(existing.descriptor, { ownerClientId: "owner" });
+			const socketPath = existing.descriptor.supervisorSocketPath;
+			const sessionId = "existing-session";
+			// Session artifacts sit beside the session directory, so nest it inside the temporary root.
+			const sessionFile = join(root, "sessions", `${sessionId}.jsonl`);
+			mkdirSync(join(root, "sessions"));
+			writeFileSync(sessionFile, "");
+			Object.assign(existing.descriptor, { rootSessionId: sessionId, sessionFile });
+			const cronStore = AgentCronJobStore.forSessionArtifacts();
+			cronStore.registerSessionArtifact(sessionId, getSessionArtifactPathForFile(sessionFile, sessionId));
+			await cronStore.createHeartbeat({
+				activeSessionId: existing.descriptor.rootActiveSessionId,
+				sessionId,
+				sessionFile,
+				cwd: root,
+				prompt: "check",
+				scheduleText: "every 5m",
+			});
+			const archive = vi.fn(async () => {});
+			const supervisorConfigPath = join(root, "supervisor-config");
+			writeFileSync(supervisorConfigPath, "{}");
+			const ownership = await acquireDaemonSupervisorOwnership({
+				socketPath,
+				descriptorDir: root,
+				agentDir: root,
+				generation: "test-generation",
+				appVersion: "test",
+			});
+			const admissionPath = join(root, "owners", "shutdown-admission.json");
+			const waitForEviction = scenario === "shutdown waiting for eviction";
+			const sweep = createDeferred();
+			let persistAfterProbe: MockInstance | undefined;
+			let joinedShutdown: Promise<void> | undefined;
+			let lateAttach: Promise<unknown> | undefined;
+			const recoverWorker = vi.fn(async () => {});
+			const workers = new Map<string, typeof existing & { deferredRecovery?: Promise<void> }>([
+				[existing.descriptor.workerId, existing],
+			]);
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSupervisorSnapshotState(),
+				defaultSessionConfig: { cwd: root, agentDir: root },
+				socketPath,
+				descriptorDir: root,
+				supervisorConfigPath,
+				ownership,
+				workers,
+				shuttingDown: false,
+				startupComplete: true,
+				pendingWorkerFate: { kind: "archive" },
+				activeSessionMoves: new Set<string>(),
+				protocolClientIds: new WeakMap(),
+				catalog: { archive, stop: async () => {} },
+				idleEvictionSweep: sweep.promise,
+				cleanupSocket() {},
+				snapshotCacheRoot: join(root, "cache"),
+				recoverWorker,
+				async connectWorker() {
+					await waitForStartupMarker(markerPath);
+					const child = workerLaunchTestState.spawned.at(-1)!.child;
+					if (scenario === "late shutdown") {
+						// No client or live process: the rollback can finish before its caller gets the promise.
+						child.kill("SIGTERM");
+						await waitForCapturedChildClose(child);
+						throw new Error("launch failed");
+					}
+					Object.assign(existing, {
+						client: {
+							// The rollback stop runs between the launch failure and the admission check.
+							async request() {
+								vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+								if (scenario === "lost ownership") await ownership.release();
+								else if (scenario === "joined shutdown") {
+									// A later turn, so the rollback stop is recorded and the shutdown joins it.
+									await Promise.resolve();
+									supervisor.shuttingDown = true;
+									joinedShutdown = supervisor.commitWorkerFate(false);
+								} else if (waitForEviction) {
+									joinedShutdown = supervisor.shutdown(0, { kind: "archive" });
+								} else if (scenario === "guard error") {
+									probes.mockImplementationOnce(async () => {
+										persistAfterProbe = vi.spyOn(supervisor, "persistWorker");
+										throw new Error("Registry guard timeout");
+									});
+								} else if (scenario !== "no admission" && scenario !== "other session") {
+									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
+								}
+								if (scenario === "shutdown begins" || scenario === "user stop during admission") {
+									const serving = supervisor.assertServingCurrentOwnership.bind(supervisor);
+									vi.spyOn(supervisor, "assertServingCurrentOwnership").mockImplementationOnce(async () => {
+										await serving();
+										if (scenario === "user stop during admission") {
+											await supervisor.stopWorker(existing, true, false, true);
+											return;
+										}
+										// Starts while the admission probe is in flight; a later write would restore the file.
+										supervisor.shuttingDown = true;
+										rmSync(existing.descriptorPath);
+									});
+								}
+								child.kill("SIGTERM");
+								await waitForCapturedChildClose(child);
+							},
+							close() {},
+						},
+					});
+					throw new Error("launch failed");
+				},
+				log: vi.fn(),
+			}) as {
+				launchWorker(command: DaemonCommand, worker: object): Promise<unknown>;
+				commitWorkerFate(requireOwnership: boolean): Promise<void>;
+				shutdown(exitCode: number, fate: { kind: "archive" }): Promise<never>;
+				attachClient(client: object, command: DaemonCommand): Promise<unknown>;
+				flipWorkerRosterEntriesInactive(worker: object): void;
+				persistWorker(worker: object): void;
+				stopWorker(worker: object, remove: boolean, force: boolean, archive: boolean): Promise<void>;
+				assertRecoveryAllowed(): Promise<void>;
+				assertServingCurrentOwnership(): Promise<void>;
+				shuttingDown: boolean;
+			};
+			if (scenario === "late shutdown" || scenario === "owned attach after rollback") {
+				const flip = supervisor.flipWorkerRosterEntriesInactive.bind(supervisor);
+				vi.spyOn(supervisor, "flipWorkerRosterEntriesInactive").mockImplementationOnce((worker) => {
+					flip(worker);
+					// Commit after the last archive check but before the stop promise's finally handler.
+					queueMicrotask(() => {
+						if (scenario === "owned attach after rollback") {
+							lateAttach = supervisor
+								.attachClient(
+									{ id: "owner" },
+									{
+										type: "attach",
+										activeSessionId: existing.descriptor.rootActiveSessionId,
+										launchEnv: {},
+									},
+								)
+								.catch((error: unknown) => error);
+							return;
+						}
+						supervisor.shuttingDown = true;
+						joinedShutdown = supervisor.commitWorkerFate(false);
+					});
+				});
+			}
+			const exit = waitForEviction ? vi.spyOn(process, "exit").mockReturnValue(undefined as never) : undefined;
+			const probes = vi.spyOn(supervisor, "assertRecoveryAllowed");
+			const sessionPath = scenario === "other session" ? join(root, "sessions", "other.jsonl") : sessionFile;
+			const relaunch = { type: "create", sessionPath, config: { cwd: root, agentDir: root } } as const;
+			try {
+				try {
+					await expect(supervisor.launchWorker(relaunch, existing)).rejects.toThrow();
+				} finally {
+					sweep.resolve();
+					await joinedShutdown;
+				}
+				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
+
+				if (scenario === "owned attach after rollback") {
+					expect(await lateAttach).toBeInstanceOf(Error);
+					expect(recoverWorker).not.toHaveBeenCalled();
+					return;
+				}
+				if (
+					scenario === "joined shutdown" ||
+					scenario === "shutdown waiting for eviction" ||
+					scenario === "late shutdown" ||
+					scenario === "user stop during admission"
+				) {
+					if (waitForEviction) expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+					expect(workers.size).toBe(0);
+					expect(deferred).toBeUndefined();
+					expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, sessionId);
+					expect(cronStore.list().map((job) => job.status)).toEqual(["cancelled"]);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					return;
+				}
+				if (scenario === "lost ownership") {
+					expect(workers.size).toBe(0);
+					expect(deferred).toBeUndefined();
+					return;
+				}
+				if (scenario === "shutdown begins") {
+					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					expect(existing.intentionalStop).toBe(true);
+					expect(deferred).toBeUndefined();
+					return;
+				}
+				if (scenario === "other session") {
+					const persisted = JSON.parse(readFileSync(existing.descriptorPath, "utf8"));
+					expect(persisted.lifecycle).toBe("recovering");
+					expect(persisted).not.toHaveProperty("rootSessionId");
+					expect(persisted).not.toHaveProperty("sessionFile");
+					return;
+				}
+				if (scenario === "guard error") {
+					expect(deferred).toBeUndefined();
+					expect(persistAfterProbe).toBeDefined();
+					expect(persistAfterProbe).not.toHaveBeenCalled();
+					expect(existing.intentionalStop).toBe(false);
+				}
+				if (scenario !== "archive" && scenario !== "guard error") {
+					expect(workers.get(existing.descriptor.workerId)).toBe(existing);
+					expect(JSON.parse(readFileSync(existing.descriptorPath, "utf8"))).toMatchObject({
+						lifecycle: "recovering",
+						rootSessionId: sessionId,
+						sessionFile,
+					});
+				}
+				if (scenario === "archive" || scenario === "guard error") {
+					await supervisor.commitWorkerFate(false);
+					expect(existsSync(existing.descriptorPath)).toBe(false);
+					expect(existsSync(supervisorConfigPath)).toBe(false);
+					expect(archive).toHaveBeenCalledExactlyOnceWith(sessionFile, sessionId);
+					expect(cronStore.list().map((job) => job.status)).toEqual(["cancelled"]);
+					await vi.advanceTimersByTimeAsync(5000);
+				} else if (scenario === "release") {
+					await vi.advanceTimersByTimeAsync(5000);
+					// The probe reads the admission file, so await it before releasing.
+					await expect(probes.mock.results.at(-1)!.value).rejects.toThrow("admission");
+					expect(recoverWorker).not.toHaveBeenCalled();
+					rmSync(admissionPath);
+					await vi.advanceTimersByTimeAsync(5000);
+					await deferred;
+					await vi.advanceTimersByTimeAsync(10_000);
+					expect(recoverWorker).toHaveBeenCalledExactlyOnceWith(existing);
+					expect(workerLaunchTestState.spawned).toHaveLength(1);
+					return;
+				} else {
+					expect(deferred).toBeUndefined();
+					expect(existing.intentionalStop).toBe(false);
+				}
+				expect(recoverWorker).not.toHaveBeenCalled();
+			} finally {
+				exit?.mockRestore();
+				vi.useRealTimers();
+				await ownership.release();
+			}
+		},
+	);
+
 	it("persists a SIGTERM tombstone when joining a stop after a failed write", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-stop-write-"));
 		supervisorRegistryDirs.add(root);
@@ -1345,6 +1615,15 @@ describe("daemon worker supervisor monitoring", () => {
 		expect.soft(worker.descriptor).toEqual(before);
 		expect.soft(worker.intentionalStop).toBe(false);
 		expect(supervisor.isWorkerStopping(worker)).toBe(false);
+		expect(Reflect.get(worker, "stop")).toBeUndefined();
+		rmSync(blocker);
+		mkdirSync(blocker);
+		Object.assign(supervisor, {
+			...createSupervisorSnapshotState(),
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			shuttingDown: true,
+		});
+		await supervisor.stopWorker(worker, remove);
 	});
 
 	it("fences recovery during direct child rollback even when the stop tombstone write fails", async () => {
