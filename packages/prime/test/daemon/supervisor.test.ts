@@ -8,11 +8,12 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createConnection, createServer, Server } from "node:net";
+import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
@@ -887,4 +888,82 @@ it("a supervisor that lost its lease changes nothing of its successor's", async 
 	} finally {
 		c.close();
 	}
+});
+
+function takeLease() {
+	const record = `${socketPath()}.lock/owner.json`;
+	writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), token: "successor" }));
+}
+// A socket file with no listener, as a killed supervisor leaves it.
+async function leaveDeadSocket(path: string) {
+	const server = createServer();
+	server.listen(`${path}.bound`);
+	await once(server, "listening");
+	renameSync(`${path}.bound`, path);
+	await new Promise((done) => server.close(done));
+}
+
+it("replaces a dead socket at its path on start", async () => {
+	mkdirSync(join(dir, "daemon"));
+	await leaveDeadSocket(socketPath());
+	await start();
+	expect(await request({ type: "list" })).toMatchObject({ pid: process.pid });
+});
+
+it("keeps a successor's socket that appears while a dead one is being probed", async () => {
+	mkdirSync(join(dir, "daemon"));
+	await leaveDeadSocket(socketPath());
+	const successor = createServer((socket) => socket.end());
+	const next = join(dir, "daemon", "next");
+	successor.listen(next);
+	await once(successor, "listening");
+	const inode = lstatSync(next).ino;
+	const connect = Socket.prototype.connect;
+	// The probe is the first connection. Its refusal is handled before the supervisor resumes.
+	const spy = vi.spyOn(Socket.prototype, "connect").mockImplementationOnce(function (
+		this: Socket,
+		...args: unknown[]
+	) {
+		this.prependOnceListener("error", () => {
+			takeLease();
+			renameSync(next, socketPath());
+		});
+		return Reflect.apply(connect, this, args);
+	});
+	try {
+		await expect(supervise(() => childFor())).rejects.toThrow("Session lease not held");
+		expect(lstatSync(socketPath()).ino).toBe(inode);
+		const client = createConnection(socketPath());
+		await once(client, "connect");
+		client.destroy();
+	} finally {
+		spy.mockRestore();
+		successor.close();
+		await once(successor, "close");
+		// Closing unlinks only the name it bound; the renamed socket would make teardown send a shutdown.
+		rmSync(socketPath(), { force: true });
+	}
+});
+
+it("launches no worker for a restart that loses the lease while the old worker closes", async () => {
+	const held = Promise.withResolvers<() => void>();
+	let holding = true;
+	const launch = vi.fn(() =>
+		childFor((child, r) => {
+			// Hold only the restart's close; a later shutdown closes normally.
+			if (r.command.type !== "close" || !holding) return;
+			holding = false;
+			held.resolve(() => child.emit("message", { id: r.id, success: true, data: {} }));
+			return true;
+		}),
+	);
+	await start(launch);
+	const { activeSessionId } = await create();
+	const restarted = request({ type: "restart", activeSessionId }).catch((error: unknown) => error);
+	const finishClose = await held.promise;
+	takeLease();
+	finishClose();
+	expect(await restarted).toMatchObject({ message: expect.stringContaining("Session lease not held") });
+	expect(launch).toHaveBeenCalledTimes(1);
+	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
 });

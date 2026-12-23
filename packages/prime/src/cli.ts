@@ -23,12 +23,22 @@ const DAEMON_USAGE =
 
 /** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
 function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
-	const { tokens } = parseArgs({ args, strict: false, tokens: true, options: { socket: { type: "string" } } });
+	// The other string options are declared so that their values are not read as `--socket`.
+	const option = { type: "string" } as const;
+	const options = { socket: option, name: option, model: option, session: option };
+	const { tokens } = parseArgs({ args, strict: false, tokens: true, options });
 	let socket: string | undefined;
 	const taken = new Set<number>();
 	for (const token of tokens) {
-		if (token.kind !== "option" || token.name !== "socket") continue;
-		if (token.value === undefined) throw new DaemonError("usage", DAEMON_USAGE);
+		if (token.kind !== "option") continue;
+		const separate = token.inlineValue ? undefined : token.value;
+		if (token.name !== "socket") {
+			// Taking the selector as a value would drop it, and `stop` would then reach the default daemon.
+			if (separate?.startsWith("--socket")) throw new DaemonError("usage", DAEMON_USAGE);
+			continue;
+		}
+		if (token.value === undefined || separate === "" || separate?.startsWith("-"))
+			throw new DaemonError("usage", DAEMON_USAGE);
 		socket = token.value;
 		taken.add(token.index);
 		if (!token.inlineValue) taken.add(token.index + 1);

@@ -1,7 +1,7 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -301,6 +301,8 @@ export async function supervise(
 			await closing;
 			return open(root, mode, recovering);
 		}
+		// Recovery, wakes and restarts get here after awaiting; only the state folder's owner starts workers.
+		lease.assertHeld();
 		let renamed = false;
 		const worker = new RootWorker(
 			launch(),
@@ -688,7 +690,7 @@ export async function supervise(
 			} finally {
 				probe.destroy();
 			}
-			unlinkSync(path);
+			// A dead socket stays until the rename below replaces it, behind the lease check.
 		}
 		if (existsSync(roster)) {
 			const descriptors: Descriptor[] = JSON.parse(readFileSync(roster, "utf8"));

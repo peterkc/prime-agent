@@ -740,6 +740,26 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 		expect(names(list())).toEqual(["first"]);
 	});
 
+	it("answers usage, not another daemon, when an option value and --socket collide", () => {
+		const other = join(dir, "c", "c.sock");
+		startDaemon({});
+		for (const args of [
+			["create", "--socket", "--model", "fixture-model"],
+			["create", "--name", "--socket", other],
+			["stop", "--name", "--socket", other],
+			["stop", "--model", `--socket=${other}`],
+			["stop", "--socket", ""],
+			["stop", "--socket", "-x"],
+		]) {
+			const result = launch(["daemon", ...args]);
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stderr, args.join(" ")).toContain("Usage: pi-agent daemon");
+		}
+		// An attached value may start with a dash.
+		expect(launch(["daemon", "list", "--socket=-x"]).stderr).toContain("ENOENT");
+		expect(JSON.parse(successful(["daemon", "list"]))).toMatchObject({ sessions: [] });
+	});
+
 	it("a supervisor that lost its lease exits without removing its successor's socket", async () => {
 		const socket = join(dir, ".pi-agent", "daemon", "sdk-v1.sock");
 		put(join(dir, ".prime", "agent", "settings.json"), '{"agentMessageTransport":"native"}');
