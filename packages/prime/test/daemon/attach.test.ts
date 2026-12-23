@@ -2561,6 +2561,68 @@ it("renders native dialogs in the built terminal and preserves partial progress 
 	expect(f.transcript()).toContain("Submitted: Choice A; Reopened reply");
 });
 
+it.for(["answer", "dismiss", "reattach"] as const)("shows the oldest pending dialog (#486): %s", async (mode, ctx) => {
+	const f = await fixture(ctx);
+	const client = await f.connect();
+	const snapshot = await attach(client, f.activeSessionId, f.locations);
+	await client.end();
+	const first = { type: "extension_ui_request", method: "input", id: "one", title: "First pending question" } as const;
+	const second = {
+		type: "extension_ui_request",
+		method: "input",
+		id: "two",
+		title: "Second pending question",
+	} as const;
+	const socketPath = join(f.dir, "dialog-order.sock");
+	const sockets = new Set<Socket>();
+	const attached = Promise.withResolvers<Socket>();
+	const answered = Promise.withResolvers<unknown>();
+	const server = createSocketServer((socket) => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+		socket.write(`${JSON.stringify(greeting)}\n`);
+		createInterface({ input: socket }).on("line", (line) => {
+			const frame = JSON.parse(line);
+			if (frame.command.type === "attach") {
+				const dialogs = mode === "reattach" ? [first, second] : [first];
+				socket.write(`${JSON.stringify({ id: frame.id, success: true, data: { ...snapshot, dialogs } })}\n`);
+				attached.resolve(socket);
+			} else if (frame.command.type === "extension_ui_response") {
+				answered.resolve(frame.command.response);
+				socket.write(`${JSON.stringify({ id: frame.id, success: true, data: null })}\n`);
+			}
+		});
+	});
+	server.listen(socketPath);
+	await once(server, "listening");
+	f.cleanups.push(async () => {
+		for (const socket of sockets) socket.destroy();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	});
+	const ui = terminal(f, socketPath);
+	const socket = await attached.promise;
+	const send = (event: AttachEventFrame["event"]) =>
+		socket.write(`${JSON.stringify({ type: "attach_event", bindingId: snapshot.bindingId, event })}\n`);
+	if (mode !== "reattach") {
+		await ui.rendered(first.title);
+		ui.send("partial draft");
+		await ui.rendered("partial draft");
+		send({ type: "ui_request", request: second });
+	}
+	// This marker shares the socket with the opening event or reattach snapshot.
+	send({ type: "message", message: { role: "notice", text: "Dialog delivery complete" } });
+	await ui.rendered("Dialog delivery complete");
+	expect(ui.output()).not.toContain(second.title);
+	await ui.rendered(first.title);
+	if (mode === "answer") {
+		ui.send(" completed\r");
+		expect(await answered.promise).toMatchObject({ id: first.id, value: "partial draft completed" });
+	}
+	// The worker sends the same dismissal event for an answer, abort signal, or timeout.
+	send({ type: "ui_dismiss", id: first.id });
+	await ui.rendered(second.title);
+});
+
 it("uses a cached UI context after reattach and returns no answer while detached", async (ctx) => {
 	const f = await fixture(ctx);
 	const first = await f.connect();

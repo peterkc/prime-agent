@@ -138,7 +138,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 		} else send({ type: "prompt", activeSessionId, bindingId, message: text });
 	}
 	function showNextDialog() {
-		const request = Array.from(dialogs.values()).at(-1);
+		const request = dialogs.values().next().value;
 		if (request === shownDialog) return;
 		shownDialog = request;
 		const owner = binding;
