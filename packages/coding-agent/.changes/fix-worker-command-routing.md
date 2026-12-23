@@ -1,0 +1,1 @@
+- Fixed commands behind a leading global flag, such as `prime-agent --offline status`, starting an agent session in the legacy owned-worker frontend when stdin is not a terminal.

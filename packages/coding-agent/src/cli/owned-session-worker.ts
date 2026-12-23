@@ -54,11 +54,11 @@ function hasNonSessionOperation(args: readonly string[]): boolean {
 		return true;
 	}
 	const routedArgs = rotateGlobalFlagsBeforeCommand(args);
-	if (routedArgs[0] === "help") {
+	const command = routedArgs[0];
+	if (command === "help") {
 		return extractHelpCommandPath(routedArgs, 1) !== undefined;
 	}
-	const first = args[0];
-	return first !== undefined && NON_SESSION_COMMANDS.has(first);
+	return command !== undefined && NON_SESSION_COMMANDS.has(command);
 }
 
 function isStartupBenchmark(environment: NodeJS.ProcessEnv): boolean {
