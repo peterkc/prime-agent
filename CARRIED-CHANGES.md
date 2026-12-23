@@ -842,7 +842,7 @@ New fork-only files are not changes to pi-owned files.
   A start that fails before dispatch does not report a started or settled run.
   A failure in the session's own agent-event handling, including a throwing
   session listener, stops retry, automatic compaction, and continuation. A
-  failed boundary batch also stops them. A `message_end` failure after the
+  failed turn-end boundary also stops them. A `message_end` failure after the
   message has its entry and a deliberate stop that discards an injected input
   do not mark the run. A marked run restores live context from saved entries
   before settlement, even if a saved error reply lets the prompt resolve.

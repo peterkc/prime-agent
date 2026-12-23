@@ -99,6 +99,20 @@ describe("AgentSession virtual models", () => {
 		expect(harness.session.getContextUsage()?.contextWindow).toBe(50_000);
 	});
 
+	it("still retries a routing exception before the first provider call", async () => {
+		const route = vi.fn(defaultRoute).mockImplementationOnce(() => {
+			throw new Error("routing timeout");
+		});
+		const { harness, reasons } = await createRoutedHarness(route, {
+			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 0 } },
+		});
+		harness.setResponses([fauxAssistantMessage("recovered")]);
+		await harness.session.prompt("start");
+		expect(reasons()).toEqual(["user", "retry"]);
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true, attempt: 1 }]);
+	});
+
 	it("retries the first request of a turn on the model routed for that turn", async () => {
 		const { harness, requests, reasons, dispatched } = await createRoutedHarness(defaultRoute, {
 			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } },

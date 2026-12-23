@@ -478,4 +478,111 @@ describe("AgentSession recovery from an incomplete run write", () => {
 			{ success: false, attempt: 1, finalError: abort ? "Retry cancelled" : writeError },
 		]);
 	});
+
+	it("does not retry when a turn-end entry listener throws after the append", async () => {
+		const harness = await setup({
+			settings: { retry },
+			extensionFactories: [
+				(pi) => {
+					pi.on("turn_end", () => ({ entries: [{ type: "custom_message", ...queuedNote }] }));
+				},
+			],
+		});
+		const { session, sessionManager } = harness;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "entry_appended" || event.entry.type !== "custom_message") return;
+			unsubscribe();
+			throw new Error("timeout publishing saved entry");
+		});
+		harness.setResponses([fauxAssistantMessage("answer"), fauxAssistantMessage("unexpected retry")]);
+		await session.prompt("start");
+		expect.soft(harness.faux.state.callCount).toBe(1);
+		expect.soft(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+		const saved = sessionManager.buildSessionProjection().messages;
+		expect.soft(saved.filter(({ role }) => role === "custom").map(getMessageText)).toEqual([queuedNote.content]);
+		expect(session.messages).toEqual(saved);
+	});
+
+	it("finishes the interrupted retry and resets its count when the omission cannot save", async () => {
+		const harness = await setup({ settings: { retry } });
+		const { session, sessionManager } = harness;
+		const error = new Error("timeout writing retry omission");
+		vi.spyOn(sessionManager, "appendContextEdit").mockImplementationOnce(() => {
+			throw error;
+		});
+		const failed = fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+		harness.setResponses([failed]);
+		await expect(session.prompt("start")).rejects.toBe(error);
+		expect
+			.soft(harness.eventsOfType("auto_retry_end"))
+			.toMatchObject([{ success: false, attempt: 1, finalError: error.message }]);
+		expect.soft(session.retryAttempt).toBe(0);
+		expect.soft(harness.faux.state.callCount).toBe(1);
+		harness.setResponses([failed, fauxAssistantMessage("recovered")]);
+		await session.prompt("next prompt");
+		expect.soft(harness.eventsOfType("auto_retry_end").at(-1)).toMatchObject({ success: true, attempt: 1 });
+		expect(session.getLastAssistantText()).toBe("recovered");
+	});
+
+	it("reports the thrown save error when neither the retried answer nor its error reply saves", async () => {
+		const harness = await setup({ settings: { retry } });
+		const { session, sessionManager } = harness;
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		const error = new Error("timeout writing both responses");
+		let refused = 0;
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role !== "assistant" || session.retryAttempt === 0) return append(message);
+			refused++;
+			throw error;
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("retried answer"),
+		]);
+		await expect(session.prompt("start")).rejects.toBe(error);
+		expect.soft(refused).toBe(2);
+		expect.soft(session.messages).toEqual(sessionManager.buildSessionProjection().messages);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([
+			{ success: false, attempt: 1, finalError: error.message },
+		]);
+	});
+
+	it("reconciles an accepted pre-settle draft without continuing when a later draft cannot save", async () => {
+		const harness = await setup({
+			settings: { retry },
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_before_settle", () => ({
+						entries: [
+							{ type: "custom_message", ...queuedNote },
+							{ type: "custom_message", ...queuedNote, content: "refused draft" },
+						],
+						continue: true,
+					}));
+				},
+			],
+		});
+		const { session, sessionManager } = harness;
+		const append = sessionManager.appendCustomMessageEntry.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendCustomMessageEntry")
+			.mockImplementationOnce(append)
+			.mockImplementationOnce(() => {
+				throw refusal;
+			});
+		harness.setResponses([fauxAssistantMessage("answer"), fauxAssistantMessage("unexpected continuation")]);
+		await expect(session.prompt("start")).rejects.toBe(refusal);
+		expect.soft(harness.faux.state.callCount).toBe(1);
+		const saved = sessionManager.buildSessionProjection().messages;
+		expect.soft(saved.filter(({ role }) => role === "custom").map(getMessageText)).toEqual([queuedNote.content]);
+		expect(session.messages).toEqual(saved);
+	});
+
+	it("still retries an exception from the provider call", async () => {
+		const harness = await setup({ settings: { retry } });
+		vi.spyOn(harness.session.agent, "streamFunction").mockRejectedValueOnce(new Error("provider timeout"));
+		harness.setResponses([fauxAssistantMessage("recovered")]);
+		await harness.session.prompt("start");
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true, attempt: 1 }]);
+		expect(harness.session.getLastAssistantText()).toBe("recovered");
+	});
 });

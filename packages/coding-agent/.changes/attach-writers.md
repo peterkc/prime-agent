@@ -1,4 +1,4 @@
 - Fixed plain pi-agent session writes and picker deletes to refuse sessions held by a live daemon worker.
 - Fixed the interactive session picker and editor so a rejected write to a daemon-held session reports an error without exiting.
 - Stopped background cache warming when its usage cannot be saved to the session, and showed the reason in `/session`.
-- When the session fails to handle an agent event, including when a session listener throws, it restores saved context before settling. It does not retry, compact, or continue the failed run. `agent_before_settle` is skipped and `turn_end` handlers may not run. Local messages still queued for delivery wait for the next prompt. With no later prompt, `pi -p` exits without delivering them.
+- When an agent event or turn-end boundary fails, including when a session listener throws, the session restores saved context before settling. It does not retry, compact, or continue the failed run. `agent_before_settle` is skipped and `turn_end` handlers may not run. Local messages still queued for delivery wait for the next prompt. With no later prompt, `pi -p` exits without delivering them.

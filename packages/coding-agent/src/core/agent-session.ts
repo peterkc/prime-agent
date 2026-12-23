@@ -1228,12 +1228,17 @@ export class AgentSession {
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
-			this._boundaryDispatchedMessages.add(turn.message);
-			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
-			const previousDecision = await previousFinishTurn?.(turn, signal);
-			if (previousDecision?.action === "end") return previousDecision;
-			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
-			return undefined;
+			try {
+				this._boundaryDispatchedMessages.add(turn.message);
+				const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
+				const previousDecision = await previousFinishTurn?.(turn, signal);
+				if (previousDecision?.action === "end") return previousDecision;
+				if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
+				return undefined;
+			} catch (error) {
+				this._runHandlingFailed = true;
+				throw error;
+			}
 		};
 	}
 
@@ -1369,14 +1374,8 @@ export class AgentSession {
 	}
 
 	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
-		let appended: SessionEntry[];
-		try {
-			appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
-			this._refreshFinalizedContext();
-		} catch (error) {
-			this._runHandlingFailed = true;
-			throw error;
-		}
+		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
+		this._refreshFinalizedContext();
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
 	}
 
@@ -2375,11 +2374,22 @@ export class AgentSession {
 		} catch (error) {
 			failure = { error };
 		} finally {
+			const failed = failure !== undefined || this._runHandlingFailed;
+			const savedError = this._lastAssistantMessage?.errorMessage;
+			if (failed) this._lastAssistantMessage = undefined;
 			try {
-				const finalError = this._lastAssistantMessage?.errorMessage;
-				if (this._runHandlingFailed) this._lastAssistantMessage = undefined;
 				if (this._agentRunAbortRequested) this._finishCancelledRetry();
-				else if (this._runHandlingFailed) this._finishFailedRetry(finalError);
+				else if (failed) {
+					const thrown = failure?.error;
+					const finalError =
+						savedError ??
+						(failure
+							? thrown instanceof Error
+								? thrown.message
+								: String(thrown)
+							: "Session event handling failed");
+					this._finishFailedRetry(finalError);
+				}
 			} catch (error) {
 				failure ??= { error };
 			}
@@ -4983,7 +4993,7 @@ export class AgentSession {
 		this._finishFailedRetry("Retry cancelled");
 	}
 
-	private _finishFailedRetry(finalError: string | undefined): void {
+	private _finishFailedRetry(finalError: string): void {
 		if (this._retryAttempt === 0) return;
 		const attempt = this._retryAttempt;
 		this._retryAttempt = 0;
