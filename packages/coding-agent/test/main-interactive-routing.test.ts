@@ -1006,9 +1006,12 @@ describe("startup model discovery", () => {
 		});
 	});
 
-	test("does not give the key to a later model when the resumed root named no key provider (#246)", async () => {
+	test.each([
+		{ root: "fresh", resumed: false },
+		{ root: "resumed", resumed: true },
+	])("gives the key to no provider when a $root root's --model is not found (#246)", async ({ resumed }) => {
 		await withKeyScope(async ({ fixture, otherModel, base }) => {
-			base.sessionManager.appendModelChange(provider, fixture.faux.getModel().id);
+			if (resumed) base.sessionManager.appendModelChange(provider, fixture.faux.getModel().id);
 			const runtime = await createAgentSessionRuntime(
 				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
 				{
@@ -1017,6 +1020,7 @@ describe("startup model discovery", () => {
 				},
 			);
 			try {
+				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);
 				await runtime.newSession();
 				expect(runtime.session.model?.provider).toBe("other");
 				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);

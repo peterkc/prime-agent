@@ -535,12 +535,15 @@ async function buildSessionOptions(
 	modelLookup: { savedModel: boolean; replacement?: ModelOnReplacement },
 ): Promise<{
 	options: CreateAgentSessionOptions;
+	/** Whether --model was given and found; a fallback model does not count. */
+	cliModelResolved: boolean;
 	cliThinkingFromModel: boolean;
 	modelFallback: "saved" | "replacement" | undefined;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 }> {
 	const options: CreateAgentSessionOptions = {};
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+	let cliModelResolved = false;
 	let cliThinkingFromModel = false;
 	let modelFallback: "saved" | "replacement" | undefined;
 
@@ -580,6 +583,7 @@ async function buildSessionOptions(
 			diagnostics.push({ type: modelFallback ? "warning" : "error", message: resolved.error });
 		} else if (resolved.model) {
 			options.model = resolved.model;
+			cliModelResolved = true;
 			// Allow "--model <pattern>:<thinking>" as a shorthand.
 			// Explicit --thinking still takes precedence (applied later).
 			if (!config.thinking && resolved.thinkingLevel) {
@@ -642,7 +646,7 @@ async function buildSessionOptions(
 		options.autonomous = mergeAutonomousConfig(undefined, config.autonomous);
 	}
 
-	return { options, cliThinkingFromModel, modelFallback, diagnostics };
+	return { options, cliModelResolved, cliThinkingFromModel, modelFallback, diagnostics };
 }
 
 function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
@@ -924,6 +928,7 @@ async function prepareRuntimeServices(options: {
 	const hasExistingSession = existingSession.messages.length > 0 || existingSession.model !== null;
 	const {
 		options: sessionOptions,
+		cliModelResolved,
 		cliThinkingFromModel,
 		modelFallback,
 		diagnostics: sessionOptionDiagnostics,
@@ -954,8 +959,10 @@ async function prepareRuntimeServices(options: {
 				message: `Unknown provider "${config.provider}". The --api-key value is not used.`,
 			});
 		}
-		// Without --provider, only the first root session's model names the key's provider.
-		if (!cliApiKeyProvider && !modelFallback && !options.derivedRuntime && effectiveSessionModel) {
+		// Without --provider, only the first root names the key's provider: by its --model if that was found,
+		// else, without --model, by its session model.
+		const namesKeyProvider = !options.derivedRuntime && (!config.model || cliModelResolved);
+		if (!cliApiKeyProvider && namesKeyProvider && effectiveSessionModel) {
 			cliApiKeyProvider = effectiveSessionModel.provider;
 			authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 		}
