@@ -4661,6 +4661,11 @@ export class DaemonSupervisor {
 			childProcessStartId = getProcessStartId(childPid);
 			await this.assertRecoveryAllowed();
 
+			const previousFile = existing?.descriptor.sessionFile;
+			const reopensSession =
+				previousFile !== undefined &&
+				createCommand.sessionPath !== undefined &&
+				canonicalSessionPath(createCommand.sessionPath) === canonicalSessionPath(previousFile);
 			const descriptor: DaemonWorkerDescriptor = {
 				version: 2,
 				workerId,
@@ -4673,9 +4678,9 @@ export class DaemonSupervisor {
 				authenticationToken: token,
 				workerInstanceId,
 				rootActiveSessionId,
-				// Kept so a stop before create returns can still archive the session; create overwrites them.
-				rootSessionId: existing?.descriptor.rootSessionId,
-				sessionFile: existing?.descriptor.sessionFile,
+				// Kept only for the same file, so a stop before create returns can archive it; create overwrites them.
+				rootSessionId: reopensSession ? existing?.descriptor.rootSessionId : undefined,
+				sessionFile: reopensSession ? previousFile : undefined,
 				ownerClientId: existing?.descriptor.ownerClientId ?? ownerClientId,
 				sessionDir: createCommand.config?.sessionDir,
 				telemetryDisabled: createCommand.config?.telemetryDisabled,

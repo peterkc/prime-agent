@@ -1184,7 +1184,16 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
-	it.each(["archive", "release", "shutdown begins", "joined shutdown", "no admission", "lost ownership"] as const)(
+	const relaunchRollbackScenarios = [
+		"archive",
+		"release",
+		"shutdown begins",
+		"joined shutdown",
+		"no admission",
+		"other session",
+		"lost ownership",
+	] as const;
+	it.each(relaunchRollbackScenarios)(
 		"peterkc/prime-agent#326 handles a failed relaunch rollback: %s",
 		async (scenario) => {
 			const root = mkdtempSync(join(tmpdir(), "prime-supervisor-admitted-rollback-"));
@@ -1238,6 +1247,7 @@ describe("daemon worker supervisor monitoring", () => {
 				workers,
 				shuttingDown: false,
 				pendingWorkerFate: { kind: "archive" },
+				activeSessionMoves: new Set<string>(),
 				catalog: { archive },
 				recoverWorker,
 				async connectWorker() {
@@ -1254,7 +1264,7 @@ describe("daemon worker supervisor monitoring", () => {
 									await Promise.resolve();
 									supervisor.shuttingDown = true;
 									joinedShutdown = supervisor.commitWorkerFate(false);
-								} else if (scenario !== "no admission") {
+								} else if (scenario !== "no admission" && scenario !== "other session") {
 									writeScopedAdmission(join(root, "owners"), socketPath, 600_000);
 								}
 								if (scenario === "shutdown begins") {
@@ -1283,10 +1293,10 @@ describe("daemon worker supervisor monitoring", () => {
 				shuttingDown: boolean;
 			};
 			const probes = vi.spyOn(supervisor, "assertRecoveryAllowed");
+			const sessionPath = scenario === "other session" ? join(root, "sessions", "other.jsonl") : sessionFile;
+			const relaunch = { type: "create", sessionPath, config: { cwd: root, agentDir: root } } as const;
 			try {
-				await expect(
-					supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing),
-				).rejects.toThrow();
+				await expect(supervisor.launchWorker(relaunch, existing)).rejects.toThrow();
 				const deferred = workers.get(existing.descriptor.workerId)?.deferredRecovery;
 
 				if (scenario === "joined shutdown") {
@@ -1306,6 +1316,13 @@ describe("daemon worker supervisor monitoring", () => {
 					expect(existsSync(existing.descriptorPath)).toBe(false);
 					expect(existing.intentionalStop).toBe(true);
 					expect(deferred).toBeUndefined();
+					return;
+				}
+				if (scenario === "other session") {
+					const persisted = JSON.parse(readFileSync(existing.descriptorPath, "utf8"));
+					expect(persisted.lifecycle).toBe("recovering");
+					expect(persisted).not.toHaveProperty("rootSessionId");
+					expect(persisted).not.toHaveProperty("sessionFile");
 					return;
 				}
 				if (scenario !== "archive") {
