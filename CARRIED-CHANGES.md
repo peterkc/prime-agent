@@ -847,6 +847,22 @@ New fork-only files are not changes to pi-owned files.
   these native writes with the daemon, keeps unheld writable transcripts usable,
   and reports refusals without crashing or silently dropping cache usage.
 
+## Hosted session model and effort restore
+
+- **Files:** `packages/coding-agent/src/core/sdk.ts`
+- **Reason:** A hosted session can be reopened before it has any messages. Pi
+  restores the saved model and thinking level only when the session has
+  messages. `restoreEmptySession` lets the daemon worker restore them through
+  pi's own selection and sign-in check. If the saved model is unavailable, pi
+  picks its fallback and the saved choice stays in the transcript. Without the
+  option, model selection and saved metadata do not change.
+- **Limit:** After the fallback model has answered a prompt, pi restores that
+  model on the next reopen unless the user has since chosen another one.
+- **Kind:** required integration.
+- **Removal condition:** Remove when pi restores the saved model and thinking
+  level of a session with no messages, uses its fallback when the model is
+  unavailable, and does not overwrite the saved choice.
+
 ## Shared auth and settings writes
 
 - **Files:**
