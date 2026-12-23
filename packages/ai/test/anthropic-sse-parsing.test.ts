@@ -179,6 +179,32 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.errorMessage).toContain(row.explanation ?? "");
 	});
 
+	it.each([
+		{ cancel: "rejects", settle: () => Promise.reject(new Error("cancel failed")) },
+		{ cancel: "never settles", settle: () => new Promise<void>(() => {}) },
+	])("#412: cancels a body left open after a refusal when cancel $cancel", async ({ settle }) => {
+		let cancelled = false;
+		const delta = { type: "message_delta", delta: { stop_reason: "refusal" }, usage: {} };
+		const events = [minimalAnthropicEvents[0], { event: "message_delta", data: JSON.stringify(delta) }];
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				const text = events.map(({ event, data }) => `event: ${event}\ndata: ${data}\n\n`).join("");
+				controller.enqueue(new TextEncoder().encode(text));
+			},
+			cancel() {
+				cancelled = true;
+				return settle();
+			},
+		});
+		const result = await streamAnthropic(
+			getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5"),
+			{ messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+			{ client: createFakeAnthropicClient(new Response(body)) },
+		).result();
+		expect(cancelled).toBe(true);
+		expect(result.diagnostics?.[0]).toMatchObject({ details: { kind: "refusal" } });
+	});
+
 	it.each([...malformedToolArguments, repairedToolArguments])(
 		"finalizes tool arguments %s (pi #10897)",
 		async (raw) => {

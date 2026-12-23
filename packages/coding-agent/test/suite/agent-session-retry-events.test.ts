@@ -38,7 +38,7 @@ function normalizeEventOrder(events: Harness["events"]): string[] {
 }
 
 function structuredProviderFailure(
-	kind: "auth" | "invalid_request" | "refusal" | "permission" | "malformed_response",
+	kind: "auth" | "invalid_request" | "refusal" | "permission" | "safety" | "malformed_response",
 ): AssistantMessage {
 	return {
 		...fauxAssistantMessage("", {
@@ -1092,6 +1092,79 @@ describe("AgentSession retry and event characterization", () => {
 		const restarted = await createHarness({ existingSessionFile: harness.session.sessionFile!, settings });
 		harnesses.push(restarted);
 		expect(restarted.session.isQuotaParked).toBe(false);
+	});
+
+	// A restart past the wake time: the durable job owns the wake and its marker is not delivered yet.
+	const restoreOverduePark = async (): Promise<Harness> => {
+		const settings = parkSettings({ maxPauseMs: 60_000 });
+		const harness = await parkHarness(settings, true);
+		harness.setResponses([farReset()]);
+		await promptParked(harness, "do the work");
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.setSystemTime(quotaPark(harness)!.resumeAtMs + 1);
+		const restored = await createHarness({ existingSessionFile: harness.session.sessionFile!, settings });
+		harnesses.push(restored);
+		return restored;
+	};
+
+	it.each([
+		{ turn: "succeeds", response: fauxAssistantMessage("recovered"), outcome: "wake" },
+		{ turn: "is refused", response: structuredProviderFailure("refusal"), outcome: "wake-error" },
+		{
+			turn: "overflows and cannot compact",
+			response: {
+				...structuredProviderFailure("invalid_request"),
+				errorMessage: "prompt is too long: 213462 tokens > 200000 maximum",
+			},
+			outcome: "wake-error",
+		},
+	])("#413: an unrelated refusal keeps the wake, then the marker turn $turn", async ({ response, outcome }) => {
+		const harness = await restoreOverduePark();
+		harness.setResponses([structuredProviderFailure("refusal"), response]);
+		const internals = harness.session as unknown as QuotaParkInternals;
+
+		await harness.session.prompt("unrelated");
+		await internals._agentEventQueue;
+		expect(harness.session.isQuotaParked).toBe(true);
+		const job = readQuotaWakeJob(harness, quotaPark(harness)?.jobId);
+		expect(job?.status).toBe("active");
+
+		// A failing marker arrives as a delivered job prompt, while the re-armed park is not `waking`.
+		if (outcome === "wake") await fireQuotaWake(harness);
+		else await harness.session.prompt(job!.prompt);
+		await waitFor(harness, () => !harness.session.isQuotaParked);
+		expect(quotaEntries(harness, "provider_quota_resume").map((entry) => entry.outcome)).toEqual([outcome]);
+	});
+
+	it("#413: an unrelated refusal keeps the park after the marker turn failed temporarily", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		const malformed = structuredProviderFailure("malformed_response");
+		const refusal = structuredProviderFailure("refusal");
+		harness.setResponses([farReset(), malformed, malformed, malformed, malformed, refusal]);
+		await promptParked(harness, "do the work");
+		const probeEnded = waitForRetryEnds(harness, 2);
+		await fireQuotaWake(harness);
+		await probeEnded;
+		await (harness.session as unknown as QuotaParkInternals)._agentEventQueue;
+
+		await harness.session.prompt("unrelated");
+		await (harness.session as unknown as QuotaParkInternals)._agentEventQueue;
+
+		expect([harness.session.isQuotaParked, harness.faux.state.callCount]).toEqual([true, 6]);
+		expect(readQuotaWakeJob(harness, quotaPark(harness)?.jobId)?.status).toBe("active");
+	});
+
+	it.each(["refusal", "safety"] as const)("#412: adds no /login guidance to a %s", async (kind) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([{ ...structuredProviderFailure(kind), errorMessage: "Declined: access denied" }]);
+
+		await harness.session.prompt("test");
+
+		expect(harness.session.messages.at(-1)).toMatchObject({ errorMessage: "Declined: access denied" });
 	});
 
 	it("#413: keeps the park when another turn fails permanently while the resume marker is queued", async () => {

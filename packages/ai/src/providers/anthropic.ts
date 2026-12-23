@@ -386,6 +386,8 @@ async function* iterateSseMessages(
 			yield trailingEvent;
 		}
 	} finally {
+		// A consumer may stop before EOF. Not awaited: an underlying cancel may never settle.
+		reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
 }
