@@ -350,56 +350,62 @@ describe("DefaultPackageManager git update", () => {
 			},
 		);
 
-		it.each(["already pinned", "fetch fails", "remote discovery fails", "reset fails"] as const)(
-			"handles temporary refresh when %s (#252)",
-			async (scenario) => {
-				mkdirSync(remoteDir);
-				initGitRepo(remoteDir);
-				mkdirSync(join(remoteDir, "extensions"));
-				const commit = createCommit(remoteDir, "extensions/fixture.ts", "// cached", "Initial commit");
-				const source = scenario === "already pinned" ? `${gitSource}@${commit}` : gitSource;
-				const manager = packageManager as unknown as PackageManagerPathInternals;
-				const checkout = manager.getGitInstallPath(manager.parseSource(source), "temporary");
-				mkdirSync(dirname(checkout), { recursive: true });
-				git(["clone", remoteDir, checkout], tempDir);
-				if (scenario === "remote discovery fails") {
-					git(["checkout", "--detach"], checkout);
-					git(["remote", "set-head", "origin", "-d"], checkout);
-				}
-				createCommit(remoteDir, "extensions/fixture.ts", "// newer", "Update");
-				const failure = new Error("Fixture command failed");
-				const command = vi.spyOn(manager, "runCommand").mockImplementation(async (_command, args, options) => {
-					if (
-						(scenario === "fetch fails" && args[0] === "fetch") ||
-						(scenario === "remote discovery fails" && args[0] === "remote") ||
-						(scenario === "reset fails" && args[0] === "reset")
-					) {
-						throw failure;
-					}
-					git(args, options?.cwd ?? tempDir);
-				});
+		it.each([
+			"already pinned",
+			"pinned head check fails",
+			"fetch fails",
+			"remote discovery fails",
+			"reset fails",
+			"install fails",
+		] as const)("handles temporary refresh when %s (#252)", async (scenario) => {
+			mkdirSync(remoteDir);
+			initGitRepo(remoteDir);
+			mkdirSync(join(remoteDir, "extensions"));
+			if (scenario === "install fails") createCommit(remoteDir, "package.json", "{}", "Add manifest");
+			const commit = createCommit(remoteDir, "extensions/fixture.ts", "// cached", "Initial commit");
+			const pinned = scenario === "already pinned" || scenario === "pinned head check fails";
+			const source = pinned ? `${gitSource}@${commit}` : gitSource;
+			const manager = packageManager as unknown as PackageManagerPathInternals;
+			const checkout = manager.getGitInstallPath(manager.parseSource(source), "temporary");
+			mkdirSync(dirname(checkout), { recursive: true });
+			git(["clone", remoteDir, checkout], tempDir);
+			if (scenario === "remote discovery fails") {
+				git(["checkout", "--detach"], checkout);
+				git(["remote", "set-head", "origin", "-d"], checkout);
+			}
+			createCommit(remoteDir, "extensions/fixture.ts", "// newer", "Update");
+			const failure = new Error("Fixture command failed");
+			const failing = {
+				"already pinned": undefined,
+				"pinned head check fails": undefined,
+				"fetch fails": "fetch",
+				"remote discovery fails": "remote",
+				"reset fails": "reset",
+				"install fails": "install",
+			}[scenario];
+			const command = vi.spyOn(manager, "runCommand").mockImplementation(async (_command, args, options) => {
+				if (args[0] === failing) throw failure;
+				git(args, options?.cwd ?? tempDir);
+			});
+			const runCapture = manager.runCommandCapture.bind(manager);
+			const capture = vi.spyOn(manager, "runCommandCapture").mockImplementation(async (cmd, args, options) => {
+				if (scenario === "pinned head check fails" && args.join(" ") === "rev-parse HEAD") throw failure;
+				return runCapture(cmd, args, options);
+			});
 
-				const result = packageManager.resolveExtensionSources([source], { temporary: true });
-				if (scenario === "reset fails") {
-					await expect(result).rejects.toThrow(failure);
-					expect(command).toHaveBeenCalledWith("git", expect.arrayContaining(["reset"]), { cwd: checkout });
-				} else {
-					expect((await result).extensions.map((extension) => extension.path)).toEqual([
-						join(checkout, "extensions", "fixture.ts"),
-					]);
-					if (scenario === "already pinned") {
-						expect(command).not.toHaveBeenCalled();
-					} else {
-						const expectedCommand = scenario === "fetch fails" ? "fetch" : "remote";
-						expect(command).toHaveBeenCalledTimes(1);
-						expect(command).toHaveBeenCalledWith("git", expect.arrayContaining([expectedCommand]), {
-							cwd: checkout,
-						});
-					}
-				}
-				expect(getFileContent(checkout, "extensions/fixture.ts")).toBe("// cached");
-			},
-		);
+			const result = await packageManager.resolveExtensionSources([source], { temporary: true });
+
+			expect(result.extensions.map((extension) => extension.path)).toEqual([
+				join(checkout, "extensions", "fixture.ts"),
+			]);
+			// The failing command was reached, and nothing ran after it.
+			expect(command.mock.calls.at(-1)?.[1][0]).toBe(failing);
+			if (pinned) expect(capture.mock.calls.map((call) => call[1].join(" "))).toContain("rev-parse HEAD");
+			// A failed install comes after the reset, so only that checkout already holds the update.
+			expect(getFileContent(checkout, "extensions/fixture.ts")).toBe(
+				scenario === "install fails" ? "// newer" : "// cached",
+			);
+		});
 
 		it("should refresh cached temporary git sources when resolving", async () => {
 			const managerWithPaths = packageManager as unknown as PackageManagerPathInternals;

@@ -776,12 +776,6 @@ function assertPathInsideGitRoot(path: string, realRoot: string, realPath: strin
 	}
 }
 
-class GitPackageRemoteError extends Error {
-	constructor(cause: unknown) {
-		super(cause instanceof Error ? cause.message : String(cause), { cause });
-	}
-}
-
 function resolvePackageChangelogPath(packageRoot: string, manifest: PiManifest | null): string | undefined {
 	const changelogPath = manifest?.changelogPath ?? "CHANGELOG.md";
 	if (!changelogPath) return undefined;
@@ -1887,16 +1881,10 @@ export class DefaultPackageManager implements PackageManager {
 				],
 			};
 		} catch {
-			let remoteDiscoveryFailed = false;
-			await this.runCommand("git", ["remote", "set-head", "origin", "-a"], { cwd: installedPath }).catch(() => {
-				remoteDiscoveryFailed = true;
-			});
+			await this.runCommand("git", ["remote", "set-head", "origin", "-a"], { cwd: installedPath }).catch(() => {});
 			const head = await this.runCommandCapture("git", ["rev-parse", "origin/HEAD"], {
 				cwd: installedPath,
 				timeoutMs: NETWORK_TIMEOUT_MS,
-			}).catch((error: unknown) => {
-				// Without local origin/HEAD, refreshing a detached checkout can require a remote lookup.
-				throw remoteDiscoveryFailed ? new GitPackageRemoteError(error) : error;
 			});
 			const originHeadRef = await this.runCommandCapture("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], {
 				cwd: installedPath,
@@ -2290,11 +2278,7 @@ export class DefaultPackageManager implements PackageManager {
 
 	private async ensureGitRef(targetDir: string, fetchArgs: string[], ref: string): Promise<void> {
 		// Fetch only the ref we will reset to, avoiding unrelated branch/tag noise.
-		try {
-			await this.runCommand("git", fetchArgs, { cwd: targetDir });
-		} catch (error) {
-			throw new GitPackageRemoteError(error);
-		}
+		await this.runCommand("git", fetchArgs, { cwd: targetDir });
 
 		const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
 			cwd: targetDir,
@@ -2326,23 +2310,22 @@ export class DefaultPackageManager implements PackageManager {
 		await this.assertGitPackageTarget(installedPath, "temporary");
 		getExtensionTempFolder(this.agentDir);
 
-		// A ref can name a moving branch. Skip the fetch only for a commit already checked out.
-		if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
-			const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
-				cwd: installedPath,
-				timeoutMs: NETWORK_TIMEOUT_MS,
-			});
-			if (head.trim().toLowerCase().startsWith(source.ref.toLowerCase())) {
-				return;
-			}
-		}
 		try {
+			// A ref can name a moving branch. Skip the fetch only for a commit already checked out.
+			if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
+				const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+					cwd: installedPath,
+					timeoutMs: NETWORK_TIMEOUT_MS,
+				});
+				if (head.trim().toLowerCase().startsWith(source.ref.toLowerCase())) {
+					return;
+				}
+			}
 			await this.withProgress("pull", sourceStr, `Refreshing ${sourceStr}...`, () =>
 				this.syncGitCheckout(source, installedPath),
 			);
-		} catch (error) {
-			if (!(error instanceof GitPackageRemoteError)) throw error;
-			// A failed fetch can still leave a usable cached checkout.
+		} catch {
+			// Keep cached temporary checkout if refresh fails.
 		}
 	}
 

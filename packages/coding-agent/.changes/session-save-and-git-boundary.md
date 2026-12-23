@@ -1,0 +1,2 @@
+- Fixed a failed local save, or a failed conversion of an old-format session, damaging earlier session entries ([#303](https://github.com/peterkc/prime-agent/issues/303)).
+- Changed Git packages to be refused when their folder leads outside the package folder ([#252](https://github.com/peterkc/prime-agent/issues/252)).
