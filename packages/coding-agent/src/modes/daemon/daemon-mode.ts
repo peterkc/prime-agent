@@ -7741,7 +7741,9 @@ export class AgentDaemon {
 		// A subagent's config is its parent's; only its metadata names its own folder.
 		const { runtimeConfig, metadata } = state.runtime;
 		const isSubagent = metadata.kind === "subagent";
-		const sessionDir = resolve(session.sessionManager.getSessionDir());
+		// Not resolve(): it drops a final "." or "..", and artifacts live beside the folder as written.
+		const folder = session.sessionManager.getSessionDir();
+		const sessionDir = isAbsolute(folder) ? folder : `${process.cwd()}/${folder}`;
 		return {
 			activeSessionId: state.activeSessionId,
 			sessionId: session.sessionId,

@@ -36,7 +36,7 @@ import {
 } from "../src/config.js";
 import type { AgentSessionRuntimeMetadata } from "../src/core/agent-session-runtime.js";
 import { persistUserStop, readUserStop } from "../src/core/session-input-stop.js";
-import { getSessionArtifactPath, SessionManager } from "../src/core/session-manager.js";
+import { SessionManager } from "../src/core/session-manager.js";
 import type * as DaemonClientModule from "../src/modes/daemon/daemon-client.js";
 import { DaemonClient, DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
@@ -1937,8 +1937,9 @@ describe("self-update daemon restart", () => {
 
 	// The worker writes the checkpoint in its own directory; the coordinator reads it in the project's.
 	it.each([
-		{ name: "relative folder, absolute transcript", transcript: "absolute", stopped: true },
-		{ name: "relative folder, relative transcript", transcript: "relative", stopped: true },
+		{ name: "relative folder", transcript: "relative", stopped: true },
+		{ name: "current directory as the folder", transcript: "dot", stopped: true },
+		{ name: "transcript outside a relative folder", transcript: "outside", stopped: true },
 		{ name: "stale boot folder after a session switch", transcript: "switched", stopped: true },
 		{ name: "subagent with a relative folder", transcript: "subagent", stopped: true },
 		{ name: "symlinked folder", transcript: "symlinked", stopped: true },
@@ -1951,8 +1952,12 @@ describe("self-update daemon restart", () => {
 		let manager = SessionManager.create(workerDir, folder);
 		let runtimeConfig: { sessionDir?: string } = { sessionDir: folder };
 		let metadata: AgentSessionRuntimeMetadata = { kind: "top-level", createdAt: 1 };
-		if (transcript === "absolute") {
-			manager = SessionManager.open(resolve(manager.getSessionFile()!), folder);
+		if (transcript === "dot") {
+			folder = ".";
+			manager = SessionManager.create(workerDir, folder);
+			runtimeConfig = { sessionDir: folder };
+		} else if (transcript === "outside") {
+			manager = SessionManager.open(resolve("elsewhere/outside.jsonl"), folder);
 		} else if (transcript === "switched") {
 			runtimeConfig = { sessionDir: resolve(folder) };
 			folder = "other/sessions";
@@ -1973,7 +1978,7 @@ describe("self-update daemon restart", () => {
 			runtimeConfig = {};
 		}
 		const bootRuntime = structuredClone({ runtimeConfig, metadata });
-		const record = getSessionArtifactPath(resolve(folder), manager.getSessionId());
+		const record = resolve(manager.getSessionArtifactDir()!);
 		if (stopped) persistUserStop(record);
 		const held = createAcceptedRecoveryManifest().sessions[0].queue.actions;
 		// The daemon loads its theme from the package folder, which these tests point at an empty install.

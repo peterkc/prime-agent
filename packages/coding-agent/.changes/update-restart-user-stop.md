@@ -1,1 +1,1 @@
-- Fixed sessions stopped by the user resuming after an update restart when the session folder was relative or had changed through a session switch ([#377](https://github.com/peterkc/prime-agent/issues/377)).
+- Fixed sessions stopped by the user resuming after an update restart when the session folder was relative or had changed through a session switch. This works from the second update on, because the first one still runs the old worker ([#377](https://github.com/peterkc/prime-agent/issues/377)).
