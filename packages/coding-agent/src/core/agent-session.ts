@@ -2455,7 +2455,7 @@ export class AgentSession {
 					return undefined;
 				}
 				// A user input prepared for context-only delivery is not starting a run.
-				if (!this.isStreaming && (!valid || !this._compactionRunHeld || this._isCompactionResumeTrigger(input))) {
+				if (!this.isStreaming && (!this._compactionRunHeld || this._isCompactionResumeTrigger(input))) {
 					try {
 						await this._validateModelAndAuth();
 					} catch (error) {

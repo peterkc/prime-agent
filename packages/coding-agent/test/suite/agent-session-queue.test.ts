@@ -815,6 +815,27 @@ describe("host-controlled session input", () => {
 		}
 	});
 
+	it("appends a held extension follow-up without checking auth (#251)", async () => {
+		const { harness, host } = await fixture({ withConfiguredAuth: false });
+		const { session } = harness;
+		const pause = host.pause();
+		// A compaction cutoff leaves extension inputs eligible for context-only delivery.
+		Object.assign(session, { _compactionRefusalRecorded: true, _compactionRunHeld: true });
+		const check = vi.spyOn(session.modelRuntime, "checkAuth");
+		try {
+			expect(await session.followUp("extension context", undefined, { source: "extension" })).toBe("queued");
+			pause.release();
+			await host.waitForIdle();
+			expect(getUserTexts(harness)).toEqual(["extension context"]);
+			expect(harness.faux.state.callCount).toBe(0);
+			expect(check).not.toHaveBeenCalled();
+		} finally {
+			pause.release();
+			await host.waitForIdle();
+			check.mockRestore();
+		}
+	});
+
 	it("S1: delivers mid-run steering, follow-up, command, and custom inputs in order", async () => {
 		let extensionApi: ExtensionAPI | undefined;
 		const { host, harness, running, release } = await waiting({
