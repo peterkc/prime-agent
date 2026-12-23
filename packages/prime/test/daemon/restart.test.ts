@@ -107,9 +107,17 @@ async function localModel() {
 	const agent = join(dir, "a");
 	const held = Promise.withResolvers<void>();
 	const preflight = Promise.withResolvers<void>();
+	const busyStarted = Promise.withResolvers<void>();
+	const busyMarker = join(dir, "busy-marker.log");
+	let port = 0;
 	const server = createServer(async (req, res) => {
 		if (req.url === "/preflight") {
 			preflight.resolve();
+			return;
+		}
+		if (req.url === "/busy-started") {
+			busyStarted.resolve();
+			res.end("ok");
 			return;
 		}
 		let body = "";
@@ -120,13 +128,30 @@ async function localModel() {
 			held.resolve();
 			return;
 		}
+		const busyCode = [
+			"import asyncio, http.client",
+			`with open(${JSON.stringify(busyMarker)}, "a", encoding="utf-8") as _f:`,
+			'    _f.write("started\\n")',
+			`_conn = http.client.HTTPConnection("127.0.0.1", ${port})`,
+			'_conn.request("GET", "/busy-started")',
+			"_conn.getresponse().read()",
+			"_conn.close()",
+			"await asyncio.Event().wait()",
+			"after_busy = 99",
+		].join("\n");
 		const code =
 			last.role === "user"
 				? content === "set"
 					? "restart_value = 41"
 					: content === "read"
 						? "print(restart_value + 1)"
-						: undefined
+						: content === "set-saved"
+							? "saved = 41"
+							: content === "busy"
+								? busyCode
+								: content === "read-saved"
+									? `print(f"saved={saved}|after={'after_busy' in globals()}")`
+									: undefined
 				: undefined;
 		const delta = code
 			? {
@@ -151,7 +176,8 @@ async function localModel() {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	});
-	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	port = (server.address() as AddressInfo).port;
+	const url = `http://127.0.0.1:${port}`;
 	writeFileSync(
 		join(agent, "models.json"),
 		JSON.stringify({
@@ -173,7 +199,12 @@ async function localModel() {
 		join(agent, "extensions", "barrier.ts"),
 		`import { existsSync } from 'node:fs'; export default pi => {pi.on('before_agent_start', async e=>{if(e.prompt === 'crash' && existsSync(${JSON.stringify(join(dir, "arm"))})){await fetch(${JSON.stringify(`${url}/preflight`)});}});};`,
 	);
-	return { held: held.promise, preflight: preflight.promise };
+	return {
+		held: held.promise,
+		preflight: preflight.promise,
+		busyStarted: busyStarted.promise,
+		busyMarker,
+	};
 }
 
 async function daemonFixture(
@@ -277,6 +308,30 @@ describe("daemon recovery", () => {
 		rmSync(join(dir, "arm"));
 		await f.wait();
 		expect(users(f.root)).not.toContain("crash");
+	});
+
+	it("AC-5 hosted restart: preserves prior kernel state and interrupts a busy cell without replay through daemon restart", async () => {
+		await f.prompt("set-saved");
+		await f.wait();
+		await f.prompt("busy");
+		await f.busyStarted;
+		await f.restart();
+		await f.wait();
+
+		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+		const resultsAfterRestart = transcript(f.root).filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(resultsAfterRestart).toHaveLength(2);
+		expect(resultsAfterRestart[0]?.isError).toBe(false);
+		expect(resultsAfterRestart[1]?.isError).toBe(true);
+
+		await f.prompt("read-saved");
+		await f.wait();
+		const finalResult = transcript(f.root).findLast((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(finalResult?.isError).toBe(false);
+		expect(finalResult?.content).toEqual([
+			expect.objectContaining({ type: "text", text: expect.stringContaining("saved=41|after=False") }),
+		]);
+		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
 	});
 });
 
@@ -664,6 +719,35 @@ it.each(["hold", "abort"] as const)("runs final snapshot and reports a failure i
 		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toMatchObject([
 			{ input: { text: "saved" }, paused: true },
 		]);
+});
+
+it("AC-5 hosted stop: preserves prior kernel state and interrupts a busy cell without replay across controlled close and reopen", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	expect(await worker.open("create")).toMatchObject({ success: true });
+	await worker.prompt("set-saved");
+	await worker.wait();
+	await worker.prompt("busy");
+	await model.busyStarted;
+	expect(await worker.close()).toMatchObject({ success: true });
+
+	expect(readFileSync(model.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
+	const resultsAfterStop = transcript(worker.root).filter((m): m is ToolResultMessage => m.role === "toolResult");
+	expect(resultsAfterStop).toHaveLength(2);
+	expect(resultsAfterStop[0]?.isError).toBe(false);
+	expect(resultsAfterStop[1]?.isError).toBe(true);
+
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
+	await reopened.wait();
+	await reopened.prompt("read-saved");
+	await reopened.wait();
+	const finalResult = transcript(worker.root).findLast((m): m is ToolResultMessage => m.role === "toolResult");
+	expect(finalResult?.isError).toBe(false);
+	expect(finalResult?.content).toEqual([
+		expect.objectContaining({ type: "text", text: expect.stringContaining("saved=41|after=False") }),
+	]);
+	expect(readFileSync(model.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
 });
 
 it("a user-stopped queue remains paused until a new prompt after reopen", async () => {

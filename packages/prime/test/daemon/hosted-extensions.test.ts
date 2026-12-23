@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
 	ENV_AGENT_DIR,
@@ -21,11 +22,16 @@ interface ProjectFixturePaths {
 	readonly markerPath: string;
 }
 
-function writeProjectResources(projectConfigDir: string, markerPath: string, tag: string): ProjectFixturePaths {
+function writeProjectResources(
+	projectConfigDir: string,
+	markerPath: string,
+	tag: string,
+	settings: Record<string, unknown> = { defaultThinkingLevel: "low" },
+): ProjectFixturePaths {
 	mkdirSync(join(projectConfigDir, "extensions"), { recursive: true });
 	mkdirSync(join(projectConfigDir, "skills", "project-skill"), { recursive: true });
 	mkdirSync(join(projectConfigDir, "prompts"), { recursive: true });
-	writeFileSync(join(projectConfigDir, "settings.json"), JSON.stringify({ defaultThinkingLevel: "low" }));
+	writeFileSync(join(projectConfigDir, "settings.json"), JSON.stringify(settings));
 	writeFileSync(
 		join(projectConfigDir, "skills", "project-skill", "SKILL.md"),
 		`---\nname: project-skill\ndescription: Project skill (${tag})\n---\nUse project-skill (${tag}).\n`,
@@ -100,6 +106,10 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		);
 		vi.stubEnv(ENV_AGENT_DIR, agentDir);
 		vi.stubEnv(`${ENV_PREFIX}_HOME`, join(root, "product"));
+		vi.stubEnv(
+			`${ENV_PREFIX}_KERNEL_VENV`,
+			process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
+		);
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 	});
 
@@ -131,7 +141,7 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 			await opened.close("restart");
 		};
 		cleanups.push(close);
-		return { session: opened.session, faux, close };
+		return { session: opened.session, inputController: opened.inputController, faux, close };
 	}
 
 	it("runs installed global extension typed tools and approval, input, abort, and shutdown hooks", async () => {
@@ -378,6 +388,197 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		await expect(handlers["mcp.config"]!({ server: "mid-session" })).rejects.toThrow(
 			'MCP server "mid-session" is not configured',
 		);
+	});
+
+	it("AC-9 override: loads settings, extension, skill, and prompt from PI_AGENT_PROJECT_DIR and never runs default .prime/agent extension", async () => {
+		const defaultMarkerPath = join(root, "default-project-marker.txt");
+		const overrideMarkerPath = join(root, "override-project-marker.txt");
+		const overrideDir = join(root, "override-project-dir");
+		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), defaultMarkerPath, "default-project", {
+			defaultThinkingLevel: "low",
+		});
+		writeProjectResources(overrideDir, overrideMarkerPath, "override-project", {
+			defaultThinkingLevel: "high",
+		});
+		vi.stubEnv(`${ENV_PREFIX}_PROJECT_DIR`, overrideDir);
+		new ProjectTrustStore(agentDir).set(projectDir, true);
+
+		const { session, faux } = await openWorker();
+		expect(session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "high" });
+		const skill = session.resourceLoader.getSkills().skills.find((candidate) => candidate.name === "project-skill");
+		expect(skill).toMatchObject({ description: "Project skill (override-project)" });
+		expect(skill?.filePath.startsWith(overrideDir)).toBe(true);
+		const prompt = session.resourceLoader
+			.getPrompts()
+			.prompts.find((candidate) => candidate.name === "project-prompt");
+		expect(prompt).toMatchObject({ description: "Project prompt (override-project)" });
+		expect(prompt?.content).toContain("override-project");
+		expect(prompt?.filePath.startsWith(overrideDir)).toBe(true);
+		expect(existsSync(overrideMarkerPath)).toBe(true);
+		expect(readFileSync(overrideMarkerPath, "utf8")).toBe("override-project");
+		expect(existsSync(defaultMarkerPath)).toBe(false);
+
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("project_tool", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("run override project tool");
+		const result = session.messages.findLast((message) => message.role === "toolResult");
+		expect(result?.isError).toBe(false);
+		const text = result?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+		expect(JSON.parse(text ?? "{}")).toEqual({ tag: "override-project", trusted: true });
+	});
+
+	it("AC-9 handled input: handles a prompt once without starting a model request or queueing a user message and keeps the next prompt working", async () => {
+		const handledLogPath = join(root, "handled-input.json");
+		const extDir = join(agentDir, "extensions");
+		mkdirSync(extDir, { recursive: true });
+		writeFileSync(
+			join(extDir, "handled-input.js"),
+			[
+				'import { writeFileSync } from "node:fs";',
+				"const seen = [];",
+				"export default function (pi) {",
+				'  pi.on("input", (event) => {',
+				'    if (event.text === "handle-me") {',
+				"      seen.push(event.text);",
+				`      writeFileSync(${JSON.stringify(handledLogPath)}, JSON.stringify(seen));`,
+				'      return { action: "handled" };',
+				"    }",
+				'    return { action: "continue" };',
+				"  });",
+				"}",
+				"",
+			].join("\n"),
+		);
+
+		const { session, inputController, faux } = await openWorker();
+		let modelRequests = 0;
+		faux.setResponses([
+			() => {
+				modelRequests++;
+				return fauxAssistantMessage("ordinary-reply");
+			},
+		]);
+
+		const dispositions: string[] = [];
+		await session.prompt("handle-me", {
+			source: "rpc",
+			streamingBehavior: "followUp",
+			preflightResult: (disposition) => dispositions.push(disposition),
+		});
+		await inputController.waitForIdle();
+
+		expect(JSON.parse(readFileSync(handledLogPath, "utf8"))).toEqual(["handle-me"]);
+		expect(dispositions).toEqual(["handled"]);
+		expect(modelRequests).toBe(0);
+		expect(inputController.queuedCount).toBe(0);
+		expect(session.messages).toEqual([]);
+
+		await session.prompt("ordinary-prompt", {
+			source: "rpc",
+			streamingBehavior: "followUp",
+			preflightResult: (disposition) => dispositions.push(disposition),
+		});
+		await inputController.waitForIdle();
+
+		expect(dispositions).toEqual(["handled", "started"]);
+		expect(modelRequests).toBe(1);
+		expect(session.getLastAssistantText()).toBe("ordinary-reply");
+		expect(JSON.parse(readFileSync(handledLogPath, "utf8"))).toEqual(["handle-me"]);
+		const userTexts = session.messages
+			.filter((message) => message.role === "user")
+			.map((message) =>
+				typeof message.content === "string"
+					? message.content
+					: message.content.map((block) => (block.type === "text" ? block.text : "")).join(""),
+			);
+		expect(userTexts).toEqual(["ordinary-prompt"]);
+	});
+
+	it("AC-6 hosted: runs extension typed tool via rlm.tools.call with nested call recording and rejects malformed args without executing the tool", async () => {
+		const callsLogPath = join(root, "hosted-typed-calls.json");
+		const extDir = join(agentDir, "extensions");
+		mkdirSync(extDir, { recursive: true });
+		writeFileSync(
+			join(extDir, "hosted-typed-tool.js"),
+			[
+				'import { writeFileSync } from "node:fs";',
+				"const calls = [];",
+				"export default function (pi) {",
+				"  pi.registerTool({",
+				'    name: "hosted_double",',
+				'    label: "Hosted Double",',
+				'    description: "Doubles count and returns a typed object.",',
+				'    parameters: { type: "object", properties: { count: { type: "number" }, label: { type: "string" } }, required: ["count", "label"] },',
+				'    outputSchema: { type: "object", properties: { doubled: { type: "number" }, tag: { type: "string" } }, required: ["doubled", "tag"] },',
+				"    async execute(_id, params) {",
+				"      calls.push(params);",
+				`      writeFileSync(${JSON.stringify(callsLogPath)}, JSON.stringify(calls));`,
+				"      const structured = { doubled: params.count * 2, tag: params.label };",
+				'      return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured, details: {} };',
+				"    },",
+				"  });",
+				"}",
+				"",
+			].join("\n"),
+		);
+
+		const { session, inputController, faux } = await openWorker();
+		const nestedStarts: Array<{ toolName: string; parentToolCallId?: string }> = [];
+		const unsub = session.subscribe((event) => {
+			if (event.type === "tool_execution_start" && event.parentToolCallId) {
+				nestedStarts.push({ toolName: event.toolName, parentToolCallId: event.parentToolCallId });
+			}
+		});
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("ipython", {
+					code: 'import json, rlm\nprint(json.dumps(await rlm.tools.call("hosted_double", {"count": 21, "label": "ok"})))',
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("valid-done"),
+		]);
+		await session.prompt("run valid hosted tool call");
+		await inputController.waitForIdle();
+
+		const validResult = session.messages.findLast(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		expect(validResult?.isError).toBe(false);
+		const validText = validResult?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n") ?? "";
+		expect(JSON.parse(validText.trim())).toEqual({ doubled: 42, tag: "ok" });
+		expect(validResult?.nestedCalls?.complete).toBe(true);
+		expect(validResult?.nestedCalls?.calls.map((entry) => entry.name)).toEqual(["hosted_double"]);
+		expect(
+			nestedStarts.filter((entry) => entry.parentToolCallId === validResult?.toolCallId).map((e) => e.toolName),
+		).toEqual(["hosted_double"]);
+		expect(JSON.parse(readFileSync(callsLogPath, "utf8"))).toEqual([{ count: 21, label: "ok" }]);
+
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("ipython", {
+					code: 'import rlm\nawait rlm.tools.call("hosted_double", {"count": "not-a-number", "label": "bad"})',
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("invalid-done"),
+		]);
+		await session.prompt("run malformed hosted tool call");
+		await inputController.waitForIdle();
+		unsub();
+
+		const invalidResult = session.messages.findLast(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		expect(invalidResult?.toolCallId).not.toBe(validResult?.toolCallId);
+		expect(invalidResult?.isError).toBe(true);
+		const invalidText =
+			invalidResult?.content.map((block) => (block.type === "text" ? block.text : "")).join("\n") ?? "";
+		expect(invalidText).toMatch(/validation|number|count/i);
+		expect(JSON.parse(readFileSync(callsLogPath, "utf8"))).toEqual([{ count: 21, label: "ok" }]);
 	});
 
 	it.each([
