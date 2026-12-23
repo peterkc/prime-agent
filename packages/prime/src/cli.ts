@@ -170,7 +170,11 @@ export async function run(
 		} else {
 			const restore = setSessionWriteGuard(withPlainSessionWrite);
 			try {
-				await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
+				await entry(args, {
+					extensionFactories: [ipython],
+					agentDirFlag: parsed.agentDir,
+					useCliLocationFallback: true,
+				});
 			} finally {
 				restore();
 			}

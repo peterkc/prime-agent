@@ -579,6 +579,7 @@ function launchInteractiveSteps(
 	args: string[],
 	steps: readonly (readonly [string, string])[],
 	extra: NodeJS.ProcessEnv,
+	entry = binEntry,
 ) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
@@ -612,7 +613,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), process.execPath, binEntry, ...args], {
+	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), process.execPath, entry, ...args], {
 		cwd,
 		env: {
 			PATH: process.env.PATH,
@@ -907,6 +908,124 @@ it("AC-2: picker delete refuses a live owner and excludes acquisition through un
 
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	it.each([
+		["terminal", "flag"],
+		["coding-agent terminal", "flag"],
+		["rpc", "flag"],
+		["rpc-entry", "flag"],
+		["terminal", "project"],
+		["rpc", "project"],
+		["terminal", "default"],
+		["terminal", "changed project environment"],
+	] as const)("#471: %s input keeps startup locations (%s)", (input, layout) => {
+		const cwd = join(realpathSync(dir), "project");
+		const agent = join(dir, "agent");
+		const output = join(dir, "input-location.json");
+		const chosen = layout === "flag" ? join(cwd, "flag-sessions") : join(cwd, "trusted-sessions");
+		seedModel(agent);
+		if (layout === "project") {
+			put(join(cwd, "project-config", "settings.json"), '{"sessionDir":"trusted-sessions"}');
+		}
+		const extension = join(dir, "input-location.ts");
+		put(
+			extension,
+			`
+import { writeFileSync } from "node:fs";
+import { resolveLocations, resolveProjectLocation, SessionManager } from "@earendil-works/pi-coding-agent";
+export default function (pi) {
+	function record(ctx) {
+		if (${layout === "changed project environment"}) process.env.PI_AGENT_PROJECT_DIR = "changed-config";
+		const manager = SessionManager.create(ctx.cwd);
+		manager.appendMessage({ role: "user", content: "location witness", timestamp: 0 });
+		writeFileSync(${JSON.stringify(output)}, JSON.stringify({
+			path: manager.getSessionFile(),
+			startupDir: ctx.sessionManager.getSessionDir(),
+			project: resolveProjectLocation(resolveLocations().project, ctx.cwd),
+		}));
+		ctx.ui.notify("Location recorded");
+	}
+	pi.registerShortcut("f8", { description: "Record location", handler: record });
+	pi.registerCommand("record-location", { description: "Record location", handler: (_args, ctx) => record(ctx) });
+}`,
+		);
+		const env = {
+			PI_AGENT_CODING_AGENT_DIR: agent,
+			PI_AGENT_PROJECT_DIR: layout === "default" ? undefined : "project-config",
+			PI_OFFLINE: "1",
+		};
+		const args = ["--approve", "--model", "fixture-model", "-e", extension];
+		if (layout === "flag") args.push("--session-dir", chosen);
+		const codingAgentEntry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const rpcEntry =
+			input === "rpc-entry"
+				? fileURLToPath(new URL("../../coding-agent/dist/bundle/rpc-entry.js", import.meta.url))
+				: undefined;
+		const result =
+			input === "rpc" || rpcEntry
+				? launch(
+						input === "rpc" ? [...args, "--mode", "rpc"] : args,
+						env,
+						'{"id":"loc","type":"prompt","message":"/record-location"}\n',
+						undefined,
+						rpcEntry,
+					)
+				: launchInteractiveSteps(
+						args,
+						[
+							["Press ctrl+o to show full startup help", "\x1b[19~"],
+							["Location recorded", "/quit\r"],
+						],
+						env,
+						input === "coding-agent terminal" ? codingAgentEntry : binEntry,
+					);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		const receipt = JSON.parse(readFileSync(output, "utf8"));
+		expect(readFileSync(receipt.path, "utf8")).toContain("location witness");
+		if (layout === "flag" || layout === "project") expect(receipt.startupDir).toBe(chosen);
+		expect(dirname(receipt.path)).toBe(receipt.startupDir);
+		expect(receipt.project).toBe(join(cwd, layout === "default" ? ".prime/agent" : "project-config"));
+	});
+
+	it("#471: programmatic main does not change locations in a later SDK callback", () => {
+		const agent = join(dir, "agent");
+		const recorded = join(dir, "sdk-location.json");
+		const cliSessions = join(dir, "cli-sessions");
+		const entry = join(dir, "programmatic.mjs");
+		seedModel(agent);
+		const sdk = new URL("../../coding-agent/dist/index.js", import.meta.url);
+		put(
+			entry,
+			`
+import { AsyncResource } from "node:async_hooks";
+import { writeFileSync } from "node:fs";
+import { createAgentSession, getSessionDirOverride, main, SessionManager } from ${JSON.stringify(sdk.href)};
+const sdkInput = new AsyncResource("SDK input");
+const { session } = await createAgentSession({ sessionManager: SessionManager.inMemory() });
+const unsubscribe = session.subscribe((event) => {
+	if (event.type === "session_info_changed") {
+		writeFileSync(${JSON.stringify(recorded)}, JSON.stringify({ outside: getSessionDirOverride() ?? null, inside }));
+	}
+});
+let inside;
+try {
+	await main(["--print", "--model", "fixture-model", "--session-dir", ${JSON.stringify(cliSessions)}], {
+		extensionFactories: [pi => pi.on("session_start", () => {
+			inside = getSessionDirOverride();
+			sdkInput.runInAsyncScope(() => session.setSessionName("later SDK callback"));
+		})],
+	});
+} finally {
+	unsubscribe();
+	session.dispose();
+	sdkInput.emitDestroy();
+}
+`,
+		);
+		const result = launch([], { PI_AGENT_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" }, "", undefined, entry);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		expect(JSON.parse(readFileSync(recorded, "utf8"))).toEqual({ outside: null, inside: cliSessions });
+	});
+
 	it.each(["path", "alias", "id", "--session-id", "--continue", "picker"])(
 		"AC-2: packaged plain CLI refuses a worker's transcript selected by %s",
 		(selector) => {
