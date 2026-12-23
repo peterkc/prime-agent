@@ -922,8 +922,14 @@ it.for(["open queue", "paused queue with held note"] as const)(
 		}
 		window.send("hold input hook\r");
 		await window.rendered("Waiting in input hook");
-		window.send("\x1b[27u/name Escape observed\r");
-		await window.rendered("Session renamed.");
+		if (paused) {
+			// A paused prompt rejects before the hook is released, so wait for the refusal itself.
+			window.send("\x1b[27u");
+			await window.rendered("Input interrupted before delivery");
+		} else {
+			window.send("\x1b[27u/name Escape observed\r");
+			await window.rendered("Session renamed.");
+		}
 		f.releaseBeforeStart.resolve();
 		await window.rendered("Released input hook");
 		await window.rendered(/Input interrupted before delivery|answer-hold input hook/);
