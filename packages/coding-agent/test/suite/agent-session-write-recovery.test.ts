@@ -3,8 +3,10 @@ import { fauxAssistantMessage, fauxToolCall, getCurrentSystemMessage, getCurrent
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getMessageText, getUserTexts, type Harness, type HarnessOptions } from "./harness.ts";
-import { TestInputController } from "./input-controller-host.ts";
+import { TestInputController, user } from "./input-controller-host.ts";
 
+const retry = { enabled: true, maxRetries: 1, baseDelayMs: 0 };
+const queuedNote = { customType: "fixture", content: "queued note", display: false };
 const refusal = new Error("session write refused");
 const tool: AgentTool = {
 	name: "fixture",
@@ -287,5 +289,193 @@ describe("AgentSession recovery from an incomplete run write", () => {
 		);
 		expect(boundary.mock.calls.map(([event]) => event.type)).toEqual(["turn_end"]);
 		expect(harness.faux.state.callCount).toBe(1);
+	});
+
+	it.each(["message_start", "tool_execution_end"] as const)(
+		"does not retry after a listener throws at the second tool's %s",
+		async (cut) => {
+			const runA = vi.fn(tool.execute);
+			const runB = vi.fn(tool.execute);
+			const harness = await setup({
+				tools: [
+					{ ...tool, name: "tool_a", execute: runA, executionMode: "sequential" },
+					{ ...tool, name: "tool_b", execute: runB },
+				],
+				settings: { retry },
+			});
+			const { session, sessionManager } = harness;
+			const unsubscribe = session.subscribe((event) => {
+				const name =
+					event.type === "tool_execution_end"
+						? event.toolName
+						: event.type === "message_start" && event.message.role === "toolResult"
+							? event.message.toolName
+							: undefined;
+				if (event.type !== cut || name !== "tool_b") return;
+				unsubscribe();
+				throw new Error("timeout");
+			});
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("tool_a", {}), fauxToolCall("tool_b", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("tool_b", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("unexpected retry answer"),
+			]);
+			await session.prompt("run both tools");
+			const saved = sessionManager.buildSessionProjection().messages;
+			expect.soft(harness.faux.state.callCount).toBe(1);
+			expect.soft(runA).toHaveBeenCalledTimes(1);
+			expect.soft(runB).toHaveBeenCalledTimes(1);
+			expect.soft(saved.filter(({ role }) => role === "toolResult")).toMatchObject([{ toolName: "tool_a" }]);
+			expect.soft(saved.at(-1)).toMatchObject({ role: "assistant", errorMessage: "timeout" });
+			expect(session.messages).toEqual(saved);
+		},
+	);
+
+	it("keeps the pending custom message once without retrying after a turn-end append fails", async () => {
+		const { session, sessionManager, faux, setResponses } = await setup({ settings: { retry } });
+		vi.spyOn(sessionManager, "appendCustomMessageEntry").mockImplementationOnce(() => {
+			throw new Error("ETIMEDOUT writing custom message");
+		});
+		setResponses([
+			async () => {
+				await session.sendCustomMessage(queuedNote, { triggerTurn: false });
+				return fauxAssistantMessage("answer already saved");
+			},
+			fauxAssistantMessage("unexpected retry answer"),
+		]);
+		await session.prompt("start");
+		const saved = sessionManager.buildSessionProjection().messages;
+		expect.soft(faux.state.callCount).toBe(1);
+		expect.soft(saved.filter(({ role }) => role === "custom").map(getMessageText)).toEqual([queuedNote.content]);
+		expect(session.messages).toEqual(saved);
+	});
+
+	it.each(["message_update", "agent_end"] as const)(
+		"leaves a follow-up for the next prompt after the %s listener throws",
+		async (cut) => {
+			const harness = await setup({ settings: { retry } });
+			const { session } = harness;
+			const unsubscribe = session.subscribe((event) => {
+				if (event.type !== cut) return;
+				unsubscribe();
+				void session.sendCustomMessage(queuedNote, { triggerTurn: true, deliverAs: "followUp" });
+				throw new Error("timeout");
+			});
+			harness.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("unexpected reply")]);
+			await session.prompt("first prompt");
+			expect.soft(harness.faux.state.callCount).toBe(1);
+			expect.soft(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+			expect.soft(session.messages.filter(({ role }) => role === "custom")).toHaveLength(0);
+
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+				fauxAssistantMessage("retried normally"),
+				fauxAssistantMessage("follow-up answer"),
+			]);
+			await session.prompt("next prompt");
+			expect.soft(harness.eventsOfType("auto_retry_end").at(-1)).toMatchObject({ success: true, attempt: 1 });
+			expect(session.messages.filter(({ role }) => role === "custom").map(getMessageText)).toEqual([
+				queuedNote.content,
+			]);
+		},
+	);
+
+	it.each(["message_start", "message_end", "listener error"] as const)(
+		"distinguishes a stop at %s from a failure to handle the injected steer",
+		async (cut) => {
+			const host = new TestInputController();
+			const outcomes: string[] = [];
+			const harness = await setup({
+				inputController: host,
+				tools: [tool],
+				settings: { retry },
+				extensionFactories: [
+					(pi) => {
+						pi.on("turn_end", ({ outcome }) => {
+							outcomes.push(outcome);
+						});
+					},
+				],
+			});
+			const { session, sessionManager } = harness;
+			const stoppedText = "stopped steer";
+			let stopping: Promise<void> | undefined;
+			let injected = false;
+			session.subscribe((event) => {
+				const atStop =
+					cut === "message_start"
+						? event.type === "turn_start" && injected
+						: event.type === "message_end" && getMessageText(event.message) === stoppedText;
+				if (!atStop) return;
+				stopping = session.abort({ reason: "user-stop" });
+				// Same text as the deliberate rejection, but not the rejection itself.
+				if (cut === "listener error") throw new Error("Request was aborted");
+			});
+			harness.setResponses([
+				async () => {
+					await host.port!.inject([user(stoppedText, "steer")]);
+					injected = true;
+					return fauxAssistantMessage([fauxToolCall(tool.name, {})], { stopReason: "toolUse" });
+				},
+				fauxAssistantMessage("unexpected reply"),
+			]);
+			await session.prompt("start");
+			expect(stopping).toBeDefined();
+			await stopping;
+			expect.soft(harness.faux.state.callCount).toBe(1);
+			expect.soft(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+			expect.soft(outcomes).toEqual(cut === "listener error" ? ["completed"] : ["completed", "aborted"]);
+			const saved = sessionManager.buildSessionProjection().messages;
+			expect.soft(saved.at(-1)).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
+			expect.soft(getUserTexts(harness)).toEqual(["start"]);
+			expect(session.messages).toEqual(saved);
+		},
+	);
+
+	it("requeues an unsaved local next-turn note once when the run stops before delivery", async () => {
+		const harness = await setup({ settings: { retry } });
+		const { session, sessionManager } = harness;
+		await session.sendCustomMessage(queuedNote, { deliverAs: "nextTurn" });
+		let stopping: Promise<void> | undefined;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "message_start" || event.message.role !== "user") return;
+			unsubscribe();
+			stopping = session.abort({ reason: "user-stop" });
+			throw new Error("timeout before note delivery");
+		});
+		await session.prompt("interrupted prompt");
+		await stopping;
+		expect.soft(harness.faux.state.callCount).toBe(0);
+		expect.soft(sessionManager.getEntries().filter(({ type }) => type === "custom_message")).toEqual([]);
+
+		harness.setResponses([fauxAssistantMessage("next answer")]);
+		await session.prompt("next prompt");
+		expect(session.messages.filter(({ role }) => role === "custom").map(getMessageText)).toEqual([
+			queuedNote.content,
+		]);
+	});
+
+	it.each([false, true])("reports why the pending retry ended after a refused save (aborted: %s)", async (abort) => {
+		const harness = await setup({ settings: { retry } });
+		const { session, sessionManager } = harness;
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		const writeError = "timeout writing retried answer";
+		let stopping: Promise<void> | undefined;
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+			if (message.role !== "assistant" || getMessageText(message) !== "retried answer") return append(message);
+			if (abort) stopping = session.abort({ reason: "user-stop" });
+			throw new Error(writeError);
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("retried answer"),
+		]);
+		await session.prompt("start");
+		await stopping;
+		expect.soft(harness.faux.state.callCount).toBe(2);
+		expect.soft(harness.eventsOfType("auto_retry_start")).toHaveLength(1);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([
+			{ success: false, attempt: 1, finalError: abort ? "Retry cancelled" : writeError },
+		]);
 	});
 });

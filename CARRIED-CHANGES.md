@@ -839,13 +839,18 @@ New fork-only files are not changes to pi-owned files.
   missing folder.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
-  On an incomplete message save or boundary batch failure, the session skips
-  retry, automatic compaction, and continuation for that run. It restores its
-  live context from saved entries before settlement, even if a saved error reply
-  lets the prompt resolve. When the session API rejects, it preserves the first
-  error. Unsaved local next-turn notes, pending custom messages, and Bash results
-  stay queued. Follow-ups still in the queue wait for the next run. Saved entries
-  and refused user prompts are not queued again. Cache warming stops if it cannot
+  A failure in the session's own agent-event handling, including a throwing
+  session listener, stops retry, automatic compaction, and continuation. A
+  failed boundary batch also stops them. A `message_end` failure after the
+  message has its entry and a deliberate stop that discards an injected input
+  do not mark the run. A marked run restores live context from saved entries
+  before settlement, even if a saved error reply lets the prompt resolve.
+  `agent_before_settle` is skipped and `turn_end` handlers may not run. When
+  the session API rejects, it preserves the first error. Unsaved local next-turn
+  notes, pending custom messages, and Bash results stay queued until they can
+  save. Local messages still queued for delivery wait for the next prompt. With
+  no later prompt, `pi -p` exits without delivering them. Saved entries and
+  refused user prompts are not queued again. Cache warming stops if it cannot
   save usage and reports why in `/session`.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss.
   Rollback can remove an append from a writer that bypasses the guard. A slow

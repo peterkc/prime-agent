@@ -453,6 +453,8 @@ function getNextCycleIndex(
 const streamingBehaviorError =
 	"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.";
 
+class StoppedInputError extends Error {}
+
 function customMessage(message: Pick<CustomMessage, "customType" | "content" | "display" | "details">): CustomMessage {
 	return {
 		role: "custom",
@@ -490,7 +492,7 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
-	private _incompleteRunWrite = false;
+	private _runHandlingFailed = false;
 	private _promptPreflightCount = 0;
 	private _pendingManualCompactions = 0;
 	private _agentRunAbortRequested = false;
@@ -1188,7 +1190,7 @@ export class AgentSession {
 	): Promise<boolean> {
 		this._lastActivityOutcome =
 			message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
-		if (this._incompleteRunWrite) return false;
+		if (this._runHandlingFailed) return false;
 		const messageEntryId = this._findPersistedMessageEntryId(message);
 		if (!this._extensionRunner.hasHandlers("turn_end")) return false;
 		if (!messageEntryId) {
@@ -1372,7 +1374,7 @@ export class AgentSession {
 			appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
 			this._refreshFinalizedContext();
 		} catch (error) {
-			this._incompleteRunWrite = true;
+			this._runHandlingFailed = true;
 			throw error;
 		}
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
@@ -1462,17 +1464,18 @@ export class AgentSession {
 	}
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
-	private _handleAgentEvent = (event: AgentEvent): Promise<void> => {
-		const handled = this._processAgentEvent(event);
-		if (event.type !== "message_end") return handled;
-		return handled.catch((error: unknown) => {
+	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+		try {
+			await this._processAgentEvent(event);
+		} catch (error) {
 			if (
-				["system", "user", "custom", "assistant", "toolResult"].includes(event.message.role) &&
-				!this._entryIdsByMessage.has(event.message)
-			)
-				this._incompleteRunWrite = true;
+				!(error instanceof StoppedInputError) &&
+				!(event.type === "message_end" && this._entryIdsByMessage.has(event.message))
+			) {
+				this._runHandlingFailed = true;
+			}
 			throw error;
-		});
+		}
 	};
 
 	private async _processAgentEvent(event: AgentEvent): Promise<void> {
@@ -1559,7 +1562,7 @@ export class AgentSession {
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
+				if (assistantMsg.stopReason !== "error" && !this._runHandlingFailed && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
@@ -1575,7 +1578,7 @@ export class AgentSession {
 		// inserted without landing between a tool call and its result. Flushing after the
 		// extension and listener dispatch above also picks up messages that turn_end
 		// handlers queued.
-		if (event.type === "turn_end" && !this._incompleteRunWrite) {
+		if (event.type === "turn_end" && !this._runHandlingFailed) {
 			this._flushPendingCustomMessages();
 			if (
 				this._inputController &&
@@ -1591,7 +1594,7 @@ export class AgentSession {
 	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested || this._incompleteRunWrite) return false;
+		if (this._agentRunAbortRequested || this._runHandlingFailed) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -2292,7 +2295,7 @@ export class AgentSession {
 		localSource?: InputSource,
 	): Promise<boolean> {
 		this._isAgentRunActive = true;
-		this._incompleteRunWrite = false;
+		this._runHandlingFailed = false;
 		this._agentRunAbortRequested = false;
 		this._eligibleCompactionStart =
 			this._compactionRefusalRecorded &&
@@ -2352,13 +2355,13 @@ export class AgentSession {
 		let failure: { error: unknown } | undefined;
 		try {
 			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested && !this._incompleteRunWrite) {
+			while (!this._agentRunAbortRequested && !this._runHandlingFailed) {
 				const continueRun = await this._handlePostAgentRun();
-				if (this._agentRunAbortRequested || this._incompleteRunWrite) break;
+				if (this._agentRunAbortRequested || this._runHandlingFailed) break;
 				if (!continueRun || this._compactionRunHeld) {
 					const heldBeforeSettle = this._compactionRunHeld;
 					const continueAfterSettle = await this._runBeforeSettleBoundary();
-					if (this._agentRunAbortRequested || this._incompleteRunWrite || this._compactionRunHeld) break;
+					if (this._agentRunAbortRequested || this._runHandlingFailed || this._compactionRunHeld) break;
 					// A listener for flushed context can admit input across the await above.
 					if (
 						!continueAfterSettle &&
@@ -2376,8 +2379,10 @@ export class AgentSession {
 			failure = { error };
 		} finally {
 			try {
-				if (this._incompleteRunWrite) this._lastAssistantMessage = undefined;
-				if (this._agentRunAbortRequested || this._incompleteRunWrite) this._finishCancelledRetry();
+				const finalError = this._lastAssistantMessage?.errorMessage;
+				if (this._runHandlingFailed) this._lastAssistantMessage = undefined;
+				if (this._agentRunAbortRequested) this._finishCancelledRetry();
+				else if (this._runHandlingFailed) this._finishFailedRetry(finalError);
 			} catch (error) {
 				failure ??= { error };
 			}
@@ -2393,7 +2398,7 @@ export class AgentSession {
 				failure ??= { error };
 			}
 			// Reconcile before settlement can admit the next run.
-			if (failure || this._incompleteRunWrite || nextTurnNotes?.some((note) => !this._entryIdsByMessage.has(note))) {
+			if (failure || this._runHandlingFailed || nextTurnNotes?.some((note) => !this._entryIdsByMessage.has(note))) {
 				this._recoverFailedRun(nextTurnNotes);
 			}
 			try {
@@ -3419,7 +3424,7 @@ export class AgentSession {
 		if (!controlled || controlled.stopEpoch === this._userStopEpoch) return;
 		// Agent adds the message to its state before awaiting message_end listeners.
 		this.agent.state.messages = this.agent.state.messages.filter((item) => item !== message);
-		throw new Error("Request was aborted");
+		throw new StoppedInputError("Request was aborted");
 	}
 
 	private _reportInputDelivery(message: AgentMessage, entryId?: string): void {
@@ -4978,6 +4983,10 @@ export class AgentSession {
 	}
 
 	private _finishCancelledRetry(): void {
+		this._finishFailedRetry("Retry cancelled");
+	}
+
+	private _finishFailedRetry(finalError: string | undefined): void {
 		if (this._retryAttempt === 0) return;
 		const attempt = this._retryAttempt;
 		this._retryAttempt = 0;
@@ -4985,7 +4994,7 @@ export class AgentSession {
 			type: "auto_retry_end",
 			success: false,
 			attempt,
-			finalError: "Retry cancelled",
+			finalError,
 		});
 	}
 

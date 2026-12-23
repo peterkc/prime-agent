@@ -335,6 +335,8 @@ flowchart TD
 
 More work means a retry, final-attempt recovery, a compaction retry, or queued messages. `agent_end` is therefore not a final-idle signal; use `agent_settled` for that. An aborted run skips `agent_before_settle` and goes from `agent_end` to `agent_settled`. Pi counts as busy while a run starts, including the compaction check and `before_agent_start`, so messages sent meanwhile go into the starting run.
 
+If the session fails to handle an agent event, including when a session listener throws, it skips retry, compaction, and continuation and restores context from saved entries before settling. A stop that discards an injected input is not an event failure. Neither is a `message_end` failure after the message has its entry. After an event failure, `agent_before_settle` does not run and `turn_end` handlers may not run. Local messages still queued for delivery wait for the next prompt. With no later prompt, `pi -p` exits without delivering them.
+
 Each turn sends one model request and executes the tool calls in the assistant response:
 
 ```mermaid

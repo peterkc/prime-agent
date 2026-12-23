@@ -73,6 +73,33 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.faux.state.callCount).toBe(3);
 	});
 
+	it("preserves retry success reporting when the user stops a streaming retry without a save failure", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 0 } } });
+		harnesses.push(harness);
+		const { session, sessionManager } = harness;
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("streaming retry answer ".repeat(20)),
+		]);
+
+		let stopping: Promise<void> | undefined;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+			if (session.retryAttempt !== 1) return;
+			unsubscribe();
+			stopping = session.abort({ reason: "user-stop" });
+		});
+		await session.prompt("test");
+		expect(stopping).toBeDefined();
+		await stopping;
+
+		expect(sessionManager.buildSessionProjection().messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "aborted",
+		});
+		expect(harness.eventsOfType("auto_retry_end")).toEqual([{ type: "auto_retry_end", success: true, attempt: 1 }]);
+	});
+
 	// Regression test for #9340.
 	it("finalizes retry state when abort is requested after a retry attempt fails", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 0 } } });
