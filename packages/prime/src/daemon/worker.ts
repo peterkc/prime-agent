@@ -699,6 +699,7 @@ export async function serveWorker(channel: WorkerChannel) {
 				const active = !session.isIdle;
 				if (runActive !== active) {
 					runActive = active;
+					// The window does not read this, but clients can observe run transitions.
 					publish({ type: "run_state", active });
 				}
 				if (event.type === "agent_settled" && event.aborted)

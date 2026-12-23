@@ -2277,79 +2277,78 @@ export class AgentSession {
 			(controlled
 				? controlled.inputs.some((input) => this._isCompactionResumeTrigger(input))
 				: localSource !== "extension" && triggers.some((trigger) => trigger.messageType === "user"));
-		let messages: AgentMessage[];
+		let stage: "preparing" | "starting" | "running" = "preparing";
+		let failure: { error: unknown } | undefined;
 		try {
 			const prepared = await this._prepareRun(triggers, controlled?.inputs, localSource);
-			messages = prepared.messages;
 			if (controlled && !controlled.valid()) {
-				this._isAgentRunActive = false;
-				this._eligibleCompactionStart = false;
-				this._compactionRunHeld = this._compactionRefusalRecorded;
-				this._runSystemPromptOptions = undefined;
 				prepared.rollback?.();
+			} else {
+				// Held messages go before the starting messages. A refused write here is not retried on exit.
+				stage = "starting";
 				this._flushPendingBashMessages();
 				this._flushPendingCustomMessages();
-				this._resolveIdleWaitIfIdle();
-				return false;
+
+				// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
+				this._failedResponse = undefined;
+				this._recordSelection();
+				onStarted?.();
+				// The run records the loadout in the transcript; restored tools that did not register by now
+				// are dropped, so a tool that never registers does not stay pending.
+				this._pendingToolNames.clear();
+				stage = "running";
+				await this.agent.prompt(prepared.messages);
+				while (!this._agentRunAbortRequested) {
+					const continueRun = await this._handlePostAgentRun();
+					if (this._agentRunAbortRequested) break;
+					if (!continueRun || this._compactionRunHeld) {
+						const heldBeforeSettle = this._compactionRunHeld;
+						const continueAfterSettle = await this._runBeforeSettleBoundary();
+						if (this._agentRunAbortRequested || this._compactionRunHeld) break;
+						// A listener for flushed context can admit input across the await above.
+						if (
+							!continueAfterSettle &&
+							!(
+								heldBeforeSettle &&
+								this.agent.hasQueuedMessages() &&
+								this._buildBoundaryContext([], "agent_before_settle").canContinue
+							)
+						)
+							break;
+					}
+					await this.agent.continue();
+				}
 			}
 		} catch (error) {
-			this._isAgentRunActive = false;
-			this._eligibleCompactionStart = false;
-			this._compactionRunHeld = this._compactionRefusalRecorded;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			this._resolveIdleWaitIfIdle();
-			throw error;
-		}
-		// Messages held while the run was starting go before its starting messages, as they would
-		// have while idle. No run exists yet, so they cannot split a tool call from its result.
-		this._flushPendingBashMessages();
-		this._flushPendingCustomMessages();
-		onStarted?.();
-
-		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-		this._failedResponse = undefined;
-		this._recordSelection();
-		// The run records the loadout in the transcript; restored tools that did not register by now
-		// are dropped, so a tool that never registers does not stay pending.
-		this._pendingToolNames.clear();
-		try {
-			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested) {
-				const continueRun = await this._handlePostAgentRun();
-				if (this._agentRunAbortRequested) break;
-				if (!continueRun || this._compactionRunHeld) {
-					const heldBeforeSettle = this._compactionRunHeld;
-					const continueAfterSettle = await this._runBeforeSettleBoundary();
-					if (this._agentRunAbortRequested || this._compactionRunHeld) break;
-					// A listener for flushed context can admit input across the await above.
-					if (
-						!continueAfterSettle &&
-						!(
-							heldBeforeSettle &&
-							this.agent.hasQueuedMessages() &&
-							this._buildBoundaryContext([], "agent_before_settle").canContinue
-						)
-					)
-						break;
-				}
-				await this.agent.continue();
-			}
+			failure = { error };
 		} finally {
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._eligibleCompactionStart = false;
 			this._compactionRunHeld = this._compactionRefusalRecorded;
-			this._failedResponse = undefined;
-			this._requestInputs.clear();
 			this._runSystemPromptOptions = undefined;
-			try {
-				this._flushPendingBashMessages();
-				this._flushPendingCustomMessages();
-			} finally {
-				await this._emitAgentSettled();
+			if (stage === "running") {
+				this._failedResponse = undefined;
+				this._requestInputs.clear();
+			} else {
+				this._isAgentRunActive = false;
 			}
+			try {
+				if (stage === "running" && this._agentRunAbortRequested) this._finishCancelledRetry();
+				if (stage !== "starting") {
+					this._flushPendingBashMessages();
+					this._flushPendingCustomMessages();
+				}
+			} catch (error) {
+				failure ??= { error };
+			}
+			try {
+				if (stage === "running") await this._emitAgentSettled();
+			} catch (error) {
+				failure ??= { error };
+			}
+			this._resolveIdleWaitIfIdle();
 		}
-		return true;
+		if (failure) throw failure.error;
+		return stage === "running";
 	}
 
 	/**

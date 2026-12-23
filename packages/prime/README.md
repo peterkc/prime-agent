@@ -39,13 +39,15 @@ A daemon worker holds the writer lease for its transcript. After a supervisor cr
 
 Run `pi-agent daemon attach ID_OR_NAME` from an interactive terminal. The window sends prompts to the existing worker rather than opening a second writer. Use Escape to stop the current run. Use `/quit` to close only the window. Ctrl+D also closes it when the editor is empty. The daemon keeps the session.
 
+The window uses the default theme and shows a notice if the selected theme is available only through the `themes` setting or a package.
+
 The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` create another hosted session and move the window. `/name` renames the current one.
 
 ### Stop or delete a session
 
 Use `kill ID` to stop hosting a session and remove it from the startup roster without deleting its transcript. **`delete ID` permanently removes the transcript.** It also removes the session's broker enrollment, mesh directory entry, local enrollment file, and startup roster entry. Use the exact root ID, not a name. Delete refuses without Cotal ownership proof, while a window is attached, or if the root has children that are still present or awaiting cleanup. It cannot delete another daemon's session or a transcript that fails the owned-root checks, such as an imported or forked session. If delete reports `delete_incomplete`, the transcript may already be gone. Read the error before trying again.
 
-Delete does not remove `<transcript>.held-inputs.json`, `<transcript>.artifacts/scheduled-jobs.json`, or the Python snapshot and manifest at `<agent folder>/session-artifacts/<session ID>/kernel-state.dill` and `kernel-state.json`.
+Delete does not remove `<transcript>.held-inputs.json`, `<transcript>.artifacts/scheduled-jobs.json`, `<transcript>.rlm-children.json` (which can hold names, labels, and answer previews of deleted children), or the Python snapshot and manifest at `<agent folder>/session-artifacts/<session ID>/kernel-state.dill` and `kernel-state.json`.
 
 A daemon session can use `rlm.spawn`, `rlm.list_subagents`, `rlm.collect`, `rlm.delete_subagent`, `rlm.find_models` and `rlm.progress_note` from Python. A depth-0 daemon session can also use `rlm.create_session` to start an independent root. Retained children and their results reopen with their parent. Deleting a child removes it from the roster, but the parent can still collect its cancelled result by ID. Outside the daemon, these calls have no host handlers; the Python REPL and `bash()` still work. Unlike fork `main`, standalone Prime sessions on this branch do not host child agents.
 

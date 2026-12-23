@@ -1301,17 +1301,12 @@ export default function (pi) {
 					["Press ctrl+o to show full startup help", "/quit\r"],
 				);
 			} else {
-				steps.push(
-					[
-						"Fixture worker owns session",
-						operation === "name"
-							? "/name refused-name\r"
-							: operation === "thinking"
-								? "\x1b[Z"
-								: "!fixture-shell\r",
-					],
-					["session_already_active", "/quit\r"],
-				);
+				steps.push([
+					"Fixture worker owns session",
+					operation === "name" ? "/name refused-name\r" : operation === "thinking" ? "\x1b[Z" : "!fixture-shell\r",
+				]);
+				if (operation === "thinking") steps.push(["session_already_active", "refused-prompt\r"]);
+				steps.push(["session_already_active", "/quit\r"]);
 			}
 			const result = launchInteractiveSteps(
 				["--no-approve", "--model", "fixture-model", "--thinking", "low", "--session", path, "-e", extension],
@@ -1324,13 +1319,18 @@ export default function (pi) {
 		},
 	);
 
-	it("AC-2: an RPC stdin rename cannot write after a worker takes the session", async () => {
+	it("AC-2: RPC stdin reports rename and prompt refusals after a worker takes the session", async () => {
 		const { cwd, path, sessionDir } = writerFixture();
+		SessionManager.open(path).appendThinkingLevelChange("low");
 		const env = writerEnv(sessionDir);
+		const modelsPath = join(env.PI_AGENT_CODING_AGENT_DIR, "models.json");
+		const models = JSON.parse(readFileSync(modelsPath, "utf8"));
+		models.providers.fixture.models[0].reasoning = true;
+		put(modelsPath, JSON.stringify(models));
 		startDaemon(env);
 		const child = spawn(
 			process.execPath,
-			[binEntry, "--mode", "rpc", "--model", "fixture-model", "--session", path],
+			[binEntry, "--mode", "rpc", "--model", "fixture-model", "--thinking", "low", "--session", path],
 			{
 				cwd,
 				env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: dir, HOME: dir, ...env },
@@ -1341,7 +1341,7 @@ export default function (pi) {
 		const exited = once(child, "close");
 		const input = createInterface({ input: child.stdout });
 		const lines = input[Symbol.asyncIterator]();
-		async function request(command: { type: string; name?: string }) {
+		async function request(command: { type: string; name?: string; level?: "medium"; message?: string }) {
 			child.stdin.write(`${JSON.stringify({ ...command, id: command.type })}\n`);
 			for (;;) {
 				const line = await lines.next();
@@ -1354,10 +1354,18 @@ export default function (pi) {
 			expect(await request({ type: "get_state" })).toMatchObject({ success: true, data: { sessionFile: path } });
 			successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
 			const before = readFileSync(path, "utf8");
-			expect(await request({ type: "set_session_name", name: "refused-rpc" })).toMatchObject({
-				success: false,
-				error: expect.stringContaining("session_already_active"),
-			});
+			for (const command of [
+				{ type: "set_session_name", name: "refused-rpc" },
+				{ type: "set_thinking_level", level: "medium" },
+				{ type: "prompt", message: "refused prompt" },
+			] as const) {
+				expect(await request(command)).toMatchObject({
+					success: false,
+					error: expect.stringContaining("session_already_active"),
+				});
+			}
+			expect(await request({ type: "get_state" })).toMatchObject({ success: true, data: { isStreaming: false } });
+			expect(await request({ type: "abort" })).toMatchObject({ success: true });
 			expect(readFileSync(path, "utf8")).toBe(before);
 		} finally {
 			child.stdin.end();

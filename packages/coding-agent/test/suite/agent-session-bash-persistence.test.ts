@@ -4,7 +4,8 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, getUserTexts, type Harness } from "./harness.ts";
+import { TestInputController, user } from "./input-controller-host.ts";
 
 function getEntryTypes(harness: Harness): string[] {
 	return harness.sessionManager.getEntries().map((entry) => entry.type);
@@ -113,47 +114,156 @@ describe("AgentSession bash and persistence characterization", () => {
 		expect(getEntryTypes(harness).filter((type) => type === "message").length).toBeGreaterThan(0);
 	});
 
-	it("still settles when persisting a pending bash result is refused", async () => {
-		const refusal = new Error("session_already_active: fixture lease");
-		const settleEvents: boolean[] = [];
-		const waitTool: AgentTool = {
-			name: "record",
-			label: "Record",
-			description: "Record a bash result while the agent is running",
-			parameters: Type.Object({}),
-			execute: async () => {
-				harness.session.recordBashResult("echo held", {
-					output: "held",
-					exitCode: 0,
-					cancelled: false,
-					truncated: false,
+	it.each(["flush only", "run and flush"] as const)(
+		"settles and preserves the first error when %s fail",
+		async (failure) => {
+			const refusal = new Error("session_already_active: fixture lease");
+			const runError = new Error("could not persist assistant response");
+			const tool: AgentTool = {
+				name: "record",
+				label: "Record",
+				description: "Record a bash result while the agent is running",
+				parameters: Type.Object({}),
+				execute: async () => {
+					harness.session.recordBashResult("echo held", {
+						output: "held",
+						exitCode: 0,
+						cancelled: false,
+						truncated: false,
+					});
+					return { content: [], details: {} };
+				},
+			};
+			const harness = await createHarness({ tools: [tool] });
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("record", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			const { session, sessionManager } = harness;
+			const appendMessage = sessionManager.appendMessage.bind(sessionManager);
+			const append = vi.spyOn(sessionManager, "appendMessage").mockImplementation((message) => {
+				if (message.role === "bashExecution") throw refusal;
+				if (failure === "run and flush" && message.role === "assistant" && session.hasPendingBashMessages)
+					throw runError;
+				return appendMessage(message);
+			});
+			try {
+				await expect(session.prompt("start")).rejects.toBe(failure === "flush only" ? refusal : runError);
+				expect(session.isIdle).toBe(true);
+				expect(harness.eventsOfType("agent_settled")).toEqual([{ type: "agent_settled", aborted: false }]);
+				await session.abort();
+				await expect(session.prompt("still held")).rejects.toBe(refusal);
+				expect(session.isIdle).toBe(true);
+				await session.abort();
+				expect(session.hasPendingBashMessages).toBe(true);
+				expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+			} finally {
+				append.mockRestore();
+			}
+
+			const afterRefusal = harness.events.length;
+			harness.setResponses([fauxAssistantMessage("after release")]);
+			await session.prompt("released");
+			expect(getUserTexts(harness)).toEqual(["start", "released"]);
+			expect(
+				sessionManager
+					.getEntries()
+					.filter((entry) => entry.type === "message" && entry.message.role === "bashExecution"),
+			).toHaveLength(1);
+			expect(session.hasPendingBashMessages).toBe(false);
+			expect(
+				harness.events
+					.slice(afterRefusal)
+					.map(({ type }) => type)
+					.filter((type) => type === "agent_start" || type === "agent_end" || type === "agent_settled"),
+			).toEqual(["agent_start", "agent_end", "agent_settled"]);
+		},
+	);
+
+	it.each(["invalid controlled start", "failed preparation"] as const)(
+		"releases an existing idle waiter when a pending bash write is refused after %s",
+		async (exit) => {
+			const refusal = new Error("session_already_active: fixture lease");
+			const preparationError = new Error("could not prepare the run");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const host = new TestInputController();
+			const harness = await createHarness({ inputController: host });
+			harnesses.push(harness);
+			const { session, sessionManager } = harness;
+			const prepare = session.extensionRunner.emitBeforeAgentStart.bind(session.extensionRunner);
+			const preparation = vi
+				.spyOn(session.extensionRunner, "emitBeforeAgentStart")
+				.mockImplementationOnce(async (...args) => {
+					entered.resolve();
+					await release.promise;
+					if (exit === "failed preparation") throw preparationError;
+					return prepare(...args);
 				});
-				return { content: [{ type: "text", text: "recorded" }], details: {} };
-			},
-		};
-		const harness = await createHarness({ tools: [waitTool] });
+			const append = vi.spyOn(sessionManager, "appendMessage").mockImplementation(() => {
+				throw refusal;
+			});
+			const started = vi.spyOn(host, "started");
+			try {
+				const port = host.port;
+				if (!port) throw new Error("missing input port");
+				let valid = true;
+				const running = port.run([user("pending", "prompt")], () => valid);
+				await entered.promise;
+				session.recordBashResult("echo held", { output: "held", exitCode: 0, cancelled: false, truncated: false });
+				expect(session.isIdle).toBe(false);
+				const idle = session.waitForIdle();
+				valid = false;
+				release.resolve();
+				await expect(running).rejects.toBe(exit === "failed preparation" ? preparationError : refusal);
+				expect(await Promise.race([idle, "idle waiter still pending"])).toBeUndefined();
+				expect(session.isIdle).toBe(true);
+				expect(append).toHaveBeenCalledTimes(1);
+				expect(session.hasPendingBashMessages).toBe(true);
+				expect(started).not.toHaveBeenCalled();
+				expect(harness.eventsOfType("agent_settled")).toEqual([]);
+			} finally {
+				release.resolve();
+				started.mockRestore();
+				append.mockRestore();
+				preparation.mockRestore();
+			}
+		},
+	);
+
+	it("does not mark hosted input started when recording the selected effort is refused", async () => {
+		const host = new TestInputController();
+		const harness = await createHarness({ inputController: host, models: [{ id: "reasoner", reasoning: true }] });
 		harnesses.push(harness);
-		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("record", {})], { stopReason: "toolUse" }),
-			fauxAssistantMessage("done"),
-		]);
-		const appendMessage = harness.sessionManager.appendMessage.bind(harness.sessionManager);
-		const append = vi.spyOn(harness.sessionManager, "appendMessage").mockImplementation((message) => {
-			if (message.role === "bashExecution") throw refusal;
-			return appendMessage(message);
+		const { session, sessionManager } = harness;
+		sessionManager.appendThinkingLevelChange("off");
+		const refusal = new Error("session_already_active: fixture lease");
+		const append = vi.spyOn(sessionManager, "appendThinkingLevelChange").mockImplementation(() => {
+			throw refusal;
 		});
-		const unsubscribe = harness.session.subscribe((event) => {
-			if (event.type === "agent_settled") settleEvents.push(event.aborted);
-		});
+		const started = vi.spyOn(host, "started");
 		try {
-			await expect(harness.session.prompt("start")).rejects.toBe(refusal);
-			expect(harness.session.isIdle).toBe(true);
-			expect(settleEvents).toEqual([false]);
-			await harness.session.abort();
-			expect(settleEvents).toEqual([false]);
-		} finally {
-			unsubscribe();
+			expect(() => session.setThinkingLevel("low")).toThrow(refusal);
+			const action = host.enqueue(user("held input", "prompt"));
+			await expect(action.ticket.accepted).rejects.toBe(refusal);
+			await expect(action.ticket.completed).rejects.toBe(refusal);
+			await host.waitForIdle();
+			expect(started).not.toHaveBeenCalled();
+			expect(getUserTexts(harness)).toEqual([]);
+			expect(session.isIdle).toBe(true);
+			expect(harness.eventsOfType("agent_settled")).toEqual([]);
 			append.mockRestore();
+
+			harness.setResponses([fauxAssistantMessage("after release")]);
+			const again = host.enqueue(user("held input", "prompt"));
+			await expect(again.ticket.completed).resolves.toBeUndefined();
+			await host.waitForIdle();
+			expect(started).toHaveBeenCalledExactlyOnceWith([again.input]);
+			expect(getUserTexts(harness)).toEqual(["held input"]);
+		} finally {
+			append.mockRestore();
+			started.mockRestore();
 		}
 	});
 
