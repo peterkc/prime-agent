@@ -903,22 +903,40 @@ describe("startup model discovery", () => {
 
 	test.each([
 		{ name: "restored on another provider", known: true, saved: "other", restored: true, expected: scoped },
-		{ name: "with a model on another provider", known: false, saved: "other", restored: false, expected: unbound },
-		{ name: "with a model on the same provider", known: false, saved: provider, restored: false, expected: unbound },
-	])("binds a subagent $name by the known key provider (#246)", async ({ known, saved, restored, expected }) => {
+		{ name: "with a model on another provider", known: false, saved: "other", override: true, expected: unbound },
+		{ name: "with a model on the same provider", known: false, saved: provider, override: true, expected: unbound },
+		{ name: "recreated with only its --model", known: false, saved: provider, expected: scoped },
+	])("binds a subagent $name (#246)", async ({ known, saved, restored, override, expected }) => {
 		await withKeyScope(async ({ fixture, otherModel, base }) => {
 			const model = saved === "other" ? otherModel : fixture.faux.getModel();
 			base.sessionManager.appendModelChange(saved, model.id);
 			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
 				...base,
 				sessionConfig: { model: `${provider}/static-latest`, apiKey: "cli-key" },
-				sessionOptions: { rlmDepth: 1, ...(!restored && { model }) },
+				sessionOptions: { rlmDepth: 1, ...(override && { model }) },
 				runtimeMetadata: { kind: "subagent", createdAt: Date.now(), rehydratedCompleted: restored },
 				cliApiKeyProvider: known ? provider : undefined,
 			});
 			try {
 				expect(created.session.model?.provider).toBe(saved);
 				expect(await resolvedKeys(created.services.authStorage)).toEqual(expected);
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test("does not give a subagent's --models entry the key when no key provider is known (#246)", async () => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
+				...base,
+				sessionConfig: { models: [`other/${otherModel.id}`], apiKey: "cli-key" },
+				sessionOptions: { rlmDepth: 1 },
+				runtimeMetadata: { kind: "subagent", createdAt: Date.now() },
+			});
+			try {
+				expect(created.session.model?.provider).toBe("other");
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(unbound);
 			} finally {
 				await created.session.disposeAsync({ kernelSnapshot: false });
 			}
@@ -1034,7 +1052,13 @@ describe("startup model discovery", () => {
 
 	test.each([
 		{ name: "warns once on a root", config: { provider: "nope" }, derived: false, expected: [unknownWarning] },
-		{ name: "is silent for a known provider", config: { provider: "OTHER" }, derived: false, expected: [] },
+		{
+			name: "is silent for a known provider",
+			config: { provider: "OTHER" },
+			derived: false,
+			expected: [],
+			keys: [undefined, "cli-key", undefined],
+		},
 		{ name: "is silent on a derived runtime", config: { provider: "nope" }, derived: true, expected: [] },
 		{
 			name: "leaves the report to the model resolver",
@@ -1042,7 +1066,7 @@ describe("startup model discovery", () => {
 			derived: false,
 			expected: [{ type: "error", message: expect.stringContaining('Unknown provider "nope". Use ') }],
 		},
-	])("$name about an --api-key with --provider (#246)", async ({ config, derived, expected }) => {
+	])("$name about an --api-key with --provider (#246)", async ({ config, derived, expected, keys = unbound }) => {
 		await withKeyScope(async ({ otherModel, base }) => {
 			const created = await createDefaultRuntimeFactory({ noTools: true, noExtensions: true })({
 				...base,
@@ -1051,8 +1075,25 @@ describe("startup model discovery", () => {
 			});
 			try {
 				expect(created.diagnostics).toEqual(expected);
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(keys);
 			} finally {
 				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
+	test("does not repeat the unknown --provider warning on /new (#246)", async () => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			const runtime = await createAgentSessionRuntime(
+				createDefaultRuntimeFactory({ noTools: true, noExtensions: true }),
+				{ ...base, sessionConfig: { provider: "nope", models: [`other/${otherModel.id}`], apiKey: "cli-key" } },
+			);
+			try {
+				await runtime.newSession();
+				expect(runtime.diagnostics).toEqual([]);
+				expect(await resolvedKeys(runtime.services.authStorage)).toEqual(unbound);
+			} finally {
+				await runtime.dispose({ kernelSnapshot: false });
 			}
 		});
 	});

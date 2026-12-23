@@ -959,9 +959,9 @@ async function prepareRuntimeServices(options: {
 				message: `Unknown provider "${config.provider}". The --api-key value is not used.`,
 			});
 		}
-		// Without --provider, only the first root names the key's provider: by its --model if that was found,
-		// else, without --model, by its session model.
-		const namesKeyProvider = !options.derivedRuntime && (!config.model || cliModelResolved);
+		// Without --provider, a --model that was found names the key's provider in any runtime (an update restart
+		// recreates subagents without it). Without --model, only the first root's session model does.
+		const namesKeyProvider = config.model ? cliModelResolved : !options.derivedRuntime;
 		if (!cliApiKeyProvider && namesKeyProvider && effectiveSessionModel) {
 			cliApiKeyProvider = effectiveSessionModel.provider;
 			authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);

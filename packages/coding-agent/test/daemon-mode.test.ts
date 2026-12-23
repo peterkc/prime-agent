@@ -325,6 +325,49 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it.each([
+		{ name: "--provider in another letter case", provider: "OpenAI", parent: "openai", target: "openai", sent: true },
+		{ name: "a parent that switched providers", provider: "openai", parent: "other", target: "openai", sent: true },
+		{ name: "an extension's runtime key", provider: undefined, parent: "other", target: "other", sent: false },
+	])("forwards the CLI key to a new root session by its provider: $name (#246)", async (row) => {
+		const daemon = new AgentDaemon("/tmp/prime-agent-worker-test.sock", {
+			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+			worker: { authenticationToken: "worker-token" },
+		});
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey("openai", "cli-key");
+		authStorage.setRuntimeApiKey("other", "extension-key");
+		const parentState = makeState("parent");
+		parentState.runtime = {
+			...parentState.runtime,
+			cliApiKeyProvider: "openai",
+			runtimeConfig: { provider: row.provider, apiKey: "cli-key" },
+			services: { agentDir: "/tmp/prime-agent-test-agent", authStorage },
+			session: { model: { provider: row.parent } },
+		} as unknown as ActiveSessionState["runtime"];
+		const request = vi.fn(async (_command: DaemonCommand) => ({
+			success: true,
+			data: { activeSessionId: "new", sessionId: "new", sessionFile: "/tmp/new.jsonl" },
+		}));
+		Object.assign(daemon, { supervisorLink: () => ({ request }) });
+		const host = (
+			daemon as unknown as { createSubagentRuntimeHost(parent: ActiveSessionState): SubagentRuntimeHost }
+		).createSubagentRuntimeHost(parentState);
+
+		await host.createRlmRootSession!({
+			prompt: "work",
+			cwd: "/tmp",
+			model: { provider: row.target, id: "model" } as Model<Api>,
+			thinkingLevel: "off",
+		});
+
+		const created = request.mock.calls[0]?.[0] as Extract<DaemonCommand, { type: "create" }>;
+		expect(created.config?.apiKey).toBe(row.sent ? "cli-key" : undefined);
+	});
+
 	it("closes the exact parent-scoped daemon runtime when a retained subagent is deleted", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
 			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },
