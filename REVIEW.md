@@ -17,6 +17,9 @@ observable effect, and a focused fix. Name any files you skipped and why.
 - **Pre-existing:** A defect the change did not introduce or worsen. It blocks
   only if it prevents the change from meeting a requirement or passing a
   required check.
+  The PR's review coordinator, not the reviewer, files a deferred or
+  pre-existing finding as a GitHub issue in the repository the code belongs
+  to. Keep private data out of the public fork.
 
 Claude Code Review markers: mark every Blocking finding **Important**, mark
 Advisory findings **Nit** at most, and mark Pre-existing findings
