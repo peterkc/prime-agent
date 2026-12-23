@@ -8,7 +8,10 @@ import {
 	readlinkSync,
 	realpathSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
+	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -99,6 +102,24 @@ export function acquireSessionLease(sessionFile: string): SessionLease {
 	});
 }
 
+/** Run a plain CLI write without taking or reclaiming the worker's lease. */
+export function withPlainSessionWrite<T>(path: string, write: () => T): T {
+	const sessionPath = canonicalSessionPath(path);
+	const directory = `${sessionPath}.lock`;
+	const writeIfUnheld = () => {
+		if (
+			lstatSync(directory, { throwIfNoEntry: false }) &&
+			isLeaseOwnerAlive(readLeaseOwner(directory, sessionPath))
+		) {
+			const error = new SessionAlreadyActiveError(sessionPath);
+			throw new Error(`${error.code}: ${error.message}`, { cause: error });
+		}
+		return write();
+	};
+	// If this process cannot create the guard, neither can a worker with the same permissions.
+	return withLeaseGuard(directory, writeIfUnheld, writeIfUnheld);
+}
+
 /** Resolve missing descendants too, without replacing or creating a symlink. */
 export function canonicalSessionPath(path: string, seen = new Set<string>()): string {
 	const absolute = resolve(path);
@@ -186,21 +207,48 @@ function spinLeaseSync<T>(acquire: () => T, contended: (error: unknown) => boole
 	}
 }
 
-function withLeaseGuard<T>(directory: string, action: () => T): T {
+function withLeaseGuard<T>(directory: string, action: () => T, onUnwritable?: () => T): T {
 	let guardCompromised = false;
-	const release = spinLeaseSync(
-		() =>
-			lockSync(directory, {
-				realpath: false,
-				lockfilePath: `${directory}.guard`,
-				stale: 5000,
-				onCompromised: () => {
-					guardCompromised = true;
-				},
-			}),
-		(error) => (error as NodeJS.ErrnoException).code === "ELOCKED",
-		() => new Error(`Could not coordinate session lease: ${directory}`),
-	);
+	let mkdirAttempted = false;
+	let initialMkdirDenied: unknown;
+	// A stat, mtime probe, stale cleanup, or release can fail with the same code as mkdir.
+	const fs = onUnwritable && {
+		mkdirSync(path: string) {
+			const initial = !mkdirAttempted;
+			mkdirAttempted = true;
+			try {
+				mkdirSync(path);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (initial && (code === "EACCES" || code === "EROFS")) initialMkdirDenied = error;
+				throw error;
+			}
+		},
+		realpathSync,
+		rmdirSync,
+		statSync,
+		utimesSync,
+	};
+	let release: () => void;
+	try {
+		release = spinLeaseSync(
+			() =>
+				lockSync(directory, {
+					...(fs && { fs }),
+					realpath: false,
+					lockfilePath: `${directory}.guard`,
+					stale: 5000,
+					onCompromised: () => {
+						guardCompromised = true;
+					},
+				}),
+			(error) => (error as NodeJS.ErrnoException).code === "ELOCKED",
+			() => new Error(`Could not coordinate session lease: ${directory}`),
+		);
+	} catch (error) {
+		if (onUnwritable && initialMkdirDenied === error) return onUnwritable();
+		throw error;
+	}
 	const assertGuardHeld = () => {
 		if (guardCompromised) throw new Error(`Session lease guard was compromised: ${directory}`);
 	};

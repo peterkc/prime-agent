@@ -340,6 +340,7 @@ export {
 	type SessionStorageBackend,
 	type SessionTreeNode,
 	sessionEntryToContextMessages,
+	setSessionWriteGuard,
 	type ThinkingLevelChangeEntry,
 } from "./core/session-manager.ts";
 export {

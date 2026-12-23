@@ -1,0 +1,1 @@
+- Fixed plain pi-agent session writes and picker deletes to refuse sessions held by a live daemon worker.

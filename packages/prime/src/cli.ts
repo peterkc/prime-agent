@@ -11,9 +11,11 @@ import {
 	type MainOptions,
 	main,
 	resolveLocations,
+	setSessionWriteGuard,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { attachWindow } from "./daemon/attach.ts";
+import { withPlainSessionWrite } from "./daemon/lease.ts";
 import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
@@ -165,7 +167,14 @@ export async function run(
 		if (daemonCommand) {
 			const result = await daemon(args.slice(1), parsed.agentDir);
 			if (result !== ATTACHED) console.log(JSON.stringify(result));
-		} else await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
+		} else {
+			const restore = setSessionWriteGuard(withPlainSessionWrite);
+			try {
+				await entry(args, { extensionFactories: [ipython], agentDirFlag: parsed.agentDir });
+			} finally {
+				restore();
+			}
+		}
 	} catch (error) {
 		process.exitCode = 1;
 		if (error instanceof DaemonError)

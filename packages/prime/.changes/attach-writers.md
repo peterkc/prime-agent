@@ -1,0 +1,1 @@
+- Fixed ordinary pi-agent runs so they no longer write to transcripts held by a live daemon worker.
