@@ -3,7 +3,7 @@ import { aborted } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { completeSimple } from "@earendil-works/pi-ai";
 import type { HostRequestHandler } from "./kernel/index.js";
-import { KERNEL_CELL_ENDED } from "./kernel/shared.js";
+import { HOST_REQUEST_CANCELLED, KERNEL_CELL_ENDED } from "./kernel/shared.js";
 import type { CustomMessage } from "./messages.js";
 import {
 	ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
@@ -706,18 +706,24 @@ export function createAgentMessageHostHandlers(
 			if (!controller.listMeshPeers) throw new Error("Mesh peer discovery is not available in this session");
 			return { peers: await controller.listMeshPeers() };
 		},
-		"agent_message.send": async (payload, cell) => {
+		"agent_message.send": async (payload, cell, requestSignal) => {
 			if (typeof payload.message !== "string") {
 				throw new Error("agent_message.send message must be a string");
 			}
 			const message = normalizeAgentSessionMessage(payload.message);
 			const scheduling = parseAgentMessageScheduling({ canWait: payload.can_wait, replyTo: payload.reply_to });
+			const send: typeof controller.sendAgentMessage = (input) => {
+				if (
+					requestSignal?.reason === HOST_REQUEST_CANCELLED ||
+					(cell?.signal.aborted && cell.signal.reason !== KERNEL_CELL_ENDED)
+				) {
+					throw new DOMException("agent_message.send was stopped before sending; nothing was sent", "AbortError");
+				}
+				return controller.sendAgentMessage(input);
+			};
 			const checkedScheduling = async (applies: boolean) => {
 				if (!applies) return scheduling;
-				const keep = await controller.checkCanWait?.(message, cell?.signal);
-				if (cell?.signal.aborted && cell.signal.reason !== KERNEL_CELL_ENDED) {
-					throw new Error("agent_message.send was stopped before sending; nothing was sent");
-				}
+				const keep = await controller.checkCanWait?.(message, cell?.requestSignal ?? requestSignal ?? cell?.signal);
 				return keep && !cell?.signal.aborted ? scheduling : {};
 			};
 			let target: string;
@@ -736,7 +742,7 @@ export function createAgentMessageHostHandlers(
 				);
 				const results = await Promise.allSettled(
 					family.map((member) =>
-						controller.sendAgentMessage({
+						send({
 							target: member.entry.id,
 							message,
 							...checked,
@@ -759,7 +765,7 @@ export function createAgentMessageHostHandlers(
 				}
 				// Name-only targets are checked even if they later resolve to a parent or child.
 				// The transport resolves these names and checks capacity after the model check.
-				return (await controller.sendAgentMessage({
+				return (await send({
 					target: payload.receiver_name.trim(),
 					message,
 					...(await checkedScheduling(agentMessageCanWait(scheduling))),
@@ -800,7 +806,7 @@ export function createAgentMessageHostHandlers(
 				target = matches[0]!.entry.id;
 			}
 			const receiverRole = payload.receiver_role as AgentFamilyRelationship;
-			return (await controller.sendAgentMessage({
+			return (await send({
 				target,
 				message,
 				...(await checkedScheduling(agentMessageCanWait(scheduling, receiverRole))),

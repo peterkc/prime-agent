@@ -34,6 +34,7 @@ import {
 	type ExecuteOptions,
 	type ExecuteResult,
 	errorMessage,
+	HOST_REQUEST_CANCELLED,
 	HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
 	installSignalHandlersOnce,
 	isRecord,
@@ -1537,7 +1538,7 @@ export class ReplKernelManager {
 		const controller = this.inFlightHostRequestAborts.get(requestId);
 		if (!controller) return;
 		this.inFlightHostRequestAborts.delete(requestId);
-		controller.abort(new DOMException("Host request cancelled", "AbortError"));
+		controller.abort(HOST_REQUEST_CANCELLED);
 	}
 
 	private startHostRequest(requestId: string, data: unknown, cellId: unknown): void {
@@ -1630,7 +1631,7 @@ export class ReplKernelManager {
 						},
 					}
 				: undefined;
-		return handler({ ...data, cellSourceCode }, cell);
+		return handler({ ...data, cellSourceCode }, cell, requestAbortSignal);
 	}
 
 	private async interrupt(requestId = this.activeExecution?.requestId): Promise<void> {

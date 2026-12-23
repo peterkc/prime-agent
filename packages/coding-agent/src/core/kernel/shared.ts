@@ -12,6 +12,7 @@ export const SNAPSHOT_EXECUTION_TIMEOUT_MS = 5000;
 /** Restore deserializes everything a snapshot serializes: bound like the repair step. */
 export const RESTORE_EXECUTION_TIMEOUT_MS = 30_000;
 export const KERNEL_CELL_INTERRUPTED = new DOMException("Kernel cell interrupted", "AbortError");
+export const HOST_REQUEST_CANCELLED = new DOMException("Host request cancelled", "AbortError");
 export const KERNEL_CELL_ENDED = new DOMException("Kernel cell ended", "AbortError");
 export const KERNEL_ABORT_GRACE_MS = 1000;
 export const KERNEL_BUSY_REUSE_WAIT_MS = 5000;
@@ -41,10 +42,13 @@ export interface PythonToolCallContext {
  * Handles one typed request from Python code running in the kernel.
  * The returned record is delivered verbatim to the Python caller.
  * Cell context is only available while the originating user cell is active.
+ * `requestSignal` outlives the cell. It aborts with HOST_REQUEST_CANCELLED when the host
+ * receives Python's cancel for this request, and with another reason on kernel teardown.
  */
 export type HostRequestHandler = (
 	payload: Record<string, unknown>,
 	cell?: PythonToolCallContext,
+	requestSignal?: AbortSignal,
 ) => Promise<Record<string, unknown>>;
 
 /** Host request handlers keyed by request type (e.g. "rlm.run", "goal.complete"). */

@@ -1,0 +1,1 @@
+- Fixed `agent_message.send` ignoring a cancelled Python call, such as an `asyncio.wait_for` timeout: a cancel that the host receives before it starts the send now sends nothing, but after that a timeout does not tell whether the message was sent ([peterkc/prime-agent#401](https://github.com/peterkc/prime-agent/issues/401)).

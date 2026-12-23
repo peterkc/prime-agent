@@ -20,7 +20,12 @@ import {
 } from "../src/core/agent-messages.js";
 
 import { AuthStorage } from "../src/core/auth-storage.js";
-import { createDeferred, KERNEL_CELL_ENDED, KERNEL_CELL_INTERRUPTED } from "../src/core/kernel/shared.js";
+import {
+	createDeferred,
+	HOST_REQUEST_CANCELLED,
+	KERNEL_CELL_ENDED,
+	KERNEL_CELL_INTERRUPTED,
+} from "../src/core/kernel/shared.js";
 import { ModelRegistry, type ResolvedRequestAuth } from "../src/core/model-registry.js";
 
 const root = { id: "root", depth: 0, status: "running" as const, sessionPath: "/root" };
@@ -403,7 +408,8 @@ describe("agent session bus", () => {
 			["cell-ended", KERNEL_CELL_ENDED],
 		] as const)("handles %s during a check", async (mode, cause) => {
 			const cell = new AbortController();
-			const sending = send(marked, { toolCallId: "cell", calls: [], signal: cell.signal, terminate: vi.fn() });
+			const cancel = new AbortController();
+			const sending = send(marked, cellContext(cell, cancel), cancel.signal);
 			const { res } = await request.promise;
 			cell.abort(cause);
 			if (mode === "cell-ended") {
@@ -415,6 +421,24 @@ describe("agent session bus", () => {
 				expect(forward).not.toHaveBeenCalled();
 				expectLog("aborted");
 			}
+			answer(res, "NO");
+		});
+		it.each([
+			["name", { receiver_name: "peer" }],
+			["role", { receiver_role: "sibling", receiver_name: "sibling" }],
+			["broadcast", { target: "all" }],
+			["detached (no cell)", { receiver_name: "peer" }],
+		])("#401 stops the check and sends nothing when a %s send is cancelled", async (path, target) => {
+			const cell = new AbortController();
+			const cancel = new AbortController();
+			const payload = { ...target, message, can_wait: true };
+			const context = path === "detached (no cell)" ? undefined : cellContext(cell, cancel);
+			const sending = send(payload, context, cancel.signal);
+			const { res } = await request.promise;
+			cancel.abort(HOST_REQUEST_CANCELLED);
+			await expect(sending).rejects.toThrow("agent_message.send was stopped before sending; nothing was sent");
+			expect(forward).not.toHaveBeenCalled();
+			expectLog("aborted");
 			answer(res, "NO");
 		});
 		it("applies one dropped verdict to the entire broadcast", async () => {
@@ -445,6 +469,79 @@ describe("agent session bus", () => {
 			]);
 			expect(log).not.toHaveBeenCalled();
 		});
+	});
+
+	function cellContext(cell: AbortController, cancel: AbortController) {
+		const requestSignal = AbortSignal.any([cell.signal, cancel.signal]);
+		return { toolCallId: "cell", calls: [], signal: cell.signal, requestSignal, terminate: vi.fn() };
+	}
+
+	it.each([
+		["role", "request without a cell", 0, { receiver_role: "sibling", receiver_name: "sibling" }],
+		["broadcast", "request after the cell ended", 0, { target: "all" }],
+		["new child", "cell", 0, { receiver_role: "child", receiver_name: "child" }],
+		["role", "teardown without a cell", 1, { receiver_role: "sibling", receiver_name: "sibling" }],
+		["role", "teardown of a live cell", 0, { receiver_role: "sibling", receiver_name: "sibling" }],
+	])("#401 %s send resolving its target, %s abort: %i sent", async (path, source, sent, target) => {
+		const resolving = createDeferred<void>();
+		const sendAgentMessage = vi.fn().mockResolvedValue({ id: "receipt" });
+		const send = createAgentMessageHostHandlers({
+			family: async () => {
+				// The new child row blocks only in the publication wait.
+				if (path !== "new child") await resolving.promise;
+				return [
+					{ relationship: "sibling", entry: sibling },
+					{ relationship: "child", entry: child },
+				];
+			},
+			awaitPendingChildPublication: async () => {
+				await resolving.promise;
+				return "child";
+			},
+			sendAgentMessage,
+		})["agent_message.send"]!;
+		const cell = new AbortController();
+		const cancel = new AbortController();
+		if (source === "request after the cell ended") cell.abort(KERNEL_CELL_ENDED);
+		const detached = source === "request without a cell" || source === "teardown without a cell";
+		const context = detached ? undefined : cellContext(cell, cancel);
+		const sending = send({ ...target, message: "status" }, context, cancel.signal);
+		// Lets the handler run up to the wait that blocks it.
+		await new Promise((resolve) => setImmediate(resolve));
+		if (source === "cell") cell.abort(KERNEL_CELL_INTERRUPTED);
+		else if (source === "teardown of a live cell") cell.abort();
+		else cancel.abort(source === "teardown without a cell" ? undefined : HOST_REQUEST_CANCELLED);
+		resolving.resolve();
+		if (sent) await sending;
+		else {
+			// An AbortError stays out of the kernel diagnostics.
+			await expect(sending).rejects.toMatchObject({
+				name: "AbortError",
+				message: "agent_message.send was stopped before sending; nothing was sent",
+			});
+		}
+		expect(sendAgentMessage).toHaveBeenCalledTimes(sent);
+	});
+
+	it("#401 keeps the receipt when the request is cancelled after the send started", async () => {
+		const started = createDeferred<void>();
+		const delivery = createDeferred<unknown>();
+		const sendAgentMessage = vi.fn(() => {
+			started.resolve();
+			return delivery.promise as Promise<never>;
+		});
+		const send = createAgentMessageHostHandlers({ family: async () => [], sendAgentMessage })["agent_message.send"]!;
+		const cancel = new AbortController();
+		const sending = send(
+			{ receiver_name: "peer", message: "status" },
+			cellContext(new AbortController(), cancel),
+			cancel.signal,
+		);
+		await started.promise;
+		cancel.abort(HOST_REQUEST_CANCELLED);
+		delivery.resolve({ id: "receipt" });
+		await expect(sending).resolves.toEqual({ id: "receipt" });
+		expect(sendAgentMessage).toHaveBeenCalledTimes(1);
 	});
 
 	it("pi-jf2ao rejects mesh discovery when the controller does not support it", async () => {
