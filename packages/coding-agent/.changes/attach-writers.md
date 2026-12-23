@@ -1,3 +1,4 @@
 - Fixed plain pi-agent session writes and picker deletes to refuse sessions held by a live daemon worker.
 - Fixed the interactive session picker and editor so a rejected write to a daemon-held session reports an error without exiting.
 - Stopped background cache warming when its usage cannot be saved to the session, and showed the reason in `/session`.
+- Fixed runs with an incomplete transcript save so they restore the saved context before settling instead of retrying, compacting or continuing the incomplete turn.

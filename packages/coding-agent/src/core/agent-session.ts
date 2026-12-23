@@ -490,6 +490,7 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
+	private _incompleteRunWrite = false;
 	private _promptPreflightCount = 0;
 	private _pendingManualCompactions = 0;
 	private _agentRunAbortRequested = false;
@@ -1187,6 +1188,7 @@ export class AgentSession {
 	): Promise<boolean> {
 		this._lastActivityOutcome =
 			message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
+		if (this._incompleteRunWrite) return false;
 		const messageEntryId = this._findPersistedMessageEntryId(message);
 		if (!this._extensionRunner.hasHandlers("turn_end")) return false;
 		if (!messageEntryId) {
@@ -1365,8 +1367,14 @@ export class AgentSession {
 	}
 
 	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
-		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
-		this._refreshFinalizedContext();
+		let appended: SessionEntry[];
+		try {
+			appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
+			this._refreshFinalizedContext();
+		} catch (error) {
+			this._incompleteRunWrite = true;
+			throw error;
+		}
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
 	}
 
@@ -1454,7 +1462,20 @@ export class AgentSession {
 	}
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
-	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+	private _handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		const handled = this._processAgentEvent(event);
+		if (event.type !== "message_end") return handled;
+		return handled.catch((error: unknown) => {
+			if (
+				["system", "user", "custom", "assistant", "toolResult"].includes(event.message.role) &&
+				!this._entryIdsByMessage.has(event.message)
+			)
+				this._incompleteRunWrite = true;
+			throw error;
+		});
+	};
+
+	private async _processAgentEvent(event: AgentEvent): Promise<void> {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
@@ -1554,7 +1575,7 @@ export class AgentSession {
 		// inserted without landing between a tool call and its result. Flushing after the
 		// extension and listener dispatch above also picks up messages that turn_end
 		// handlers queued.
-		if (event.type === "turn_end") {
+		if (event.type === "turn_end" && !this._incompleteRunWrite) {
 			this._flushPendingCustomMessages();
 			if (
 				this._inputController &&
@@ -1567,10 +1588,10 @@ export class AgentSession {
 				await this._drainInput("turn_end");
 			}
 		}
-	};
+	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._agentRunAbortRequested || this._incompleteRunWrite) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -2271,6 +2292,7 @@ export class AgentSession {
 		localSource?: InputSource,
 	): Promise<boolean> {
 		this._isAgentRunActive = true;
+		this._incompleteRunWrite = false;
 		this._agentRunAbortRequested = false;
 		this._eligibleCompactionStart =
 			this._compactionRefusalRecorded &&
@@ -2330,13 +2352,13 @@ export class AgentSession {
 		let failure: { error: unknown } | undefined;
 		try {
 			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested) {
+			while (!this._agentRunAbortRequested && !this._incompleteRunWrite) {
 				const continueRun = await this._handlePostAgentRun();
-				if (this._agentRunAbortRequested) break;
+				if (this._agentRunAbortRequested || this._incompleteRunWrite) break;
 				if (!continueRun || this._compactionRunHeld) {
 					const heldBeforeSettle = this._compactionRunHeld;
 					const continueAfterSettle = await this._runBeforeSettleBoundary();
-					if (this._agentRunAbortRequested || this._compactionRunHeld) break;
+					if (this._agentRunAbortRequested || this._incompleteRunWrite || this._compactionRunHeld) break;
 					// A listener for flushed context can admit input across the await above.
 					if (
 						!continueAfterSettle &&
@@ -2354,7 +2376,8 @@ export class AgentSession {
 			failure = { error };
 		} finally {
 			try {
-				if (this._agentRunAbortRequested) this._finishCancelledRetry();
+				if (this._incompleteRunWrite) this._lastAssistantMessage = undefined;
+				if (this._agentRunAbortRequested || this._incompleteRunWrite) this._finishCancelledRetry();
 			} catch (error) {
 				failure ??= { error };
 			}
@@ -2370,7 +2393,7 @@ export class AgentSession {
 				failure ??= { error };
 			}
 			// Reconcile before settlement can admit the next run.
-			if (failure || nextTurnNotes?.some((note) => !this._entryIdsByMessage.has(note))) {
+			if (failure || this._incompleteRunWrite || nextTurnNotes?.some((note) => !this._entryIdsByMessage.has(note))) {
 				this._recoverFailedRun(nextTurnNotes);
 			}
 			try {

@@ -816,6 +816,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/session-manager/save-entry.test.ts`
   - `packages/coding-agent/test/suite/agent-session-bash-persistence.test.ts`
   - `packages/coding-agent/test/suite/agent-session-retry-events.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-write-recovery.test.ts`
 - **Reason:** A local save that failed partway left a partial line, and reopening
   then dropped the next saved entry. A failed append now truncates the file to its
   previous length, and a failed first write removes the file it just created. The
@@ -838,11 +839,14 @@ New fork-only files are not changes to pi-owned files.
   missing folder.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
-  When a start, a run or its final save fails, the session API reports the first
-  error and restores its live context from saved entries. Unsaved local
-  next-turn notes, pending custom messages, and Bash results stay queued. Saved
-  entries and refused user prompts are not queued again. Cache warming stops if
-  it cannot save usage and reports why in `/session`.
+  On an incomplete message save or boundary batch failure, the session skips
+  retry, automatic compaction, and continuation for that run. It restores its
+  live context from saved entries before settlement, even if a saved error reply
+  lets the prompt resolve. When the session API rejects, it preserves the first
+  error. Unsaved local next-turn notes, pending custom messages, and Bash results
+  stay queued. Follow-ups still in the queue wait for the next run. Saved entries
+  and refused user prompts are not queued again. Cache warming stops if it cannot
+  save usage and reports why in `/session`.
 - **Limits:** No `fsync`, so this covers failed writes, not power loss.
   Rollback can remove an append from a writer that bypasses the guard. A slow
   synchronous write or `trash` can outlast the five-second guard stale limit.
