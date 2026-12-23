@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,9 +15,11 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	createSpaceAuth,
 	mintCreds,
@@ -1189,6 +1191,90 @@ export default function(pi) {
 		expect(supervisor.signalCode).toBeNull();
 		expect(supervisor.exitCode).toBe(1);
 	});
+
+	it.each([
+		{ stop: "targeted shutdown", exitCode: "0" },
+		{ stop: "SIGTERM to the worker", exitCode: "143" },
+	])(
+		"leaves no setup process and keeps the exit code on $stop (peterkc/prime-agent#338)",
+		async ({ stop, exitCode }) => {
+			const root = tempDir();
+			const agentDir = join(root, "agent");
+			const socketPath = join(root, "d.sock");
+			const extensionPath = join(root, "python-call.mts");
+			const exitPath = join(root, "worker-exit");
+			const startedPath = join(root, "uv-started");
+			const ai = JSON.stringify(pathToFileURL(resolve(__dirname, "../../ai/src/index.ts")).href);
+			writeFileSync(
+				extensionPath,
+				`import { writeFileSync } from "node:fs";
+import { fauxAssistantMessage, fauxToolCall, getApiProvider, registerFauxProvider } from ${ai};
+export default (pi) => {
+ // reallyExit runs after every "exit" handler, so a worker that a signal kills records nothing.
+ const exit = process.reallyExit;
+ process.reallyExit = (code) => {
+  writeFileSync(${JSON.stringify(exitPath)}, String(code ?? process.exitCode));
+  return exit.call(process, code);
+ };
+ const faux = registerFauxProvider({ provider: "faux", models: [{ id: "faux" }] });
+ faux.setResponses([fauxAssistantMessage(fauxToolCall("ipython", { code: "1" }), { stopReason: "toolUse" })]);
+ const model = faux.getModel();
+ pi.registerProvider(model.provider, { api: faux.api, apiKey: "faux-key", baseUrl: model.baseUrl, streamSimple: getApiProvider(faux.api).streamSimple, models: faux.models });
+};`,
+			);
+			execFileSync("mkfifo", [startedPath]);
+			mkdirSync(join(root, "bin"));
+			// uv starts build backends of its own, so the fake has a child too.
+			writeFileSync(join(root, "bin", "uv"), `#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${startedPath}"\nwait\n`);
+			chmodSync(join(root, "bin", "uv"), 0o755);
+			const supervisor = spawnSupervisor(agentDir, socketPath, root, [], {
+				HOME: root,
+				PATH: `${join(root, "bin")}:${process.env.PATH}`,
+				PRIME_AGENT_KERNEL_PYTHON: "",
+				PRIME_AGENT_KERNEL_VENV: join(root, "kernel-venv"),
+				PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+			});
+			await waitForSupervisorReady(supervisor, socketPath);
+			const client = new DaemonClient(socketPath);
+			let setupPids: number[] = [];
+			try {
+				await client.connect();
+				await client.waitForHello();
+				const created = await client.request({
+					type: "create",
+					config: {
+						cwd: root,
+						agentDir,
+						sessionDir: join(root, "sessions"),
+						noSkills: true,
+						extensions: [extensionPath],
+						model: "faux/faux",
+					},
+				});
+				if (!created.success) throw new Error(created.error);
+				const { activeSessionId, workerPid } = requireSummary(created.data);
+				if (!activeSessionId || !workerPid) throw new Error("Missing resident worker session");
+				workerPids.add(workerPid);
+				// An explicit Python call starts the setup: an offline prewarm does not.
+				await client.request({ type: "prompt", activeSessionId, message: "run python" });
+				setupPids = (await readFile(startedPath, "utf8")).trim().split(" ").map(Number);
+				if (stop === "targeted shutdown") await client.request({ type: "shutdown" }, 10_000);
+				else process.kill(workerPid, "SIGTERM");
+				await waitForProcessGone(workerPid);
+				await Promise.all(setupPids.map((pid) => waitForProcessGone(pid)));
+				expect(readFileSync(exitPath, "utf8")).toBe(exitCode);
+			} finally {
+				client.close();
+				for (const pid of setupPids) {
+					try {
+						process.kill(pid, "SIGKILL");
+					} catch {
+						// Already gone.
+					}
+				}
+			}
+		},
+	);
 
 	it.each(["SIGTERM", "SIGINT", "archive"] as const)(
 		"selects the next daemon's startup config after %s",

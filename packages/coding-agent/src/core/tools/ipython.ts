@@ -9,7 +9,7 @@ import { IMAGE_MIME_TYPES } from "../../utils/mime.js";
 import { resolveKernelBashShell } from "../../utils/shell.js";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.js";
 import { withKernelBootPermit } from "../kernel/boot-gate.js";
-import type { KernelBootstrapProgressHandler } from "../kernel/bootstrap.js";
+import { isKernelPythonReady, type KernelBootstrapProgressHandler } from "../kernel/bootstrap.js";
 import {
 	type ExecuteResult,
 	type HostRequestHandlers,
@@ -30,6 +30,7 @@ import {
 	readSnapshotManifest,
 	snapshotPathIn,
 } from "../kernel/state-snapshot.js";
+import { isCatalogOffline } from "../model-catalog-cache.js";
 import { MONTY_ROUTING } from "../prompts/rlm.js";
 import type { SessionManager } from "../session-manager.js";
 import { IPYTHON_OUTPUT_DIRECTORY } from "../session-storage-paths.js";
@@ -393,6 +394,8 @@ export interface IpythonToolOptions {
  */
 export class IpythonKernelProvisioner {
 	private managerPromise?: Promise<KernelClient>;
+	/** False while only an offline prewarm waits for the startup, which then must not set up Python. */
+	private startupRequested = false;
 	private startedManager?: KernelClient;
 	private readonly startupListeners = new Set<KernelBootstrapProgressHandler>();
 	private lastStartupMessage?: string;
@@ -416,9 +419,12 @@ export class IpythonKernelProvisioner {
 		return this._lastRestore;
 	}
 
-	/** Start the kernel in the background. Failures are swallowed here and surface on the next ensure(). */
+	/**
+	 * Start the kernel in the background. Failures are swallowed here and surface on the next ensure().
+	 * Offline, it starts only when that needs no uv setup (peterkc/prime-agent#338).
+	 */
 	prewarm(): void {
-		void this.ensure().catch(() => {});
+		void this.ensure(undefined, undefined, isCatalogOffline()).catch(() => {});
 	}
 
 	/** Whether a kernel has finished starting and is currently running. */
@@ -476,7 +482,11 @@ export class IpythonKernelProvisioner {
 		}
 	}
 
-	ensure(onProgress?: KernelBootstrapProgressHandler, signal?: AbortSignal): Promise<KernelClient> {
+	ensure(
+		onProgress?: KernelBootstrapProgressHandler,
+		signal?: AbortSignal,
+		onlyIfReady = false,
+	): Promise<KernelClient> {
 		if (signal?.aborted) {
 			return Promise.reject(createAbortError());
 		}
@@ -498,6 +508,8 @@ export class IpythonKernelProvisioner {
 				onProgress(this.lastStartupMessage);
 			}
 		}
+		if (!this.managerPromise) this.startupRequested = false;
+		this.startupRequested ||= !onlyIfReady;
 		if (!this.managerPromise) {
 			const startup = this.startKernel(signal);
 			this.managerPromise = startup;
@@ -548,6 +560,18 @@ export class IpythonKernelProvisioner {
 					this.options.readyGate.catch(() => {}),
 					startupSignal,
 				);
+			}
+			if (!this.startupRequested && !this.options?.python) {
+				const ready = await raceWithAbort(
+					isKernelPythonReady(this.options?.pythonSkills).catch(() => false),
+					startupSignal,
+				);
+				// Read the flag again: a caller that joined during the check gets the normal setup.
+				if (!ready && !this.startupRequested) {
+					// Drop the memo now, so no later ensure() joins this skipped startup.
+					this.managerPromise = undefined;
+					throw new Error("Python kernel prewarm skipped: setup needs uv and PI_OFFLINE is set");
+				}
 			}
 			const snapshotDir = this.options?.snapshotDir;
 			// Always inject an absolute trusted shell (undefined only on win32

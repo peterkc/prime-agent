@@ -965,6 +965,28 @@ function formatBootstrapFailure(error: unknown): Error {
 	);
 }
 
+// No-skill callers (postinstall, runtime-bootstrap, bootstrap-cli) never sync skills;
+// letting them reach syncPythonSkills would rewrite the marker with an empty list,
+// wiping the recorded skills and forcing the next real session to re-sync every
+// skill. They only need the base kernel to be ready.
+async function kernelVenvReady(
+	venv: string,
+	runtimeIdentity: string,
+	pythonSkills: readonly BootstrapPythonSkill[],
+): Promise<boolean> {
+	const python = kernelVenvPython(venv);
+	return pythonSkills.length === 0
+		? kernelBaseReady(python, venv, runtimeIdentity)
+		: kernelReady(python, venv, runtimeIdentity, pythonSkills);
+}
+
+/** Whether ensureKernelPython() would return without running uv. Changes nothing in the venv. */
+export async function isKernelPythonReady(pythonSkills?: readonly KernelPythonSkill[]): Promise<boolean> {
+	if (process.env.PRIME_AGENT_KERNEL_PYTHON) return true;
+	const venv = await resolveWritableKernelVenvDir();
+	return kernelVenvReady(venv, await resolveRuntimeIdentity(), normalizePythonSkills(pythonSkills));
+}
+
 async function ensureKernelPythonUncached(
 	options: EnsureKernelPythonOptions,
 	pythonSkills: readonly BootstrapPythonSkill[],
@@ -1005,14 +1027,7 @@ async function ensureKernelPythonUncached(
 	const venv = await resolveWritableKernelVenvDir();
 	const python = kernelVenvPython(venv);
 	const runtimeIdentity = await resolveRuntimeIdentity();
-	// No-skill callers (postinstall, runtime-bootstrap, bootstrap-cli) never sync skills;
-	// letting them reach syncPythonSkills would rewrite the marker with an empty list,
-	// wiping the recorded skills and forcing the next real session to re-sync every
-	// skill. They only need the base kernel to be ready.
-	const readyForCaller = async (): Promise<boolean> =>
-		pythonSkills.length === 0
-			? kernelBaseReady(python, venv, runtimeIdentity)
-			: kernelReady(python, venv, runtimeIdentity, pythonSkills);
+	const readyForCaller = (): Promise<boolean> => kernelVenvReady(venv, runtimeIdentity, pythonSkills);
 	if (await readyForCaller()) return python;
 
 	const releaseLock = await acquireBootstrapLock(venv);

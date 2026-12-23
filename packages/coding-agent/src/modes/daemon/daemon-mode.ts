@@ -770,6 +770,8 @@ export class AgentDaemon {
 
 	async start(): Promise<void> {
 		if (this.options.worker) {
+			// On "exit", so it also covers a process.exit() from another signal handler or a crash.
+			if (process.platform !== "win32") process.once("exit", stopOwnProcessGroup);
 			process.stderr.on("error", () => {
 				// A detached worker must survive the supervisor closing its diagnostic pipe.
 			});
@@ -9216,6 +9218,21 @@ export class AgentDaemon {
 		});
 		this.cleanupSocketPath();
 		process.exit(exitCode);
+	}
+}
+
+/**
+ * The supervisor starts each worker as the leader of its own process group, and setup
+ * children such as uv stay in it (peterkc/prime-agent#338). A process that leads no
+ * group finds none with its pid, so this then does nothing.
+ */
+function stopOwnProcessGroup(): void {
+	// The signal reaches this process too; a listener keeps the exit code it chose.
+	process.on("SIGTERM", () => {});
+	try {
+		process.kill(-process.pid, "SIGTERM");
+	} catch {
+		// Not a group leader.
 	}
 }
 
