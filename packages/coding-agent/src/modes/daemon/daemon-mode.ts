@@ -7736,16 +7736,23 @@ export class AgentDaemon {
 		if (!sessionFile || (this.isEmptyDraftContent(state) && !hasQueuedMessages && !shouldResume)) {
 			return undefined;
 		}
+		// The update coordinator and the successor run in other directories, and a session switch
+		// leaves the boot folder in the config, so record the paths this session really uses.
+		// A subagent's config is its parent's; only its metadata names its own folder.
+		const { runtimeConfig, metadata } = state.runtime;
+		const isSubagent = metadata.kind === "subagent";
+		const sessionDir = resolve(session.sessionManager.getSessionDir());
 		return {
 			activeSessionId: state.activeSessionId,
 			sessionId: session.sessionId,
-			sessionFile,
+			sessionFile: resolve(sessionFile),
 			cwd: session.sessionManager.getCwd(),
 			config: {
-				...state.runtime.runtimeConfig,
+				...runtimeConfig,
 				cwd: session.sessionManager.getCwd(),
+				...(!isSubagent && runtimeConfig?.sessionDir ? { sessionDir } : {}),
 			},
-			runtimeMetadata: state.runtime.metadata,
+			runtimeMetadata: isSubagent && metadata.sessionDir ? { ...metadata, sessionDir } : metadata,
 			...(state.clientEnv ? { clientEnv: { ...state.clientEnv } } : {}),
 			queue,
 			shouldResume,

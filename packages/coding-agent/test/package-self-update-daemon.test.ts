@@ -1,7 +1,17 @@
 import * as fs from "node:fs";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import * as readline from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureInteractiveDaemonRunning, probeRunningDaemonSessions } from "../src/cli/daemon-launch.js";
@@ -25,8 +35,11 @@ import {
 	VERSION,
 } from "../src/config.js";
 import type { AgentSessionRuntimeMetadata } from "../src/core/agent-session-runtime.js";
+import { persistUserStop, readUserStop } from "../src/core/session-input-stop.js";
+import { getSessionArtifactPath, SessionManager } from "../src/core/session-manager.js";
 import type * as DaemonClientModule from "../src/modes/daemon/daemon-client.js";
 import { DaemonClient, DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
+import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import { DAEMON_PROTOCOL_VERSION, DAEMON_SCHEMA_ID } from "../src/modes/daemon/daemon-protocol.js";
 import type * as DaemonSocketModule from "../src/modes/daemon/daemon-socket.js";
 import { defaultDaemonSocketDir, ensureSharedDefaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
@@ -1921,6 +1934,91 @@ describe("self-update daemon restart", () => {
 			);
 		},
 	);
+
+	// The worker writes the checkpoint in its own directory; the coordinator reads it in the project's.
+	it.each([
+		{ name: "relative folder, absolute transcript", transcript: "absolute", stopped: true },
+		{ name: "relative folder, relative transcript", transcript: "relative", stopped: true },
+		{ name: "stale boot folder after a session switch", transcript: "switched", stopped: true },
+		{ name: "subagent with a relative folder", transcript: "subagent", stopped: true },
+		{ name: "symlinked folder", transcript: "symlinked", stopped: true },
+		{ name: "unstopped session without a configured folder", transcript: "default", stopped: false },
+	] as const)("keeps a user stop across the worker checkpoint: $name", async ({ transcript, stopped }) => {
+		const workerDir = join(tempDir, "worker");
+		mkdirSync(workerDir);
+		process.chdir(workerDir);
+		let folder = "storage/sessions";
+		let manager = SessionManager.create(workerDir, folder);
+		let runtimeConfig: { sessionDir?: string } = { sessionDir: folder };
+		let metadata: AgentSessionRuntimeMetadata = { kind: "top-level", createdAt: 1 };
+		if (transcript === "absolute") {
+			manager = SessionManager.open(resolve(manager.getSessionFile()!), folder);
+		} else if (transcript === "switched") {
+			runtimeConfig = { sessionDir: resolve(folder) };
+			folder = "other/sessions";
+			manager = SessionManager.open(resolve(folder, "switched.jsonl"));
+		} else if (transcript === "subagent") {
+			folder = "children/parent/sub-test";
+			manager = SessionManager.create(workerDir, folder);
+			metadata = { kind: "subagent", createdAt: 1, sessionDir: folder };
+		} else if (transcript === "symlinked") {
+			mkdirSync("target/sessions", { recursive: true });
+			mkdirSync("alias");
+			folder = resolve("alias/sessions");
+			symlinkSync(resolve("target/sessions"), folder);
+			manager = SessionManager.create(workerDir, folder);
+			runtimeConfig = { sessionDir: folder };
+		} else if (transcript === "default") {
+			manager = SessionManager.open(resolve(manager.getSessionFile()!), folder);
+			runtimeConfig = {};
+		}
+		const bootRuntime = structuredClone({ runtimeConfig, metadata });
+		const record = getSessionArtifactPath(resolve(folder), manager.getSessionId());
+		if (stopped) persistUserStop(record);
+		const held = createAcceptedRecoveryManifest().sessions[0].queue.actions;
+		// The daemon loads its theme from the package folder, which these tests point at an empty install.
+		delete process.env.PI_PACKAGE_DIR;
+		const worker = new AgentDaemon(mockState.socketPath, {
+			defaultSessionConfig: { agentDir },
+			createRuntime: vi.fn(),
+		}) as unknown as { createUpdateRestartSession(state: unknown): MockUpdateRestartSession };
+		process.env.PI_PACKAGE_DIR = packageDir;
+		const entry = worker.createUpdateRestartSession({
+			activeSessionId: "old-active",
+			runtime: {
+				runtimeConfig,
+				metadata,
+				session: {
+					sessionManager: manager,
+					sessionId: manager.getSessionId(),
+					sessionFile: manager.getSessionFile(),
+					messages: [],
+					isStreaming: false,
+					isCompacting: false,
+					isBashRunning: false,
+					isRetrying: false,
+					hasAcceptedPromptInFlight: false,
+					hasRunningRlmChildren: () => false,
+					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
+					getSessionActionRecoverySnapshot: () => held,
+				},
+			},
+		});
+		process.chdir(projectDir);
+		mockState.prepareManifest = { formatVersion: 1, createdAt: "2026-07-07T00:00:00.000Z", sessions: [entry] };
+
+		await performUpdateAndRunCoordinator();
+
+		expect(mockState.lastCoordinatorStatus?.counts).toMatchObject({ restored: 1, resumed: stopped ? 0 : 1 });
+		expect(
+			mockState.requestPayloads.map(({ type }) => type).filter((type) => /^(prompt|resume_queue)$/.test(type)),
+		).toEqual(stopped ? [] : ["resume_queue"]);
+		expect(readUserStop(record).status).toBe(stopped ? "stopped" : "missing");
+		expect(entry.sessionFile).toBe(resolve(workerDir, entry.sessionFile));
+		expect("sessionDir" in entry.config).toBe(transcript !== "default");
+		if (transcript === "subagent") expect(entry.config.sessionDir).toBe(bootRuntime.runtimeConfig.sessionDir);
+		expect({ runtimeConfig, metadata }).toEqual(bootRuntime);
+	});
 
 	it("restores a stopped subagent from its own folder without resuming it", async () => {
 		const manifest = createAcceptedRecoveryManifest();
