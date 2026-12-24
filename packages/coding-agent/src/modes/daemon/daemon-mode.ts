@@ -2160,9 +2160,9 @@ export class AgentDaemon {
 				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
 				: command.noSession
 					? SessionManager.inMemory(cwd)
-					: command.continueRecent
-						? SessionManager.continueRecent(cwd, config.sessionDir)
-						: SessionManager.create(cwd, config.sessionDir);
+					: // continueRecent reaches here only with no recent session. A second scan could open
+						// another daemon's new file before any lease.
+						SessionManager.create(cwd, config.sessionDir);
 		} catch (error) {
 			sessionLease?.release();
 			releaseOpenReservation();

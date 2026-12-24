@@ -38,6 +38,7 @@ import {
 	acquireSessionLease,
 	canonicalSessionPath,
 	isSessionLeaseDirectoryName,
+	leaseSessionPath,
 	SESSION_LEASES_ENABLED_ENV,
 	SessionAlreadyActiveError,
 	type SessionLease,
@@ -1423,13 +1424,13 @@ function acquireMoveLeases(
 	transcripts: readonly string[],
 	agentDir: string,
 ): { release(): void } {
-	const locked = new Set(transcripts.filter((path) => path.endsWith(".jsonl")).map(canonicalSessionPath));
+	const locked = new Set(transcripts.filter((path) => path.endsWith(".jsonl")).map(leaseSessionPath));
 	const leases: SessionLease[] = [];
 	function release(): void {
 		for (const lease of leases.reverse()) lease.release();
 	}
 	try {
-		for (const path of [...new Set(targets.map(canonicalSessionPath))].sort()) {
+		for (const path of [...new Set(targets.map(leaseSessionPath))].sort()) {
 			const lease = acquireSessionLease(
 				path,
 				agentDir,

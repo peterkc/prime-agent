@@ -15,12 +15,7 @@ import type { CreateRlmSubagentRuntimeOptions, RlmSubagentRuntime, SubagentRunti
 import type { CreateAgentSessionResult } from "./sdk.js";
 import { assertSessionCwdExists } from "./session-cwd.js";
 import { SessionImportFileNotFoundError } from "./session-import-errors.js";
-import {
-	acquireSessionLease,
-	bindSessionWriterLease,
-	canonicalSessionPath,
-	type SessionLease,
-} from "./session-lease.js";
+import { acquireSessionLease, bindSessionWriterLease, leaseSessionPath, type SessionLease } from "./session-lease.js";
 import { SessionManager } from "./session-manager.js";
 import { requireActiveSessionPath } from "./session-storage-paths.js";
 
@@ -310,7 +305,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	}
 
 	private acquireReplacementLease(sessionPath: string | undefined): SessionLease | undefined {
-		if (sessionPath && this._sessionLease?.sessionPath === canonicalSessionPath(sessionPath)) {
+		if (sessionPath && this._sessionLease?.sessionPath === leaseSessionPath(sessionPath)) {
 			return this._sessionLease;
 		}
 		return acquireSessionLease(sessionPath, this.services.agentDir, process.env, "create-folder");

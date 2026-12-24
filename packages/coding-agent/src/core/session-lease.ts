@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -14,7 +15,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { execFileSyncHidden, isProcessAlive } from "../utils/child-process.js";
 import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotation-state.js";
-import { isSessionArchivePath } from "./session-storage-paths.js";
+import { canonicalStoragePath, isSessionArchivePath } from "./session-storage-paths.js";
 
 export const SESSION_LEASES_ENABLED_ENV = "PRIME_AGENT_INTERNAL_SESSION_LEASES";
 export const SESSION_LEASE_OWNER_ID_ENV = "PRIME_AGENT_INTERNAL_SESSION_LEASE_OWNER_ID";
@@ -142,6 +143,19 @@ export function canonicalSessionPath(sessionPath: string): string {
 	}
 }
 
+/**
+ * The identity a lease is keyed on: missing folders and dangling links resolve to where the file will be.
+ * A path that cannot be resolved, such as a link loop or a file used as a folder, falls back to
+ * canonicalSessionPath so that those callers keep their results. Acquiring still refuses such a path.
+ */
+export function leaseSessionPath(sessionPath: string): string {
+	try {
+		return canonicalStoragePath(sessionPath);
+	} catch {
+		return canonicalSessionPath(sessionPath);
+	}
+}
+
 /** The runtime binds its existing lease; an unrelated SDK manager cannot borrow it by pathname. */
 export function bindSessionWriterLease(manager: object, lease: SessionLease | undefined): void {
 	if (lease) {
@@ -151,7 +165,7 @@ export function bindSessionWriterLease(manager: object, lease: SessionLease | un
 }
 
 export function ownsSessionLease(manager: object, sessionPath: string, agentDir: string): boolean {
-	const path = canonicalSessionPath(sessionPath);
+	const path = leaseSessionPath(sessionPath);
 	const lease = runtimeWriterLeases.get(manager);
 	return (
 		lease !== undefined &&
@@ -165,7 +179,7 @@ export function ownsSessionLease(manager: object, sessionPath: string, agentDir:
 /** Conservative presence; acquisition decides whether an owner permits the operation. */
 export function hasSessionLease(sessionPath: string, agentDir: string): boolean {
 	try {
-		statSync(leaseDirectory(agentDir, canonicalSessionPath(sessionPath)));
+		statSync(leaseDirectory(agentDir, leaseSessionPath(sessionPath)));
 		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code !== "ENOENT";
@@ -460,7 +474,7 @@ export function acquireSessionLease(
 	if (!sessionPath || !leasesEnabled(environment)) {
 		return undefined;
 	}
-	const canonicalPath = canonicalSessionPath(sessionPath);
+	const canonicalPath = leaseSessionPath(sessionPath);
 	const transcriptClaim = transcriptLock && claimTranscriptLock(canonicalPath, transcriptLock, environment);
 	try {
 		const root = join(agentDir, "session-leases");
@@ -498,13 +512,20 @@ function claimTranscriptLock(
 			throw error;
 		}
 	}
-	// A folder created just now can resolve through a symlink that the first pass could not follow.
-	const path = canonicalSessionPath(sessionPath);
-	const directory = `${path}.lock`;
+	const directory = `${sessionPath}.lock`;
 	return withLeaseGuard(
 		directory,
-		() => ({ directory, token: claimLeaseDirectory(directory, path, environment) }),
-		() => undefined,
+		() => ({ directory, token: claimLeaseDirectory(directory, sessionPath, environment) }),
+		() => {
+			// The folder cannot be written now, but a daemon may have locked it while it could.
+			if (lstatSync(directory, { throwIfNoEntry: false })) {
+				const owner = readLeaseOwner(directory);
+				if (owner === "unreadable" || (owner !== "absent" && isLeaseOwnerAlive(owner))) {
+					throw new SessionAlreadyActiveError(sessionPath);
+				}
+			}
+			return undefined;
+		},
 	);
 }
 
@@ -523,10 +544,10 @@ function claimLeaseDirectory(directory: string, sessionPath: string, environment
 			createdAt: new Date().toISOString(),
 		};
 		mkdirSync(candidateDirectory, { mode: 0o700 });
-		writeFileSync(join(candidateDirectory, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, {
-			mode: 0o600,
-		});
 		try {
+			writeFileSync(join(candidateDirectory, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, {
+				mode: 0o600,
+			});
 			renameSync(candidateDirectory, directory);
 			return token;
 		} catch (error) {

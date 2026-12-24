@@ -4,9 +4,9 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { spawnSyncHidden } from "../utils/child-process.js";
 import {
 	acquireSessionLease,
-	canonicalSessionPath,
 	hasSessionLease,
 	isSessionLeaseDirectoryName,
+	leaseSessionPath,
 	SESSION_LEASES_ENABLED_ENV,
 	type SessionLease,
 } from "./session-lease.js";
@@ -87,7 +87,7 @@ export function acquireSessionDeleteLeases(sessionPath: string, agentDir: string
 		for (const lease of leases.reverse()) lease.release();
 	};
 	const acquire = (path: string, transcript: boolean) => {
-		if (paths.has(canonicalSessionPath(path))) return;
+		if (paths.has(leaseSessionPath(path))) return;
 		const lease = acquireSessionLease(
 			path,
 			agentDir,

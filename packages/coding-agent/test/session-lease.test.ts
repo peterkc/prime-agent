@@ -24,6 +24,7 @@ import {
 	findLiveSessionCopy,
 	getProcessStartId,
 	getWindowsProcessStartId,
+	hasSessionLease,
 	isRenameTargetContention,
 	ownsSessionLease,
 	SESSION_LEASE_OWNER_ID_ENV,
@@ -492,6 +493,105 @@ describe("session leases shared by daemons with other agent folders", () => {
 			chmodSync(folder, 0o700);
 		}
 	});
+
+	it("refuses a live lock in a folder that was made read-only afterwards", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		const held = take(agentX);
+		chmodSync(folder, 0o500);
+		try {
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			chmodSync(folder, 0o700);
+			held?.release();
+		}
+	});
+
+	// A umask without owner write makes the candidate folder unwritable. Root and Windows ignore it.
+	it("leaves no candidate folder when the owner record cannot be written", () => {
+		const { agentX, folder, take } = twoDaemons();
+		take(agentX)?.release();
+		const previous = process.umask(0o200);
+		try {
+			take(agentX)?.release();
+		} catch (error) {
+			expect((error as NodeJS.ErrnoException).code).toBe("EACCES");
+		} finally {
+			process.umask(previous);
+		}
+		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+	});
+
+	it("keeps one identity for a session whose folder is created below a symlinked folder", async () => {
+		const { root, agentX, folder } = twoDaemons();
+		symlinkSync(folder, join(root, "alias"));
+		const path = join(root, "alias", "new", "session.jsonl");
+		const manager = SessionManager.inMemory(root);
+		vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+		const runtime = await createAgentSessionRuntime(
+			async () =>
+				({
+					session: { sessionManager: manager, setSubagentRuntimeHost: () => {} },
+					services: { agentDir: agentX },
+					diagnostics: [],
+				}) as never,
+			{ cwd: root, agentDir: agentX, sessionManager: manager },
+		);
+		const lease = acquireSessionLease(path, agentX, process.env, "create-folder");
+		try {
+			bindSessionWriterLease(manager, lease);
+			expect(ownsSessionLease(manager, path, agentX)).toBe(true);
+			// A replacement by the same session reuses the lease instead of refusing its own lock.
+			Reflect.set(runtime, "_sessionLease", lease);
+			expect(Reflect.get(runtime, "acquireReplacementLease").call(runtime, path)).toBe(lease);
+		} finally {
+			lease?.release();
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("locks the target of a dangling transcript symlink, not the alias", () => {
+		const { root, agentX, agentY, folder, take } = twoDaemons();
+		const target = join(folder, "later.jsonl");
+		const alias = join(root, "alias.jsonl");
+		symlinkSync(target, alias);
+		const held = take(agentX, alias);
+		try {
+			const manager = {};
+			bindSessionWriterLease(manager, held);
+			expect(ownsSessionLease(manager, alias, agentX)).toBe(true);
+			expect(hasSessionLease(alias, agentX)).toBe(true);
+			expect(() => take(agentY, target)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+		}
+	});
+
+	it("refuses a looped transcript link before it locks anything", () => {
+		const { agentX, folder, take } = twoDaemons();
+		const loop = join(folder, "loop.jsonl");
+		symlinkSync(loop, loop);
+		expect(() => take(agentX, loop)).toThrow("ELOOP");
+		expect(hasSessionLease(loop, agentX)).toBe(false);
+		expect(readdirSync(folder).sort()).toEqual(["loop.jsonl", "session.jsonl"]);
+		expect(existsSync(join(agentX, "session-leases"))).toBe(false);
+	});
+
+	it.each(["a looped link", "a dangling link to the missing transcript"])(
+		"deletes past %s in the artifacts",
+		(kind) => {
+			const { agentX, folder, path } = twoDaemons();
+			const artifacts = join(folder, "..", "session-artifacts", "session");
+			mkdirSync(artifacts, { recursive: true });
+			const link = join(artifacts, "link.jsonl");
+			if (kind === "a looped link") symlinkSync(link, link);
+			else {
+				rmSync(path);
+				symlinkSync(path, link);
+			}
+			acquireSessionDeleteLeases(path, agentX).release();
+			expect(readdirSync(artifacts)).toEqual(["link.jsonl"]);
+		},
+	);
 
 	it("refuses a saved rename, archive or delete of a session another daemon holds", () => {
 		const { agentX, agentY, path, take } = twoDaemons();
