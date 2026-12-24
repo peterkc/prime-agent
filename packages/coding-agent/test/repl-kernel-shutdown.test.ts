@@ -68,6 +68,7 @@ function configuredManager(
 	});
 	Object.assign(internals, {
 		state: "running",
+		snapshotWrite: { kind: "ready" },
 		writeLine: vi.fn(async (request: Record<string, unknown>) => onSend(request, internals)),
 		child,
 	});

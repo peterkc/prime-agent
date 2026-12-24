@@ -12725,6 +12725,11 @@ export class AgentSession {
 				onRestore: notifyRestore
 					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,
+				onSnapshotNotice: (content) => {
+					void this.sendCustomMessage({ customType: "ipython_snapshot_notice", content, display: true }).catch(
+						() => {},
+					);
+				},
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {
 					this._notifySessionInputCheckpointChange();

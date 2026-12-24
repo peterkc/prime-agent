@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDeferred, ReplKernelManager } from "../src/core/kernel/index.js";
-import { manifestPathIn, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
+import { createDeferred, type ExecuteResult, ReplKernelManager } from "../src/core/kernel/index.js";
+import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
 import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import type { ReloadInputSnapshot } from "../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
@@ -299,15 +299,21 @@ describe("daemon automatic reload", () => {
 			writeFileSync(path, "stub kernel payload");
 			const manifest = manifestPathIn(artifactDir);
 			writeFileSync(manifest, badManifest ? "{ malformed" : '{"skipped":[]}');
-			vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
-			vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
+			vi.spyOn(ReplKernelManager.prototype, "start").mockImplementation(async function (this: ReplKernelManager) {
+				(this as unknown as { state: string }).state = "running";
+			});
+			const restore = vi.fn<() => Promise<RestoreResult>>();
+			const transport = ReplKernelManager.prototype as unknown as {
+				executeInner: (request: { type: string }) => Promise<ExecuteResult & { doneFields?: RestoreResult }>;
+			};
+			vi.spyOn(transport, "executeInner").mockImplementation(async ({ type }) => ({
 				status: "ok",
 				stdout: "",
 				stderr: "",
 				durationMs: 0,
-			});
+				doneFields: type === "restore" ? await restore() : undefined,
+			}));
 			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
-			const restore = vi.spyOn(ReplKernelManager.prototype, "restoreState");
 			const failure = (name: string) => ({ name, reason: "fixture failure" });
 			restore.mockResolvedValueOnce({
 				path,

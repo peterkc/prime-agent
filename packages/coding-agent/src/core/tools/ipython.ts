@@ -367,6 +367,8 @@ export interface IpythonToolOptions {
 	 * (some names restored or some failed), so the session can tell the model.
 	 */
 	onRestore?: (result: RestoreResult) => void;
+	/** Report a failed whole restore or the recovery filenames before the active snapshot is replaced. */
+	onSnapshotNotice?: (text: string) => void;
 	/**
 	 * Fires once per kernel start when installed Python skills failed to import
 	 * into the kernel (skill import name -> import error), so the session can tell
@@ -593,15 +595,18 @@ export class IpythonKernelProvisioner {
 					: undefined,
 				kernelIdleShutdownMinutes: this.options?.kernelIdleShutdownMinutes,
 				onIdleRestore: snapshotDir
-					? (result, idleSaveCrashed) => {
+					? (result, idleSaveCrashed, reason) => {
 							this._lastRestore = result ?? undefined;
-							return formatIdleRestoreNotice(snapshotDir, result, idleSaveCrashed);
+							return formatSnapshotRestoreNotice(snapshotDir, result, reason, idleSaveCrashed);
 						}
 					: undefined,
+				onRestoreFailure: snapshotDir
+					? (reason) => m.reportSnapshotNotice(formatSnapshotRestoreNotice(snapshotDir, null, reason))
+					: undefined,
+				onSnapshotNotice: this.options?.onSnapshotNotice,
 				stderrLogPath: snapshotDir ? join(snapshotDir, "kernel-stderr.log") : undefined,
 				bootstrapCode,
 			});
-			let pendingRestore: RestoreResult | undefined;
 			let snapshotExisted = false;
 			try {
 				// Emitted synchronously (before the permit await) so a listener attaching
@@ -625,15 +630,10 @@ export class IpythonKernelProvisioner {
 				if (snapshotDir) {
 					snapshotExisted = existsSync(snapshotPathIn(snapshotDir));
 					this.emitStartupProgress("Restoring Python state...");
-					const restore = await raceWithAbort(m.restoreState(), startupSignal);
-					if (snapshotExisted) {
-						pendingRestore = restore ?? { restored: [], failed: [], path: snapshotPathIn(snapshotDir) };
-					}
+					await raceWithAbort(m.restoreState(), startupSignal);
 				}
 				this.emitStartupProgress("Preparing Python runtime...");
-				const bootstrap = await m.execute(bootstrapCode, {
-					signal: startupSignal,
-				});
+				const bootstrap = await m.execute(bootstrapCode, { signal: startupSignal, internal: true });
 				if (bootstrap.status !== "ok") {
 					const details = [bootstrap.stderr, bootstrap.error?.traceback.join("\n")].filter(Boolean).join("\n");
 					throw new Error(`Failed to initialize rlm runtime in the Python kernel:\n${details}`);
@@ -657,9 +657,14 @@ export class IpythonKernelProvisioner {
 			}
 			// Only tell the model what was revived once the kernel is actually usable —
 			// a notice claiming restored state must never outlive a failed bootstrap.
-			if (pendingRestore) {
-				this._lastRestore = pendingRestore;
-				this.options?.onRestore?.(pendingRestore);
+			if (snapshotDir && snapshotExisted) {
+				const result = m.lastRestoreResult;
+				this._lastRestore = result;
+				if (result && (result.restored.length || result.failed.length)) {
+					this.options?.onRestore?.(result);
+				} else if (!result) {
+					m.reportSnapshotNotice(formatSnapshotRestoreNotice(snapshotDir, null, m.lastRestoreFailure));
+				}
 			}
 			return m;
 		} finally {
@@ -735,7 +740,12 @@ async function executeWithBusyKernelChoice(
 	}
 }
 
-function formatIdleRestoreNotice(snapshotDir: string, result: RestoreResult | null, idleSaveCrashed: boolean): string {
+function formatSnapshotRestoreNotice(
+	snapshotDir: string,
+	result: RestoreResult | null,
+	reason?: string,
+	idleSaveCrashed?: boolean,
+): string {
 	const lost = new Set(result?.failed.map(({ name }) => name));
 	let diagnostics = "";
 	try {
@@ -750,13 +760,20 @@ function formatIdleRestoreNotice(snapshotDir: string, result: RestoreResult | nu
 	for (const name of result?.restored ?? []) lost.delete(name);
 	const outcome = result
 		? `Saved values were restored for ${result.restored.length} names.`
-		: "The saved state could not be restored. Re-create any variables, imports, or loaded data you need.";
-	const restart = idleSaveCrashed
-		? "Your Python kernel stopped unexpectedly while idle. Changes since the last save may be lost."
-		: "Your Python kernel restarted in this session after being idle.";
+		: `The saved state could not be restored. The previous snapshot was kept. Re-create any variables, imports, or loaded data you need.${reason ? ` Reason: ${reason.replace(/[\p{Cc}\u2028\u2029]/gu, " ").slice(0, 300)}` : ""}`;
+	const restart =
+		idleSaveCrashed === undefined
+			? "Your Python kernel is starting fresh."
+			: idleSaveCrashed
+				? "Your Python kernel stopped unexpectedly while idle. Changes since the last save may be lost."
+				: "Your Python kernel restarted in this session after being idle.";
+	const reset =
+		idleSaveCrashed === undefined
+			? ""
+			: " Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.";
 	return kernelNotice(
 		"[python-state-restored]",
-		`${restart} ${outcome} Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.${diagnostics}`,
+		`${restart} ${outcome}${reset}${diagnostics}`,
 		"These could not be restored and must be recreated if needed",
 		[...lost],
 	);

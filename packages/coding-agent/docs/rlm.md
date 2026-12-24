@@ -41,6 +41,8 @@ config_files = list(Path(".").rglob("*.toml"))
 large_files = [path for path in config_files if path.stat().st_size > 10_000]
 ```
 
+If the saved Python state cannot be restored when the kernel starts again, Prime Agent reports the failure and keeps the old snapshot. Once the new kernel receives a cell, the next save retains the old files under a separate name before saving the fresh state.
+
 Run a project's normal commands through its own environment with `bash()`:
 
 ```python

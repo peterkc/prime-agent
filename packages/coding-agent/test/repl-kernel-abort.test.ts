@@ -250,11 +250,15 @@ describe("ReplKernelManager abort handling", () => {
 	});
 
 	describe("final snapshot flush", () => {
-		const snapshotManager = (): ReplKernelManager =>
-			new ReplKernelManager({
+		function snapshotManager(bootstrapCode?: string): ReplKernelManager {
+			const manager = new ReplKernelManager({
 				cwd: process.cwd(),
 				snapshot: { path: "/tmp/test-state.dill", manifestPath: "/tmp/test-state.json" },
+				bootstrapCode,
 			});
+			stub(manager, { snapshotWrite: { kind: "ready" } });
+			return manager;
+		}
 
 		it("cancels a hung final snapshot execution before teardown", async () => {
 			vi.useFakeTimers();
@@ -346,11 +350,7 @@ describe("ReplKernelManager abort handling", () => {
 		});
 
 		it("rejects an execution whose re-bootstrap wait crossed the start of the final flush", async () => {
-			const manager = new ReplKernelManager({
-				cwd: process.cwd(),
-				snapshot: { path: "/tmp/test-state.dill", manifestPath: "/tmp/test-state.json" },
-				bootstrapCode: "boot-code",
-			});
+			const manager = snapshotManager("boot-code");
 			let releaseBootstrap: () => void = () => {};
 			const bootstrapBlocked = new Promise<void>((resolve) => {
 				releaseBootstrap = resolve;

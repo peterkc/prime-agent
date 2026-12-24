@@ -1,0 +1,1 @@
+- Fixed Python snapshot loss after a failed restore by keeping the previous files when saving new kernel state (peterkc/prime-agent#557).

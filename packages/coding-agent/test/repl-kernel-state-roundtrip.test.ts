@@ -1,5 +1,6 @@
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import * as fs from "node:fs";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,6 +15,8 @@ import {
 } from "../src/core/kernel/shared.js";
 import { createIpythonTool, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
+
+vi.mock("node:fs", { spy: true });
 
 describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kernel-heavy"] }, () => {
 	const python = useKernelPython();
@@ -187,20 +190,19 @@ describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kerne
 	}, 60_000);
 
 	it("skips the post-restore auto-snapshot when nothing changed, and snapshots again after a user cell", async () => {
-		const writer = newManager();
-		await writer.execute("restored_var = 'from-disk'");
-		await writer.shutdown({ snapshot: true, drainHostRequests: true });
-
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-debounce-"));
+		const { payload: snapshotPath, manifest: manifestPath } = openSnapshot(snapshotDir);
 		const reader = new ReplKernelManager({
 			python: python(),
-			cwd: dir,
+			cwd: snapshotDir,
 			snapshot: { path: snapshotPath, manifestPath, debounceMs: 50 },
 		});
 		try {
+			await seedSnapshot(snapshotDir, "restored_var = 'from-disk'");
 			expect((await reader.restoreState())?.restored).toContain("restored_var");
 			vi.useFakeTimers();
 			// Production order: the execute schedules the debounced snapshot, then the arm.
-			await reader.execute("pass");
+			await reader.execute("pass", { internal: true });
 			reader.markRestoredNamespaceFresh();
 			const statBefore = statSync(manifestPath);
 			await vi.advanceTimersByTimeAsync(300);
@@ -218,7 +220,7 @@ describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kerne
 			// A failed restore must arm too, or the debounced auto-snapshot clobbers the on-disk copy.
 			writeFileSync(snapshotPath, "not-a-snapshot");
 			expect(await reader.restoreState()).toBeNull();
-			await reader.execute("pass");
+			await reader.execute("pass", { internal: true });
 			reader.markRestoredNamespaceFresh();
 			await vi.advanceTimersByTimeAsync(300);
 			await reader.listNamespaceNames();
@@ -226,6 +228,7 @@ describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kerne
 		} finally {
 			vi.useRealTimers();
 			await reader.shutdown({ snapshot: true, drainHostRequests: true });
+			rmSync(snapshotDir, { recursive: true, force: true });
 		}
 	});
 
@@ -246,6 +249,351 @@ describe("repl kernel state snapshot round-trip (real runtime)", { tags: ["kerne
 			expect(existsSync(join(failDir, "session.json"))).toBe(false);
 		} finally {
 			rmSync(failDir, { recursive: true, force: true });
+		}
+	});
+
+	function restorableValue(value: number): string {
+		return `def _load():
+    import asyncio
+    import os
+    import socket
+    from pathlib import Path
+    gate = Path('.restore-gate')
+    if gate.exists():
+        with socket.create_connection(('127.0.0.1', int(gate.read_text()))) as connection:
+            connection.recv(1)
+    fail_once = Path('.fail-restore-once')
+    if fail_once.exists():
+        fail_once.unlink()
+        raise asyncio.CancelledError('test cancelled first restore')
+    if os.environ.get('TEST_PARTIAL_PYTHON_RESTORE') == '1':
+        raise MemoryError('test failed one saved value')
+    if os.environ.get('TEST_CANCEL_PYTHON_RESTORE') == '1':
+        raise asyncio.CancelledError('test cancelled restore')
+    return ${value}
+class _SavedValue:
+    def __reduce__(self):
+        return (_load, ())
+kept = _SavedValue()`;
+	}
+
+	function openSnapshot(dir: string) {
+		const payload = join(dir, "kernel-state.dill");
+		const manifest = join(dir, "kernel-state.json");
+		return { payload, manifest, read: () => [readFileSync(payload), readFileSync(manifest)] };
+	}
+
+	function movedSnapshots(dir: string): string[] {
+		return readdirSync(dir).filter((name) => /^kernel-state\.unrestored-.*\.dill$/.test(name));
+	}
+
+	function readMovedSnapshot(dir: string, name: string): Buffer[] {
+		return [readFileSync(join(dir, name)), readFileSync(join(dir, name.replace(/\.dill$/, ".json")))];
+	}
+
+	async function seedSnapshot(dir: string, code = restorableValue(42)): Promise<void> {
+		const { payload, manifest } = openSnapshot(dir);
+		const writer = new ReplKernelManager({
+			python: python(),
+			cwd: dir,
+			snapshot: { path: payload, manifestPath: manifest },
+		});
+		try {
+			expect((await writer.execute(code)).status).toBe("ok");
+			await writer.shutdown({ snapshot: true });
+		} finally {
+			await writer.shutdown();
+		}
+	}
+
+	async function verifyRestored(dir: string, value = "42"): Promise<void> {
+		const provisioner = new IpythonKernelProvisioner(dir, { python: python(), snapshotDir: dir });
+		try {
+			const manager = await provisioner.ensure();
+			expect(await manager.execute("print(kept)")).toMatchObject({ status: "ok", stdout: `${value}\n` });
+		} finally {
+			await provisioner.dispose({ snapshot: false });
+		}
+	}
+
+	it("preserves the previous snapshot when session startup cannot restore it (peterkc/prime-agent#557)", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-close-"));
+		const files = openSnapshot(snapshotDir);
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+			python: python(),
+			snapshotDir,
+			env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+		});
+		vi.useFakeTimers();
+		try {
+			await seedSnapshot(snapshotDir);
+			const saved = files.read();
+			await provisioner.ensure();
+			expect(provisioner.hasRunningKernel).toBe(true);
+			await provisioner.dispose();
+			expect(files.read().map((file, i) => file.equals(saved[i]))).toEqual([true, true]);
+			await verifyRestored(snapshotDir);
+		} finally {
+			await provisioner.dispose({ snapshot: false });
+			vi.useRealTimers();
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["startup", "lazy retry"] as const)("keeps the previous snapshot after abort during %s", async (phase) => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-abort-"));
+		const { payload, manifest, read } = openSnapshot(snapshotDir);
+		const env = { TEST_CANCEL_PYTHON_RESTORE: "1" };
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, { python: python(), snapshotDir, env });
+		const manager = new ReplKernelManager({
+			python: python(),
+			cwd: snapshotDir,
+			env,
+			snapshot: { path: payload, manifestPath: manifest },
+		});
+		const connected = createDeferred<Socket>();
+		const server = createServer((socket) => connected.resolve(socket));
+		let connection: Socket | undefined;
+		const controller = new AbortController();
+		vi.useFakeTimers();
+		try {
+			await seedSnapshot(snapshotDir);
+			const before = read();
+			if (phase === "lazy retry") expect(await manager.restoreState()).toBeNull();
+			const listening = once(server, "listening");
+			server.listen(0, "127.0.0.1");
+			await listening;
+			const address = server.address();
+			if (!address || typeof address === "string") throw new Error("Missing restore gate port");
+			writeFileSync(join(snapshotDir, ".restore-gate"), String(address.port));
+			const request =
+				phase === "startup"
+					? provisioner.ensure(undefined, controller.signal)
+					: manager.execute("should_not_run = 1", { signal: controller.signal });
+			connection = await Promise.race([
+				connected.promise,
+				request.then(() => {
+					throw new Error("Restore did not reach the gate");
+				}),
+			]);
+			const cancelled =
+				phase === "startup"
+					? expect(request).rejects.toThrow(/aborted/i)
+					: expect(request).resolves.toMatchObject({ status: "aborted" });
+			controller.abort();
+			await cancelled;
+			connection.end();
+			if (phase === "startup") {
+				await provisioner.dispose();
+			} else {
+				expect(await manager.listNamespaceNames()).toEqual([]);
+				await manager.shutdown({ snapshot: true });
+			}
+			expect(read().map((file, i) => file.equals(before[i]))).toEqual([true, true]);
+		} finally {
+			controller.abort();
+			connection?.destroy();
+			server.close();
+			vi.useRealTimers();
+			await provisioner.dispose({ snapshot: false });
+			await manager.shutdown();
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["idle", "compaction", "debounced timer", "explicit save"] as const)(
+		"does not let %s overwrite an unrestored snapshot before a user cell",
+		async (writer) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-writers-"));
+			const { read } = openSnapshot(snapshotDir);
+			const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+				python: python(),
+				snapshotDir,
+				kernelIdleShutdownMinutes: 1,
+				env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+			});
+			vi.useFakeTimers();
+			try {
+				await seedSnapshot(snapshotDir);
+				const before = read();
+				const manager = await provisioner.ensure();
+				if (writer === "idle") {
+					await vi.advanceTimersByTimeAsync(60_000);
+					await manager.waitForIdleShutdown();
+					expect(manager.isRunning).toBe(true);
+				} else if (writer === "compaction") {
+					expect(await provisioner.pruneOversizedVariables()).toBeNull();
+				} else if (writer === "debounced timer") {
+					await manager.listNamespaceNames();
+					await vi.advanceTimersByTimeAsync(2_000);
+					await manager.listNamespaceNames(); // Join any snapshot already admitted by the timer.
+				} else {
+					expect(await manager.snapshotState()).toBeNull();
+				}
+				expect(read().map((file, i) => file.equals(before[i]))).toEqual([true, true]);
+			} finally {
+				vi.useRealTimers();
+				await provisioner.dispose({ snapshot: false });
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps each unrestored pair when saving a new cell, including a cell that errors", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-new-cell-"));
+		const { read } = openSnapshot(snapshotDir);
+		const notices: string[] = [];
+		vi.useFakeTimers();
+		try {
+			await seedSnapshot(snapshotDir);
+			const original = read();
+			const snapshots: Buffer[][] = [];
+			for (const value of [43, 44]) {
+				const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+					python: python(),
+					snapshotDir,
+					kernelIdleShutdownMinutes: 1,
+					env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+					onSnapshotNotice: (notice: string) => notices.push(notice),
+				});
+				try {
+					const manager = await provisioner.ensure();
+					const before = read();
+					const code = restorableValue(value);
+					if (value === 43) {
+						// Drain the bootstrap timer before sending a cell that does not schedule one.
+						await vi.advanceTimersByTimeAsync(2_000);
+						expect((await manager.execute(`${code}\nraise ValueError('after setting kept')`)).status).toBe(
+							"error",
+						);
+						await vi.advanceTimersByTimeAsync(60_000);
+						await manager.waitForIdleShutdown();
+						expect(manager.isRunning).toBe(true);
+					} else {
+						expect((await manager.execute(code)).status).toBe("ok");
+					}
+					expect(read().map((file, i) => file.equals(before[i]))).toEqual([true, true]);
+					await provisioner.dispose();
+					const archived = movedSnapshots(snapshotDir).map((name) => readMovedSnapshot(snapshotDir, name));
+					snapshots.push(before);
+					expect(archived).toHaveLength(snapshots.length);
+					for (const pair of snapshots) expect(archived).toContainEqual(pair);
+					await verifyRestored(snapshotDir, String(value));
+				} finally {
+					await provisioner.dispose({ snapshot: false });
+				}
+			}
+			expect(snapshots[0]).toEqual(original);
+			for (const name of movedSnapshots(snapshotDir))
+				expect(notices.filter((notice) => notice.includes(name))).toHaveLength(1);
+		} finally {
+			vi.useRealTimers();
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps the original files when moving the manifest aside fails", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-rename-"));
+		const { manifest, read } = openSnapshot(snapshotDir);
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+			python: python(),
+			snapshotDir,
+			env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+		});
+		const { renameSync: rename } = await vi.importActual<typeof fs>("node:fs");
+		const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (from === manifest) throw new Error("test denied manifest rename");
+			rename(from, to);
+		});
+		vi.useFakeTimers();
+		try {
+			await seedSnapshot(snapshotDir);
+			const before = read();
+			const manager = await provisioner.ensure();
+			expect((await manager.execute("fresh = 17")).status).toBe("ok");
+			await provisioner.dispose();
+			expect(read().map((file, i) => file.equals(before[i]))).toEqual([true, true]);
+			expect(movedSnapshots(snapshotDir)).toEqual([]);
+			expect(fault).toHaveBeenCalledWith(manifest, expect.any(String));
+		} finally {
+			fault.mockRestore();
+			vi.useRealTimers();
+			await provisioner.dispose({ snapshot: false });
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["failed", "empty", "partial", "successful", "successful retry", "successful without a manifest"] as const)(
+		"reports preservation correctly for a whole restore that is %s",
+		async (outcome) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-notice-"));
+			const notices: string[] = [];
+			const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+				python: python(),
+				snapshotDir,
+				onSnapshotNotice: (notice: string) => notices.push(notice),
+				env: {
+					TEST_CANCEL_PYTHON_RESTORE: outcome === "failed" ? "1" : "0",
+					TEST_PARTIAL_PYTHON_RESTORE: outcome === "partial" ? "1" : "0",
+				},
+			});
+			vi.useFakeTimers();
+			try {
+				await seedSnapshot(snapshotDir, outcome === "empty" ? "pass" : `${restorableValue(42)}\nplain = 7`);
+				if (outcome === "successful without a manifest") rmSync(openSnapshot(snapshotDir).manifest);
+				if (outcome === "successful retry") writeFileSync(join(snapshotDir, ".fail-restore-once"), "");
+				const manager = await provisioner.ensure();
+				if (outcome === "failed") {
+					expect(notices).toHaveLength(1);
+					expect(notices[0]).toMatch(/could not be restored/i);
+					expect(notices[0]).toContain("test cancelled restore");
+					expect(notices[0]).toContain("kept");
+					expect(notices[0]).toMatch(/previous snapshot was kept/i);
+				} else {
+					expect(notices).toEqual([]);
+					const names = outcome === "empty" ? [] : outcome === "partial" ? ["plain"] : ["kept", "plain"];
+					expect(provisioner.lastRestore?.restored).toEqual(names);
+					if (outcome === "partial") expect(provisioner.lastRestore?.failed).toMatchObject([{ name: "kept" }]);
+					expect(await manager.listNamespaceNames()).toEqual(names);
+					await provisioner.dispose();
+					const manifest = JSON.parse(readFileSync(openSnapshot(snapshotDir).manifest, "utf8"));
+					expect(manifest.savedNames).toEqual(names);
+					expect(movedSnapshots(snapshotDir)).toEqual([]);
+				}
+			} finally {
+				vi.useRealTimers();
+				await provisioner.dispose({ snapshot: false });
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("keeps the previous pair after a replacement kernel fails restore during protocol repair", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-repair-"));
+		const { read } = openSnapshot(snapshotDir);
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+			python: python(),
+			snapshotDir,
+			env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+		});
+		vi.useFakeTimers();
+		try {
+			const manager = await provisioner.ensure();
+			expect((await manager.execute(restorableValue(42))).status).toBe("ok");
+			expect(await manager.snapshotState()).toMatchObject({ saved: ["kept"] });
+			const before = read();
+			const { child } = manager as unknown as { child: ChildProcess };
+			child.stdout?.emit("data", Buffer.from("invalid protocol frame\n"));
+			expect((await manager.execute(restorableValue(43))).status).toBe("ok");
+			await provisioner.dispose();
+			const moved = movedSnapshots(snapshotDir);
+			expect(moved).toHaveLength(1);
+			expect(readMovedSnapshot(snapshotDir, moved[0])).toEqual(before);
+			await verifyRestored(snapshotDir, "43");
+		} finally {
+			vi.useRealTimers();
+			await provisioner.dispose({ snapshot: false });
+			rmSync(snapshotDir, { recursive: true, force: true });
 		}
 	});
 
@@ -537,8 +885,8 @@ raise ValueError('changed before error')`)
 					const payload = join(snapshotDir, "kernel-state.dill");
 					if (mode === "with a failed restore") {
 						writeFileSync(payload, "invalid payload");
-						// A successful non-tool cell can schedule a snapshot without delivering the notice.
-						await manager.execute("new_value = 42");
+						// Wake with an internal cell; neither bootstrap nor this cell may authorize a write.
+						await manager.execute("pass", { internal: true });
 						await vi.advanceTimersByTimeAsync(2_000);
 						await manager.listNamespaceNames();
 						expect(readFileSync(payload, "utf8")).toBe("invalid payload");
@@ -564,6 +912,14 @@ raise ValueError('changed before error')`)
 					}
 					const again = await tool.execute("again", { code: "print(42)" });
 					expect(again.content).toEqual([{ type: "text", text: "42\n" }]);
+					if (mode === "with a failed restore") {
+						const before = openSnapshot(snapshotDir).read();
+						await vi.advanceTimersByTimeAsync(2_000);
+						await manager.listNamespaceNames();
+						const moved = movedSnapshots(snapshotDir);
+						expect(moved).toHaveLength(1);
+						expect(readMovedSnapshot(snapshotDir, moved[0])).toEqual(before);
+					}
 				} else {
 					const execution = manager.execute("print(kept + 1, callable(bash))");
 					if (mode === "with the boot gate full") {

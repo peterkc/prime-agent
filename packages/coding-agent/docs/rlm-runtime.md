@@ -231,6 +231,8 @@ For a persisted root session, the relevant layout is:
 
 Exact artifact files are created only when their features are used. Non-persistent sessions place RLM directories under the OS temporary directory and do not gain revivable session artifacts.
 
+If the whole Python snapshot cannot be restored, the replacement kernel starts fresh and reports the failure. Closing the session, compacting it, or parking an idle kernel does not replace the unrestored files. Once Python receives a new cell, the next snapshot first moves the previous payload and its manifest, if present, to `kernel-state.unrestored-<id>.dill` and `kernel-state.unrestored-<id>.json`. If the move fails, Prime Agent does not write a new snapshot. The retained files stay with the session artifacts and are not deleted automatically while the session exists.
+
 ## Trust Boundary
 
 The REPL runtime and `bash()` run with [host execution permissions](daemon.md#host-execution-and-isolation). The process boundary separates protocol and lifecycle concerns. Installed Python packages, skills, and extensions are trusted code. Use an external sandbox or restricted execution environment when the workspace or generated code is untrusted.
