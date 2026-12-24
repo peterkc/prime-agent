@@ -388,6 +388,10 @@ test("checks ordinary PR shapes (behind next, GitHub test merge, merged next int
 test("exits nonzero with a clear message on invalid arguments or missing base", async (t) => {
 	const { root } = await createRepoFixture(t);
 
+	const missingOption = runCheck(root, []);
+	assert.notEqual(missingOption.status, 0);
+	assert.match(missingOption.stderr, /--base <ref> is required/i);
+
 	const badArg = runCheck(root, ["--unknown-flag"]);
 	assert.notEqual(badArg.status, 0);
 	assert.match(badArg.stderr, /Unknown option/i);

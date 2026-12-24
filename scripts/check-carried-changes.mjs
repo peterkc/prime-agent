@@ -3,7 +3,7 @@
 // CARRIED-CHANGES.md entry update covering that path. Skips upstream integration
 // PRs that bump PINNED_UPSTREAM_TAG in scripts/fork-policy-base.mjs. Exits 0 on
 // warnings; exits nonzero on invalid arguments or unreadable Git history.
-// Usage: node scripts/check-carried-changes.mjs [--base <ref>]
+// Usage: node scripts/check-carried-changes.mjs --base <ref>
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { commitExists, gitOutput, PINNED_UPSTREAM_TAG } from "./fork-policy-base.mjs";
@@ -11,7 +11,6 @@ import { commitExists, gitOutput, PINNED_UPSTREAM_TAG } from "./fork-policy-base
 const root = resolve(import.meta.dirname, "..");
 const LEDGER_PATH = "CARRIED-CHANGES.md";
 const POLICY_BASE_PATH = "scripts/fork-policy-base.mjs";
-const PIN_EXPORT_PATTERN = /export\s+const\s+PINNED_UPSTREAM_TAG\s*=\s*["']([0-9a-f]{40})["']/;
 
 function parseArgs(argv) {
 	let baseArg;
@@ -28,22 +27,17 @@ function parseArgs(argv) {
 		}
 		throw new Error(`Unknown option: ${arg}`);
 	}
+	if (!baseArg) {
+		throw new Error("--base <ref> is required.");
+	}
 	return { baseArg };
 }
 
 function resolveOrdinaryBase(cwd, baseArg) {
-	if (baseArg) {
-		if (!commitExists(cwd, baseArg)) {
-			throw new Error(`Unable to resolve base revision "${baseArg}".`);
-		}
-		return gitOutput(cwd, ["merge-base", "HEAD", baseArg], `Resolve merge-base with "${baseArg}"`);
+	if (!commitExists(cwd, baseArg)) {
+		throw new Error(`Unable to resolve base revision "${baseArg}".`);
 	}
-	for (const ref of ["fork/next", "origin/next"]) {
-		if (commitExists(cwd, ref)) {
-			return gitOutput(cwd, ["merge-base", "HEAD", ref], `Resolve merge-base with "${ref}"`);
-		}
-	}
-	throw new Error("No comparison base found: neither fork/next nor origin/next exists; pass --base <ref>.");
+	return gitOutput(cwd, ["merge-base", "HEAD", baseArg], `Resolve merge-base with "${baseArg}"`);
 }
 
 function detectPinChange(cwd, ordinaryBase) {
@@ -60,10 +54,8 @@ function detectPinChange(cwd, ordinaryBase) {
 		["show", `${ordinaryBase}:${POLICY_BASE_PATH}`],
 		`Read ${POLICY_BASE_PATH} at ${ordinaryBase}`,
 	);
-	const match = PIN_EXPORT_PATTERN.exec(baseSource);
-	if (!match || match[1] !== PINNED_UPSTREAM_TAG) {
-		const prev = match ? match[1].slice(0, 9) : "unset";
-		return `PINNED_UPSTREAM_TAG changed ${prev} -> ${PINNED_UPSTREAM_TAG.slice(0, 9)}`;
+	if (!baseSource.includes(PINNED_UPSTREAM_TAG)) {
+		return `PINNED_UPSTREAM_TAG changed to ${PINNED_UPSTREAM_TAG.slice(0, 9)}`;
 	}
 	return null;
 }
@@ -182,7 +174,7 @@ function main() {
 	);
 	const changedPiFiles = gitOutput(
 		root,
-		["-c", "core.fileMode=true", "diff", "--no-renames", "--name-only", "-z", ordinaryBase, "--"],
+		["diff", "--no-renames", "--name-only", "-z", ordinaryBase, "--"],
 		"List changed files against base",
 	)
 		.split("\0")
@@ -193,7 +185,7 @@ function main() {
 		const differingFromPi = new Set(
 			gitOutput(
 				root,
-				["-c", "core.fileMode=true", "diff", "--no-renames", "--name-only", "-z", upstreamCommit, "--"],
+				["diff", "--no-renames", "--name-only", "-z", upstreamCommit, "--"],
 				"Compare working tree against pinned upstream commit",
 			)
 				.split("\0")
