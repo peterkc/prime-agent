@@ -973,7 +973,7 @@ export async function serveWorker(channel: WorkerChannel) {
 					return new Promise((resolve, reject) => {
 						void session
 							.prompt(command.message, {
-								source: "rpc",
+								source: bound ? "interactive" : "rpc",
 								streamingBehavior: "followUp",
 								preflightResult: (disposition) => {
 									if (bound) promptedFromWindow = true;

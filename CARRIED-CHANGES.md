@@ -640,6 +640,10 @@ New fork-only files are not changes to pi-owned files.
   The attached window displays the worker's history, streamed text and
   thinking, and notices. The worker keeps custody of the session and runs its
   extensions. Only one window per session can answer.
+  Prompts from that window reach input hooks as interactive input (#505).
+  A caller that requests a prompt disposition still receives a late refusal
+  during settlement, regardless of the prompt's source. Awaited extension
+  hooks do not wait for the deferred prompt.
   The window moves only after the daemon validates the target and reads its
   snapshot. Import opens the original file in place. A refusal keeps the source
   window usable.

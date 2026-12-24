@@ -1,0 +1,1 @@
+- Fixed prompt adapters losing rejection errors for interactive input submitted while a hosted run settles ([#505](https://github.com/peterkc/prime-agent/issues/505)).
