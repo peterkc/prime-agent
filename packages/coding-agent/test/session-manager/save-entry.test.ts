@@ -66,6 +66,43 @@ describe("SessionManager local save failure (fork #303)", () => {
 		expect(SessionManager.open(file).getEntry(next)?.parentId).toBe(first);
 	});
 
+	it("keeps the leaf and entries when a branch summary save fails (#482)", () => {
+		const { session, file } = fileSession();
+		const branchPoint = session.appendMessage(userMsg("branch point"));
+		const leaf = session.appendMessage(assistantMsg("current leaf"));
+		const entries = session.getEntries();
+		const before = fs.readFileSync(file, "utf8");
+		failNextWrite();
+
+		expect(() => session.branchWithSummary(branchPoint, "refused summary")).toThrow("ENOSPC");
+		expect(fs.readFileSync(file, "utf8")).toBe(before);
+		expect(session.getEntries()).toEqual(entries);
+		expect(session.getLeafId()).toBe(leaf);
+	});
+
+	it.each(["existing entry", "root"] as const)(
+		"saves a branch summary from %s and advances the leaf (#482)",
+		(target) => {
+			const { session, file } = fileSession();
+			const first = session.appendMessage(userMsg("first"));
+			const leaf = session.appendMessage(assistantMsg("old leaf"));
+			const parentId = target === "root" ? null : first;
+
+			const summaryId = session.branchWithSummary(parentId, "saved summary");
+
+			expect(session.getLeafId()).toBe(summaryId);
+			const reopened = SessionManager.open(file);
+			expect(reopened.getEntries().map((entry) => entry.id)).toEqual([first, leaf, summaryId]);
+			expect(reopened.getLeafEntry()).toMatchObject({
+				type: "branch_summary",
+				id: summaryId,
+				parentId,
+				fromId: leaf,
+				summary: "saved summary",
+			});
+		},
+	);
+
 	it("removes a partly created file so the next save creates a readable log", () => {
 		const { session, file } = fileSession();
 		failNextWrite();

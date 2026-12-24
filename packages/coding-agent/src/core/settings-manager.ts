@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { getAgentDir, getChangelogVersionsPath, getProjectConfigDir, getSettingsPath } from "../config.ts";
+import { writeFileAtomicSync } from "../utils/atomic-file.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -291,7 +292,7 @@ export class FileSettingsStorage implements SettingsStorage {
 			const current = (privateFile && release ? existsSync(path) : fileExists)
 				? readFileSync(path, "utf-8")
 				: undefined;
-			const next = fn(current);
+			let next = fn(current);
 			if (next !== undefined) {
 				// Only create directory when we actually need to write
 				if (!existsSync(dir)) {
@@ -299,8 +300,13 @@ export class FileSettingsStorage implements SettingsStorage {
 				}
 				if (!release) {
 					release = this.acquireLockSyncWithRetry(path, false, privateFile);
+					// Recompute from the winner if another writer created the file before we locked it.
+					if (existsSync(path)) next = fn(readFileSync(path, "utf-8"));
 				}
-				writeFileSync(path, next, { encoding: "utf-8", mode: privateFile ? 0o600 : undefined });
+				if (next !== undefined) {
+					if (privateFile) writeFileSync(path, next, { encoding: "utf-8", mode: 0o600 });
+					else writeFileAtomicSync(path, next);
+				}
 			}
 		} finally {
 			if (release) {

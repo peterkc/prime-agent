@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { createConnection } from "node:net";
-import { createInterface } from "node:readline";
+import { createConnection, type Socket } from "node:net";
+import type { StopReason } from "@earendil-works/pi-ai";
 import {
 	getDaemonSocket,
 	type ResolvedLocations,
 	readSelectedSettingsSessionDir,
 	resolveLocations,
+	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
@@ -17,9 +18,13 @@ export const capabilities = [
 	"list",
 	"create",
 	"prompt",
+	"attach",
+	"extension_ui_response",
+	"move",
 	"abort",
 	"wait_for_idle",
 	"kill",
+	"delete",
 	"restart",
 	"shutdown",
 ] as const;
@@ -29,6 +34,24 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
 export const socketPath = getDaemonSocket;
 const text = Type.String({ minLength: 1 });
+const moveOperation = Type.Union([
+	Type.Object({ type: Type.Literal("new") }),
+	Type.Object({ type: Type.Literal("switch"), targetId: text }),
+	Type.Object({ type: Type.Literal("import"), path: text }),
+	Type.Object({ type: Type.Literal("rename"), name: text }),
+	Type.Object({
+		type: Type.Literal("fork"),
+		entryId: Type.Optional(text),
+		position: Type.Union([Type.Literal("before"), Type.Literal("at")]),
+	}),
+]);
+export type MoveOperation = Static<typeof moveOperation>;
+const rpcReply = { type: Type.Literal("extension_ui_response"), id: text };
+const rpcUIResponse = Type.Union([
+	Type.Object({ ...rpcReply, value: Type.String() }, { additionalProperties: false }),
+	Type.Object({ ...rpcReply, confirmed: Type.Boolean() }, { additionalProperties: false }),
+	Type.Object({ ...rpcReply, cancelled: Type.Literal(true) }, { additionalProperties: false }),
+]);
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
 	Type.Object({ type: Type.Literal("shutdown") }),
@@ -41,14 +64,24 @@ const commandSchema = Type.Union([
 		thinking: Type.Optional(thinking),
 		message: Type.Optional(text),
 	}),
-	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }),
 	Type.Object({
-		type: Type.Union([
-			Type.Literal("abort"),
-			Type.Literal("wait_for_idle"),
-			Type.Literal("kill"),
-			Type.Literal("restart"),
-		]),
+		type: Type.Literal("prompt"),
+		activeSessionId: text,
+		message: text,
+		bindingId: Type.Optional(text),
+	}),
+	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
+	Type.Object({
+		type: Type.Literal("extension_ui_response"),
+		activeSessionId: text,
+		bindingId: text,
+		response: rpcUIResponse,
+	}),
+	Type.Object({ type: Type.Literal("move"), activeSessionId: text, bindingId: text, operation: moveOperation }),
+	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
+	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
+	Type.Object({
+		type: Type.Union([Type.Literal("wait_for_idle"), Type.Literal("kill"), Type.Literal("restart")]),
 		activeSessionId: text,
 	}),
 ]);
@@ -62,7 +95,11 @@ const envelope = Type.Object({
 	requires: Type.Optional(Type.Array(text)),
 	locations: Type.Optional(Type.Record(text, text)),
 });
-const hello = Type.Object({ type: Type.Literal("hello"), protocol: protocolSchema, capabilities: Type.Array(text) });
+export const hello = Type.Object({
+	type: Type.Literal("hello"),
+	protocol: protocolSchema,
+	capabilities: Type.Array(text),
+});
 export const greeting = { type: "hello", protocol, capabilities: [...capabilities, ...features] };
 export class DaemonError extends Error {
 	readonly code: string;
@@ -103,6 +140,11 @@ export interface Descriptor {
 	thinking?: ThinkingLevel;
 }
 export type OpenMode = "create" | "import" | "reopen";
+export interface ForkProjection {
+	readonly entries: SessionEntry[];
+	readonly parentSession: string;
+	readonly draft?: string;
+}
 export type WorkerCommand =
 	| {
 			type: "open";
@@ -111,9 +153,15 @@ export type WorkerCommand =
 			sessionSetting: string | null;
 			mode: OpenMode;
 			recovering?: true;
+			checkedHeader?: { sessionId: string; cwd?: string };
+			fork?: ForkProjection;
 			mesh?: { root?: string };
 	  }
-	| Extract<Command, { type: "prompt" }>
+	| Extract<Command, { type: "prompt" | "extension_ui_response" }>
+	| { type: "attach_snapshot" | "detach"; bindingId: string }
+	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
+	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<MoveOperation, { type: "fork" }>, "type">)
+	| { type: "rename"; bindingId: string; name: string }
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {
 			type: "mesh_deliver";
@@ -122,7 +170,8 @@ export type WorkerCommand =
 			cotalId: string;
 			mode: "steer" | "follow_up";
 	  }
-	| { type: "abort" | "wait_for_idle" | "close" };
+	| { type: "abort"; bindingId?: string }
+	| { type: "wait_for_idle" | "close" };
 export interface WorkerRequest {
 	type?: undefined;
 	id: string;
@@ -146,7 +195,7 @@ export type FamilyRequest =
 			scheduling: AgentMessageSchedulingOptions;
 	  };
 export type WorkerInbound = WorkerRequest | { type: "family_result"; reply: Reply };
-export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest;
+export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | AttachEventFrame;
 export interface WorkerOpened {
 	opened: true;
 	endpoint: AgentSessionMessageEndpoint;
@@ -166,13 +215,110 @@ export const topLevelRoster = Type.Object({
 		}),
 	),
 });
-const reply = Type.Union([
+export const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(true), data: Type.Unknown() }),
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
 ]);
 
+// The attached window gets display data, not stored entries, tool arguments, or extension state.
+const blockIndex = Type.Integer({ minimum: 0 });
+const string = Type.String();
+const count = Type.Number();
+const usage = Type.Object({
+	input: count,
+	output: count,
+	cacheRead: count,
+	cacheWrite: count,
+	totalTokens: count,
+	cost: Type.Object({ input: count, output: count, cacheRead: count, cacheWrite: count, total: count }),
+});
+const attachedAssistant = Type.Object({
+	role: Type.Literal("assistant"),
+	api: string,
+	provider: string,
+	model: string,
+	usage,
+	timestamp: count,
+	stopReason: Type.Unsafe<StopReason>({
+		type: "string",
+		enum: ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"],
+	}),
+	errorMessage: Type.Optional(string),
+	content: Type.Array(
+		Type.Union([
+			Type.Object({ index: blockIndex, type: Type.Literal("text"), text: string }),
+			Type.Object({ index: blockIndex, type: Type.Literal("thinking"), thinking: string }),
+		]),
+	),
+});
+const attachedMessage = Type.Union([
+	attachedAssistant,
+	Type.Object({ role: Type.Union([Type.Literal("user"), Type.Literal("notice")]), text: string }),
+]);
+export type AttachedAssistant = Static<typeof attachedAssistant>;
+export type AttachedMessage = Static<typeof attachedMessage>;
+const rpcRequest = { type: Type.Literal("extension_ui_request"), id: text, title: string };
+const timeout = Type.Optional(Type.Number());
+const dialogRequest = Type.Union([
+	Type.Object({ ...rpcRequest, method: Type.Literal("select"), options: Type.Array(string), timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("confirm"), message: string, timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("input"), placeholder: Type.Optional(string), timeout }),
+	Type.Object({ ...rpcRequest, method: Type.Literal("editor"), prefill: Type.Optional(string) }),
+]);
+const rpcNotify = Type.Object({
+	type: rpcRequest.type,
+	id: text,
+	method: Type.Literal("notify"),
+	message: string,
+	notifyType: Type.Optional(Type.Union([Type.Literal("info"), Type.Literal("warning"), Type.Literal("error")])),
+});
+export const attachmentSnapshot = Type.Object({
+	bindingId: text,
+	activeSessionId: text,
+	sessionId: text,
+	name: Type.Optional(string),
+	draft: Type.Optional(string),
+	history: Type.Array(attachedMessage),
+	runActive: Type.Boolean(),
+	dialogs: Type.Array(dialogRequest),
+	partial: Type.Optional(attachedAssistant),
+});
+export type AttachmentSnapshot = Static<typeof attachmentSnapshot>;
+const assistantDelta = Type.Object({
+	type: Type.Literal("assistant_delta"),
+	index: blockIndex,
+	blockType: Type.Union([Type.Literal("text"), Type.Literal("thinking")]),
+	delta: string,
+});
+export const attachEventFrame = Type.Object({
+	type: Type.Literal("attach_event"),
+	bindingId: text,
+	event: Type.Union([
+		Type.Object({ type: Type.Literal("assistant_start"), message: attachedAssistant }),
+		assistantDelta,
+		Type.Object({ type: Type.Literal("message"), message: attachedMessage }),
+		Type.Object({ type: Type.Literal("name"), name: Type.Optional(string) }),
+		Type.Object({ type: Type.Literal("run_state"), active: Type.Boolean() }),
+		Type.Object({ type: Type.Literal("ui_request"), request: Type.Union([dialogRequest, rpcNotify]) }),
+		Type.Object({ type: Type.Literal("ui_dismiss"), id: text }),
+	]),
+});
+export type AttachEventFrame = Static<typeof attachEventFrame>;
+
+// Provider partials are shared mutable objects. Track only deltas observed at the session boundary.
+export function appendAssistantDelta(
+	message: AttachedAssistant,
+	{ index, blockType, delta }: Static<typeof assistantDelta>,
+) {
+	const existing = message.content.find((block) => block.index === index);
+	if (existing?.type === "text" && blockType === "text") existing.text += delta;
+	else if (existing?.type === "thinking" && blockType === "thinking") existing.thinking += delta;
+	else if (blockType === "text") message.content.push({ index, type: "text", text: delta });
+	else message.content.push({ index, type: "thinking", thinking: delta });
+}
+
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "move" | "delete" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -180,6 +326,9 @@ export function requiresMatchingLocations(command: Command): command is Location
 	return (
 		command.type === "create" ||
 		command.type === "prompt" ||
+		command.type === "attach" ||
+		command.type === "move" ||
+		command.type === "delete" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||
 		command.type === "abort"
@@ -204,6 +353,22 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 	};
 }
 
+/** Yield only LF-terminated JSONL frames. Raw U+2028/U+2029 are valid in JSON strings. */
+export async function* readSocketLines(socket: Socket): AsyncGenerator<string> {
+	socket.setEncoding("utf8");
+	let buffer = "";
+	for await (const chunk of socket as AsyncIterable<string>) {
+		let start = 0;
+		for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+			const line = buffer + chunk.slice(start, end);
+			buffer = "";
+			start = end + 1;
+			yield line.endsWith("\r") ? line.slice(0, -1) : line;
+		}
+		buffer += chunk.slice(start);
+	}
+}
+
 /** One connection, one request. Losing a result never causes another send. */
 export async function request(command: Command, agentDirFlag?: string, socketFlag?: string): Promise<unknown> {
 	const selected = requiresMatchingLocations(command)
@@ -215,11 +380,10 @@ export async function request(command: Command, agentDirFlag?: string, socketFla
 		: undefined;
 	const locations = selected && workerLocationFrame(selected);
 	const socket = createConnection(selected?.daemonSocket.path ?? socketPath(socketFlag));
-	const lines = createInterface({ input: socket, crlfDelay: Infinity });
 	let sent = false;
 	const id = randomUUID();
 	try {
-		for await (const line of lines) {
+		for await (const line of readSocketLines(socket)) {
 			const frame: unknown = JSON.parse(line);
 			if (!sent) {
 				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
@@ -242,7 +406,6 @@ export async function request(command: Command, agentDirFlag?: string, socketFla
 		if (error instanceof DaemonError) throw error;
 		if (!sent) throw error;
 	} finally {
-		lines.close();
 		socket.destroy();
 	}
 	throw new DaemonError(

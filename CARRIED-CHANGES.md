@@ -86,6 +86,7 @@ New fork-only files are not changes to pi-owned files.
 ## Stage 2c: pi-agent shared resources and private state
 
 - **Files:**
+  - `packages/coding-agent/.changes/locations-input.md`
    - `packages/coding-agent/docs/configuration.md`
    - `packages/coding-agent/docs/security.md`
    - `packages/coding-agent/docs/sessions.md`
@@ -126,9 +127,11 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/extensions/mcp/config.ts`
   - `packages/coding-agent/src/extensions/mcp/index.ts`
   - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/src/locations.ts`
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
   - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/src/rpc-entry.ts`
   - `packages/coding-agent/test/agent-dir-arg.test.ts`
   - `packages/coding-agent/test/config-selector.test.ts`
   - `packages/coding-agent/test/config.test.ts`
@@ -158,14 +161,22 @@ New fork-only files are not changes to pi-owned files.
   commands before dispatch if the client's resolved locations differ. Resolve the
   daemon socket as one more location (`--socket`, then `PI_AGENT_DAEMON_SOCKET`,
   then the product home), so a client and its daemon pick the same one. Do not let
-  a parent kernel select another product's harness state.
+  a parent kernel select another product's harness state. For #471, executable
+  terminal and RPC input reuse the exact startup locations and per-project
+  caches when a callback loses its async scope. Only the ordinary Prime CLI,
+  coding-agent CLI, and standalone RPC executable opt in via
+  `useCliLocationFallback`. An active async location scope wins. The fallback
+  is restored when the executable call returns or throws.
+- **Limit:** Programmatic `main()` stays scoped by default. The SDK, daemon
+  supervisor, and workers do not install the executable fallback.
 - **Kind:** required integration.
 - **Removal condition:** Remove the carried path and startup changes when native
   pi provides separate shared configuration and product-state roots, per-location
   and trusted project selection, migration-free and settings-preserving startup,
   equivalent early agent-directory validation, and Docker eval auth preflight
   that honors the selected auth file. Keep the fork's distinct command and runtime prefix while both
-  products coexist.
+  products coexist. Remove the executable fallback when native terminal and
+  RPC callbacks retain startup locations without it and SDK scopes still win.
 
 ## Change #0: Prime identity
 
@@ -609,10 +620,14 @@ New fork-only files are not changes to pi-owned files.
 ## Host input controller
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
+  - `packages/coding-agent/.changes/s2c-attach.md`
   - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/agent-session.ts` (569 added + 54 deleted = 623): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error, with the session's own model, without starting a run. A user prompt recovered on reopen is checked at run start, so its refusal is recorded too. After a user stop, do not run commands sent before it, and do not emit `message_end` or `before_agent_start` for stopped input. Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
-  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
+  - `packages/coding-agent/src/index.ts`: Export the host controller and the
+    fork-internal `createAttachedWindow`.
+  - `packages/coding-agent/src/modes/interactive/attached-window.ts`:
+    Compose the native terminal components for the attached window.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2221 added + 2 deleted = 2223): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
@@ -620,10 +635,31 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Let a host schedule session input without copying pi's run loop.
   The session reports delivery after append. The append is durable only for a
   session opened from a backend-written file.
+
+  The attached window displays the worker's history, streamed text and
+  thinking, and notices. The worker keeps custody of the session and runs its
+  extensions. Only one window per session can answer.
+  The window moves only after the daemon validates the target and reads its
+  snapshot. Import opens the original file in place. A refusal keeps the source
+  window usable.
+
+  The worker owns pending select, confirm, input, and editor
+  dialogs. Only the bound window can answer, and each reply resolves at most
+  one pending dialog. Detaching and reopening does not replay input or answers.
+  The worker clears dialogs through the input controller's suspend hook and
+  suppresses new ones until idle. Dialog timeouts that are not positive or
+  exceed the timer limit are ignored.
+- **Limits:** The window does not display images or native tool widgets, and
+  custom UI factories do not run. Reopen manually after a disconnect. If the
+  window lost a command result, it reports uncertainty rather than resending.
+  If a new target opens but the window cannot move, the target can stay hosted.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove the controller hook when pi offers equivalent
   SDK controls for prepared input, run-start model and auth checks, and
-  cancelling delivery before append.
+  cancelling delivery before append. Remove the attached presentation when pi
+  can render an equivalent remote session, move between validated sessions,
+  and own pending dialogs across stop and reconnect without replay. The worker
+  must still own session writes, input, and extension effects.
 
 ## Host storage backend
 
@@ -764,9 +800,24 @@ New fork-only files are not changes to pi-owned files.
 
 ## Local session append rollback (fork #303)
 
-- **Files:** `packages/coding-agent/src/core/session-manager.ts` (`_persist`
-  and `_rewriteFile` without a host storage backend),
-  `packages/coding-agent/test/session-manager/save-entry.test.ts`
+- **Files:**
+  - `packages/coding-agent/.changes/attach-writers.md`
+  - `packages/coding-agent/docs/extensions.md`
+  - `packages/coding-agent/src/core/agent-session-runtime.ts`
+  - `packages/coding-agent/src/core/agent-session.ts`
+  - `packages/coding-agent/src/core/cache-warmer.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/index.ts` (the writer guard export)
+  - `packages/coding-agent/src/modes/interactive/components/session-selector.ts`
+  - `packages/coding-agent/src/modes/interactive/components/tree-selector.ts`
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/test/cache-warmer.test.ts`
+  - `packages/coding-agent/test/interactive-mode-import-command.test.ts`
+  - `packages/coding-agent/test/interactive-mode-resume-missing-cwd.test.ts`
+  - `packages/coding-agent/test/session-manager/save-entry.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-bash-persistence.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-retry-events.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-write-recovery.test.ts`
 - **Reason:** A local save that failed partway left a partial line, and reopening
   then dropped the next saved entry. A failed append now truncates the file to its
   previous length, and a failed first write removes the file it just created. The
@@ -775,12 +826,102 @@ New fork-only files are not changes to pi-owned files.
   including the migration of an old session file, writes a temporary file beside
   the session and renames it over the target, so a failed write leaves the old
   file unchanged.
-- **Limits:** No `fsync`, so this covers failed writes, not power loss. Two
-  processes writing one session file are not coordinated: the rollback can remove
-  a line the other one appended during the failed write. A full rewrite needs a
-  writable folder and does not keep the owner, hard links or extended attributes.
+
+  The ordinary Prime CLI uses the daemon's guard on the
+  canonical transcript path for opens that can repair or migrate, appends and
+  rollback, rewrites, forks that write, and picker deletion. It reports
+  `session_already_active` if a live worker holds the lease. It does not claim
+  or reclaim a worker lease. If the initial guard creation fails with `EACCES`
+  or `EROFS`, an unheld writable transcript can still be appended to. The
+  interactive editor and pickers report a refused write instead of exiting or
+  showing an unsaved name or label. A replacement refused before teardown keeps
+  the current session and draft. A failed replacement after teardown is fatal.
+  This includes choosing to continue or fork when /import or /resume finds a
+  missing folder.
+  Refused transcript writes during a run or its cleanup release idle waiters.
+  A start that fails before dispatch does not report a started or settled run.
+  A failure in the session's own agent-event handling, including a throwing
+  session listener, stops retry, automatic compaction, and continuation. A
+  failed turn-end boundary also stops them. A `message_end` failure after a
+  message other than an assistant message has its entry and a deliberate stop
+  that discards an injected input do not mark the run. A marked run restores live context from saved entries
+  before settlement, even if a saved error reply lets the prompt resolve.
+  `agent_before_settle` is skipped and `turn_end` handlers may not run. When
+  the session API rejects, it preserves the first error. Unsaved local next-turn
+  notes, pending custom messages, and Bash results stay queued until they can
+  save. Local messages still queued for delivery wait for the next prompt. With
+  no later prompt, `pi -p` exits without delivering them. Saved entries and
+  refused user prompts are not queued again. Cache warming stops if it cannot
+  save usage and reports why in `/session`.
+- **Limits:** No `fsync`, so this covers failed writes, not power loss.
+  Rollback can remove an append from a writer that bypasses the guard. A slow
+  synchronous write or `trash` can outlast the five-second guard stale limit.
+  An already-open
+  plain session can append from an old branch tip if a worker opens and closes
+  the transcript between writes. The cached full-file `flushStorage()` has no
+  freshness check and no production caller. Explicit export paths and other
+  arbitrary file writes are outside the guard. A refused thinking-level change
+  may still take effect in memory. A message kept after a refused save can be
+  saved after a newer one sent while idle.
+
+  A full rewrite needs a writable folder. It does not keep the owner, hard
+  links, or extended attributes.
   It also converts an old-format file that is itself read-only.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi's `SessionManager` leaves no partial line
   or partial new file after a failed local save, and keeps the old file when a
-  full rewrite fails.
+  full rewrite fails. Remove the guard and UI handling when pi coordinates
+  these native writes with the daemon, keeps unheld writable transcripts usable,
+  and reports refusals without crashing or silently dropping cache usage.
+  Drop the run cleanup change when pi settles the run even if pending result
+  persistence fails.
+
+## Hosted session model and effort restore
+
+- **Files:** `packages/coding-agent/src/core/sdk.ts`
+- **Reason:** A hosted session can be reopened before it has any messages. Pi
+  restores the saved model and thinking level only when the session has
+  messages. `restoreEmptySession` lets the daemon worker restore them through
+  pi's own selection and sign-in check. If the saved model is unavailable, pi
+  picks its fallback and the saved choice stays in the transcript. Without the
+  option, model selection and saved metadata do not change.
+- **Limit:** After the fallback model has answered a prompt, pi restores that
+  model on the next reopen unless the user has since chosen another one.
+- **Kind:** required integration.
+- **Removal condition:** Remove when pi restores the saved model and thinking
+  level of a session with no messages, uses its fallback when the model is
+  unavailable, and does not overwrite the saved choice.
+
+## Shared auth and settings writes
+
+- **Files:**
+  - `packages/coding-agent/.changes/s2c-shared-store-writes.md`
+  - `packages/coding-agent/src/core/auth-storage.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
+  - `packages/coding-agent/src/utils/atomic-file.ts`
+  - `packages/coding-agent/test/auth-storage.test.ts`
+  - `packages/coding-agent/test/settings-manager.test.ts`
+- **Reason:** The two Prime builds can write the same auth and settings files.
+  Match the 30-second auth stale-lock threshold in both lock paths. Create
+  missing auth with an exclusive open at the resolved target, including a
+  missing symlink target in an existing directory. Use mode `0600` and ignore
+  only `EEXIST` so a concurrent first login is not erased. If another writer
+  creates global or project settings before the first save takes the lock,
+  reread and merge under that lock.
+
+  Write provider auth and global or project settings to an exclusive
+  temporary file beside the resolved target. Rename it over the target so
+  unlocked readers see complete files. Keep the symlink and existing mode bits.
+  The async auth writer checks for a lost lock before rename. A failed
+  replacement keeps the old file and reports the original error.
+- **Limits:** The target directory must allow creating and renaming a sibling
+  file even if the target itself is writable. There is no in-place fallback or
+  `fsync`. Replacement does not preserve inode identity, hard links, ownership,
+  or extended ACLs. Changelog storage is unchanged. The models store and local
+  MCP OAuth files keep in-place writes.
+  A read-only auth or settings file can still be replaced if its directory permits it.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when pi matches the shared auth lock and
+  first-write behavior, merges the first settings write under lock, and
+  publishes complete files without losing symlinks, mode bits, or the old
+  file on failure. Verify both writer orders before removing the carry.

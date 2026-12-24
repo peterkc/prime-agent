@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, rmSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
+	assertLifecycleToken,
 	CotalEndpoint,
 	type CotalMessage,
 	type Delivery,
@@ -155,6 +156,13 @@ interface Resident {
 	nameUpdate?: Promise<void>;
 	closing?: Promise<void>;
 	connected: boolean;
+}
+
+interface RootEnrollment {
+	readonly sessionId: string;
+	readonly path: string;
+	readonly principal: string;
+	readonly lifecycleUid: string;
 }
 
 /** One identity, lease and resident connection per session, all owned by the supervisor. */
@@ -335,20 +343,31 @@ export class CotalMesh {
 		});
 	}
 
-	async refreshParkedName(sessionId: string, owner: object, name: string | undefined) {
-		await this.updateName(sessionId, owner, name, "publish");
+	async refreshParkedName(
+		sessionId: string,
+		owner: object,
+		name: string | undefined,
+		mode: "publish" | "publish-and-report" = "publish",
+	) {
+		await this.updateName(sessionId, owner, name, mode);
 	}
 
 	async rename(sessionId: string, owner: object, name: string | undefined) {
 		await this.updateName(sessionId, owner, name);
 	}
 
-	private async updateName(sessionId: string, owner: object, name: string | undefined, mode?: "publish") {
+	private async updateName(
+		sessionId: string,
+		owner: object,
+		name: string | undefined,
+		mode?: "publish" | "publish-and-report",
+	) {
+		const publish = mode !== undefined;
 		const row = this.sessions.get(sessionId);
 		if (row?.owner !== owner) return;
 		const session = { ...row.session, endpoint: { ...row.session.endpoint, sessionName: name } };
 		// A worker rename must reach any enrollment already in progress.
-		if (mode !== "publish") row.session = session;
+		if (!publish) row.session = session;
 		row.nameUpdate = (row.nameUpdate ?? Promise.resolve())
 			.catch(() => {})
 			.then(async () => {
@@ -357,15 +376,16 @@ export class CotalMesh {
 					if (row.abort.signal.aborted) return;
 					await row.endpoint?.setCardName(name ?? sessionId);
 					if (row.abort.signal.aborted) return;
-					if (mode === "publish" && row.endpoint && row.header) {
+					if (publish && row.endpoint && row.header) {
 						await this.publishName(row, row.endpoint, row.header, session);
 						row.failure = undefined;
 					}
-					if (mode === "publish") row.session = session;
+					if (publish) row.session = session;
 				} catch (error) {
-					if (mode !== "publish") throw error;
+					if (!publish) throw error;
 					row.failure = meshError(error);
 					console.error(`Mesh session ${sessionId}: ${row.failure}`);
+					if (mode === "publish-and-report") throw new Error(row.failure, { cause: error });
 				}
 			});
 		await row.nameUpdate;
@@ -410,7 +430,7 @@ export class CotalMesh {
 	}
 
 	async delete(sessionId: string, file: string) {
-		const { meshRoot, config } = this.chosen;
+		const { meshRoot } = this.chosen;
 		const path = canonicalSessionPath(file);
 		const record = readEnrollment(meshRoot, sessionId);
 		if (!record || record.sessionFile !== path || existsSync(path)) return;
@@ -419,22 +439,104 @@ export class CotalMesh {
 		const claim = acquireSessionLease(recordPath(meshRoot, sessionId));
 		try {
 			if (existsSync(path) || readEnrollment(meshRoot, sessionId)?.lifecycleUid !== record.lifecycleUid) return;
-			const auth = readSigner(meshRoot, config.space);
-			const creds = await mintCreds(auth, newIdentity(), "deprovisioner", {
-				deprovisionTarget: { principal: record.identity.id, lifecycleUid: record.lifecycleUid },
-			});
-			await deprovisionAgent({
-				servers: config.server,
-				space: config.space,
-				targetId: record.identity.id,
-				lifecycleUid: record.lifecycleUid,
-				creds,
-			});
+			await this.deprovision(record.identity.id, record.lifecycleUid);
 			rmSync(directoryPath(meshRoot, sessionId), { force: true });
 			rmSync(recordPath(meshRoot, sessionId), { force: true });
 		} finally {
 			claim.release();
 		}
+	}
+
+	/** Pin the exact local mesh identity without stopping its endpoint. */
+	rootEnrollment(sessionId: string, path: string): RootEnrollment {
+		const { meshRoot } = this.chosen;
+		const record = readEnrollment(meshRoot, sessionId);
+		const rowPath = directoryPath(meshRoot, sessionId);
+		const row = lstatSync(rowPath, { throwIfNoEntry: false })?.isFile() ? json(rowPath) : undefined;
+		if (
+			!record ||
+			record.sessionFile !== path ||
+			row?.sessionId !== sessionId ||
+			row.principal !== `local.${record.identity.id}` ||
+			row.homeSocket !== this.socket
+		)
+			throw new DaemonError("session_not_owned", "The shared mesh does not prove ownership of this session");
+		try {
+			const lifecycleUid = assertLifecycleToken(record.lifecycleUid);
+			return { sessionId, path, principal: record.identity.id, lifecycleUid };
+		} catch {
+			throw new DaemonError("session_not_owned", "Invalid shared mesh lifecycle UID");
+		}
+	}
+
+	/** The supervisor holds the transcript lease and closes its endpoint before taking this claim. */
+	async deleteOwnedRoot(proof: RootEnrollment, assertCustody: () => void, unlink: () => void) {
+		const { sessionId, path, principal, lifecycleUid } = proof;
+		const { meshRoot } = this.chosen;
+		const directory = directoryPath(meshRoot, sessionId);
+		const enrollment = recordPath(meshRoot, sessionId);
+		const removed: string[] = [];
+		let step = "enrollment claim";
+		let claim: SessionLease | undefined;
+		let failure: DaemonError | undefined;
+		try {
+			const acquired = acquireSessionLease(enrollment);
+			claim = acquired;
+			const verify = () => {
+				acquired.assertHeld();
+				assertCustody();
+				const current = this.rootEnrollment(sessionId, path);
+				if (current.principal !== principal || current.lifecycleUid !== lifecycleUid)
+					throw new DaemonError("session_not_owned", "Mesh identity changed while closing the session");
+			};
+			step = "ownership recheck";
+			verify();
+			step = "transcript unlink";
+			unlink();
+			removed.push("transcript");
+			step = "broker deprovision";
+			await this.deprovision(principal, lifecycleUid);
+			removed.push("broker enrollment");
+			step = "mesh ownership recheck after deprovision";
+			verify();
+			step = "directory row removal";
+			rmSync(directory);
+			if (lstatSync(directory, { throwIfNoEntry: false })) throw new Error("Directory row still exists");
+			removed.push("directory row");
+			step = "enrollment file removal";
+			rmSync(enrollment);
+			if (lstatSync(enrollment, { throwIfNoEntry: false })) throw new Error("Enrollment file still exists");
+			removed.push("enrollment file");
+		} catch (error) {
+			const remaining = ["transcript", "broker enrollment", "directory row", "enrollment file"].filter(
+				(item) => !removed.includes(item),
+			);
+			failure = new DaemonError(
+				"delete_incomplete",
+				`Delete failed at ${step}: ${meshError(error)}. Confirmed removed: ${removed.join(", ") || "none"}. Remain or unconfirmed: ${remaining.join(", ")}. Roster kept.`,
+			);
+		} finally {
+			try {
+				claim?.release();
+			} catch (error) {
+				if (failure) console.error(`Could not release the enrollment claim: ${meshError(error)}`);
+				else
+					failure = new DaemonError(
+						"delete_incomplete",
+						`Delete failed at enrollment claim release: ${meshError(error)}. Transcript and mesh records removed. Roster kept.`,
+					);
+			}
+		}
+		if (failure) throw failure;
+	}
+
+	private async deprovision(principal: string, lifecycleUid: string) {
+		const { config, meshRoot } = this.chosen;
+		const auth = readSigner(meshRoot, config.space);
+		const creds = await mintCreds(auth, newIdentity(), "deprovisioner", {
+			deprovisionTarget: { principal, lifecycleUid },
+		});
+		await deprovisionAgent({ servers: config.server, space: config.space, targetId: principal, lifecycleUid, creds });
 	}
 
 	async send(

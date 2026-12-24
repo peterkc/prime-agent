@@ -314,6 +314,21 @@ describe("cache warming", () => {
 		failed.warmer.cancel();
 	});
 
+	it("AC-2: a refused usage write stops cache warming and reports why", async () => {
+		vi.useFakeTimers();
+		const { warmer, calls, appendUsage, warmedEntries } = fakeRuntime();
+		appendUsage.mockImplementationOnce(() => {
+			throw new Error("session_already_active");
+		});
+		warmer.start(request(), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls).toHaveLength(1);
+		expect(warmedEntries).toHaveLength(0);
+		expect(formatCacheWarmingStatus(warmer.status)).toContain("session_already_active");
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls).toHaveLength(1);
+	});
+
 	it("formats status and usage entries", () => {
 		const decision: CacheWarmingDecision = {
 			phase: "idle",

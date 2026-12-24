@@ -1,5 +1,5 @@
 // Exercise writer admission and conservative recovery on disposable session files.
-import {
+import fs, {
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -10,11 +10,17 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { acquireSessionLease, isRenameTargetContention, SessionAlreadyActiveError } from "../../src/daemon/lease.ts";
+import {
+	acquireSessionLease,
+	isRenameTargetContention,
+	SessionAlreadyActiveError,
+	withPlainSessionWrite,
+} from "../../src/daemon/lease.ts";
 
 import { DaemonStorage } from "../../src/daemon/storage.ts";
 import { getProcessStartId } from "../../src/orphan-process-journal.ts";
@@ -93,6 +99,65 @@ describe("session listing", () => {
 		expect(storage.list(dir)).toMatchObject([{ id: "good", firstMessage: "hello", allMessagesText: "hello" }]);
 	});
 });
+describe("plain session writers", () => {
+	it("permits a dead leftover without reclaiming it, but refuses the same record with a live owner", () => {
+		const record = fixture();
+		plantOwner(record, 2_147_483_647);
+		const { sessionPath, ownerFile } = record;
+		const oldOwner = readFileSync(ownerFile, "utf8");
+		withPlainSessionWrite(sessionPath, () => writeFileSync(sessionPath, "kept"));
+		expect(readFileSync(ownerFile, "utf8")).toBe(oldOwner);
+		writeFileSync(ownerFile, JSON.stringify({ ...JSON.parse(oldOwner), pid: process.pid }));
+		expect(() => withPlainSessionWrite(sessionPath, () => writeFileSync(sessionPath, "unwanted"))).toThrow(
+			"session_already_active",
+		);
+		expect(readFileSync(sessionPath, "utf8")).toBe("kept");
+	});
+
+	it.each(["EACCES", "EROFS", "ENOSPC"])("only mkdir permission errors bypass guard creation (%s)", (code) => {
+		const { sessionPath, directory } = fixture();
+		const mkdir = fs.mkdirSync;
+		// The real append path still works; only creation of the adjacent guard fails.
+		const denied = vi.spyOn(fs, "mkdirSync").mockImplementation((path, options) => {
+			if (path === `${directory}.guard`) throw Object.assign(new Error(code), { code });
+			return mkdir(path, options);
+		});
+		syncBuiltinESMExports();
+		try {
+			const write = () => withPlainSessionWrite(sessionPath, () => writeFileSync(sessionPath, "unchanged path"));
+			if (code === "ENOSPC") {
+				expect(write).toThrow(code);
+				expect(existsSync(sessionPath)).toBe(false);
+			} else {
+				write();
+				expect(readFileSync(sessionPath, "utf8")).toBe("unchanged path");
+			}
+			expect(existsSync(directory)).toBe(false);
+		} finally {
+			denied.mockRestore();
+			syncBuiltinESMExports();
+		}
+	});
+
+	it("does not treat the guard's mtime probe EACCES as a read-only folder", () => {
+		const { sessionPath, directory } = fixture();
+		const denied = vi.spyOn(fs, "utimesSync").mockImplementationOnce(() => {
+			throw Object.assign(new Error("EACCES: guard mtime probe"), { code: "EACCES" });
+		});
+		syncBuiltinESMExports();
+		try {
+			expect(() => withPlainSessionWrite(sessionPath, () => writeFileSync(sessionPath, "unwanted"))).toThrow(
+				"EACCES: guard mtime probe",
+			);
+			expect(existsSync(sessionPath)).toBe(false);
+			expect(existsSync(`${directory}.guard`)).toBe(false);
+		} finally {
+			denied.mockRestore();
+			syncBuiltinESMExports();
+		}
+	});
+});
+
 describe("session leases", () => {
 	it("refuses another daemon's agent folder without changing owner or transcript", () => {
 		const { sessionPath, ownerFile } = fixture();

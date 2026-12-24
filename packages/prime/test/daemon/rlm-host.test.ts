@@ -18,7 +18,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
 	AgentSession,
 	AgentSessionRuntime,
@@ -200,7 +200,16 @@ async function host(
 	return { ...hosted, cell: cellIn.bind(null, hosted), cellIn, open, descriptor, runtime, faux };
 }
 
-const startChild = "a = await rlm.spawn('do work', name='worker-a')";
+const childPrompt = "do work";
+const startChild = `a = await rlm.spawn('${childPrompt}', name='worker-a')`;
+
+// Parent and child share the faux stream, but neither owns the next response by position.
+function isChildTurn(context: TranscriptContext): boolean {
+	const input = context.messages.findLast((message) => message.role === "user")?.content;
+	return typeof input === "string"
+		? input === childPrompt
+		: (input?.some((block) => block.type === "text" && block.text === childPrompt) ?? false);
+}
 describe("worker host requests through Python", () => {
 	it("returns settled and targeted collect envelopes and sends terminal notices", async () => {
 		const f = await host();
@@ -291,20 +300,27 @@ print('RESULT=' + pack([asdict(a), asdict(b), asdict(removed), asdict(by_name), 
 		const f = await host();
 		const released = Promise.withResolvers<void>();
 		const noted = Promise.withResolvers<void>();
+		let progressStarted = false;
+		const respond = async (context: TranscriptContext) => {
+			if (!isChildTurn(context)) return fauxAssistantMessage("parent ack");
+			if (!progressStarted) {
+				progressStarted = true;
+				return toolCell(
+					`p = await rlm.progress_note('  inspecting  ')\nq = await rlm.progress_note('too soon')\nassert p.accepted and not q.accepted and q.retry_after_ms > 0`,
+				);
+			}
+			noted.resolve();
+			await released.promise;
+			return fauxAssistantMessage("child answer");
+		};
 		const checked = f.cell(
 			`
 ${startChild}
 initial = (await rlm.collect(a))[0]
 print('RESULT=' + pack(asdict(initial)))`,
-			toolCell(
-				`p = await rlm.progress_note('  inspecting  ')\nq = await rlm.progress_note('too soon')\nassert p.accepted and not q.accepted and q.retry_after_ms > 0`,
-			),
-			fauxAssistantMessage("parent ack"),
-			async () => {
-				noted.resolve();
-				await released.promise;
-				return fauxAssistantMessage("child answer");
-			},
+			respond,
+			respond,
+			respond,
 		);
 		try {
 			expect(payload(await checked)).toMatchObject({
@@ -1757,11 +1773,13 @@ async function startHeldChild(f: Awaited<ReturnType<typeof host>>) {
 	const running = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	cleanups.push(release.resolve);
-	await f.cell(`${startChild}\nprint(a.name)`, async () => {
+	const respond = async (context: TranscriptContext) => {
+		if (!isChildTurn(context)) return fauxAssistantMessage("parent ack");
 		running.resolve();
 		await release.promise;
 		return fauxAssistantMessage("released answer");
-	});
+	};
+	await f.cell(`${startChild}\nprint(a.name)`, respond, respond);
 	await running.promise;
 	return { release: release.resolve };
 }

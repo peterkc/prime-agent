@@ -34,6 +34,7 @@ import {
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
 import {
+	CURRENT_SESSION_VERSION,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
@@ -55,6 +56,7 @@ import {
 	familyMessageHostHandlers,
 } from "../../src/daemon/messages.ts";
 import {
+	type Descriptor,
 	type Reply,
 	request,
 	socketPath,
@@ -62,7 +64,8 @@ import {
 	type WorkerOutbound,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
-import { childSessionPath, DaemonStorage, readChildLedger } from "../../src/daemon/storage.ts";
+import * as storage from "../../src/daemon/storage.ts";
+import { childSessionPath, DaemonStorage, readChildLedger, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { openHostedSession, serveWorker } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
@@ -72,6 +75,7 @@ import {
 	brokerInbox,
 	observeCotalAdmission,
 	reserveLoopback,
+	runCli,
 	startBroker,
 	writeLocalModel,
 	writeMeshConfig,
@@ -219,6 +223,59 @@ it("parses a stored send display emitted by the Python kernel", async () => {
 	expect(result.sentAgentMessages).toEqual([receipt]);
 });
 
+async function startDeleteDaemon(transport?: "native") {
+	vi.stubEnv(ENV_AGENT_DIR, root);
+	vi.stubEnv("PI_AGENT_HOME", root);
+	vi.stubEnv("HOME", root);
+	vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+	await configureLocalModel();
+	if (transport === "native")
+		writeFileSync(join(root, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+	const workers = new Map<number, ChildProcess>();
+	const stop = await startSupervisorFixture(undefined, () => {
+		const worker = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
+			cwd: root,
+			stdio: ["ignore", "ignore", "inherit", "ipc"],
+			execArgv: [],
+		});
+		if (worker.pid !== undefined) workers.set(worker.pid, worker);
+		return worker;
+	});
+	const locations = workerLocationFrame(resolveLocations());
+	const create = (name: string, sessionPath?: string, message?: string) =>
+		request({ type: "create", cwd: root, name, model: "local/echo", sessionPath, message }) as Promise<
+			Descriptor & { workerPid: number }
+		>;
+	async function deleteRoot(id: string, extra?: object) {
+		const c = await wire(socketPath());
+		try {
+			c.send("delete", { type: "delete", activeSessionId: id, ...extra }, undefined, locations);
+			return await c.read();
+		} finally {
+			c.close();
+		}
+	}
+	return { create, deleteRoot, workers, locations, stop };
+}
+
+function rootMeshFiles(id: string) {
+	return [join(meshRoot, "enrollments", `${id}.json`), join(meshRoot, "directory", `${id}.json`)] as const;
+}
+
+it("refuses owned deletion on native-only transport without closing the session", async () => {
+	const daemon = await startDeleteDaemon("native");
+	const live = await daemon.create("native-keep");
+	const before = readFileSync(live.sessionPath, "utf8");
+	expect(await daemon.deleteRoot(live.activeSessionId)).toMatchObject({
+		success: false,
+		error: expect.stringContaining("Delete needs the shared mesh"),
+	});
+	expect(readFileSync(live.sessionPath, "utf8")).toBe(before);
+	expect(await request({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: live.activeSessionId, workerPid: live.workerPid }],
+	});
+});
+
 describe("authenticated standalone broker", () => {
 	let server: string;
 	let port: number;
@@ -232,6 +289,283 @@ describe("authenticated standalone broker", () => {
 		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();
+	});
+
+	it("deletes just the owned root's transcript, enrollment, directory row and broker inbox by CLI ID", async () => {
+		const daemon = await startDeleteDaemon();
+		const retired = await daemon.create("retire-root");
+		const kept = await daemon.create("keep-root");
+		const [enrollment, directory] = rootMeshFiles(retired.activeSessionId);
+		const keptFiles = [kept.sessionPath, ...rootMeshFiles(kept.activeSessionId)];
+		const unchanged = keptFiles.map((path) => readFileSync(path, "utf8"));
+		const peer = JSON.parse(unchanged[1]);
+		const { identity, lifecycleUid } = JSON.parse(readFileSync(enrollment, "utf8"));
+		await brokerInbox(server, auth, identity.id, lifecycleUid);
+		const result = await runCli(["daemon", "delete", retired.activeSessionId, "--socket", socketPath()], {
+			cwd: root,
+			env: process.env,
+		});
+		expect(JSON.parse(result)).toEqual({ deleted: true });
+		expect([retired.sessionPath, enrollment, directory].filter(existsSync)).toEqual([]);
+		await expect(brokerInbox(server, auth, identity.id, lifecycleUid)).rejects.toThrow(/consumer not found/i);
+		expect(keptFiles.map((path) => readFileSync(path, "utf8"))).toEqual(unchanged);
+		await expect(brokerInbox(server, auth, peer.identity.id, peer.lifecycleUid)).resolves.toBeDefined();
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [{ activeSessionId: kept.activeSessionId, workerPid: kept.workerPid }],
+		});
+		expect(JSON.parse(readFileSync(join(root, "daemon", "roster.json"), "utf8"))).toMatchObject([
+			{ activeSessionId: kept.activeSessionId },
+		]);
+	});
+
+	it("refuses imported, attached, and forked roots without changing their transcript, enrollment or directory row", async () => {
+		const daemon = await startDeleteDaemon();
+		const foreignPath = join(root, "foreign.jsonl");
+		writeFileSync(
+			foreignPath,
+			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "foreign-session", cwd: root, timestamp: new Date().toISOString() })}\n`,
+		);
+		const imported = await daemon.create("imported", foreignPath);
+		const attached = await daemon.create("attached", undefined, "forkable root");
+		await request({ type: "wait_for_idle", activeSessionId: attached.activeSessionId });
+		const c = await wire(socketPath());
+		cleanups.push(c.close);
+		c.send("attach", { type: "attach", activeSessionId: attached.activeSessionId }, undefined, daemon.locations);
+		const snapshot = (await c.read()) as { data: { bindingId: string } };
+		const attachedFiles = [attached.sessionPath, ...rootMeshFiles(attached.activeSessionId)];
+		const before = attachedFiles.map((path) => readFileSync(path, "utf8"));
+		expect(await daemon.deleteRoot(attached.activeSessionId)).toMatchObject({
+			success: false,
+			error: expect.stringMatching(/attached window/i),
+		});
+		expect(await daemon.deleteRoot(attached.activeSessionId, { path: foreignPath })).toMatchObject({
+			success: false,
+			code: "invalid_command",
+		});
+		expect(attachedFiles.map((path) => readFileSync(path, "utf8"))).toEqual(before);
+		c.send(
+			"fork",
+			{
+				type: "move",
+				bindingId: snapshot.data.bindingId,
+				activeSessionId: attached.activeSessionId,
+				operation: { type: "fork", position: "at" },
+			},
+			undefined,
+			daemon.locations,
+		);
+		const forked = (await c.read()) as { data: { activeSessionId: string } };
+		await c.end();
+		const roster = (await request({ type: "list" })) as { sessions: Descriptor[] };
+		const fork = roster.sessions.find(({ activeSessionId }) => activeSessionId === forked.data.activeSessionId);
+		if (!fork) throw new Error("Fork not found");
+		for (const [row, sessionId] of [
+			[imported, "foreign-session"],
+			[fork, fork.activeSessionId],
+		] as const) {
+			const files = [row.sessionPath, ...rootMeshFiles(sessionId)];
+			const bytes = files.map((path) => readFileSync(path, "utf8"));
+			expect(await daemon.deleteRoot(row.activeSessionId)).toMatchObject({
+				success: false,
+				code: "session_not_owned",
+			});
+			expect(files.map((path) => readFileSync(path, "utf8"))).toEqual(bytes);
+		}
+	});
+
+	it("refuses to delete a stopped root with a listed child and names the child ID", async () => {
+		const daemon = await startDeleteDaemon();
+		const parent = await daemon.create("keep-parent");
+		const worker = daemon.workers.get(parent.workerPid);
+		if (!worker) throw new Error("Missing root worker");
+		const exited = once(worker, "exit");
+		worker.kill("SIGKILL");
+		await exited;
+		const id = "sub-11111111-1111-4111-8111-111111111111";
+		const sessionId = "22222222-2222-4222-8222-222222222222";
+		const file = childSessionPath(parent.sessionPath, id);
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(
+			file,
+			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, cwd: root, parentSession: parent.sessionPath, rlmDepth: 1, timestamp: new Date().toISOString() })}\n`,
+		);
+		const lease = acquireSessionLease(parent.sessionPath);
+		try {
+			writeChildLedger(lease, [
+				{ id, sessionId, name: "child", label: "child", depth: 1, maxDepth: 2, startedAt: 1, status: "done" },
+			]);
+		} finally {
+			lease.release();
+		}
+		const childMesh = createMesh("child-owner");
+		await childMesh.register({ path: file, endpoint: { sessionId, runtimeKind: "subagent" } }, {}, receiveNothing);
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [
+				{ activeSessionId: parent.activeSessionId, state: "stopped" },
+				{ rlmChildId: id, sessionId, state: "stopped" },
+			],
+		});
+		const files = [parent.sessionPath, file, ...rootMeshFiles(parent.activeSessionId), ...rootMeshFiles(sessionId)];
+		const before = files.map((path) => readFileSync(path, "utf8"));
+		expect(await daemon.deleteRoot(parent.activeSessionId)).toMatchObject({
+			success: false,
+			error: expect.stringContaining(id),
+		});
+		expect(await daemon.deleteRoot(sessionId)).toMatchObject({ success: false });
+		expect(files.map((path) => readFileSync(path, "utf8"))).toEqual(before);
+	});
+
+	it.for(["transcript unlink", "directory row removal"] as const)(
+		"reports what remains after owned delete fails at %s",
+		async (step) => {
+			const daemon = await startDeleteDaemon();
+			const retired = await daemon.create("partial-root");
+			const [enrollment, directory] = rootMeshFiles(retired.activeSessionId);
+			const { identity, lifecycleUid } = JSON.parse(readFileSync(enrollment, "utf8"));
+			const bytes = [enrollment, directory].map((path) => readFileSync(path, "utf8"));
+			const unlink = fs.unlinkSync;
+			const rm = fs.rmSync;
+			const mock =
+				step === "transcript unlink"
+					? vi.spyOn(fs, "unlinkSync").mockImplementation((path) => {
+							if (path === retired.sessionPath) throw new Error("fixture unlink refused");
+							unlink(path);
+						})
+					: vi.spyOn(fs, "rmSync").mockImplementation((path, options) => {
+							if (path === directory) throw new Error("fixture directory removal refused");
+							rm(path, options);
+						});
+			syncBuiltinESMExports();
+			try {
+				const deleting = await daemon.deleteRoot(retired.activeSessionId);
+				expect(deleting).toMatchObject({
+					success: false,
+					code: "delete_incomplete",
+					error: expect.stringContaining(step),
+				});
+				expect([enrollment, directory].map((path) => readFileSync(path, "utf8"))).toEqual(bytes);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId: retired.activeSessionId, state: "stopped" }],
+				});
+				if (step === "transcript unlink") {
+					expect(deleting).toMatchObject({ error: expect.stringContaining("Confirmed removed: none") });
+					expect(existsSync(retired.sessionPath)).toBe(true);
+					await expect(brokerInbox(server, auth, identity.id, lifecycleUid)).resolves.toBeDefined();
+				} else {
+					expect(deleting).toMatchObject({
+						error: expect.stringContaining("Confirmed removed: transcript, broker enrollment"),
+					});
+					expect(existsSync(retired.sessionPath)).toBe(false);
+					await expect(brokerInbox(server, auth, identity.id, lifecycleUid)).rejects.toThrow(
+						/consumer not found/i,
+					);
+					expect(await daemon.deleteRoot(retired.activeSessionId)).toMatchObject({
+						success: false,
+						code: "command_not_dispatched",
+					});
+					expect(mock.mock.calls.filter(([path]) => path === directory)).toHaveLength(1);
+				}
+			} finally {
+				mock.mockRestore();
+				syncBuiltinESMExports();
+			}
+		},
+	);
+
+	it.for(["enrolled lifecycle UID", "transcript inode"] as const)(
+		"refuses deletion if the %s changes while its worker closes",
+		async (changed) => {
+			const daemon = await startDeleteDaemon();
+			const retired = await daemon.create("changed-identity");
+			const [enrollment, directory] = rootMeshFiles(retired.activeSessionId);
+			const bytes = [retired.sessionPath, directory].map((path) => readFileSync(path, "utf8"));
+			const original = readFileSync(enrollment, "utf8");
+			const record = JSON.parse(original);
+			const stop = CotalEndpoint.prototype.stop;
+			const modified =
+				changed === "enrolled lifecycle UID"
+					? JSON.stringify({
+							...record,
+							lifecycleUid: record.lifecycleUid === "a".repeat(26) ? "b".repeat(26) : "a".repeat(26),
+						})
+					: original;
+			const mock = vi.spyOn(CotalEndpoint.prototype, "stop").mockImplementation(async function (
+				this: CotalEndpoint,
+			) {
+				await stop.call(this);
+				if (this.card.id !== `local.${record.identity.id}`) return;
+				if (changed === "enrolled lifecycle UID") writeFileSync(enrollment, modified);
+				else {
+					const replacement = `${retired.sessionPath}.fixture-replacement`;
+					writeFileSync(replacement, bytes[0]);
+					fs.renameSync(replacement, retired.sessionPath);
+				}
+			});
+			try {
+				const error =
+					changed === "enrolled lifecycle UID" ? "Mesh identity changed" : "Transcript identity changed";
+				expect(await daemon.deleteRoot(retired.activeSessionId)).toMatchObject({
+					success: false,
+					code: "delete_incomplete",
+					error: expect.stringContaining(error),
+				});
+				expect([retired.sessionPath, directory].map((path) => readFileSync(path, "utf8"))).toEqual(bytes);
+				expect(readFileSync(enrollment, "utf8")).toBe(modified);
+				await expect(brokerInbox(server, auth, record.identity.id, record.lifecycleUid)).resolves.toBeDefined();
+			} finally {
+				mock.mockRestore();
+			}
+		},
+	);
+
+	it("keeps the state-folder lease until an admitted delete settles during shutdown", async () => {
+		const daemon = await startDeleteDaemon();
+		const retired = await daemon.create("shutdown-delete");
+		const c = await wire(socketPath());
+		cleanups.push(c.close);
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const decommission = CotalMesh.prototype.deleteOwnedRoot;
+		const holding = vi.spyOn(CotalMesh.prototype, "deleteOwnedRoot").mockImplementation(async function (
+			this: CotalMesh,
+			...args
+		) {
+			reached.resolve();
+			await release.promise;
+			await decommission.apply(this, args);
+		});
+		const deletion = daemon.deleteRoot(retired.activeSessionId);
+		const observedStop = Promise.withResolvers<void>();
+		let stopped: Promise<void> | undefined;
+		let finished: [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>];
+		try {
+			await Promise.race([
+				reached.promise,
+				deletion.then((result) => {
+					throw new Error(`Delete replied before its close boundary: ${JSON.stringify(result)}`);
+				}),
+			]);
+			stopped = daemon.stop(async () => {
+				c.send("shutdown", { type: "shutdown" });
+				c.send("barrier", { type: "list" });
+				expect(await c.read()).toMatchObject({
+					id: "barrier",
+					success: false,
+					error: expect.stringContaining("shutting down"),
+				});
+				observedStop.resolve();
+				expect(await c.read()).toMatchObject({ id: "shutdown", success: true });
+			});
+			await Promise.race([observedStop.promise, stopped]);
+			expect(() => acquireSessionLease(join(root, "daemon", "sdk-v1.sock")).release()).toThrow(/already active/i);
+		} finally {
+			release.resolve();
+			finished = await Promise.allSettled([deletion, stopped]);
+			holding.mockRestore();
+		}
+		const [deleted, shutdown] = finished;
+		if (shutdown.status === "rejected") throw shutdown.reason;
+		expect(deleted).toMatchObject({ status: "fulfilled", value: { success: true, data: { deleted: true } } });
 	});
 
 	it("publishes from one daemon context to another and acknowledges only after the recipient confirms", async () => {
@@ -992,8 +1326,8 @@ const firstCard = Promise.withResolvers();
 const releaseFirst = Promise.withResolvers();
 let secondStarted = false;
 const refreshName = CotalMesh.prototype.refreshParkedName;
-CotalMesh.prototype.refreshParkedName = function (id, owner, name) {
-  const result = refreshName.call(this, id, owner, name);
+CotalMesh.prototype.refreshParkedName = function (id, owner, name, ...rest) {
+  const result = refreshName.call(this, id, owner, name, ...rest);
   if (name === "second name") {
     // A concurrent setter has entered by the time the first setter and this request have both yielded.
     // Let that request finish before releasing the first. A queued setter cannot have entered yet.
@@ -1008,6 +1342,7 @@ CotalEndpoint.prototype.setCardName = async function (name) {
     await releaseFirst.promise;
   }
   if (name === "second name") secondStarted = true;
+  if (name === "unpublished name") throw new Error("injected parked rename failure");
   if (name === "recovered name" && !refreshFailed) {
     refreshFailed = true;
     throw new Error("injected parked-name refresh failure");
@@ -1325,6 +1660,46 @@ process.disconnect();`,
 			expect(await request({ type: "list", status: true })).not.toHaveProperty("meshError");
 		});
 
+		it("reports a partial attached rename when parked name publication fails", async () => {
+			const { activeSessionId, sessionPath } = target;
+			await wakeWithName("changed");
+			await request({ type: "wait_for_idle", activeSessionId });
+			const window = await wire(socketPath());
+			try {
+				const locations = workerLocationFrame(resolveLocations());
+				window.send("attach", { type: "attach", activeSessionId }, ["attach"], locations);
+				const attached = (await window.read()) as { success: boolean; data: { bindingId: string } };
+				expect(attached).toMatchObject({ success: true });
+				window.send(
+					"rename",
+					{
+						type: "move",
+						activeSessionId,
+						bindingId: attached.data.bindingId,
+						operation: { type: "rename", name: "unpublished name" },
+					},
+					["attach"],
+					locations,
+				);
+				expect(await window.read()).toMatchObject({
+					type: "attach_event",
+					event: { type: "name", name: "unpublished name" },
+				});
+				expect(await window.read()).toMatchObject({
+					id: "rename",
+					success: false,
+					code: "rename_partial",
+					error: expect.stringContaining("injected parked rename failure"),
+				});
+				expect(JSON.parse(readFileSync(sessionPath, "utf8").trimEnd().split("\n").at(-1)!)).toMatchObject({
+					type: "session_info",
+					name: "unpublished name",
+				});
+			} finally {
+				window.close();
+			}
+		});
+
 		it("enrolls again after a failed worker recovery closes the parked endpoint", async () => {
 			const receipt = await mesh.send("sender", owner, "target", "deliver after failed open", {});
 			await failedRecover.promise;
@@ -1378,6 +1753,17 @@ process.disconnect();`,
 			const result = await mesh.send("sender", owner, "target", "after parked teardown", {});
 			expect(await received.promise).toBe(result.cotalId);
 			expect(entriesFor(target.sessionPath, result.cotalId)).toHaveLength(1);
+		});
+
+		it("refuses create for a startup-parked root and names its roster owner", async () => {
+			const { activeSessionId, sessionPath } = target;
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			await expect(request({ type: "create", cwd: root, sessionPath, name: "second name" })).rejects.toMatchObject({
+				code: "session_already_active",
+				message: expect.stringContaining(activeSessionId),
+			});
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+			expect(existsSync(`${enrollment}.lock`)).toBe(true);
 		});
 
 		it("kills a parked root before any offer and leaves its inbox pending", async () => {
@@ -2637,6 +3023,49 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 		);
 	});
 
+	it("treats fork provenance as sibling delivery without changing child links or name conflicts", async () => {
+		const mesh = createMesh("fork-relations");
+		const owner = {};
+		const source = session("source");
+		const fork = session("fork");
+		const child = session("child", "Shared", source.path);
+		const legacy = session("legacy", "legacy", source.path);
+		writeFileSync(
+			fork.path,
+			`${JSON.stringify({ type: "session", id: "fork", cwd: root, rlmDepth: 0, parentSession: source.path })}\n`,
+		);
+		writeFileSync(
+			legacy.path,
+			`${JSON.stringify({ type: "session", id: "legacy", cwd: root, parentSession: source.path })}\n`,
+		);
+		const received = new Map<string, { relationship?: string; mode: string }>();
+		const done = Promise.withResolvers<void>();
+		for (const ctx of [source, fork, child, legacy]) {
+			await mesh.register(ctx, owner, async ({ message, fromRelationship }, _id, mode) => {
+				received.set(message, { relationship: fromRelationship, mode });
+				if (received.size === 4) done.resolve();
+			});
+		}
+		const claimant = readSessionHeader(fork.path);
+		expect(claimant.unparentedRoot).toBe(false);
+		const write = vi.fn();
+		expect(() => withMeshName(meshRoot, claimant, "shared", write)).toThrow("already used");
+		expect(write).not.toHaveBeenCalled();
+		await mesh.send("source", owner, "fork", "to fork", { canWait: true });
+		await mesh.send("fork", owner, "source", "from fork", { canWait: true });
+		await mesh.send("source", owner, "child", "to child", { canWait: true });
+		await mesh.send("source", owner, "legacy", "to legacy child", { canWait: true });
+		await done.promise;
+		expect(received).toEqual(
+			new Map([
+				["to fork", { relationship: "sibling", mode: "follow_up" }],
+				["from fork", { relationship: "sibling", mode: "follow_up" }],
+				["to child", { relationship: "parent", mode: "steer" }],
+				["to legacy child", { relationship: "parent", mode: "steer" }],
+			]),
+		);
+	});
+
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
 		configure(await createSpaceAuth("prime"), server);
 		const mesh = createMesh("bad-auth");
@@ -2930,10 +3359,10 @@ async function startSupervisorFixture(
 		() => ready.resolve(),
 	);
 	let active = true;
-	const stop = async () => {
+	const stop = async (shutdown = () => request({ type: "shutdown" })) => {
 		if (!active) return;
 		active = false;
-		await request({ type: "shutdown" });
+		await shutdown();
 		await running;
 	};
 	await Promise.race([running, ready.promise]);
@@ -3424,6 +3853,46 @@ it("waits for a local child to finish opening before sending through Cotal", asy
 	expect(send).toHaveBeenCalledExactlyOnceWith("child", "wait", {});
 });
 
+it("keeps the committed rename as the parent after a mesh directory write fails", async () => {
+	const sessionPath = join(root, "named.jsonl");
+	const modelRuntime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"),
+		modelsPath: join(root, "models.json"),
+	});
+	const hosted = await openHostedSession({
+		descriptor: { activeSessionId: "named", sessionPath, cwd: root },
+		agentDir: root,
+		modelRuntime,
+		mode: "create",
+		mesh: { root: meshRoot, register: vi.fn(), close: vi.fn(), delete: vi.fn(), send: vi.fn() },
+	});
+	cleanups.push(() => hosted.close("restart"));
+	const entries = join(meshRoot, "directory");
+	mkdirSync(entries);
+	writeFileSync(join(entries, "named.json"), '{"name":"old"}');
+	const changed = vi.fn();
+	hosted.session.subscribe((event) => {
+		if (event.type === "session_info_changed") changed(event.name);
+	});
+	vi.spyOn(storage, "writeAtomic").mockImplementationOnce(() => {
+		throw new Error("refused directory update");
+	});
+	await expect(hosted.rename("saved title")).rejects.toMatchObject({
+		code: "rename_partial",
+		message: expect.stringContaining("refused directory update"),
+	});
+	hosted.session.sessionManager.appendCustomEntry("fixture-next");
+	const [rename, next] = readFileSync(sessionPath, "utf8")
+		.trimEnd()
+		.split("\n")
+		.slice(-2)
+		.map((line) => JSON.parse(line));
+	expect(rename).toMatchObject({ type: "session_info", name: "saved title" });
+	expect(next).toMatchObject({ type: "custom", customType: "fixture-next", parentId: rename.id });
+	expect(changed).toHaveBeenCalledExactlyOnceWith("saved title");
+	expect(hosted.session.sessionName).toBe("saved title");
+});
+
 it("waits out a held names lease when creating a named hosted session", async () => {
 	const faux = fauxProvider({ provider: "faux-named-open", models: [{ id: "echo" }] });
 	const modelRuntime = await ModelRuntime.create({
@@ -3457,7 +3926,7 @@ it("waits out a held names lease when creating a named hosted session", async ()
 function checkedReply(channel: EventEmitter, id: string): Promise<void> {
 	return new Promise((resolve, reject) => {
 		function reply(frame: WorkerOutbound) {
-			if (frame.id !== id || frame.type !== undefined) return;
+			if (frame.type !== undefined || frame.id !== id) return;
 			channel.off("reply", reply);
 			if (frame.success) resolve();
 			else reject(new Error(frame.error));

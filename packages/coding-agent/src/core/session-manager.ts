@@ -46,6 +46,22 @@ import {
 } from "./messages.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
+type SessionWriteGuard = <T>(path: string, write: () => T) => T;
+export let sessionWriteGuard: SessionWriteGuard | undefined;
+
+/** Install the ordinary Prime CLI's native writer guard, including writes from terminal input callbacks. */
+export function setSessionWriteGuard(guard: SessionWriteGuard): () => void {
+	const previous = sessionWriteGuard;
+	sessionWriteGuard = guard;
+	return () => {
+		sessionWriteGuard = previous;
+	};
+}
+
+function withNativeSessionWrite<T>(guard: SessionWriteGuard | undefined, path: string, write: () => T): T {
+	return guard ? guard(path, write) : write();
+}
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -646,7 +662,7 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 }
 
 /** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+export function loadEntriesFromFile(filePath: string, repairGuard?: SessionWriteGuard): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
@@ -689,7 +705,11 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		return [];
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
+	if (pending) {
+		// A fork reads its source without admission unless the loader has to repair it.
+		if (repairGuard) return repairGuard(resolvedFilePath, () => loadEntriesFromFile(resolvedFilePath));
+		appendFileSync(resolvedFilePath, "\n");
+	}
 	return entries;
 }
 
@@ -1095,7 +1115,13 @@ export class SessionManager {
 
 	/** Switch to a different session file (used for resume and branching) */
 	setSessionFile(sessionFile: string): void {
-		this._setSessionFile(sessionFile);
+		const path = resolvePath(sessionFile);
+		const guard = this.storage ? undefined : sessionWriteGuard;
+		if (guard && !existsSync(dirname(path))) {
+			this._setSessionFile(path, null);
+			return;
+		}
+		withNativeSessionWrite(guard, path, () => this._setSessionFile(path));
 	}
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[] | null): void {
@@ -1109,14 +1135,14 @@ export class SessionManager {
 				this.newSession();
 				this.sessionFile = path;
 				if (entries) {
-					this._rewriteFile();
+					this._rewriteFile(undefined);
 					this.flushed = true;
 				}
 			}
 			return;
 		}
 		this.sessionFile = resolvePath(sessionFile);
-		if (existsSync(this.sessionFile)) {
+		if (preloadedFileEntries !== null && existsSync(this.sessionFile)) {
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
 
 			// If file was empty, initialize it with a valid session header. If it was
@@ -1128,7 +1154,7 @@ export class SessionManager {
 				}
 				this.newSession();
 				this.sessionFile = explicitPath;
-				this._rewriteFile();
+				this._rewriteFile(undefined);
 				this.flushed = true;
 				return;
 			}
@@ -1183,7 +1209,8 @@ export class SessionManager {
 			this.sessionId = header.id;
 
 			if (migrated) {
-				this._rewriteFile();
+				// Native callers hold the same guard from the load through this migration.
+				this._rewriteFile(undefined);
 			}
 		} else {
 			this.newSession(options);
@@ -1214,31 +1241,34 @@ export class SessionManager {
 		}
 	}
 
-	private _rewriteFile(mode: "create" | "replace" = "replace"): void {
+	private _rewriteFile(guard: SessionWriteGuard | undefined, mode: "create" | "replace" = "replace"): void {
 		if (!this.persist || !this.sessionFile) return;
 		if (this.storage) {
 			this.storage.rewrite(this.sessionFile, this.fileEntries, mode);
 			return;
 		}
-		mkdirSync(dirname(this.sessionFile), { recursive: true });
-		// Opening the session itself with "w" would empty it before a write that can fail.
-		const exists = existsSync(this.sessionFile);
-		const target = exists ? realpathSync(this.sessionFile) : this.sessionFile;
-		const temporary = join(dirname(target), `${randomUUID()}.tmp`);
-		try {
-			const fd = openSync(temporary, "wx");
+		const file = this.sessionFile;
+		mkdirSync(dirname(file), { recursive: true });
+		withNativeSessionWrite(guard, file, () => {
+			// Opening the session itself with "w" would empty it before a write that can fail.
+			const exists = existsSync(file);
+			const target = exists ? realpathSync(file) : file;
+			const temporary = join(dirname(target), `${randomUUID()}.tmp`);
 			try {
-				if (exists) fchmodSync(fd, statSync(target).mode);
-				for (const entry of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+				const fd = openSync(temporary, "wx");
+				try {
+					if (exists) fchmodSync(fd, statSync(target).mode);
+					for (const entry of this.fileEntries) {
+						writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+					}
+				} finally {
+					closeSync(fd);
 				}
+				renameSync(temporary, target);
 			} finally {
-				closeSync(fd);
+				rmSync(temporary, { force: true });
 			}
-			renameSync(temporary, target);
-		} finally {
-			rmSync(temporary, { force: true });
-		}
+		});
 	}
 
 	isPersisted(): boolean {
@@ -1295,12 +1325,18 @@ export class SessionManager {
 			}
 			return;
 		}
+		const file = this.sessionFile;
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
-			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const sessionFile = this.sessionFile;
+			mkdirSync(dirname(file), { recursive: true });
+		}
+		withNativeSessionWrite(sessionWriteGuard, file, () => {
+			if (this.flushed) {
+				appendSessionLine(file, JSON.stringify(entry));
+				return;
+			}
 			// Outside the try: a file that "wx" refuses to create is not ours to remove.
-			const fd = openSync(sessionFile, "wx");
+			const fd = openSync(file, "wx");
 			try {
 				try {
 					for (const e of this.fileEntries) {
@@ -1310,17 +1346,15 @@ export class SessionManager {
 					closeSync(fd);
 				}
 			} catch (error) {
-				undoFailedWrite(error, () => rmSync(sessionFile, { force: true }), sessionFile);
+				undoFailedWrite(error, () => rmSync(file, { force: true }), file);
 			}
 			this.flushed = true;
-		} else {
-			appendSessionLine(this.sessionFile, JSON.stringify(entry));
-		}
+		});
 	}
 
 	/** Force a durable snapshot, including setup-only state. */
 	flushStorage(): void {
-		this._rewriteFile(this.flushed ? "replace" : "create");
+		this._rewriteFile(sessionWriteGuard, this.flushed ? "replace" : "create");
 		if (this.persist && this.sessionFile) this.flushed = true;
 	}
 
@@ -1783,7 +1817,6 @@ export class SessionManager {
 		}
 		const fromId = this.leafId ?? "root";
 		const id = this._createEntryId();
-		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id,
@@ -1894,7 +1927,7 @@ export class SessionManager {
 
 			// Use the same rule as _persist(): write now if the branched path already
 			// has a conversation, otherwise let _persist() create the file later.
-			if (writeNow && !this.storage) this._rewriteFile();
+			if (writeNow && !this.storage) this._rewriteFile(sessionWriteGuard);
 			this.flushed = writeNow;
 
 			return newSessionFile;
@@ -1953,22 +1986,30 @@ export class SessionManager {
 			const dir = sessionDir || (pathsEqual(directory, sessionLocation(cwd).path) ? undefined : directory);
 			return new SessionManager(cwd, dir, resolvedPath, true, undefined, entries ?? null, storage);
 		}
-		let header: SessionHeader | null = null;
-		let preloadedFileEntries: FileEntry[] | undefined;
-		if (cwdOverride === undefined && existsSync(resolvedPath)) {
-			try {
-				header = readSessionHeader(resolvedPath);
-			} catch (error) {
-				if (!(error instanceof SessionHeaderScanLimitError)) throw error;
-				// The bounded scan is only a discovery optimization. A full load remains
-				// authoritative for legacy files with very large headers or prefixes.
-				preloadedFileEntries = loadEntriesFromFile(resolvedPath);
-				const firstEntry = preloadedFileEntries[0];
-				header = firstEntry?.type === "session" ? firstEntry : null;
-			}
+		const guard = sessionWriteGuard;
+		if (guard && !existsSync(dirname(resolvedPath))) {
+			// Keep lazy directory creation without falling through to an unguarded load if a worker creates it.
+			const cwd = cwdOverride ?? process.cwd();
+			return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, null);
 		}
-		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-		return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
+		return withNativeSessionWrite(guard, resolvedPath, () => {
+			let header: SessionHeader | null = null;
+			let preloadedFileEntries: FileEntry[] | undefined;
+			if (cwdOverride === undefined && existsSync(resolvedPath)) {
+				try {
+					header = readSessionHeader(resolvedPath);
+				} catch (error) {
+					if (!(error instanceof SessionHeaderScanLimitError)) throw error;
+					// The bounded scan is only a discovery optimization. A full load remains
+					// authoritative for legacy files with very large headers or prefixes.
+					preloadedFileEntries = loadEntriesFromFile(resolvedPath);
+					const firstEntry = preloadedFileEntries[0];
+					header = firstEntry?.type === "session" ? firstEntry : null;
+				}
+			}
+			const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
+			return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
+		});
 	}
 
 	/**
@@ -1983,7 +2024,12 @@ export class SessionManager {
 			return new SessionManager(cwd, sessionDir, recent?.path, true, undefined, undefined, storage);
 		}
 		const mostRecent = findMostRecentSession(dir, layout === "flat" ? cwd : undefined);
-		return new SessionManager(cwd, sessionDir, mostRecent ?? undefined, true);
+		if (!mostRecent) return new SessionManager(cwd, sessionDir, undefined, true);
+		return withNativeSessionWrite(
+			sessionWriteGuard,
+			mostRecent,
+			() => new SessionManager(cwd, sessionDir, mostRecent, true),
+		);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
@@ -2008,7 +2054,7 @@ export class SessionManager {
 		const resolvedTargetCwd = resolvePath(targetCwd);
 		const sourceEntries = options?.storage
 			? (options.storage.read(resolvedSourcePath) ?? [])
-			: loadEntriesFromFile(resolvedSourcePath);
+			: loadEntriesFromFile(resolvedSourcePath, sessionWriteGuard);
 		if (sourceEntries.length === 0) {
 			throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
 		}
@@ -2059,21 +2105,23 @@ export class SessionManager {
 				options.storage,
 			);
 		}
-		// Write the header and all non-header entries through one fd. Reopening the file per entry
-		// is slow where open/close is expensive (e.g. filesystem security monitors).
-		const fd = openSync(newSessionFile, "wx");
-		try {
-			writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
-			for (const entry of sourceEntries) {
-				if (entry.type !== "session") {
-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+		return withNativeSessionWrite(sessionWriteGuard, newSessionFile, () => {
+			// Write the header and all non-header entries through one fd. Reopening the file per entry
+			// is slow where open/close is expensive (e.g. filesystem security monitors).
+			const fd = openSync(newSessionFile, "wx");
+			try {
+				writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
+				for (const entry of sourceEntries) {
+					if (entry.type !== "session") {
+						writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+					}
 				}
+			} finally {
+				closeSync(fd);
 			}
-		} finally {
-			closeSync(fd);
-		}
 
-		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
+			return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
+		});
 	}
 
 	/**

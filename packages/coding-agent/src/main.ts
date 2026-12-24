@@ -84,6 +84,7 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore, type ProjectTrustUpdate } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
+import { withCliResolvedLocations } from "./locations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -618,6 +619,8 @@ export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 	/** Already consumed by the outer CLI. */
 	agentDirFlag?: string;
+	/** Executable entry points only: keep locations visible outside the startup async scope. */
+	useCliLocationFallback?: boolean;
 }
 
 /** Resolve symlinks in the existing prefix of a configuration folder that may not exist yet. */
@@ -684,7 +687,8 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		sessionDirFlag: parsed.sessionDir,
 		mcpConfigAccess: args[0] === "mcp" && (args[1] === "add" || args[1] === "remove") ? "write" : undefined,
 	});
-	return withResolvedLocations(locations, () =>
+	const bindLocations = options?.useCliLocationFallback ? withCliResolvedLocations : withResolvedLocations;
+	return bindLocations(locations, () =>
 		runMain(args, parsed, cwd, locations, extensionFactories, programResumeToken, offlineMode),
 	);
 }

@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
 import { protocol } from "../../src/daemon/protocol.ts";
@@ -25,6 +26,13 @@ export async function wire(path: string) {
 				socket.write(`${JSON.stringify({ type: "command", id, protocol, requires, command, locations })}\n`);
 			},
 			close,
+			pause: () => socket.pause(),
+			resume: () => socket.resume(),
+			async end() {
+				const closed = once(socket, "close");
+				socket.end();
+				await closed;
+			},
 		};
 	} catch (error) {
 		close();

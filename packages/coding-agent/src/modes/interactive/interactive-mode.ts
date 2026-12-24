@@ -74,7 +74,11 @@ import {
 	parseSkillBlock,
 	resolveTreeNavigationTarget,
 } from "../../core/agent-session.ts";
-import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+import {
+	type AgentSessionRuntime,
+	SessionImportFileNotFoundError,
+	SessionReplacementRefusedError,
+} from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import {
 	CACHE_TTL_MS,
@@ -2203,6 +2207,10 @@ export class InteractiveMode {
 						}
 						return { cancelled: result.cancelled };
 					} catch (error: unknown) {
+						if (error instanceof SessionReplacementRefusedError) {
+							this.showError(`Failed to fork session: ${error.message}`);
+							return { cancelled: true };
+						}
 						return this.handleFatalRuntimeError("Failed to fork session", error);
 					}
 				},
@@ -2334,6 +2342,19 @@ export class InteractiveMode {
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
+	}
+
+	private async recoverSessionReplacementRefusal<T>(
+		prefix: string,
+		replace: () => Promise<T>,
+	): Promise<T | { cancelled: true }> {
+		try {
+			return await replace();
+		} catch (error: unknown) {
+			if (!(error instanceof SessionReplacementRefusedError)) throw error;
+			this.showError(`${prefix}: ${error.message}`);
+			return { cancelled: true };
+		}
 	}
 
 	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
@@ -3423,7 +3444,7 @@ export class InteractiveMode {
 	}
 
 	private setupEditorSubmitHandler(): void {
-		this.defaultEditor.onSubmit = async (text: string) => {
+		const submit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
 
@@ -3456,8 +3477,10 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
-				await this.handleImportCommand(text);
-				this.editor.setText("");
+				await this.recoverSessionReplacementRefusal("Failed to import session", async () => {
+					await this.handleImportCommand(text);
+					this.editor.setText("");
+				});
 				return;
 			}
 			if (text === "/share") {
@@ -3623,6 +3646,8 @@ export class InteractiveMode {
 			}
 			this.editor.addToHistory?.(text);
 		};
+		this.defaultEditor.onSubmit = (text) =>
+			submit(text).catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
 	private subscribeToAgent(): void {
@@ -4842,13 +4867,17 @@ export class InteractiveMode {
 	}
 
 	private cycleThinkingLevel(): void {
-		const newLevel = this.session.cycleThinkingLevel();
-		if (newLevel === undefined) {
-			this.showStatus("Current model does not support thinking");
-		} else {
-			this.footer.invalidate();
-			this.updateEditorBorderColor();
-			this.showStatus(`Thinking level: ${newLevel}`);
+		try {
+			const newLevel = this.session.cycleThinkingLevel();
+			if (newLevel === undefined) {
+				this.showStatus("Current model does not support thinking");
+			} else {
+				this.footer.invalidate();
+				this.updateEditorBorderColor();
+				this.showStatus(`Thinking level: ${newLevel}`);
+			}
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
 
@@ -5230,6 +5259,17 @@ export class InteractiveMode {
 	private showSettingsSelector(): void {
 		this.showSelector((done) => {
 			let selector: SettingsSelectorComponent | undefined;
+			const applyCurrentModelThinkingLevel = (provider: string, modelId: string, level: ThinkingLevel) => {
+				const current = this.session.model;
+				if (current?.provider !== provider || current.id !== modelId) return;
+				try {
+					this.session.setThinkingLevel(level);
+					this.footer.invalidate();
+					this.updateEditorBorderColor();
+				} catch (error) {
+					this.showError(error instanceof Error ? error.message : String(error));
+				}
+			};
 			const defaultProvider = this.settingsManager.getDefaultProvider();
 			const defaultModelId = this.settingsManager.getDefaultModel();
 			const defaultModel = defaultProvider && defaultModelId ? `${defaultProvider}/${defaultModelId}` : "not set";
@@ -5332,24 +5372,12 @@ export class InteractiveMode {
 					},
 					onModelThinkingLevelChange: (provider, modelId, level) => {
 						this.settingsManager.setModelThinkingLevel(provider, modelId, level);
-						// If the override is for the current model, apply it to the session too
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							this.session.setThinkingLevel(level);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
+						applyCurrentModelThinkingLevel(provider, modelId, level);
 					},
 					onModelThinkingLevelRemove: (provider, modelId) => {
 						this.settingsManager.removeModelThinkingLevel(provider, modelId);
-						// If the override was for the current model, revert to global default
-						const current = this.session.model;
-						if (current && current.provider === provider && current.id === modelId) {
-							const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
-							this.session.setThinkingLevel(globalDefault);
-							this.footer.invalidate();
-							this.updateEditorBorderColor();
-						}
+						const globalDefault = this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
+						applyCurrentModelThinkingLevel(provider, modelId, globalDefault);
 					},
 					onThemeChange: (themeSetting) => {
 						this.settingsManager.setTheme(themeSetting);
@@ -6011,8 +6039,14 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 				(entryId, label) => {
-					this.sessionManager.appendLabelChange(entryId, label);
-					this.ui.requestRender();
+					try {
+						this.sessionManager.appendLabelChange(entryId, label);
+						this.ui.requestRender();
+						return true;
+					} catch (error) {
+						this.showError(error instanceof Error ? error.message : String(error));
+						return false;
+					}
 				},
 				initialSelectedId,
 				initialFilterMode,
@@ -6074,7 +6108,13 @@ export class InteractiveMode {
 		});
 	}
 
-	private async handleResumeSession(
+	private handleResumeSession(sessionPath: string, options?: Parameters<ExtensionCommandContext["switchSession"]>[1]) {
+		return this.recoverSessionReplacementRefusal("Failed to resume session", () =>
+			this.resumeSession(sessionPath, options),
+		);
+	}
+
+	private async resumeSession(
 		sessionPath: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
@@ -6090,25 +6130,32 @@ export class InteractiveMode {
 			this.showStatus("Resumed session");
 			return result;
 		} catch (error: unknown) {
+			let failure = error;
 			if (error instanceof MissingSessionCwdError) {
-				switch (await this.promptForMissingSessionCwd(error)) {
-					case "continue": {
-						const result = await this.runtimeHost.switchSession(sessionPath, {
-							cwdOverride: error.issue.fallbackCwd,
-							withSession: options?.withSession,
-							projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-						});
-						if (!result.cancelled) this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
-						return result;
+				const choice = await this.promptForMissingSessionCwd(error);
+				try {
+					switch (choice) {
+						case "continue": {
+							const result = await this.runtimeHost.switchSession(sessionPath, {
+								cwdOverride: error.issue.fallbackCwd,
+								withSession: options?.withSession,
+								projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+							});
+							if (!result.cancelled) this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
+							return result;
+						}
+						case "fork":
+							return await this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
+						case undefined:
+							this.showStatus("Resume cancelled");
+							return { cancelled: true };
 					}
-					case "fork":
-						return this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
-					case undefined:
-						this.showStatus("Resume cancelled");
-						return { cancelled: true };
+				} catch (error) {
+					failure = error;
 				}
 			}
-			return this.handleFatalRuntimeError("Failed to resume session", error);
+			if (failure instanceof SessionReplacementRefusedError) throw failure;
+			return this.handleFatalRuntimeError("Failed to resume session", failure);
 		}
 	}
 
@@ -6118,7 +6165,15 @@ export class InteractiveMode {
 		cwd: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir());
+		const sessionDir = this.sessionManager.getCustomSessionDir();
+		let fork: SessionManager;
+		try {
+			fork = SessionManager.forkFrom(sourcePath, cwd, sessionDir);
+		} catch (error: unknown) {
+			throw new SessionReplacementRefusedError(error instanceof Error ? error.message : String(error), {
+				cause: error,
+			});
+		}
 		const forkPath = fork.getSessionFile()!;
 		const result = await this.runtimeHost.switchSession(forkPath, {
 			withSession: options?.withSession,
@@ -6933,28 +6988,35 @@ export class InteractiveMode {
 			}
 			this.showStatus(`Session imported from: ${inputPath}`);
 		} catch (error: unknown) {
+			let failure = error;
 			if (error instanceof MissingSessionCwdError) {
-				switch (await this.promptForMissingSessionCwd(error)) {
-					case "continue": {
-						const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
-						this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
-						return;
+				const choice = await this.promptForMissingSessionCwd(error);
+				try {
+					switch (choice) {
+						case "continue": {
+							const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
+							this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
+							return;
+						}
+						case "fork": {
+							const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
+							if (result.cancelled) this.showStatus("Import cancelled");
+							return;
+						}
+						case undefined:
+							this.showStatus("Import cancelled");
+							return;
 					}
-					case "fork": {
-						const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
-						if (result.cancelled) this.showStatus("Import cancelled");
-						return;
-					}
-					case undefined:
-						this.showStatus("Import cancelled");
-						return;
+				} catch (error) {
+					failure = error;
 				}
 			}
-			if (error instanceof SessionImportFileNotFoundError) {
-				this.showError(`Failed to import session: ${error.message}`);
+			if (failure instanceof SessionImportFileNotFoundError) {
+				this.showError(`Failed to import session: ${failure.message}`);
 				return;
 			}
-			await this.handleFatalRuntimeError("Failed to import session", error);
+			if (failure instanceof SessionReplacementRefusedError) throw failure;
+			await this.handleFatalRuntimeError("Failed to import session", failure);
 		}
 	}
 
@@ -7380,8 +7442,8 @@ export class InteractiveMode {
 			);
 
 			// Record the result in session
-			this.session.recordBashResult(command, result, { excludeFromContext });
 			this.bashComponent = undefined;
+			this.session.recordBashResult(command, result, { excludeFromContext });
 			this.ui.requestRender();
 			return;
 		}

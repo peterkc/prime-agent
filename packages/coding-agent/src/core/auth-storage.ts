@@ -10,6 +10,7 @@ import lockfile from "proper-lockfile";
 import { setTimeout as sleep } from "timers/promises";
 import { getAuthPath } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
+import { resolveTarget, writeFileAtomicSync } from "../utils/atomic-file.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
@@ -33,8 +34,9 @@ type LockResult<T> = {
 	next?: string;
 };
 
-// The mode applies only on creation so administrator-managed modes and ACLs remain intact.
 const AUTH_FILE_WRITE_OPTIONS = { encoding: "utf-8", mode: 0o600 } as const;
+// proper-lockfile decides whether to reclaim a lock using the acquirer's stale limit.
+const AUTH_LOCK_STALE_MS = 30_000;
 
 type AuthFileReload = {
 	controller: AbortController;
@@ -59,10 +61,12 @@ export interface AuthStorageBackend {
 }
 
 export class FileAuthStorageBackend implements AuthStorageBackend {
-	private authPath: string;
+	private readonly authPath: string;
+	private readonly publication: "in-place" | "atomic";
 
-	constructor(authPath: string = getAuthPath()) {
+	constructor(authPath: string = getAuthPath(), publication: "in-place" | "atomic" = "in-place") {
 		this.authPath = normalizePath(authPath);
+		this.publication = publication;
 	}
 
 	private ensureParentDir(): void {
@@ -73,8 +77,19 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	private ensureFileExists(): void {
-		if (!existsSync(this.authPath)) {
-			writeFileSync(this.authPath, "{}", AUTH_FILE_WRITE_OPTIONS);
+		if (existsSync(this.authPath)) return;
+		try {
+			writeFileSync(resolveTarget(this.authPath), "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+
+	private write(data: string, beforeRename?: () => void): void {
+		if (this.publication === "atomic") {
+			writeFileAtomicSync(this.authPath, data, { mode: AUTH_FILE_WRITE_OPTIONS.mode, beforeRename });
+		} else {
+			writeFileSync(this.authPath, data, AUTH_FILE_WRITE_OPTIONS);
 		}
 	}
 
@@ -84,7 +99,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		for (let attempt = 1; ; attempt++) {
 			try {
 				// Lock the resolved file so symlinked aliases of auth.json share one lock (#11655).
-				return lockfile.lockSync(path);
+				return lockfile.lockSync(path, { stale: AUTH_LOCK_STALE_MS });
 			} catch (error) {
 				if (!getRetryableLockErrorCode(error) || attempt === maxAttempts) throw error;
 				const start = Date.now();
@@ -105,7 +120,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
 			const { result, next } = fn(current);
 			if (next !== undefined) {
-				writeFileSync(this.authPath, next, AUTH_FILE_WRITE_OPTIONS);
+				this.write(next);
 			}
 			return result;
 		} finally {
@@ -119,9 +134,8 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		signal: AbortSignal | undefined,
 		onCompromised: (error: Error) => void,
 	): Promise<() => Promise<void>> {
-		const staleMs = 30_000;
 		const maxDelayMs = 2_000;
-		const deadline = Date.now() + staleMs;
+		const deadline = Date.now() + AUTH_LOCK_STALE_MS;
 		let retry = 0;
 		let epermRetries = 0;
 		while (true) {
@@ -131,7 +145,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 				// Lock the resolved file so symlinked aliases of auth.json share one lock (#11655).
 				release = await lockfile.lock(this.authPath, {
 					retries: 0,
-					stale: staleMs,
+					stale: AUTH_LOCK_STALE_MS,
 					onCompromised,
 				});
 			} catch (error) {
@@ -186,7 +200,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 			throwIfCompromised();
 			options?.signal?.throwIfAborted();
 			if (next !== undefined) {
-				writeFileSync(this.authPath, next, AUTH_FILE_WRITE_OPTIONS);
+				this.write(next, throwIfCompromised);
 			}
 			throwIfCompromised();
 			return result;
@@ -348,7 +362,7 @@ export class AuthStorage implements CredentialStore {
 
 	static create(authPath: string = getAuthPath()): AuthStorage {
 		const normalizedAuthPath = normalizePath(authPath);
-		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
+		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath, "atomic"), normalizedAuthPath);
 	}
 
 	static fromStorage(storage: AuthStorageBackend): AuthStorage {

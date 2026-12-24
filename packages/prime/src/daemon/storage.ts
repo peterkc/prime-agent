@@ -100,7 +100,14 @@ export class DaemonStorage implements SessionStorageBackend {
 		mkdirSync(path, { recursive: true, mode: 0o700 });
 	}
 
-	createHeader(cwd: string, sessionId: string, depth: number, maxDepth?: number, parentSession?: string): void {
+	createHeader(
+		cwd: string,
+		sessionId: string,
+		depth: number,
+		maxDepth?: number,
+		parentSession?: string,
+		entries: readonly SessionEntry[] = [],
+	): void {
 		const header = {
 			type: "session" as const,
 			version: CURRENT_SESSION_VERSION,
@@ -111,7 +118,7 @@ export class DaemonStorage implements SessionStorageBackend {
 			rlmDepth: depth,
 			rlmMaxDepth: maxDepth,
 		};
-		this.rewrite(this.lease.sessionPath, [header], "create");
+		this.rewrite(this.lease.sessionPath, [header, ...entries], "create");
 	}
 
 	read(path: string): FileEntry[] | undefined {

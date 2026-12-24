@@ -212,6 +212,10 @@ export class DaemonInput implements SessionInputController {
 	private lease?: SessionLease;
 	private epoch = 0;
 	private lastStopEpoch = 0;
+	private readonly onSuspend?: () => void;
+	constructor(onSuspend?: () => void) {
+		this.onSuspend = onSuspend;
+	}
 	bind(port: SessionInputPort) {
 		this.port = port;
 	}
@@ -236,6 +240,9 @@ export class DaemonInput implements SessionInputController {
 		const raw = readHeldFile(lease);
 		const items = raw === undefined ? [] : decodeHeldInputs(raw).items;
 		writeHeldFile(lease, paused ? items : items.map(({ paused: _paused, ...item }) => item), paused);
+	}
+	get busy(): boolean {
+		return this.port.busy() || this.running !== undefined || this.queue.some((action) => action.preparingResume);
 	}
 	get queuedCount(): number {
 		return this.queue.length;
@@ -417,6 +424,7 @@ export class DaemonInput implements SessionInputController {
 		}
 	}
 	suspend(reason: "restart" | "user-stop" | "abort" | "dispose") {
+		this.onSuspend?.();
 		if (reason === "abort") return;
 		this.epoch++;
 		if (reason === "user-stop") {

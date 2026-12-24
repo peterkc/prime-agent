@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { existsSync, unlinkSync } from "node:fs";
 import {
 	type Component,
 	Container,
@@ -13,7 +12,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
-import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.ts";
+import { type SessionInfo, type SessionListProgress, sessionWriteGuard } from "../../../core/session-manager.ts";
 import { canonicalizePath, getPathComparisonKey, shortenHomePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -671,9 +670,7 @@ type SessionsLoader = (onProgress?: SessionListProgress, signal?: AbortSignal) =
 /**
  * Delete a session file, trying the `trash` CLI first, then falling back to unlink
  */
-async function deleteSessionFile(
-	sessionPath: string,
-): Promise<{ ok: boolean; method: "trash" | "unlink"; error?: string }> {
+function deleteSessionFile(sessionPath: string): { ok: boolean; method: "trash" | "unlink"; error?: string } {
 	// Try `trash` first (if installed)
 	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
 	const trashResult = spawnSync("trash", trashArgs, { encoding: "utf-8" });
@@ -698,7 +695,7 @@ async function deleteSessionFile(
 
 	// Fallback to permanent deletion
 	try {
-		await unlink(sessionPath);
+		unlinkSync(sessionPath);
 		return { ok: true, method: "unlink" };
 	} catch (err) {
 		const unlinkError = err instanceof Error ? err.message : String(err);
@@ -864,7 +861,15 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 		// Handle session deletion
 		this.sessionList.onDeleteSession = async (sessionPath: string) => {
-			const result = await deleteSessionFile(sessionPath);
+			let result: ReturnType<typeof deleteSessionFile>;
+			try {
+				result = sessionWriteGuard
+					? sessionWriteGuard(sessionPath, () => deleteSessionFile(sessionPath))
+					: deleteSessionFile(sessionPath);
+			} catch (error) {
+				this.sessionList.onError?.(`Failed to delete: ${error instanceof Error ? error.message : String(error)}`);
+				return;
+			}
 
 			if (result.ok) {
 				if (this.currentSessions) {
@@ -957,6 +962,8 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
+		} catch (error) {
+			this.sessionList.onError?.(`Failed to rename: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			this.exitRenameMode();
 		}

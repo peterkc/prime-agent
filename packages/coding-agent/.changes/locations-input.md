@@ -1,0 +1,1 @@
+- Fixed session and project location selection after interactive or RPC input.

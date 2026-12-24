@@ -17,6 +17,7 @@ import {
 	makeConfiguredSelfUpdateCommand,
 } from "../src/config.ts";
 import * as publicApi from "../src/index.ts";
+import { withCliResolvedLocations } from "../src/locations.ts";
 
 const execPathDescriptor = Object.getOwnPropertyDescriptor(process, "execPath");
 const originalPath = process.env.PATH;
@@ -850,6 +851,44 @@ describe("the location resolver", () => {
 				layout: "flat",
 				path: join(cwd, env ?? (source === "project settings" ? "local" : "chosen")),
 			});
+	});
+
+	test.each(["returns", "throws"] as const)(
+		"#471: executable locations are restored when the run %s",
+		async (ending) => {
+			const baseline = config.resolveLocations().sessionRoot;
+			const selected = config.resolveLocations({ sessionDirFlag: join(tempDir!, "cli-sessions") });
+			const release = Promise.withResolvers<void>();
+			const running = withCliResolvedLocations(selected, async () => {
+				await release.promise;
+				if (ending === "throws") throw new Error("fixture failure");
+			});
+			try {
+				expect(config.getSessionRoot()).toBe(selected.sessionRoot);
+			} finally {
+				release.resolve();
+				if (ending === "throws") await expect(running).rejects.toThrow("fixture failure");
+				else await running;
+			}
+			expect(config.getSessionRoot()).toEqual(baseline);
+		},
+	);
+
+	test("#471: a nested SDK session uses its own locations while a CLI fallback is active", async () => {
+		const cwd = join(tempDir!, "work");
+		mkdirSync(cwd);
+		const cli = config.resolveLocations({ sessionDirFlag: join(tempDir!, "cli-sessions") });
+		const sdk = config.resolveLocations({ agentDir: join(tempDir!, "sdk-agent") });
+		const expected = config.resolveSessionLocation(sdk, cwd);
+		await withCliResolvedLocations(cli, async () => {
+			const { session } = await publicApi.createAgentSession({ cwd, agentDir: sdk.agent.path });
+			try {
+				expect(session.sessionManager.getSessionDir()).toBe(expected.path);
+				expect(config.getSessionRoot()).toBe(cli.sessionRoot);
+			} finally {
+				session.dispose();
+			}
+		});
 	});
 
 	test("refuses a winning settings directory that names a file", () => {

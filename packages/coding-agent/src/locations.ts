@@ -80,12 +80,19 @@ export interface ResolvedLocations {
 	readonly files: Readonly<Record<AgentLocation, SelectedLocation>>;
 }
 
-const locationsScope = new AsyncLocalStorage<{
+interface LocationScope {
 	readonly locations: ResolvedLocations;
 	readonly sessionSetting: string | null | undefined;
 	readonly projectPaths: Map<string, string>;
 	readonly sessions: Map<string, SessionLocation>;
-}>();
+}
+
+const locationsScope = new AsyncLocalStorage<LocationScope>();
+let cliLocationScope: LocationScope | undefined;
+
+function currentLocationScope(): LocationScope | undefined {
+	return locationsScope.getStore() ?? cliLocationScope;
+}
 
 /** Bind locations for a CLI, SDK, or worker callback. A null session setting records that the daemon saw no setting. */
 export function withResolvedLocations<T>(
@@ -98,6 +105,19 @@ export function withResolvedLocations<T>(
 		(sessionSetting === undefined || current.sessionSetting === sessionSetting)
 		? use()
 		: locationsScope.run({ locations, sessionSetting, projectPaths: new Map(), sessions: new Map() }, use);
+}
+
+/** Keep the executable's exact location scope available to input and other callbacks outside its async context. */
+export function withCliResolvedLocations<T>(locations: ResolvedLocations, use: () => Promise<T>): Promise<T> {
+	return withResolvedLocations(locations, async () => {
+		const previous = cliLocationScope;
+		cliLocationScope = locationsScope.getStore();
+		try {
+			return await use();
+		} finally {
+			cliLocationScope = previous;
+		}
+	});
 }
 
 function projectSelector(): SelectedLocation {
@@ -161,7 +181,7 @@ export function resolveLocations(
 		mcpConfigAccess?: "write";
 	} = {},
 ): ResolvedLocations {
-	const current = locationsScope.getStore()?.locations;
+	const current = currentLocationScope()?.locations;
 	if (
 		current &&
 		options.sessionDirFlag === undefined &&
@@ -240,7 +260,7 @@ export function locationEnvironment(locations: ResolvedLocations): NodeJS.Proces
 
 /** Only a user-selected settings file can supply a global session root. Workers keep the accepted selector. */
 export function readSelectedSettingsSessionDir(settings: SelectedLocation): string | undefined {
-	const scope = locationsScope.getStore();
+	const scope = currentLocationScope();
 	if (scope?.locations.files.settings === settings && scope.sessionSetting !== undefined) {
 		return scope.sessionSetting ?? undefined;
 	}
@@ -271,7 +291,7 @@ export function resolveSessionLocation(
 	selectedSessionDir = () => readSelectedSettingsSessionDir(locations.files.settings),
 ): SessionLocation {
 	const selected = chooseSessionLocation(locations.sessionRoot, cwd, trustedProjectSessionDir, selectedSessionDir);
-	const scope = locationsScope.getStore();
+	const scope = currentLocationScope();
 	if (scope?.locations === locations) scope.sessions.set(resolve(cwd), selected);
 	return selected;
 }
@@ -312,25 +332,22 @@ export function projectSessionLocation(root: SessionLocation, cwd: string): Sess
 }
 
 function selectedAgentFile(key: AgentLocation, agentDir: string): string {
-	const current = locationsScope.getStore()?.locations;
+	const current = currentLocationScope()?.locations;
 	return (current?.agent.path === agentDir ? current.files[key] : selectAgentPath(key, agentDir)).path;
 }
 
 export function getDaemonSocket(flag?: string): string {
-	const scoped = locationsScope.getStore()?.locations.daemonSocket;
+	const scoped = currentLocationScope()?.locations.daemonSocket;
 	return flag === undefined && scoped ? scoped.path : selectDaemonSocket(getProductHome(), flag).path;
 }
 
 export function getChangelogVersionsPath(): string {
-	return (
-		locationsScope.getStore()?.locations.changelogVersions ?? defaultLocation("changelogVersions", getProductHome())
-	);
+	return currentLocationScope()?.locations.changelogVersions ?? defaultLocation("changelogVersions", getProductHome());
 }
 
 export function getAgentDir(): string {
 	return (
-		locationsScope.getStore()?.locations.agent.path ??
-		selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory").path
+		currentLocationScope()?.locations.agent.path ?? selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory").path
 	);
 }
 
@@ -341,13 +358,13 @@ export function getHomeAgentDir(): string {
 /** The home for pi-agent's private state, never the shared agent folder. */
 export function getProductHome(): string {
 	return (
-		locationsScope.getStore()?.locations.product.path ??
+		currentLocationScope()?.locations.product.path ??
 		selectedPath(ENV_PRODUCT_HOME, defaultLocation("product"), "directory").path
 	);
 }
 
 export function getProjectConfigDir(cwd: string): string {
-	const scope = locationsScope.getStore();
+	const scope = currentLocationScope();
 	if (!scope) return resolveProjectLocation(projectSelector(), cwd);
 	const cached = scope.projectPaths.get(cwd);
 	if (cached !== undefined) return cached;
@@ -374,7 +391,7 @@ export function getMcpConfigPath(agentDir = getAgentDir()): string {
 
 export function getKernelVenv(): string {
 	return (
-		locationsScope.getStore()?.locations.kernelVenv.path ??
+		currentLocationScope()?.locations.kernelVenv.path ??
 		selectedPath(`${ENV_PREFIX}_KERNEL_VENV`, defaultLocation("kernelVenv", getProductHome()), "directory").path
 	);
 }
@@ -401,14 +418,14 @@ export function getSessionDirOverride(): string | undefined {
 }
 
 export function getSessionRoot(): SessionLocation {
-	return locationsScope.getStore()?.locations.sessionRoot ?? selectSessionRoot(getProductHome());
+	return currentLocationScope()?.locations.sessionRoot ?? selectSessionRoot(getProductHome());
 }
 
 /** Without a project cwd, choose the global root for all-sessions discovery. */
 export function getSessionLocation(cwd?: string): SessionLocation {
 	const sessionRoot = getSessionRoot();
 	if (sessionRoot.layout === "flat") return sessionRoot;
-	const scope = locationsScope.getStore();
+	const scope = currentLocationScope();
 	if (scope && cwd !== undefined) {
 		const selected = scope.sessions.get(resolve(cwd));
 		if (selected) return selected;

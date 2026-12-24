@@ -1,0 +1,5 @@
+- Added `pi-agent daemon attach ID_OR_NAME` to view a hosted session and send prompts without starting a local session.
+- Added new, resume, fork, import, and rename commands to attached windows. Attached import opens the original JSONL file in place without copying it.
+- Added `pi-agent daemon delete ID` to remove a detached, childless root created by the selected daemon, including its shared mesh records.
+- Added native extension dialogs to attached windows, including questionnaire submission and Defer.
+- Restored a hosted session's saved model and thinking level on restart and resume, including sessions with no messages. When the saved model is unavailable, the attached window names the model used instead.

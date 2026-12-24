@@ -1,4 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CredentialStore, createModels, type Provider } from "@earendil-works/pi-ai";
@@ -18,6 +28,7 @@ describe("AuthStorage", () => {
 	afterEach(() => {
 		if (existsSync(tempDir)) rmSync(tempDir, { recursive: true });
 		vi.restoreAllMocks();
+		syncBuiltinESMExports();
 	});
 
 	function writeAuthJson(data: Record<string, unknown>): void {
@@ -156,6 +167,117 @@ describe("AuthStorage", () => {
 		await expect(second).resolves.toEqual({ type: "api_key", key: "newer" });
 		expect(lockSpy).toHaveBeenCalledTimes(1);
 		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	test.each([15_000, 31_000])("respects the shared 30-second auth lock contract at age %i ms", (age) => {
+		writeAuthJson({});
+		const lockPath = `${authJsonPath}.lock`;
+		mkdirSync(lockPath);
+		const renewedAt = new Date(Date.now() - age);
+		fs.utimesSync(lockPath, renewedAt, renewedAt);
+		const lockMtime = statSync(lockPath).mtimeMs;
+		const lockSync = lockfile.lockSync;
+		// Exercise the real stale-lock decision once, without waiting for the normal retries.
+		vi.spyOn(lockfile, "lockSync").mockImplementationOnce((path, options) => {
+			try {
+				return lockSync(path, options);
+			} catch (cause) {
+				throw new Error("lock still held", { cause });
+			}
+		});
+		const read = () => new FileAuthStorageBackend(authJsonPath).withLock((current) => ({ result: current }));
+		if (age < 30_000) {
+			expect(read).toThrow(expect.objectContaining({ cause: expect.objectContaining({ code: "ELOCKED" }) }));
+			expect(statSync(lockPath).mtimeMs).toBe(lockMtime);
+		} else {
+			expect(read()).toBe("{}");
+			expect(existsSync(lockPath)).toBe(false);
+		}
+	});
+
+	test("keeps a login created between the missing-file check and auth initialization", () => {
+		const login = { anthropic: { type: "api_key", key: "first-login" } };
+		const exists = fs.existsSync;
+		let created = false;
+		vi.spyOn(fs, "existsSync").mockImplementation((file) => {
+			if (file !== authJsonPath || created) return exists(file);
+			created = true;
+			writeAuthJson(login);
+			return false;
+		});
+		syncBuiltinESMExports();
+		const saved = new FileAuthStorageBackend(authJsonPath).withLock((current) => ({ result: current }));
+		expect(saved).toBe(JSON.stringify(login));
+		expect(readFileSync(authJsonPath, "utf8")).toBe(JSON.stringify(login));
+	});
+
+	test.each(["sync", "async"] as const)("publishes complete auth through a symlink (%s)", async (kind) => {
+		const old = { anthropic: { type: "api_key", key: "before" } };
+		const next = { anthropic: { type: "api_key", key: "after" } };
+		writeAuthJson(old);
+		const alias = join(tempDir, "alias.json");
+		symlinkSync("auth.json", alias);
+		const held = fs.openSync(alias, "r");
+		try {
+			if (kind === "sync") {
+				new FileAuthStorageBackend(alias, "atomic").withLock(() => ({
+					result: undefined,
+					next: JSON.stringify(next),
+				}));
+			} else {
+				await AuthStorage.create(alias).modify("anthropic", async () => ({ ...next.anthropic, type: "api_key" }));
+			}
+			expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+			expect(JSON.parse(readFileSync(authJsonPath, "utf8"))).toEqual(next);
+			expect(JSON.parse(readFileSync(held, "utf8"))).toEqual(old);
+		} finally {
+			fs.closeSync(held);
+		}
+	});
+
+	test.each(["sync", "async"] as const)("creates the missing target of a symlinked auth file (%s)", async (kind) => {
+		const target = join(tempDir, "credentials.json");
+		symlinkSync("credentials.json", authJsonPath);
+		const login = { anthropic: { type: "api_key", key: "first-login" } };
+		const backend = new FileAuthStorageBackend(authJsonPath, "atomic");
+		const save = () => ({ result: undefined, next: JSON.stringify(login) });
+		if (kind === "sync") backend.withLock(save);
+		else await backend.withLockAsync(async () => save());
+		expect(JSON.parse(readFileSync(target, "utf8"))).toEqual(login);
+		expect(statSync(target).mode & 0o777).toBe(0o600);
+		expect(fs.readlinkSync(authJsonPath)).toBe("credentials.json");
+	});
+
+	test("keeps a competing first login at the target of a symlinked auth file", () => {
+		const target = join(tempDir, "credentials.json");
+		symlinkSync("credentials.json", authJsonPath);
+		const login = '{"anthropic":{"type":"api_key","key":"first-login"}}';
+		const write = fs.writeFileSync;
+		vi.spyOn(fs, "writeFileSync").mockImplementationOnce((...args) => {
+			// The competing writer creates the target before our exclusive create.
+			write(target, login, { flag: "wx", mode: 0o600 });
+			write(...args);
+		});
+		syncBuiltinESMExports();
+		const saved = new FileAuthStorageBackend(authJsonPath, "atomic").withLock((current) => ({ result: current }));
+		expect(saved).toBe(login);
+		expect(readFileSync(target, "utf8")).toBe(login);
+		expect(fs.readlinkSync(authJsonPath)).toBe("credentials.json");
+	});
+
+	test("retains auth and cleans up the temp file when replacement fails", async () => {
+		const old = { anthropic: { type: "api_key", key: "before" } };
+		writeAuthJson(old);
+		const filesBefore = fs.readdirSync(tempDir);
+		const failure = new Error("auth replacement denied");
+		vi.spyOn(fs, "renameSync").mockImplementationOnce(() => {
+			throw failure;
+		});
+		syncBuiltinESMExports();
+		const storage = AuthStorage.create(authJsonPath);
+		await expect(storage.delete("anthropic")).rejects.toBe(failure);
+		expect(readFileSync(authJsonPath, "utf8")).toBe(JSON.stringify(old));
+		expect(fs.readdirSync(tempDir)).toEqual(filesBefore);
 	});
 
 	test.skipIf(process.platform === "win32")("creates new auth files with owner-only permissions", () => {
@@ -370,6 +492,27 @@ describe("AuthStorage", () => {
 		expect(JSON.parse(readFileSync(authJsonPath, "utf8"))).toEqual({
 			anthropic: { type: "api_key", key: "stored" },
 		});
+	});
+
+	test("does not publish staged auth after the lock is compromised", async () => {
+		const old = { anthropic: { type: "api_key", key: "before" } };
+		writeAuthJson(old);
+		const filesBefore = fs.readdirSync(tempDir);
+		const compromised = new Error("auth lock lost after the temp write");
+		let loseLock: (() => void) | undefined;
+		vi.spyOn(lockfile, "lock").mockImplementationOnce(async (_path, options) => {
+			loseLock = () => options?.onCompromised?.(compromised);
+			return async () => {};
+		});
+		const write = fs.writeFileSync;
+		vi.spyOn(fs, "writeFileSync").mockImplementationOnce((...args) => {
+			write(...args);
+			loseLock?.();
+		});
+		syncBuiltinESMExports();
+		await expect(AuthStorage.create(authJsonPath).delete("anthropic")).rejects.toBe(compromised);
+		expect(readFileSync(authJsonPath, "utf8")).toBe(JSON.stringify(old));
+		expect(fs.readdirSync(tempDir)).toEqual(filesBefore);
 	});
 
 	test("pre-aborted file operations do not create the backing file or run the mutation", async () => {

@@ -17,12 +17,20 @@ import {
 import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as cotal from "../../src/daemon/cotal.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
-import { failure, request, socketPath, type WorkerRequest, workerLocationFrame } from "../../src/daemon/protocol.ts";
+import {
+	failure,
+	protocol,
+	request,
+	socketPath,
+	type WorkerRequest,
+	workerLocationFrame,
+} from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
@@ -124,9 +132,13 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"list",
 				"create",
 				"prompt",
+				"attach",
+				"extension_ui_response",
+				"move",
 				"abort",
 				"wait_for_idle",
 				"kill",
+				"delete",
 				"restart",
 				"shutdown",
 				"create_thinking",
@@ -146,6 +158,27 @@ it("advertises commands and optional features and rejects unsupported requests b
 		expect(launch).not.toHaveBeenCalled();
 	} finally {
 		c.close();
+	}
+});
+
+it("handles the complete supervisor command before a cut and discards the command without LF", async () => {
+	await start();
+	const socket = createConnection(socketPath());
+	const lines = createInterface({ input: socket });
+	const iterator = lines[Symbol.asyncIterator]();
+	try {
+		const command = (id: string, type: "list" | "shutdown") =>
+			JSON.stringify({ type: "command", id, protocol, command: { type } });
+		expect(JSON.parse((await iterator.next()).value)).toMatchObject({ type: "hello" });
+		socket.write(`${command("complete", "list")}\n${command("cut", "shutdown")}`);
+		expect(JSON.parse((await iterator.next()).value)).toMatchObject({ id: "complete", success: true });
+		const closed = once(socket, "close");
+		socket.end();
+		await closed;
+		await expect(request({ type: "list" })).resolves.toMatchObject({ sessions: [] });
+	} finally {
+		lines.close();
+		socket.destroy();
 	}
 });
 
@@ -278,6 +311,92 @@ it("clears a provisional startup name conflict without losing the real worker er
 	]);
 });
 
+it("refuses a second rename while the disconnected window's rename is pending", async () => {
+	const firstRename = Promise.withResolvers<() => void>();
+	const detached = Promise.withResolvers<void>();
+	let activeSessionId: string;
+	await start(() =>
+		childFor((child, { id, command }) => {
+			switch (command.type) {
+				case "open":
+					activeSessionId = command.descriptor.activeSessionId;
+					child.emit("message", {
+						id,
+						success: true,
+						data: { opened: true, endpoint: { activeSessionId, sessionId: "root" } },
+					});
+					return true;
+				case "attach_snapshot":
+					child.emit("message", {
+						id,
+						success: true,
+						data: {
+							bindingId: command.bindingId,
+							activeSessionId,
+							sessionId: "root",
+							history: [],
+							runActive: false,
+							dialogs: [],
+						},
+					});
+					return true;
+				case "detach":
+					detached.resolve();
+					return;
+				case "rename":
+					if (command.name !== "first title") return;
+					firstRename.resolve(() => child.emit("message", { id, success: true, data: { name: command.name } }));
+					return true;
+			}
+		}),
+	);
+	const root = await create();
+	const locations = workerLocationFrame(resolveLocations());
+	const first = await wire(socketPath());
+	const second = await wire(socketPath());
+	try {
+		first.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
+		const a = (await first.read()) as { success: boolean; data: { bindingId: string } };
+		expect(a).toMatchObject({ success: true });
+		first.send(
+			"rename",
+			{
+				type: "move",
+				activeSessionId: root.activeSessionId,
+				bindingId: a.data.bindingId,
+				operation: { type: "rename", name: "first title" },
+			},
+			["attach"],
+			locations,
+		);
+		const finish = await firstRename.promise;
+		try {
+			await first.end();
+			await detached.promise;
+			second.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
+			const b = (await second.read()) as { success: boolean; data: { bindingId: string } };
+			expect(b).toMatchObject({ success: true });
+			second.send(
+				"rename",
+				{
+					type: "move",
+					activeSessionId: root.activeSessionId,
+					bindingId: b.data.bindingId,
+					operation: { type: "rename", name: "second title" },
+				},
+				["attach"],
+				locations,
+			);
+			expect(await second.read()).toMatchObject({ id: "rename", success: false, code: "session_change_pending" });
+		} finally {
+			finish();
+		}
+	} finally {
+		first.close();
+		second.close();
+	}
+});
+
 it("refuses a conflicting explicit import name before launching a worker", async () => {
 	const launch = vi.fn(() => childFor());
 	await start(launch);
@@ -319,6 +438,10 @@ it("lists a root's child beside the canonical transcript, including through a sy
 				{ sessionId, sessionPath: childPath, parentSessionPath: path, name: "child" },
 			],
 		});
+		await expect(request({ type: "attach", activeSessionId: "child" })).rejects.toMatchObject({
+			code: "command_not_dispatched",
+			message: expect.stringContaining("No session matches"),
+		});
 		await request({ type: "kill", activeSessionId });
 	}
 });
@@ -350,9 +473,16 @@ it("lists a canonical child tree once and skips a child symlink to an ancestor",
 	} finally {
 		lease.release();
 	}
+	// An older daemon could save duplicate rows. Keep testing how that roster is listed.
+	mkdirSync(join(dir, "daemon"));
+	writeFileSync(
+		roster(),
+		JSON.stringify([
+			{ activeSessionId: "alias", cwd: dir, sessionPath: alias },
+			{ activeSessionId: "original", cwd: dir, sessionPath: path },
+		]),
+	);
 	await start();
-	await request({ type: "create", cwd: dir, sessionPath: alias });
-	await request({ type: "create", cwd: dir, sessionPath: path });
 	for (const status of [false, true]) {
 		expect(await request({ type: "list", status })).toMatchObject({
 			sessions: [{ sessionPath: alias }, { sessionPath: path }, { sessionId: children[0].sessionId, name: "child" }],

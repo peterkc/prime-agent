@@ -1,7 +1,7 @@
-import { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
+import childProcess, { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import {
+import fs, {
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -17,9 +17,11 @@ import {
 } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
+import { createInterface } from "node:readline";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -27,18 +29,22 @@ import { createSpaceAuth } from "@cotal-ai/core";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import {
 	ENV_AGENT_DIR,
+	initTheme,
 	ModelRuntime,
 	main,
 	ProjectTrustStore,
 	resolveLocations,
 	SessionManager,
+	SessionSelectorComponent,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
 import { readEnrollment } from "../src/daemon/cotal-names.ts";
+import { acquireSessionLease } from "../src/daemon/lease.ts";
 import * as daemonProtocol from "../src/daemon/protocol.ts";
+import { DaemonStorage } from "../src/daemon/storage.ts";
 import { bootstrapBroker, reserveLoopback, startBroker, writeMeshConfig } from "./daemon/fixtures.ts";
 
 const provider = "openai-codex";
@@ -566,14 +572,22 @@ function seedProject(root: string, sessionDir: string) {
 }
 
 function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: NodeJS.ProcessEnv = {}) {
+	return launchInteractiveSteps(args, selectWhen ? [[selectWhen, keys]] : [], { PI_STARTUP_BENCHMARK: "1", ...extra });
+}
+
+function launchInteractiveSteps(
+	args: string[],
+	steps: readonly (readonly [string, string])[],
+	extra: NodeJS.ProcessEnv,
+	entry = binEntry,
+) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
-import errno, os, pty, struct, sys, termios, fcntl
-prompt = sys.argv[1].encode()
-keys = sys.argv[2].encode()
+import errno, json, os, pty, struct, sys, termios, fcntl
+steps = [(prompt.encode().split(b"|"), keys.encode()) for prompt, keys in json.loads(sys.argv[1])]
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[3], sys.argv[3:])
+    os.execv(sys.argv[2], sys.argv[2:])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 rendered = b""
 try:
@@ -582,11 +596,14 @@ try:
         if not data:
             break
         sys.stdout.buffer.write(data)
-        if prompt:
+        if steps:
             rendered += data
-            if prompt in rendered:
+            if any(prompt in rendered for prompt in steps[0][0]):
+                _, keys = steps.pop(0)
+                if not keys:
+                    break
                 os.write(fd, keys)
-                prompt = b""
+                rendered = b""
 except OSError as error:
     if error.errno != errno.EIO:
         raise
@@ -596,7 +613,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(python, ["-c", terminal, selectWhen, keys, process.execPath, binEntry, ...args], {
+	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), process.execPath, entry, ...args], {
 		cwd,
 		env: {
 			PATH: process.env.PATH,
@@ -605,7 +622,6 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 			TMPDIR: dir,
 			TERM: "xterm-256color",
 			COLORTERM: "truecolor",
-			PI_STARTUP_BENCHMARK: "1",
 			...extra,
 		},
 		encoding: "utf8",
@@ -613,8 +629,751 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 	});
 }
 
+function writerEnv(sessionDir: string) {
+	const agent = join(dir, "agent");
+	seedModel(agent);
+	put(join(agent, "settings.json"), '{"agentMessageTransport":"native"}');
+	return {
+		PI_AGENT_CODING_AGENT_DIR: agent,
+		PI_AGENT_CODING_AGENT_SESSION_DIR: sessionDir,
+		PI_AGENT_HOME: join(dir, "pi"),
+		PI_AGENT_DAEMON_SOCKET: join(dir, "s.sock"),
+		PI_OFFLINE: "1",
+	};
+}
+
+function writerFixture() {
+	const cwd = join(realpathSync(dir), "project");
+	const sessionDir = join(realpathSync(dir), "sessions");
+	mkdirSync(cwd);
+	const session = SessionManager.create(cwd, sessionDir);
+	const leaf = session.appendMessage({ role: "user", content: "writer-fixture", timestamp: 0 });
+	const path = session.getSessionFile()!;
+	const before = readFileSync(path, "utf8");
+	return { cwd, sessionDir, path, leaf, id: session.getSessionId(), before };
+}
+
+async function withGuardedCli(action: () => void | Promise<void>): Promise<void> {
+	let completed = false;
+	await run([], async () => {
+		await action();
+		completed = true;
+	});
+	expect(completed).toBe(true);
+}
+
+function expectWorkerBlocked(path: string): void {
+	const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
+	try {
+		expect(() => acquireSessionLease(path).release()).toThrow("Could not coordinate session lease");
+		expect(existsSync(`${path}.lock`)).toBe(false);
+	} finally {
+		wait.mockRestore();
+	}
+}
+
+function readAsWorker(path: string) {
+	const lease = acquireSessionLease(path);
+	try {
+		return new DaemonStorage(lease).read(path);
+	} finally {
+		lease.release();
+	}
+}
+
+it.each(["append", "append rollback", "migration rename"] as const)(
+	"AC-2: worker acquisition cannot cross a plain %s",
+	async (operation) => {
+		const { path, before, leaf } = writerFixture();
+		const write = fs.writeFileSync;
+		const rename = fs.renameSync;
+		const truncate = fs.ftruncateSync;
+		let attempts = 0;
+		const attemptWorker = () => {
+			expectWorkerBlocked(path);
+			attempts++;
+		};
+		try {
+			if (operation === "migration rename") {
+				const [header, message] = before
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				delete header.version;
+				delete message.id;
+				writeFileSync(path, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+				vi.spyOn(fs, "renameSync").mockImplementation((source, target) => {
+					if (target === path) attemptWorker();
+					return rename(source, target);
+				});
+			} else {
+				vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+					if (typeof target === "number" && String(data).includes("new-name")) {
+						attemptWorker();
+						if (operation === "append rollback") {
+							write(target, String(data).slice(0, 20));
+							throw new Error("ENOSPC: test partial append");
+						}
+					}
+					return write(target, data, options);
+				});
+				if (operation === "append rollback") {
+					vi.spyOn(fs, "ftruncateSync").mockImplementation((fd, len) => {
+						attemptWorker();
+						truncate(fd, len);
+					});
+				}
+			}
+			syncBuiltinESMExports();
+			await withGuardedCli(() => {
+				const local = SessionManager.open(path);
+				if (operation === "append") local.appendSessionInfo("new-name");
+				if (operation === "append rollback") {
+					expect(() => local.appendSessionInfo("new-name")).toThrow("ENOSPC");
+					expect(local.getLeafId()).toBe(leaf);
+				}
+			});
+		} finally {
+			vi.restoreAllMocks();
+			syncBuiltinESMExports();
+		}
+		expect(attempts).toBe(operation === "append rollback" ? 2 : 1);
+		expect(existsSync(`${path}.lock.guard`)).toBe(false);
+		const transcript = readAsWorker(path);
+		expect(transcript?.[0]).toMatchObject({ type: "session", version: 3 });
+		if (operation === "append rollback") expect(readFileSync(path, "utf8")).toBe(before);
+		if (operation === "append") expect(transcript?.at(-1)).toMatchObject({ name: "new-name", parentId: leaf });
+		if (operation === "migration rename") {
+			expect(transcript?.[1]).toMatchObject({ id: expect.any(String), message: { content: "writer-fixture" } });
+		}
+	},
+);
+
+it("AC-2: an open plain session refuses its next append once a worker owns it", async () => {
+	const { path, before, leaf } = writerFixture();
+	let worker: ReturnType<typeof acquireSessionLease> | undefined;
+	try {
+		await withGuardedCli(() => {
+			const local = SessionManager.open(path);
+			worker = acquireSessionLease(path);
+			expect(() => local.appendSessionInfo("refused")).toThrow("session_already_active");
+			expect(readFileSync(path, "utf8")).toBe(before);
+			expect(local.getLeafId()).toBe(leaf);
+			const memory = SessionManager.inMemory();
+			memory.appendSessionInfo("in memory");
+			expect(memory.getSessionName()).toBe("in memory");
+		});
+		// CLI exit restores the SDK's unchanged behavior even before a worker closes.
+		expect(SessionManager.open(path).getLeafId()).toBe(leaf);
+	} finally {
+		worker?.release();
+	}
+});
+
+it("AC-2: a late session directory does not allow an unguarded load or migration", async () => {
+	const cwd = realpathSync(dir);
+	const missing = join(cwd, "late");
+	const path = join(missing, "worker.jsonl");
+	const before = `${JSON.stringify({ type: "session", id: "worker", cwd, timestamp: "2025-01-01T00:00:00Z" })}\n`;
+	const exists = fs.existsSync;
+	let worker: ReturnType<typeof acquireSessionLease> | undefined;
+	const probe = vi.spyOn(fs, "existsSync").mockImplementation((candidate) => {
+		if (candidate !== missing || worker) return exists(candidate);
+		// A worker creates the parent and publishes its lease after the plain caller saw no directory.
+		mkdirSync(missing);
+		writeFileSync(path, before);
+		worker = acquireSessionLease(path);
+		return false;
+	});
+	syncBuiltinESMExports();
+	try {
+		await withGuardedCli(() => {
+			const local = SessionManager.open(path);
+			expect(local.getSessionId()).not.toBe("worker");
+			expect(() => local.appendMessage({ role: "user", content: "refused", timestamp: 0 })).toThrow(
+				"session_already_active",
+			);
+		});
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		probe.mockRestore();
+		syncBuiltinESMExports();
+		worker?.release();
+	}
+});
+
+it("AC-2: a live worker blocks incidental repair but does not block copying a healthy fork source", async () => {
+	const { path, before, cwd, sessionDir } = writerFixture();
+	const holder = acquireSessionLease(path);
+	try {
+		await withGuardedCli(() => {
+			const copy = SessionManager.forkFrom(path, cwd, sessionDir);
+			expect(copy.getEntries()[0]).toMatchObject({ message: { content: "writer-fixture" } });
+			expect(readFileSync(path, "utf8")).toBe(before);
+		});
+		const unterminated = before.trimEnd();
+		writeFileSync(path, unterminated);
+		await withGuardedCli(() => {
+			expect(() => SessionManager.open(path)).toThrow("session_already_active");
+			expect(() => SessionManager.forkFrom(path, cwd, sessionDir)).toThrow("session_already_active");
+		});
+		expect(readFileSync(path, "utf8")).toBe(unterminated);
+	} finally {
+		holder.release();
+	}
+});
+
+it("AC-2: a read-only session directory still allows an unheld writable transcript", async () => {
+	const { path, sessionDir, id } = writerFixture();
+	const lease = acquireSessionLease(path);
+	try {
+		chmodSync(sessionDir, 0o500);
+		await withGuardedCli(() => {
+			expect(() => SessionManager.open(path)).toThrow("session_already_active");
+		});
+	} finally {
+		chmodSync(sessionDir, 0o700);
+		lease.release();
+	}
+	chmodSync(sessionDir, 0o500);
+	try {
+		await withGuardedCli(() => {
+			SessionManager.open(path).appendSessionInfo("still writable");
+		});
+		expect(readdirSync(sessionDir)).toEqual([path.slice(sessionDir.length + 1)]);
+		expect(() => acquireSessionLease(path).release()).toThrow(/EACCES|EROFS/);
+	} finally {
+		chmodSync(sessionDir, 0o700);
+	}
+	expect(readAsWorker(path)).toMatchObject([{ id }, expect.anything(), { name: "still writable" }]);
+});
+
+it("AC-2: picker delete refuses a live owner and excludes acquisition through unlink", async () => {
+	const { path, before, cwd } = writerFixture();
+	initTheme("dark");
+	const load = () => SessionManager.list(cwd, dirname(path));
+	const ready = await load();
+	const picker = new SessionSelectorComponent(
+		async () => ready,
+		async () => ready,
+		() => {},
+		() => {},
+		() => {},
+		() => {},
+	);
+	const del = () => withGuardedCli(() => picker.getSessionList().onDeleteSession!(path));
+	const trash = vi.spyOn(childProcess, "spawnSync").mockReturnValue({
+		pid: 0,
+		status: 1,
+		signal: null,
+		output: [],
+		stdout: "",
+		stderr: "",
+	});
+	syncBuiltinESMExports();
+	const holder = acquireSessionLease(path);
+	try {
+		await del();
+		expect(picker.render(120).join("\n")).toContain("session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		holder.release();
+		trash.mockRestore();
+		syncBuiltinESMExports();
+	}
+	const unlink = fs.unlinkSync;
+	const forceFallback = vi.spyOn(childProcess, "spawnSync").mockReturnValue({
+		pid: 0,
+		status: 1,
+		signal: null,
+		output: [],
+		stdout: "",
+		stderr: "",
+	});
+	const remove = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+		if (target === path) expectWorkerBlocked(path);
+		unlink(target);
+	});
+	syncBuiltinESMExports();
+	try {
+		await del();
+		expect(remove).toHaveBeenCalledWith(path);
+	} finally {
+		forceFallback.mockRestore();
+		remove.mockRestore();
+		syncBuiltinESMExports();
+	}
+	expect(readAsWorker(path)).toBeUndefined();
+});
+
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	it.each([
+		["terminal", "flag"],
+		["coding-agent terminal", "flag"],
+		["rpc", "flag"],
+		["rpc-entry", "flag"],
+		["terminal", "project"],
+		["rpc", "project"],
+		["terminal", "default"],
+		["terminal", "changed project environment"],
+	] as const)("#471: %s input keeps startup locations (%s)", (input, layout) => {
+		const cwd = join(realpathSync(dir), "project");
+		const agent = join(dir, "agent");
+		const output = join(dir, "input-location.json");
+		const chosen = layout === "flag" ? join(cwd, "flag-sessions") : join(cwd, "trusted-sessions");
+		seedModel(agent);
+		if (layout === "project") {
+			put(join(cwd, "project-config", "settings.json"), '{"sessionDir":"trusted-sessions"}');
+		}
+		const extension = join(dir, "input-location.ts");
+		put(
+			extension,
+			`
+import { writeFileSync } from "node:fs";
+import { resolveLocations, resolveProjectLocation, SessionManager } from "@earendil-works/pi-coding-agent";
+export default function (pi) {
+	function record(ctx) {
+		if (${layout === "changed project environment"}) process.env.PI_AGENT_PROJECT_DIR = "changed-config";
+		const manager = SessionManager.create(ctx.cwd);
+		manager.appendMessage({ role: "user", content: "location witness", timestamp: 0 });
+		writeFileSync(${JSON.stringify(output)}, JSON.stringify({
+			path: manager.getSessionFile(),
+			startupDir: ctx.sessionManager.getSessionDir(),
+			project: resolveProjectLocation(resolveLocations().project, ctx.cwd),
+		}));
+		ctx.ui.notify("Location recorded");
+	}
+	pi.registerShortcut("f8", { description: "Record location", handler: record });
+	pi.registerCommand("record-location", { description: "Record location", handler: (_args, ctx) => record(ctx) });
+}`,
+		);
+		const env = {
+			PI_AGENT_CODING_AGENT_DIR: agent,
+			PI_AGENT_PROJECT_DIR: layout === "default" ? undefined : "project-config",
+			PI_OFFLINE: "1",
+		};
+		const args = ["--approve", "--model", "fixture-model", "-e", extension];
+		if (layout === "flag") args.push("--session-dir", chosen);
+		const codingAgentEntry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const rpcEntry =
+			input === "rpc-entry"
+				? fileURLToPath(new URL("../../coding-agent/dist/bundle/rpc-entry.js", import.meta.url))
+				: undefined;
+		const result =
+			input === "rpc" || rpcEntry
+				? launch(
+						input === "rpc" ? [...args, "--mode", "rpc"] : args,
+						env,
+						'{"id":"loc","type":"prompt","message":"/record-location"}\n',
+						undefined,
+						rpcEntry,
+					)
+				: launchInteractiveSteps(
+						args,
+						[
+							["Press ctrl+o to show full startup help", "\x1b[19~"],
+							["Location recorded", "/quit\r"],
+						],
+						env,
+						input === "coding-agent terminal" ? codingAgentEntry : binEntry,
+					);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		const receipt = JSON.parse(readFileSync(output, "utf8"));
+		expect(readFileSync(receipt.path, "utf8")).toContain("location witness");
+		if (layout === "flag" || layout === "project") expect(receipt.startupDir).toBe(chosen);
+		expect(dirname(receipt.path)).toBe(receipt.startupDir);
+		expect(receipt.project).toBe(join(cwd, layout === "default" ? ".prime/agent" : "project-config"));
+	});
+
+	it("#471: programmatic main does not change locations in a later SDK callback", () => {
+		const agent = join(dir, "agent");
+		const recorded = join(dir, "sdk-location.json");
+		const cliSessions = join(dir, "cli-sessions");
+		const entry = join(dir, "programmatic.mjs");
+		seedModel(agent);
+		const sdk = new URL("../../coding-agent/dist/index.js", import.meta.url);
+		put(
+			entry,
+			`
+import { AsyncResource } from "node:async_hooks";
+import { writeFileSync } from "node:fs";
+import { createAgentSession, getSessionDirOverride, main, SessionManager } from ${JSON.stringify(sdk.href)};
+const sdkInput = new AsyncResource("SDK input");
+const { session } = await createAgentSession({ sessionManager: SessionManager.inMemory() });
+const unsubscribe = session.subscribe((event) => {
+	if (event.type === "session_info_changed") {
+		writeFileSync(${JSON.stringify(recorded)}, JSON.stringify({ outside: getSessionDirOverride() ?? null, inside }));
+	}
+});
+let inside;
+try {
+	await main(["--print", "--model", "fixture-model", "--session-dir", ${JSON.stringify(cliSessions)}], {
+		extensionFactories: [pi => pi.on("session_start", () => {
+			inside = getSessionDirOverride();
+			sdkInput.runInAsyncScope(() => session.setSessionName("later SDK callback"));
+		})],
+	});
+} finally {
+	unsubscribe();
+	session.dispose();
+	sdkInput.emitDestroy();
+}
+`,
+		);
+		const result = launch([], { PI_AGENT_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" }, "", undefined, entry);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+		expect(JSON.parse(readFileSync(recorded, "utf8"))).toEqual({ outside: null, inside: cliSessions });
+	});
+
+	it.each(["path", "alias", "id", "--session-id", "--continue", "picker"])(
+		"AC-2: packaged plain CLI refuses a worker's transcript selected by %s",
+		(selector) => {
+			const { path, id, sessionDir } = writerFixture();
+			const env = writerEnv(sessionDir);
+			startDaemon(env);
+			successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+			const before = readFileSync(path, "utf8");
+			const owner = join(`${path}.lock`, "owner.json");
+			const beforeOwner = readFileSync(owner, "utf8");
+			const alias = join(dir, "alias.jsonl");
+			symlinkSync(path, alias);
+			const args = ["--model", "fixture-model"];
+			const result =
+				selector === "picker"
+					? launchInteractive([...args, "--resume"], "writer-fixture", "\r", env)
+					: launch(
+							[
+								...args,
+								"--mode",
+								"rpc",
+								...(selector === "--continue"
+									? [selector]
+									: selector === "--session-id"
+										? [selector, id]
+										: ["--session", selector === "alias" ? alias : selector === "id" ? id : path]),
+							],
+							env,
+						);
+			expect(result.status, result.error?.message ?? result.stderr).toBe(1);
+			expect(result.stdout + result.stderr).toContain("session_already_active");
+			expect(readFileSync(path, "utf8")).toBe(before);
+			expect(readFileSync(owner, "utf8")).toBe(beforeOwner);
+		},
+	);
+
+	it.each(["delete", "open", "import", "switch"] as const)("AC-2: %s refuses a held session", (operation) => {
+		const { path, sessionDir } = writerFixture();
+		const env = writerEnv(sessionDir);
+		// Exercise the real unlink fallback without sending the synthetic transcript to the desktop trash.
+		const bin = join(dir, "bin");
+		put(join(bin, "trash"), "#!/bin/sh\nexit 1\n");
+		chmodSync(join(bin, "trash"), 0o700);
+		startDaemon(env);
+		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+		const before = readFileSync(path, "utf8");
+		const steps: [string, string][] =
+			operation === "switch"
+				? [["Press ctrl+o to show full startup help", "/try-switch\r"]]
+				: operation === "import"
+					? [
+							["Press ctrl+o to show full startup help", `/import ${path}\r`],
+							["Import session", "\r"],
+						]
+					: [
+							["Press ctrl+o to show full startup help", "/resume\r"],
+							["writer-fixture", operation === "delete" ? "\x04" : "\r"],
+						];
+		const extensions: string[] = [];
+		if (operation === "delete") {
+			steps.push(["Delete session?", "\r"], ["session_already_active|Session deleted", ""]);
+		} else {
+			const extension = join(dir, "follow-up.ts");
+			extensions.push("-e", extension);
+			put(
+				extension,
+				`
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default pi => {
+	const faux = fauxProvider({ provider: "follow-up", models: [{ id: "echo" }] });
+	faux.setResponses([fauxAssistantMessage("follow-up answer")]);
+	pi.registerProvider(faux.provider);
+	pi.on("session_before_switch", (_event, ctx) => ctx.ui.setEditorText("follow-up prompt"));
+	pi.registerCommand("try-switch", { description: "Fixture switch", handler: async (_args, ctx) => {
+		const currentFile = ctx.sessionManager.getSessionFile();
+		const result = await ctx.switchSession(${JSON.stringify(path)});
+		if (result.cancelled && currentFile === ctx.sessionManager.getSessionFile()) ctx.ui.notify("Switch cancelled");
+	}});
+};`,
+			);
+			steps.push(
+				[operation === "switch" ? "Switch cancelled" : "session_already_active", "\r"],
+				["follow-up answer", "/quit\r"],
+			);
+		}
+		const model = operation === "delete" ? "fixture-model" : "follow-up/echo";
+		const result = launchInteractiveSteps(["--no-approve", "--model", model, ...extensions], steps, {
+			...env,
+			PATH: `${bin}${delimiter}${process.env.PATH}`,
+		});
+		expect(result.error, result.stderr).toBeUndefined();
+		if (operation !== "delete") {
+			expect(result.status, result.stdout).toBe(0);
+			expect(result.stdout).toContain("follow-up answer");
+			const current = readdirSync(sessionDir).filter(
+				(name) => name.endsWith(".jsonl") && join(sessionDir, name) !== path,
+			);
+			expect(current).toHaveLength(1);
+			expect(SessionManager.open(join(sessionDir, current[0])).getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "message",
+					message: expect.objectContaining({
+						role: "user",
+						content: [{ type: "text", text: "follow-up prompt" }],
+					}),
+				}),
+			);
+		}
+		expect(result.stdout).toContain("session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(before);
+
+		// After the worker releases this same transcript, the real picker and normal append work.
+		if (operation === "open") {
+			const [host] = JSON.parse(successful(["daemon", "list"], env)).sessions;
+			successful(["daemon", "kill", host.activeSessionId], env);
+			const appended = launchInteractiveSteps(
+				["--no-approve", "--model", "fixture-model"],
+				[
+					["Press ctrl+o to show full startup help", "/resume\r"],
+					["writer-fixture", "writer-fixture\r"],
+					["Resumed session", "/name witness-append\r"],
+					["Session name set: witness-append", "/quit\r"],
+				],
+				env,
+			);
+			expect(appended.status, appended.error?.message ?? appended.stderr).toBe(0);
+			const history = readFileSync(path, "utf8");
+			expect(history.startsWith(before)).toBe(true);
+			expect(
+				history
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line))
+					.filter((entry) => entry.name === "witness-append"),
+			).toHaveLength(1);
+			expect(existsSync(`${path}.lock`)).toBe(false);
+		}
+	});
+
+	it("AC-2: extension fork refusal keeps the current session and draft", () => {
+		const { path, sessionDir, leaf } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		const extension = join(dir, "try-fork.ts");
+		const heldSnapshot = join(dir, "held-before-fork.jsonl");
+		put(
+			extension,
+			`
+import { execFileSync } from "node:child_process";
+import { copyFileSync } from "node:fs";
+export default pi => pi.registerCommand("try-fork", { description: "Fixture fork", handler: async (_args, ctx) => {
+	execFileSync(process.execPath, [${JSON.stringify(binEntry)}, "daemon", "create", "--session", ${JSON.stringify(path)}, "--model", "fixture-model"]);
+	copyFileSync(${JSON.stringify(path)}, ${JSON.stringify(heldSnapshot)});
+	ctx.ui.setEditorText("fork draft");
+	const result = await ctx.fork(${JSON.stringify(leaf)}, { position: "at" });
+	if (result.cancelled && ctx.ui.getEditorText() === "fork draft" && ctx.sessionManager.getSessionFile() === ${JSON.stringify(path)}) {
+		ctx.ui.setEditorText("");
+		ctx.ui.notify("Fork cancelled with draft intact");
+	}
+}});`,
+		);
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", "--session", path, "-e", extension],
+			[
+				["Press ctrl+o to show full startup help", "/try-fork\r"],
+				["Fork cancelled with draft intact", "/quit\r"],
+			],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(readFileSync(heldSnapshot, "utf8"));
+	});
+
+	it("AC-2: a lease refusal after new-session teardown remains fatal", () => {
+		const { path, sessionDir } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+		const before = readFileSync(path, "utf8");
+		const extension = join(dir, "try-new.ts");
+		put(
+			extension,
+			`
+export default pi => pi.registerCommand("try-new", { description: "Fixture new session", handler: async (_args, ctx) => {
+	await ctx.newSession({ setup: async session => session.setSessionFile(${JSON.stringify(path)}) });
+}});`,
+		);
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", "-e", extension],
+			[["Press ctrl+o to show full startup help", "/try-new\r"]],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain("Failed to create session: session_already_active");
+		expect(readFileSync(path, "utf8")).toBe(before);
+	});
+
+	it("AC-2: /resume reports a held-session rename refusal and stays usable", () => {
+		const { path, sessionDir } = writerFixture();
+		const env = writerEnv(sessionDir);
+		startDaemon(env);
+		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+		const before = readFileSync(path, "utf8");
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model"],
+			[
+				["Press ctrl+o to show full startup help", "/resume\r"],
+				["writer-fixture", "\x12"],
+				["Rename Session", "refused-rename\r"],
+				["Failed to rename", "\x1b"],
+				["Press ctrl+o to show full startup help", "/quit\r"],
+			],
+			env,
+		);
+		expect(readFileSync(path, "utf8")).toBe(before);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Failed to rename");
+		expect(result.stdout).toContain("session_already_active");
+	});
+
+	it.each(["name", "thinking", "set model thinking", "clear model thinking", "label", "extension bash"] as const)(
+		"AC-2: plain %s reports a write refusal after a worker opens the session",
+		(operation) => {
+			const { path, sessionDir } = writerFixture();
+			SessionManager.open(path).appendThinkingLevelChange("low");
+			const env = writerEnv(sessionDir);
+			const modelsPath = join(env.PI_AGENT_CODING_AGENT_DIR, "models.json");
+			const models = JSON.parse(readFileSync(modelsPath, "utf8"));
+			models.providers.fixture.models[0].reasoning = true;
+			put(modelsPath, JSON.stringify(models));
+			if (operation === "clear model thinking") {
+				put(
+					join(env.PI_AGENT_CODING_AGENT_DIR, "settings.json"),
+					'{"agentMessageTransport":"native","defaultThinkingLevel":"high","modelThinkingLevels":{"fixture/fixture-model":"low"}}',
+				);
+			}
+			startDaemon(env);
+			const before = readFileSync(path, "utf8");
+			const extension = join(dir, "plain-writer.ts");
+			put(
+				extension,
+				`
+import { execFileSync } from "node:child_process";
+export default function (pi) {
+	pi.registerCommand("hold-here", { description: "Start fixture worker", handler: (_args, ctx) => {
+		execFileSync(process.execPath, [${JSON.stringify(binEntry)}, "daemon", "create", "--session", ${JSON.stringify(path)}, "--model", "fixture-model"]);
+		ctx.ui.notify("Fixture worker owns session");
+	}});
+	pi.on("user_bash", () => ({ result: { output: "fixture shell output", exitCode: 0, cancelled: false, truncated: false } }));
+}`,
+			);
+			const steps: [string, string][] = [["Press ctrl+o to show full startup help", "/hold-here\r"]];
+			if (operation === "label") {
+				steps.push(
+					["Fixture worker owns session", "/tree\r"],
+					["Session Tree", "L"],
+					["Label (empty to remove)", "refused-label\r"],
+					["session_already_active", "\x1b"],
+					["Press ctrl+o to show full startup help", "/quit\r"],
+				);
+			} else if (operation === "set model thinking" || operation === "clear model thinking") {
+				steps.push(
+					["Fixture worker owns session", "/settings\r"],
+					["Type to search", "default thinking level per model\r"],
+					["Select a model to configure", "\r"],
+					[
+						"Select default thinking level for this model",
+						operation === "clear model thinking" ? "\x1b[6~\r" : "\r",
+					],
+					["session_already_active", "\x1b"],
+					["Type to search", "\x1b"],
+					["Press ctrl+o to show full startup help", "/quit\r"],
+				);
+			} else {
+				steps.push([
+					"Fixture worker owns session",
+					operation === "name" ? "/name refused-name\r" : operation === "thinking" ? "\x1b[Z" : "!fixture-shell\r",
+				]);
+				if (operation === "thinking") steps.push(["session_already_active", "refused-prompt\r"]);
+				steps.push(["session_already_active", "/quit\r"]);
+			}
+			const result = launchInteractiveSteps(
+				["--no-approve", "--model", "fixture-model", "--thinking", "low", "--session", path, "-e", extension],
+				steps,
+				env,
+			);
+			expect(readFileSync(path, "utf8")).toBe(before);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			expect(result.stdout).toContain("session_already_active");
+		},
+	);
+
+	it("AC-2: RPC stdin reports rename and prompt refusals after a worker takes the session", async () => {
+		const { cwd, path, sessionDir } = writerFixture();
+		SessionManager.open(path).appendThinkingLevelChange("low");
+		const env = writerEnv(sessionDir);
+		const modelsPath = join(env.PI_AGENT_CODING_AGENT_DIR, "models.json");
+		const models = JSON.parse(readFileSync(modelsPath, "utf8"));
+		models.providers.fixture.models[0].reasoning = true;
+		put(modelsPath, JSON.stringify(models));
+		startDaemon(env);
+		const child = spawn(
+			process.execPath,
+			[binEntry, "--mode", "rpc", "--model", "fixture-model", "--thinking", "low", "--session", path],
+			{
+				cwd,
+				env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: dir, HOME: dir, ...env },
+				stdio: ["pipe", "pipe", "inherit"],
+				timeout: LAUNCH_HANG_GUARD_MS,
+			},
+		);
+		const exited = once(child, "close");
+		const input = createInterface({ input: child.stdout });
+		const lines = input[Symbol.asyncIterator]();
+		async function request(command: { type: string; name?: string; level?: "medium"; message?: string }) {
+			child.stdin.write(`${JSON.stringify({ ...command, id: command.type })}\n`);
+			for (;;) {
+				const line = await lines.next();
+				if (line.done) throw new Error(`RPC exited without ${command.type} result`);
+				const result = JSON.parse(line.value);
+				if (result.id === command.type) return result;
+			}
+		}
+		try {
+			expect(await request({ type: "get_state" })).toMatchObject({ success: true, data: { sessionFile: path } });
+			successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
+			const before = readFileSync(path, "utf8");
+			for (const command of [
+				{ type: "set_session_name", name: "refused-rpc" },
+				{ type: "set_thinking_level", level: "medium" },
+				{ type: "prompt", message: "refused prompt" },
+			] as const) {
+				expect(await request(command)).toMatchObject({
+					success: false,
+					error: expect.stringContaining("session_already_active"),
+				});
+			}
+			expect(await request({ type: "get_state" })).toMatchObject({ success: true, data: { isStreaming: false } });
+			expect(await request({ type: "abort" })).toMatchObject({ success: true });
+			expect(readFileSync(path, "utf8")).toBe(before);
+		} finally {
+			child.stdin.end();
+			await exited;
+			input.close();
+		}
+	});
+
 	it.each(["unset", "legacy"])("AC-21/22: uses the product socket and real worker with %s overrides", (mode) => {
 		const shared = join(dir, ".prime", "agent");
 		const product = join(dir, ".pi-agent");

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { SessionImportFileNotFoundError } from "../src/core/agent-session-runtime.ts";
-import type { MissingSessionCwdChoice } from "../src/core/session-cwd.ts";
+import { SessionImportFileNotFoundError, SessionReplacementRefusedError } from "../src/core/agent-session-runtime.ts";
+import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
 type PathCommand = "/export" | "/import";
@@ -109,6 +109,64 @@ describe("InteractiveMode /import parsing", () => {
 		expect(importFromJsonl).toHaveBeenCalledWith("john's/session.jsonl");
 		expect(showError).not.toHaveBeenCalled();
 		expect(showStatus).toHaveBeenCalledWith("Session imported from: john's/session.jsonl");
+	});
+
+	it.each([
+		["continue", "fatal"],
+		["fork", "fatal"],
+		["continue", "refused"],
+		["fork", "refused"],
+		["continue", "missing file"],
+	] as const)("classifies a %s import choice's %s replacement error", async (choice, outcome) => {
+		const inputPath = "/fixture/session.jsonl";
+		const fallbackCwd = "/fixture/current";
+		const missingCwd = new MissingSessionCwdError({
+			sessionFile: inputPath,
+			sessionCwd: "/fixture/missing",
+			fallbackCwd,
+		});
+		const replacementError =
+			outcome === "fatal"
+				? new Error("runtime creation failed")
+				: outcome === "missing file"
+					? new SessionImportFileNotFoundError(inputPath)
+					: new SessionReplacementRefusedError("session held");
+		const handledFatal = new Error("fatal exit");
+		const importFromJsonl = vi.fn().mockRejectedValueOnce(missingCwd).mockRejectedValue(replacementError);
+		const switchToForkedSession = vi.fn().mockRejectedValue(replacementError);
+		const handleFatalRuntimeError = vi.fn(async () => {
+			throw handledFatal;
+		});
+		const context: ImportCommandContext & { switchToForkedSession: typeof switchToForkedSession } = {
+			clearStatusIndicator: vi.fn(),
+			runtimeHost: { importFromJsonl },
+			showError: vi.fn(),
+			showStatus: vi.fn(),
+			showExtensionConfirm: vi.fn(async () => true),
+			handleRuntimeSessionChange: vi.fn(async () => {}),
+			renderCurrentSessionState: vi.fn(),
+			handleFatalRuntimeError,
+			promptForMissingSessionCwd: vi.fn(async () => choice),
+			getPathCommandArgument: interactiveModePrototype.getPathCommandArgument,
+			switchToForkedSession,
+		};
+
+		const result = interactiveModePrototype.handleImportCommand.call(context, `/import ${inputPath}`);
+		if (outcome === "missing file") {
+			await expect(result).resolves.toBeUndefined();
+			expect(context.showError).toHaveBeenCalledExactlyOnceWith(
+				`Failed to import session: ${replacementError.message}`,
+			);
+		} else {
+			await expect(result).rejects.toBe(outcome === "fatal" ? handledFatal : replacementError);
+		}
+		if (outcome === "fatal") {
+			expect(handleFatalRuntimeError).toHaveBeenCalledExactlyOnceWith("Failed to import session", replacementError);
+		} else {
+			expect(handleFatalRuntimeError).not.toHaveBeenCalled();
+		}
+		if (choice === "continue") expect(importFromJsonl).toHaveBeenNthCalledWith(2, inputPath, fallbackCwd);
+		else expect(switchToForkedSession).toHaveBeenCalledExactlyOnceWith(inputPath, fallbackCwd);
 	});
 
 	it("shows a non-fatal error when /import path does not exist", async () => {
