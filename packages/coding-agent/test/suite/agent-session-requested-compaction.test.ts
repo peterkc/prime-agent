@@ -447,6 +447,7 @@ describe("requested compaction", () => {
 			const atBoundary = deferred();
 			const release = deferred();
 			const admitted: boolean[] = [];
+			const lateRequests: boolean[] = [];
 			const reasons: string[] = [];
 			let continuation = false;
 			const harness = await setup({
@@ -497,12 +498,17 @@ describe("requested compaction", () => {
 				expect(await Promise.race([atBoundary.promise.then(() => "boundary"), run.then(() => "settled")])).toBe(
 					"boundary",
 				);
+				if (cut === "running stop") {
+					expect(harness.session.isCompacting).toBe(true);
+					lateRequests.push(harness.session.requestCompaction().scheduled);
+				}
 				const action =
 					cut === "manual failure"
 						? expect(harness.session.compact("Manual instructions")).rejects.toThrow("Manual summary refused")
 						: cut === "failed run"
 							? undefined
 							: harness.session.abort({ reason: "user-stop" });
+				if (cut === "pending stop") lateRequests.push(harness.session.requestCompaction().scheduled);
 				release.resolve();
 				await action;
 			} finally {
@@ -511,6 +517,7 @@ describe("requested compaction", () => {
 				failRun();
 			}
 			expect.soft(admitted).toEqual([true]);
+			if (cut === "pending stop" || cut === "running stop") expect.soft(lateRequests).toEqual([false]);
 			expect.soft(harness.session.compactionRequested).toBe(false);
 			expect.soft(compactions(harness)).toEqual([]);
 			expect.soft(continuation).toBe(false);

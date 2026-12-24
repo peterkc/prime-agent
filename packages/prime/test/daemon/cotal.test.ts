@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type ChildProcess, fork } from "node:child_process";
+import { ChildProcess, fork } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs, {
 	chmodSync,
@@ -62,6 +62,7 @@ import {
 	socketPath,
 	type WorkerInbound,
 	type WorkerOutbound,
+	type WorkerRequest,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
@@ -685,6 +686,67 @@ describe("authenticated standalone broker", () => {
 			success: true,
 			data: { deleted: true },
 		});
+	});
+
+	it("refuses notify during parked watcher startup before publishing its name", async () => {
+		const daemon = await startDeleteDaemon();
+		const { activeSessionId } = await daemon.create("gate-watcher");
+		const directory = rootMeshFiles(activeSessionId)[1];
+		const previous = readFileSync(directory, "utf8");
+		await daemon.stop();
+		await createMesh("notify-startup-target").register(session("recipient"), {}, async () => {});
+
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const registered = Promise.withResolvers<void>();
+		const start = CotalEndpoint.prototype.start;
+		vi.spyOn(CotalEndpoint.prototype, "start").mockImplementation(async function (this: CotalEndpoint) {
+			await start.call(this);
+			if (this.card.name === "gate-watcher") {
+				held.resolve();
+				await release.promise;
+			}
+		});
+		const register = CotalMesh.prototype.register;
+		vi.spyOn(CotalMesh.prototype, "register").mockImplementationOnce(async function (this: CotalMesh, ...args) {
+			try {
+				await register.apply(this, args);
+			} finally {
+				registered.resolve();
+			}
+		});
+		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
+		await startSupervisorFixture(undefined, () => {
+			const child = new ChildProcess();
+			Object.defineProperty(child, "connected", { value: true, writable: true });
+			child.disconnect = () => {
+				Object.assign(child, { connected: false });
+				child.emit("exit", 0, null);
+			};
+			// Drive the real supervisor's parking path without waiting out a transcript lease.
+			child.send = (frame) => {
+				const { id } = frame as unknown as WorkerRequest;
+				queueMicrotask(() =>
+					child.emit("message", { id, success: false, code: "session_already_active", error: "fixture" }),
+				);
+				return true;
+			};
+			return child;
+		});
+		const notify = () => request({ type: "notify", target: "recipient", message: "parked notice" });
+		try {
+			expect(await Promise.race([held.promise.then(() => "held"), registered.promise.then(() => "finished")])).toBe(
+				"held",
+			);
+			expect(readFileSync(directory, "utf8")).toBe(previous);
+			await expect(notify()).rejects.toMatchObject({ code: "mesh_not_stored" });
+			expect(publish).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await registered.promise;
+		}
+		await expect(notify()).resolves.toMatchObject({ deliveryStatus: "stored" });
+		expect(publish).toHaveBeenCalledTimes(1);
 	});
 
 	it("refuses notify until the roster and mesh agree on the watcher name", async () => {

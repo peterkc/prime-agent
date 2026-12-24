@@ -545,7 +545,8 @@ export class CotalMesh {
 	/** Check an existing named root sender without opening a worker or enrolling it. */
 	ownsNamedEnrolledRoot(sessionId: string, owner: object, path: string, name: string): boolean {
 		const row = this.sessions.get(sessionId);
-		if (!row || row.owner !== owner || row.failure || row.abort.signal.aborted || !row.endpoint) return false;
+		if (!row || row.owner !== owner || row.startup || row.failure || row.abort.signal.aborted || !row.endpoint)
+			return false;
 		try {
 			const proof = this.rootEnrollment(sessionId, canonicalSessionPath(path));
 			return (
