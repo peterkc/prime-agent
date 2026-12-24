@@ -661,12 +661,15 @@ describe("authenticated standalone broker", () => {
 		expect(unrelated).not.toHaveBeenCalled();
 	});
 
-	it("refuses notify from an ID-only watcher without blocking deletion", async () => {
+	it.each([
+		{ kind: "an ID-only watcher", row: { idOnly: true } },
+		{ kind: "a watcher with a stale published name", row: { idOnly: false, name: "old-watcher" } },
+	])("refuses notify from $kind without blocking deletion", async ({ row }) => {
 		const daemon = await startDeleteDaemon();
 		const watcher = await daemon.create("gate-watcher");
-		await createMesh("notify-id-only-target").register(session("recipient"), {}, receiveNothing);
+		await createMesh("notify-directory-target").register(session("recipient"), {}, receiveNothing);
 		const directory = rootMeshFiles(watcher.activeSessionId)[1];
-		writeFileSync(directory, JSON.stringify({ ...JSON.parse(readFileSync(directory, "utf8")), idOnly: true }));
+		writeFileSync(directory, JSON.stringify({ ...JSON.parse(readFileSync(directory, "utf8")), ...row }));
 		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
 		await expect(
 			runCli(["notify", "--daemon-socket", socketPath(), "--json", "recipient", "--", "do not publish"], {
@@ -758,7 +761,7 @@ describe("authenticated standalone broker", () => {
 		}
 	});
 
-	it("refuses notify when the watcher root is renamed while waiting for reconnect", async () => {
+	it.each(["rename", "lost ownership"] as const)("refuses notify after %s during reconnect", async (change) => {
 		const start = CotalEndpoint.prototype.start;
 		let sender: CotalEndpoint | undefined;
 		vi.spyOn(CotalEndpoint.prototype, "start").mockImplementation(function (this: CotalEndpoint) {
@@ -778,6 +781,8 @@ describe("authenticated standalone broker", () => {
 			return result;
 		});
 		const publish = vi.spyOn(sender, "unicastAttributed");
+		const directory = rootMeshFiles(activeSessionId)[1];
+		const originalRow = readFileSync(directory, "utf8");
 		const window = await wire(socketPath());
 		try {
 			window.send("attach", { type: "attach", activeSessionId }, ["attach"], daemon.locations);
@@ -791,32 +796,40 @@ describe("authenticated standalone broker", () => {
 				expect(await Promise.race([waiting.promise.then(() => "waiting"), pending.then(() => "settled")])).toBe(
 					"waiting",
 				);
-				const name = "renamed-watcher";
-				window.send(
-					"rename",
-					{
-						type: "move",
-						activeSessionId,
-						bindingId: attached.data.bindingId,
-						operation: { type: "rename", name },
-					},
-					["attach"],
-					daemon.locations,
-				);
-				expect(await whileWorkersLive(window.read(), "watcher rename event", worker)).toMatchObject({
-					type: "attach_event",
-					event: { type: "name", name },
-				});
-				expect(await whileWorkersLive(window.read(), "watcher rename reply", worker)).toMatchObject({
-					id: "rename",
-					success: true,
-				});
+				if (change === "rename") {
+					const name = "renamed-watcher";
+					window.send(
+						"rename",
+						{
+							type: "move",
+							activeSessionId,
+							bindingId: attached.data.bindingId,
+							operation: { type: "rename", name },
+						},
+						["attach"],
+						daemon.locations,
+					);
+					expect(await whileWorkersLive(window.read(), "watcher rename event", worker)).toMatchObject({
+						type: "attach_event",
+						event: { type: "name", name },
+					});
+					expect(await whileWorkersLive(window.read(), "watcher rename reply", worker)).toMatchObject({
+						id: "rename",
+						success: true,
+					});
+				} else {
+					writeFileSync(
+						directory,
+						JSON.stringify({ ...JSON.parse(originalRow), homeSocket: join(root, "foreign.sock") }),
+					);
+				}
 				sender.emit("connection", { connected: true });
 				await expect(pending).rejects.toMatchObject({ code: "mesh_not_stored" });
 				expect(publish).not.toHaveBeenCalled();
 			} finally {
 				sender.emit("connection", { connected: true });
 				await pending.catch(() => {});
+				if (change === "lost ownership") writeFileSync(directory, originalRow);
 			}
 		} finally {
 			window.close();
