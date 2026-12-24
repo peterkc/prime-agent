@@ -570,7 +570,7 @@ kept = _SavedValue()`;
 				expect(notice).toContain("kept");
 				expect(notice).toMatch(/previous snapshot was kept/i);
 				expect(notice).toContain("kernel-state.unrestored-<id>.dill");
-				expect(onRestore).not.toHaveBeenCalled();
+				expect(onRestore).toHaveBeenCalledExactlyOnceWith(undefined);
 			} else if (outcome === "only skipped") {
 				expect(onRestore).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ restored: [], failed: [] }));
 				expect(manager.takeIdleRestoreNotice()).toBeUndefined();

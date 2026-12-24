@@ -1196,7 +1196,7 @@ export class ReplKernelManager {
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
 		}
-		if (this.flushingSnapshotForDispose && !opts.internal) {
+		if (this.flushingSnapshotForDispose && requestFields.type !== "snapshot") {
 			throw new Error("Kernel is shutting down");
 		}
 		if (this.idleParkReason && this.state !== "running") throw new Error(IDLE_SHUTDOWN_RETRY);
@@ -1209,7 +1209,7 @@ export class ReplKernelManager {
 		// Re-check: a final flush may have started while this request awaited the
 		// lazy re-bootstrap; admitting it now would splice it between the flush's
 		// captured queue and the final snapshot, unbounding the teardown.
-		if (this.flushingSnapshotForDispose && !opts.internal) {
+		if (this.flushingSnapshotForDispose && requestFields.type !== "snapshot") {
 			throw new Error("Kernel is shutting down");
 		}
 
@@ -2361,7 +2361,7 @@ export class ReplKernelManager {
 
 	private async runSnapshotFlushForDispose(): Promise<void> {
 		if (!this.options.snapshot || !this.isRunning) return;
-		// Block new external executions so none can splice ahead of the final snapshot and stall dispose.
+		// Block non-snapshot requests so none can splice ahead of the final snapshot and stall dispose.
 		this.flushingSnapshotForDispose = true;
 		try {
 			const pendingExecutions = this.executionQueue;

@@ -364,9 +364,10 @@ export interface IpythonToolOptions {
 	 * /reload's old-kernel snapshot flush can't race the new kernel's restore. */
 	readyGate?: Promise<unknown>;
 	/**
-	 * Fires after a usable restore of a previous snapshot, including one with no saved names.
+	 * Fires after attempting to restore a previous snapshot, once the kernel is usable.
+	 * A whole restore failure passes undefined so an older success notice can be cleared.
 	 */
-	onRestore?: (result: RestoreResult) => void;
+	onRestore?: (result: RestoreResult | undefined) => void;
 	/**
 	 * Fires once per kernel start when installed Python skills failed to import
 	 * into the kernel (skill import name -> import error), so the session can tell
@@ -661,7 +662,7 @@ export class IpythonKernelProvisioner {
 			if (snapshotDir) m.completeRestore(result ?? null);
 			if (snapshotDir && snapshotExisted) {
 				this._lastRestore = result;
-				if (result) this.options?.onRestore?.(result);
+				this.options?.onRestore?.(result);
 			}
 			return m;
 		} finally {

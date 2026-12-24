@@ -10355,7 +10355,7 @@ export class AgentSession {
 		this._emit({ type: "message_end", message });
 	}
 
-	private _onIpythonStateRestored(result: RestoreResult, includeSnapshotDiagnostics?: boolean): void {
+	private _onIpythonStateRestored(result: RestoreResult | undefined, includeSnapshotDiagnostics?: boolean): void {
 		const previouslyLost: string[] = [];
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter((message) => {
 			if (message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE) return true;
@@ -10368,6 +10368,7 @@ export class AgentSession {
 			return false;
 		});
 
+		if (!result) return;
 		const emptyRestore = result.restored.length === 0 && result.failed.length === 0;
 		let skippedNames: string[] = [];
 		if ((includeSnapshotDiagnostics || emptyRestore) && this._ipythonKernelSnapshotDir) {
