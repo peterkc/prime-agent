@@ -3,8 +3,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 /**
- * Immutable pi v1.9.0 tag commit used as the comparison baseline only while
- * integrating that exact merge into fork next (plan prime-on-pi19-move, FR-9).
+ * Immutable upstream pi release commit that `next` is currently based on.
+ * Used as the comparison baseline during the scoped integration merge and as
+ * the pi-ownership baseline for `scripts/check-carried-changes.mjs`. Every
+ * upstream integration PR must bump this pin to the new pi commit.
  */
 export const PINNED_UPSTREAM_TAG = "1a6ac0bd5f435e21e35f1f9314ac24765664820d";
 
@@ -20,7 +22,7 @@ function runGit(root, args) {
 	return result;
 }
 
-function gitOutput(root, args, context) {
+export function gitOutput(root, args, context) {
 	const result = runGit(root, args);
 	if (result.status !== 0) {
 		const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`;
@@ -29,7 +31,7 @@ function gitOutput(root, args, context) {
 	return result.stdout.trim();
 }
 
-function commitExists(root, oid) {
+export function commitExists(root, oid) {
 	const result = runGit(root, ["rev-parse", "--verify", "--quiet", `${oid}^{commit}`]);
 	if (result.status === 0) return true;
 	if (result.status === 1 && !result.stderr.trim()) return false;

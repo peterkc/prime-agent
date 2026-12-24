@@ -723,13 +723,14 @@ New fork-only files are not changes to pi-owned files.
 ## Scoped pi v1.9.0 integration policy-base selector (FR-9)
 
 - **Files:**
-  - `scripts/fork-policy-base.mjs` (fork-only): Resolve the immutable pi v1.9.0 tag commit (`1a6ac0bd5f435e21e35f1f9314ac24765664820d`) as the effective comparison base only when checking the scoped two-parent v1.9.0 integration merge (committed in `ordinaryBase..HEAD` or in progress via `MERGE_HEAD`).
+  - `scripts/fork-policy-base.mjs` (fork-only): Pin the immutable upstream pi release commit (`PINNED_UPSTREAM_TAG`, currently `1a6ac0bd5f435e21e35f1f9314ac24765664820d`), export shared Git helpers, and resolve the pinned commit as the effective comparison base when checking the scoped two-parent integration merge (committed in `ordinaryBase..HEAD` or in progress via `MERGE_HEAD`).
   - `scripts/fork-policy-base.test.mjs` (fork-only): Real-script fixture suite covering pending merge, committed merge, GitHub PR merge checkout, post-merge `next` push, later ordinary PR, normal non-merge PR, unrelated merge, non-compliant new fork test rejection, and ambiguous/corrupt history failures.
   - `scripts/check-test-policy.mjs` (fork-only) and `scripts/check-test-policy.test.mjs` (fork-only): Use the shared policy-base selector.
   - `scripts/fork-pr-check.mjs` (fork-only): Use the shared policy-base selector for line counts and seeded test selection.
-- **Reason:** Keep both fork policy scripts focused on fork-side changes (including newly added non-compliant fork tests) during the pi v1.9.0 integration merge without flagging or counting upstream-only test additions, without weakening rules or editing Fork CI workflows. Normal PRs, unrelated merges, and post-v1.9.0 ranges behave identically to before, and ambiguous or unreadable histories fail visibly.
+  - `scripts/check-carried-changes.mjs` (fork-only) and `scripts/check-carried-changes.test.mjs` (fork-only): Read `PINNED_UPSTREAM_TAG` and the shared Git helpers to warn on unrecorded changes to pi-owned files and skip upstream integration PRs that bump the pin.
+- **Reason:** Keep fork policy scripts focused on fork-side changes during upstream integration merges without weakening rules, and keep one permanent record of the upstream pi commit that `next` is based on for the `CARRIED-CHANGES.md` check. Every upstream integration PR must bump `PINNED_UPSTREAM_TAG` to the new pi commit.
 - **Kind:** required integration
-- **Removal condition:** Remove once the pi v1.9.0 integration merge has landed on `next` and no open PR or push check compares across a pre-v1.9.0 base (or replace with a generalized upstream-merge selector if a later upstream move requires one).
+- **Removal condition:** Keep `scripts/fork-policy-base.mjs` and `PINNED_UPSTREAM_TAG` as long as `next` tracks upstream pi and runs `scripts/check-carried-changes.mjs`; only the v1.9.0-specific merge selector in `resolvePolicyBase` may be retired or generalized when no longer needed.
 
 ## Cotal message transport
 
