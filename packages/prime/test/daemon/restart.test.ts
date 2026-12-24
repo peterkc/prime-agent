@@ -1396,12 +1396,12 @@ it.each([
 		finish.resolve();
 		await worker.wait();
 	}
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
 	// Disconnect releases a pending IPC request if the worker never answered it.
 	expect(await worker.close()).toMatchObject({ success: true });
 	const refused = await reply;
 	expect(refused).toMatchObject({ success: false, error: "Input interrupted before delivery" });
 	expect(worker.replies.filter(({ id }) => id === refused?.id)).toEqual([refused]);
-	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
 	expect(model.requests).toEqual(["first"]);
 	expect(users(worker.root)).toEqual(["first"]);
 });
