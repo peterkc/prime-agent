@@ -153,6 +153,42 @@ describe("AgentSession recovery from an incomplete run write", () => {
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", errorMessage: refusal.message });
 	});
 
+	it.each(["user", "custom"] as const)(
+		"answers a saved hosted %s after retryable delivery reporting fails",
+		async (role) => {
+			const host = new TestInputController();
+			const harness = await setup({ inputController: host, settings: { retry } });
+			const { session, sessionManager } = harness;
+			const message = "hosted input";
+			const deliveryError = new Error("timeout notifying host");
+			vi.spyOn(host, "delivered").mockImplementationOnce(() => {
+				throw deliveryError;
+			});
+			vi.spyOn(session.extensionRunner, "emitError").mockImplementationOnce(() => {
+				throw deliveryError;
+			});
+			const input =
+				role === "user"
+					? user(message, "prompt")
+					: ({ type: "custom", triggerTurn: true, message: { ...queuedNote, content: message } } as const);
+			harness.setResponses([fauxAssistantMessage("hosted answer")]);
+			await expect(host.port!.run([input], () => true)).resolves.toBe(true);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(session.getLastAssistantText()).toBe("hosted answer");
+			const entries = sessionManager.getEntries();
+			expect(
+				entries.filter((entry) =>
+					role === "user"
+						? entry.type === "message" &&
+							entry.message.role === "user" &&
+							getMessageText(entry.message) === message
+						: entry.type === "custom_message" && entry.content === message,
+				),
+			).toHaveLength(1);
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true, attempt: 1 }]);
+		},
+	);
+
 	it("does not start a retry or consume a local follow-up before settling a marked run", async () => {
 		const harness = await setup({
 			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 0 } },
@@ -522,6 +558,62 @@ describe("AgentSession recovery from an incomplete run write", () => {
 		await session.prompt("next prompt");
 		expect.soft(harness.eventsOfType("auto_retry_end").at(-1)).toMatchObject({ success: true, attempt: 1 });
 		expect(session.getLastAssistantText()).toBe("recovered");
+	});
+
+	it.each([1, 2])(
+		"does not retry a saved answer when its success listener throws on attempt %s of 2",
+		async (attempt) => {
+			const harness = await setup({ settings: { retry: { ...retry, maxRetries: 2 } } });
+			const { session, sessionManager } = harness;
+			const unsubscribe = session.subscribe((event) => {
+				if (event.type !== "auto_retry_end" || !event.success) return;
+				unsubscribe();
+				throw new Error("timeout notifying UI");
+			});
+			harness.setResponses([
+				...Array.from({ length: attempt }, () =>
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+				),
+				fauxAssistantMessage("saved answer"),
+			]);
+			await expect.soft(session.prompt("start")).resolves.toBeUndefined();
+			expect.soft(harness.faux.state.callCount).toBe(attempt + 1);
+			expect.soft(harness.eventsOfType("auto_retry_start")).toHaveLength(attempt);
+			expect.soft(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true, attempt }]);
+			const saved = sessionManager.buildSessionProjection().messages;
+			expect.soft(saved.filter((message) => getMessageText(message) === "saved answer")).toHaveLength(1);
+
+			harness.setResponses([fauxAssistantMessage("next answer")]);
+			await session.prompt("next prompt");
+			expect(session.getLastAssistantText()).toBe("next answer");
+		},
+	);
+
+	it("leaves a queued follow-up for the next prompt when retry success reporting throws", async () => {
+		const harness = await setup({ settings: { retry } });
+		const { session } = harness;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "auto_retry_end" || !event.success) return;
+			unsubscribe();
+			throw new Error("timeout notifying UI");
+		});
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			async () => {
+				expect(await session.followUp("held follow-up")).toBe("queued");
+				return fauxAssistantMessage("saved answer");
+			},
+			fauxAssistantMessage("unexpected answer"),
+		]);
+		await session.prompt("first prompt");
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(getUserTexts(harness)).toEqual(["first prompt"]);
+		expect(session.getFollowUpMessages()).toEqual(["held follow-up"]);
+
+		harness.setResponses([fauxAssistantMessage("next answer"), fauxAssistantMessage("follow-up answer")]);
+		await session.prompt("next prompt");
+		expect(getUserTexts(harness)).toEqual(["first prompt", "next prompt", "held follow-up"]);
+		expect(session.getLastAssistantText()).toBe("follow-up answer");
 	});
 
 	it("emits only one final retry failure when a listener throws", async () => {

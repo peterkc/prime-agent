@@ -1469,7 +1469,11 @@ export class AgentSession {
 		} catch (error) {
 			if (
 				!(error instanceof StoppedInputError) &&
-				!(event.type === "message_end" && this._entryIdsByMessage.has(event.message))
+				!(
+					event.type === "message_end" &&
+					event.message.role !== "assistant" &&
+					this._entryIdsByMessage.has(event.message)
+				)
 			) {
 				this._runHandlingFailed = true;
 			}
